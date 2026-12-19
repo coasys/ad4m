@@ -38,6 +38,8 @@ A class with no flag value and no required property has no rule. A model query f
 The streaming loader bypasses per-link maintenance. Before a nonempty load commits,
 the store marks derived data dirty. Readers use structural membership instead of
 trusting stale types or current values. The perspective refreshes its shapes after
-the load and rebuilds both graphs even when the rules are unchanged. Only a
+the load and rebuilds both graphs even when the rules are unchanged. The rebuild reads the
+committed links, derives in parallel and ingests every derived triple in one bulk load, so
+the index stays dirty until that load commits. Only a
 successful publication for the latest generation restores readiness. If refresh
 fails, readers keep using the fallback and the next refresh retries the rebuild.

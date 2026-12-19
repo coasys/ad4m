@@ -7,7 +7,8 @@
 //!
 //! **Never written by apps.** The triples live in two named graphs. No link read, no export, no
 //! gossip and no link query reads a named graph, so a derived triple is never signed or sent.
-//! The executor writes them, in the same transaction as the link that changed them.
+//! The executor writes them, in the same transaction as the link that changed them (a rebuild
+//! from the committed links excepted, see below).
 //!
 //! **Evidence.** Only links that count (valid proof) give evidence. The two graphs differ by
 //! status:
@@ -27,11 +28,17 @@
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
 //!   links, in the same transaction. A link whose predicate no rule names costs nothing.
 //! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and
-//!   [`rebuild`] computes every subject again.
+//!   [`rebuild_committed`] computes every subject again from the committed links. It loads the
+//!   derived quads through the bulk loader, in one ingest: a transaction's write batch would
+//!   slow every read of the rebuild and its commit, both growing faster than the number of
+//!   subjects. The graphs are empty until the ingest, so the store is `types_dirty` meanwhile
+//!   and readers use structural membership. [`rebuild`] does the same inside a transaction, for
+//!   a caller that has links to write first (reload, restore).
 //! - The executor starts: the store holds no rules, so the perspective gives them when it
 //!   opens a stored store (`initialize_from_db`), after the start-up sweep and migrations,
 //!   which do not refresh the index themselves.
 
+use super::super::scope_index::writer::QuadReader;
 use super::current::{self, SingleProperty};
 use super::{
     annotation_values, status_str, target_to_storage_term, ONT_PROOF_VALID, ONT_STATUS,
@@ -40,7 +47,7 @@ use super::{
 use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
-use oxigraph::store::Transaction;
+use oxigraph::store::{Store, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Membership evidence from `Shared` links only.
@@ -148,33 +155,27 @@ pub(super) struct Evidence {
     pub(super) local: bool,
 }
 
-/// The counting reifiers of `subject` and `predicate`.
-fn evidence(
-    tx: &Transaction<'_>,
+/// The counting reifiers of `subject` and `predicate`, as `reader` holds them.
+fn evidence<R: QuadReader + ?Sized>(
+    reader: &R,
     #[allow(unused_variables)] rules: &TypeRules,
     subject: &NamedNode,
     predicate: &str,
 ) -> Result<Vec<Evidence>, Error> {
     let p = NamedNode::new_unchecked(predicate);
     let mut out = Vec::new();
-    for quad in tx.quads_for_pattern(
-        Some(subject.as_ref().into()),
-        Some(p.as_ref()),
-        None,
-        Some(GraphNameRef::DefaultGraph),
-    ) {
+    for quad in reader.quads(Some(subject.as_ref().into()), Some(p.as_ref()), None) {
         let target = quad?.object;
         let triple = Triple::new(subject.clone(), p.clone(), target.clone());
-        for reifier in tx.quads_for_pattern(
+        for reifier in reader.quads(
             None,
             Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
             Some(Term::Triple(Box::new(triple)).as_ref()),
-            Some(GraphNameRef::DefaultGraph),
         ) {
             let NamedOrBlankNode::NamedNode(reifier) = reifier?.subject else {
                 continue;
             };
-            let verified = annotation_values(tx, &reifier, ONT_PROOF_VALID)?
+            let verified = annotation_values(reader, &reifier, ONT_PROOF_VALID)?
                 .iter()
                 .any(|v| v == "true");
             #[cfg(test)]
@@ -182,11 +183,11 @@ fn evidence(
             if !verified {
                 continue;
             }
-            let status = annotation_values(tx, &reifier, ONT_STATUS)?;
+            let status = annotation_values(reader, &reifier, ONT_STATUS)?;
             let has = |wanted: LinkStatus| status.iter().any(|v| v == status_str(&wanted));
             out.push(Evidence {
                 target: target.clone(),
-                timestamp: annotation_values(tx, &reifier, ONT_TIMESTAMP)?
+                timestamp: annotation_values(reader, &reifier, ONT_TIMESTAMP)?
                     .into_iter()
                     .max()
                     .unwrap_or_default(),
@@ -198,40 +199,93 @@ fn evidence(
     Ok(out)
 }
 
-type CountingFacts = Result<(HashMap<String, Vec<Term>>, HashMap<String, Vec<Term>>), Error>;
+/// The counting evidence of one subject, by predicate.
+type EvidenceOf = HashMap<String, Vec<Evidence>>;
 
-/// The counting facts of `subject` on the predicates the rules read: for each predicate its
-/// targets, from all counting links and from the counting `Shared` ones.
-fn facts(tx: &Transaction<'_>, rules: &TypeRules, subject: &NamedNode) -> CountingFacts {
-    let mut all: HashMap<String, Vec<Term>> = HashMap::new();
-    let mut shared: HashMap<String, Vec<Term>> = HashMap::new();
+/// The counting evidence of `subject` on the predicates the rules read.
+fn evidence_of<R: QuadReader + ?Sized>(
+    reader: &R,
+    rules: &TypeRules,
+    subject: &NamedNode,
+) -> Result<EvidenceOf, Error> {
+    let mut out = EvidenceOf::new();
     for predicate in rules.predicates() {
-        for link in evidence(tx, rules, subject, predicate)? {
-            if link.shared {
-                shared
-                    .entry(predicate.to_string())
-                    .or_default()
-                    .push(link.target.clone());
-            }
-            all.entry(predicate.to_string())
-                .or_default()
-                .push(link.target);
+        let found = evidence(reader, rules, subject, predicate)?;
+        if !found.is_empty() {
+            out.insert(predicate.to_string(), found);
         }
     }
-    Ok((all, shared))
+    Ok(out)
+}
+
+/// The counting facts of a subject on the predicates the rules read: for each predicate its
+/// targets, from all counting links (`all`) or from the counting `Shared` ones.
+fn facts(evidence: &EvidenceOf, shared_only: bool) -> HashMap<String, Vec<Term>> {
+    evidence
+        .iter()
+        .map(|(predicate, links)| {
+            let targets = links
+                .iter()
+                .filter(|link| link.shared || !shared_only)
+                .map(|link| link.target.clone())
+                .collect();
+            (predicate.clone(), targets)
+        })
+        .collect()
 }
 
 fn graph(name: &str) -> GraphNameRef<'_> {
     GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(name))
 }
 
+/// The quads `subject` derives to in the four derived graphs, from what `reader` holds. It
+/// reads the links only: the derived graphs are not an input.
+fn derive<R: QuadReader + ?Sized>(
+    reader: &R,
+    rules: &TypeRules,
+    subject: &NamedNode,
+    out: &mut Vec<Quad>,
+) -> Result<(), Error> {
+    let mut held = evidence_of(reader, rules, subject)?;
+    for (types_graph, values_graph, shared_only) in [
+        (ALL_GRAPH, current::ALL_GRAPH, false),
+        (SHARED_GRAPH, current::SHARED_GRAPH, true),
+    ] {
+        let types = rules.classify(&facts(&held, shared_only));
+        for class in &types {
+            out.push(Quad::new(
+                subject.clone(),
+                NamedNode::new_unchecked(RDF_TYPE),
+                NamedNode::new_unchecked(class),
+                NamedNode::new_unchecked(types_graph),
+            ));
+        }
+        for property in rules.singles(&types) {
+            // A single-valued property no rule requires is not in `held` yet.
+            if !held.contains_key(&property.predicate) {
+                let found = evidence(reader, rules, subject, &property.predicate)?;
+                held.insert(property.predicate.clone(), found);
+            }
+            out.extend(current::value(
+                values_graph,
+                subject,
+                &property,
+                &held[&property.predicate],
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Compute the classes and the current values of `subject` again and write them in the
-/// derived graphs.
+/// derived graphs, reading its own transaction.
 fn refresh_one(
     tx: &mut Transaction<'_>,
     rules: &TypeRules,
     subject: &NamedNode,
 ) -> Result<(), Error> {
+    let mut derived = Vec::new();
+    derive(&*tx, rules, subject, &mut derived)?;
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
     for (name, predicate) in [
         (SHARED_GRAPH, Some(rdf_type)),
@@ -251,24 +305,8 @@ fn refresh_one(
             tx.remove(quad);
         }
     }
-    let (all, shared) = facts(tx, rules, subject)?;
-    for (types_graph, values_graph, facts) in [
-        (ALL_GRAPH, current::ALL_GRAPH, all),
-        (SHARED_GRAPH, current::SHARED_GRAPH, shared),
-    ] {
-        let types = rules.classify(&facts);
-        for class in &types {
-            tx.insert(QuadRef::new(
-                subject.as_ref(),
-                rdf_type,
-                NamedNodeRef::new_unchecked(class),
-                graph(types_graph),
-            ));
-        }
-        for property in rules.singles(&types) {
-            let evidence = evidence(tx, rules, subject, &property.predicate)?;
-            current::write(tx, values_graph, subject, &property, &evidence);
-        }
+    for quad in &derived {
+        tx.insert(quad);
     }
     Ok(())
 }
@@ -293,50 +331,69 @@ pub fn refresh<'a>(
     Ok(())
 }
 
-/// Throw the derived graphs away and compute every subject again with `rules`. The
-/// `rdfs:subClassOf` statements of the abstract classes are written in both graphs. Returns how
-/// many `rdf:type` triples the shared-or-local graph holds.
-pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
-    for name in [
-        SHARED_GRAPH,
-        ALL_GRAPH,
-        current::SHARED_GRAPH,
-        current::ALL_GRAPH,
-    ] {
-        let old: Vec<Quad> = tx
-            .quads_for_pattern(None, None, None, Some(graph(name)))
-            .collect::<Result<_, _>>()?;
-        for quad in &old {
-            tx.remove(quad);
-        }
-    }
-    // A subject of a class carries every predicate of the class, so one predicate per class
-    // finds all candidates.
+/// The four derived graphs.
+pub const DERIVED_GRAPHS: [&str; 4] = [
+    SHARED_GRAPH,
+    ALL_GRAPH,
+    current::SHARED_GRAPH,
+    current::ALL_GRAPH,
+];
+
+/// How many subjects a rebuild derives before it hands their quads on.
+const REBUILD_CHUNK: usize = 16384;
+
+/// The subjects a rebuild computes: those that carry the first predicate of a class. A subject
+/// of a class carries every predicate of the class, so one predicate per class finds all
+/// candidates.
+fn candidates<R: QuadReader + ?Sized>(
+    reader: &R,
+    rules: &TypeRules,
+) -> Result<Vec<NamedNode>, Error> {
+    // Classes often share their first predicate: scan each one once.
+    let firsts: BTreeSet<&str> = rules
+        .classes
+        .iter()
+        .filter_map(|rule| {
+            rule.flags
+                .first()
+                .map(|(p, _)| p.as_str())
+                .or_else(|| rule.required.first().map(String::as_str))
+        })
+        .collect();
     let mut subjects: BTreeSet<NamedNode> = BTreeSet::new();
-    for rule in &rules.classes {
-        let first = rule
-            .flags
-            .first()
-            .map(|(p, _)| p.as_str())
-            .or_else(|| rule.required.first().map(String::as_str));
-        let Some(p) = first.map(NamedNode::new_unchecked) else {
-            continue;
-        };
-        for quad in tx.quads_for_pattern(
-            None,
-            Some(p.as_ref()),
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        ) {
+    for p in firsts.into_iter().map(NamedNode::new_unchecked) {
+        for quad in reader.quads(None, Some(p.as_ref()), None) {
             if let NamedOrBlankNode::NamedNode(s) = quad?.subject {
                 subjects.insert(s);
             }
         }
     }
-    for subject in &subjects {
-        refresh_one(tx, rules, subject)?;
+    Ok(subjects.into_iter().collect())
+}
+
+/// The quads of `subjects`, and how many of them are `rdf:type` triples of the all graph.
+fn derive_chunk<R: QuadReader + ?Sized>(
+    reader: &R,
+    rules: &TypeRules,
+    subjects: &[NamedNode],
+) -> Result<(Vec<Quad>, usize), Error> {
+    let mut quads = Vec::new();
+    for subject in subjects {
+        derive(reader, rules, subject, &mut quads)?;
     }
-    let sub = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
+    let held = quads
+        .iter()
+        .filter(|q| {
+            q.predicate.as_str() == RDF_TYPE
+                && q.graph_name == GraphName::NamedNode(NamedNode::new_unchecked(ALL_GRAPH))
+        })
+        .count();
+    Ok((quads, held))
+}
+
+/// The `rdfs:subClassOf` statements of the abstract classes, in both type graphs.
+fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
+    let mut out = Vec::new();
     for (abstract_class, concrete) in &rules.abstracts {
         let Ok(a) = NamedNode::new(abstract_class) else {
             continue;
@@ -346,14 +403,79 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
                 continue;
             };
             for name in [SHARED_GRAPH, ALL_GRAPH] {
-                tx.insert(QuadRef::new(c.as_ref(), sub, a.as_ref(), graph(name)));
+                out.push(Quad::new(
+                    c.clone(),
+                    NamedNode::new_unchecked(RDFS_SUBCLASS_OF),
+                    a.clone(),
+                    NamedNode::new_unchecked(name),
+                ));
             }
         }
     }
-    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    Ok(tx
-        .quads_for_pattern(None, Some(rdf_type), None, Some(graph(ALL_GRAPH)))
-        .count())
+    out
+}
+
+/// Throw the derived graphs away and compute every subject again with `rules`, reading and
+/// writing `tx`: for a caller whose links are not committed yet. The `rdfs:subClassOf`
+/// statements of the abstract classes are written in both graphs. Returns how many `rdf:type`
+/// triples the shared-or-local graph holds.
+pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
+    for name in DERIVED_GRAPHS {
+        let old: Vec<Quad> = tx
+            .quads_for_pattern(None, None, None, Some(graph(name)))
+            .collect::<Result<_, _>>()?;
+        for quad in &old {
+            tx.remove(quad);
+        }
+    }
+    let mut held = 0;
+    for chunk in candidates(&*tx, rules)?.chunks(REBUILD_CHUNK) {
+        let (quads, count) = derive_chunk(&*tx, rules, chunk)?;
+        held += count;
+        for quad in &quads {
+            tx.insert(quad);
+        }
+    }
+    for quad in &abstract_quads(rules) {
+        tx.insert(quad);
+    }
+    Ok(held)
+}
+
+/// [`rebuild`] for links the store already committed, the case after a bulk import. The links
+/// are read from the store, so no read merges with a write batch, and the derived quads go in
+/// through the bulk loader, which ingests them in one commit: neither a transaction's batch
+/// nor its commit grows with the number of subjects. The graphs are cleared first, so
+/// **readers see no index until the loader commits**: the caller holds the writer lock and has
+/// the store `types_dirty`, which sends readers to the structural membership meanwhile.
+pub fn rebuild_committed(store: &Store, rules: &TypeRules) -> Result<usize, Error> {
+    for name in DERIVED_GRAPHS {
+        store.clear_graph(graph(name))?;
+    }
+    let mut loader = store.bulk_loader();
+    let mut held = 0;
+    let cands = candidates(store, rules)?;
+    for chunk in cands.chunks(REBUILD_CHUNK) {
+        // The reads of a subject do not depend on another's: every core derives a share.
+        #[cfg(not(target_arch = "wasm32"))]
+        let parts: Vec<_> = {
+            use rayon::prelude::*;
+            chunk
+                .par_chunks(REBUILD_CHUNK / 64)
+                .map(|share| derive_chunk(store, rules, share))
+                .collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let parts = vec![derive_chunk(store, rules, chunk)];
+        for part in parts {
+            let (quads, count) = part?;
+            held += count;
+            loader.load_quads(quads)?;
+        }
+    }
+    loader.load_quads(abstract_quads(rules))?;
+    loader.commit()?;
+    Ok(held)
 }
 
 /// The classes `subject` has in the named derived graph, sorted: the concrete classes and the
@@ -611,6 +733,75 @@ mod tests {
         changed.classes[1].required.push(HAS_IMAGE.into());
         store.set_type_rules(changed).unwrap();
         assert!(all(&store, s).is_empty());
+    }
+
+    fn derived_quads(store: &SparqlStore) -> Vec<String> {
+        let mut out: Vec<String> = DERIVED_GRAPHS
+            .iter()
+            .flat_map(|name| {
+                store
+                    .store
+                    .quads_for_pattern(None, None, None, Some(graph(name)))
+                    .map(|q| q.unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The rebuild after a bulk import reads the committed store and loads the derived quads in
+    /// bulk; it derives what the incremental refresh and the rebuild in a transaction derive.
+    #[test]
+    fn a_committed_rebuild_derives_what_the_other_paths_derive() {
+        let (store, signer) = store_with_rules();
+        for i in 0..20 {
+            let s = format!("t://s{i}");
+            let status = if i % 5 == 0 {
+                LinkStatus::Local
+            } else {
+                LinkStatus::Shared
+            };
+            store
+                .add_link(&link(
+                    &signer,
+                    &s,
+                    HAS_TEXT,
+                    "literal:string:x",
+                    status.clone(),
+                ))
+                .unwrap();
+            if i % 2 == 0 {
+                store
+                    .add_link(&link(&signer, &s, FLAG, "t://text_block", status))
+                    .unwrap();
+            }
+        }
+        let incremental = derived_quads(&store);
+        assert!(incremental.len() > 40, "{}", incremental.len());
+        let mut tx = store.store.start_transaction().unwrap();
+        let held_tx = rebuild(&mut tx, &rules()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(derived_quads(&store), incremental);
+        let held = rebuild_committed(&store.store, &rules()).unwrap();
+        assert_eq!(held, held_tx);
+        assert_eq!(derived_quads(&store), incremental);
+    }
+
+    /// A rebuild that clears the graphs before it loads them must not leave readers on a
+    /// half-built index: the store is dirty while it runs, and as dirty after as before.
+    #[test]
+    fn installing_rules_keeps_the_dirty_flag_it_found() {
+        let store = SparqlStore::new(None).unwrap();
+        let generation = store.invalidate_types();
+        store.set_type_rules(rules()).unwrap();
+        assert!(store.types_dirty());
+        store.publish_types(generation, Ok(rules())).unwrap();
+        assert!(!store.types_dirty());
+        let mut changed = rules();
+        changed.classes[1].required.push(HAS_IMAGE.into());
+        store.set_type_rules(changed).unwrap();
+        assert!(!store.types_dirty());
     }
 
     /// Abstract membership comes from the conforming concrete classes, aliases already
