@@ -116,7 +116,7 @@ pub struct ConnectOptions {
     pub email: Option<String>,
     /// The directory holding [`SESSIONS_FILE`]; `None` = `{config}/ad4m-connect`.
     pub token_dir: Option<PathBuf>,
-    /// The one port file to read; `None` = the port file of each network's data folder
+    /// The one port file to read; `None` = the port file of each universe's data folder
     /// ([`default_executor_port_files`]). Tests point it elsewhere.
     pub executor_port_file: Option<PathBuf>,
     /// Allow a plaintext (`http://`/`ws://`) executor that is not on
@@ -428,9 +428,9 @@ pub fn default_token_dir() -> PathBuf {
         .join("ad4m-connect")
 }
 
-/// The data folders of the three networks under `home`, production first (the executor's
+/// The data folders of the three universes under `home`, production first (the executor's
 /// `ad4m_data_directory`: `.ad4m`, `.ad4m-staging`, `.ad4m-dev`), each with its `executor-port`.
-/// The client is not built for a network, so discovery looks in every one.
+/// The client is not built for a universe, so discovery looks in every one.
 fn executor_port_files_under(home: &Path) -> Vec<PathBuf> {
     [".ad4m", ".ad4m-staging", ".ad4m-dev"]
         .iter()
@@ -438,9 +438,9 @@ fn executor_port_files_under(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The `executor-port` file of each network's data folder under the home directory — the
+/// The `executor-port` file of each universe's data folder under the home directory — the
 /// cleartext API port the executor bound (`api::start_server`) into the data folder of its
-/// network. The UI launcher writes `~/.ad4m/executor-port`.
+/// universe. The UI launcher writes `~/.ad4m/executor-port`.
 pub fn default_executor_port_files() -> Vec<PathBuf> {
     executor_port_files_under(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
@@ -453,13 +453,13 @@ fn read_executor_ports(files: &[PathBuf]) -> Vec<u16> {
         .collect()
 }
 
-/// Tokens in [`SESSIONS_FILE`], one per executor-URL + network-seed-hash + app
+/// Tokens in [`SESSIONS_FILE`], one per executor-URL + universe-seed-hash + app
 /// pair, under the package version that stored them (`#1610`, TS
-/// `${version}/ad4m-token`). The seed hash of the network the executor runs on
-/// (`runtime.info.network.seedHash`) is part of the key: one URL that answers
-/// for two networks — one folder seen by two networks — keeps two tokens, and
+/// `${version}/ad4m-token`). The seed hash of the universe the executor runs on
+/// (`runtime.info.universe.seedHash`) is part of the key: one URL that answers
+/// for two universes — one folder seen by two universes — keeps two tokens, and
 /// a token minted on one is never presented to the other. A key written before
-/// the seed joined (`url|app`) belongs to no network: it is ignored, never
+/// the seed joined (`url|app`) belongs to no universe: it is ignored, never
 /// read and never moved.
 ///
 /// A pre-version client shares the directory and writes [`LEGACY_STORE_FILE`].
@@ -499,7 +499,7 @@ struct StoreFile {
     versions: BTreeMap<String, VersionSession>,
     /// A file from before the version rule. `urls` is folded into the
     /// current version when `versions` is empty; `tokens` is dropped — its
-    /// `url|app` keys predate the seed and belong to no network. Neither is
+    /// `url|app` keys predate the seed and belong to no universe. Neither is
     /// written back.
     #[serde(default, skip_serializing)]
     urls: BTreeMap<String, RememberedUrl>,
@@ -542,8 +542,8 @@ pub struct RememberedUrl {
     /// ahead of discovery. `false` = found by discovery (port file, default
     /// port): the current port file comes first next time.
     pub pinned: bool,
-    /// The seed hash of the network `url` was on when remembered
-    /// (`runtime.info.network.seedHash`): the token key is built with it, so a
+    /// The seed hash of the universe `url` was on when remembered
+    /// (`runtime.info.universe.seedHash`): the token key is built with it, so a
     /// read of the store before any socket opens (the CLI's `stored_token`)
     /// finds it. Absent in files written before the field, and when the
     /// executor did not report it.
@@ -605,7 +605,7 @@ impl TokenStore {
     /// Move a pre-version `urls` map into this version when no versioned
     /// session is stored yet. The legacy `tokens` map is dropped, not folded:
     /// every key in it predates the seed — `url|app`, or a field with a raw
-    /// `|` posing as `url|seed|app` — and no network may claim one. A file
+    /// `|` posing as `url|seed|app` — and no universe may claim one. A file
     /// that already has `versions` drops the legacy maps in memory so a later
     /// write does not keep them.
     fn fold_legacy(&self, store: &mut StoreFile) {
@@ -688,13 +688,13 @@ impl TokenStore {
         Ok(())
     }
 
-    /// The stored token for this executor + network + app, if any.
+    /// The stored token for this executor + universe + app, if any.
     ///
     /// When this version has none, the newest older version of the same minor
     /// line that stored one for this executor and seed is copied here and
     /// removed from those older versions (`#1610`). `ws://` and `http://` name
     /// one executor; a seed-less `url|app` key an older client wrote belongs
-    /// to no network and is ignored — never read and never moved. An empty
+    /// to no universe and is ignored — never read and never moved. An empty
     /// token does not count. A read that finds nothing does not create the
     /// store.
     pub fn token(&self, url: &str, seed: &str, app: &str) -> Result<Option<String>> {
@@ -732,7 +732,7 @@ impl TokenStore {
     }
 
     /// The seed hashes a token is stored under for this executor + app: the
-    /// networks this executor URL has logged in as. A seed-less `url|app` key
+    /// universes this executor URL has logged in as. A seed-less `url|app` key
     /// names none.
     pub fn stored_seeds(&self, url: &str, app: &str) -> Result<Vec<String>> {
         let store = self.load()?;
@@ -756,7 +756,7 @@ impl TokenStore {
     /// The seeds a non-empty token for this executor + app could be read under: this
     /// version's, and those an older version of the same minor line stored, which
     /// [`TokenStore::token`] adopts. Sorted, without duplicates. Several seeds mean the URL
-    /// has served several networks: only the executor's live seed picks one.
+    /// has served several universes: only the executor's live seed picks one.
     pub fn candidate_seeds(&self, url: &str, app: &str) -> Result<Vec<String>> {
         let store = self.load()?;
         let mut seeds = std::collections::BTreeSet::new();
@@ -789,9 +789,9 @@ impl TokenStore {
         self.transact(move |store| {
             let session = store.versions.entry(version).or_default();
             // Drop any other spelling of this executor + seed — one that
-            // still carries a password or a query. Another network's key for
+            // still carries a password or a query. Another universe's key for
             // the same executor stays, and a seed-less `url|app` an older
-            // client wrote is no network's: it is left alone, unread.
+            // client wrote is no universe's: it is left alone, unread.
             let extras = session
                 .tokens
                 .keys()
@@ -1207,9 +1207,9 @@ fn host_is_loopback(parsed: &reqwest::Url) -> bool {
     }
 }
 
-/// `key` is a spelling of this executor + network + app: the seeded
+/// `key` is a spelling of this executor + universe + app: the seeded
 /// `url|seed|app` (any escaping). A seed-less `url|app` an older client wrote
-/// is no network's and never matches.
+/// is no universe's and never matches.
 fn key_matches(key: &str, url: &str, seed: &str, app: &str) -> bool {
     if key == session_key(url, seed, app) {
         return true;
@@ -1221,7 +1221,7 @@ fn key_matches(key: &str, url: &str, seed: &str, app: &str) -> bool {
 }
 
 /// `key` belongs to this executor + app under any seed (`url|seed|app` and
-/// `url|app` alike): removal drops every network's token of the executor.
+/// `url|app` alike): removal drops every universe's token of the executor.
 fn key_matches_executor(key: &str, url: &str, app: &str) -> bool {
     let (stored_url, _seed, stored_app) = key_parts(key);
     if unescape(stored_app) == app && stored_url_is(stored_url, url) {
@@ -1493,11 +1493,11 @@ pub struct Ad4mConnect<E: ExecutorIo = WsIo> {
     /// URL) rather than discovered — remembered that way.
     pinned: bool,
     rpc: Option<E::Rpc>,
-    /// The seed hash of the network `url` answered on its last `runtime.info`
+    /// The seed hash of the universe `url` answered on its last `runtime.info`
     /// read: the token store keys on it. `None` until a socket reported it.
-    network_seed: Option<String>,
+    universe_seed: Option<String>,
     /// The last `connect` minted a token that nothing could be stored for (the
-    /// executor would not say its network): the session works, but no later
+    /// executor would not say its universe): the session works, but no later
     /// run finds a credential.
     credential_unsaved: bool,
     state: watch::Sender<AuthState>,
@@ -1534,7 +1534,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             url: None,
             pinned: false,
             rpc: None,
-            network_seed: None,
+            universe_seed: None,
             credential_unsaved: false,
             state,
             current: Arc::new(std::sync::Mutex::new(0)),
@@ -1572,7 +1572,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
     }
 
     /// Whether the last `connect` minted a credential it could not store,
-    /// because the executor did not report its network: the session is
+    /// because the executor did not report its universe: the session is
     /// authenticated, but a later run starts without a login.
     pub fn credential_unsaved(&self) -> bool {
         self.credential_unsaved
@@ -1605,16 +1605,16 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         self.pinned = pinned;
 
         // A stored token answers `agent.status` in one call on a good session;
-        // it is looked up under a seed hash: a token minted on another network
+        // it is looked up under a seed hash: a token minted on another universe
         // is never presented. `--email` still runs email sign-in. The stored
         // token stays until that sign-in stores its own, and stays if the
         // sign-in fails.
         let email_chosen = self.opts.email.is_some();
 
-        // No credential goes out before the network is known: the anonymous
+        // No credential goes out before the universe is known: the anonymous
         // socket below reads this executor's seed first, and only a token
         // stored under that seed is ever sent (its socket URL carries it).
-        // The anonymous socket: reads the network (its seed hash keys the
+        // The anonymous socket: reads the universe (its seed hash keys the
         // token store) and the mode, and serves the auth calls. On an
         // executor without an admin credential a loopback caller is the
         // operator, so `agent.status` answers and there is nothing to mint.
@@ -1625,12 +1625,12 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         // URL now (never a previous connection's); the auth read is only
         // asked without `--email`, in parallel with it.
         let (seed, anon_auth) = if email_chosen {
-            (self.network_seed(&anon).await, None)
+            (self.universe_seed(&anon).await, None)
         } else {
-            let (seed, auth) = tokio::join!(self.network_seed(&anon), self.read_auth(&anon));
+            let (seed, auth) = tokio::join!(self.universe_seed(&anon), self.read_auth(&anon));
             (seed, Some(auth))
         };
-        self.network_seed = seed.clone();
+        self.universe_seed = seed.clone();
         self.credential_unsaved = false;
 
         if let Some(seed) = seed.as_deref() {
@@ -1639,8 +1639,8 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
                     Ok((Reading::Authenticated, rpc)) if !email_chosen => {
                         anon.close().await;
                         // The URL is remembered with the seed of the socket adopted, not the anonymous one's.
-                        if let Some(adopted) = self.network_seed(&rpc).await {
-                            self.network_seed = Some(adopted);
+                        if let Some(adopted) = self.universe_seed(&rpc).await {
+                            self.universe_seed = Some(adopted);
                         }
                         let _ = self.remember_url(&url);
                         let generation = self.adopt(rpc, &token).await;
@@ -1715,12 +1715,12 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             r @ (Reading::Authenticated | Reading::Locked) => {
                 // The anonymous socket's read may predate the agent this
                 // handshake initialized: read the seed again on the session.
-                let seed = self.network_seed(&rpc).await.or(seed);
-                self.network_seed = seed.clone();
+                let seed = self.universe_seed(&rpc).await.or(seed);
+                self.universe_seed = seed.clone();
                 // A locked wallet is a state, not a bad token: keep it (TS
                 // stores the JWT before `connect()` re-checks the wallet). An
                 // executor that still will not say its seed gets none stored:
-                // the key would not be a network's.
+                // the key would not be a universe's.
                 if let Some(seed) = &seed {
                     if let Err(e) = self.store.set_token(&url, seed, &self.opts.app.name, &jwt) {
                         // Nothing adopts this socket, and dropping the handle
@@ -1765,10 +1765,10 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         // then report the store's error (N3).
         self.set_state(AuthState::Unauthenticated);
         if let Some(url) = &self.url {
-            // A session whose network seed was never learnt has no token key to
-            // name: removing under every seed would drop another network's
+            // A session whose universe seed was never learnt has no token key to
+            // name: removing under every seed would drop another universe's
             // stored login at this URL. Only the known seed's token goes.
-            if let Some(seed) = self.network_seed.as_deref() {
+            if let Some(seed) = self.universe_seed.as_deref() {
                 self.store
                     .remove_token(url, Some(seed), &self.opts.app.name)?;
             }
@@ -1776,7 +1776,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
                 &self.opts.app.name,
                 url,
                 self.pinned,
-                self.network_seed.as_deref(),
+                self.universe_seed.as_deref(),
             )?;
         }
         Ok(())
@@ -1837,14 +1837,14 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         state
     }
 
-    /// The seed hash of the network `rpc` answers for (`runtime.info.network
+    /// The seed hash of the universe `rpc` answers for (`runtime.info.universe
     /// .seedHash`), `None` when the executor will not say — the call is open to
     /// any caller, agent or none. The token store keys on it: a stored token is
-    /// only tried once the network is known.
-    async fn network_seed(&self, rpc: &E::Rpc) -> Option<String> {
+    /// only tried once the universe is known.
+    async fn universe_seed(&self, rpc: &E::Rpc) -> Option<String> {
         let info = rpc.call("runtime.info", json!({})).await.ok()?;
         let info: crate::types::RuntimeInfo = serde_json::from_value(info).ok()?;
-        Some(info.network.seed_hash)
+        Some(info.universe.seed_hash)
     }
 
     fn remember_url(&self, url: &str) -> Result<()> {
@@ -1852,14 +1852,14 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             &self.opts.app.name,
             url,
             self.pinned,
-            self.network_seed.as_deref(),
+            self.universe_seed.as_deref(),
         )
     }
 
     /// Ordered candidates, each with whether it was chosen (pinned) rather
     /// than discovered. An explicit URL is the only candidate. Otherwise:
     /// explicit port → this app's pinned remembered URL →
-    /// the `executor-port` file of each network's data folder (`~/.ad4m`,
+    /// the `executor-port` file of each universe's data folder (`~/.ad4m`,
     /// `~/.ad4m-staging`, `~/.ad4m-dev`) → this app's discovered remembered URL →
     /// the default port. First `/health` win.
     fn candidates(&self) -> Result<Vec<(String, bool)>> {
@@ -2502,7 +2502,7 @@ mod tests {
         })
     }
 
-    /// The `runtime.info` every scripted executor answers: the network is a
+    /// The `runtime.info` every scripted executor answers: the universe is a
     /// name plus the seed hash that keys the token store.
     fn runtime_info() -> Value {
         json!({
@@ -2510,7 +2510,7 @@ mod tests {
             "isInitialized": true,
             "isUnlocked": true,
             "installedLanguages": [],
-            "network": {
+            "universe": {
                 "name": "test",
                 "seedHash": SEED,
                 "holochainBootstrap": "https://bootstrap.test",
@@ -2601,10 +2601,10 @@ mod tests {
         assert!(newer.last_url("cli").unwrap().is_some());
     }
 
-    /// A development or staging executor writes its port into its own network's data folder;
+    /// A development or staging executor writes its port into its own universe's data folder;
     /// discovery without an explicit port file must find it there, production's first.
     #[test]
-    fn discovery_reads_the_port_file_of_every_network_folder() {
+    fn discovery_reads_the_port_file_of_every_universe_folder() {
         let home = tempfile::tempdir().unwrap();
         let files = executor_port_files_under(home.path());
         assert_eq!(
@@ -2844,7 +2844,7 @@ mod tests {
         let mut s = session(dir.path(), io, opts());
         let state = s.connect(&mut NoPrompts).await.unwrap();
         assert_eq!(state, AuthState::Authenticated);
-        // The anonymous socket reports the network's seed first; the stored
+        // The anonymous socket reports the universe's seed first; the stored
         // token is tried under it.
         assert_eq!(
             s.io.opened(),
@@ -2887,11 +2887,11 @@ mod tests {
         assert_eq!(prompts.asked, vec!["capability_code:req-1".to_string()]);
     }
 
-    /// No credential goes out before the network is known: even with a
+    /// No credential goes out before the universe is known: even with a
     /// remembered seed, the anonymous socket reads `runtime.info` first, and
     /// only then is the token stored under that seed sent.
     #[tokio::test]
-    async fn no_token_is_sent_before_the_network_is_read() {
+    async fn no_token_is_sent_before_the_universe_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         store
@@ -2919,11 +2919,11 @@ mod tests {
         );
     }
 
-    /// The URL may have moved to another network since the token was stored:
+    /// The URL may have moved to another universe since the token was stored:
     /// the anonymous socket reads the seed that is there now, so the token
     /// stored under the old seed is never sent to this executor.
     #[tokio::test]
-    async fn a_token_of_another_network_is_never_sent() {
+    async fn a_token_of_another_universe_is_never_sent() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         store
@@ -2954,8 +2954,8 @@ mod tests {
         );
     }
 
-    /// A session that never learnt its network's seed has no token key to
-    /// name: disconnect must not drop another network's token stored at the
+    /// A session that never learnt its universe's seed has no token key to
+    /// name: disconnect must not drop another universe's token stored at the
     /// same URL.
     #[tokio::test]
     async fn disconnect_without_a_known_seed_removes_no_token() {
@@ -2965,7 +2965,7 @@ mod tests {
             .set_token(URL, "sha256:net-a", "test-app", "jwt-a")
             .unwrap();
         // The remembered URL records no seed — the session's own
-        // `runtime.info` answers without a network descriptor, so the seed
+        // `runtime.info` answers without a universe descriptor, so the seed
         // stays unknown while the operator session authenticates.
         let io = FakeIo::new(|_, method, _| match method {
             "runtime.info" => Ok(json!({
@@ -2988,7 +2988,7 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("jwt-a"),
-            "the unknown-seed session dropped another network's token"
+            "the unknown-seed session dropped another universe's token"
         );
     }
 
@@ -3001,7 +3001,7 @@ mod tests {
         let io = FakeIo::new(|token, method, _| match (token, method) {
             ("jwt-a", "runtime.info") => {
                 let mut info = runtime_info();
-                info["network"]["seedHash"] = json!("sha256:moved");
+                info["universe"]["seedHash"] = json!("sha256:moved");
                 Ok(info)
             }
             (_, "runtime.info") => Ok(runtime_info()),
@@ -3025,7 +3025,7 @@ mod tests {
         );
     }
 
-    /// An executor that will not report its network leaves a minted token
+    /// An executor that will not report its universe leaves a minted token
     /// unsaved, and the session says so.
     #[tokio::test]
     async fn a_minted_token_without_a_known_seed_is_reported_unsaved() {
@@ -3051,14 +3051,14 @@ mod tests {
         assert!(s.credential_unsaved());
     }
 
-    /// A token minted on another network is never presented to this one: the
+    /// A token minted on another universe is never presented to this one: the
     /// executor's `runtime.info` names the seed the store keys on, and only
     /// that seed's tokens are tried.
     #[tokio::test]
-    async fn a_stored_token_of_another_network_is_not_tried() {
+    async fn a_stored_token_of_another_universe_is_not_tried() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "sha256:other-network", "test-app", "jwt-other")
+            .set_token(URL, "sha256:other-universe", "test-app", "jwt-other")
             .unwrap();
         let io = FakeIo::new(single_user_handler("jwt-fresh"));
         let mut s = session(dir.path(), io, opts());
@@ -3071,7 +3071,7 @@ mod tests {
             AuthState::Authenticated
         );
         // jwt-other was never offered; the handshake ran and its token is
-        // stored under this network's seed.
+        // stored under this universe's seed.
         assert_eq!(
             s.io.opened(),
             vec![
@@ -3082,7 +3082,7 @@ mod tests {
         let store = TokenStore::new(dir.path());
         assert_eq!(
             store
-                .token(URL, "sha256:other-network", "test-app")
+                .token(URL, "sha256:other-universe", "test-app")
                 .unwrap()
                 .as_deref(),
             Some("jwt-other")
@@ -3093,11 +3093,11 @@ mod tests {
         );
     }
 
-    /// Each network's token is its own: a write under one seed is not read
+    /// Each universe's token is its own: a write under one seed is not read
     /// under another, overwriting one leaves the other, and removal under
     /// one seed leaves the other's.
     #[test]
-    fn a_token_of_another_network_is_not_this_networks() {
+    fn a_token_of_another_universe_is_not_this_universes() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         store
@@ -3150,7 +3150,7 @@ mod tests {
         );
     }
 
-    /// A `url|app` key a pre-seed client wrote belongs to no network: no seed
+    /// A `url|app` key a pre-seed client wrote belongs to no universe: no seed
     /// reads it, `stored_seeds` names none, and the key is never moved to a
     /// seeded spelling.
     #[test]
@@ -4270,7 +4270,7 @@ mod tests {
     }
 
     /// A pre-version `tokens.json` is imported once: its remembered URLs fold
-    /// into this version, its `url|app` tokens belong to no network and are
+    /// into this version, its `url|app` tokens belong to no universe and are
     /// ignored — none is folded, claimed or read — and the file itself is
     /// never rewritten.
     #[test]
@@ -5011,7 +5011,7 @@ mod tests {
             }"#,
         );
         let legacy_store = TokenStore::with_version(legacy.path(), "0.13.1");
-        // A key written before escaping is seed-less: no network reads it,
+        // A key written before escaping is seed-less: no universe reads it,
         // but a removal that drops every seed still drops it.
         assert_eq!(legacy_store.token(url, SEED, "cli").unwrap(), None);
         legacy_store.remove_token(url, None, "cli").unwrap();

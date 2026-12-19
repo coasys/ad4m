@@ -113,7 +113,7 @@ pub struct SmtpConfig {
 #[serde(rename_all = "camelCase")]
 pub struct Ad4mConfig {
     pub app_data_path: Option<String>,
-    pub network_bootstrap_seed: Option<String>,
+    pub bootstrap_seed: Option<String>,
     pub language_language_only: Option<bool>,
     pub run_dapp_server: Option<bool>,
     pub port: Option<u16>,
@@ -239,7 +239,7 @@ pub struct Ad4mConfig {
     /// the least-loaded node.
     pub sfu_preferred_node: Option<String>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
-    /// `storeUrl` setting. Unset: the network seed's `identityStore`, else no store.
+    /// `storeUrl` setting. Unset: the universe seed's `identityStore`, else no store.
     pub identity_store_url: Option<String>,
     /// `identity.storeKeys`: the store keys (Ed25519 multikeys) a head from the store must be
     /// signed by. A list, so the store's key can rotate. Unset: the seed's store keys when
@@ -387,10 +387,10 @@ impl Ad4mConfig {
                     .expect("Could not convert data path to string"),
             );
         }
-        if self.network_bootstrap_seed.is_none() {
+        if self.bootstrap_seed.is_none() {
             let mut data_path = PathBuf::from(self.app_data_path.clone().unwrap());
             data_path.push("mainnet_seed.seed");
-            self.network_bootstrap_seed = Some(
+            self.bootstrap_seed = Some(
                 data_path
                     .into_os_string()
                     .into_string()
@@ -412,8 +412,8 @@ impl Ad4mConfig {
         if self.run_holochain.is_none() {
             self.run_holochain = Some(true);
         }
-        // Holochain bootstrap and relay default to the active network seed's. `active_seed`
-        // falls back to the compiled-in seed of the selected network when no seed file is
+        // Holochain bootstrap and relay default to the active universe seed's. `active_seed`
+        // falls back to the compiled-in seed of the selected universe when no seed file is
         // loaded yet (prepare runs before the runtime service starts), and it takes the
         // runtime lock only for the clone, so calling it here cannot deadlock.
         #[cfg(not(target_arch = "wasm32"))]
@@ -427,7 +427,7 @@ impl Ad4mConfig {
             }
         }
         // The web build has no seed service and runs no Holochain conductor: the
-        // fields keep the defaults they had before the network seeds.
+        // fields keep the defaults they had before the universe seeds.
         #[cfg(target_arch = "wasm32")]
         {
             if self.hc_proxy_url.is_none() {
@@ -831,7 +831,7 @@ impl Ad4mConfig {
         Ad4mConfig {
             query_deadline_secs: None,
             app_data_path: None,
-            network_bootstrap_seed: None,
+            bootstrap_seed: None,
             language_language_only: None,
             run_dapp_server: None,
             port: None,
@@ -932,7 +932,7 @@ mod tests {
         assert!(prepared(Some(true)).check_admin_credential().is_ok());
     }
 
-    /// The start checks the network of `data_folder()` before `prepare()` runs: with no
+    /// The start checks the universe of `data_folder()` before `prepare()` runs: with no
     /// `app_data_path`, that must be the folder `prepare()` then picks, or the check would read
     /// one folder and the executor open another.
     #[test]

@@ -86,7 +86,7 @@ export class PerspectiveProxies<P extends { updateHandle(handle: PerspectiveHand
         this.#list = proxies
     }
 
-    /** The entry's list may have been another network's: the proxies derived from it go too. */
+    /** The entry's list may have been another universe's: the proxies derived from it go too. */
     #drop(): void {
         this.#handles = undefined
         this.#list = undefined

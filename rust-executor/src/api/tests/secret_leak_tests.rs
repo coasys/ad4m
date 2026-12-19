@@ -125,7 +125,7 @@ impl RuntimeServiceGuard {
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("seed.json");
         let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
-            network: crate::runtime_service::selected_network(),
+            universe: crate::runtime_service::selected_universe(),
             ..Default::default()
         })
         .unwrap();

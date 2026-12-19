@@ -8,6 +8,8 @@ pub mod capability;
 mod conductor_languages;
 pub mod error;
 #[cfg(test)]
+mod file_storage_alias_tests;
+#[cfg(test)]
 mod heap_limit_tests;
 #[cfg(test)]
 mod install_tests;
@@ -101,6 +103,10 @@ fn sorted_json_string(val: &JsonValue) -> String {
     }
 }
 
+/// The system alias of the seed's file storage language. Clients name the language by it
+/// (profile pictures, file blocks), because its address differs per universe.
+pub const FILE_STORAGE_ALIAS: &str = "file-storage";
+
 /// Removes a directory tree when dropped: a temp dir that must go on every exit path.
 struct RemoveDirOnDrop(PathBuf);
 
@@ -114,13 +120,15 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
-/// Tracks addresses of system languages (language language, agent, neighbourhood, perspective)
+/// Tracks addresses of system languages (language language, agent, neighbourhood, perspective,
+/// file storage)
 #[derive(Debug, Clone, Default)]
 pub struct SystemLanguageAddresses {
     pub language_language: Option<String>,
     pub agent_language: Option<String>,
     pub neighbourhood_language: Option<String>,
     pub perspective_language: Option<String>,
+    pub file_storage_language: Option<String>,
     pub system_language_set: HashSet<String>,
     /// Set once [`LanguageController::load_core_system_languages`] has run, whatever it
     /// loaded: a system language still missing then (language-language only, or a failed
@@ -513,7 +521,7 @@ impl LanguageController {
         kind: CallKind,
     ) -> Result<String, LanguageError> {
         // Resolve system aliases ("did", "lang", "neighbourhood",
-        // "perspective") once at the bottom so every caller — including
+        // "perspective", "file-storage") once at the bottom so every caller — including
         // helpers like get_language_icons that were written to accept
         // whatever the REST handler passed in — works with the real
         // content hash that the runtimes map is keyed by.
@@ -584,7 +592,7 @@ impl LanguageController {
         settings: JsonValue,
     ) -> Result<(), LanguageError> {
         // Resolve system aliases ("did", "lang", "neighbourhood",
-        // "perspective") to their real content hash before touching
+        // "perspective", "file-storage") to their real content hash before touching
         // the filesystem. Otherwise settings would get written to
         // e.g. `languages/did/settings.json`, a directory that has
         // no bundle.js and is never read by the runtime, so the
@@ -864,16 +872,19 @@ impl LanguageController {
                 RuntimeService::with_global_instance(|rs| rs.get_neighbourhood_language());
             let perspective_language =
                 RuntimeService::with_global_instance(|rs| rs.get_perspective_language());
+            let file_storage_language =
+                RuntimeService::with_global_instance(|rs| rs.get_file_storage_language());
 
-            // Install agent, neighbourhood, and perspective languages in parallel
+            // Install agent, neighbourhood, perspective and file storage languages in parallel
             info!(
-                "Installing system languages in parallel: agent={}, neighbourhood={}, perspective={}",
-                agent_language, neighbourhood_language, perspective_language
+                "Installing system languages in parallel: agent={}, neighbourhood={}, perspective={}, file storage={}",
+                agent_language, neighbourhood_language, perspective_language, file_storage_language
             );
-            let (agent_result, neighbourhood_result, perspective_result) = tokio::join!(
+            let (agent_result, neighbourhood_result, perspective_result, file_storage_result) = tokio::join!(
                 self.install_agent_language(&languages_dir, &agent_language, &identity_settings),
                 self.install_language_from_address(&neighbourhood_language, true),
                 self.install_language_from_address(&perspective_language, true),
+                self.install_language_from_address(&file_storage_language, true),
             );
             if let Err(e) = agent_result {
                 error!(
@@ -893,6 +904,12 @@ impl LanguageController {
                     &perspective_language, e
                 );
             }
+            if let Err(e) = file_storage_result {
+                error!(
+                    "Failed to install file storage language {}: {}",
+                    &file_storage_language, e
+                );
+            }
 
             // Store system addresses
             {
@@ -900,24 +917,48 @@ impl LanguageController {
                 sys.agent_language = Some(agent_language.clone());
                 sys.neighbourhood_language = Some(neighbourhood_language.clone());
                 sys.perspective_language = Some(perspective_language.clone());
+                sys.file_storage_language = Some(file_storage_language.clone());
                 sys.system_language_set.insert(agent_language.clone());
                 sys.system_language_set
                     .insert(neighbourhood_language.clone());
                 sys.system_language_set.insert(perspective_language.clone());
+                sys.system_language_set
+                    .insert(file_storage_language.clone());
             }
 
-            // Register language aliases matching the old JS executor convention
-            {
-                let mut aliases = self.language_aliases.lock().await;
-                aliases.insert("did".to_string(), agent_language);
-                aliases.insert("lang".to_string(), hash.clone());
-                aliases.insert("neighbourhood".to_string(), neighbourhood_language);
-                aliases.insert("perspective".to_string(), perspective_language);
-                info!("Registered language aliases: {:?}", *aliases);
-            }
+            self.register_system_aliases(&SystemLanguageAddresses {
+                language_language: Some(hash.clone()),
+                agent_language: Some(agent_language),
+                neighbourhood_language: Some(neighbourhood_language),
+                perspective_language: Some(perspective_language),
+                file_storage_language: Some(file_storage_language),
+                ..Default::default()
+            })
+            .await;
         }
 
         Ok(())
+    }
+
+    /// Registers the system language aliases of `languages`: the old JS executor's `did`
+    /// (agent), `lang` (language language), `neighbourhood` and `perspective`, and
+    /// [`FILE_STORAGE_ALIAS`] (file storage). An alias is the URL scheme of an expression
+    /// created through it (`file-storage://<address>`), so it holds only URL scheme characters. A
+    /// language the set lacks gets no alias.
+    pub(crate) async fn register_system_aliases(&self, languages: &SystemLanguageAddresses) {
+        let mut aliases = self.language_aliases.lock().await;
+        for (alias, address) in [
+            ("did", &languages.agent_language),
+            ("lang", &languages.language_language),
+            ("neighbourhood", &languages.neighbourhood_language),
+            ("perspective", &languages.perspective_language),
+            (FILE_STORAGE_ALIAS, &languages.file_storage_language),
+        ] {
+            if let Some(address) = address {
+                aliases.insert(alias.to_string(), address.clone());
+            }
+        }
+        info!("Registered language aliases: {:?}", *aliases);
     }
 
     /// Scan previously installed languages from the languages directory and load them into runtimes.
@@ -1208,7 +1249,7 @@ impl LanguageController {
         let controller = Self::global_instance();
 
         // Resolve system aliases ("did", "lang", "neighbourhood",
-        // "perspective") up front. Otherwise the Language we return
+        // "perspective", "file-storage") up front. Otherwise the Language we return
         // carries the alias as its address, and every subsequent
         // execute_on_language call (Language::sync, Language::commit,
         // ...) misses the runtimes map — which is keyed by the real

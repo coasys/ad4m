@@ -27,19 +27,20 @@ lazy_static! {
 
 /// Compatibility name for tests of the build-default embedded seed.
 #[cfg(all(not(target_arch = "wasm32"), test))]
-pub const MAINNET_JSON: &str = match include_str!("../../seeds/default-network.txt").as_bytes()[0] {
+pub const MAINNET_JSON: &str = match include_str!("../../seeds/default-universe.txt").as_bytes()[0]
+{
     b'd' => include_str!("../../seeds/development.json"),
     b's' => include_str!("../../seeds/staging.json"),
     b'p' => include_str!("../../seeds/production.json"),
-    _ => panic!("invalid default network marker"),
+    _ => panic!("invalid default universe marker"),
 };
 
 /// Kept in the binary for the release's post-build seal check. Every seed is embedded, so the
 /// presence of a seed cannot identify which one is the default.
 #[cfg(not(target_arch = "wasm32"))]
 #[used]
-pub static DEFAULT_NETWORK_MARKER: &str = concat!(
-    "ad4m-default-network:",
-    include_str!("../../seeds/default-network.txt"),
+pub static DEFAULT_UNIVERSE_MARKER: &str = concat!(
+    "ad4m-default-universe:",
+    include_str!("../../seeds/default-universe.txt"),
     "\0"
 );

@@ -3,14 +3,14 @@ import type { RuntimeInfo as WireRuntimeInfo } from "../generated/api/RuntimeInf
 import { RuntimeClient } from "./RuntimeClient"
 import type { RuntimeInfo } from "./RuntimeTypes"
 
-describe("RuntimeClient.info network wire contract", () => {
+describe("RuntimeClient.info universe wire contract", () => {
     it("preserves generated runtime metadata without inventing a narrower contract", async () => {
         const wire: WireRuntimeInfo = {
             ad4mExecutorVersion: "test",
             ad4mExecutorCommit: null,
             isInitialized: false,
             isUnlocked: false,
-            network: {
+            universe: {
                 name: "development",
                 seedHash: "sha256:test",
                 holochainBootstrap: "https://bootstrap.test",

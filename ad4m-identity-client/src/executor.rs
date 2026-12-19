@@ -90,7 +90,7 @@ pub struct IdentityStatus {
     /// Set while the store's log holds an event of a later format than this build reads.
     #[serde(default)]
     pub newer_format: Option<NewerFormat>,
-    /// The identity store the executor uses (its config's, else its network seed's) and whether
+    /// The identity store the executor uses (its config's, else its universe seed's) and whether
     /// it trusts a key for it; `None` without a store.
     pub store: Option<StoreInfo>,
 }

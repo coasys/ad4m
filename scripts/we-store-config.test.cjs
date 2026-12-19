@@ -25,8 +25,8 @@ test('an empty URL or key list is refused', () => {
   assert.throws(() => storeConfig(seed, { AD4M_IDENTITY_STORE_KEYS: ' , ' }), /no identity store keys/)
 })
 
-test('a seed without a network is refused', () => {
-  assert.throws(() => storeConfig({ identityStore: { url: 'https://store.example', keys: ['zKey'] } }, {}), /network is undefined/)
+test('a seed without a universe is refused', () => {
+  assert.throws(() => storeConfig({ identityStore: { url: 'https://store.example', keys: ['zKey'] } }, {}), /universe is undefined/)
 })
 
 test('a URL without keys is refused', () => {
