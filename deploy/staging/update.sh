@@ -501,13 +501,17 @@ if start_and_gate; then
   [[ $agent_state == no-agent ]] && note=" (no agent yet)"
   log "deployed $sha$note"
   if [[ -n $deployed ]]; then link previous "$deployed"; fi
-  # Write the pending marker in this same update. A kill during the cleanup
-  # below must still retry; a later quiet check syncs only when the marker
-  # matches. Clear it only after both requested link-servers succeed.
+  # Write the pending marker and the agent record in this same update. A kill
+  # during the cleanup below must still retry; a later quiet check syncs only
+  # when the marker matches. Clear it only after both requested link-servers
+  # succeed. A gate that saw the agent unlocked records it here too: a kill
+  # after a separate write would accept this build but lose the record, and a
+  # later build with no agent would then pass its gate.
+  agent_record=()
+  [[ $agent_state == unlocked ]] && agent_record=(agent unlocked)
   set_status deployed_sha "$sha" subject "$subject" deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     previous_sha "${deployed:-null}" in_flight null last_result "deployed$note" \
-    link_server_pending "$sha"
-  if [[ $agent_state == unlocked ]]; then set_status agent unlocked; fi
+    link_server_pending "$sha" "${agent_record[@]}"
   # Keep what a rollback by hand to $deployed needs: its build and its data.
   prune_snapshots "${deployed:-none}"
   find "$STATE/releases" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' |
