@@ -6,14 +6,19 @@ use std::sync::OnceLock;
 
 static LANGUAGES_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The data folder an executor uses when none is given: `~/.ad4m` for a production build,
-/// `~/.ad4m-staging` for staging, `~/.ad4m-dev` for development, so copies of different networks
-/// on one computer share no data.
+/// The data folder an executor uses when none is given: the folder of the selected network
+/// (`init --network`/`run --network`, else the build's own network).
 pub fn ad4m_data_directory() -> PathBuf {
-    home_dir().unwrap().join(format!(
-        ".ad4m{}",
-        crate::runtime_service::built_for().folder_suffix()
-    ))
+    ad4m_data_directory_for(crate::runtime_service::selected_network())
+}
+
+/// The default data folder of `network`: `~/.ad4m` for production, `~/.ad4m-staging` for
+/// staging, `~/.ad4m-dev` for development, so copies of different networks on one computer
+/// share no data.
+pub fn ad4m_data_directory_for(network: ad4m_ldk::network::Network) -> PathBuf {
+    home_dir()
+        .unwrap()
+        .join(format!(".ad4m{}", network.folder_suffix()))
 }
 
 /// Set the languages directory based on the app data path.
@@ -129,12 +134,30 @@ mod data_directory_tests {
     /// A build keeps to the data folder of its own network, so a hand-built development
     /// executor never opens the production folder.
     #[test]
-    fn the_default_data_folder_is_the_built_networks() {
-        let name = match crate::runtime_service::built_for() {
+    fn the_default_data_folder_is_the_selected_networks() {
+        let name = match crate::runtime_service::selected_network() {
             Network::Production => ".ad4m",
             Network::Staging => ".ad4m-staging",
             Network::Development => ".ad4m-dev",
         };
         assert_eq!(ad4m_data_directory(), home_dir().unwrap().join(name));
+    }
+
+    /// Each network has its own default folder, whichever network the build defaults to.
+    #[test]
+    fn each_selectable_network_has_its_own_data_folder() {
+        let home = home_dir().unwrap();
+        assert_eq!(
+            ad4m_data_directory_for(Network::Production),
+            home.join(".ad4m")
+        );
+        assert_eq!(
+            ad4m_data_directory_for(Network::Staging),
+            home.join(".ad4m-staging")
+        );
+        assert_eq!(
+            ad4m_data_directory_for(Network::Development),
+            home.join(".ad4m-dev")
+        );
     }
 }

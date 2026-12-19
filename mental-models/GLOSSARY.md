@@ -50,7 +50,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Bootstrap languages** (`bootstrap-languages/`, `bootstrap-languages/local/`): The language packages in this repository that bootstrap seeds point at. `bootstrap-languages/local/` holds plain JavaScript system languages that need no Holochain and no central service. Example: "The tests use the bootstrap languages in `bootstrap-languages/local/`." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
-**Bootstrap seed** (`BootstrapSeed`, `mainnet_seed.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
+**Bootstrap seed** (`BootstrapSeed`, `seeds/<network>.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
 **Broadcast** (`PerspectiveInstance::send_broadcast`, `neighbourhood.sendBroadcast`): A signed payload that the link language sends to all agents of a neighbourhood and does not store. Example: "A device sends a `beat` as a broadcast every 20 s." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
@@ -205,6 +205,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Neighbourhood creator** (author of the neighbourhood expression): The agent who signed a neighbourhood expression. The call policy trusts only the links of this agent. Example: "Only the neighbourhood creator can set the call policy." [SFU](agents/executor/services/sfu.md)
 
 **Neighbourhood expression** (`NeighbourhoodExpression`, `DecoratedNeighbourhoodExpression`, `bootstrap-languages/neighbourhood-language/`): The signed `Neighbourhood { link_language, meta }` that the system language with the alias `neighbourhood` stores. Example: "Publishing stores the neighbourhood expression and gives its URL." [Neighbourhood and perspective languages](languages/other-kinds/neighbourhood-and-perspective-languages.md)
+
+**Network** (`networks.json`, `seeds/<network>.json`): One set of public services (`development`, `staging`, `production`) that an executor is selected for; its seed and seed hash identify it. Example: "The dev build runs on the development network." [Networks](agents/executor/networks.md)
 
 **Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. The executor sends each new match to the owner's events and to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
 

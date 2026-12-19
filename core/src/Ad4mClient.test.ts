@@ -219,7 +219,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'expression.interact': 'interaction-result',
 
     // ── Runtime ──
-    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true },
+    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true, network: { name: 'test', seedHash: 'sha256:test-seed' } },
     'runtime.tlsDomain': 'test.domain.com',
     'runtime.quit': true,
     'runtime.openLink': true,
@@ -905,12 +905,14 @@ describe('PerspectiveClient', () => {
         freshClient.on('link-added', jest.fn(), { perspective: 'A' });
         await freshClient.perspective.snapshotByUUID('A');
         const ws = lastOf(MockWebSocket.instances);
-        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
+        // `runtime.info` names the network the persistent tier keys on; it goes
+        // out once per socket open, behind the watch.
+        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'runtime.info', 'perspective.snapshot']);
 
         // Open socket: a listener added in the same tick as the call.
         freshClient.on('link-removed', jest.fn(), { perspective: 'A' });
         await freshClient.perspective.snapshotByUUID('A');
-        expect(ws.rpc.slice(2).map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
+        expect(ws.rpc.slice(3).map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
     });
 
     test('a failed events.watch is sent again, a bounded number of times', async () => {
@@ -1133,7 +1135,7 @@ describe('NeighbourhoodClient', () => {
         freshClient.neighbourhood.subscribeSfuDataChannel(data);
         await freshClient.runtime.sfuStatus();
         const ws = lastOf(MockWebSocket.instances);
-        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'sfu.status']);
+        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'runtime.info', 'sfu.status']);
         expect(ws.rpc[0].params).toEqual({ 'sfu-call-renegotiation-offer': null, 'sfu-data': null, 'sfu-migrate': null });
 
         const room = { neighbourhoodUrl: 'neighbourhood://n', roomName: 'r' };

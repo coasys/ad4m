@@ -1,11 +1,11 @@
 name: Seal the network
 description: >-
-  Gives the checkout of this job the network its build belongs to, before anything is built: a
-  production build compiles in the production seed (the production identity store and
-  `"network": "production"`), staging releases the committed seed sealed as staging,
-  and unpublished PR checks development (matching CircleCI's executor). Fails the job, naming the
-  repository variables, when a production build has no production identity store. See
-  scripts/network-seed.cjs.
+  Gives the checkout its build's default network before building. All three seeds (seeds/*.json)
+  are compiled in; seeds/default-network.txt chooses production for production releases,
+  development for unpublished PR checks (matching CircleCI), and staging for other releases.
+  A production seal fills seeds/production.json with the production identity store keys and
+  refuses missing production repository variables. network-seed.cjs check verifies the binary's
+  default-network marker.
 
 inputs:
   channel:
