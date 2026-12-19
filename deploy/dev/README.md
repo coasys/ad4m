@@ -168,7 +168,7 @@ Do not give it access to staging or production data or credentials.
 8. **Units**, installed and not enabled:
 
    ```bash
-   install -m 0644 -t ~/.config/systemd/user deploy/dev/ad4m-dev.service deploy/dev/ad4m-dev-update.service deploy/dev/ad4m-dev-update.timer && systemctl --user daemon-reload
+   install -d ~/.config/systemd/user && install -m 0644 -t ~/.config/systemd/user deploy/dev/ad4m-dev.service deploy/dev/ad4m-dev-update.service deploy/dev/ad4m-dev-update.timer && systemctl --user daemon-reload
    ```
 
    Expected: no output. `systemctl --user is-enabled ad4m-dev.service ad4m-dev-update.timer`
