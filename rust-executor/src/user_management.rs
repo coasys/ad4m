@@ -145,6 +145,15 @@ pub fn create_local_user(
     // The agent's key, named by its DID
     let did = AgentService::create_managed_agent_key(Some(email))
         .map_err(|e| format!("Failed to create user key: {}", e))?;
+    // A wallet that names keys by email hands out the key of that name if it exists: one that
+    // an account here holds (adopted from the shared database meanwhile) is not a new one.
+    if crate::db_backend::db_backend()
+        .get_user_by_did(&did)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("User already exists".to_string());
+    }
 
     // Save wallet
     AgentService::with_global_instance(|s| {

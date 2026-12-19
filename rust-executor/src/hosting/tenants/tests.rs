@@ -25,6 +25,8 @@ struct FakeEnv {
     fail_end: Mutex<bool>,
     /// The one key name whose `end_device` fails.
     fail_end_key: Mutex<Option<String>>,
+    /// Whether the wallet names keys by email (`owns_new_keys` is false).
+    keys_by_email: Mutex<bool>,
     /// Whether `leave_person` never answers.
     pend_leave: Mutex<bool>,
     made: Mutex<u32>,
@@ -81,6 +83,7 @@ impl FakeEnv {
             fail_leave: Mutex::new(false),
             fail_end: Mutex::new(false),
             fail_end_key: Mutex::new(None),
+            keys_by_email: Mutex::new(false),
             pend_leave: Mutex::new(false),
             made: Mutex::new(0),
             fail_undo: Mutex::new(None),
@@ -255,6 +258,9 @@ impl HostEnv for FakeEnv {
     }
     fn guest_device(&self, guest_did: &str) -> Result<(String, String), String> {
         Ok((format!("guest-{guest_did}"), guest_did.to_string()))
+    }
+    fn owns_new_keys(&self) -> bool {
+        !*self.keys_by_email.lock().unwrap()
     }
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
         if *self.fail_leave.lock().unwrap() {
@@ -2720,6 +2726,61 @@ async fn an_abandon_that_ends_its_attempt_leaves_a_handle_published_after_its_wr
 }
 
 #[tokio::test]
+async fn an_abandon_from_a_read_taken_before_the_move_finished_changes_nothing() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+    let again = join_as(&env, "a", None).await.unwrap();
+    // The sweep read the record while the move still ran, then the join cleared the marker and
+    // let the mark go.
+    let done = row_of(&again.tenant_id).row;
+    assert_eq!(done.moving_to, None);
+    let read = TenantRow {
+        moving_to: Some(again.device_did.clone()),
+        ..done.clone()
+    };
+    env.advance(PENDING_SECS);
+    assert!(!abandon(&env, &read).await.unwrap());
+    assert_eq!(row_of(&again.tenant_id).row, done);
+    assert!(!env
+        .calls()
+        .iter()
+        .any(|c| c.starts_with(&format!("end {}", again.device_did))
+            || *c == format!("move {} {}", again.device_did, first.device_did)));
+}
+
+#[tokio::test]
+async fn an_abandon_and_an_activation_of_one_record_do_not_interleave() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let joined = join_as(&env, "a", None).await.unwrap();
+    let read = row_of(&joined.tenant_id).row;
+
+    // While an abandon holds the tenant's mark, the sweep leaves the record for the next pass.
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    let held = begin_leaving(&joined.tenant_id).unwrap();
+    assert_eq!(sweep_pending(&env).await.unwrap(), SweepReport::default());
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Pending);
+    drop(held);
+
+    // An abandon from a read taken before the activation changes nothing and ends no device.
+    sweep_pending(&env).await.unwrap();
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+    assert!(!abandon(&env, &read).await.unwrap());
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+    assert!(
+        !env.calls()
+            .iter()
+            .any(|c| c.starts_with("undo ") || c.starts_with("end ")),
+        "{:?}",
+        env.calls()
+    );
+}
+
+#[tokio::test]
 async fn a_first_join_whose_account_is_not_made_removes_its_record_and_its_key() {
     fresh();
     open(SignupPolicy::Anyone);
@@ -2798,6 +2859,39 @@ fn a_login_write_that_fails_rolls_back_the_record_written_with_it() {
         .unwrap()
         .is_none());
     assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
+}
+
+#[test]
+fn a_failed_sign_up_on_a_wallet_that_names_keys_by_email_removes_nothing() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    *env.keys_by_email.lock().unwrap() = true;
+    // The wallet handed the sign-up the key of an account that gets its login while the
+    // sign-up fails (adopted from the shared database): the undo leaves that account.
+    let taken = "did:key:email-existing";
+    let failed = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(sign_up_email_tenant(
+            &env,
+            false,
+            |record| {
+                record(taken)?;
+                db_backend()
+                    .add_user_prehashed(taken, Some("taken@example.org"), Some("hash"))
+                    .unwrap();
+                Err("the login did not write".to_string())
+            },
+            |_, _: ()| panic!("nothing is published for a failed sign-up"),
+        ));
+    assert!(failed.is_err());
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("undo ")),
+        "{:?}",
+        env.calls()
+    );
+    assert!(db_backend().get_user_by_did(taken).unwrap().is_some());
 }
 
 #[test]
