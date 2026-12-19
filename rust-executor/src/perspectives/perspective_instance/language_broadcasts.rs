@@ -125,6 +125,9 @@ impl PerspectiveInstance {
                 .retain(|queued| beat_key(queued).as_ref() != Some(&key));
         }
         if queue.pending.len() >= MAX_PENDING_BROADCASTS {
+            log::warn!(
+                "The link-language broadcast queue is full ({MAX_PENDING_BROADCASTS} pending); the broadcast was dropped"
+            );
             return Err(anyhow!(
                 "The link-language broadcast queue is full; the broadcast was dropped"
             ));
