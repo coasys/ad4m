@@ -21990,7 +21990,7 @@ async fn a_rotation_and_a_pending_revoke_refuse_a_log_below_the_vaults_mark() {
         matches!(
             &refused,
             Err(ClientError::RotatedNotRevoked { cause, .. })
-                if cause.contains("the master key was used at")
+                if cause.to_string().contains("the master key was used at")
         ),
         "{refused:?}"
     );
@@ -26335,7 +26335,7 @@ async fn finish_revoke_signs_nothing_once_the_log_moved_on_between_its_reads() {
     )
     .await;
     assert!(
-        matches!(&refused, Err(ClientError::RotatedNotRevoked { cause, .. }) if cause.contains("moved on")),
+        matches!(&refused, Err(ClientError::RotatedNotRevoked { cause, .. }) if cause.to_string().contains("moved on")),
         "{refused:?}"
     );
     assert_eq!(key_end(&a, &did, &d2).await, (None, None));
@@ -26428,7 +26428,7 @@ async fn finish_revoke_signs_nothing_once_the_log_moved_on_before_its_retry() {
     .await;
     assert!(host.rpc().rotated.get(), "the first publish was attempted");
     assert!(
-        matches!(&refused, Err(ClientError::RotatedNotRevoked { cause, .. }) if cause.contains("moved on")),
+        matches!(&refused, Err(ClientError::RotatedNotRevoked { cause, .. }) if cause.to_string().contains("moved on")),
         "{refused:?}"
     );
     assert_eq!(key_end(&a, &did, &d2).await, (None, None));
@@ -26976,7 +26976,7 @@ async fn a_revoke_and_rotate_rotated_past_before_its_revoke_answers_the_rotation
     .await;
     assert!(
         matches!(&refused, Err(ClientError::RotatedNotRevoked { pending, cause })
-            if pending.index == 1 && cause.contains("moved on")),
+            if pending.index == 1 && cause.to_string().contains("moved on")),
         "{refused:?}"
     );
 }
@@ -27010,7 +27010,7 @@ async fn a_restore_rotated_past_before_its_revoke_answers_the_rotation() {
         .await;
     assert!(
         matches!(&refused, Err(ClientError::RotatedNotRevoked { pending, cause })
-            if pending.index == 1 && cause.contains("moved on")),
+            if pending.index == 1 && cause.to_string().contains("moved on")),
         "{refused:?}"
     );
 }
@@ -27710,4 +27710,228 @@ async fn a_rotation_restores_no_key_a_removal_took_while_it_published() {
     // The record claims no kept key for this device either.
     let opened = record::read(&a, &vault, &did).await.unwrap().unwrap();
     assert_eq!(opened.record.devices["d1"].holds_master, HoldsMaster::No);
+}
+
+/// An executor whose `identity.log` fails with `error` while it is set, and starts to fail with
+/// `after_publish` once an `identity.publish` went through.
+struct LogReadFails<'a> {
+    inner: &'a Adapted,
+    error: RefCell<Option<RpcError>>,
+    after_publish: RefCell<Option<RpcError>>,
+}
+
+impl<'a> LogReadFails<'a> {
+    fn new(inner: &'a Adapted) -> Self {
+        LogReadFails {
+            inner,
+            error: RefCell::new(None),
+            after_publish: RefCell::new(None),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for LogReadFails<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "identity.log" {
+            if let Some(error) = self.error.borrow().clone() {
+                return Err(error);
+            }
+        }
+        let answer = self.inner.call(method, params).await;
+        if method == "identity.publish" && answer.is_ok() {
+            if let Some(error) = self.after_publish.borrow_mut().take() {
+                *self.error.borrow_mut() = Some(error);
+            }
+        }
+        answer
+    }
+}
+
+/// A device key that counts its signatures.
+struct CountingDeviceKey {
+    key: SigningKey,
+    signs: Cell<usize>,
+}
+
+impl Signer for CountingDeviceKey {
+    fn key(&self) -> String {
+        Signer::key(&self.key)
+    }
+    fn sign(&self, bytes: &[u8]) -> [u8; 64] {
+        self.signs.set(self.signs.get() + 1);
+        Signer::sign(&self.key, bytes)
+    }
+}
+
+fn later_format() -> RpcError {
+    RpcError {
+        code: 409,
+        message: "newer-format: event 4 of this identity uses coasys/2; install the latest Coasys on this device"
+            .into(),
+    }
+}
+
+/// The executor cannot read the log fresh because the store holds an event of a later format:
+/// every flow that signs ends with `NewerFormat` before it signs or publishes anything. A store
+/// outage on the same read is the store-unavailable error (503), not a later format.
+#[tokio::test]
+async fn a_later_format_ends_every_signing_flow_before_it_signs_and_an_outage_does_not() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 77).await;
+    let d2 = holding_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        &desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    let words = words::from_entropy(&[77; 16]);
+    let flaky = ViaExecutor::new(LogReadFails::new(a.rpc()));
+    let device = CountingDeviceKey {
+        key: SigningKey::from_bytes(&[1; 32]),
+        signs: Cell::new(0),
+    };
+    let publishes = a.fake().publishes.get();
+    let unlocks = vault.unlocks().len();
+
+    for (error, later) in [
+        (later_format(), true),
+        (
+            RpcError {
+                code: 503,
+                message: "the store did not answer".into(),
+            },
+            false,
+        ),
+    ] {
+        *flaky.rpc().error.borrow_mut() = Some(error);
+        let results = [
+            unlink_self(&flaky, &did, &"d1".to_string(), &device)
+                .await
+                .err(),
+            unlink_key(&flaky, &vault, &did, &d2, &SystemClock, &OsRandom)
+                .await
+                .err(),
+            revoke(
+                &flaky,
+                &vault,
+                &did,
+                std::slice::from_ref(&d2),
+                None,
+                &SystemClock,
+                &OsRandom,
+            )
+            .await
+            .err(),
+            revoke_and_rotate(
+                &flaky,
+                &vault,
+                &did,
+                std::slice::from_ref(&d2),
+                None,
+                &words,
+                &SystemClock,
+                &OsRandom,
+            )
+            .await
+            .err(),
+            rotate(&flaky, &vault, &did, &words, &[], &SystemClock, &OsRandom)
+                .await
+                .err(),
+        ];
+        for result in results {
+            match (result, later) {
+                (Some(ClientError::NewerFormat { detail }), true) => {
+                    assert!(detail.contains("coasys/2"), "{detail}");
+                }
+                (Some(ClientError::Rpc(e)), false) => assert_eq!(e.code, 503),
+                (other, _) => panic!("later format: {later}, got {other:?}"),
+            }
+        }
+        assert_eq!(device.signs.get(), 0, "nothing signed");
+        assert_eq!(vault.unlocks().len(), unlocks, "the master key stayed shut");
+        assert_eq!(a.fake().publishes.get(), publishes, "nothing published");
+    }
+}
+
+/// The rotation of a revoke-and-rotate went through, then the executor cannot read the log
+/// because of a later format: no revoke is signed, the pending revoke is returned with the cause
+/// `NewerFormat`, and an upgraded device finishes it without a second rotation.
+#[tokio::test]
+async fn a_later_format_after_the_rotation_leaves_the_revoke_pending_with_its_cause() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let desk = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let desk_vault = MemoryVault::new();
+    let did = create(&a, &vault, 78).await;
+    let d2 = holding_app(
+        &a,
+        &vault,
+        &did,
+        &desk,
+        &desk_vault,
+        entry("Desk", DeviceKind::DesktopApp),
+    )
+    .await;
+    let words = words::from_entropy(&[78; 16]);
+    let flaky = ViaExecutor::new(LogReadFails::new(a.rpc()));
+    *flaky.rpc().after_publish.borrow_mut() = Some(later_format());
+    let publishes = a.fake().publishes.get();
+
+    let failed = revoke_and_rotate(
+        &flaky,
+        &vault,
+        &did,
+        std::slice::from_ref(&d2),
+        None,
+        &words,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await;
+
+    let Err(ClientError::RotatedNotRevoked { pending, cause }) = failed else {
+        panic!("expected RotatedNotRevoked, got {failed:?}");
+    };
+    assert!(
+        matches!(*cause, ClientError::NewerFormat { .. }),
+        "{cause:?}"
+    );
+    assert_eq!(pending.key_ids, vec![d2.clone()]);
+    assert_eq!(a.fake().publishes.get(), publishes + 1, "the rotation only");
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    assert_eq!(
+        chain.state().keys[&d2].revoked,
+        None,
+        "no revoke was signed"
+    );
+
+    *flaky.rpc().error.borrow_mut() = None;
+    let done = finish_revoke(
+        &flaky,
+        &vault,
+        &did,
+        &words,
+        &pending,
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.fake().publishes.get(), publishes + 2, "only the revoke");
+    let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
+    assert_eq!(chain.state().keys[&d2].revoked, Some(done.head.seq));
 }

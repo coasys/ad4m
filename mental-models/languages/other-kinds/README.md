@@ -2,7 +2,7 @@
 
 Besides link languages, ADAM uses **expression languages**. An expression language exports `expressionGet` and usually `expressionCreate`, and stores one kind of signed data. Four have a fixed role in the executor and are reached by alias: the language, agent, neighbourhood and perspective languages. The rest are ordinary languages that apps install by address.
 
-**Why:** The executor needs a few well-known stores: who is this DID, what is this neighbourhood, which code is at this address. It does not hard-code where they live. Each store is a language that the bootstrap seed chooses, so the choice can differ per network.
+**Why:** The executor needs a few well-known stores: who is this DID, what is this neighbourhood, which code is at this address. It does not hard-code where they live. Each store is a language that the bootstrap seed chooses, so the choice can differ per universe.
 
 **Parent:** [Languages](../README.md)
 
@@ -23,7 +23,7 @@ The language language has its own page under [Installing languages](../runtime/i
 | `neighbourhood-language` | neighbourhood | Cloudflare KV | yes, alias `neighbourhood` |
 | `perspective-language` | perspective | none: stores nothing | yes, alias `perspective` |
 | `file-storage` | files | Holochain | also published |
-| `centralized-file-storage` | files | Cloudflare KV | also published |
+| `centralized-file-storage` | files | Cloudflare KV | system language (`file-storage` alias) |
 | `embedding-vector-language` | embedding vectors | none: the address is the deflated, base64 content | also published |
 | `eas` | Ethereum attestations (read-only) | easscan.org HTTP | also published |
 

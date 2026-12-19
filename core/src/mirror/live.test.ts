@@ -576,6 +576,24 @@ describe('the barrier of a write', () => {
     })
 })
 
+describe('a seed change under live queries', () => {
+    beforeEach(() => jest.useFakeTimers())
+    afterEach(() => jest.useRealTimers())
+
+    it('a handle opened while the seed changed waits for the reopened result', async () => {
+        const { client, mirror, calls } = setup()
+        const a = client.liveQuery('p1', model, project)
+        await a.first
+        mirror.seedRevealed('sha256:net-a')
+        mirror.seedRevealed('sha256:net-b')
+        const joined = client.liveQuery('p1', model, project)
+        expect(await joined.first).toEqual(['a'])
+        expect(calls('perspective.subscribe')).toBe(2)
+        joined.dispose()
+        a.dispose()
+    })
+})
+
 describe('a displaced subscription and a reset', () => {
     beforeEach(() => jest.useFakeTimers())
     afterEach(() => jest.useRealTimers())

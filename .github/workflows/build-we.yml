@@ -1,5 +1,5 @@
 # A pull request that moves WE or changes how the Coasys app is built checks Linux, Android and
-# web, unsigned and unpublished, on the development network. macOS is opt-in via build:macos
+# web, unsigned and unpublished, on the development universe. macOS is opt-in via build:macos
 # or workflow_dispatch. Linux reuses CircleCI's executor
 # for the exact PR head when available; release workflows still build their own sealed executors.
 name: Build WE
@@ -16,7 +16,7 @@ on:
       - scripts/we-runner-routing.test.cjs
       - .github/actions/setup-we-runner/**
       - .github/actions/fetch-ci-executor/**
-      - .github/actions/seal-network/**
+      - .github/actions/seal-universe/**
       - scripts/build-we.sh
       - scripts/link-we.cjs
       - scripts/we-build-info.cjs

@@ -1,1 +1,26 @@
-{"network":"development","trustedAgents":[],"knownLinkLanguages":[],"directMessageLanguage":"","agentLanguage":"","perspectiveLanguage":"","neighbourhoodLanguage":"","languageLanguageBundle":""}
+{
+  "network": "development",
+  "trustedAgents": [],
+  "knownLinkLanguages": [],
+  "directMessageLanguage": "",
+  "agentLanguage": "",
+  "perspectiveLanguage": "",
+  "neighbourhoodLanguage": "",
+  "fileStorageLanguage": "",
+  "languageLanguageBundle": "",
+  "identityStore": {
+    "url": "https://store-dev.coasys.app",
+    "keys": [
+      "z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166"
+    ]
+  },
+  "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
+  "holochainRelay": "http://bootstrap.ad4m.dev:4433",
+  "hostingIndex": "https://hosting-dev.coasys.app",
+  "linkServer": "https://link-dev.coasys.app",
+  "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
+  "unytTrustedSigners": [
+    "uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"
+  ],
+  "webApp": "https://dev.coasys.app"
+}

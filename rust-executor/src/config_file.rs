@@ -354,7 +354,7 @@ pub struct ExecutorConfigFile {
 #[serde(rename_all = "camelCase")]
 pub struct IdentityFileSettings {
     /// The identity store's base URL, e.g. `https://store.ad4m.dev`. Unset: the store the
-    /// network's seed names (`identityStore`), else none.
+    /// universe's seed names (`identityStore`), else none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_url: Option<String>,
     /// The store's head keys (Ed25519 multikeys, `z6Mk…`). Unset: the seed's store keys when
