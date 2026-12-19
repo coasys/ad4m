@@ -81,9 +81,10 @@ describe("Hosting index: configure, publish, list, status, withdraw, and the all
             initArgs,
         );
         const client = new Ad4mClient(baseUrl(p[0]), adminCredential);
-        await client.agent.generate("passphrase");
+        // Listed before the first call, so the `after` hook stops it also when that call fails.
         const node = { dataPath, ports: p, process, client };
         nodes.push(node);
+        await client.agent.generate("passphrase");
         return node;
     }
 

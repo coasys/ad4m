@@ -40,28 +40,65 @@ export function identityServicesRef(): string {
     return fs.readFileSync(path.join(__dirname, "..", "scripts", "identity-services-ref"), "utf8").trim();
 }
 
+/** The environment the checkout's own tools run with: no `IDENTITY_SERVICES_TOKEN`, which is for the fetch alone. */
+function toolEnv(): NodeJS.ProcessEnv {
+    const { IDENTITY_SERVICES_TOKEN: _fetchOnly, ...env } = process.env;
+    return env;
+}
+
 /** The checkout of identity-services with its dependencies installed. */
 export function identityServicesCheckout(): string {
     const given = process.env.IDENTITY_SERVICES_DIR;
-    const dir = given ? path.resolve(given) : path.join(TEST_DIR, "identity-services");
-    if (!fs.existsSync(path.join(dir, "package.json"))) {
-        if (given) throw new Error(`IDENTITY_SERVICES_DIR ${given} is not a checkout of identity-services`);
-        const ref = identityServicesRef();
-        if (!/^[0-9a-f]{40}$/.test(ref)) throw new Error("scripts/identity-services-ref does not hold a commit hash");
+    if (given) {
+        const dir = path.resolve(given);
+        if (!fs.existsSync(path.join(dir, "package.json"))) {
+            throw new Error(`IDENTITY_SERVICES_DIR ${given} is not a checkout of identity-services`);
+        }
+        return installed(dir);
+    }
+    const dir = path.join(TEST_DIR, "identity-services");
+    const ref = identityServicesRef();
+    if (!/^[0-9a-f]{40}$/.test(ref)) throw new Error("scripts/identity-services-ref does not hold a commit hash");
+    // The default checkout is of the pinned commit, or it is made again: a changed pin never
+    // tests the commit before it.
+    if (checkedOut(dir) !== ref) {
+        fs.rmSync(dir, { recursive: true, force: true });
         fs.mkdirSync(dir, { recursive: true });
+        // The token goes to git in its environment, never in its arguments: an error of
+        // `execFileSync` quotes the arguments.
         const token = process.env.IDENTITY_SERVICES_TOKEN;
-        const auth = token
-            ? ["-c", `http.extraHeader=Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`]
-            : [];
-        const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...auth, ...args], { stdio: "inherit" });
+        const env = token
+            ? {
+                  ...process.env,
+                  GIT_CONFIG_COUNT: "1",
+                  GIT_CONFIG_KEY_0: "http.extraHeader",
+                  GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+              }
+            : process.env;
+        const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { stdio: "inherit", env });
         git("init", "--quiet");
         git("fetch", "--quiet", "--depth", "1", "https://github.com/coasys/identity-services.git", ref);
         git("checkout", "--quiet", "FETCH_HEAD");
     }
+    return installed(dir);
+}
+
+/** The commit checked out in `dir`, or `null` when it is no git checkout. */
+function checkedOut(dir: string): string | null {
+    if (!fs.existsSync(path.join(dir, ".git"))) return null;
+    try {
+        return execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    } catch {
+        return null;
+    }
+}
+
+/** `dir` with its dependencies installed. */
+function installed(dir: string): string {
     if (!fs.existsSync(path.join(dir, "node_modules", ".bin", "wrangler"))) {
         // `--ignore-workspace`: the default checkout sits inside this repository's pnpm workspace,
         // and identity-services is a project of its own.
-        execFileSync("pnpm", ["install", "--frozen-lockfile", "--ignore-workspace"], { cwd: dir, stdio: "inherit" });
+        execFileSync("pnpm", ["install", "--frozen-lockfile", "--ignore-workspace"], { cwd: dir, stdio: "inherit", env: toolEnv() });
     }
     return dir;
 }
@@ -93,7 +130,13 @@ export class HostingIndex {
 
     static async start(options: HostingIndexOptions): Promise<HostingIndex> {
         const index = new HostingIndex(options);
-        await index.run();
+        try {
+            await index.run();
+        } catch (error) {
+            // A start that fails stops what it started: the caller never gets the index to stop.
+            await index.stop();
+            throw error;
+        }
         return index;
     }
 
@@ -156,7 +199,7 @@ export default { fetch: app.fetch };
         // Polling file watchers: wrangler watches its config and entry, and a machine whose users
         // already hold the inotify instances (`fs.inotify.max_user_instances`) would refuse it.
         const env = {
-            ...process.env,
+            ...toolEnv(),
             CI: "1",
             WRANGLER_SEND_METRICS: "false",
             NO_COLOR: "1",
