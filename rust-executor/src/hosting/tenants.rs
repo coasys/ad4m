@@ -587,14 +587,14 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
             ..row.clone()
         };
         db_backend()
-            .abandon_tenant(&row.id, Some(&back), release)
+            .abandon_tenant(row, Some(&back), release)
             .map_err(db_err)?;
     } else {
         env.undo_first_join(&row.id, device)
             .await
             .map_err(HostRefusal::internal)?;
         db_backend()
-            .abandon_tenant(&row.id, None, release)
+            .abandon_tenant(row, None, release)
             .map_err(db_err)?;
     }
     handles()

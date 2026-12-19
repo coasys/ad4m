@@ -490,7 +490,7 @@ macro_rules! ad4m_db_methods {
             fn remove_tenant_row(&self, id: &str) -> Ad4mDbResult<bool>;
             fn abandon_tenant(
                 &self,
-                id: &str,
+                attempt: &TenantRow,
                 back: Option<&TenantRow>,
                 release: Option<&str>
             ) -> Ad4mDbResult<bool>;
