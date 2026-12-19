@@ -1407,26 +1407,10 @@ async fn at_most_two_prepare_reads_run_at_once() {
         }));
     }
     let cap = read_slot_count();
-    let mut last = usize::MAX;
-    let mut stable = 0u32;
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
-        let cur = probe::current();
-        if cur == last && cur > 0 {
-            stable += 1;
-            if stable >= 20 {
-                break;
-            }
-        } else {
-            stable = 0;
-            last = cur;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
+    assert!(
+        wait_until(|| probe::current() == cap, Duration::from_secs(8)).await,
+        "the read slots did not fill: current {} peak {} entered {} cap {cap}",
         probe::current(),
-        cap,
-        "peak {} entered {} cap {cap}",
         probe::peak(),
         probe::entered()
     );
@@ -1442,6 +1426,11 @@ async fn at_most_two_prepare_reads_run_at_once() {
             .expect("tick ends")
             .expect("tick task");
     }
+    assert!(
+        probe::peak() <= cap,
+        "peak {} passed the read cap {cap} after the ticks ended",
+        probe::peak()
+    );
 }
 
 /// Aborting a tick cancels the read it is inside. The slot stays taken until
