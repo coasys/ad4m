@@ -240,8 +240,11 @@ jobs:
       image: *ci-image
     # One environment per universe, the universe of this branch; each holds that
     # universe's own AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE (the key of an
-    # agent in the universe's trustedAgents in universes.json). Their deployment
-    # branches are dev, staging and main.
+    # agent in the universe's trustedAgents in universes.json). Each environment
+    # allows only its own branch: development only dev, staging only staging,
+    # production only main. The universe comes from this workflow file, which a
+    # push controls, so the environment's branch rule is what keeps a push to
+    # dev from signing with the production key.
     environment: bootstrap-publish-${{ needs.languages.outputs.universe }}
     outputs:
       changed: ${{ steps.diff.outputs.changed }}

@@ -66,13 +66,49 @@ test('a body without a string key and value, or a key with other characters, is 
   assert.equal((await call(env, 'GET', '/object/%E0%A4%A')).status, 400);
 });
 
-test('the fallback gateway is followed only to an https url', async (t) => {
+test('the fallback gateway is followed only to https on its own host or R2', async (t) => {
   const old = 'https://old-gateway.example';
+  const answers = {
+    QmA: 'http://169.254.169.254/latest',
+    QmB: 'https://elsewhere.example/QmB',
+    QmC: 'https://abc.r2.cloudflarestorage.com/bucket/QmC?X-Amz-Signature=s',
+  };
   t.mock.method(globalThis, 'fetch', async (input) => {
-    if (String(input) === `${old}/?key=QmA`) return Response.json({ url: 'http://169.254.169.254/latest' });
-    throw new Error(`fetched ${input}`);
+    const href = String(input);
+    const key = new URL(href).searchParams.get('key');
+    if (href.startsWith(`${old}/?key=`)) return Response.json({ url: answers[key] });
+    if (href === answers.QmC) return new Response('from R2');
+    throw new Error(`fetched ${href}`);
   });
-  assert.equal((await call({ STORE: bucket(), FALLBACK_GATEWAY: old }, 'GET', '/object/QmA')).status, 404);
+  const env = { STORE: bucket(), FALLBACK_GATEWAY: old };
+  assert.equal((await call(env, 'GET', '/object/QmA')).status, 404);
+  assert.equal((await call(env, 'GET', '/object/QmB')).status, 404);
+  assert.equal(await (await call(env, 'GET', '/object/QmC')).text(), 'from R2');
+});
+
+test('only the replace token replaces an existing key', async () => {
+  const env = { STORE: bucket(), REPLACE_TOKEN: 'secret' };
+  const post = (value, authorization) =>
+    gateway.fetch(
+      new Request(`${origin}/`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(authorization ? { authorization } : {}) },
+        body: JSON.stringify({ key: 'QmA', value }),
+      }),
+      env,
+    );
+  assert.equal((await post('squatted')).status, 200);
+  assert.equal((await post('other', 'Bearer wrong')).status, 400);
+  assert.equal((await post('repaired', 'Bearer secret')).status, 200);
+  assert.equal(await (await call(env, 'GET', '/object/QmA')).text(), 'repaired');
+  // Without a configured token, no header replaces a key.
+  const open = { STORE: bucket() };
+  await call(open, 'POST', '/', { key: 'QmA', value: 'first' });
+  const replaced = await gateway.fetch(
+    new Request(`${origin}/`, { method: 'POST', headers: { authorization: 'Bearer ' }, body: JSON.stringify({ key: 'QmA', value: 'x' }) }),
+    open,
+  );
+  assert.equal(replaced.status, 400);
 });
 
 test('a key only the fallback gateway holds is read from it once, then served from this bucket', async (t) => {
