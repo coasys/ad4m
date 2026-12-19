@@ -22,7 +22,7 @@ use ad4m_identity_client::{
 use ad4m_identity_core::link::{match_code, may_keep_master};
 use ad4m_identity_core::record::{claims_master, DeviceEntry, DeviceKind, HoldsMaster};
 use ad4m_identity_core::{did_of, Event, KelChain};
-use ad4m_identity_steps::rpc_sentence;
+use ad4m_identity_steps::{rpc_sentence, NEWER_FORMAT};
 use ad4m_ldk::identity::DeviceRequestBody;
 use futures_executor::block_on;
 
@@ -270,6 +270,9 @@ pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
                 }
             }
         }
+        ClientError::NewerFormat { .. } => PhoneKeyError::Refused {
+            reason: NEWER_FORMAT.into(),
+        },
         ClientError::OfferEnded(reason) => ended(reason),
         ClientError::NotAKeeper(key) => PhoneKeyError::NotAKeeper { key },
         ClientError::NeedsWords => PhoneKeyError::NeedsWords,
@@ -341,7 +344,7 @@ pub(crate) fn vault_error(e: VaultError) -> PhoneKeyError {
 }
 
 pub(crate) fn rpc(e: RpcError) -> PhoneKeyError {
-    phone_error(ClientError::Rpc(e))
+    phone_error(e.into())
 }
 
 /// "ABCD EFGH": the last eight characters of a signing key, as the desktop shows them.
@@ -1017,6 +1020,18 @@ mod tests {
                 reason,
                 "Another change to your identity finished first. Nothing was sent. Try again."
             ),
+            other => panic!("a refusal, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_later_format_is_told_as_an_upgrade_not_as_a_store_text() {
+        let from_executor = ClientError::from(RpcError {
+            code: 409,
+            message: "newer-format: event 3 of this identity uses coasys/2".into(),
+        });
+        match phone_error(from_executor) {
+            PhoneKeyError::Refused { reason } => assert_eq!(reason, NEWER_FORMAT),
             other => panic!("a refusal, not {other:?}"),
         }
     }

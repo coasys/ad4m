@@ -123,11 +123,11 @@ holds — whatever name resolves to that file is skipped instead), or an
 final component is refused, never normalized).
 `--operator` is checked and the seed is read before the wipe — unusable
 inputs leave the old state untouched — and a supplied
-`--network-bootstrap-seed` is staged at the wiped folder's
+`--bootstrap-seed` is staged at the wiped folder's
 `mainnet_seed.seed`, so `init` uses the captured bytes even when the
 seed's own path was inside the folder and is gone. The `ad4m` CLI's own login
 state goes with the wipe — the tokens stored for the port recorded in that
-folder's `executor-port` (every loopback host). A missing `sessions.json` is filled from `tokens.json`, those loopback entries are removed from the new file, and `tokens.json` is left as it was. An existing `sessions.json` is not filled from `tokens.json`. The wipe also removes the legacy capability-token
+folder's `executor-port` (every loopback host). A missing `sessions.json` is filled from `tokens.json`, those loopback entries are removed from the new file, and `tokens.json` is left as it was — except its seed-less `url|app` tokens, which belong to no universe and are never carried. An existing `sessions.json` is not filled from `tokens.json`. The wipe also removes the legacy capability-token
 file, and the saved Unyt host session and provision caches (an
 `AD4M_HOSTING_SESSION` override included). A folder with no `executor-port`
 file does not clear a port's tokens. Cleanup runs once the wipe completes,
@@ -355,11 +355,11 @@ limit and fee agreements and its global definition, which creates the HF unit.
 For development and testing:
 
 ```bash
-# Generate bootstrap seed
-ad4m dev generate-bootstrap <agent-path> <passphrase> <seed-proto>
+# Publish a universe's bootstrap languages (see Universes)
+ad4m-executor dev --universe <universe> generate-bootstrap <agent-path> <passphrase> <seed-proto>
 
 # Test expression language
-ad4m dev publish-and-test-expression-language <language-path> <data>
+ad4m-executor dev publish-and-test-expression-language <language-path> <data>
 ```
 
 For a complete list of commands and their options:

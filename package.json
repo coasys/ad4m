@@ -6,7 +6,6 @@
     "ui",
     "connect-lib",
     "identity-wasm",
-    "test-runner",
     "bootstrap-languages/*",
     "tests/js",
     "rust-executor",
@@ -79,6 +78,6 @@
       "pako": "2.1.0"
     }
   },
-  "version": "0.13.1-staging.30",
+  "version": "0.13.1-staging.31",
   "packageManager": "pnpm@9.15.0"
 }

@@ -273,7 +273,7 @@ impl World {
         init.current_dir(&js)
             .args(["init", "--data-path"])
             .arg(&data)
-            .arg("--network-bootstrap-seed")
+            .arg("--bootstrap-seed")
             .arg(&self.seed);
         if let Some(did) = operator {
             init.args(["--operator", did]);

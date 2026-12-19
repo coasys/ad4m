@@ -311,8 +311,9 @@ chromium_package() {
 # Fails unless we-web resolves @coasys/<name> to the packed tarball.
 check_override() {
     local resolved
-    # Not require.resolve: connect's exports do not list ./package.json.
-    resolved="$(realpath "$WE_DIR/apps/we-web/node_modules/@coasys/$1")" ||
+    # Not require.resolve: connect's exports do not list ./package.json. -e: without it realpath
+    # succeeds on a path whose last part is missing.
+    resolved="$(realpath -e "$WE_DIR/apps/we-web/node_modules/@coasys/$1")" ||
         die "we-web has no @coasys/$1"
     case "$resolved" in
         */node_modules/.pnpm/@coasys+$1@file+*) ;;

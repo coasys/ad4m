@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The identity store a phone build speaks to before it has joined one, for scripts/build-we.sh.
-// The executor of a release compiles in rust-executor/src/mainnet_seed.json, so the Android app of
-// that release takes its `identityStore` too, and the network of that seed (scripts/network-seed.cjs).
+// The executor of a release compiles in seeds/default-universe.txt's seed, so the Android app of
+// that release takes its `identityStore` too, and the universe of that seed (scripts/universe-seed.cjs).
 // AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS (comma-separated), when set, override the
 // store of a development or staging build for local work; a URL without keys is refused, so the seed's keys never
 // pair with another store. A production build refuses them, as the production executor does, so no
@@ -9,18 +9,22 @@
 // every signed identity operation, so neither may be empty.
 //
 //   node scripts/we-store-config.cjs            prints the URL, then the comma-separated keys
-//   node scripts/we-store-config.cjs --network  prints the network of the seed: development, staging or production
+//   node scripts/we-store-config.cjs --universe  prints the universe of the seed: development, staging or production
 
 const fs = require('node:fs')
 const path = require('node:path')
 
-const { networkOf } = require('./network-seed.cjs')
+const { universeOf } = require('./universe-seed.cjs')
 
-const SEED = path.join(__dirname, '..', 'rust-executor', 'src', 'mainnet_seed.json')
+const SEEDS = path.join(__dirname, '..', 'seeds')
+const SEED = path.join(
+  SEEDS,
+  `${fs.readFileSync(path.join(SEEDS, 'default-universe.txt'), 'utf8').trim()}.json`,
+)
 
 /** `{ url, keys }` as the apps take them: `keys` is one comma-separated string. */
 function storeConfig(seed, env) {
-  if (networkOf(seed) === 'production' && (env.AD4M_IDENTITY_STORE_URL || env.AD4M_IDENTITY_STORE_KEYS)) {
+  if (universeOf(seed) === 'production' && (env.AD4M_IDENTITY_STORE_URL || env.AD4M_IDENTITY_STORE_KEYS)) {
     throw new Error(
       'the seed is a production seed, which takes its identity store from the seed only: unset AD4M_IDENTITY_STORE_URL and AD4M_IDENTITY_STORE_KEYS',
     )
@@ -45,8 +49,8 @@ module.exports = { SEED, storeConfig }
 if (require.main === module) {
   try {
     const seed = JSON.parse(fs.readFileSync(SEED, 'utf8'))
-    if (process.argv.includes('--network')) {
-      console.log(networkOf(seed))
+    if (process.argv.includes('--universe')) {
+      console.log(universeOf(seed))
     } else {
       const { url, keys } = storeConfig(seed, process.env)
       console.log(`${url}\n${keys}`)
