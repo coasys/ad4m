@@ -1732,6 +1732,29 @@ impl TableCacheGrant {
     fn allowance(&self) -> u32 {
         SPARQL_STORE_MAX_OPEN_FILES.saturating_add(u32::try_from(self.extra).unwrap_or(0))
     }
+
+    /// Raise this grant toward `derived`, as a claim would if this grant's own extra were
+    /// back in the pool. Returns whether the extra grew.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn widen(&mut self, derived: u32, soft_limit: Option<u64>) -> bool {
+        loop {
+            let held = self.pool.extras.load(Ordering::Acquire);
+            let others = held.saturating_sub(self.extra);
+            let (_, extra) = table_cache_allowance(derived, soft_limit, others);
+            if extra <= self.extra {
+                return false;
+            }
+            if self
+                .pool
+                .extras
+                .compare_exchange(held, others + extra, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.extra = extra;
+                return true;
+            }
+        }
+    }
 }
 
 impl Drop for TableCacheGrant {
@@ -1788,18 +1811,12 @@ impl HeldStore<Store> {
     ) -> Result<u32, Error> {
         let derived = table_cache_files(sst_file_count(store_dir)?);
         let mut grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
-        if derived <= grant.allowance() {
+        // Widen the grant first: RocksDB resizes the cache before it writes the OPTIONS
+        // file, so a failed write can leave the wider cache in force. Keeping the wider
+        // grant then counts at most the extra a successful call would hold.
+        if !grant.widen(derived, soft_limit) {
             return Ok(grant.allowance());
         }
-        // The new claim counts the old grant as held until the swap returns it.
-        let wider = grant.pool.claim(derived, soft_limit);
-        if wider.allowance() <= grant.allowance() {
-            return Ok(grant.allowance());
-        }
-        // Swap first: RocksDB resizes the cache before it writes the OPTIONS file, so a
-        // failed write can leave the wider cache in force. Keeping the wider grant then
-        // counts at most the extra a successful call would hold.
-        *grant = wider;
         self.store.set_max_open_files(grant.allowance())?;
         Ok(grant.allowance())
     }
@@ -10928,6 +10945,31 @@ mod table_cache_files_tests {
             SPARQL_STORE_TABLE_CACHE_CEILING,
             "after the drop the full share is back"
         );
+    }
+
+    /// A grant that already holds an extra widens against the pool with its own extra
+    /// counted as free, as an open would: a pool of exactly one ceiling funds the full
+    /// ceiling for a store that holds part of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grant_widens_with_its_own_extra_counted_as_free() {
+        let ceiling_extra =
+            u64::from(SPARQL_STORE_TABLE_CACHE_CEILING - SPARQL_STORE_MAX_OPEN_FILES);
+        let limit = Some(super::TABLE_CACHE_NON_STORE_RESERVE + ceiling_extra);
+        assert_eq!(table_cache_extra_pool(limit), ceiling_extra);
+        let pool = TableCachePool::new();
+        let mut grant = pool.claim(1000, limit);
+        assert_eq!(grant.allowance(), 1000);
+
+        assert!(grant.widen(SPARQL_STORE_TABLE_CACHE_CEILING, limit));
+        assert_eq!(grant.allowance(), SPARQL_STORE_TABLE_CACHE_CEILING);
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            ceiling_extra
+        );
+        assert!(!grant.widen(SPARQL_STORE_TABLE_CACHE_CEILING, limit));
+        drop(grant);
+        assert_eq!(pool.extras.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
     /// A store opened at the floor, whose directory then holds more SST files than the
