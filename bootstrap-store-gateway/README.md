@@ -15,22 +15,28 @@ A key is 1 to 256 characters of `A-Z a-z 0-9 . _ -`; a value is at most 25 MiB. 
 | Universe | Gateway | Worker and bucket |
 | --- | --- | --- |
 | development | `https://bootstrap-dev.coasys.app` | `bootstrap-store-development` |
-| staging | `https://bootstrap-store-gateway.perspect3vism.workers.dev` | the earlier gateway, not this worker |
+| staging | `https://bootstrap-staging.coasys.app` | `bootstrap-store-staging` |
 | production | `https://bootstrap.coasys.app` | `bootstrap-store-production` |
 | local | `http://127.0.0.1:8787` | `npx wrangler dev` in this folder |
 
+### Staging reads through to the earlier gateway
+
+Staging spaces made before this worker stored their languages and neighbourhoods in the earlier gateway, `https://bootstrap-store-gateway.perspect3vism.workers.dev`. The staging worker sets `FALLBACK_GATEWAY` to it: `GET /object/<key>` for a key the bucket does not hold reads the key from the earlier gateway, stores it in the bucket, and answers it. Those spaces still open. Executors of earlier releases keep the earlier gateway until they update, so that gateway stays up. When the staging bucket holds every key that staging needs, remove `FALLBACK_GATEWAY`.
+
 ## Deploy (a human with the Cloudflare account)
+
+Do these steps once per universe. `<universe>` is `development`, `staging` or `production`.
 
 ```bash
 cd bootstrap-store-gateway
 npx wrangler login
-npx wrangler r2 bucket create bootstrap-store-development
-npx wrangler deploy --env development      # also adds the custom domain bootstrap-dev.coasys.app
+npx wrangler r2 bucket create bootstrap-store-<universe>
+npx wrangler deploy --env <universe>     # also adds the custom domain in wrangler.toml
 ```
 
-For production, use `bootstrap-store-production` and `--env production` (`bootstrap.coasys.app`).
+The custom domain needs the `coasys.app` zone in the same Cloudflare account. Wrangler makes its DNS record and certificate.
 
-Check:
+Check (replace `G` with the universe's gateway):
 
 ```bash
 G=https://bootstrap-dev.coasys.app
@@ -38,6 +44,14 @@ curl -s -X POST $G/ -H 'content-type: application/json' -d '{"key":"probe-1","va
 curl -s "$G/?key=probe-1"                                     # {"url":".../object/probe-1"}
 curl -s "$G/object/probe-1"                                   # hello
 ```
+
+For staging, also read a key that only the earlier gateway holds, such as `meta-<agentLanguage>` of a seed from an earlier staging release:
+
+```bash
+curl -s "https://bootstrap-staging.coasys.app/object/meta-<hash>"   # the same text as the earlier gateway gives
+```
+
+Then push the merge to the universe's branch (`dev`, `staging`, `main`): the bootstrap seed workflow builds that universe's languages with its gateway, publishes them to it, and commits `seeds/<universe>.json`.
 
 ## Test
 

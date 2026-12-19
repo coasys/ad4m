@@ -588,6 +588,10 @@ impl RuntimeService {
 mod tests {
     use super::*;
 
+    /// Held by each test that replaces `RUNTIME_INSTANCE` or `GLOBAL_AD4M_CONFIG`, so tests
+    /// that read them do not see another test's values.
+    static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_seed_file_that_fails_to_load_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -685,6 +689,7 @@ mod tests {
     /// name, password, query or fragment of a configured or seeded URL.
     #[test]
     fn anonymous_runtime_info_carries_no_url_credentials() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let mark = |base: &str, n: &str| {
             format!("https://user{n}:SECRETPW{n}@{base}/p?token=SECRETQ{n}#SECRETF{n}")
         };
@@ -787,6 +792,7 @@ mod tests {
     /// `hcUseBootstrap` off, an override that differs from the seed is not reported.
     #[test]
     fn effective_bootstrap_follows_the_flag() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let seed: BootstrapSeed = serde_json::from_str(embedded_seed(selected_universe())).unwrap();
         let other = "https://bootstrap.override.example";
         assert_ne!(seed.holochain_bootstrap, other);

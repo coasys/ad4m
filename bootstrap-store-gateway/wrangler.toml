@@ -1,7 +1,7 @@
 # The bootstrap store gateway of each universe: a Cloudflare Worker over the universe's own R2 bucket.
 # `npx wrangler dev` serves the local universe's gateway on 127.0.0.1:8787 (universes.json, local).
-# `npx wrangler deploy --env development|production` deploys a deployed universe's gateway.
-# Staging still uses bootstrap-store-gateway.perspect3vism.workers.dev.
+# `npx wrangler deploy --env development|staging|production` deploys a deployed universe's gateway.
+# Staging reads a key its bucket lacks from the earlier staging gateway (FALLBACK_GATEWAY), so spaces made before the move still open.
 name = "bootstrap-store-local"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
@@ -14,6 +14,12 @@ bucket_name = "bootstrap-store-local"
 name = "bootstrap-store-development"
 routes = [{ pattern = "bootstrap-dev.coasys.app", custom_domain = true }]
 r2_buckets = [{ binding = "STORE", bucket_name = "bootstrap-store-development" }]
+
+[env.staging]
+name = "bootstrap-store-staging"
+routes = [{ pattern = "bootstrap-staging.coasys.app", custom_domain = true }]
+r2_buckets = [{ binding = "STORE", bucket_name = "bootstrap-store-staging" }]
+vars = { FALLBACK_GATEWAY = "https://bootstrap-store-gateway.perspect3vism.workers.dev" }
 
 [env.production]
 name = "bootstrap-store-production"

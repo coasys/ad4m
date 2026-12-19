@@ -64,6 +64,37 @@ test('a body without a string key and value, or a key with other characters, is 
   assert.equal((await call(env, 'GET', '/?key=a/b')).status, 400);
 });
 
+test('a key only the fallback gateway holds is read from it once, then served from this bucket', async (t) => {
+  const old = 'https://old-gateway.example';
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const href = String(input);
+    asked.push(href);
+    if (href === `${old}/?key=meta-QmOld`) return Response.json({ url: `${old}/signed/meta-QmOld` });
+    if (href === `${old}/signed/meta-QmOld`) return new Response('{"old":true}');
+    if (href === `${old}/?key=QmNone`) return Response.json({ url: `${old}/signed/QmNone` });
+    return new Response('missing', { status: 404 });
+  });
+  const env = { STORE: bucket(), FALLBACK_GATEWAY: `${old}/` };
+
+  const first = await call(env, 'GET', '/object/meta-QmOld');
+  assert.equal(first.status, 200);
+  assert.equal(await first.text(), '{"old":true}');
+  const again = await call(env, 'GET', '/object/meta-QmOld');
+  assert.equal(await again.text(), '{"old":true}');
+  assert.equal(asked.filter((href) => href.includes('meta-QmOld')).length, 2, 'the second read comes from this bucket');
+
+  assert.equal((await call(env, 'GET', '/object/QmNone')).status, 404);
+  // A key the fallback holds is now in this bucket, so it is not stored twice.
+  assert.equal((await call(env, 'POST', '/', { key: 'meta-QmOld', value: 'x' })).status, 400);
+});
+
+test('without a fallback gateway, a missing key asks no other gateway', async (t) => {
+  const fetched = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 500 }));
+  assert.equal((await call({ STORE: bucket() }, 'GET', '/object/QmNone')).status, 404);
+  assert.equal(fetched.mock.callCount(), 0);
+});
+
 test('a browser preflight is allowed from any origin', async () => {
   const answer = await call({ STORE: bucket() }, 'OPTIONS', '/');
   assert.equal(answer.status, 204);

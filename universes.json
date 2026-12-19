@@ -37,7 +37,7 @@
       "holochainRelay": "http://bootstrap.ad4m.dev:4433",
       "hostingIndex": "https://hosting.ad4m.dev",
       "linkServer": "https://link.ad4m.dev",
-      "bootstrapStoreGateway": "https://bootstrap-store-gateway.perspect3vism.workers.dev",
+      "bootstrapStoreGateway": "https://bootstrap-staging.coasys.app",
       "unytTrustedSigners": ["uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"],
       "webApp": "https://staging.coasys.app"
     },
