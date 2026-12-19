@@ -2482,6 +2482,10 @@ jobs:
           name: build-we.sh helper tests
           command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
       - run:
+          # The bootstrap store gateway answers as the bootstrap languages call it. No network.
+          name: bootstrap-store-gateway test
+          command: node --test bootstrap-store-gateway/src/index.test.mjs
+      - run:
           # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
           name: find-packaged-executor.sh test
           command: bash scripts/find-packaged-executor.test.sh

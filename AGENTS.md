@@ -22,6 +22,7 @@ before you work there.
 | `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
 | `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
 | `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
+| `bootstrap-store-gateway/` | `bootstrap-store-gateway/README.md` (each universe's store of language bundles: a Cloudflare Worker over R2) |
 | `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
 | `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
 | `ui/` | Launcher UI (Tauri) |
