@@ -165,6 +165,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("ai_defaults", KeyClass::Restart),
     ("ai_models", KeyClass::Restart),
     ("auto_permit_cap_requests", KeyClass::Restart),
+    ("hosting_index", KeyClass::Restart),
     ("local_ai_autostart", KeyClass::Restart),
     ("log_config", KeyClass::Restart),
     ("mcp_enabled", KeyClass::Restart),
@@ -595,6 +596,7 @@ mod tests {
             ai_endpoints: Some(Vec::new()),
             ai_models: Some(Vec::new()),
             ai_defaults: Some(Default::default()),
+            hosting_index: Some(Default::default()),
             local_ai_dir: Some("a".into()),
             local_ai_autostart: Some(true),
             local_ai_device: Some(crate::ai_service::local::hardware::Backend::Cpu),
@@ -1019,6 +1021,40 @@ mod tests {
             class: KeyClass::Restart,
             validator: None,
         });
+    }
+
+    /// `hosting_index` with the validator `lib_native` registers: a URL the next start would
+    /// refuse is refused now, and the file keeps its value.
+    #[tokio::test]
+    async fn a_hosting_index_url_the_next_start_refuses_is_refused_now() {
+        register_config_key(ConfigKeySpec {
+            key: "hosting_index",
+            class: KeyClass::Restart,
+            validator: Some(Arc::new(|value| {
+                Box::pin(async move { crate::api::index_ws::check_config_value(value) })
+            })),
+        });
+        let (_dir, path) = config_file("{}");
+        let result = set_config(
+            &started(Some(&path), &[]),
+            true,
+            set(json!({ "hosting_index": { "url": "http://index.example.org/v1/index", "enabled": true } })),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        register_config_key(ConfigKeySpec {
+            key: "hosting_index",
+            class: KeyClass::Restart,
+            validator: None,
+        });
+        assert_eq!(result.refused.len(), 1, "{result:?}");
+        assert_eq!(result.refused[0].reason, RefusalReason::Invalid);
+        assert!(result.refused[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("https")));
+        assert!(!read_values(&path).unwrap().contains_key("hosting_index"));
     }
 
     /// The limit: a validator that does not answer in time refuses its key.

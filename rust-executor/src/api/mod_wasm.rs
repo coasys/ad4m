@@ -37,6 +37,7 @@ no_handlers!(
     expressions_ws,
     host_ws,
     hosting_ws,
+    index_ws,
     identity_ws,
     key_login_ws,
     languages_ws,

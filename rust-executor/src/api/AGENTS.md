@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-276 methods: Cap 91, CapAnyPointer 3, Executor 43, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+280 methods: Cap 91, CapAnyPointer 3, Executor 43, Open 12, Operator 56, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -336,6 +336,10 @@ the guard checked:
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `identity.unwrapRecordKey` | `Operator`, local only |
+| `index.configure` | `Operator` |
+| `index.publish` | `Operator` |
+| `index.status` | `Operator` |
+| `index.withdraw` | `Operator` |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
 | `language.applyTemplateLocal` | `Cap(language:CREATE)` |

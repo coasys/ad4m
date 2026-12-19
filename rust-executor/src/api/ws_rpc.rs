@@ -84,7 +84,7 @@ pub async fn ws_rpc(
     let peer = connect.as_ref().map(|info| info.0 .0.ip());
     let remote = match connect {
         Some(axum::extract::Extension(axum::extract::ConnectInfo(peer))) => {
-            client_ip(peer, &headers, &trusted_proxies_from_env())
+            resolved_client_ip(peer, &headers)
         }
         // No socket peer: a forwarding header has nothing to be checked against.
         None => "-".to_string(),
@@ -97,6 +97,15 @@ pub async fn ws_rpc(
             ws.on_upgrade(move |socket| close_refused(socket, code, e.to_string()))
         }
     }
+}
+
+/// The client behind `peer`, as `client_ip` resolves it with the trusted proxies of
+/// `AD4M_TRUSTED_PROXIES`: what `host.join` budgets by on the socket and on `POST /api/v1/rpc`.
+pub(crate) fn resolved_client_ip(
+    peer: std::net::SocketAddr,
+    headers: &axum::http::HeaderMap,
+) -> String {
+    client_ip(peer, headers, &trusted_proxies_from_env())
 }
 
 /// Address for the `ip` field of a socket's open and close lines.
