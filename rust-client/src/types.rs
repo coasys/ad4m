@@ -140,6 +140,35 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// Public universe descriptor (name, seedHash, service URLs).
+    pub universe: UniverseDescriptor,
+}
+
+/// The universe an executor runs on, as `runtime.info` reports it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UniverseDescriptor {
+    /// `development`, `staging`, `production` or `local`.
+    pub name: String,
+    /// The canonical hash of the bootstrap seed (`sha256:` of its canonical JSON).
+    pub seed_hash: String,
+    pub holochain_bootstrap: String,
+    pub holochain_relay: String,
+    pub hosting_index: String,
+    /// The identity store the executor uses, when the universe names one.
+    pub identity_store: Option<UniverseIdentityStore>,
+    pub link_server: String,
+    pub bootstrap_store_gateway: String,
+    pub unyt_trusted_signers: Vec<String>,
+}
+
+/// An identity store the universe descriptor reports: the store's base URL and the keys its
+/// signed heads must carry.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UniverseIdentityStore {
+    pub url: Option<String>,
+    pub keys: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

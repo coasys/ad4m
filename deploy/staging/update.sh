@@ -15,7 +15,9 @@
 #                                 restore fails --> nothing runs, no current)
 #
 # A deploy killed after the swap leaves `current` != deployed_sha; the next
-# run rolls that build back first, as if it had failed the gate. One killed
+# run rolls that build back first, as if it had failed the gate. A rollback
+# killed while it copies the snapshot back is finished the same way: the data
+# aside in $DATA.failed stays, the partial copy goes, the copy runs again. One killed
 # while the deployed build was stopped (before the swap, or after a
 # rollback pointed `current` back) leaves in_flight: deploy with `current`
 # = deployed_sha; the next run starts the deployed build again. An
@@ -204,7 +206,7 @@ prune_snapshots() {
   rm -f "$STATE/snapshots.list"
 }
 
-# `init` writes the network seed of this build and clears state the build
+# `init` writes the universe seed of this build and clears state the build
 # can no longer read, as the launcher does on every start.
 init_data() { "$STATE/current/ad4m-executor" init --data-path "$DATA"; }
 
@@ -244,34 +246,56 @@ start_and_gate() {
 # gone, so neither a restart nor the next deploy runs on a torn data dir.
 # failed_data names the build whose data is in $DATA.failed; it is null
 # until the move is done, so an operator can tell a rollback killed before
-# it from one killed after it.
+# it from one killed after it. It stays set after the rollback, so
+# `restoring` marks the unfinished one: set with the move, cleared when the
+# restore failed or `current` no longer names the failed build. A run that
+# finds it set for the build `current` names keeps $DATA.failed (the only
+# copy of the failed build's data) and restores again.
 # Callers run it as a condition, which turns errexit off inside it: every
 # step checks its own result. A failed status write does not stop the
 # restore: the old build and its data matter more, and without the record
 # the next run only tries the failed build again.
 roll_back() {
-  local ran
+  local ran resume=0
   ran=$(readlink "$STATE/current") || ran=
   systemctl --user stop "$UNIT" || true
-  set_status last_failed_sha "$1" failed_data null || log "could not record $1 as failed; the next run tries it again"
-  if [[ -n $2 && -d $DATA ]]; then
+  # `restoring` is set from the move of $DATA until `current` names the
+  # restored build. If it is still set and failed_data is the build that
+  # `current` still names, a rollback of that build was killed in between:
+  # $DATA.failed holds its data and $DATA is a partial copy. Keep the first,
+  # drop the second, and restore again. A marker of another build is stale.
+  if [[ -n $2 && -n $ran && -n $(field restoring) && $(field failed_data) == "${ran#releases/}" && -d $DATA.failed ]]; then
+    resume=1
+    log "an earlier rollback was killed while it restored the data; restoring again, keeping the data of $(field failed_data) in $DATA.failed"
+    set_status last_failed_sha "$1" || log "could not record $1 as failed; the next run tries it again"
+    if ! rm -rf "${DATA:?}"; then
+      rm -f "$STATE/current"
+      return 2
+    fi
+  else
+    set_status last_failed_sha "$1" failed_data null restoring null || log "could not record $1 as failed; the next run tries it again"
+  fi
+  if ((resume == 0)) && [[ -n $2 && -d $DATA ]]; then
     # Keep what the failed build left, for debugging, until the next rollback.
     if ! { rm -rf "${DATA:?}.failed" && mv "$DATA" "$DATA.failed"; }; then
       rm -f "$STATE/current"
       return 2
     fi
-    set_status failed_data "${ran#releases/}" || true
+    set_status failed_data "${ran#releases/}" restoring 1 || true
   fi
   if [[ -n $2 && $2 != none ]] && ! cp -a --reflink=auto "$2" "$DATA"; then
     rm -rf "${DATA:?}"
+    set_status restoring null || true
     rm -f "$STATE/current"
     return 2
   fi
   if [[ -z $3 ]]; then
     rm -f "$STATE/current"
+    set_status restoring null || true
     return 0
   fi
   link current "$3" || return 1
+  set_status restoring null || true
   start_and_gate
 }
 restore_failed() { fail "error: could not restore the data of $1; staging is stopped" "${@:2}"; }
@@ -437,9 +461,9 @@ if ! timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
   # The committed seed is a development seed: seal it as staging, or the executor refuses the
   # staging data folder. The forced checkout above restores both seed files on the next build.
-  node scripts/network-seed.cjs staging
+  node scripts/universe-seed.cjs staging
   (cd cli && cargo build --release)
-  node scripts/network-seed.cjs check target/release/ad4m-executor staging
+  node scripts/universe-seed.cjs check target/release/ad4m-executor staging
 ' build "$SRC" "$sha" >"$build_log" 2>&1; then
   set_status last_failed_sha "$sha"
   fail "build failed for $sha (logs/build-$sha.log in the state directory)"
@@ -501,13 +525,17 @@ if start_and_gate; then
   [[ $agent_state == no-agent ]] && note=" (no agent yet)"
   log "deployed $sha$note"
   if [[ -n $deployed ]]; then link previous "$deployed"; fi
-  # Write the pending marker in this same update. A kill during the cleanup
-  # below must still retry; a later quiet check syncs only when the marker
-  # matches. Clear it only after both requested link-servers succeed.
+  # Write the pending marker and the agent record in this same update. A kill
+  # during the cleanup below must still retry; a later quiet check syncs only
+  # when the marker matches. Clear it only after both requested link-servers
+  # succeed. A gate that saw the agent unlocked records it here too: a kill
+  # after a separate write would accept this build but lose the record, and a
+  # later build with no agent would then pass its gate.
+  agent_record=()
+  [[ $agent_state == unlocked ]] && agent_record=(agent unlocked)
   set_status deployed_sha "$sha" subject "$subject" deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     previous_sha "${deployed:-null}" in_flight null last_result "deployed$note" \
-    link_server_pending "$sha"
-  if [[ $agent_state == unlocked ]]; then set_status agent unlocked; fi
+    link_server_pending "$sha" "${agent_record[@]}"
   # Keep what a rollback by hand to $deployed needs: its build and its data.
   prune_snapshots "${deployed:-none}"
   find "$STATE/releases" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' |

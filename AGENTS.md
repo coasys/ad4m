@@ -23,12 +23,12 @@ before you work there.
 | `identity-wasm/` | `@coasys/identity-wasm`, `ad4m-identity-core`'s `wasm` exports built for `web`, for the Connect frame; never holds an Ed25519 key; `identity-wasm/AGENTS.md` |
 | `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
 | `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
+| `bootstrap-store-gateway/` | `bootstrap-store-gateway/README.md` (each universe's store of language bundles: a Cloudflare Worker over R2) |
 | `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
 | `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
 | `ui/` | Launcher UI (Tauri) |
 | `dapp/` | Web dapp bundled into the executor and served on its dapp port; a plain `@coasys/ad4m` client of the workspace `core/` (capability request, no Connect library) |
 | `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
-| `test-runner/` | Language test harness |
 | `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows, never committed) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |
 | `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
 | `planning/` | Dated design specs |

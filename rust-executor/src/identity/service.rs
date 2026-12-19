@@ -15,8 +15,8 @@ use super::cache::{CacheError, KelCache};
 use super::device::{device_key, enc_key_of, WalletSigner};
 use super::operator::{main_incept_check, FirstLinkRefusal};
 use super::types::{
-    convert, DeviceView, ForkRecord, IdentityLog, IdentityStatus, KeyOwner, OfferListing,
-    OfferOpened, PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
+    convert, DeviceView, ForkRecord, IdentityLog, IdentityStatus, KeyOwner, NewerFormat,
+    OfferListing, OfferOpened, PublishParams, SignedHead, SignedOffer, SignedRequest, StoreInfo,
 };
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
@@ -119,6 +119,10 @@ impl PublishFailure {
 
 /// The RPC answer for a cache refusal.
 pub fn cache_error(e: CacheError) -> WsRpcError {
+    // A later format of this identity's log: nothing can be signed on it with this build.
+    if let Some((seq, format)) = e.later_format() {
+        return error(409, ad4m_identity_core::newer_format_message(seq, &format));
+    }
     match e {
         CacheError::Fork(fork) => error(
             409,
@@ -331,13 +335,34 @@ impl IdentityService {
             head: None,
             fork: None,
             store_behind: None,
+            newer_format: None,
             store: self.store_info(),
         };
         let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
             return Ok(status);
         };
         status.did = Some(did_of(&scid));
-        if let Some(chain) = self.refreshed_or_cached(&scid).await? {
+        // One refresh: its error says whether the log holds a later format; the other fields
+        // come from the cache, also when it holds no log.
+        let refreshed = self.cache.refresh(self.backend.as_ref(), &scid).await;
+        let chain = match refreshed {
+            Ok(chain) => Some(chain),
+            Err(e) => {
+                if let Some((seq, format)) = e.later_format() {
+                    status.newer_format = Some(NewerFormat { seq, format });
+                }
+                let cached = self.cache.chain(&scid).await.map_err(cache_error)?;
+                if cached.is_none()
+                    && status.newer_format.is_none()
+                    && !matches!(e, CacheError::NotFound)
+                {
+                    return Err(cache_error(e));
+                }
+                log::info!("identity: refresh of {scid} failed ({e}); answering from the cache");
+                cached
+            }
+        };
+        if let Some(chain) = chain {
             let state = chain.state();
             status.key_id = state.key_id_of(&key).cloned();
             let record = status.key_id.as_ref().and_then(|id| state.keys.get(id));
@@ -359,7 +384,13 @@ impl IdentityService {
             .ok_or_else(|| WsRpcError::bad_request(format!("{did} is not a did:scid:coasys:1")))?
             .to_string();
         let cached = self.cache.chain(&scid).await.map_err(cache_error)?;
-        if fresh || cached.is_none() {
+        if fresh {
+            // A flow that signs reads the store's log or fails: a cached prefix is no basis.
+            self.cache
+                .refresh(self.backend.as_ref(), &scid)
+                .await
+                .map_err(cache_error)?;
+        } else if cached.is_none() {
             self.refreshed_or_cached(&scid)
                 .await?
                 .ok_or_else(|| cache_error(CacheError::NotFound))?;
@@ -1695,8 +1726,17 @@ mod tests {
         assert!(key_valid_at_anchor(&service.cache, &did, &d1, 1).await);
 
         // The store now serves the other branch: the cache records the fork, keeps its own.
+        // A fresh read fails (a flow that signs reads the store's log or stops), and the fork
+        // is recorded; a read from the cache still answers.
         *store.events.lock().unwrap() = theirs.events.clone();
-        service.log(&did, 0, true).await.unwrap();
+        let refused = service.log(&did, 0, true).await.expect_err("a fork");
+        assert_eq!(refused.code, 409);
+        assert!(
+            refused.message.starts_with("identity-fork"),
+            "{}",
+            refused.message
+        );
+        service.log(&did, 0, false).await.unwrap();
         assert_eq!(service.cache.forks(&scid).await.unwrap().len(), 1);
         assert!(
             key_valid_at_anchor(&service.cache, &did, &d1, 1).await,
@@ -3333,6 +3373,86 @@ mod tests {
             .await
             .expect_err("now it is dead");
         assert!(dead.message.starts_with("key-dead"), "{}", dead.message);
+    }
+
+    /// The store serves an event of a later format: a fresh `identity.log` and `unlinkSelf` fail
+    /// `409 newer-format` (the cached prefix is no basis to sign on), a read from the cache
+    /// still answers, and a store outage on a fresh read is `503`.
+    #[tokio::test]
+    async fn a_later_format_fails_the_fresh_reads_and_leaves_the_cache_readable() {
+        let _dir = unlocked_agent_service();
+        let agent = user_agent("later");
+        let (agent_did, _) = device_key(&agent).unwrap();
+        let backend = Arc::new(RecordingStore::new(vec![], false));
+        let service = service_on(backend.clone());
+        let scid = linked(&service, &agent, 74).await;
+        let did = did_of(&scid);
+        let appends = backend.appends.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(service.log(&did, 0, true).await.unwrap().events.len(), 1);
+
+        *backend.inner.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1}));
+
+        let fresh = service.log(&did, 0, true).await.expect_err("later format");
+        assert_eq!(fresh.code, 409);
+        assert!(
+            fresh.message.starts_with("newer-format: "),
+            "{}",
+            fresh.message
+        );
+        assert!(fresh.message.contains("coasys/2"), "{}", fresh.message);
+        assert_eq!(
+            service.log(&did, 0, false).await.unwrap().events.len(),
+            1,
+            "a read from the cache still answers"
+        );
+        let unlink = service.unlink_self(&agent).await.expect_err("later format");
+        assert_eq!(unlink.code, 409);
+        assert!(unlink.message.starts_with("newer-format: "));
+        assert_eq!(
+            backend.appends.load(std::sync::atomic::Ordering::SeqCst),
+            appends,
+            "nothing was appended"
+        );
+        assert!(!crate::agent::fence::is_raised(&agent_did));
+
+        // The store goes down instead: the fresh read is unavailable, not a later format.
+        *backend.inner.raw_tail.lock().unwrap() = None;
+        backend
+            .log_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            service.log(&did, 0, true).await.expect_err("down").code,
+            503
+        );
+        assert_eq!(service.log(&did, 0, false).await.unwrap().events.len(), 1);
+    }
+
+    /// `identity.status` names the later format (`newerFormat`) and still answers the rest from
+    /// the cache, with a cached log or without one.
+    #[tokio::test]
+    async fn status_names_a_later_format_with_and_without_a_cached_log() {
+        let _dir = unlocked_agent_service();
+        let agent = user_agent("later-status");
+        let backend = Arc::new(RecordingStore::new(vec![], false));
+        let service = service_on(backend.clone());
+        linked(&service, &agent, 75).await;
+        assert!(service.status(&agent).await.unwrap().newer_format.is_none());
+
+        *backend.inner.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1}));
+        let status = service.status(&agent).await.unwrap();
+        let later = status.newer_format.clone().expect("names the later format");
+        assert_eq!((later.seq, later.format.as_str()), (1, "coasys/2"));
+        assert!(status.did.is_some(), "the rest comes from the cache");
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["newerFormat"]["seq"], 1);
+        assert_eq!(json["newerFormat"]["format"], "coasys/2");
+
+        // A device whose cache holds no log of it (a fresh cache on the same store).
+        let cold = service_on(backend.clone());
+        let status = cold.status(&agent).await.unwrap();
+        assert_eq!(status.newer_format.expect("named").seq, 1);
     }
 
     /// A failure before the store committed that does not say so (a 5xx): the intent stays, and

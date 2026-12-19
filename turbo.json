@@ -1,5 +1,7 @@
 {
   "$schema": "https://turborepo.org/schema.json",
+  "globalEnv": ["AD4M_UNIVERSE"],
+  "globalDependencies": ["universes.json", "bootstrap-languages/universe-build.ts"],
   "globalPassThroughEnv": ["CARGO_PROFILE_RELEASE_STRIP", "AD4M_GIT_COMMIT", "GITHUB_SHA", "CIRCLE_SHA1"],
   "tasks": {
     "build": {
@@ -39,8 +41,7 @@
         "@coasys/centralized-file-storage#build",
         "@coasys/eas#build",
         "@coasys/embedding-vector-language#build",
-        "@coasys/server-link-language#build",
-        "@coasys/local-bootstrap-languages#build"
+        "@coasys/server-link-language#build"
       ],
       "outputs": ["dist/**", "lib/**", "build/**"]
     },

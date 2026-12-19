@@ -6,7 +6,7 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 
 | File | What |
 |---|---|
-| `mod.rs` | `init` (at start, after the database), `service()`, `IdentitySettings` (`identity.storeUrl`, `identity.storeKeys`, else the network seed's `identityStore`; `identity.allowPrivateSrc`), `write_agent_language_settings`, the `identity-fork` publisher; re-exports `verify_expression` |
+| `mod.rs` | `init` (at start, after the database), `service()`, `IdentitySettings` (`identity.storeUrl`, `identity.storeKeys`, else the bootstrap seed's `identityStore`; `identity.allowPrivateSrc`), `write_agent_language_settings`, the `identity-fork` publisher; re-exports `verify_expression` |
 | `resolver.rs` | The one place that decides what a log says. `key_valid_at_anchor` and `verify_expression` (both up to the log's trusted seq, `KelCache::trusted`) (an expression by a `did:scid` author with its `proof.record`, for `LanguageController::verify_expression_proof`; the record anchors the key); `Resolver::resolve` (`identity.resolve`): DID URL parsing, sources, the up-front `src` check, the negative cache, `did:key` → person, the DID Core result. Links: `check_signed_with` (the verdict and person of a signed link from the key map, no I/O), `Resolver::author_of` / `lookup_signer` (key map, then the key index confirmed against the log), `Resolver::prepare` (fills the key map before links are stored). Sessions: `Resolver::session_key` / `cached_session_key` (`SessionKey`: a device key's verdict and bot mark in a named log at its trusted seq, the log read from the store when older than the caller allows, where only a successful read counts as fresh (a failed attempt or a store `Behind` the cached head never does); a failed admission read backs off per identity for `SESSION_READ_BACKOFF` and answers `StoreUnavailable` meanwhile; `SessionKeyError::StoreUnavailable` fails closed) |
 | `key_login.rs` | Login with a device key: `Challenges` (one use, 60 s; by `ChallengeSource`: at most 100 open per address, loopback one address, IPv6 by /64, 10 000 in all; a key session's renewal challenge from its grant's own slot, outside that pool, replaced on reissue; expired ones go on every issue), `login` (challenge, executor DID, `audience` origin against `Audiences`, signature over `signing_bytes("coasys:session", statement)`, key, role: the operator record's identity gets the operator role, else the local agent that speaks for it, else `not-known`; after the grant is minted, a fresh read bounded by `KEY_READ_TIMEOUT` checks the key and the selected agent again and ends the grant if either no longer qualifies, falling back to the cached verdict in an outage; a login dropped after the mint ends its grant (`EndUnlessAnswered`)), `renew` (the whole read — lock wait included — is bounded by `RENEW_READ_TIMEOUT`, under the SDK's call timeout and capped by what is left of the grant's validity less a small margin, so a stalled read never starves the cached-verdict fallback nor lets the session's end cancel the call before it answers; a cache that cannot read its log is an outage, not a verdict), `session_info`, `end_all_sessions`, `sign_statement` (`agent.signSessionStatement`, `.local_only()`: a key-login operator is never "on this machine", on a loopback listener too, so it and every other local-only method refuse it; every other method admits it as the operator, `agent.generate`, `agent.import`, `agent.lock`, `runtime.exportData` and `runtime.importData` included), `end_key_grants_revoked_in_cache` (the start-up pass over every key-bound grant against the cached verdict alone, run in `lib.rs` after `load_local_identities`, once the agent service is initialised and the agent loaded — its `agent_speaks` check reads the main DID and panics before — and before the API serves: ends a grant whose key the persisted log shows revoked or unlisted, even when no grant-table write of its end ever landed), `run_key_session_watch` (ends a key's grants on its `VerdictChange`, on a subscription `init` makes before the replay at start — it waits for the main agent's DID before its first pass, the subscription holding what fires meanwhile — and on the 5-minute re-check, a store read whatever the cache's age: the per-key reads run together under one deadline — the interval — least-recently-attempted first (`RecheckAttempts`, whose entries a pass drops for keys no longer live) and at once-count sized to the key count, so every key's read starts within the interval and a stalled read starves no other key; a key whose read came back not-admitting ends its grants when that verdict arrives, not at the deadline; a pass made due while one runs starts when the running pass ends, not on the next tick; a key whose read fails or times out is judged on the cached verdict first: a cached revocation — or a trusted log that does not list the key at all — ends its grants now, while a cached valid verdict is no fresh check and the outage grace still applies; a cache holding no log of the identity at all is no verdict either, so the same grace holds it). Every path that ends or keeps a key-bound grant — the change, the re-check, the start-up pass and renewal — also ends it when the grant's agent no longer speaks for the identity (bound to another identity in `identity_agents` — a missing binding keeps the grant — or its own device key not admitted at the trusted seq: `NotListed` ends it, a cache that cannot judge — unreadable or holding no log — keeps it), as `role_for` asked at the mint) |
 | `verdict.rs` | `LinkVerdict` (`Valid`, `Invalid(reason)`, `CantCheck`, `Flagged`) and `judge`, a pure function of the signature, the anchor, the signer's log and the space order; `KeyVerdict`, `VerdictChange`, `key_verdict` |
@@ -88,8 +88,12 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   event *at the head's own seq*:
   - the same hash: the store is behind on the cached branch. `CacheError::Behind`: nothing
     recorded, nobody alerted, the cached log and its accepted head stay (the trusted seq does
-    not move back). Callers treat it as a soft miss: `refreshed_or_cached` and the resolver
-    answer from the cache (`identity.resolve` lists the store in `coasys:skipped`, "the store
+    not move back). Read-only callers treat it as a soft miss: `refreshed_or_cached` (`devices`,
+    `is_linked`, `identity.log` without `fresh` on an empty cache), `identity.status` and the
+    resolver answer from the cache; `identity.log` with `fresh: true` and `identity.unlinkSelf`
+    call `KelCache::refresh` and answer its error (`503` here; `409 newer-format` for an event of
+    a later format, which `identity.status` shows as `newerFormat: { seq, format }`; a link's
+    signer lookup answers pending on every refresh error but `NotFound`). `identity.resolve` lists the store in `coasys:skipped` ("the store
     is behind"), and the next refresh window reads the store again. `KelCache::refresh`
     notes it per log (`store_behind`, in memory): `identity.status` answers
     `storeBehind: { since, seq }` (the first refresh that saw it, the store's head seq or
@@ -171,20 +175,19 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   no store, a store URL configured without its keys, or a seed's store without keys) before
   the store commits anything: a
   log the executor can never accept would still take the agent's key for every identity.
-- **The store is the network's.** A network is its bootstrap seed (`<data>/mainnet_seed.seed`,
-  which `init` writes from the seed compiled in, `mainnet_seed.json`, or from
-  `--network-bootstrap-seed`); the seed's optional `identityStore` (`{ url, keys }`,
-  `runtime_service::IdentityStoreSeed`, carried from `cli/seed_proto.json` by
-  `dev generate-bootstrap`) names its store. The compiled-in seed names
-  `https://store.ad4m.dev` and is development's (`"network": "development"`; a staging release seals
-  it as `staging`, and a seed with no field is staging's); a production release seals
-  it to `https://store.coasys.id` and `"network": "production"` before the build
-  (`scripts/network-seed.cjs`). A build belongs to that one network:
-  `IdentitySettings::check_for(Network)` refuses `identity.storeUrl`/`storeKeys` in a
-  production build, and `runtime_service::check_seed` refuses a seed of the other network. A seed with no `identityStore` means the store of the network this executor
-  was built for, the compiled-in seed's (`RuntimeService::identity_store`, parsed once): a
-  seed file written before the field existed keeps working on upgrade without re-running
-  `init` (which can wipe agent keys); a seed for another network names its own store. The
+- **The store is the universe's.** A universe is its bootstrap seed (`<data>/mainnet_seed.seed`,
+  which `init` writes from the seed compiled in, `seeds/<universe>.json`, or from
+  `--bootstrap-seed`); the seed's `identityStore` (`{ url, keys }`,
+  `runtime_service::IdentityStoreSeed`, required) names its store. The committed seeds name
+  development's `https://store-dev.coasys.app` and staging's `https://store.ad4m.dev`; a
+  staging release seals `seeds/default-universe.txt` to `staging`, and a production release
+  seals it to `production` and fills `seeds/production.json` with
+  `https://store.coasys.id` before the build (`scripts/universe-seed.cjs`). A build belongs to
+  its selected universe: `IdentitySettings::check_for(Universe)` refuses
+  `identity.storeUrl`/`storeKeys` in a production build, and `runtime_service::check_seed`
+  refuses a seed of the other universe. The store the seed names is the loaded seed's for
+  development and staging, the compiled-in production seed's for a production executor
+  (`RuntimeService::identity_store`). The
   `identityStore` object ignores fields it does not know, so a newer seed stays readable;
   `url` and `keys` are required. There is no built-in default store in code beyond the
   compiled-in seed (none in the agent language).

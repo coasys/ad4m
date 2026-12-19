@@ -50,7 +50,7 @@ pub use keys::{
     decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_usable_x25519_multikey,
     is_x25519_multikey, x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
 };
-pub use policy::{FoldError, FormatError, KelPolicy};
+pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use state::{KeyRecord, KeyState};
 
 /// The format identifier every event carries.

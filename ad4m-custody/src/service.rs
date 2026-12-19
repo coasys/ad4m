@@ -945,15 +945,15 @@ fn store_block(status: &IdentityStatus) -> Option<&'static str> {
     }
 }
 
-/// What a step says when the executor has no identity store it can use — its network names none,
+/// What a step says when the executor has no identity store it can use — its universe names none,
 /// or it was given a store URL without that store's key — before the step starts and whenever the
 /// executor refuses for that reason (`no-store-keys`).
 pub const NO_STORE: &str =
-    "This network has no identity store, or a store URL without its key, so this computer cannot \
+    "This universe has no identity store, or a store URL without its key, so this computer cannot \
      make or change an identity. Nothing was changed.";
 
 /// The store a step publishes through, which an offer names: the one `identity.status` reports the
-/// executor uses (its config's, else its network seed's), when it trusts a key for it. Else the
+/// executor uses (its config's, else its universe seed's), when it trusts a key for it. Else the
 /// step's refusal, before words are made, an offer is opened or a key is unlocked: without a
 /// trusted key the executor accepts no head from the store, and every publish is refused.
 async fn trusted_store<R: ExecutorRpc>(executor: &ViaExecutor<R>) -> Result<String, Screen> {
@@ -964,7 +964,7 @@ async fn trusted_store<R: ExecutorRpc>(executor: &ViaExecutor<R>) -> Result<Stri
             }),
             None => Ok(status.store.map(|store| store.url).unwrap_or_default()),
         },
-        Err(e) => Err(failed(&ClientError::Rpc(e))),
+        Err(e) => Err(failed(&ClientError::from(e))),
     }
 }
 
@@ -1080,10 +1080,21 @@ fn failed(e: &ClientError) -> Screen {
             log::warn!("custody: the device list served is behind: {e}");
             "This computer got an old copy of your device list. Try again in a moment.".into()
         }
-        ClientError::RotatedNotRevoked { pending, .. } => format!(
-            "Your master key was rotated (master #{}), but the devices are not revoked yet.",
-            pending.index
-        ),
+        // Nothing was signed after the read that refused, but an earlier step of this flow
+        // (a rotation whose reply was lost) may stand: do not say that nothing changed.
+        ClientError::NewerFormat { .. } => ad4m_identity_steps::NEWER_FORMAT.to_string(),
+        ClientError::RotatedNotRevoked { pending, cause } => {
+            let rotated = format!(
+                "Your master key was rotated (master #{}), but the devices are not revoked yet.",
+                pending.index
+            );
+            match **cause {
+                ClientError::NewerFormat { .. } => {
+                    format!("{rotated} {}", ad4m_identity_steps::NEWER_FORMAT)
+                }
+                _ => rotated,
+            }
+        }
         ClientError::RecordBusy => {
             "Another device is changing your device list. Try again in a moment.".into()
         }
@@ -2065,7 +2076,7 @@ async fn create_on<R: ExecutorRpc>(
                 ))),
             )
         }
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
         Ok(status) => status.device_key,
     };
     let mut flow = MakeWords::start(&RANDOM);
@@ -2837,7 +2848,7 @@ async fn holder_of<R: ExecutorRpc>(
                 message: "Make your identity first.".into(),
             }),
         },
-        Err(e) => Err(failed(&ClientError::Rpc(e))),
+        Err(e) => Err(failed(&ClientError::from(e))),
     }
 }
 
@@ -3284,7 +3295,7 @@ async fn show_code_on<R: ExecutorRpc>(
                 );
             }
         }
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     }
     let prepared = match executor
         .rpc()
@@ -3292,7 +3303,7 @@ async fn show_code_on<R: ExecutorRpc>(
         .await
     {
         Ok(prepared) => prepared,
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     };
     let (Some(code), Some(expires)) = (prepared["device"].as_str(), prepared["expires"].as_u64())
     else {
@@ -3658,7 +3669,7 @@ async fn follow_claim<R: ExecutorRpc>(
         };
         let join = match join {
             Ok(Ok(join)) => join,
-            Ok(Err(e)) => return Ok(failed(&ClientError::Rpc(e))),
+            Ok(Err(e)) => return Ok(failed(&ClientError::from(e))),
             Err(_) => return Ok(closed()),
         };
         match join["state"].as_str() {
@@ -3719,7 +3730,7 @@ async fn accept_join<R: ExecutorRpc>(
         Err(e) if e.code == 404 => Err(Screen::Failed {
             message: "This link has closed. Show a new code to try again.".into(),
         }),
-        Err(e) => Err(failed(&ClientError::Rpc(e))),
+        Err(e) => Err(failed(&ClientError::from(e))),
     }
 }
 
@@ -4378,7 +4389,7 @@ async fn take_master_on<R: ExecutorRpc>(
 ) {
     let status = match executor.status().await {
         Ok(status) => status,
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     };
     // Taking writes the record and acknowledges the message; a mark repair writes the record.
     if let Some(message) = store_block(&status) {
@@ -4701,7 +4712,7 @@ async fn ask_master_on<R: ExecutorRpc>(
 ) -> Screen {
     let status = match executor.status().await {
         Ok(status) => status,
-        Err(e) => return failed(&ClientError::Rpc(e)),
+        Err(e) => return failed(&ClientError::from(e)),
     };
     if let Some(message) = store_block(&status) {
         return Screen::Failed {
@@ -4739,7 +4750,7 @@ async fn ask_master_on<R: ExecutorRpc>(
             // A request answers no device string, so the code covers no `r`.
             code: ad4m_identity_core::link::match_code(scid, &id, &status.device_key, None),
         },
-        Err(e) => failed(&ClientError::Rpc(e)),
+        Err(e) => failed(&ClientError::from(e)),
     }
 }
 
@@ -4785,7 +4796,7 @@ async fn answer_on<R: ExecutorRpc>(
     };
     let request = match executor.requests(0).await {
         Ok(requests) => requests.into_iter().find(|r| r.id == id),
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     };
     let Some(request) = request else {
         return answer(
@@ -4814,7 +4825,7 @@ async fn answer_on<R: ExecutorRpc>(
     // about the master key, are any linked device's to write.
     let events = match executor.events(&did).await {
         Ok(events) => events,
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     };
     let (kind, targets) = match &request.body {
         DeviceRequestBody::SendMaster {} => ("send-master", Vec::new()),
@@ -5270,7 +5281,7 @@ async fn open_key_change<R: ExecutorRpc>(
     let status = executor
         .status()
         .await
-        .map_err(|e| failed(&ClientError::Rpc(e)))?;
+        .map_err(|e| failed(&ClientError::from(e)))?;
     let Some(did) = status.did else {
         return Err(Screen::Failed {
             message: "Make your identity first.".into(),
@@ -5605,8 +5616,11 @@ fn name_in(names: &[(String, String)], key_id: &str) -> Option<String> {
 
 /// What a [`Screen::RotatedNotRevoked`] says is wrong, in words: the store's refusal of the time
 /// when that was it, else the cause. Never a word or a passphrase: the cause is the executor's.
-fn not_revoked_reason(cause: &str) -> String {
-    since_sentence(cause).unwrap_or_else(|| {
+fn not_revoked_reason(cause: &ClientError) -> String {
+    if matches!(cause, ClientError::NewerFormat { .. }) {
+        return ad4m_identity_steps::NEWER_FORMAT.into();
+    }
+    since_refusal(cause).unwrap_or_else(|| {
         log::warn!("custody: the revoke was refused: {cause}");
         "The revoke was not accepted. Try again.".into()
     })
@@ -5622,7 +5636,7 @@ async fn ask_retry_revoke(
     reply: &mut Reply,
     pending: &PendingRevoke,
     names: &[(String, String)],
-    cause: &str,
+    cause: &ClientError,
     words: bool,
 ) -> Option<Option<u64>> {
     answer(
@@ -5666,7 +5680,7 @@ async fn resume_revoke<R: ExecutorRpc>(
     request: Option<&DeviceRequest>,
     names: &[(String, String)],
     mut pending: PendingRevoke,
-    mut cause: String,
+    mut cause: Box<ClientError>,
     purpose: &'static str,
 ) -> Option<Result<(Revoked, PendingRevoke, Option<String>), ClientError>> {
     loop {
@@ -5829,7 +5843,7 @@ fn rotation_done(
 fn after_publish(e: &ClientError) -> String {
     match e {
         e if names_no_store(e) => {
-            "This network has no identity store this computer can use.".into()
+            "This universe has no identity store this computer can use.".into()
         }
         ClientError::Vault(VaultError::Cancelled) => "The unlock was cancelled.".into(),
         ClientError::Vault(VaultError::NotFound) => {
@@ -6056,7 +6070,7 @@ async fn identity_of<R: ExecutorRpc>(executor: &ViaExecutor<R>) -> Result<String
         Ok(_) => Err(Screen::Failed {
             message: "This computer isn't linked yet.".into(),
         }),
-        Err(e) => Err(failed(&ClientError::Rpc(e))),
+        Err(e) => Err(failed(&ClientError::from(e))),
     }
 }
 
@@ -6201,7 +6215,7 @@ async fn restore_on<R: ExecutorRpc>(
             return answer(reply, Ok(failed(&ClientError::HasIdentity(did))))
         }
         Ok(_) => {}
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     }
     // The parsed words are kept past the flow's start: they are what recovers a lost custody
     // epoch of the identity they name (`recover_lost_epoch`), once checked against its log.
@@ -6289,7 +6303,7 @@ async fn restore_on<R: ExecutorRpc>(
             did: Some(held), ..
         }) => return answer(reply, Ok(failed(&ClientError::HasIdentity(held)))),
         Ok(_) => {}
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     }
     let mut finished = finish_restore(
         &mut flow,
@@ -6408,7 +6422,7 @@ async fn remove_master_on<R: ExecutorRpc>(
 ) {
     let status = match executor.status().await {
         Ok(status) => status,
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+        Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
     };
     // The removal acknowledges a master key waiting in the inbox and may change the record, and
     // the client forgets the kept key only after those writes: no store, no step.
@@ -11416,20 +11430,81 @@ mod tests {
 
     #[test]
     fn a_refused_revoke_is_said_in_words_never_as_the_executors_error() {
-        let raw = "executor: 400: invalid: since";
-        let said = not_revoked_reason(raw);
+        let refused = |code: u16, message: &str| {
+            ClientError::Rpc(RpcError {
+                code,
+                message: message.into(),
+            })
+        };
+        let raw = refused(400, "invalid: since");
+        let said = not_revoked_reason(&raw);
         assert_eq!(
             said,
             "That time was not accepted. Pick a time after the device was linked."
         );
         assert!(said.ends_with('.') && !said.contains("executor"), "{said}");
         assert_eq!(
-            not_revoked_reason("executor: 503: busy"),
+            not_revoked_reason(&refused(503, "busy")),
+            "The revoke was not accepted. Try again."
+        );
+        // A plain 409 is not "another device changed it" here.
+        assert_eq!(
+            not_revoked_reason(&refused(409, "conflict: x")),
             "The revoke was not accepted. Try again."
         );
         assert_eq!(
-            not_revoked_reason("since is later than now"),
+            not_revoked_reason(&refused(400, "since is later than now")),
             "That time is in the future. Pick a time that has passed."
+        );
+        assert_eq!(
+            not_revoked_reason(&ClientError::NewerFormat {
+                detail: "event 5 uses coasys/2".into()
+            }),
+            ad4m_identity_steps::NEWER_FORMAT
+        );
+    }
+
+    #[test]
+    fn a_later_format_is_said_with_its_reason_and_the_rotation_that_stands() {
+        let newer = || ClientError::NewerFormat {
+            detail: "event 5 uses coasys/2".into(),
+        };
+        let Screen::Failed { message } = failed(&newer()) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(message, ad4m_identity_steps::NEWER_FORMAT);
+        assert!(!message.contains("Nothing was changed"));
+
+        let pending = PendingRevoke {
+            did: "did:scid:coasys:1:Qm".into(),
+            index: 2,
+            key_ids: vec!["d2".into()],
+        };
+        let rotated = |cause: ClientError| {
+            let Screen::Failed { message } = failed(&ClientError::RotatedNotRevoked {
+                pending: pending.clone(),
+                cause: Box::new(cause),
+            }) else {
+                panic!("expected a failure");
+            };
+            message
+        };
+        let upgrade = rotated(newer());
+        assert!(upgrade.contains("rotated (master #2)"), "{upgrade}");
+        assert!(
+            upgrade.contains(ad4m_identity_steps::NEWER_FORMAT),
+            "{upgrade}"
+        );
+        // A plain 409 as the cause says the rotation stands, and nothing of another device.
+        let plain = rotated(ClientError::Rpc(RpcError {
+            code: 409,
+            message: "conflict: x".into(),
+        }));
+        assert!(plain.contains("rotated (master #2)"), "{plain}");
+        assert!(!plain.contains("another device"), "{plain}");
+        assert!(
+            !plain.contains(ad4m_identity_steps::NEWER_FORMAT),
+            "{plain}"
         );
     }
 

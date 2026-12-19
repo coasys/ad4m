@@ -13,11 +13,11 @@ data-protection keychain requires: an unsigned or ad-hoc-signed build, as a dev 
 writes and deletes a test item once at start: only a write shows the missing entitlement, a read
 finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
-account and every desktop app of the same network on the computer (a production app has its own folder,
+account and every desktop app of the same universe on the computer (a production app has its own folder,
 and its names in the keychain and the Secret Service start with `production:`, `host::secret_namespace`;
 a development build, one nobody sealed, has the folder `coasys-dev` and the prefix `development:`;
-staging keeps the folder and the bare names of the builds made before the networks split, which
-were staging builds, so their keys stay found and a production build never sees them; `host::Network` is `ad4m_ldk::network::Network`), so each key is used wherever it already rests — a
+staging keeps the folder and the bare names of the builds made before the universes split, which
+were staging builds, so their keys stay found and a production build never sees them; `host::Universe` is `ad4m_ldk::universe::Universe`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
 keychain beside it asks for none — and only a new key goes to the keychain or the Secret Service
 when this build can use one. Nothing moves on its own; a key kept on both sides, or a store that
@@ -79,10 +79,10 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 ## The sidecar
 
-`ad4m-custody --executor-port <port> --network <development|staging|production> [--custody-dir <dir>]`. The
-network is required (exit 2 without it): an app of one network keeps its master keys, pending incepts and
+`ad4m-custody --executor-port <port> --universe <development|staging|production|local> [--custody-dir <dir>]`. The
+universe is required (exit 2 without it): an app of one universe keeps its master keys, pending incepts and
 Secret Service / keychain item names apart from the other two's (see below). A `--custody-dir` override must
-name a different directory for each network, or the two share one file vault. It reaches the executor with the
+name a different directory for each universe, or the two share one file vault. It reaches the executor with the
 **custody credential** — the one the executor's `--custody-channel` admits, distinct from the admin
 credential the app's window gets — and reads it from the **first line of its stdin**, before any
 request. Never an argument (`ps` shows arguments to every user) and never the environment (a process's
@@ -175,15 +175,18 @@ The copies made before the sidecar have no such guarantee, and cannot be given o
 
 ## The identity store
 
-**The network names its identity store, not the app.** The executor's bootstrap seed carries
+**The universe names its identity store, not the app.** The executor's bootstrap seed carries
 `identityStore: { url, keys }` — the store's URL and the keys that sign its heads — and the
 executor uses that store unless it is given another. An app holds no store URL or key of its own; the
 mainnet seed names its store and key (`https://store.coasys.id` in a production release,
 `https://store.ad4m.dev` in every other build, fixed when it is built), so an ordinary build
-makes, links and revokes identities with no configuration. An account set up before seeds carried `identityStore`
-keeps its old `mainnet_seed.seed` (both apps run `init` only when there is none); the executor
-reads a seed without the field as its compiled-in network's store, so that account needs nothing
-either.
+makes, links and revokes identities with no configuration. Every seed field is required: an account
+set up before seeds carried `identityStore` keeps its old `mainnet_seed.seed` (both apps run `init`
+only when there is none), and an executor built for a release that still defaulted the missing
+fields reads it; a seed that does not parse as the current full shape is refused — `init`
+writes nothing over it. To recover, remove the old `mainnet_seed.seed` and run `init` on the
+folder again: it writes the build's seed (the rest of the folder predates the universes and
+belongs to staging, so a build of another universe's should start on a fresh folder instead).
 
 A staging or dev build on another store passes it to the executor as two settings, named as the executor's own CLI
 names them: `AD4M_IDENTITY_STORE_URL` (where the store is) and `AD4M_IDENTITY_STORE_KEYS` (its
@@ -213,7 +216,7 @@ app and the sidecar alike; it restates no rule of the executor's. Link a device 
 its offer link, which the claiming device publishes through.
 
 **With no store, or one the executor trusts no key for, nothing can make or change an identity, and
-the app says so.** That is a network whose seed names no store, or a build that names a store URL
+the app says so.** That is a universe whose seed names no store, or a build that names a store URL
 without its key: the executor would refuse every publish (`no-store-keys`). So the custody service
 refuses make, add-device, unlink and revoke before anything starts — before any words are made — and
 reports `blocked` in its public state. The first-run screen then draws "Make my identity here"
