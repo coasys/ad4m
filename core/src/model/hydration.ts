@@ -58,7 +58,9 @@ export function isPropertyOnly(
  * elements to `.id` would hide an edit that keeps the ids, sorting would hide
  * a reorder, and `save()` would then skip the field. The text is wrapped in
  * `{ jsonArray }` so it never equals a scalar string with the same contents
- * (`["x"]` vs `'["x"]'`); `sameValue` compares the wrappers by content.
+ * (`["x"]` vs `'["x"]'`). A plain object is wrapped in `{ jsonObject }` so an
+ * ordinary value cannot equal that array tag (`["x"]` vs
+ * `{ jsonArray: '["x"]' }`). `sameValue` compares either wrapper by content.
  */
 export function snapshotOf(value: any, propertyOnly: boolean): any {
   if (propertyOnly && Array.isArray(value)) {
@@ -67,6 +69,9 @@ export function snapshotOf(value: any, propertyOnly: boolean): any {
     } catch {
       // Not JSON (e.g. a cycle): fall back to the relation form.
     }
+  }
+  if (propertyOnly && isPlainObject(value)) {
+    return { jsonObject: JSON.stringify(value) };
   }
   return normalizeValue(Array.isArray(value) ? [...value] : value);
 }
