@@ -224,6 +224,7 @@ pub fn generate_user_jwt(email: &str, app_name: &str) -> Result<String, String> 
         app_icon_path: None,
         capabilities: Some(get_user_default_capabilities()),
         user_email: Some(email.to_string()),
+        app_id: None,
     };
 
     // The login names the user by email; the grant and the token's `sub` name the agent's DID.

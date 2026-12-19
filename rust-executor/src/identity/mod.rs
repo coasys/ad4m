@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod cache;
 pub mod claim;
+pub mod connect;
 pub mod custody;
 pub mod device;
 pub mod head;
@@ -303,6 +304,7 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
         challenges: Default::default(),
         inbox: Default::default(),
         audiences,
+        connect: connect::Connect::default(),
         main_identity: Default::default(),
     };
     let service = Arc::new(service);

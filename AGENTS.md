@@ -19,13 +19,14 @@ before you work there.
 | `ad4m-custody/`, `ad4m-phone-custody/`, `ad4m-identity-steps/` | their own `AGENTS.md` (the master key's custody: the desktop service and sidecar, the phone's uniffi library, the identity steps both share; none may link the executor) |
 | `identity-store/` | `identity-store/AGENTS.md` (shared store of key logs) |
 | `core/` | TS SDK `@coasys/ad4m` (`Ad4mClient`, generated RPC contracts); its client data mirror: `core/src/mirror/AGENTS.md` |
-| `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
+| `connect-lib/` | `@coasys/connect`, the app's side of Coasys Connect on the web: opens the Connect frame, checks its answer, redeems the one-time code with a PKCE verifier (`user.redeemCode`); replaces `@coasys/ad4m-connect`; `connect-lib/AGENTS.md` |
+| `identity-wasm/` | `@coasys/identity-wasm`, `ad4m-identity-core`'s `wasm` exports built for `web`, for the Connect frame; never holds an Ed25519 key; `identity-wasm/AGENTS.md` |
 | `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
 | `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
 | `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
 | `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
 | `ui/` | Launcher UI (Tauri) |
-| `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
+| `dapp/` | Web dapp bundled into the executor and served on its dapp port; a plain `@coasys/ad4m` client of the workspace `core/` (capability request, no Connect library) |
 | `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
 | `test-runner/` | Language test harness |
 | `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows, never committed) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |
@@ -138,7 +139,8 @@ There is no `executor/` package any more: ignore references to it in older docs.
   holds, in a PR of its own when the split is large.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
-- `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24.
+- `connect-lib/` tests (vitest + happy-dom) fail under Node 26 (`localStorage.clear`
+  undefined); run them under Node 24.
 - Run `scripts/fmt.sh` (and push) from the worktree's own top level, and
   `scripts/fmt.sh --check` before a push. Not `cargo fmt --all` alone:
   `rust-executor/src/lib.rs` pulls its crate roots in with `include!`, which
@@ -175,3 +177,4 @@ There is no `executor/` package any more: ignore references to it in older docs.
 - Holochain DHT, `GetStrategy`, K2 spaces: `rust-executor/src/holochain_service/AGENTS.md`
 - `@coasys/ad4m-ldk` path in `esbuild.ts`: `bootstrap-languages/AGENTS.md`
 - Link languages (`link-server/`, `bootstrap-languages/server-link-language/`): their own `AGENTS.md`
+- Coasys Connect on the web (`connect-lib/`, `identity-wasm/`): their own `AGENTS.md`

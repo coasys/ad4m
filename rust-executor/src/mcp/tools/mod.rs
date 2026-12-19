@@ -292,6 +292,7 @@ pub(crate) fn request_context(session: Arc<Session>) -> crate::types::RequestCon
         peer: None,
         client_ip: None,
         query_slots: None,
+        origin: None,
     }
 }
 

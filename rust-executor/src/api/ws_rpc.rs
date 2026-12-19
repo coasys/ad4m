@@ -79,6 +79,10 @@ pub async fn ws_rpc(
             .unwrap_or("-"),
         512,
     );
+    let header_origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let token = query.token.unwrap_or_default();
     // The socket's own peer: `user.sessionChallenge` budgets by it.
     let peer = connect.as_ref().map(|info| info.0 .0.ip());
@@ -90,7 +94,9 @@ pub async fn ws_rpc(
         None => "-".to_string(),
     };
     let client = (remote != "-").then(|| remote.clone());
-    match connection_context(&token, &state.admin_credential, reach, peer, client) {
+    match connection_context(&token, &state.admin_credential, reach, peer, client)
+        .map(|ctx| with_origin(ctx, header_origin))
+    {
         Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx, remote, origin)),
         Err(e) => {
             let code = e.close_code();
@@ -259,6 +265,13 @@ impl ConnStats {
 ///
 /// Fails for a token that opens no session (invalid, expired, revoked, or a user whose DID
 /// does not load): the socket then closes at once with [`CLOSE_TOKEN_ENDED`].
+/// `ctx` with the `Origin` header its connection opened with (`user.redeemCode` checks it).
+fn with_origin(ctx: Arc<RequestContext>, origin: Option<String>) -> Arc<RequestContext> {
+    let mut ctx = Arc::unwrap_or_clone(ctx);
+    ctx.origin = origin;
+    Arc::new(ctx)
+}
+
 fn connection_context(
     token: &str,
     admin_credential: &Option<Secret>,

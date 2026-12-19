@@ -1,4 +1,4 @@
-//! The `ad4m-connect` flow for Rust apps (`connect/src/core.ts`): find the
+//! The connect flow for Rust apps (the native counterpart of `@coasys/connect`): find the
 //! executor, authenticate — the capability handshake on a single-user
 //! executor, email sign-in on a multi-user one — and keep the token for the
 //! next run.
@@ -1439,7 +1439,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
                 Err(e) => {
                     // The socket never opened: connectivity, not auth — the
                     // token may still be good next time, so keep it.
-                    eprintln!("[ad4m-connect] stored-token connect failed: {e}");
+                    eprintln!("[ad4m connect] stored-token connect failed: {e}");
                 }
             }
         }
@@ -1570,7 +1570,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             if *current != generation {
                 return; // a replaced socket: not the session's any more
             }
-            eprintln!("[ad4m-connect] the executor refused the token: {reason}");
+            eprintln!("[ad4m connect] the executor refused the token: {reason}");
             if let Some(url) = &url {
                 if !token.is_empty() {
                     let _ = store.remove_token_if(url, &app, &token);
@@ -1653,7 +1653,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             tried.push(url.clone());
             match self.io.healthy(&url).await {
                 Ok(()) => return Ok((url, pinned)),
-                Err(e) => eprintln!("[ad4m-connect] {url} is not an AD4M executor: {e}"),
+                Err(e) => eprintln!("[ad4m connect] {url} is not an AD4M executor: {e}"),
             }
         }
         Err(ConnectError::ExecutorNotFound { tried }.into())

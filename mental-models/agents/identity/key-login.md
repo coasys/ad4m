@@ -30,11 +30,11 @@ app                                  executor
 
 | The statement's identity | Session |
 |---|---|
-| the operator record's | the [operator](../access/operator-and-main-agent.md) |
+| the operator record's (native statements only; a web login never gets the operator role) | the [operator](../access/operator-and-main-agent.md) |
 | a local agent speaks for it, with its own valid device key (the main agent first) | a grant on that agent, with the capabilities the app names ([Capabilities](../access/capabilities.md)); a managed agent gets at most the default user set |
 | any other | refused (`not-known`) |
 
-5. A renewal sends a new challenge in a statement that names the grant, signed with the same key. Open sockets stay open. While the executor cannot read the log, it renews on the cached log for up to 1 hour after the last successful check.
+5. A renewal sends a new challenge in a statement that names the grant, signed with the same key. Open sockets stay open. While the executor cannot read the log, it renews on the cached log for up to 1 hour after the last successful check. A web grant also asks the app registry again: an origin or app no longer listed refuses the renewal, and an operator grant ends when its app is no longer first-party.
 6. A key session ends when its grant expires or is revoked (`user.logout`, `user.endAllSessions`), and when:
    - the key stops being valid: at once when the cache learns the new verdict, else at the re-check every 5 minutes;
    - a re-check cannot read the log, and the last successful check is 1 hour old;

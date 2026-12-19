@@ -455,7 +455,7 @@ lazy_static! {
     // User management capabilities for multi-user mode
 
     // Allows reading whether multi-user mode is enabled - given to unauthenticated users
-    // This allows ad4m-connect to detect multi-user mode before authentication
+    // This allows a client to detect multi-user mode before authentication
     // without exposing user enumeration
     pub static ref RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY: Capability = Capability {
         with: Resource {

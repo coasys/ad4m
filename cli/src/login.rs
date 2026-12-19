@@ -1,4 +1,4 @@
-//! `ad4m login <url>`: the rust-client `ad4m-connect` flow.
+//! `ad4m login <url>`: the rust-client connect flow (`ad4m_client::connect`).
 //!
 //! A local executor takes the admin credential, or a capability request when
 //! none is given. A multi-user executor takes an email login. The token is
