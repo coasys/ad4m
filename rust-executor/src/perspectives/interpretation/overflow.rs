@@ -20,13 +20,19 @@ use super::{
     InterpretationOutcome, InterpretationRunCursor, InterpretationRunMeta, TranscriptTurn,
 };
 use crate::agent::AgentContext;
+use crate::ai_service::harness::CompletionSource;
 use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Run `transcript`, splitting it in half whenever the prompt does not fit
 /// the model window. A transient error stops the walk: halves already
 /// recorded stay recorded, and the rest are left for the next pass.
+///
+/// `mode` is the run record's mode of each slice: single-shot, or the
+/// fallback of a harness pass. `completions` is the model a test passes;
+/// `None` is the AI service.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn split_overflowing_batch(
     perspective: &mut PerspectiveInstance,
@@ -41,6 +47,8 @@ pub(super) async fn split_overflowing_batch(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
+    mode: &'static str,
+    completions: Option<Arc<dyn CompletionSource>>,
     mint_scopes: &[Scope],
 ) -> anyhow::Result<InterpretationOutcome> {
     if transcript.is_empty()
@@ -66,6 +74,8 @@ pub(super) async fn split_overflowing_batch(
             emit_debug_events,
             emit_ctx,
             flow_filter,
+            mode,
+            completions,
             mint_scopes,
         )
         .await;
@@ -107,6 +117,8 @@ pub(super) async fn split_overflowing_batch(
             emit_debug_events,
             emit_for_slice,
             flow_filter,
+            mode,
+            completions.clone(),
             mint_scopes,
         )
         .await;
@@ -165,6 +177,10 @@ fn merge_outcomes(outcomes: Vec<InterpretationOutcome>) -> InterpretationOutcome
     let mut bases = Vec::new();
     let mut flow_proposals = Vec::new();
     let mut debug = None;
+    // Every slice runs single-shot (`run_interpretation_once`), in one mode.
+    let mode = outcomes
+        .first()
+        .map_or(super::run::RUN_MODE_SINGLE_SHOT, |o| o.mode);
     for outcome in outcomes {
         bases.extend(outcome.bases);
         flow_proposals.extend(outcome.flow_proposals);
@@ -174,6 +190,7 @@ fn merge_outcomes(outcomes: Vec<InterpretationOutcome>) -> InterpretationOutcome
         bases,
         debug,
         flow_proposals,
+        mode,
     }
 }
 
