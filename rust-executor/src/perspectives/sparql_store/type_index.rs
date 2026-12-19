@@ -38,13 +38,15 @@
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
 //!   links, in the same transaction. A link whose predicate no rule names costs nothing.
 //! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and
-//!   [`rebuild_committed`] computes every subject again from the committed links, in parallel
-//!   chunks, for the shared store and for every private store alike. It loads the
-//!   derived quads through the bulk loader, in one ingest: a transaction's write batch would
-//!   slow every read of the rebuild and its commit, both growing faster than the number of
-//!   subjects. The graphs are empty until the ingest, so the store is `types_dirty` meanwhile
-//!   and readers use structural membership. [`rebuild`] does the same inside a transaction, for
-//!   a caller that has links to write first (reload, restore).
+//!   [`rebuild`] computes every subject again, in one transaction, for the shared store and
+//!   for every private store alike: readers keep the old graphs until the new ones commit.
+//! - A bulk import: the store is `types_dirty` from before the load commits until the rebuild
+//!   that follows it succeeds, so readers use structural membership. That rebuild is
+//!   [`rebuild_committed`]: it reads the committed links and writes the derived quads in one
+//!   small transaction per chunk of subjects, each chunk derived on one thread per core. In
+//!   one transaction, the write batch would slow every read of the rebuild and its commit,
+//!   both growing faster than the number of subjects. A private store rebuilds this way
+//!   after its own import.
 //! - The executor starts: the store holds no rules, so the perspective gives them when it
 //!   opens a stored store (`initialize_from_db`), after the start-up sweep and migrations,
 //!   which do not refresh the index themselves.
@@ -509,7 +511,7 @@ fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
 }
 
 /// Throw the derived graphs away and compute every subject again with `rules`, reading and
-/// writing `tx`: for a caller whose links are not committed yet. The `rdfs:subClassOf`
+/// writing `tx`, so readers see the old graphs until it commits. The `rdfs:subClassOf`
 /// statements of the abstract classes are written by the shared store only (`peer` is `None`).
 /// Returns how many `rdf:type` triples the admitted graph holds.
 pub fn rebuild(
@@ -542,12 +544,12 @@ pub fn rebuild(
 }
 
 /// [`rebuild`] for links the store already committed, the case after a bulk import. The links
-/// are read from the store, so no read merges with a write batch, and the derived quads go in
-/// one transaction per chunk of subjects, so no batch grows with the size of the store. Each
-/// chunk is derived on one thread per core. The graphs are cleared first, so
-/// **readers see no complete index until the last chunk commits**: the caller holds the writer
-/// lock and has the store `types_dirty`, which sends readers to the structural membership
-/// meanwhile.
+/// are read from the store, so no read merges with a write batch. The derived quads go in one
+/// small transaction per chunk of subjects, so no transaction and no commit grows with the
+/// number of subjects. Each chunk is derived on one thread per core. The graphs are cleared
+/// first, so **readers see no full index until the last chunk commits**: the caller holds the
+/// writer lock and has the store `types_dirty` (after a bulk import), which sends readers to
+/// the structural membership meanwhile.
 /// `store` is the shared store, or a private store with the shared store as `peer`.
 pub fn rebuild_committed(
     store: &Store,
@@ -587,22 +589,28 @@ fn derive_parallel(
     rules: &TypeRules,
     subjects: &[NamedNode],
 ) -> Result<(Vec<Quad>, usize), Error> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let share = subjects.len().div_ceil(threads).max(1);
-    let parts: Vec<Result<(Vec<Quad>, usize), Error>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = subjects
-            .chunks(share)
-            .map(|part| scope.spawn(move || derive_chunk(store, peer, rules, part)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!("type index rebuild: a worker panicked"))
+    // The wasm32 build has no threads.
+    #[cfg(target_arch = "wasm32")]
+    let parts = vec![derive_chunk(store, peer, rules, subjects)];
+    #[cfg(not(target_arch = "wasm32"))]
+    let parts: Vec<Result<(Vec<Quad>, usize), Error>> = {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = subjects.len().div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = subjects
+                .chunks(share)
+                .map(|part| scope.spawn(move || derive_chunk(store, peer, rules, part)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("type index rebuild: a worker panicked"))
+                    })
                 })
-            })
-            .collect()
-    });
+                .collect()
+        })
+    };
     let mut quads = Vec::new();
     let mut held = 0;
     for part in parts {
@@ -900,8 +908,9 @@ mod tests {
         out
     }
 
-    /// The rebuild after a bulk import reads the committed store and loads the derived quads in
-    /// bulk; it derives what the incremental refresh and the rebuild in a transaction derive.
+    /// The rebuild after a bulk import reads the committed store and writes the derived quads
+    /// one chunk per transaction; it derives what the incremental refresh and the rebuild in a
+    /// transaction derive.
     #[test]
     fn a_committed_rebuild_derives_what_the_other_paths_derive() {
         let (store, signer) = store_with_rules();

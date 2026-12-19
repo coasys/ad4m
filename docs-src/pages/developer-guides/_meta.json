@@ -7,5 +7,6 @@
     "ai": "Local AI inference with AD4M",
     "mcp": "MCP Server (AI Agent Integration)",
     "cli": "Using the AD4M CLI",
-    "executor-config": "Executor config file"
+    "executor-config": "Executor config file",
+    "networks": "Networks and network seeds"
 }

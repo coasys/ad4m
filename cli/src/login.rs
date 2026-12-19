@@ -25,12 +25,88 @@ pub fn token_dir() -> PathBuf {
     crate::startup::token_dir()
 }
 
-/// The token stored for `executor_url`, after the version rule runs.
-/// `None` when this version has none and no older version of the same minor
-/// line stored one for this executor.
+/// What the token store holds for an executor URL before any socket opens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoredLookup {
+    /// No token for this URL, under this version or an adoptable older one.
+    Nothing,
+    /// One seed names the token: the one the remembered URL recorded, or the only one stored.
+    One(String),
+    /// Several seeds are stored for the URL (it served several networks) and the remembered
+    /// URL does not name one: only the executor's live seed can pick.
+    Ambiguous,
+}
+
+/// The candidates for `url` in `store`. Counts the tokens an older version of the same minor
+/// line stored too: [`TokenStore::token`] adopts them.
+pub fn stored_lookup(store: &TokenStore, url: &str) -> Result<StoredLookup> {
+    let url = normalize_base_url(url);
+    let candidates = store.candidate_seeds(&url, APP_NAME)?;
+    if candidates.is_empty() {
+        return Ok(StoredLookup::Nothing);
+    }
+    let remembered = store
+        .last_url(APP_NAME)?
+        .filter(|r| normalize_base_url(&r.url) == url)
+        .and_then(|r| r.seed_hash)
+        .filter(|seed| candidates.contains(seed));
+    Ok(match (remembered, candidates.as_slice()) {
+        (Some(seed), _) => StoredLookup::One(seed),
+        (None, [seed]) => StoredLookup::One(seed.clone()),
+        (None, _) => StoredLookup::Ambiguous,
+    })
+}
+
+/// The token stored for `executor_url`, after the version rule runs, without a socket.
+/// `None` when nothing is stored, and when the lookup is [`StoredLookup::Ambiguous`]: a
+/// guess would present another network's. A command that presents the token uses
+/// [`verified_token`], which reads the live seed first.
 pub fn stored_token(executor_url: &str) -> Result<Option<String>> {
     let url = normalize_base_url(executor_url);
-    TokenStore::new(token_dir()).token(&url, APP_NAME)
+    let store = TokenStore::new(token_dir());
+    match stored_lookup(&store, &url)? {
+        StoredLookup::One(seed) => store.token(&url, &seed, APP_NAME),
+        StoredLookup::Nothing | StoredLookup::Ambiguous => Ok(None),
+    }
+}
+
+/// The token for `url` under `live_seed`, the seed the executor reported. Selects (and,
+/// from an older version of the same minor line, adopts) only that seed's token; never
+/// another network's stored for the same URL.
+pub fn token_for_live_seed(
+    store: &TokenStore,
+    url: &str,
+    live_seed: Option<&str>,
+) -> Result<Option<String>> {
+    match live_seed {
+        Some(seed) => store.token(&normalize_base_url(url), seed, APP_NAME),
+        None => Ok(None),
+    }
+}
+
+/// The stored credential for a command that will present it. The lookup's seed is the
+/// executor's live one, read with `runtime.info` over an anonymous socket first: the URL
+/// may serve another network than the one a token was stored for, and a credential
+/// presented to it would travel there. Whether one seed or several are stored, the live
+/// seed picks. An executor that does not report its seed gets no stored credential. With
+/// nothing stored no socket is opened at all.
+pub async fn verified_token(executor_url: &str) -> Result<Option<String>> {
+    let url = normalize_base_url(executor_url);
+    let store = TokenStore::new(token_dir());
+    if stored_lookup(&store, &url)? == StoredLookup::Nothing {
+        return Ok(None);
+    }
+    let client = Ad4mClient::connect(url.clone(), String::new())
+        .await
+        .with_context(|| format!("cannot connect to {url}"))?;
+    let seed = client
+        .runtime
+        .info()
+        .await
+        .ok()
+        .map(|info| info.network.seed_hash);
+    client.ws().close().await;
+    token_for_live_seed(&store, &url, seed.as_deref())
 }
 
 /// Refuse a plaintext executor that is not on loopback, unless
@@ -103,6 +179,7 @@ pub async fn login(
     let logged_in = session.url().unwrap_or(&url).to_string();
     match state {
         AuthState::Authenticated => {
+            ensure_credential_saved(session.credential_unsaved(), &logged_in, &url)?;
             println!("Logged in to {logged_in}");
             println!("Token file: {}", session.store().path().display());
             Ok(())
@@ -114,6 +191,17 @@ pub async fn login(
             bail!("could not log in to {url}")
         }
     }
+}
+
+/// A login whose token could not be saved did not log in: an executor that reports no network
+/// leaves nothing to key the token by.
+fn ensure_credential_saved(credential_unsaved: bool, logged_in: &str, url: &str) -> Result<()> {
+    if credential_unsaved {
+        bail!(
+            "{logged_in} did not report its network, so no credential was saved. Run `ad4m login {url}` again once it does"
+        );
+    }
+    Ok(())
 }
 
 /// How long the admin login waits for the socket to open. A listener that
@@ -137,9 +225,19 @@ async fn login_with_admin(url: &str, credential: &str) -> Result<()> {
         .status()
         .await
         .with_context(|| format!("the admin credential was refused by {url}"))?;
+    // The token store keys on the seed hash of the network the executor runs
+    // on: one that cannot report it records no login — a "Logged in" whose
+    // token nothing can find is a lie.
+    let seed = client
+        .runtime
+        .info()
+        .await
+        .with_context(|| format!("{url} did not report its network"))?
+        .network
+        .seed_hash;
     let store = TokenStore::new(token_dir());
-    store.set_token(url, APP_NAME, credential)?;
-    store.set_last_url(APP_NAME, url, true)?;
+    store.set_token(url, &seed, APP_NAME, credential)?;
+    store.set_last_url(APP_NAME, url, true, Some(&seed))?;
     println!("Logged in to {url}");
     println!(
         "Token file: {}",
@@ -303,8 +401,78 @@ pub(crate) mod transport_probe {
 
 #[cfg(test)]
 mod tests {
+    /// U serves network A, then B, then the CLI talks to V, then U serves A again, and the
+    /// CLI was upgraded within the minor line on the way. Each step selects only the live
+    /// seed's token, adopting an older version's for a URL that is not the last one.
+    #[test]
+    fn the_live_seed_picks_the_token_across_network_changes_and_an_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let (u, v) = ("ws://u.example:12000", "ws://v.example:12000");
+        let old = TokenStore::with_version(dir.path(), "0.12.0");
+        old.set_token(u, "sha256:A", APP_NAME, "token-UA").unwrap();
+        old.set_last_url(APP_NAME, u, false, Some("sha256:A"))
+            .unwrap();
+        assert_eq!(
+            stored_lookup(&old, u).unwrap(),
+            StoredLookup::One("sha256:A".into())
+        );
+        // U now serves B: a second token for U.
+        old.set_token(u, "sha256:B", APP_NAME, "token-UB").unwrap();
+        old.set_last_url(APP_NAME, u, false, Some("sha256:B"))
+            .unwrap();
+        // Then V.
+        old.set_token(v, "sha256:C", APP_NAME, "token-VC").unwrap();
+        old.set_last_url(APP_NAME, v, false, Some("sha256:C"))
+            .unwrap();
+
+        // Same-minor upgrade: the new version has stored nothing yet.
+        let new = TokenStore::with_version(dir.path(), "0.12.1");
+        assert_eq!(
+            stored_lookup(&new, "ws://w.example:12000").unwrap(),
+            StoredLookup::Nothing
+        );
+        // U is not the last URL and has two seeds: ambiguous, no guess without a socket.
+        assert_eq!(stored_lookup(&new, u).unwrap(), StoredLookup::Ambiguous);
+        // U serves A again: only A's token, adopted from the older version.
+        assert_eq!(
+            token_for_live_seed(&new, u, Some("sha256:A"))
+                .unwrap()
+                .as_deref(),
+            Some("token-UA")
+        );
+        // An executor that does not report its seed, or reports another, gets nothing.
+        assert_eq!(token_for_live_seed(&new, u, None).unwrap(), None);
+        assert_eq!(
+            token_for_live_seed(&new, u, Some("sha256:Z")).unwrap(),
+            None
+        );
+        // U serving B still finds B's (not A's).
+        assert_eq!(
+            token_for_live_seed(&new, u, Some("sha256:B"))
+                .unwrap()
+                .as_deref(),
+            Some("token-UB")
+        );
+        // The last URL keeps its single candidate.
+        assert_eq!(
+            stored_lookup(&new, v).unwrap(),
+            StoredLookup::One("sha256:C".into())
+        );
+    }
+
     use super::*;
     use std::time::Duration;
+
+    /// The login path calls this before it prints "Logged in": an unsaved credential is an
+    /// error naming the URL to retry, so the CLI exits non-zero and prints no success line.
+    #[test]
+    fn an_unsaved_credential_fails_the_login() {
+        let err = ensure_credential_saved(true, "http://host:1", "http://host:1").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("no credential was saved"), "{text}");
+        assert!(text.contains("ad4m login http://host:1"), "{text}");
+        assert!(ensure_credential_saved(false, "http://host:1", "http://host:1").is_ok());
+    }
 
     /// `ad4m login http://remote --admin-credential` must refuse before the
     /// credential is placed in a plaintext socket URL.

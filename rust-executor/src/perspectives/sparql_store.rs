@@ -3464,10 +3464,11 @@ impl SparqlStore {
             return Ok(0);
         }
         // After a bulk import the rebuild reads the committed links (the writer lock keeps every
-        // other write out) and writes the derived graphs one chunk per transaction. That is no
-        // atomic swap with the clearing of the old ones, so the store has been dirty since before
-        // the import committed (`invalidate_types`) and stays so until the caller publishes. A
-        // change of rules rebuilds in one transaction: readers keep the old graphs until it
+        // other write out) and writes both derived sets one chunk per transaction. That is no
+        // atomic swap with the clearing of the old graphs, so the store has been dirty since
+        // before the import committed (`invalidate_types`) and stays so until this rebuild
+        // succeeds: readers test the links meanwhile. A change of rules rebuilds in one
+        // transaction: readers may trust the index, so they keep the old graphs until it
         // commits. An import into a private store alone leaves this store's graphs as they are.
         let held = if imported {
             type_index::rebuild_committed(&self.store, self.peer_store(), &rules)?
@@ -11795,6 +11796,7 @@ mod tests {
         };
         let sizes = std::env::var("TYPE_REBUILD_SIZES").unwrap_or("10000,50000,100000".into());
         for n in sizes.split(',').map(|s| s.trim().parse::<usize>().unwrap()) {
+            assert!(n > 0, "TYPE_REBUILD_SIZES: every size must be above 0");
             let links: Vec<DecoratedLinkExpression> = (0..n * 3)
                 .into_par_iter()
                 .map(|i| {
@@ -11850,7 +11852,7 @@ mod tests {
                 .unwrap();
             eprintln!("type rebuild: {n} subjects in {:?}", t.elapsed());
             assert_eq!(
-                type_index::types_of(&svc, type_index::ALL_GRAPH, "t://m/7"),
+                type_index::types_of(&svc, type_index::ALL_GRAPH, &format!("t://m/{}", n - 1)),
                 vec!["t://Entry", "t://Message"]
             );
         }

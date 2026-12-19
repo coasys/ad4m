@@ -19,6 +19,19 @@ pub fn built_for() -> ad4m_ldk::network::Network {
     ad4m_ldk::network::Network::default()
 }
 
+/// Web builds have no local seed selection; report their existing network default.
+pub fn selected_network() -> ad4m_ldk::network::Network {
+    built_for()
+}
+
+/// The web executor has no seed and no service URLs to report: only its network default.
+pub fn network_info() -> crate::types::NetworkDescriptor {
+    crate::types::NetworkDescriptor {
+        name: built_for().to_string(),
+        ..Default::default()
+    }
+}
+
 pub struct RuntimeService;
 
 static RUNTIME: RuntimeService = RuntimeService;

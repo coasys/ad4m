@@ -103,13 +103,14 @@ for (const lang of LANGUAGES) {
     console.log(lang.role + ": " + hash);
 }
 
-// Build seed JSON. It carries the network of the committed seed (the one the executor is built
-// with): an executor refuses a seed built for another network.
-const committedSeed = JSON.parse(
-    readFileSync(join(import.meta.dirname, "../../rust-executor/src/mainnet_seed.json"), "utf8")
-);
+// Build seed JSON. It carries the committed seed's network, services and identity store (the
+// default network's seed in seeds/, the one the executor is built with): an executor refuses
+// a seed built for another network, and every field a seed needs comes through.
+const seedsDir = join(import.meta.dirname, "../../seeds");
+const network = readFileSync(join(seedsDir, "default-network.txt"), "utf8").trim();
+const committedSeed = JSON.parse(readFileSync(join(seedsDir, `${network}.json`), "utf8"));
 const seed = {
-    ...(committedSeed.network ? { network: committedSeed.network } : {}),
+    ...committedSeed,
     trustedAgents: [],
     knownLinkLanguages: [addresses.linkLanguage],
     directMessageLanguage: "",

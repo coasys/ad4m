@@ -67,8 +67,12 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   event *at the head's own seq*:
   - the same hash: the store is behind on the cached branch. `CacheError::Behind`: nothing
     recorded, nobody alerted, the cached log and its accepted head stay (the trusted seq does
-    not move back). Callers treat it as a soft miss: `refreshed_or_cached` and the resolver
-    answer from the cache (`identity.resolve` lists the store in `coasys:skipped`, "the store
+    not move back). Read-only callers treat it as a soft miss: `refreshed_or_cached` (`devices`,
+    `is_linked`, `identity.log` without `fresh` on an empty cache), `identity.status` and the
+    resolver answer from the cache; `identity.log` with `fresh: true` and `identity.unlinkSelf`
+    call `KelCache::refresh` and answer its error (`503` here; `409 newer-format` for an event of
+    a later format, which `identity.status` shows as `newerFormat: { seq, format }`; a link's
+    signer lookup answers pending on every refresh error but `NotFound`). `identity.resolve` lists the store in `coasys:skipped` ("the store
     is behind"), and the next refresh window reads the store again. `KelCache::refresh`
     notes it per log (`store_behind`, in memory): `identity.status` answers
     `storeBehind: { since, seq }` (the first refresh that saw it, the store's head seq or
@@ -151,19 +155,18 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   the store commits anything: a
   log the executor can never accept would still take the agent's key for every identity.
 - **The store is the network's.** A network is its bootstrap seed (`<data>/mainnet_seed.seed`,
-  which `init` writes from the seed compiled in, `mainnet_seed.json`, or from
-  `--network-bootstrap-seed`); the seed's optional `identityStore` (`{ url, keys }`,
-  `runtime_service::IdentityStoreSeed`, carried from `cli/seed_proto.json` by
-  `dev generate-bootstrap`) names its store. The compiled-in seed names
-  `https://store.ad4m.dev` and is development's (`"network": "development"`; a staging release seals
-  it as `staging`, and a seed with no field is staging's); a production release seals
-  it to `https://store.coasys.id` and `"network": "production"` before the build
-  (`scripts/network-seed.cjs`). A build belongs to that one network:
-  `IdentitySettings::check_for(Network)` refuses `identity.storeUrl`/`storeKeys` in a
-  production build, and `runtime_service::check_seed` refuses a seed of the other network. A seed with no `identityStore` means the store of the network this executor
-  was built for, the compiled-in seed's (`RuntimeService::identity_store`, parsed once): a
-  seed file written before the field existed keeps working on upgrade without re-running
-  `init` (which can wipe agent keys); a seed for another network names its own store. The
+  which `init` writes from the seed compiled in, `seeds/<network>.json`, or from
+  `--network-bootstrap-seed`); the seed's `identityStore` (`{ url, keys }`,
+  `runtime_service::IdentityStoreSeed`, required) names its store. The committed seeds name
+  development's `https://store-dev.coasys.app` and staging's `https://store.ad4m.dev`; a
+  staging release seals `seeds/default-network.txt` to `staging`, and a production release
+  seals it to `production` and fills `seeds/production.json` with
+  `https://store.coasys.id` before the build (`scripts/network-seed.cjs`). A build belongs to
+  its selected network: `IdentitySettings::check_for(Network)` refuses
+  `identity.storeUrl`/`storeKeys` in a production build, and `runtime_service::check_seed`
+  refuses a seed of the other network. The store the seed names is the loaded seed's for
+  development and staging, the compiled-in production seed's for a production executor
+  (`RuntimeService::identity_store`). The
   `identityStore` object ignores fields it does not know, so a newer seed stays readable;
   `url` and `keys` are required. There is no built-in default store in code beyond the
   compiled-in seed (none in the agent language).
