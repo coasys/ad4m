@@ -185,7 +185,7 @@ impl IdentitySettings {
     /// The store keys and URL as the executor can use them ([`check_store_keys`],
     /// [`check_store_url`]), the error naming where each came from. Checked at start.
     pub fn check(&self) -> Result<(), String> {
-        self.check_for(crate::runtime_service::built_for())
+        self.check_for(crate::runtime_service::selected_network())
     }
 
     /// [`IdentitySettings::check`] for a build of `network`. A production build takes its store

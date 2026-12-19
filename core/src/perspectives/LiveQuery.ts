@@ -317,6 +317,26 @@ export class LiveSubscription {
         if (recovered) this.#emit({ state: 'open' })
     }
 
+    /**
+     * The connection the result came from turned out to be another network's (the seed
+     * `runtime.info` reported changed): the result is dropped — the snapshot goes back to
+     * `loading`, so no view or one-shot read serves it again — and the subscription opens
+     * again on the new network. `changes` keeps counting: a write's barrier is not lowered.
+     */
+    drop(): void {
+        if (this.#disposed) return
+        // The executor's side of the old subscription ended with the socket it was on.
+        this.#id = undefined
+        this.#revision = 0
+        this.#result = undefined
+        this.#key = undefined
+        this.#buffer = null
+        this.#reopening = false
+        this.#snapshot = { status: 'loading', reopening: false, initial: false }
+        this.#notify()
+        this.#reopen()
+    }
+
     /** Open the subscription again, and keep trying with backoff
      *  (`reopenDelay`) while each attempt fails, until one succeeds, a newer
      *  start takes over, or the query is disposed. One failed attempt used

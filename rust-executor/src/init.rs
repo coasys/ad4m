@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use super::utils::ad4m_data_directory;
 use crate::exit::DataFolderLock;
-use crate::globals::{AD4M_VERSION, MAINNET_JSON, OLDEST_VERSION};
+#[cfg(test)]
+use crate::globals::MAINNET_JSON;
+use crate::globals::{AD4M_VERSION, OLDEST_VERSION};
 use crate::runtime_service::{check_seed, BootstrapSeed};
 
 /// Sets up the ad4m data directory and config files ready for the executor to consume
@@ -198,8 +200,8 @@ fn dangerous_reset_target(canonical: &Path) -> bool {
 /// file — a symlink at a marker name is refused outright (an executor writes no
 /// symlinks there), and anything else is skipped: a directory, so a parent that
 /// merely contains a folder named `ad4m` (a checkout, the CLI's config dir) is
-/// not the executor's, and `mainnet_seed.json` is no marker (the source tree
-/// ships a file by that name).
+/// not the executor's, and `mainnet_seed.json` is no marker (executors before
+/// the networks split wrote a file by that name).
 fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), AnyError> {
     let mut primary = false;
     let mut secondary = 0;
@@ -436,12 +438,54 @@ fn partial_seed(app_data_path: &Path, call: u64) -> PathBuf {
     app_data_path.join(format!("{SEED_FILE}.{}-{call}.partial", std::process::id()))
 }
 
-/// The seed to write: the one at `network_bootstrap_seed`, else the compiled-in one.
+/// Selects the network this process runs on (`init --network`, `run --network`), before any data
+/// folder or seed is looked at: the default data folder, the compiled-in seed and every seed check
+/// follow it. `None` keeps the build's own network. Choosing production on a build that is not a
+/// production build is allowed, and said loudly on stderr; so is choosing it explicitly at all.
+/// A data folder of another network stays refused: the selection must match the folder.
+pub fn select_network(network: Option<ad4m_ldk::network::Network>) -> Result<(), String> {
+    let Some(network) = network else {
+        return Ok(());
+    };
+    if let Some(warning) = selection_warning(network, crate::runtime_service::built_for()) {
+        eprintln!("{warning}");
+        warn!("{warning}");
+    }
+    crate::runtime_service::select_network(network)
+}
+
+/// What to tell the operator when `selected` is chosen on a build of `built`. Production always
+/// gets a banner: it is the network with real agents and real money.
+fn selection_warning(
+    selected: ad4m_ldk::network::Network,
+    built: ad4m_ldk::network::Network,
+) -> Option<String> {
+    use ad4m_ldk::network::Network;
+    match (selected, built) {
+        (Network::Production, Network::Production) => Some(
+            "*** NETWORK: PRODUCTION (selected explicitly). Real agents, real identities, \
+             real HoloFuel. ***"
+                .to_string(),
+        ),
+        (Network::Production, built) => Some(format!(
+            "*** NETWORK: PRODUCTION, selected on a {built} build. This executor joins the \
+             production network with its production identity store and services. ***"
+        )),
+        (selected, built) if selected != built => Some(format!(
+            "Network: {selected} (selected explicitly; this build defaults to {built})."
+        )),
+        _ => None,
+    }
+}
+
+/// The seed to write: the one at `network_bootstrap_seed`, else the compiled-in seed of the
+/// selected network.
 fn read_seed(network_bootstrap_seed: Option<String>) -> Result<String, Box<dyn Error>> {
     Ok(match network_bootstrap_seed {
         None => {
-            info!("No bootstrap seed supplied... using the one found in local files");
-            MAINNET_JSON.to_string()
+            let network = crate::runtime_service::selected_network();
+            info!("No bootstrap seed supplied: using the compiled-in {network} seed");
+            crate::runtime_service::embedded_seed(network).to_string()
         }
         Some(seed_path) => fs::read_to_string(PathBuf::from(seed_path))?,
     })
@@ -472,6 +516,9 @@ pub fn check_seed_text(seed: &str) -> Result<(), Box<dyn Error>> {
     let new = serde_json::from_str::<BootstrapSeed>(seed)
         .map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
     check_seed(&new, "the bootstrap seed")?;
+    // The runtime hashes the seed to name its network: a seed that cannot be canonicalised is refused here.
+    crate::runtime_service::seed_hash(seed)
+        .map_err(|e| format!("The bootstrap seed cannot be hashed: {e}"))?;
     Ok(())
 }
 
@@ -574,6 +621,32 @@ fn clean_ad4m_data(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn choosing_production_is_always_said_loudly() {
+        use ad4m_ldk::network::Network::*;
+        for built in [Development, Staging, Production] {
+            let warning = super::selection_warning(Production, built).unwrap();
+            assert!(warning.contains("PRODUCTION"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn choosing_another_network_than_the_build_is_said_and_the_own_one_is_quiet() {
+        use ad4m_ldk::network::Network::*;
+        assert!(super::selection_warning(Development, Staging)
+            .unwrap()
+            .contains("development"));
+        assert_eq!(super::selection_warning(Staging, Staging), None);
+        assert_eq!(super::selection_warning(Development, Development), None);
+    }
+
+    #[test]
+    fn no_selection_keeps_the_build_network() {
+        let before = crate::runtime_service::selected_network();
+        super::select_network(None).unwrap();
+        assert_eq!(crate::runtime_service::selected_network(), before);
+    }
+
     use super::*;
     use crate::runtime_service::built_for;
     use ad4m_ldk::network::Network;
@@ -599,6 +672,17 @@ mod tests {
             .collect()
     }
 
+    /// A seed with a number the seed type does not declare cannot be canonicalised, so startup
+    /// refuses it before the runtime service would fail to load it.
+    #[test]
+    fn a_seed_that_cannot_be_hashed_is_refused() {
+        let mut seed: serde_json::Value =
+            serde_json::from_str(&seed_of(built_for().as_str())).unwrap();
+        seed["futureVersion"] = 1.into();
+        let err = check_seed_text(&seed.to_string()).unwrap_err();
+        assert!(err.to_string().contains("cannot be hashed"), "{err}");
+    }
+
     /// A build refuses the seed and the data folder of each of the other two networks, with the
     /// network named, and a folder without a seed file or with this build's seed is taken.
     #[test]
@@ -618,17 +702,15 @@ mod tests {
         check_data_folder_network(dir.path()).unwrap();
     }
 
-    /// A folder whose seed has no `network` is staging's: only a staging build takes it.
+    /// A folder whose seed has no `network` does not parse: its network is unknown, so every
+    /// build refuses it.
     #[test]
-    fn a_data_folder_without_a_network_is_staging() {
+    fn a_data_folder_seed_without_a_network_is_refused() {
         let mut seed: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
         seed.as_object_mut().unwrap().remove("network");
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(SEED_FILE), seed.to_string()).unwrap();
-        assert_eq!(
-            check_data_folder_network(dir.path()).is_ok(),
-            built_for() == Network::Staging
-        );
+        assert!(check_data_folder_network(dir.path()).is_err());
     }
 
     /// A data folder with state `init`'s cleanup deletes, a last-seen version old enough to
@@ -784,7 +866,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("cannot run another's"), "{err}");
+        assert!(err.contains("Refusing to mix network data"), "{err}");
         assert_untouched(dir.path(), None);
     }
 
@@ -913,9 +995,9 @@ mod tests {
         assert!(dir.path().join("other-app/config.toml").exists());
     }
 
-    /// One weak file is no evidence: `mainnet_seed.json` (the name the source
-    /// tree ships its seed under) or a lone `ad4m.log` does not prove the
-    /// folder is the executor's own.
+    /// One weak file is no evidence: `mainnet_seed.json` (the name executors
+    /// before the networks split wrote their seed under) or a lone `ad4m.log`
+    /// does not prove the folder is the executor's own.
     #[test]
     fn reset_refuses_a_single_weak_marker() {
         for marker in ["mainnet_seed.json", "ad4m.log", "last-seen-version"] {

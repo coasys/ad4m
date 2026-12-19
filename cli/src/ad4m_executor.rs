@@ -60,6 +60,7 @@ mod run_config;
 mod runtime;
 mod unyt;
 
+use ad4m_ldk::network::Network;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dev::DevFunctions;
@@ -125,6 +126,13 @@ enum Domain {
         data_path: Option<String>,
         #[arg(short, long, action)]
         network_bootstrap_seed: Option<String>,
+        /// The network to initialise for: development, staging or production. Default: the
+        /// network this build is for. Each network has its own default data folder
+        /// (`~/.ad4m-dev`, `~/.ad4m-staging`, `~/.ad4m`) and compiled-in seed. A data folder
+        /// already initialised for another network is refused; select its network to reuse it.
+        /// Choosing production is announced loudly.
+        #[arg(long, env = "AD4M_NETWORK", value_parser = run_config::non_empty(Network::parse))]
+        network: Option<Network>,
         /// The did:scid of the identity that operates this executor. Recorded only while the
         /// data folder has no operator; another identity never replaces it (only the recorded
         /// operator can). On a data folder already initialized, only the operator is recorded
@@ -279,10 +287,15 @@ async fn main() -> Result<()> {
     if let Domain::Init {
         data_path,
         network_bootstrap_seed,
+        network,
         operator,
         reset,
     } = args.domain
     {
+        if let Err(e) = rust_executor::init::select_network(network) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         let with_operator = operator.is_some();
         let reset_port = if reset {
             startup::reset_executor_port(data_path.as_deref())?
@@ -387,6 +400,11 @@ async fn main() -> Result<()> {
         command: ConfigCommand::Print(run_args),
     } = args.domain
     {
+        // As `run` does: the network picks the data folder and the transport defaults printed.
+        if let Err(e) = rust_executor::init::select_network(run_args.network) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         let resolved = run_args.resolve(process_env)?;
         println!(
             "{}",
@@ -420,6 +438,10 @@ async fn main() -> Result<()> {
             eprintln!("{message}");
             exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         };
+        // Before anything resolves the data folder or reads a seed: both follow the network.
+        if let Err(e) = rust_executor::init::select_network(run_args.network) {
+            refused(e);
+        }
         let ResolvedRun {
             mut config,
             unlock_passphrase,

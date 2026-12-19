@@ -1,10 +1,10 @@
-# Keeps the network seed equal to the bootstrap languages on dev, with no
+# Keeps the network seeds equal to the bootstrap languages on dev, with no
 # person in the loop. On every push to dev that touches cli/seed_proto.json or
 # a language it references, it builds those languages, publishes them with the
 # trusted agent of the `bootstrap-publish` environment (`ad4m-executor dev
-# generate-bootstrap`), and commits the seed that command writes to both
-# copies: cli/mainnet_seed.json and rust-executor/src/mainnet_seed.json (the
-# one globals.rs compiles in). staging and main get the seed through the usual
+# generate-bootstrap`, which writes seeds/development.json), propagates the new
+# language fields to staging and production with scripts/build-network-seeds.mjs,
+# and commits seeds/. staging and main get the seeds through the usual
 # release merge; their release workflows refuse a seed whose languages are not
 # in the store (.github/actions/check-seed-published).
 #
@@ -244,23 +244,25 @@ jobs:
           unset AD4M_BOOTSTRAP_AGENT_JSON AD4M_BOOTSTRAP_PASSPHRASE
           chmod +x ../target/release/ad4m-executor
           # `-`: the passphrase comes from stdin, not the process's arguments.
-          # The proto's seedOutputs are both seed copies.
+          # The proto's seedOutputs is seeds/development.json.
           printf '%s\n' "$passphrase" \
             | ../target/release/ad4m-executor dev generate-bootstrap "$agent" - seed_proto.json
+          cd ..
+          # The other networks' seeds pin the same languages: propagate them.
+          node scripts/build-network-seeds.mjs all
 
       # A language someone else uploaded first keeps that uploader's meta: the
       # publish counts the existing key as stored. Nothing is committed then.
       - name: Every language the new seed pins is installable
         uses: ./.github/actions/check-seed-published
         with:
-          seed: rust-executor/src/mainnet_seed.json
+          seed: seeds/development.json
 
       - name: Did the seed change?
         id: diff
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git diff --no-index --quiet cli/mainnet_seed.json rust-executor/src/mainnet_seed.json
-          if git diff --quiet -- cli/mainnet_seed.json rust-executor/src/mainnet_seed.json; then
+          if git diff --quiet -- seeds/; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "The seed did not change: dev already pins these languages." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -271,9 +273,7 @@ jobs:
         if: ${{ steps.diff.outputs.changed == 'true' }}
         with:
           name: seed
-          path: |
-            cli/mainnet_seed.json
-            rust-executor/src/mainnet_seed.json
+          path: seeds/
           if-no-files-found: error
           retention-days: 14
 
@@ -321,18 +321,21 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          files=(cli/mainnet_seed.json rust-executor/src/mainnet_seed.json)
+          files=(development.json staging.json production.json)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           message="chore(seed): pin the bootstrap languages of ${GITHUB_SHA::9}
 
           Published and written by ad4m-executor dev generate-bootstrap in
           $RUN_URL"
-          # Puts the run's seed on HEAD. Fails when HEAD already has it.
+          # Puts the run's languages on HEAD. Fails when HEAD already has them.
+          # Only the language fields come from the artifact (its development.json); every
+          # network profile is HEAD's own networks.json, so a profile change that reached dev
+          # after this run's build is not put back.
           commit_seed() {
-            for f in "${files[@]}"; do cp "$SEED/$f" "$f"; done
-            if git diff --quiet -- "${files[@]}"; then return 1; fi
-            git commit -q -m "$message" -- "${files[@]}"
+            node scripts/build-network-seeds.mjs all --languages "$SEED/development.json"
+            if git diff --quiet -- "${files[@]/#/seeds/}"; then return 1; fi
+            git commit -q -m "$message" -- "${files[@]/#/seeds/}"
           }
 
           if [ "$APP" = true ]; then
@@ -367,7 +370,7 @@ jobs:
             git checkout -q -B "$branch" origin/dev
           fi
           commit_seed || true
-          if git diff --quiet origin/dev HEAD -- "${files[@]}"; then
+          if git diff --quiet origin/dev HEAD -- "${files[@]/#/seeds/}"; then
             echo "dev already has this seed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
