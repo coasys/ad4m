@@ -2045,6 +2045,59 @@ async fn a_failed_read_with_a_queue_stays_pending_without_a_model() {
     assert_eq!(pending_texts(&watcher, "a-queued"), vec!["hello"]);
 }
 
+/// A backoff defers from the clock when the pass backs off. The tick's
+/// start time can already be older than `claim_ttl_ms`.
+#[tokio::test]
+async fn a_backoff_defers_from_the_pass_clock() {
+    use super::claim::{batch_key, write_claim};
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    let mut cfg = config("defer-clock", 0, None);
+    cfg.claim_ttl_ms = 1_000;
+    write_processor(&mut p, &cfg, Some(false), &ctx)
+        .await
+        .expect("write_processor");
+    let hello = turn_ids(&p)
+        .await
+        .into_iter()
+        .find(|turn| turn.text == "hello")
+        .expect("hello turn");
+    let real_now = unix_now_ms();
+    write_claim(
+        &mut p,
+        "defer-clock",
+        &batch_key(&[hello.id.clone()]),
+        "aaa:peer",
+        real_now + 60_000,
+        &ctx,
+    )
+    .await
+    .expect("peer claim");
+    let mut rx = subscribe().await;
+    let mut watcher = WatcherState::new();
+    // Older than the claim TTL, so `now_ms + claim_ttl_ms` is already past.
+    p.run_auto_processor_tick(&mut watcher, real_now - 5_000, &ctx)
+        .await;
+    let events = drain_events(&mut rx);
+    let backed_off = events.iter().any(|event| {
+        event.processor_id == "defer-clock" && event.step == AutoProcessorStep::BackedOff
+    });
+    assert!(backed_off, "the live peer did not win: {events:?}");
+    assert!(
+        watcher.is_deferred("defer-clock", &hello.id, unix_now_ms()),
+        "the backoff deferral already expired with the tick clock"
+    );
+}
+
 /// Teardown during the first awaited pass must not drain the next config.
 /// A check before the loop has already passed.
 #[tokio::test]

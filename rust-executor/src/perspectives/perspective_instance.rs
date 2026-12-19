@@ -7555,8 +7555,19 @@ impl PerspectiveInstance {
                     // only reach us once their links sync. Hold the ids back
                     // until the claim would have expired so we neither re-race
                     // the batch every debounce window nor lose it if the
-                    // winner crashes before writing.
-                    watcher.defer_turns(&cfg.processor_id, &item_ids, now_ms, cfg.claim_ttl_ms);
+                    // winner crashes before writing. The deferral starts now:
+                    // `now_ms` is the tick's start, and a queued read can
+                    // already have outlasted `claim_ttl_ms`.
+                    let defer_now_ms = crate::rt::time::SystemTime::now()
+                        .duration_since(crate::rt::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64;
+                    watcher.defer_turns(
+                        &cfg.processor_id,
+                        &item_ids,
+                        defer_now_ms,
+                        cfg.claim_ttl_ms,
+                    );
                     watcher.clear_standdown(&batch_id);
                 }
                 PassOutcome::NotCandidate { .. } => {
