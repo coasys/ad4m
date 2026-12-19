@@ -303,7 +303,7 @@ and the old build cannot read it afterwards.
    old=$(readlink ~/.local/share/ad4m/current) && systemctl --user stop ad4m-executor.service && cp -a --reflink=auto ~/.ad4m ~/.ad4m.pre-$sha && ln -sfn releases/$sha ~/.local/share/ad4m/current && ~/.local/share/ad4m/current/ad4m-executor init --data-path ~/.ad4m && systemctl --user start ad4m-executor.service
    ```
 
-   Expected: no output. `init` writes the network seed of this build and
+   Expected: no output. `init` writes the universe seed of this build and
    clears state the build can no longer read, as the launcher does on every
    start. The copy takes a while on a large data directory; `--reflink=auto`
    makes it instant on btrfs and XFS.

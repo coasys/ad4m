@@ -112,7 +112,7 @@ export class KeyedCache<V> {
     #refused = false;
     /** Counts {@link markStale} calls (a reset or a refusal is one): a read that sees it change knows the cache was reset under it. */
     #marks = 0;
-    /** Counts {@link dropAll} calls: a stored read that sees it change knows its answer came from another network's keys. */
+    /** Counts {@link dropAll} calls: a stored read that sees it change knows its answer came from another universe's keys. */
     #dropped = 0;
 
     constructor(opts: KeyedCacheOptions<V>) {
@@ -184,9 +184,9 @@ export class KeyedCache<V> {
     }
 
     /**
-     * The values held may be another network's (the seed `runtime.info` reported changed):
+     * The values held may be another universe's (the seed `runtime.info` reported changed):
      * every value, read in flight, error and miss is dropped — no view keeps an old value —
-     * a stored read still on its way is not served (its key space was the other network's),
+     * a stored read still on its way is not served (its key space was the other universe's),
      * and every watched key reads again. Like {@link markStale}, dropping is at once while
      * the telling and the reads wait for the caller to run `deferred`.
      */
@@ -303,7 +303,7 @@ export class KeyedCache<V> {
                 }
                 // A refusal came while the stored value was on its way (it cancelled this flight): the read reaches the source.
                 if (loaded.stored && this.#refused) return this.#read(key, this.#loader(key), flight.awaited);
-                // A seed change did too, and the persistent tier may still hold the other network's value: only the source is read.
+                // A seed change did too, and the persistent tier may still hold the other universe's value: only the source is read.
                 if (loaded.stored && dropped !== this.#dropped) return this.#read(key, () => this.#fromSource(key), flight.awaited);
                 return loaded.value;
             },
@@ -485,7 +485,7 @@ export class KeyedCache<V> {
             const values = await this.#opts.loadMany(chunk);
             chunk.forEach((key, i) => loaded.set(key, { value: values[i] ?? null, stored: false }));
         }));
-        // A seed change while the misses were read: the stored hits are the other network's, read them from the source.
+        // A seed change while the misses were read: the stored hits are the other universe's, read them from the source.
         if (dropped !== this.#dropped) {
             const old = keys.filter(key => loaded.get(key)?.stored);
             for (let i = 0; i < old.length; i += size) {

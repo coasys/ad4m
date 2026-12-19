@@ -911,15 +911,15 @@ fn store_block(status: &IdentityStatus) -> Option<&'static str> {
     }
 }
 
-/// What a step says when the executor has no identity store it can use — its network names none,
+/// What a step says when the executor has no identity store it can use — its universe names none,
 /// or it was given a store URL without that store's key — before the step starts and whenever the
 /// executor refuses for that reason (`no-store-keys`).
 pub const NO_STORE: &str =
-    "This network has no identity store, or a store URL without its key, so this computer cannot \
+    "This universe has no identity store, or a store URL without its key, so this computer cannot \
      make or change an identity. Nothing was changed.";
 
 /// The store a step publishes through, which an offer names: the one `identity.status` reports the
-/// executor uses (its config's, else its network seed's), when it trusts a key for it. Else the
+/// executor uses (its config's, else its universe seed's), when it trusts a key for it. Else the
 /// step's refusal, before words are made, an offer is opened or a key is unlocked: without a
 /// trusted key the executor accepts no head from the store, and every publish is refused.
 async fn trusted_store<R: ExecutorRpc>(executor: &ViaExecutor<R>) -> Result<String, Screen> {
@@ -5324,7 +5324,7 @@ fn rotation_done(
 fn after_publish(e: &ClientError) -> String {
     match e {
         e if names_no_store(e) => {
-            "This network has no identity store this computer can use.".into()
+            "This universe has no identity store this computer can use.".into()
         }
         ClientError::Vault(VaultError::Cancelled) => "The unlock was cancelled.".into(),
         ClientError::Vault(VaultError::NotFound) => {

@@ -77,8 +77,8 @@ pub struct IdentityStatus {
     /// cached log (the events before it) answers meanwhile, and this build signs nothing on the
     /// identity. Not stored: every status call reads the store again.
     pub newer_format: Option<NewerFormat>,
-    /// The identity store this executor uses (the config's, else its network seed's), and
-    /// whether it trusts a key for it; `null` when it has none (a network without a store).
+    /// The identity store this executor uses (the config's, else its universe seed's), and
+    /// whether it trusts a key for it; `null` when it has none (a universe without a store).
     pub store: Option<StoreInfo>,
 }
 

@@ -34,7 +34,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **ALDK** (`ad4m-ldk/`, `defineLanguage`, `ad4m_language!`): The AD4M Language Development Kit. Developers use it to write languages in TypeScript or in Rust compiled to WASM. Example: "This link language uses the ALDK `defineLanguage`." [Language interface](languages/runtime/interface.md)
 
-**Alias** (`LanguageController::language_aliases`): One of the names `did`, `lang`, `neighbourhood` and `perspective`, each of which stands for the address of a system language. Example: "`did://<did>` is an expression URL with the alias `did`." [Language addresses](languages/expressions/addresses.md)
+**Alias** (`LanguageController::language_aliases`): One of the names `did`, `lang`, `neighbourhood`, `perspective` and `file-storage`, each of which stands for the address of a system language. Example: "`did://<did>` is an expression URL with the alias `did`." [Language addresses](languages/expressions/addresses.md)
 
 **Anchor** (`proof.anchor`, `identity::anchor_for`): The seq of the signer's key log that a link or an agent record names. The executor judges the signing key at that seq. Example: "The link's anchor is before the revocation of its key." [Link verdicts](perspectives/links/verdicts.md)
 
@@ -50,7 +50,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Bootstrap languages** (`bootstrap-languages/`, `bootstrap-languages/local/`): The language packages in this repository that bootstrap seeds point at. `bootstrap-languages/local/` holds plain JavaScript system languages that need no Holochain and no central service. Example: "The tests use the bootstrap languages in `bootstrap-languages/local/`." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
-**Bootstrap seed** (`BootstrapSeed`, `seeds/<network>.json`): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
+**Bootstrap seed** (`BootstrapSeed`, `seeds/<universe>.json`, one per universe): The JSON file that gives an executor its language-language bundle, the system language addresses, the known link languages and the seed's trusted agents. Example: "The executor reads the system language addresses from the bootstrap seed." [Bootstrap languages](languages/runtime/bootstrap-languages.md)
 
 **Broadcast** (`PerspectiveInstance::send_broadcast`, `neighbourhood.sendBroadcast`): A signed payload that the link language sends to all agents of a neighbourhood and does not store. Example: "A device sends a `beat` as a broadcast every 20 s." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
@@ -206,7 +206,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Neighbourhood expression** (`NeighbourhoodExpression`, `DecoratedNeighbourhoodExpression`, `bootstrap-languages/neighbourhood-language/`): The signed `Neighbourhood { link_language, meta }` that the system language with the alias `neighbourhood` stores. Example: "Publishing stores the neighbourhood expression and gives its URL." [Neighbourhood and perspective languages](languages/other-kinds/neighbourhood-and-perspective-languages.md)
 
-**Network** (`networks.json`, `seeds/<network>.json`): One set of public services (`development`, `staging`, `production`) that an executor is selected for; its seed and seed hash identify it. Example: "The dev build runs on the development network." [Networks](agents/executor/networks.md)
+**Network**: What one language defines: the DHT, link server or store that the language's copies sync over. A network is not a deployment; for that, see Universe. Example: "p-diff-sync gives each neighbourhood its own network." [Link languages](languages/link-languages/README.md)
 
 **Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. The executor sends each new match to the owner's events and to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
 
@@ -295,6 +295,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Type index** (`type_index.rs`, `ad4m://derived/shared`, `ad4m://derived/all`): The derived `rdf:type` triples that the executor keeps for the instances of subject classes. Example: "The model query reads membership from the type index." [Type index](perspectives/querying/type-index.md)
 
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
+
+**Universe** (`universes.json`, `seeds/<universe>.json`, `seeds/default-universe.txt`, `--universe`, `AD4M_UNIVERSE`, `Universe` in `ad4m-ldk`, `UniverseDescriptor`, `runtime.info.universe`, `bootstrap-languages/universe-build.ts`): One deployment's own set of bootstrap languages and public services (`development`, `staging`, `production`, `local`). A hashed bootstrap seed defines it. Each universe builds its languages with its own service URLs and name (the build banner and the DNA `network_seed`), so its language hashes are its own. It also has its own data folder, custody keys and stores. Universes share no language and see nothing of each other. Example: "The dev build runs in the development universe." [Universes](agents/executor/universes.md)
 
 **User account** (`users` table, `user_management.rs`): The login of a managed agent: email, DID and password hash. Example: "A user account holds the email and the password hash." [Managed agents](agents/executor/managed-agents.md)
 
