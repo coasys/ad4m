@@ -446,7 +446,7 @@ if ! NETWORK="$NETWORK" timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   # The checkout persists between deploys: make the snapshot from source, never from a stamp.
   FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
   # The committed seed is a development seed: seal it as NETWORK, or the executor refuses
-  # the data folder of another network. The forced checkout above restores both seed files on the next build.
+  # the data folder of another network. The forced checkout above restores the seed files on the next build.
   node scripts/network-seed.cjs "$NETWORK"
   (cd cli && cargo build --release)
   node scripts/network-seed.cjs check target/release/ad4m-executor "$NETWORK"
