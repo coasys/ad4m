@@ -67,8 +67,12 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   event *at the head's own seq*:
   - the same hash: the store is behind on the cached branch. `CacheError::Behind`: nothing
     recorded, nobody alerted, the cached log and its accepted head stay (the trusted seq does
-    not move back). Callers treat it as a soft miss: `refreshed_or_cached` and the resolver
-    answer from the cache (`identity.resolve` lists the store in `coasys:skipped`, "the store
+    not move back). Read-only callers treat it as a soft miss: `refreshed_or_cached` (`devices`,
+    `is_linked`, `identity.log` without `fresh` on an empty cache), `identity.status` and the
+    resolver answer from the cache; `identity.log` with `fresh: true` and `identity.unlinkSelf`
+    call `KelCache::refresh` and answer its error (`503` here; `409 newer-format` for an event of
+    a later format, which `identity.status` shows as `newerFormat: { seq, format }`; a link's
+    signer lookup answers pending on every refresh error but `NotFound`). `identity.resolve` lists the store in `coasys:skipped` ("the store
     is behind"), and the next refresh window reads the store again. `KelCache::refresh`
     notes it per log (`store_behind`, in memory): `identity.status` answers
     `storeBehind: { since, seq }` (the first refresh that saw it, the store's head seq or

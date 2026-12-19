@@ -327,14 +327,21 @@ impl Event {
     /// spec. A `Value` cannot hold a duplicate member name; text is read with
     /// [`Event::from_json_text`].
     pub fn from_json(value: &Value) -> Result<Event, FoldError> {
+        // The format comes first: a later format is named with its seq before format 1's
+        // canonical form or any other format-1 rule can call the event invalid.
+        if let Some(format) = value.get("format").and_then(Value::as_str) {
+            if format != crate::FORMAT {
+                return Err(format_err(FormatError::Version {
+                    format: format.to_string(),
+                    seq: value.get("seq").and_then(Value::as_u64),
+                }));
+            }
+        }
         check_canonical(value)?;
         let map = value
             .as_object()
             .ok_or_else(|| format_err(FormatError::Type("event".into())))?;
         let format = string(map, "format")?;
-        if format != crate::FORMAT {
-            return Err(format_err(FormatError::Version(format)));
-        }
         let op_name = string(map, "op")?;
         let op_fields: &[&str] = match op_name.as_str() {
             "incept" => &["kind", "master", "next", "add"],

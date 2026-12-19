@@ -216,6 +216,11 @@ master key for the person.
   the taken key as its current master is refused before that, and marks nothing. A vault that
   never took or used the key has no mark, and a revoke made on
   another surface is unknown until a log shows it.
+- **A log in a later format is `ClientError::NewerFormat`** (`ClientError::from(RpcError)`: a `409`
+  whose message starts `newer-format:`; `ViaStore` builds the same `409`). The flows read the log
+  before they sign, so this ends them with nothing signed. After a rotation it is
+  `RotatedNotRevoked`, with the pending revoke kept and `NewerFormat` as its cause. Surfaces show
+  `ad4m_identity_steps::NEWER_FORMAT`.
 - **A master-signed event is kept before its publish** (`request::publish_by_master`,
   `Vault::keep_publish`): the executor may take it and drop the answer, so it counts as used
   until a served log holds it at its seq. The vault keeps one such event per identity, and
