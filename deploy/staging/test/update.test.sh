@@ -7,7 +7,9 @@
 # leave a lost status.json, a failed status write or an unfinished rollback by
 # hand (killed in its gate, in its restore or before it) to the operator,
 # refuse a rollback by hand over any of these, and start the deployed build
-# again after a deploy killed while it was stopped.
+# again after a deploy killed while it was stopped. AD4M_STAGING_UNIVERSE
+# is the seed the build seals and checks (staging when unset); anything else
+# is refused before the build. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod.
 # Needs bash, git, jq, flock and GNU coreutils. Usage: update.test.sh
 set -euo pipefail
 
@@ -827,6 +829,46 @@ check "a deploy calls the stub for staging and prod" \
   bash -c "grep -q 'deploy-link-server staging $link23' '$T/calls' && grep -q 'deploy-link-server prod $link23' '$T/calls'"
 check "and clears pending after both" \
   [ "$(jq -r .link_server_pending "$T/state23/status.json")" = null ]
+
+# 34. AD4M_STAGING_UNIVERSE. Unset seals and checks staging (the first deploy
+# above). development is what the two seed commands receive.
+export AD4M_STAGING_STATE=$T/state24 AD4M_STAGING_DATA=$T/data24 AD4M_STAGING_SRC=$T/src24
+export AD4M_STAGING_UNIVERSE=development
+devnet=$(commit "development universe" "AD4M_UNLOCK_PASSPHRASE_FILE")
+run
+unset AD4M_STAGING_UNIVERSE
+check "AD4M_STAGING_UNIVERSE=development is what the seal and the check receive" \
+  bash -c "grep -x -e 'node scripts/universe-seed.cjs development' -e 'cargo build --release' \
+    -e 'node scripts/universe-seed.cjs check target/release/ad4m-executor development' '$T/calls' | head -3 |
+    diff - <(printf '%s\n' 'node scripts/universe-seed.cjs development' 'cargo build --release' \
+      'node scripts/universe-seed.cjs check target/release/ad4m-executor development')"
+check "that build is deployed" [ "$(jq -r .deployed_sha "$T/state24/status.json")" = "$devnet" ]
+
+# 35. Any other universe is refused before the build.
+export AD4M_STAGING_STATE=$T/state25 AD4M_STAGING_DATA=$T/data25 AD4M_STAGING_SRC=$T/src25
+export AD4M_STAGING_UNIVERSE=no-such-universe
+commit "unknown universe" "AD4M_UNLOCK_PASSPHRASE_FILE" >/dev/null
+run
+unset AD4M_STAGING_UNIVERSE
+check "an unknown universe is refused" \
+  [ "$(jq -r .last_result "$T/state25/status.json")" = "error: AD4M_STAGING_UNIVERSE must be development, staging or production, not no-such-universe" ]
+check "an unknown universe is refused before the build" bash -c "! grep -q cargo '$T/calls'"
+check "and universe-seed is not run" bash -c "! grep -q universe-seed '$T/calls'"
+check "an unknown universe exits non-zero" exited_non_zero
+
+# 36. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod. Unset still does when
+# prod/instance.env exists (case 33).
+mkdir -p "$HOME/link-server/prod"
+echo PORT=1 >"$HOME/link-server/prod/instance.env"
+export AD4M_STAGING_STATE=$T/state26 AD4M_STAGING_DATA=$T/data26 AD4M_STAGING_SRC=$T/src26
+export AD4M_LINK_SERVER_ALSO_PROD=0
+link26=$(commit "skip prod" "AD4M_UNLOCK_PASSPHRASE_FILE")
+run
+rm -rf "$HOME/link-server"
+unset AD4M_LINK_SERVER_ALSO_PROD
+check "AD4M_LINK_SERVER_ALSO_PROD=0 still syncs the branch instance" \
+  grep -q "deploy-link-server staging $link26" "$T/calls"
+check "and does not sync prod" bash -c "! grep -q 'deploy-link-server prod' '$T/calls'"
 
 echo "$failures failed"
 ((failures == 0))

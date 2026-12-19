@@ -2453,6 +2453,7 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
+              deploy/dev/update.sh deploy/dev/test/update.test.sh \
               deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
               deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
               scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh \
@@ -2464,6 +2465,10 @@ jobs:
           name: update.sh test
           # Stubbed build and systemd; see the job comment above.
           command: deploy/staging/test/update.test.sh
+      - run:
+          # The dev entry point sets the dev instance and passes retry and rollback on.
+          name: dev update.sh test
+          command: deploy/dev/test/update.test.sh
       - run:
           # The deploy key's forced command allows only deploy, rollback and status. No Docker.
           name: ssh-command.sh test

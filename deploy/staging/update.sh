@@ -37,12 +37,16 @@
 #   AD4M_STAGING_DATA           executor data dir [~/.ad4m-staging]
 #   AD4M_STAGING_PUBLIC_STATUS  public copy of status.json [/var/www/ad4m-staging/status.json]
 #   AD4M_STAGING_BRANCH         branch to track [staging]
+#   AD4M_STAGING_UNIVERSE       universe the seed is sealed and checked as [staging]
+#                                 development, staging or production; anything
+#                                 else is refused before the build
 #   AD4M_STAGING_UNIT           executor unit [ad4m-staging.service]
 #   AD4M_STAGING_URL            executor URL [http://127.0.0.1:12400]
 #   AD4M_STAGING_BUILD_TIMEOUT  build time limit, timeout(1) syntax [3h]
 #   AD4M_LINK_SERVER_DEPLOY     link-server deploy script [~/bin/deploy-link-server.sh]
 #   AD4M_LINK_SERVER_INSTANCE   link-server instance to move with this branch [staging]
-#                                 also deploys link.ad4m.dev (prod) when that instance exists
+#   AD4M_LINK_SERVER_ALSO_PROD  also deploy prod (link.ad4m.dev) when that instance exists [yes]
+#                                 0 skips that deploy; unset keeps it
 #   AD4M_STAGING_GATE_SECONDS   time the new build has to become healthy [180]
 #   AD4M_STAGING_RETRY=1        build the last failed SHA again
 #   AD4M_STAGING_KEEP_DATA=1    rollback: go back without a snapshot, on the current data
@@ -65,6 +69,7 @@ CONFIG=${AD4M_STAGING_CONFIG:-$HOME/.config/ad4m-staging}
 DATA=${AD4M_STAGING_DATA:-$HOME/.ad4m-staging}
 PUBLIC_STATUS=${AD4M_STAGING_PUBLIC_STATUS:-/var/www/ad4m-staging/status.json}
 BRANCH=${AD4M_STAGING_BRANCH:-staging}
+UNIVERSE=${AD4M_STAGING_UNIVERSE:-staging}
 UNIT=${AD4M_STAGING_UNIT:-ad4m-staging.service}
 URL=${AD4M_STAGING_URL:-http://127.0.0.1:12400}
 BUILD_TIMEOUT=${AD4M_STAGING_BUILD_TIMEOUT:-3h}
@@ -112,11 +117,12 @@ sync_link_server() {
 
 # Staging executor deploys move every link-server that serves that branch.
 # prod is link.ad4m.dev (Nico 2026-10-26): the hardcoded SERVER_URL, used by
-# staging executors. A missing instance.env is not a failure.
+# staging executors. A missing instance.env is not a failure. A dev unit sets
+# AD4M_LINK_SERVER_ALSO_PROD=0 and does not deploy prod.
 sync_link_servers() {
   local sha=$1 rc=0
   sync_link_server "$sha" "${AD4M_LINK_SERVER_INSTANCE:-staging}" || rc=1
-  if [[ -f $HOME/link-server/prod/instance.env ]]; then
+  if [[ ${AD4M_LINK_SERVER_ALSO_PROD:-} != 0 && -f $HOME/link-server/prod/instance.env ]]; then
     sync_link_server "$sha" prod || rc=1
   fi
   return $rc
@@ -418,14 +424,18 @@ if ! git -C "$SRC" grep -q AD4M_UNLOCK_PASSPHRASE_FILE "$sha" -- cli/src; then
 fi
 
 # --- Build
+case $UNIVERSE in
+  development | staging | production) ;;
+  *) fail "error: AD4M_STAGING_UNIVERSE must be development, staging or production, not $UNIVERSE" ;;
+esac
 log "building $sha: $subject"
 set_status staging_sha "$sha" last_result "building $sha"
 build_log=$STATE/logs/build-$sha.log
 # The same steps as the CircleCI build job, in the source worktree ($1) at $2.
 # The executor runs no models in-process: its AI goes to the model servers that
-# the config's ai_endpoints name.
+# the config's ai_endpoints name. UNIVERSE is the seed universe (staging when unset).
 # shellcheck disable=SC2016 # expanded by the inner bash
-if ! timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
+if ! UNIVERSE="$UNIVERSE" timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   cd "$1"
   git checkout --quiet --force --detach "$2"
   [[ $(git rev-parse HEAD) == "$2" ]]
@@ -435,11 +445,11 @@ if ! timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   (cd core && pnpm install --no-frozen-lockfile)
   # The checkout persists between deploys: make the snapshot from source, never from a stamp.
   FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
-  # The committed seed is a development seed: seal it as staging, or the executor refuses the
-  # staging data folder. The forced checkout above restores both seed files on the next build.
-  node scripts/universe-seed.cjs staging
+  # The committed seed is a development seed: seal it as UNIVERSE, or the executor refuses
+  # the data folder of another universe. The forced checkout above restores both seed files on the next build.
+  node scripts/universe-seed.cjs "$UNIVERSE"
   (cd cli && cargo build --release)
-  node scripts/universe-seed.cjs check target/release/ad4m-executor staging
+  node scripts/universe-seed.cjs check target/release/ad4m-executor "$UNIVERSE"
 ' build "$SRC" "$sha" >"$build_log" 2>&1; then
   set_status last_failed_sha "$sha"
   fail "build failed for $sha (logs/build-$sha.log in the state directory)"
