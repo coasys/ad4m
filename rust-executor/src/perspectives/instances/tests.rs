@@ -215,6 +215,45 @@ const NOTE_SDNA: &str = r#"{
   ]
 }"#;
 
+/// What the SDK generates for a class like WE's `Relationship`: a destructor with the type
+/// marker only, URI-valued relations and literal properties, all optional.
+const EDGE_SDNA: &str = r#"{
+  "target_class": "ns://Edge",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Edge"}
+  ],
+  "destructor_actions": [
+    {"action":"removeLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Edge"}
+  ],
+  "properties": [
+    {"path":"ns://edge_source","name":"source","node_kind":"IRI","relation_kind":"hasOne","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://edge_source","target":"value"}]},
+    {"path":"ns://edge_target","name":"target","node_kind":"IRI","relation_kind":"hasOne","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://edge_target","target":"value"}]},
+    {"path":"ns://edge_title","name":"title","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://edge_title","target":"value"}]},
+    {"path":"ns://edge_source_type","name":"sourceType","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://edge_source_type","target":"value"}]}
+  ]
+}"#;
+
+/// A class whose flag shares its predicate with another class's flag (`ns://kind`), and whose
+/// destructor removes its own flag value only.
+const KIND_A_SDNA: &str = r#"{
+  "target_class": "ns://KindA",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"ns://kind","target":"ns://a"}
+  ],
+  "destructor_actions": [
+    {"action":"removeLink","source":"this","predicate":"ns://kind","target":"ns://a"}
+  ],
+  "properties": [
+    {"path":"ns://kind","name":"kind","has_value":"ns://a","min_count":1,"max_count":1},
+    {"path":"ns://kind_a_title","name":"title","datatype":"xsd:string","max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://kind_a_title","target":"value"}]}
+  ]
+}"#;
+
 /// No destructor: a delete removes the links of the declared predicates.
 const MEMO_SDNA: &str = r#"{
   "target_class": "ns://Memo",
@@ -823,8 +862,8 @@ mod mutate_rules {
         );
     }
 
-    /// A delete runs the class's destructor (here it removes the type link only: the title
-    /// stays) and removes the links that point at the instance.
+    /// A delete runs the class's destructor (here it removes the type link only), then the links
+    /// of the declared predicates the destructor left, and the links that point at the instance.
     #[tokio::test(flavor = "multi_thread")]
     async fn delete_runs_the_destructor_and_removes_incoming_links() {
         let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Note", NOTE_SDNA)]).await;
@@ -845,11 +884,94 @@ mod mutate_rules {
         )
         .await
         .is_empty());
+        assert!(stored_targets(&p, "ns://n1", "ns://note_title")
+            .await
+            .is_empty());
+        assert!(stored_targets(&p, "ns://other", "ns://points_at")
+            .await
+            .is_empty());
+    }
+
+    /// A class shaped like WE's `Relationship`: the SDK's destructor removes the type marker
+    /// only, and the other properties (URI-valued relations and literals) are not in it. A
+    /// delete leaves no link whose source is the instance, and none that points at it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_removes_every_declared_property_a_type_only_destructor_leaves() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Edge", EDGE_SDNA)]).await;
+        run(
+            &mut p,
+            &ctx,
+            json!([{"op":"create","class":"Edge","id":"ns://e1","values":{
+                "source":"ns://a","target":"ns://b","title":"t","sourceType":"Block"}}]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.error));
+        for (predicate, target) in [
+            ("ns://edge_source", "ns://a"),
+            ("ns://edge_target", "ns://b"),
+        ] {
+            assert_eq!(
+                stored_targets(&p, "ns://e1", predicate).await,
+                vec![target],
+                "create writes {predicate}"
+            );
+        }
         assert_eq!(
-            stored_targets(&p, "ns://n1", "ns://note_title").await.len(),
+            stored_targets(&p, "ns://e1", "ns://edge_title").await.len(),
             1
         );
+        link(&mut p, &ctx, "ns://other", "ns://points_at", "ns://e1").await;
+
+        run(
+            &mut p,
+            &ctx,
+            json!([{"op":"delete","class":"Edge","id":"ns://e1"}]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.error));
+        for predicate in [
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ns://edge_source",
+            "ns://edge_target",
+            "ns://edge_title",
+            "ns://edge_source_type",
+        ] {
+            assert!(
+                stored_targets(&p, "ns://e1", predicate).await.is_empty(),
+                "{predicate} survived the delete"
+            );
+        }
         assert!(stored_targets(&p, "ns://other", "ns://points_at")
+            .await
+            .is_empty());
+    }
+
+    /// A flag is removed by its own value: a second class's flag on the same predicate and node
+    /// stays, while the class's other declared properties go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_removes_a_flag_by_its_value_and_keeps_another_class_flag() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("KindA", KIND_A_SDNA)]).await;
+        run(
+            &mut p,
+            &ctx,
+            json!([{"op":"create","class":"KindA","id":"ns://k1","values":{"title":"t"}}]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.error));
+        link(&mut p, &ctx, "ns://k1", "ns://kind", "ns://b").await;
+
+        run(
+            &mut p,
+            &ctx,
+            json!([{"op":"delete","class":"KindA","id":"ns://k1"}]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.error));
+        assert_eq!(
+            stored_targets(&p, "ns://k1", "ns://kind").await,
+            vec!["ns://b".to_string()]
+        );
+        assert!(stored_targets(&p, "ns://k1", "ns://kind_a_title")
             .await
             .is_empty());
     }
