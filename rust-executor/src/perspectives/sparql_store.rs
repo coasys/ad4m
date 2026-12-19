@@ -437,7 +437,7 @@ pub(crate) mod eval_count {
 use super::model_query::types::ModelShape;
 use super::scope_index::build::{self, BuildMark, BuildProgress, BuildState};
 use super::scope_index::import::{index_import, link_candidates, Candidates};
-use super::scope_index::writer::{ClassRule, ScopeDelta, VerifiedDiff};
+use super::scope_index::writer::{ClassRule, QuadReader, ScopeDelta, VerifiedDiff};
 use super::scope_index::ClassId;
 use super::scope_index::{Readiness, ScopeIndex, ScopeReader};
 
@@ -1115,24 +1115,24 @@ fn proof_write(
     })
 }
 
-/// The values stored under `predicate` on `reifier`, as text ([`fact_text`]), as `tx` reads
-/// them.
-fn annotation_values(
-    tx: &Transaction<'_>,
+/// The values stored under `predicate` on `reifier`, as text ([`fact_text`]), as `reader`
+/// (a transaction or the store) holds them.
+fn annotation_values<R: QuadReader + ?Sized>(
+    reader: &R,
     reifier: &NamedNode,
     predicate: &str,
 ) -> Result<Vec<String>, Error> {
-    tx.quads_for_pattern(
-        Some(reifier.as_ref().into()),
-        Some(NamedNodeRef::new_unchecked(predicate)),
-        None,
-        Some(GraphNameRef::DefaultGraph),
-    )
-    .map(|q| {
-        q.map(|quad| fact_text(&quad.object).unwrap_or_else(|| quad.object.to_string()))
-            .map_err(Error::from)
-    })
-    .collect()
+    reader
+        .quads(
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(predicate)),
+            None,
+        )
+        .map(|q| {
+            q.map(|quad| fact_text(&quad.object).unwrap_or_else(|| quad.object.to_string()))
+                .map_err(Error::from)
+        })
+        .collect()
 }
 
 /// Whether the store, as `tx` reads it, holds `link` (by its reifier) with
@@ -3214,16 +3214,27 @@ impl SparqlStore {
     }
 
     fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
-        let mut tx = self.store.start_transaction()?;
-        if !self
+        let after_import = self
             .rebuild_after_import
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && *self.type_rules() == rules
-        {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !after_import && *self.type_rules() == rules {
             return Ok(0);
         }
-        let held = type_index::rebuild(&mut tx, &rules)?;
-        tx.commit()?;
+        let held = if after_import {
+            // The import marked the index dirty before its load committed, and the mark and
+            // `rebuild_after_import` stay until this rebuild succeeds. So readers already test
+            // the links, and the graphs may be cleared and written chunk by chunk: one
+            // transaction would slow every read of the rebuild, and its commit, faster than
+            // linearly.
+            type_index::rebuild_committed(&self.store, &rules)?
+        } else {
+            // A shape change: readers may trust the index, so the old graphs stay until the
+            // new ones commit with them.
+            let mut tx = self.store.start_transaction()?;
+            let held = type_index::rebuild(&mut tx, &rules)?;
+            tx.commit()?;
+            held
+        };
         self.rebuild_after_import
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
@@ -10598,6 +10609,95 @@ mod tests {
             stats.imported as f64 / elapsed.as_secs_f64()
         );
         assert_eq!(stats.imported, n);
+    }
+
+    /// Manual timing check of the type index rebuild after a bulk import, which
+    /// the perspective runs right after the load. Sizes (subjects) come from
+    /// `TYPE_REBUILD_SIZES`, comma separated; the default is 10000,50000,100000:
+    /// `cargo test --release --lib -- --ignored --nocapture type_rebuild_after_import_timing`
+    #[test]
+    #[ignore]
+    fn type_rebuild_after_import_timing() {
+        use rayon::prelude::*;
+        let signer = TestSigner::generate();
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let rules = TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: "t://Message".into(),
+                flags: vec![("t://entry_type".into(), "t://message".into())],
+                required: vec!["t://body".into()],
+                single: ["t://body", "t://edited"]
+                    .map(|p| current::SingleProperty {
+                        predicate: p.into(),
+                        local: false,
+                    })
+                    .to_vec(),
+            }],
+            abstracts: vec![("t://Entry".into(), vec!["t://Message".into()])],
+            ..Default::default()
+        };
+        let sizes = std::env::var("TYPE_REBUILD_SIZES").unwrap_or("10000,50000,100000".into());
+        for n in sizes.split(',').map(|s| s.trim().parse::<usize>().unwrap()) {
+            assert!(n > 0, "TYPE_REBUILD_SIZES: every size must be above 0");
+            let links: Vec<DecoratedLinkExpression> = (0..n * 3)
+                .into_par_iter()
+                .map(|i| {
+                    let (subject, predicate, target) = match i % 3 {
+                        0 => (i / 3, "t://entry_type", "t://message".to_string()),
+                        1 => (i / 3, "t://body", format!("literal:string:body {i}")),
+                        _ => (i / 3, "t://edited", format!("literal:string:edit {i}")),
+                    };
+                    let signed = signer.sign_at(
+                        Link {
+                            source: format!("t://m/{subject}"),
+                            predicate: Some(predicate.to_string()),
+                            target,
+                        }
+                        .normalize(),
+                        "2026-01-01T00:00:00Z".parse().unwrap(),
+                    );
+                    (
+                        LinkExpression {
+                            author: signed.author,
+                            timestamp: signed.timestamp,
+                            data: signed.data,
+                            proof: signed.proof,
+                            status: Some(LinkStatus::Shared),
+                        },
+                        LinkStatus::Shared,
+                    )
+                        .into()
+                })
+                .collect();
+            let file = export_file(links);
+            let dir = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+            let svc = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+            svc.set_type_rules(rules.clone()).unwrap();
+            svc.import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
+            assert!(svc.types_dirty());
+            // The rebuild in one transaction, as the republish did before it read the
+            // committed store: the reference the bulk path is measured against.
+            if std::env::var("TYPE_REBUILD_TX").is_ok() {
+                let t = Instant::now();
+                let mut tx = svc.store.start_transaction().unwrap();
+                type_index::rebuild(&mut tx, &rules).unwrap();
+                let built = t.elapsed();
+                tx.commit().unwrap();
+                eprintln!(
+                    "type rebuild in a transaction: {n} subjects, build {built:?}, with commit {:?}",
+                    t.elapsed()
+                );
+            }
+            let t = Instant::now();
+            svc.publish_types(svc.invalidate_types(), Ok(rules.clone()))
+                .unwrap();
+            eprintln!("type rebuild: {n} subjects in {:?}", t.elapsed());
+            assert_eq!(
+                type_index::types_of(&svc, type_index::ALL_GRAPH, &format!("t://m/{}", n - 1)),
+                vec!["t://Entry", "t://Message"]
+            );
+        }
     }
 }
 

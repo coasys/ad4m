@@ -513,7 +513,7 @@ Rules for an implementation:
   agent record), it keeps the log only when it ends exactly at a head one of those keys signed
   for that log, and reads at most 64 pages and two pages' worth of bytes. With neither
   `identity.storeUrl` nor `identity.storeKeys` set, the executor fills in the store and keys
-  of its network's bootstrap seed (`identityStore`; the seed the executor ships names
+  of its universe's bootstrap seed (`identityStore`; the seed the executor ships names
   `https://store.coasys.id` in a production build, `https://store.ad4m.dev` in every other), and without one no `storeUrl` (the language has no default
   store); a configured `storeUrl` without `storeKeys` gets no key. A signed head
   carries no freshness (an older one verifies as well), so it proves the store held at least
