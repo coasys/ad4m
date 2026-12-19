@@ -47,6 +47,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::Duration;
@@ -958,6 +960,21 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
     }
 }
 
+/// How many times a shape wait has entered its poll sleep. A test waits
+/// for this before it aborts a tick, so the abort is inside the sleep.
+#[cfg(test)]
+static SHAPE_WAIT_SLEEPS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn shape_wait_sleeps() -> usize {
+    SHAPE_WAIT_SLEEPS.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+fn note_shape_wait_sleep() {
+    SHAPE_WAIT_SLEEPS.fetch_add(1, Ordering::Release);
+}
+
 impl PerspectiveInstance {
     pub fn new(handle: PerspectiveHandle, created_from_join: Option<bool>) -> Self {
         // Build per-perspective data path for persistent SPARQL store
@@ -1130,6 +1147,8 @@ impl PerspectiveInstance {
                 };
             }
             // Never sleep past the deadline: the caller's budget is shared.
+            #[cfg(test)]
+            note_shape_wait_sleep();
             tokio::select! {
                 _ = sleep(poll.min(deadline - now)) => {}
                 err = runner::stopped(stop) => return Err(err),

@@ -1714,14 +1714,19 @@ async fn a_dropped_tick_releases_its_read_slot_while_the_shape_wait_sleeps() {
     .await
     .expect("register the class without a shape");
     let before = available_permits();
+    let sleeps = crate::perspectives::perspective_instance::shape_wait_sleeps();
     let tick = tokio::spawn(async move {
         let mut watcher = WatcherState::new();
         let now_ms = chrono::Utc::now().timestamp_millis();
         p.run_auto_processor_tick(&mut watcher, now_ms, &ctx).await;
     });
     assert!(
-        wait_until(|| available_permits() + 1 == before, Duration::from_secs(5)).await,
-        "the tick did not take a read slot"
+        wait_until(
+            || crate::perspectives::perspective_instance::shape_wait_sleeps() > sleeps,
+            Duration::from_secs(5),
+        )
+        .await,
+        "the tick did not enter the shape wait"
     );
     tick.abort();
     assert!(
