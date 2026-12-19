@@ -315,7 +315,44 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // refuses the same way. With no `app_data_path`, the folder checked is the default that
     // `prepare` picks later.
     if let Err(e) = init::check_data_folder_network(&config.data_folder()) {
-        return failed_start(e.to_string());
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
+    }
+
+    if let Err(e) =
+        runtime_service::check_environment_for(runtime_service::selected_network(), |key| {
+            std::env::var(key).ok()
+        })
+    {
+        // This precedes logger initialization; stderr makes a CLI refusal actionable too.
+        eprintln!("Network configuration refused: {e}");
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
+    }
+
+    // Load the checked seed before prepare resolves transport defaults, so URLs come from
+    // this folder's active seed rather than a second compiled-in default.
+    let seed_path = config
+        .network_bootstrap_seed
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| config.data_folder().join("mainnet_seed.seed"));
+    if seed_path.exists() {
+        let text = std::fs::read_to_string(&seed_path).map_err(|e| e.to_string());
+        match text.and_then(|text| init::check_seed_text(&text).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                if let Err(handle) = load_runtime_seed(seed_path.to_string_lossy().into_owned()) {
+                    return handle;
+                }
+            }
+            Err(e) => {
+                return refused_start(
+                    exit::StartRefused::new(exit::ExitReason::ConfigRefused, e).into(),
+                )
+            }
+        }
     }
 
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
@@ -442,7 +479,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     config.prepare();
 
-    if let Err(message) = config.check_admin_credential() {
+    if let Err(message) = config
+        .check_admin_credential()
+        .and_then(|()| config.check_public_service_urls())
+    {
         error!("{}", message);
         panic!("{}", message);
     }
@@ -620,14 +660,19 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // A turn left `running` by the process that just died is interrupted, not still going.
     ai_sessions::service::startup_sweep();
 
-    // The seed names the network's identity store, which the identity module reads below.
+    // The seed names the network's identity store, which the identity module reads below. A
+    // folder without a seed file starts without the runtime service, as before; a seed file
+    // that is there and fails to load refuses the start.
     info!("Initializing Runtime service...");
-    RuntimeService::init_global_instance(
-        std::path::Path::new(&config.app_data_path.clone().unwrap().to_string())
-            .join("mainnet_seed.seed")
-            .to_string_lossy()
-            .into_owned(),
-    );
+    let seed_path = config
+        .network_bootstrap_seed
+        .clone()
+        .expect("prepare sets the seed path");
+    if std::path::Path::new(&seed_path).exists() {
+        if let Err(handle) = load_runtime_seed(seed_path) {
+            return handle;
+        }
+    }
 
     // Grants are the allowlist of tokens: load them before the identity module starts its
     // watchers, so a verdict change they answer acts on the loaded grants (a revoked row is
@@ -1088,6 +1133,16 @@ fn failed_start(reason: String) -> JoinHandle<Result<(), AnyError>> {
     refused_start(deno_core::anyhow::anyhow!(reason))
 }
 
+/// Loads the seed into the runtime service. A seed that fails to load refuses the start
+/// (`ConfigRefused`, exit 78), so the executor never runs with a seed file it could not read.
+fn load_runtime_seed(path: String) -> Result<(), JoinHandle<Result<(), AnyError>>> {
+    RuntimeService::init_global_instance(path).map_err(|e| {
+        refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        )
+    })
+}
+
 /// [`failed_start`] with the error itself, so a [`exit::StartRefused`] keeps its exit code.
 fn refused_start(error: AnyError) -> JoinHandle<Result<(), AnyError>> {
     error!("{error}");
@@ -1175,6 +1230,23 @@ pub fn exit_when_api_fails(api_thread: JoinHandle<Result<(), AnyError>>) {
 mod start_tests {
     // Grants that did not load used to panic inside `run`, which the launcher runs in its own
     // process. The failure now comes back through the handle `run` returns.
+
+    // A seed file that exists but fails to load must stop the start with the config exit code,
+    // not leave the executor running without a runtime service.
+    #[test]
+    fn a_seed_that_fails_to_load_refuses_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.json");
+        std::fs::write(&seed, "not json").unwrap();
+        let handle = super::load_runtime_seed(seed.to_string_lossy().into_owned())
+            .expect_err("an unreadable seed refuses the start");
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(
+            super::exit::exit_code_of(&error),
+            super::exit::ExitReason::ConfigRefused.code()
+        );
+    }
+
     #[test]
     fn a_failed_start_reports_its_reason_through_the_handle() {
         let reason = super::failed_start("Could not load the grants: no database".to_string())

@@ -4,10 +4,11 @@ version = 3
 
 [[package]]
 name = "ad4m"
-version = "0.13.1-staging.29"
+version = "0.13.1-staging.30"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
+ "ad4m-ldk",
  "anyhow",
  "chrono",
  "clap",
@@ -37,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-client"
-version = "0.13.1-staging.29"
+version = "0.13.1-staging.30"
 dependencies = [
  "ad4m-literal",
  "anyhow",
@@ -94,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-executor"
-version = "0.13.1-staging.29"
+version = "0.13.1-staging.30"
 dependencies = [
  "ad4m-client",
  "ad4m-hash-chain",
@@ -269,6 +270,7 @@ dependencies = [
  "base64 0.22.1",
  "bs58 0.5.1",
  "ed25519-dalek 2.2.0",
+ "futures-util",
  "getrandom 0.2.17",
  "http-body-util",
  "identity-store",
@@ -278,6 +280,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite 0.21.0",
  "tower",
  "zeroize",
 ]
@@ -324,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-launcher"
-version = "0.13.1-staging.29"
+version = "0.13.1-staging.30"
 dependencies = [
  "ad4m-client",
  "ad4m-executor",
@@ -388,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "ad4m-literal"
-version = "0.13.1-staging.29"
+version = "0.13.1-staging.30"
 dependencies = [
  "anyhow",
  "serde_json",

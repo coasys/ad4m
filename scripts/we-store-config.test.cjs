@@ -5,7 +5,7 @@ const { execFileSync } = require('node:child_process')
 const path = require('node:path')
 const { SEED, storeConfig } = require('./we-store-config.cjs')
 
-const seed = { identityStore: { url: 'https://store.example', keys: ['zKeyOne', 'zKeyTwo'] } }
+const seed = { network: 'development', identityStore: { url: 'https://store.example', keys: ['zKeyOne', 'zKeyTwo'] } }
 
 test('the seed names the store', () => {
   assert.deepStrictEqual(storeConfig(seed, {}), { url: 'https://store.example', keys: 'zKeyOne,zKeyTwo' })
@@ -19,10 +19,14 @@ test('the environment overrides the seed, and an empty variable does not', () =>
 })
 
 test('an empty URL or key list is refused', () => {
-  assert.throws(() => storeConfig({}, {}), /no identity store URL/)
-  assert.throws(() => storeConfig({ identityStore: { url: '', keys: ['zKey'] } }, {}), /no identity store URL/)
-  assert.throws(() => storeConfig({ identityStore: { url: 'https://store.example', keys: [] } }, {}), /no identity store keys/)
+  assert.throws(() => storeConfig({ network: 'development' }, {}), /no identity store URL/)
+  assert.throws(() => storeConfig({ network: 'development', identityStore: { url: '', keys: ['zKey'] } }, {}), /no identity store URL/)
+  assert.throws(() => storeConfig({ network: 'development', identityStore: { url: 'https://store.example', keys: [] } }, {}), /no identity store keys/)
   assert.throws(() => storeConfig(seed, { AD4M_IDENTITY_STORE_KEYS: ' , ' }), /no identity store keys/)
+})
+
+test('a seed without a network is refused', () => {
+  assert.throws(() => storeConfig({ identityStore: { url: 'https://store.example', keys: ['zKey'] } }, {}), /network is undefined/)
 })
 
 test('a URL without keys is refused', () => {

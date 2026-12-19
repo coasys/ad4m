@@ -798,6 +798,49 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// The public network this executor runs on, with the URLs in use: `name`, `seedHash`,
+    /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners`.
+    pub network: NetworkDescriptor,
+}
+
+/// The network a `runtime.info` answers for: its name, the hash of the bootstrap seed it runs
+/// on (what clients key their persistent caches on), and the service URLs in use.
+#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NetworkDescriptor {
+    /// `development`, `staging` or `production`.
+    pub name: String,
+    /// The canonical hash of the bootstrap seed (`sha256:` of its canonical JSON).
+    pub seed_hash: String,
+    /// The Holochain bootstrap service URL in use (a configured override included).
+    pub holochain_bootstrap: String,
+    /// The Holochain relay URL in use (a configured override included).
+    pub holochain_relay: String,
+    /// The hosting index URL (Unyt host accounts, membrane proofs).
+    pub hosting_index: String,
+    /// The identity store this executor uses, when the network names one: its base URL and the
+    /// store keys it trusts (`url` is `null` when a configured store names no URL).
+    pub identity_store: Option<NetworkIdentityStore>,
+    /// The link server URL neighbourhoods share links through.
+    pub link_server: String,
+    /// The gateway URL the bootstrap store (language bundles) is fetched through.
+    pub bootstrap_store_gateway: String,
+    /// The Unyt signers this network's `unytJoin` accepts.
+    pub unyt_trusted_signers: Vec<String>,
+}
+
+/// A seed's or a setting's identity store: the store's base URL and the keys (bare Ed25519
+/// multikeys) its signed heads must carry.
+#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NetworkIdentityStore {
+    /// The store's base URL; `null` when no store is configured.
+    pub url: Option<String>,
+    /// The store keys (multikeys) a signed head must carry.
+    pub keys: Vec<String>,
 }
 
 /// Readiness status returned by the `runtimeReadiness` query.

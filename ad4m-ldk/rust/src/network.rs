@@ -1,6 +1,7 @@
 //! The network a build belongs to, shared by the executor and the desktop custody service.
 //!
-//! A build is fixed to one network when it is built. Development, staging and production keep
+//! Native builds embed every network seed and select a build default. Explicit executor
+//! `--network` selection may choose another network. Development, staging and production keep
 //! separate data folders and custody keys, so nothing of one is read by the other, and
 //! three copies can run on one computer at once. The names every side derives from the network
 //! (data folder suffix) live here; what each side does with the network (the

@@ -1184,7 +1184,12 @@ fn restore(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) 
                     })
                     .collect();
                 unrevoked = Some((pending.index, key_ids(&pending.key_ids), names));
-                "The revoke was not accepted.".to_string()
+                match *cause {
+                    ClientError::NewerFormat { .. } => {
+                        ad4m_identity_steps::NEWER_FORMAT.to_string()
+                    }
+                    _ => "The revoke was not accepted.".to_string(),
+                }
             }
             Err(e) if unrevoked.is_none() => return Err(phone_error(e)),
             // A retry that did not reach the revoke (the log could not be read): the flow still

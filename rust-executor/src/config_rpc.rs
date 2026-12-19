@@ -358,7 +358,8 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     // The credential and the flag that allows none are not in the file: this start's.
     next.admin_credential.clone_from(&start.admin_credential);
     next.insecure_no_admin_credential = start.insecure_no_admin_credential;
-    next.check_admin_credential()
+    next.check_admin_credential()?;
+    next.check_public_service_urls()
 }
 
 /// Writes `values` to `file`: a temporary file in the same folder, mode 0600, `fsync`, then a

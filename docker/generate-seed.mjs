@@ -114,7 +114,8 @@ for (const lang of LANGUAGES) {
 }
 
 // Trusted agents MUST come from the bootstrap seed committed in this repo
-// (`rust-executor/src/mainnet_seed.json`). Regular seed generation
+// (seeds/<network>.json; seeds/default-network.txt names the network). Regular
+// seed generation
 // (`cli/src/bootstrap_publish.rs`) writes the publishing agent's DID there;
 // language install refuses any language whose Expression `author` is not in
 // that list (or equal to the local agent DID). An empty array here is not
@@ -129,7 +130,8 @@ for (const lang of LANGUAGES) {
 // DID onto locally-hashed bundles — that would claim those agents published
 // code they did not.
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const committedSeedPath = join(repoRoot, "rust-executor/src/mainnet_seed.json");
+const network = readFileSync(join(repoRoot, "seeds/default-network.txt"), "utf8").trim();
+const committedSeedPath = join(repoRoot, "seeds", `${network}.json`);
 if (!existsSync(committedSeedPath)) {
     console.error("Missing committed bootstrap seed: " + committedSeedPath);
     process.exit(1);
@@ -145,10 +147,10 @@ if (trustedAgents.length === 0) {
 console.log("trustedAgents (from committed seed):");
 for (const did of trustedAgents) console.log("  " + did);
 
-// Build seed JSON
-// The seed carries the committed seed's network: an executor refuses a seed built for another.
+// Build seed JSON: the committed seed's network, services and identity store, with this
+// image's language fields in place of its. Every field a seed needs comes through.
 const seed = {
-    ...(committedSeed.network ? { network: committedSeed.network } : {}),
+    ...committedSeed,
     trustedAgents,
     knownLinkLanguages: [addresses.linkLanguage],
     directMessageLanguage: "",
