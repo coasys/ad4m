@@ -7,7 +7,7 @@ language on one executor. Use them with `ad4m-executor run --run-holochain false
 admin credential, or `--insecure-no-admin-credential` in tests) for local,
 standalone, Docker and test setups.
 
-These are the bootstrap languages of the `local` network: `seeds/local.json` holds their
+These are the bootstrap languages of the `local` universe: `seeds/local.json` holds their
 addresses and the language-language bundle (`languages.mjs` computes them, and
 `node scripts/build-network-seeds.mjs local` at the repository root writes the seed; change a
 language here and rerun it). `ad4m-executor init --network local` uses that seed with no file.

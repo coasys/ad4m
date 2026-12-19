@@ -22,7 +22,7 @@ A **language address** is the content hash of a language's `bundle.js`: a CIDv1 
 3. `expression_create` maps a hash back to its alias, so it returns `neighbourhood://…` rather than `<hash>://…`.
 4. A `did:` URL has no `://`. Both URL parsers, `parse_expr_url` and `ExpressionRef::try_from`, treat it as a special case.
 5. `verify_content_address` picks the hash by the address's prefix (`Qmz` legacy, `bafk` CIDv1); install paths refuse a bundle whose content hashes to a different address.
-6. The language language reads both prefixes: its `get` and `getSource` refuse an address that starts with neither `Qm` nor `bafk`. Nodes run the copy compiled into the seed (`languageLanguageBundle` in `seeds/<network>.json`), so a source change takes effect only after the bundle is rebuilt and put back into the seeds. A seed whose language language reads only `Qm` publishes `bafk` languages that it cannot read back.
+6. The language language reads both prefixes: its `get` and `getSource` refuse an address that starts with neither `Qm` nor `bafk`. Nodes run the copy compiled into the seed (`languageLanguageBundle` in `seeds/<network>.json`, one per universe), so a source change takes effect only after the bundle is rebuilt and put back into the seeds. A seed whose language language reads only `Qm` publishes `bafk` languages that it cannot read back.
 7. The seed's own system languages keep their `Qmz` addresses until the Bootstrap seed workflow publishes them again. A publish with a CIDv1 executor gives them `bafk` addresses, and nodes on the earlier seed keep reading the old ones.
 
 </details>

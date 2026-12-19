@@ -19,7 +19,7 @@ The **local link language** (`local-link-language`) is a link language with no n
    - Several executors that point at one directory see each other's languages, neighbourhoods and profiles.
    - The link language has no such mode.
 
-Run with `ad4m-executor run --run-holochain false` and `--network local` (the seed `seeds/local.json`).
+Run with `ad4m-executor run --run-holochain false` and `--network local` (the code's flag for the `local` universe; the seed `seeds/local.json`).
 
 </details>
 
@@ -28,7 +28,7 @@ Run with `ad4m-executor run --run-holochain false` and `--network local` (the se
 - [bootstrap-languages/local/link-language.js](../../../bootstrap-languages/local/link-language.js): the link language.
 - [bootstrap-languages/local/README.md](../../../bootstrap-languages/local/README.md): shared-directory mode and how the local seed is written.
 - [bootstrap-languages/local/languages.mjs](../../../bootstrap-languages/local/languages.mjs): the languages, their addresses and the seed's language fields.
-- [docker-entrypoint.sh](../../../docker-entrypoint.sh): the Docker image runs the `local` network.
+- [docker-entrypoint.sh](../../../docker-entrypoint.sh): the Docker image runs the `local` universe.
 - [tests/js/utils/sharedStores.ts](../../../tests/js/utils/sharedStores.ts), [tests/js/tests/integration-local.test.ts](../../../tests/js/tests/integration-local.test.ts): tests on the local languages.
 
 </details>

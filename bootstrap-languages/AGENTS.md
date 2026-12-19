@@ -22,18 +22,20 @@ repointed to the `../../ad4m-ldk/...` form in both files before `build`/
 `typecheck` will work. (`bootstrap-languages/server-link-language` needed
 this fix when imported from its standalone repo.)
 
-## Every network has its own languages
+## Every universe has its own languages
 
-A bootstrap language is built for one network, `AD4M_NETWORK=<development|staging|production|local>`
-(else `seeds/default-network.txt`), so its hash is that network's alone. Do not hard-code a
+A universe is one deployment's own set of bootstrap languages, defined by a hashed bootstrap seed;
+the code and configuration name it "network" (`AD4M_NETWORK`, `--network`, `networks.json`,
+`seeds/<name>.json`). A bootstrap language is built for one universe, `AD4M_NETWORK=<development|staging|production|local>`
+(else `seeds/default-network.txt`), so its hash is that universe's alone. Do not hard-code a
 service URL in a language source: write it as a token in a string, `"@ad4m-network:<field>@"`
 (a field of `networks.json`, for example `bootstrapStoreGateway` or `linkServer`), and add
 `networkBuild()` from `network-build.ts` to the language's `esbuild.ts` (`plugins: [network.plugin, ...]`,
-`banner: network.banner`). A Holochain DNA gets the network from `hc-dna-build.sh`
+`banner: network.banner`). A Holochain DNA gets the universe from `hc-dna-build.sh`
 (`network_seed: ad4m-network-<network>`); the Rust agent language from
 `centralized-agent-language/rust-impl/inline.mjs`. A new language that goes into a seed follows
-the same rules, or two networks would share its hash. `node scripts/build-network-seeds.mjs all --check`
+the same rules, or two universes would share its hash. `node scripts/build-network-seeds.mjs all --check`
 fails on a seed that shares a language with another.
 
-`local/` holds the plain-JS languages of the `local` network: `languages.mjs` computes their
+`local/` holds the plain-JS languages of the `local` universe: `languages.mjs` computes their
 addresses, `scripts/build-network-seeds.mjs local` writes `seeds/local.json` from them.
