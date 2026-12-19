@@ -14,9 +14,9 @@
 # built from this checkout's ad4m-phone-custody, and the desktop app carries the executor and
 # custody binaries built from it. No tracked file in `we/` is edited: the lockfiles a build
 # rewrites are put back on exit.
-# A build belongs to one network, development, staging or production, which the seed the executor
-# of the same release compiles in names (`network` in rust-executor/src/mainnet_seed.json;
-# scripts/network-seed.cjs seals it for a staging or production release, and the committed seed is
+# A build belongs to one network, development, staging or production, which the default
+# network of the checkout names (seeds/default-network.txt;
+# scripts/network-seed.cjs seals it for a staging or production release, and the committed default is
 # development's). This script gives it to WE as WE_NETWORK, so the app's name,
 # application id and executor data folder are the network's, and the Android app is built with the
 # identity store of that seed (scripts/we-store-config.cjs). Nothing in the build reads the network
