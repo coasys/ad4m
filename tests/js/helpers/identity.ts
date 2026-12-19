@@ -195,8 +195,10 @@ export class ClaimCommand {
     readonly exited: Promise<number | null>;
     private child: ChildProcess;
 
-    constructor(port: number, offer: string, hint?: string) {
-        const args = ["--executor-url", `http://127.0.0.1:${port}`, "claim", offer];
+    constructor(port: number, offer: string, hint?: string, adminCredential?: string) {
+        const args = ["--executor-url", `http://127.0.0.1:${port}`];
+        if (adminCredential) args.push("--admin-credential", adminCredential);
+        args.push("claim", offer);
         if (hint) args.push("--hint", hint);
         this.child = spawn(executorBinary(), args, { stdio: ["ignore", "pipe", "pipe"] });
         const take = (d: Buffer) => {

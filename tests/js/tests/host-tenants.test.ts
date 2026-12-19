@@ -166,10 +166,12 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
     let tenantId = "";
     let tenantDid = "";
     let perspectiveUuid = "";
+    let spentInvite = "";
 
     it("joins with an invite: the tenant becomes active, the invite is spent, usage reads", async () => {
         const invite = await h.client.host.createInvite(1, "test");
         expect(invite.secret).to.be.a("string");
+        spentInvite = invite.secret;
         const joined = await join(invite.secret);
         expect(joined.rejoin).to.equal(false);
         tenantId = joined.tenantId;
@@ -253,6 +255,15 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         const left = await session.host.leave(false);
         expect(left.kept).to.equal(false);
         expect(left.removedPerspectives).to.be.at.least(1);
+        expect(await h.client.host.tenants()).to.have.length(0);
+
+        // The invite the first join spent stays spent: with no tenant left, it is refused as an
+        // invite that does not work, not as a join that would start the person over.
+        const spentOffer = await holder.send({ cmd: "open", did, store: store.url });
+        const anyone = new Ad4mClient(baseUrl(h.ports[0]));
+        expect(await refusal(() => anyone.host.join(did, spentOffer.offerString, spentInvite))).to.match(
+            /invite-invalid/,
+        );
         expect(await h.client.host.tenants()).to.have.length(0);
 
         const invite = await h.client.host.createInvite(1, "after delete");

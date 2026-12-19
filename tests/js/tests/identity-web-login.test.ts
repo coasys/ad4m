@@ -19,7 +19,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { ChildProcess } from "child_process";
 import { Ad4mClient } from "@coasys/ad4m";
-import { baseUrl, quitExecutor, startExecutor } from "../utils/utils";
+import { baseUrl, pollUntil, quitExecutor, startExecutor } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { buildIdentityTools, Holder, IdentityStore } from "../helpers/identity";
 
@@ -281,5 +281,68 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         const own = await statement("renew", APP_ORIGIN, { grant: session.grantId });
         const renewed = await client.agent.renewSession(own);
         expect(renewed.token).to.be.a("string").that.is.not.empty;
+    });
+
+    it("never makes the web session the operator, on the executor the person operates", async () => {
+        const { code, verifier } = await login();
+        const session = await node.client.agent.redeemCode(code, verifier);
+        const web = new Ad4mClient(baseUrl(node.ports[0]), session.token);
+
+        // The session is an app's, with no operator source, though the identity is the executor's own.
+        const info = await web.agent.currentSession();
+        expect(info.role).to.equal("app");
+        expect(info.role).to.not.equal("operator");
+        expect(info.operatorSource).to.be.null;
+        expect(info.scid).to.equal(did);
+
+        // The operator-only calls refuse it with the admin rule, whatever its capabilities.
+        expect(await refusal(() => web.host.createInvite(1, "from the web"))).to.match(/admin credential/i);
+        expect(await refusal(() => web.host.setPolicy({ signup: "by_invite" }))).to.match(/admin credential/i);
+        expect(await refusal(() => web.runtime.setMultiUserEnabled(true))).to.match(/admin credential/i);
+        // The refusals changed nothing: this executor is still single-user, and no invite exists.
+        expect(await node.client.runtime.multiUserEnabled()).to.equal(false);
+        expect(await node.client.host.listInvites()).to.have.length(0);
+        // The same calls work for the operator, so the refusals are the session's, not the method's.
+        expect((await node.client.agent.currentSession()).role).to.equal("operator");
+    });
+
+    it("ends the web session, and refuses its renewal and a new login, once the browser key is removed", async () => {
+        const { code, verifier } = await login();
+        const session = await node.client.agent.redeemCode(code, verifier);
+        const web = new Ad4mClient(baseUrl(node.ports[0]), session.token);
+        expect((await web.agent.currentSession()).keyId).to.equal("d2");
+        // Proofs prepared while the key is still listed, to be sent after it is removed.
+        const renewal = await statement("renew", APP_ORIGIN, { grant: session.grantId });
+        const another = await login();
+
+        // The holder removes the browser device: it revokes d2 in the identity's key log.
+        const revoked = await holder.send({ cmd: "revoke", did, keyIds: ["d2"] });
+        expect(revoked.seq).to.equal(2);
+        // The executor reads the log the revoke made: every grant bound to d2 ends.
+        await node.client.identity.log(did, 0, true);
+        await pollUntil(
+            () => web.agent.currentSession().then(() => false, (e) => e?.status === 401),
+            { timeoutMs: 15_000, intervalMs: 100, label: "the browser's session refused" },
+        );
+        expect(await refusal(() => web.perspective.all()), "a call with the revoked session").to.not.be.null;
+
+        // The renewal prepared before the revoke is refused, and so is a code issued before it,
+        // and a login the browser key signs now.
+        expect(await refusal(() => web.agent.renewSession(renewal)), "the renewal").to.not.be.null;
+        // The code still redeems (it only carries the grant), but the grant ended with the key: the
+        // token it hands out opens nothing.
+        const lateSession = await node.client.agent.redeemCode(another.code, another.verifier).catch(() => null);
+        if (lateSession) {
+            const lateWeb = new Ad4mClient(baseUrl(node.ports[0]), lateSession.token);
+            expect(await refusal(() => lateWeb.perspective.all()), "a token of a code issued before the revoke").to.not.be.null;
+            lateWeb.close();
+        }
+        const late = await statement("login", APP_ORIGIN, { codeChallenge: pkce().challenge });
+        expect(
+            await refusal(() => node.client.agent.loginWithKeyForWeb(late, APP, APP_ID)),
+            "a new login of the revoked key",
+        ).to.not.be.null;
+        // The executor's own key (d1) is not affected: it still speaks for the identity.
+        expect((await node.client.identity.status()).did).to.equal(did);
     });
 });
