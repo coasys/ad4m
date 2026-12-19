@@ -494,10 +494,9 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   (`ADMIT_FRESHNESS`); after that, every new such link (also by keys the format-1 events list)
   is "can't check" on that build. Links it counted before stay valid, a link already judged
   invalid stays invalid, and a link this executor signs itself in the write call needs no
-  fresh head. Format-1
-  events on the same page as the first later-format event are not appended (a page is read as a
-  whole), so a format-1 `revoke` on that page does not reach the old build; its links are "can't
-  check" anyway. Rollout rule: a person's log gets a later-format event only once the builds in
+  fresh head. Format-1 events on the same page as the first later-format event are not appended
+  (a page is read as a whole), so a format-1 `revoke` on that page does not reach the old build:
+  it judges the links of that key by the cached log, under the rules above. Rollout rule: a person's log gets a later-format event only once the builds in
   the network read that format. Another format at seq 0, or a
   `format` that is not `coasys/<n>`, is a plain invalid event.
 - That refusal trusts bytes a format-1 verifier cannot check: it cannot verify a later-format
