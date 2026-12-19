@@ -272,7 +272,7 @@ impl IdentityCapability for Agent {
         wait_s: u8,
         after: u64,
     ) -> LanguageResult<Vec<InboxMessage>> {
-        self.calls.push(format!(
+        self.calls.borrow_mut().push(format!(
             "inbox {} {wait_s} {after}",
             match auth {
                 InboxAuth::Request(_) => "request",
@@ -324,7 +324,7 @@ impl IdentityCapability for Agent {
         since: u64,
         _req: SignedRequest,
     ) -> LanguageResult<Vec<DeviceRequest>> {
-        self.calls.push(format!("requests {since}"));
+        self.calls.borrow_mut().push(format!("requests {since}"));
         Ok(Vec::new())
     }
     async fn identity_delete_request(
@@ -333,7 +333,7 @@ impl IdentityCapability for Agent {
         id: String,
         _req: SignedRequest,
     ) -> LanguageResult<()> {
-        self.calls.push(format!("delete {id}"));
+        self.calls.borrow_mut().push(format!("delete {id}"));
         Ok(())
     }
 }
@@ -604,7 +604,7 @@ fn identity_inbox_record_and_request_calls() {
     block_on(lang.identity_list_requests(did(), 7, request())).unwrap();
     block_on(lang.identity_delete_request(did(), "zReq".into(), request())).unwrap();
     assert_eq!(
-        lang.calls,
+        lang.calls.borrow().as_slice(),
         vec![
             "inbox request 8 41",
             "inbox pre 0 0",

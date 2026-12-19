@@ -401,16 +401,20 @@ macro_rules! __ad4m_cap {
 
     (perspective_missing, $lang:ty) => {
         #[::wasm_bindgen::prelude::wasm_bindgen(js_name = "perspectiveSyncMissing")]
-        pub fn __ad4m_perspective_sync_missing(
-            links: ::wasm_bindgen::JsValue,
-        ) -> ::std::result::Result<::wasm_bindgen::JsValue, ::wasm_bindgen::JsValue> {
-            let links: ::std::vec::Vec<$crate::types::LinkExpression> =
-                ::serde_wasm_bindgen::from_value(links)
-                    .map_err($crate::errors::LanguageError::from)?;
-            let m = __ad4m_with("perspectiveSyncMissing", |l| <$lang as $crate::traits::PerspectiveMissingCapability>::perspective_sync_missing(l, links))??;
-            Ok(match m {
-                Some(v) => $crate::__serde::to_js(&v).map_err($crate::errors::LanguageError::from)?,
-                None => ::wasm_bindgen::JsValue::NULL,
+        pub fn __ad4m_perspective_sync_missing(links: ::wasm_bindgen::JsValue) -> ::js_sys::Promise {
+            $crate::agent::export_future(async move {
+                let links: ::std::vec::Vec<$crate::types::LinkExpression> =
+                    ::serde_wasm_bindgen::from_value(links)
+                        .map_err($crate::errors::LanguageError::from)?;
+                let m = __ad4m_instance("perspectiveSyncMissing")?;
+                let mut guard = m
+                    .acquire(__ad4m_access("perspective_sync_missing"), "perspectiveSyncMissing")
+                    .await?;
+                let missing = <$lang as $crate::traits::PerspectiveMissingCapability>::perspective_sync_missing(&mut *guard, links)?;
+                Ok(match missing {
+                    Some(v) => $crate::__serde::to_js(&v)?,
+                    None => ::wasm_bindgen::JsValue::NULL,
+                })
             })
         }
     };
