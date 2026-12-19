@@ -43,12 +43,14 @@ export function sameValue(a: any, b: any): boolean {
   return a === b;
 }
 
-/** A property that is not also a relation (`@HasOne` registers both). */
+/** A property that is not also a relation (`@HasOne` registers both).
+ *  Own keys only: `in` is true for inherited names such as `toString`. */
 export function isPropertyOnly(
   metadata: { properties: Record<string, unknown>; relations: Record<string, unknown> },
   field: string,
 ): boolean {
-  return field in metadata.properties && !(field in metadata.relations);
+  return Object.prototype.hasOwnProperty.call(metadata.properties, field)
+    && !Object.prototype.hasOwnProperty.call(metadata.relations, field);
 }
 
 /**

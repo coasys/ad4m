@@ -250,3 +250,87 @@ describe("fromJSONSchema: array items given by $ref", () => {
     }
   });
 });
+
+describe("fromJSONSchema: property-only object array named toString", () => {
+  it("reports a reorder of items with string ids and save writes the array", async () => {
+    const Cls: any = Ad4mModel.fromJSONSchema(
+      {
+        title: "Inherited",
+        type: "object",
+        properties: {
+          toString: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { id: { type: "string" }, name: { type: "string" } },
+            },
+          },
+        },
+      },
+      { name: "InheritedToString", namespace: "inh://" },
+    );
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
+    const row = new Cls(perspective, "inh://1");
+    const original = [
+      { id: "a", name: "ann" },
+      { id: "b", name: "bob" },
+    ];
+    const reordered = [
+      { id: "b", name: "bob" },
+      { id: "a", name: "ann" },
+    ];
+    row.toString = original;
+    row.takeSnapshot();
+    expect(row.changedFields()).not.toContain("toString");
+    row.toString = reordered;
+
+    const changedFields = row.changedFields();
+    await row.save("batch-1");
+    const written = perspective.mutate.mock.calls[0]?.[0]?.[0]?.set?.toString;
+    expect({
+      changedFields,
+      mutateCalls: perspective.mutate.mock.calls.length,
+      decoded:
+        typeof written === "string" && written.startsWith("literal:json:")
+          ? Literal.fromUrl(written).get()
+          : written,
+    }).toEqual({
+      changedFields: ["toString"],
+      mutateCalls: 1,
+      decoded: reordered,
+    });
+  });
+
+  it("creates that array as one JSON literal", async () => {
+    const Cls: any = Ad4mModel.fromJSONSchema(
+      {
+        title: "InheritedCreate",
+        type: "object",
+        properties: {
+          toString: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { id: { type: "string" }, name: { type: "string" } },
+            },
+          },
+        },
+      },
+      { name: "InheritedToStringCreate", namespace: "inh://" },
+    );
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
+    const row = new Cls(perspective, "inh://2");
+    const items = [
+      { id: "a", name: "ann" },
+      { id: "b", name: "bob" },
+    ];
+    row.toString = items;
+    await row.save("batch-1");
+    const written = perspective.mutate.mock.calls[0]?.[0]?.[0]?.values?.toString;
+    expect(
+      typeof written === "string" && written.startsWith("literal:json:")
+        ? Literal.fromUrl(written).get()
+        : written,
+    ).toEqual(items);
+  });
+});

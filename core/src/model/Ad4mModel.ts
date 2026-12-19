@@ -1925,7 +1925,8 @@ export class Ad4mModel {
     const values: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(this)) {
       if (value === undefined || value === null || value === "") continue;
-      if (metadata.relations[key]) {
+      // Own key only: `relations[key]` is also the inherited `toString` function.
+      if (Object.prototype.hasOwnProperty.call(metadata.relations, key)) {
         if (!this.writableRelation(key)) continue;
         // A remover has nothing to remove from a new instance.
         if (value?.action === "remover") continue;
@@ -1957,7 +1958,8 @@ export class Ad4mModel {
     for (const [key, value] of Object.entries(this)) {
       if (value === undefined || !dirty.has(key)) continue;
       this.refuseCallWriter(key);
-      if (metadata.relations[key]) {
+      // Own key only: `relations[key]` is also the inherited `toString` function.
+      if (Object.prototype.hasOwnProperty.call(metadata.relations, key)) {
         if (!this.writableRelation(key)) continue;
         const members = this.relationMembers(value);
         // An envelope that is not an adder or a remover sets, as `set<Rel>` does;
