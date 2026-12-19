@@ -1093,9 +1093,14 @@ impl PerspectiveInstance {
         if let Some(err) = shape_wait_stopped(stop) {
             return Err(err);
         }
-        match self.get_shape(class_name) {
+        match self.load_shape_seeing_stop(stop, class_name) {
             Ok(shape) => return Ok(shape),
             Err(e) => {
+                // A stop during the load is not a missing class. Do not wait
+                // out the sync budget for it.
+                if stop.is_stopped() {
+                    return Err(e);
+                }
                 if !self.shapes_may_still_sync().await {
                     return Err(e);
                 }
@@ -1115,23 +1120,44 @@ impl PerspectiveInstance {
                 // Keeps the original message as a prefix (callers match on
                 // it) and says a wait happened, so "registerShapes first" is not
                 // read as the whole story by a peer whose shape is syncing.
-                return self.get_shape(class_name).map_err(|e| {
-                    if budget.is_zero() {
-                        e
-                    } else {
-                        anyhow!("{e} (waited {budget:?} for it to sync from a peer)")
-                    }
-                });
+                // A stop is not wrapped with that wait.
+                return match self.load_shape_seeing_stop(stop, class_name) {
+                    Ok(shape) => Ok(shape),
+                    Err(e) if stop.is_stopped() || budget.is_zero() => Err(e),
+                    Err(e) => Err(anyhow!(
+                        "{e} (waited {budget:?} for it to sync from a peer)"
+                    )),
+                };
             }
             // Never sleep past the deadline: the caller's budget is shared.
             tokio::select! {
                 _ = sleep(poll.min(deadline - now)) => {}
                 err = runner::stopped(stop) => return Err(err),
             }
-            if let Ok(shape) = self.get_shape(class_name) {
-                return Ok(shape);
+            match self.load_shape_seeing_stop(stop, class_name) {
+                Ok(shape) => return Ok(shape),
+                Err(e) if stop.is_stopped() => return Err(e),
+                Err(_) => {}
             }
         }
+    }
+
+    /// `get_shape` under `stop`. The bind lasts for the load only, so it is
+    /// not held across the wait. A stop that fires during the load wins over
+    /// a shape the load still returned.
+    fn load_shape_seeing_stop(
+        &self,
+        stop: &EvalStop,
+        class_name: &str,
+    ) -> Result<Arc<ModelShape>, AnyError> {
+        let shape = {
+            let _bound = crate::perspectives::sparql_store::BoundStop::bind(stop);
+            self.get_shape(class_name)
+        };
+        if let Some(err) = shape_wait_stopped(stop) {
+            return Err(err);
+        }
+        shape
     }
 
     /// Whether a class missing from the store can still arrive from a peer:
@@ -12811,6 +12837,74 @@ mod tests {
             msg.contains("deadline") || msg.contains("stopped") || msg.contains("cancelled"),
             "the error does not say the wait stopped: {msg}"
         );
+    }
+
+    /// `get_shape_or_wait_stopped` must run the load under the caller's stop.
+    /// A recheck after an unstopped load can still return `Err` once the
+    /// caller has cancelled, without the query itself having seen the stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shape_load_sees_the_callers_stop() {
+        use crate::perspectives::auto_processor::read_offload::probe::{self, Hold, Park};
+        use crate::perspectives::sparql_store::{EvalGate, EvalStop};
+
+        let mut perspective = setup().await;
+        perspective
+            .register_shape_json(&task_shape_shacl(), &AgentContext::main_agent())
+            .await
+            .expect("register Task");
+        // `clear_shape_cache` reloads the shape while it refreshes the type
+        // index. Drop only the map, so this load is a store read.
+        perspective.shape_cache.write().unwrap().clear();
+        let gate = EvalGate::request(Duration::from_secs(30), None);
+        let stop = gate.stop();
+        let _probe = probe::install(
+            Park::All,
+            Hold::UntilRelease {
+                limit: Duration::from_secs(5),
+            },
+            None,
+            None,
+        );
+        let loading = perspective.clone();
+        let bound = stop.clone();
+        let task = tokio::spawn(async move {
+            loading
+                .get_shape_or_wait_stopped(&bound, "Task", Duration::from_secs(2))
+                .await
+        });
+        let started = Instant::now();
+        while probe::current() < 1 && started.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if probe::current() < 1 {
+            let finished = tokio::time::timeout(Duration::from_millis(200), task).await;
+            panic!(
+                "the shape load did not query: current {} entered {} finished {finished:?}",
+                probe::current(),
+                probe::entered()
+            );
+        }
+        stop.cancel();
+        probe::set_pass();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("the shape load ends")
+            .expect("shape task");
+        assert!(
+            result.is_err(),
+            "a shape load that outlived its stop returned Ok: {result:?}"
+        );
+        assert!(
+            probe::saw_stop(),
+            "the shape query did not observe the caller's stop"
+        );
+        drop(_probe);
+        perspective.clear_shape_cache();
+        let shape = perspective
+            .get_shape_or_wait_stopped(&EvalStop::none(), "Task", Duration::ZERO)
+            .await
+            .expect("an unstopped load still returns the shape");
+        assert_eq!(shape.interpretation_hint.as_deref(), Some("keep this hint"));
     }
 
     /// A shape the encoder refuses must leave the store untouched (#908,
