@@ -556,25 +556,26 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<bool, HostRefusal
         } => Some(invite_id.as_str()),
         _ => None,
     };
+    // The running mark comes before any teardown: while the move forward of a rejoin holds it,
+    // the device is the one that move finishes with, and while the sweep activates the record
+    // with it, the device is in use.
+    let Some(_running) = begin_leaving(&row.id) else {
+        return Err(HostRefusal::internal(
+            "the tenant is moving or turning active: it is not abandoned yet",
+        ));
+    };
+    // Under the mark the read must still be the record: a join that finished its move since
+    // (`moving_to` cleared) or an activation changed it, and its device is in use.
+    let stale = tenant(&row.id)?.is_some_and(|now| {
+        now.row.device_did == row.device_did
+            && (now.state != TenantState::Pending
+                || now.row.pending_expires_at != row.pending_expires_at
+                || now.row.moving_to != row.moving_to)
+    });
+    if stale {
+        return Ok(false);
+    }
     if rejoin {
-        // The running guard comes before any teardown: while the move forward holds it, the
-        // device is the one that move finishes with, and nothing of it may be ended.
-        let Some(_running) = begin_leaving(&row.id) else {
-            return Err(HostRefusal::internal(
-                "the kept data of this tenant is moving: it is not moved back yet",
-            ));
-        };
-        // Under the mark the read must still be the record: a join that finished its move and
-        // let the mark go since changed it (`moving_to`), and its device is in use.
-        let stale = tenant(&row.id)?.is_some_and(|now| {
-            now.row.device_did == row.device_did
-                && (now.state != TenantState::Pending
-                    || now.row.pending_expires_at != row.pending_expires_at
-                    || now.row.moving_to != row.moving_to)
-        });
-        if stale {
-            return Ok(false);
-        }
         if let Some((did, key)) = device {
             env.end_device(did, key).map_err(HostRefusal::internal)?;
         }
@@ -1090,6 +1091,12 @@ async fn sweep_row(
             // A record whose kept data is still moving is not activated: the move ends, or
             // the abandon at its expiry puts the data back.
             if standing == KeyStanding::Valid && t.row.moving_to.is_none() {
+                // The activation holds the tenant's mark, so an abandon (a join's retry) does
+                // not end the device under it; a mark held elsewhere leaves the row for the
+                // next pass.
+                let Some(_running) = begin_leaving(&t.row.id) else {
+                    return Ok(());
+                };
                 let route = JoinRoute::of(&t.row)?;
                 if activate_and_bind(env, &t.row, &["pending"], &route, None)? == Promotion::Done {
                     report.activated.push(t.row.id.clone());

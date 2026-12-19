@@ -2751,6 +2751,36 @@ async fn an_abandon_from_a_read_taken_before_the_move_finished_changes_nothing()
 }
 
 #[tokio::test]
+async fn an_abandon_and_an_activation_of_one_record_do_not_interleave() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let joined = join_as(&env, "a", None).await.unwrap();
+    let read = row_of(&joined.tenant_id).row;
+
+    // While an abandon holds the tenant's mark, the sweep leaves the record for the next pass.
+    *env.standing.lock().unwrap() = KeyStanding::Valid;
+    let held = begin_leaving(&joined.tenant_id).unwrap();
+    assert_eq!(sweep_pending(&env).await.unwrap(), SweepReport::default());
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Pending);
+    drop(held);
+
+    // An abandon from a read taken before the activation changes nothing and ends no device.
+    sweep_pending(&env).await.unwrap();
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+    assert!(!abandon(&env, &read).await.unwrap());
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+    assert!(
+        !env.calls()
+            .iter()
+            .any(|c| c.starts_with("undo ") || c.starts_with("end ")),
+        "{:?}",
+        env.calls()
+    );
+}
+
+#[tokio::test]
 async fn a_first_join_whose_account_is_not_made_removes_its_record_and_its_key() {
     fresh();
     open(SignupPolicy::Anyone);
