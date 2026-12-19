@@ -1800,6 +1800,142 @@ async fn a_teardown_during_the_model_check_does_not_drain() {
     assert_eq!(pending_texts(&watcher, "teardown-model"), vec!["hello"]);
 }
 
+/// A successful read of an empty queue is idle, including when no model is
+/// configured. It is not `NoModel`: nothing is waiting on an LLM.
+#[tokio::test]
+async fn an_empty_queue_is_idle_without_a_model() {
+    use super::watcher::test_hooks::{PassHooks, HOOKS};
+    use super::watcher::TickOutcome;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    write_processor(&mut p, &config("empty-idle", 0, None), Some(false), &ctx)
+        .await
+        .expect("write_processor");
+    let now_ms = unix_now_ms();
+    let hello = turn_ids(&p)
+        .await
+        .into_iter()
+        .find(|turn| turn.text == "hello")
+        .expect("hello turn");
+    mint_run(
+        &mut p,
+        &ctx,
+        "already",
+        "empty-idle",
+        vec![hello.id],
+        now_ms,
+    )
+    .await;
+    let hooks = PassHooks {
+        no_model: Arc::new(AtomicBool::new(true)),
+        ..Default::default()
+    };
+    let mut watcher = WatcherState::new();
+    let outcome = HOOKS
+        .scope(hooks, p.run_auto_processor_tick(&mut watcher, now_ms, &ctx))
+        .await;
+    assert_eq!(
+        outcome,
+        TickOutcome::Idle,
+        "nothing queued reported {outcome:?}"
+    );
+    assert!(
+        !watcher.waiting_for_model,
+        "an empty queue was marked as waiting for a model"
+    );
+}
+
+/// A processor whose read failed still has a queue. A sibling whose read
+/// succeeded and queued nothing must not turn that into `NoModel`.
+#[tokio::test]
+async fn a_failed_read_with_a_queue_stays_pending_without_a_model() {
+    use super::read_offload::probe::{self, Hold};
+    use super::read_offload::Stage;
+    use super::watcher::test_hooks::{PassHooks, HOOKS};
+    use super::watcher::TickOutcome;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    write_processor(
+        &mut p,
+        &config("a-queued", 600_000, None),
+        Some(false),
+        &ctx,
+    )
+    .await
+    .expect("write_processor");
+    let mut empty = config("b-empty", 600_000, None);
+    empty.source_scope_query = r#"SELECT ?speaker ?text ?timestamp WHERE {
+  ?m <ns://nobody> ?text .
+  ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?m <ns://nobody> ?text )>> .
+  ?r <ad4m://ontology/author> ?speaker .
+  ?r <ad4m://ontology/timestamp> ?timestamp .
+}"#
+    .into();
+    write_processor(&mut p, &empty, Some(false), &ctx)
+        .await
+        .expect("write empty processor");
+    let mut watcher = WatcherState::new();
+    let now_ms = unix_now_ms();
+    p.run_auto_processor_tick(&mut watcher, now_ms, &ctx).await;
+    assert_eq!(pending_texts(&watcher, "a-queued"), vec!["hello"]);
+    assert!(pending_texts(&watcher, "b-empty").is_empty());
+    // A new link misses both transcripts, so this tick reads each source.
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://2",
+        "did:key:alice",
+        "again",
+        "ns://body",
+    )
+    .await;
+
+    let hooks = PassHooks {
+        no_model: Arc::new(AtomicBool::new(true)),
+        ..Default::default()
+    };
+    // `a-queued` sorts first, so it is the held source read and it fails.
+    // `b-empty` is the next source read: it succeeds and queues nothing.
+    let _guard = probe::install_holding_each_stage_once(
+        Hold::Timed(Duration::from_millis(200)),
+        Some((Stage::Source, Duration::from_millis(40))),
+    );
+    let outcome = HOOKS
+        .scope(
+            hooks,
+            p.run_auto_processor_tick(&mut watcher, now_ms + 1_000, &ctx),
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        TickOutcome::Pending,
+        "a queued turn behind a failed read reported {outcome:?}"
+    );
+    assert_eq!(pending_texts(&watcher, "a-queued"), vec!["hello"]);
+}
+
 /// Teardown during the first awaited pass must not drain the next config.
 /// A check before the loop has already passed.
 #[tokio::test]

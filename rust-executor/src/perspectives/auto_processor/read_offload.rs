@@ -577,9 +577,16 @@ async fn prepare_inner(
         prepared.push(cfg.clone());
     }
 
-    // A cursor or source that failed is not in `prepared`. Draining it would
-    // emit BatchReady for a turn this tick did not successfully re-read.
-    if prepared.is_empty() {
+    // A cursor or source that failed is not in `prepared`. A successful read
+    // that queued nothing is not work either: handing it to the drain makes
+    // the tick pending, and with no model the tick reports NoModel. When
+    // only a failed processor still has a queue, report Pending and do not
+    // drain.
+    let queued: Vec<_> = prepared
+        .into_iter()
+        .filter(|cfg| watcher.has_pending_for(std::iter::once(cfg.processor_id.as_str())))
+        .collect();
+    if queued.is_empty() {
         let had_pending =
             watcher.has_pending_for(configs.iter().map(|cfg| cfg.processor_id.as_str()));
         return PrepareOutcome::Finished(if had_pending {
@@ -591,7 +598,7 @@ async fn prepare_inner(
     if job_cancelled(parent) {
         return PrepareOutcome::Finished(TickOutcome::Pending);
     }
-    PrepareOutcome::Drain(Arc::new(prepared))
+    PrepareOutcome::Drain(Arc::new(queued))
 }
 
 fn hash_turns(

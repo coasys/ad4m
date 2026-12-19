@@ -7419,16 +7419,16 @@ impl PerspectiveInstance {
     /// (proving two users on one executor don't double-process).
     ///
     /// Returns [`TickOutcome::Pending`] when a declared processor had turns
-    /// pending after recording, i.e. the loop must keep polling at the base
-    /// rate (#1072). It is sampled before draining, so a drained batch that is
-    /// retried (stand-down, awaiting author, missing shapes, pass error) keeps
-    /// the base rate: the next tick re-records it. `Idle` when no processor is
-    /// declared or every gathered turn was already processed or deferred. If
-    /// loading the processors fails, any queued turn counts. A per-config
-    /// query failure records nothing for that config, so a failing scope
-    /// query backs off instead of logging a warning twice a second.
-    /// `NoModel` when turns are pending but the executor has no LLM: nothing
-    /// is drained, and the loop backs off as if idle (#1682).
+    /// pending after recording, including a failed read that left a queue,
+    /// i.e. the loop must keep polling at the base rate (#1072). It is sampled
+    /// before draining, so a drained batch that is retried (stand-down,
+    /// awaiting author, missing shapes, pass error) keeps the base rate: the
+    /// next tick re-records it. `Idle` when no processor is declared or no
+    /// declared processor has a queued turn. If loading the processors fails,
+    /// any queued turn counts. A per-config query failure records nothing for
+    /// that config and is not drained. `NoModel` when a drain is about to
+    /// start but the executor has no LLM: nothing is drained, and the loop
+    /// backs off as if idle (#1682).
     ///
     /// [`TickOutcome::Pending`]: crate::perspectives::auto_processor::watcher::TickOutcome
     pub(crate) async fn run_auto_processor_tick(
