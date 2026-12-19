@@ -28,15 +28,15 @@ A refused start returns a thread that ends at once with the reason; `exit_when_a
 
 **Shutdown:**
 
-1. `runtime.quit`, `runtime.restart`, SIGINT/SIGTERM/SIGHUP, a closed stdin (`watch_stdin`) or a parent that is gone (`exit_with_parent`) → `exit::request_shutdown` → `SHUTDOWN_TX` → `clean_up_before_exit` stops the conductor and the local AI runtimes, removes the PID file, and exits with the `ExitReason` code: 0, or 75 for `runtime.restart`. After a signal, a second signal or 4 s (`SHUTDOWN_DEADLINE`) exits 1 without the cleanup.
+1. `runtime.quit`, `runtime.restart`, SIGINT/SIGTERM/SIGHUP, a closed stdin (`watch_stdin`) or a parent that is gone (`exit_with_parent`) → `exit::request_shutdown` → `SHUTDOWN_TX` → `clean_up_before_exit` stops the conductor and the local AI runtimes, removes the PID file, and exits with the `ExitReason` code: 0, or 75 for `runtime.restart`. After a signal, a second signal or 4 s (`SHUTDOWN_DEADLINE`) exits 1 without the cleanup. Every exit here ends the process with `exit::end_process`, which on Unix runs no `atexit` handler or static destructor, because other threads still run.
 2. In hosted mode, `POST /internal/shutdown` (with `INTERNAL_API_TOKEN`) takes a final perspective snapshot, stops the local AI runtimes and exits 0.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/lib.rs](../../../rust-executor/src/lib.rs): `run`, `unlock_agent_at_startup`, `exit_when_api_fails`, `clean_up_before_exit`, `holochain_signal_receiver`.
-- [rust-executor/src/exit.rs](../../../rust-executor/src/exit.rs): `ExitReason` (exit codes 0, 75, 78, 79, 80), `request_shutdown`, `SHUTDOWN_TX`, `DataFolderLock`, `stop_when_closed`.
+- [rust-executor/src/lib.rs](../../../rust-executor/src/lib.rs): `run`, `unlock_agent_at_startup`, `exit_when_api_fails`, `exit_on_stop_request`, `clean_up_before_exit`, `holochain_signal_receiver`.
+- [rust-executor/src/exit.rs](../../../rust-executor/src/exit.rs): `ExitReason` (exit codes 0, 75, 78, 79, 80), `request_shutdown`, `end_process`, `SHUTDOWN_TX`, `DataFolderLock`, `stop_when_closed`.
 - [rust-executor/src/api/agent_ws.rs](../../../rust-executor/src/api/agent_ws.rs): `generate_agent`, `unlock_main_agent`, `spawn_main_agent_publish`.
 - [rust-executor/src/holochain_service/conductor_startup.rs](../../../rust-executor/src/holochain_service/conductor_startup.rs): `spawn_conductor_startup`, `ConductorStartup::load_core_languages`.
 - [rust-executor/src/api/mod.rs](../../../rust-executor/src/api/mod.rs): `start_server`, `bind_api_listeners`.
