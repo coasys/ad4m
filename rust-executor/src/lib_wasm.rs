@@ -26,8 +26,9 @@ pub mod log_files;
 pub mod log_filter;
 pub mod logging;
 pub mod metrics;
-// The flow engine and the instance machinery it reaches run on native services
-// that are stubbed here, so they compile but nothing calls in.
+// Perspectives run for real. `perspective.create` starts the background loops,
+// including the auto-processor tick. Holochain, languages and the LLM are
+// stubs and return errors.
 #[allow(dead_code)]
 pub mod perspectives;
 pub mod presence;

@@ -2173,3 +2173,180 @@ async fn a_stopped_source_does_not_drain_the_queued_turn() {
         "a stopped source read emitted BatchReady: {events:?}"
     );
 }
+
+/// The tick clock is the one passed into the tick. A claim written with a
+/// short expiry must be judged when `try_claim` runs, after a slow source
+/// read, not against that earlier clock. `aaa:peer` sorts before this agent.
+#[tokio::test]
+async fn a_stale_tick_clock_does_not_keep_an_expired_claim() {
+    use super::claim::{batch_key, write_claim};
+    use super::read_offload::probe::{self, Hold, Park};
+    use super::read_offload::Stage;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    write_processor(&mut p, &config("claim-clock", 0, None), Some(false), &ctx)
+        .await
+        .expect("write_processor");
+    let hello = turn_ids(&p)
+        .await
+        .into_iter()
+        .find(|turn| turn.text == "hello")
+        .expect("hello turn");
+    let now_ms = unix_now_ms();
+    write_claim(
+        &mut p,
+        "claim-clock",
+        &batch_key(&[hello.id]),
+        "aaa:peer",
+        now_ms + 400,
+        &ctx,
+    )
+    .await
+    .expect("peer claim");
+    let _guard = probe::install(
+        Park::Only(Stage::Source),
+        Hold::Timed(Duration::from_millis(900)),
+        None,
+        None,
+    );
+    let mut rx = subscribe().await;
+    let mut watcher = WatcherState::new();
+    p.run_auto_processor_tick(&mut watcher, now_ms, &ctx).await;
+    let events = drain_events(&mut rx);
+    let steps: Vec<_> = events
+        .iter()
+        .filter(|event| event.processor_id == "claim-clock")
+        .map(|event| (event.step.clone(), event.detail.clone()))
+        .collect();
+    let backed_off = steps.iter().any(|(step, detail)| {
+        *step == AutoProcessorStep::BackedOff && detail.as_deref() == Some("aaa:peer")
+    });
+    let claimed = steps
+        .iter()
+        .any(|(step, _)| *step == AutoProcessorStep::Claimed);
+    assert!(
+        claimed && !backed_off,
+        "an expired peer still won on the tick clock: {steps:?}"
+    );
+}
+
+/// A prepare that has taken a read slot but is still queued on a full
+/// blocking pool must give the slot back when the tick is dropped. The pool
+/// thread stays occupied until after the check, so the closure cannot have
+/// run and dropped the permit itself.
+#[tokio::test]
+async fn dropping_a_queued_prepare_releases_its_read_slot() {
+    use super::read_offload::available_permits;
+
+    let (p, ctx, now_ms) = one_turn("queued-permit").await;
+    let before = available_permits();
+    assert!(before >= 1, "the read semaphore has no permits");
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queued_prepare_on_full_pool(p, ctx, now_ms, before)
+        }));
+        let _ = done_tx.send(result);
+    });
+    let result = tokio::time::timeout(Duration::from_secs(20), done_rx)
+        .await
+        .expect("the queued-prepare thread did not finish")
+        .expect("the queued-prepare thread dropped its reply");
+    match result {
+        Ok(message) if message.is_empty() => {}
+        Ok(message) => panic!("{message}"),
+        Err(_) => panic!("the queued-prepare thread panicked"),
+    }
+}
+
+fn queued_prepare_on_full_pool(
+    p: PerspectiveInstance,
+    ctx: crate::agent::AgentContext,
+    now_ms: i64,
+    before: usize,
+) -> String {
+    use super::read_offload::available_permits;
+    use super::read_offload::probe::{self, Hold, Park};
+    use std::sync::mpsc;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .thread_name("queued-permit")
+        .build()
+        .expect("runtime");
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let verdict = rt.block_on(async move {
+        struct Release(Option<mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                probe::set_pass();
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let release = Release(Some(release_tx));
+        let _guard = probe::install(
+            Park::All,
+            Hold::UntilRelease {
+                limit: Duration::from_secs(5),
+            },
+            None,
+            None,
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        if started_rx.await.is_err() {
+            return "the blocking thread did not start".to_string();
+        }
+        let tick = tokio::spawn(async move {
+            let mut watcher = WatcherState::new();
+            p.run_auto_processor_tick(&mut watcher, now_ms, &ctx).await;
+        });
+        let queued = wait_until(
+            || {
+                available_permits() + 1 == before && probe::current() == 0 && probe::entered() == 0
+            },
+            Duration::from_secs(3),
+        )
+        .await;
+        if !queued {
+            drop(release);
+            let _ = tokio::time::timeout(Duration::from_secs(5), tick).await;
+            return format!(
+                "the prepare did not sit queued with its slot: permits {} (before {before}) current {} entered {}",
+                available_permits(),
+                probe::current(),
+                probe::entered()
+            );
+        }
+        tick.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tick).await;
+        let permits = available_permits();
+        // The queued closure may still hold the permit. Let it run and finish
+        // before this runtime drops, or shutdown waits on the blocking thread.
+        drop(release);
+        let _ = wait_until(|| available_permits() == before, Duration::from_secs(5)).await;
+        if permits != before {
+            return format!(
+                "dropping a prepare that was still queued kept the read slot: permits {permits} before {before}"
+            );
+        }
+        String::new()
+    });
+    verdict
+}

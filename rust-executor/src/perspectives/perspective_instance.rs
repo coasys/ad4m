@@ -7389,9 +7389,10 @@ impl PerspectiveInstance {
     /// after writes that only added links the kept transcript is brought up
     /// to date with a read of what they add (`TickReads::merge_transcript`).
     /// The windows and deferrals are applied at `now_ms` either way.
-    /// Those reads and the filter after them run on a blocking worker, under
-    /// the executor read cap. Claim waits, events, the model check and writes
-    /// stay on this task. Dropping the tick cancels the read.
+    /// On native those reads and the filter after them run on a blocking
+    /// worker, under the executor read cap. On wasm32 they run on this task:
+    /// the web executor has no Tokio runtime. Claim waits, events, the model
+    /// check and writes stay on this task. Dropping the tick cancels the read.
     ///
     /// `context` is the agent this executor runs the pass as — the production
     /// loop passes the main agent; a multi-user test passes each managed user's
@@ -7493,11 +7494,17 @@ impl PerspectiveInstance {
             // that escalate together).
             let escalate = watcher.should_escalate(&batch_id, now_ms, cfg.claim_ttl_ms);
             let settle_ms = crate::perspectives::auto_processor::claim::claim_settle_ms(self).await;
+            // Debounce and escalation stay on the tick clock. The claim does
+            // not: a read queued for a slot can outlast a peer's expiry.
+            let claim_now_ms = crate::rt::time::SystemTime::now()
+                .duration_since(crate::rt::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
             let outcome = match run_one_pass(
                 &mut perspective_clone,
                 cfg,
                 &batch,
-                now_ms,
+                claim_now_ms,
                 context,
                 escalate,
                 settle_ms,

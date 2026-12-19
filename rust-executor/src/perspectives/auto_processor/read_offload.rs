@@ -3,11 +3,13 @@
 //! Config, cursor and transcript acquisition, and the filter that follows
 //! them, run on a blocking-pool thread. That thread drives the async reads
 //! with [`Handle::block_on`] and holds one permit of [`READ_SLOTS`] until it
-//! returns. Claim waits, events, the model check and writes stay on the
-//! calling task. Dropping the tick cancels the parent token; each stage's
-//! gate watches that token, so the store read ends too. A stage's deadline
-//! starts when that stage opens, after a read slot is held. Queue time and
-//! earlier stages do not spend it.
+//! returns. On wasm32 the web executor has no Tokio runtime, so the same
+//! prepare runs on the caller and the permit is a local of that future.
+//! Claim waits, events, the model check and writes stay on the calling task.
+//! Dropping the tick cancels the parent token and, if the blocking job has
+//! not started, releases its permit. Each stage's gate watches that token, so
+//! the store read ends too. A stage's deadline starts when that stage opens,
+//! after a read slot is held. Queue time and earlier stages do not spend it.
 //!
 //! The cap is two prepares at once, and never more than
 //! [`std::thread::available_parallelism`]. Two is a conservative starting
@@ -207,12 +209,56 @@ pub(crate) async fn prepare_leased(
         .acquire_owned()
         .await
         .expect("the auto-processor read semaphore is never closed");
+    // wasm32 has no entered Tokio runtime. `Handle::current` aborts the module.
+    #[cfg(target_arch = "wasm32")]
+    {
+        prepare_on_caller(perspective, lease, now_ms, parent, permit).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        prepare_on_blocking_pool(perspective, lease, now_ms, parent, permit).await
+    }
+}
+
+/// The permit stays here until the worker takes it. Drop takes it back, and
+/// this guard is declared after the join handle so it runs first: a queued
+/// closure is detached only after the slot is free.
+#[cfg(not(target_arch = "wasm32"))]
+struct ReleaseQueuedPermit(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ReleaseQueuedPermit {
+    fn drop(&mut self) {
+        let _permit = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn prepare_on_blocking_pool(
+    perspective: &PerspectiveInstance,
+    lease: &PrepareLease,
+    now_ms: i64,
+    parent: CancellationToken,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> PrepareOutcome {
     let runtime = tokio::runtime::Handle::current();
     let perspective = perspective.clone();
-    let parent_for_job = parent.clone();
+    let parent_for_job = parent;
     let slot_for_job = lease.slot.clone();
+    let permit_slot = Arc::new(std::sync::Mutex::new(Some(permit)));
+    let permit_for_job = permit_slot.clone();
 
     let join = tokio::task::spawn_blocking(move || {
+        // The caller may already have taken the permit back. Do not touch the
+        // watcher in that case: it is still in the lease for `Restore`.
+        let permit = match permit_for_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            Some(permit) => permit,
+            None => return PrepareOutcome::Finished(TickOutcome::Pending),
+        };
         let _permit = permit;
         let _inline = InlineQuery::enter();
         let mut watcher = match slot_for_job
@@ -246,6 +292,7 @@ pub(crate) async fn prepare_leased(
         }
     });
 
+    let _release = ReleaseQueuedPermit(permit_slot);
     match join.await {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -255,6 +302,43 @@ pub(crate) async fn prepare_leased(
     }
 }
 
+/// Puts the watcher back if this future is dropped during `prepare_inner`.
+#[cfg(target_arch = "wasm32")]
+struct ReturnWatcher {
+    slot: Arc<std::sync::Mutex<Option<WatcherState>>>,
+    watcher: Option<WatcherState>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ReturnWatcher {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(watcher);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn prepare_on_caller(
+    perspective: &PerspectiveInstance,
+    lease: &PrepareLease,
+    now_ms: i64,
+    parent: CancellationToken,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> PrepareOutcome {
+    let _permit = permit;
+    let _inline = InlineQuery::enter();
+    let mut held = ReturnWatcher {
+        slot: lease.slot.clone(),
+        watcher: lease.take(),
+    };
+    let Some(watcher) = held.watcher.as_mut() else {
+        return PrepareOutcome::Finished(TickOutcome::Pending);
+    };
+    prepare_inner(perspective, watcher, now_ms, &parent).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()

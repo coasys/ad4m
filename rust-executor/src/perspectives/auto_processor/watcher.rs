@@ -1259,7 +1259,9 @@ pub async fn run_one_pass(
         }
     }
 
-    // 1. Reserve the batch.
+    // 1. Reserve the batch. `now_ms` is the caller's reservation clock.
+    // The tick samples it after the reads: its own timestamp can be older
+    // than a peer claim that expired while this pass waited for a slot.
     let claim = try_claim(
         perspective,
         &cfg.processor_id,
