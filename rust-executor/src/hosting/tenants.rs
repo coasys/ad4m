@@ -537,8 +537,9 @@ fn pending_row(
 /// Undoes a `Pending` record: its key, its person (a first join) and its invite. A record
 /// that reattached kept data goes back to `Detached`; any other is removed. The invite the
 /// attempt reserved is given back in the same transaction as that change, so no stop leaves it
-/// spent with no record to retry from.
-async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> {
+/// spent with no record to retry from. `false` when `row` is a stale read of a record that still
+/// names its device: nothing changes, and the next pass reads the record again.
+async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<bool, HostRefusal> {
     let route = JoinRoute::of(row)?;
     let rejoin = matches!(route, JoinRoute::Rejoin { .. });
     let device = row
@@ -563,6 +564,17 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
                 "the kept data of this tenant is moving: it is not moved back yet",
             ));
         };
+        // Under the mark the read must still be the record: a join that finished its move and
+        // let the mark go since changed it (`moving_to`), and its device is in use.
+        let stale = tenant(&row.id)?.is_some_and(|now| {
+            now.row.device_did == row.device_did
+                && (now.state != TenantState::Pending
+                    || now.row.pending_expires_at != row.pending_expires_at
+                    || now.row.moving_to != row.moving_to)
+        });
+        if stale {
+            return Ok(false);
+        }
         if let Some((did, key)) = device {
             env.end_device(did, key).map_err(HostRefusal::internal)?;
         }
@@ -623,7 +635,7 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|_, attempt| !attempt.is(&row.id, row.device_did.as_deref()));
-    Ok(())
+    Ok(true)
 }
 
 /// Binds the row's device to the person, then turns the row `Active` with one conditional
@@ -1082,8 +1094,9 @@ async fn sweep_row(
                 if activate_and_bind(env, &t.row, &["pending"], &route, None)? == Promotion::Done {
                     report.activated.push(t.row.id.clone());
                 }
-            } else if t.row.pending_expires_at.is_some_and(|at| at <= now) {
-                abandon(env, &t.row).await?;
+            } else if t.row.pending_expires_at.is_some_and(|at| at <= now)
+                && abandon(env, &t.row).await?
+            {
                 report.expired.push(t.row.id.clone());
             }
         }
@@ -1394,12 +1407,12 @@ pub async fn sign_up_email_tenant<T>(
     }
 }
 
-/// Removes the account and the key of an email sign-up whose record was not written. A DID that
-/// has a login is another account's (a shared wallet hands out the key an email names): it
-/// stays as it is.
+/// Removes the account and the key of an email sign-up whose record was not written. A wallet
+/// that names keys by email may have handed out a key another account holds (the sign-up
+/// cannot know), and destroys no key: the undo leaves it, as no login and no record of the
+/// sign-up was written.
 async fn undo_email_account(env: &dyn HostEnv, did: &str) {
-    if db_backend().get_user_by_did(did).ok().flatten().is_some() {
-        log::warn!("a failed sign-up named the account {did}, which has a login: it stays");
+    if !env.owns_new_keys() {
         return;
     }
     let undone = match env.guest_device(did) {
