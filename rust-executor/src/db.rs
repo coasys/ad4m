@@ -3703,14 +3703,44 @@ impl Ad4mDb {
         Ok(())
     }
 
-    /// Records that the managed agent `agent_did` was just active (its account's last_seen).
+    /// Records that the managed agent `agent_did` was just active (its account's last_seen),
+    /// stamped with server time.
     pub fn update_agent_last_seen(&self, agent_did: &str) -> Ad4mDbResult<()> {
-        let timestamp = chrono::Utc::now().timestamp();
+        self.update_agent_last_seen_at(agent_did, chrono::Utc::now().timestamp())
+    }
+
+    /// Records activity of `agent_did` at `timestamp` (unix seconds).
+    /// [`update_agent_last_seen`] stamps server time through this.
+    /// A direct write, including one that moves `last_seen` backward on purpose.
+    pub fn update_agent_last_seen_at(&self, agent_did: &str, timestamp: i64) -> Ad4mDbResult<()> {
         self.conn.execute(
             "UPDATE users SET last_seen = ?1 WHERE did = ?2",
             params![timestamp, agent_did],
         )?;
         Ok(())
+    }
+
+    /// The due-write from `track_last_seen_at`. Stores `timestamp` only when
+    /// `last_seen` is still `expected`, the stamp that decision read. `None`
+    /// is a row that has never been seen: `IS` matches NULL to NULL, where
+    /// `=` would not. A heartbeat that stored any other stamp does not match,
+    /// including one past the clock-skew window. A future value the decision
+    /// itself read still matches, so that repair still runs. A plain
+    /// `MAX(last_seen, timestamp)` would keep that future value and block the
+    /// repair. `false` means the row was left as it was.
+    pub fn advance_agent_last_seen(
+        &self,
+        agent_did: &str,
+        timestamp: i64,
+        expected: Option<i64>,
+    ) -> Ad4mDbResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE users SET last_seen = ?1
+             WHERE did = ?2 AND did != ''
+               AND last_seen IS ?3",
+            params![timestamp, agent_did, expected],
+        )?;
+        Ok(changed > 0)
     }
 
     /// The account that owns the managed agent `agent_did`.
