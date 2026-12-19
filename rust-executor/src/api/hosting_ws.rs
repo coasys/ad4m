@@ -1169,4 +1169,184 @@ mod tests {
         assert_eq!(err.code, 400);
         assert_eq!(err.message, plain);
     }
+
+    /// A second paying user with its own wallet, new for each call.
+    fn second_payer() -> (Arc<RequestContext>, String) {
+        let did = format!("did:key:hosting-payment-second-{}", uuid::Uuid::new_v4());
+        let db = crate::db_backend::db_backend();
+        db.add_user(&did, None, None).unwrap();
+        // A wallet belongs to one user, and the test database outlives the test: the key is new too.
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        let wallet = holochain::prelude::AgentPubKey::from_raw_32([bytes, bytes].concat());
+        db.set_agent_hot_wallet(&did, &wallet.to_string()).unwrap();
+        (
+            Arc::new(RequestContext::user_for_test(
+                &did,
+                vec![RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()],
+            )),
+            did,
+        )
+    }
+
+    /// Credits `did` the way a settled payment does and returns its balance.
+    fn settle_for(did: &str, proposal: &str, amount: f64) -> f64 {
+        let db = crate::db_backend::db_backend();
+        let id = format!("test-net:{proposal}");
+        db.record_unyt_settlement(&id, "test-net", "{}").unwrap();
+        db.settle_incoming_payment(&id, did, amount, Some(proposal))
+            .unwrap();
+        db.get_agent_credits(did).unwrap()
+    }
+
+    /// Two users ask for a payment at the same moment, and one user asks for two different
+    /// amounts at the same moment: each request is dispatched once, tracked under the
+    /// hash its own dispatch returned, and credits only its own user. A barrier inside the
+    /// dispatch proves the four requests are in flight together.
+    #[tokio::test]
+    async fn simultaneous_payment_requests_are_proposed_once_and_credited_to_their_user() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx_a, _paid) = payment_context();
+        let did_a = "did:key:hosting-payment-test";
+        let (ctx_b, did_b) = second_payer();
+        let in_flight = Arc::new(tokio::sync::Barrier::new(4));
+        let dispatched = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let request = |ctx: Arc<RequestContext>, amount: &'static str| {
+            let (in_flight, dispatched) = (in_flight.clone(), dispatched.clone());
+            async move {
+                request_payment_with(
+                    json!({ "amountHOT": amount }),
+                    ctx,
+                    move |amount, _wallet, note| async move {
+                        in_flight.wait().await;
+                        let proposal =
+                            format!("concurrent-proposal-{amount}-{}", uuid::Uuid::new_v4());
+                        dispatched.lock().unwrap().push((amount, note));
+                        Ok(proposal)
+                    },
+                    track_in_db,
+                )
+                .await
+            }
+        };
+        let (a1, a2, b1, b2) = tokio::join!(
+            request(ctx_a.clone(), "11"),
+            request(ctx_a, "12"),
+            request(ctx_b.clone(), "21"),
+            request(ctx_b, "22"),
+        );
+        for (result, amount) in [(a1, "11"), (a2, "12"), (b1, "21"), (b2, "22")] {
+            assert_eq!(result.unwrap(), json!({"success":true,"amountHOT":amount}));
+        }
+
+        let dispatched = dispatched.lock().unwrap().clone();
+        let mut amounts: Vec<_> = dispatched
+            .iter()
+            .map(|(amount, _)| amount.as_str())
+            .collect();
+        amounts.sort();
+        assert_eq!(
+            amounts,
+            ["11", "12", "21", "22"],
+            "one dispatch per request"
+        );
+        let db = crate::db_backend::db_backend();
+        let pending = db.get_pending_payment_requests().unwrap();
+        for (did, amount) in [
+            (did_a, "11"),
+            (did_a, "12"),
+            (&*did_b, "21"),
+            (&*did_b, "22"),
+        ] {
+            let rows: Vec<_> = pending
+                .iter()
+                .filter(|r| r.agent_did == did && r.amount_hot == amount)
+                .collect();
+            assert_eq!(rows.len(), 1, "one tracked request of {amount} for {did}");
+            let hash = rows[0].proposal_action_hash.clone().unwrap();
+            assert!(hash.contains(&format!("proposal-{amount}-")), "{hash}");
+            let (_, note) = dispatched.iter().find(|(a, _)| a == amount).unwrap();
+            assert!(
+                note.contains(did),
+                "the proposal of {amount} names {did}: {note}"
+            );
+        }
+        let before_a = db.get_agent_credits(did_a).unwrap();
+        let hash_of = |did: &str, amount: &str| {
+            pending
+                .iter()
+                .find(|r| r.agent_did == did && r.amount_hot == amount)
+                .and_then(|r| r.proposal_action_hash.clone())
+                .unwrap()
+        };
+        let after_a = settle_for(did_a, &hash_of(did_a, "11"), 11.0);
+        let after_b = settle_for(&did_b, &hash_of(&did_b, "22"), 22.0);
+        assert_eq!(
+            after_a,
+            before_a + 11.0,
+            "only the user of the 11 HF payment"
+        );
+        assert_eq!(after_b, 22.0, "only the user of the 22 HF payment");
+        assert_eq!(db.get_agent_credits(did_a).unwrap(), before_a + 11.0);
+    }
+
+    /// One user asks for the same amount twice at the same moment, the first request still
+    /// being inside its dispatch: one proposal is created, the second request is refused
+    /// without a dispatch of its own, and the user has one tracked request.
+    #[tokio::test]
+    async fn two_identical_simultaneous_requests_create_one_proposal() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx, _paid) = payment_context();
+        let did = "did:key:hosting-payment-test";
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let first = request_payment_with(
+            json!({"amountHOT":"13"}),
+            ctx.clone(),
+            {
+                let dispatches = dispatches.clone();
+                move |_, _, _| async move {
+                    dispatches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                    Ok("identical-proposal".to_string())
+                }
+            },
+            track_in_db,
+        );
+        let second = async {
+            entered_rx.await.unwrap();
+            let refused = request_payment_with(
+                json!({"amountHOT":"13.0"}),
+                ctx.clone(),
+                proposal_must_not_run,
+                track_must_not_run,
+            )
+            .await;
+            release_tx.send(()).unwrap();
+            refused
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap(), json!({"success":true,"amountHOT":"13"}));
+        let refused = second.unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("no additional proposal was created"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(dispatches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let pending: Vec<_> = crate::db_backend::db_backend()
+            .get_pending_payment_requests()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.agent_did == did)
+            .collect();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].proposal_action_hash.as_deref(),
+            Some("identical-proposal")
+        );
+    }
 }
