@@ -11,7 +11,7 @@ use crate::exit::DataFolderLock;
 #[cfg(test)]
 use crate::globals::MAINNET_JSON;
 use crate::globals::{AD4M_VERSION, OLDEST_VERSION};
-use crate::runtime_service::{check_seed, BootstrapSeed};
+use crate::runtime_service::{check_seed, check_universe_stamp, BootstrapSeed};
 
 /// Sets up the ad4m data directory and config files ready for the executor to consume
 pub fn init(
@@ -522,8 +522,10 @@ pub fn check_seed_text(seed: &str) -> Result<(), Box<dyn Error>> {
 }
 
 /// Refuses a data folder whose seed file is another universe's. A folder without a seed file is
-/// new; a seed file that cannot be read or parsed leaves the folder's universe unknown, which is
-/// refused too. Runs before anything is written, deleted or opened in the folder.
+/// new; a seed file that cannot be read, or names no universe, leaves the folder's universe
+/// unknown, which is refused too. Only the stamp (`network`) is read: a folder of this universe
+/// whose seed an older build wrote passes, and `init` replaces that seed with this build's (`run`
+/// checks the full seed it loads). Runs before anything is written, deleted or opened in the folder.
 pub fn check_data_folder_universe(app_data_path: &Path) -> Result<(), Box<dyn Error>> {
     let seed_path = app_data_path.join(SEED_FILE);
     let text = match fs::read_to_string(&seed_path) {
@@ -536,10 +538,14 @@ pub fn check_data_folder_universe(app_data_path: &Path) -> Result<(), Box<dyn Er
             .into())
         }
     };
-    let existing = serde_json::from_str::<BootstrapSeed>(&text).map_err(|e| {
+    #[derive(serde::Deserialize)]
+    struct Stamp {
+        network: ad4m_ldk::universe::Universe,
+    }
+    let stamp = serde_json::from_str::<Stamp>(&text).map_err(|e| {
         format!("The data folder's {SEED_FILE} does not parse ({e}): its universe is unknown")
     })?;
-    check_seed(&existing, "the data folder's mainnet_seed.seed")?;
+    check_universe_stamp(stamp.network, "the data folder's mainnet_seed.seed")?;
     Ok(())
 }
 
@@ -751,6 +757,34 @@ mod tests {
             seed.universe,
             built_for(),
             "a new folder records its universe"
+        );
+    }
+
+    /// A folder of this universe whose seed an older build wrote (the fields of that time only)
+    /// is taken, and `init` replaces its seed with this build's.
+    #[test]
+    fn init_replaces_an_older_seed_of_its_own_universe() {
+        let mut old: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        for added_later in [
+            "fileStorageLanguage",
+            "holochainBootstrap",
+            "holochainRelay",
+            "hostingIndex",
+            "linkServer",
+            "bootstrapStoreGateway",
+            "unytTrustedSigners",
+        ] {
+            fields.remove(added_later);
+        }
+        let old = old.to_string();
+        assert!(serde_json::from_str::<BootstrapSeed>(&old).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SEED_FILE), &old).unwrap();
+        init(Some(dir.path().to_string_lossy().into_owned()), None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            MAINNET_JSON
         );
     }
 
