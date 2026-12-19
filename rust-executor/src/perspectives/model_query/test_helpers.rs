@@ -114,6 +114,7 @@ pub fn shape(class: &str, properties: Vec<ShapeProperty>) -> ModelShape {
         properties,
         include_relations: Vec::new(),
         interpretation_hint: None,
+        auto_accept: None,
     }
 }
 
@@ -178,6 +179,7 @@ impl ShapeResolver for StaticShapeResolver {
             properties: found.properties.clone(),
             include_relations: found.include_relations.clone(),
             interpretation_hint: None,
+            auto_accept: None,
         }))
     }
 }
