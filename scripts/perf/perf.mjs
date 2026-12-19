@@ -60,11 +60,17 @@
 //   $PERF_ARTIFACTS_DIR/records.jsonl, so a run whose push failed is still checked. Serious
 //   regression: worse than factor x that median and at least min_delta worse; or past a
 //   ceiling (lower is better) or floor (higher is better), whatever the history. factor
-//   (default 1.5), min_delta, ceiling and floor are per job and metric (optionally params)
-//   in thresholds.json.
+//   (default 1.5), min_delta, ceiling, floor and max_cv are per job and metric (optionally
+//   params) in thresholds.json.
 //   Fewer than 3 earlier passing runs, or no history: the factor rule reports only.
-//   Prints a line per regression, then one summary line:
+//   A rule may set max_cv. When the coefficient of variation of the baseline (sample standard
+//   deviation over the mean) is above it, a factor hit does not fail the job: check prints
+//   `REPORT <job> <metric> ... so this does not fail` and counts that metric as report-only.
+//   A ceiling or floor still fails. Only the agent-scale growth ratios set max_cv, at 0.5.
+//   Prints a line per regression, a line per factor hit that max_cv kept from failing, then one
+//   summary line:
 //     perf check <job>: <n> metrics, <r> regressed, <k> report-only (<3 earlier runs) - OK|REGRESSION (...)
+//   The parenthetical is left off when a report-only metric was kept by max_cv.
 //   Appends the verdict to <job>.checks.jsonl (a failed write only warns). A run found
 //   regressed is left out of later baselines. `--accept RUN_ID` takes its numbers as the new
 //   normal: it resets the baseline, so later runs compare only with RUN_ID and the passing runs
@@ -239,9 +245,9 @@ function checkWith(store, job, a, env) {
   const { own, results } = evaluateRun(records, checkLines, runId, loadThresholds(), h.ok ? {} : { minRuns: Infinity });
   const regressed = results.filter((r) => r.regressed);
   const reportOnly = results.filter((r) => r.reportOnly);
-  for (const { record: r, reasons } of regressed) {
-    console.log(`REGRESSION ${job} ${r.metric}${formatParams(r.params) ? " " + formatParams(r.params) : ""}: ${fmt(r.value)} ${r.unit} (${r.better} is better) ${reasons.join("; ")}`);
-  }
+  const detail = (r, text) => `${r.metric}${formatParams(r.params) ? " " + formatParams(r.params) : ""}: ${fmt(r.value)} ${r.unit} (${r.better} is better) ${text}`;
+  for (const { record: r, reasons } of regressed) console.log(`REGRESSION ${job} ${detail(r, reasons.join("; "))}`);
+  for (const row of results) if (row.report && !row.regressed) console.log(`REPORT ${job} ${detail(row.record, row.report)}`);
   const v = regressed.length ? "regressed" : reportOnly.length === results.length ? "report-only" : "ok";
   if (h.ok && verdicts(checkLines).get(runId) === "accepted") {
     console.log(`perf check ${job}: run ${runId} was accepted; its verdict stays`);
@@ -250,7 +256,9 @@ function checkWith(store, job, a, env) {
     if (!w.ok) console.error(`perf check ${job}: verdict not pushed: ${w.reason}`);
   }
   const tail = `run ${runId}, ad4m ${String(own[0].ad4m_sha).slice(0, 9)}${own[0].status === "failed" ? ", run failed" : ""}`;
-  console.log(`perf check ${job}: ${results.length} metrics, ${regressed.length} regressed, ${reportOnly.length} report-only (<3 earlier runs) - ${regressed.length ? "REGRESSION" : "OK"} (${tail})`);
+  // "(<3 earlier runs)" is the short-history case. A max_cv hit says so on its own REPORT line.
+  const paren = reportOnly.some((r) => r.report) ? "" : " (<3 earlier runs)";
+  console.log(`perf check ${job}: ${results.length} metrics, ${regressed.length} regressed, ${reportOnly.length} report-only${paren} - ${regressed.length ? "REGRESSION" : "OK"} (${tail})`);
   return regressed.length ? 1 : 0;
 }
 

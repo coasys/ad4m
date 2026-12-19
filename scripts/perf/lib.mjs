@@ -141,7 +141,7 @@ const GIT_LOCAL_ENV = [
 
 // ---- thresholds.json: the only place for per-metric limits ---------------------------------
 
-const LIMIT_KEYS = ["factor", "min_delta", "ceiling", "floor"];
+const LIMIT_KEYS = ["factor", "min_delta", "ceiling", "floor", "max_cv"];
 const globRe = (glob) => new RegExp(`^${glob.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
 
 export function loadThresholds(file = path.join(HERE, "thresholds.json")) {
@@ -167,6 +167,16 @@ export function median(values) {
   const s = [...values].sort((a, b) => a - b);
   const mid = s.length >> 1;
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+/** Sample coefficient of variation (standard deviation over the mean), or null when it is not
+ *  defined: fewer than 2 values, or a mean that is not positive. The deviation divides by n − 1. */
+function coefficientOfVariation(values) {
+  if (values.length < 2) return null;
+  const mean = values.reduce((s, v) => s + v, 0) / values.length;
+  if (!(mean > 0)) return null;
+  const sumSq = values.reduce((s, v) => s + (v - mean) ** 2, 0);
+  return Math.sqrt(sumSq / (values.length - 1)) / mean;
 }
 
 export function fmt(n) {
@@ -204,19 +214,28 @@ export function passingRuns(records, verdictOf) {
  * Judge one record against `baseline` (its series' values in the last passing runs). Lower is
  * better: a regression is above `factor` × the median and at least `min_delta` above it, once
  * there are MIN_RUNS baseline values; or above `ceiling` at any history. Higher is better: the
- * mirror, with `floor`. A median of 0 takes no factor rule.
+ * mirror, with `floor`. A median of 0 takes no factor rule. A rule with `max_cv` does not fail
+ * on the factor rule when the baseline's coefficient of variation is above it: the hit is
+ * report-only (`report`). A ceiling or floor still fails.
  */
 export function judge(rec, baseline, limits, minRuns = MIN_RUNS) {
   const med = median(baseline);
-  const out = { record: rec, median: med, reasons: [], reportOnly: baseline.length < minRuns };
+  const cv = coefficientOfVariation(baseline);
+  const short = baseline.length < minRuns;
+  const noisy = limits.max_cv !== undefined && cv !== null && cv > limits.max_cv;
+  const out = { record: rec, median: med, cv, reasons: [], reportOnly: short };
   const lower = rec.better === "lower";
   if (lower && limits.ceiling !== undefined && rec.value > limits.ceiling) out.reasons.push(`above the ceiling ${fmt(limits.ceiling)} ${rec.unit}`);
   if (!lower && limits.floor !== undefined && rec.value < limits.floor) out.reasons.push(`below the floor ${fmt(limits.floor)} ${rec.unit}`);
-  if (!out.reportOnly && med > 0) {
+  if (!short && med > 0) {
     const ratio = lower ? rec.value / med : med / Math.max(rec.value, Number.MIN_VALUE);
     const delta = lower ? rec.value - med : med - rec.value;
     if (ratio > limits.factor && delta >= limits.min_delta) {
-      out.reasons.push(`${fmt(ratio)}x ${lower ? "above" : "below"} the median ${fmt(med)} ${rec.unit} of ${baseline.length} runs (limit ${limits.factor}x)`);
+      const hit = `${fmt(ratio)}x ${lower ? "above" : "below"} the median ${fmt(med)} ${rec.unit} of ${baseline.length} runs (limit ${limits.factor}x)`;
+      if (noisy) {
+        out.reportOnly = true;
+        out.report = `${hit}; baseline CV ${fmt(cv)} is above ${fmt(limits.max_cv)}, so this does not fail`;
+      } else out.reasons.push(hit);
     }
   }
   out.regressed = out.reasons.length > 0;
