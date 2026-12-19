@@ -21,6 +21,7 @@ import {
     languageSettings,
 } from "@coasys/ad4m-ldk";
 import { getOnlineAgents, singleFlight } from "./online-agents.ts";
+import { hashToHex, storeAndConfirm } from "./store-and-confirm.ts";
 
 // =============================================================================
 // Module-level state
@@ -29,13 +30,6 @@ import { getOnlineAgents, singleFlight } from "./online-agents.ts";
 const dnaRole = DNA_ROLE;
 const zomeName = ZOME_NAME;
 const dnaBundle = Buffer.from(BUNDLE, "base64");
-
-function hashToHex(hash: any): string | null {
-    if (!hash) return null;
-    if (typeof hash === 'string') return hash;
-    const bytes = hash instanceof Uint8Array ? hash : (hash.length != null ? Array.from(hash) : Object.values(hash));
-    return Array.from(bytes as number[]).map((b: number) => b.toString(16).padStart(2, '0')).join('');
-}
 
 let myDid: string = "";
 let linkCallback: ((diff: any) => void | Promise<void>) | null = null;
@@ -172,7 +166,11 @@ async function gossip(): Promise<void> {
             const pullHash = revisionMap.get(hex) || hex;
             try {
                 const result: any = await holochainCall(dnaRole, zomeName, "pull", { hash: pullHash, is_scribe: isScribe });
-                await storeAndConfirm(result);
+                await storeAndConfirm(result, {
+                    call: (fnName, payload) => holochainCall(dnaRole, zomeName, fnName, payload),
+                    linkCallback,
+                    setRevision: (hex) => { myRevision = hex; },
+                });
             } catch (e) {
                 console.error("[p-diff-sync] pull error:", e);
             }
@@ -185,29 +183,6 @@ async function gossip(): Promise<void> {
     } finally {
         release();
     }
-}
-
-/**
- * Hands a pull's links to the executor, and only once it has stored them moves
- * the DNA's revision (`confirm_revision`). The DNA does not move the revision
- * in `pull`: if the executor drops or fails the diff, this throws before the
- * confirm, and the next gossip pulls the same links again.
- */
-async function storeAndConfirm(result: any): Promise<void> {
-    if (!result?.current_revision) return;
-    const revision = hashToHex(result.current_revision);
-    const diff = result.diff;
-    const hasLinks = diff && ((diff.additions?.length ?? 0) > 0 || (diff.removals?.length ?? 0) > 0);
-    if (hasLinks) {
-        if (!linkCallback) return;
-        await linkCallback(diff);
-    }
-    if (revision === hashToHex(result.base_revision)) return;
-    const moved: any = await holochainCall(dnaRole, zomeName, "confirm_revision", {
-        base: result.base_revision ?? null,
-        revision: result.current_revision,
-    });
-    if (moved) myRevision = revision;
 }
 
 function gossipSummary(peersList: string[], isScribe: boolean, revisions: Set<string>): string {

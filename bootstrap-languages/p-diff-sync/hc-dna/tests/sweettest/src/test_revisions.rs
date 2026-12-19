@@ -5,6 +5,7 @@
 
 use crate::utils::*;
 use holochain_types::prelude::ActionHash;
+use perspective_diff_sync_integrity::PullResult;
 
 /// Test that current_revision updates after each commit
 #[tokio::test(flavor = "multi_thread")]
@@ -87,15 +88,20 @@ async fn test_revision_after_merge() {
     conductors.exchange_peer_info().await;
     await_consistency(5000).await;
 
-    // Alice pulls Bob's commit (triggers merge)
-    for _ in 0..5 {
-        if let Ok(res) = pull_and_confirm(&conductors[0], alice_cell, &bob_commit, true).await {
-            if res.diff.additions.len() == 1 {
-                break;
-            }
-        }
-        await_consistency(2000).await;
-    }
+    // Alice pulls Bob's commit (triggers merge). Confirm only a pull that
+    // actually returned Bob's link: `pull_and_confirm` on an empty or
+    // in-flight merge result would move her revision past links she never
+    // stored.
+    retry_pull_and_confirm(
+        &conductors[0],
+        alice_cell,
+        serde_json::json!({ "hash": bob_commit, "is_scribe": true }),
+        5,
+        2000,
+        |res: &PullResult| res.diff.additions.len() == 1,
+    )
+    .await
+    .expect("a pull that returns Bob's link");
 
     // Alice's revision should now be the merge commit (different from both originals)
     let alice_merge_rev: Option<ActionHash> = call_zome(&conductors[0], alice_cell, "current_revision", ()).await;

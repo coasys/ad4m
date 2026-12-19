@@ -354,16 +354,12 @@ async fn test_chunked_broadcast_does_not_update_revision_on_failure() {
         .expect("Failed to serialize HashBroadcast");
 
     // Deliver the broadcast directly; Bob cannot load Alice's chunks.
-    let result = call_zome_fallible::<_, ()>(
-        &conductors[1],
-        bob_cell,
-        "recv_remote_signal",
-        signal,
-    ).await;
-
-    // handle_broadcast no longer loads the diff: it only passes the broadcast
-    // on, and the language pulls the revision later.
-    let _ = result;
+    // handle_broadcast no longer loads the diff: it only passes the
+    // broadcast on, and the language pulls the revision later — so delivery
+    // succeeds even though the chunks are unloadable.
+    call_zome_fallible::<_, ()>(&conductors[1], bob_cell, "recv_remote_signal", signal)
+        .await
+        .expect("recv_remote_signal");
 
     // The fix: current_revision must not be advanced when chunk loading fails.
     let bob_current_after: Option<ActionHash> = call_zome(
