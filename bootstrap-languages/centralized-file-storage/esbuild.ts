@@ -4,7 +4,9 @@ import * as esbuild from "https://deno.land/x/esbuild@v0.17.18/mod.js";
 // import * as esbuild from "https://deno.land/x/esbuild@v0.17.18/wasm.js";
 
 import { denoPlugins } from "https://deno.land/x/esbuild_deno_loader@0.7.0/mod.ts";
-import { networkDefines } from "../network-defines.mjs";
+import { networkBuild } from "../network-build.ts";
+
+const network = networkBuild();
 
 // Resolve `@coasys/ad4m-ldk` to its compiled lib in the workspace. The
 // Deno esbuild plugin does not consult the workspace's node_modules and
@@ -30,8 +32,8 @@ const ad4mLdkAliasPlugin = {
 };
 
 const result = await esbuild.build({
-  define: networkDefines(),
-  plugins: [ad4mLdkAliasPlugin, ...denoPlugins()],
+  plugins: [network.plugin, ad4mLdkAliasPlugin, ...denoPlugins()],
+  banner: network.banner,
   entryPoints: ['index.ts'],
   outfile: 'build/bundle.js',
   bundle: true,

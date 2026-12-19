@@ -13,9 +13,8 @@ import axiod from "https://deno.land/x/axiod/mod.ts";
 // Constants
 // =============================================================================
 
-// The network's bootstrap-store gateway, set at build time from networks.json (../network-defines.mjs).
-declare const __AD4M_BOOTSTRAP_STORE_GATEWAY__: string;
-const PROXY_URL = __AD4M_BOOTSTRAP_STORE_GATEWAY__;
+// The network's bootstrap store gateway: replaced when the bundle is built (network-build.ts).
+const PROXY_URL = "@ad4m-network:bootstrapStoreGateway@";
 
 // A language's address is the hash of its bundle and its meta is published once,
 // so the meta under an address never changes: each is fetched at most once.

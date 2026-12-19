@@ -1,7 +1,9 @@
 import * as esbuild from "https://deno.land/x/esbuild@v0.17.18/mod.js";
 import { denoPlugins } from "https://deno.land/x/esbuild_deno_loader@0.7.0/mod.ts";
 import { resolve } from "https://deno.land/std@0.177.0/path/mod.ts";
-import { networkDefines } from "../network-defines.mjs";
+import { networkBuild } from "../network-build.ts";
+
+const network = networkBuild();
 
 // Resolve `@coasys/ad4m-ldk` — prefer AD4M_LDK_ENTRY env, fall back to
 // the monorepo's ad4m-ldk package (two levels up, same convention as
@@ -82,8 +84,8 @@ const nobleResolverPlugin = {
 };
 
 const result = await esbuild.build({
-  define: networkDefines(),
     plugins: [
+        network.plugin,
         ad4mLdkAliasPlugin,
         nobleResolverPlugin,
         tsResolverPlugin,
@@ -98,6 +100,7 @@ const result = await esbuild.build({
     globalName: "adam.server.link.language",
     charset: "ascii",
     legalComments: "inline",
+    banner: network.banner,
 });
 
 console.log("Build result:", result);

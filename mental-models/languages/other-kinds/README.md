@@ -2,7 +2,7 @@
 
 Besides link languages, ADAM uses **expression languages**. An expression language exports `expressionGet` and usually `expressionCreate`, and stores one kind of signed data. Four have a fixed role in the executor and are reached by alias: the language, agent, neighbourhood and perspective languages. The rest are ordinary languages that apps install by address.
 
-**Why:** The executor needs a few well-known stores: who is this DID, what is this neighbourhood, which code is at this address. It does not hard-code where they live. Each store is a language that the bootstrap seed chooses, so the choice can differ per network.
+**Why:** The executor needs a few well-known stores: who is this DID, what is this neighbourhood, which code is at this address. It does not hard-code where they live. Each store is a language that the bootstrap seed chooses, so the choice can differ per universe.
 
 **Parent:** [Languages](../README.md)
 

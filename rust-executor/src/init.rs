@@ -200,8 +200,7 @@ fn dangerous_reset_target(canonical: &Path) -> bool {
 /// file — a symlink at a marker name is refused outright (an executor writes no
 /// symlinks there), and anything else is skipped: a directory, so a parent that
 /// merely contains a folder named `ad4m` (a checkout, the CLI's config dir) is
-/// not the executor's, and `mainnet_seed.json` is no marker (executors before
-/// the networks split wrote a file by that name).
+/// not the executor's.
 fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), AnyError> {
     let mut primary = false;
     let mut secondary = 0;
@@ -552,7 +551,6 @@ fn clean_ad4m_data(
     if app_data_path.exists() {
         let binary_path = app_data_path.join("binary");
         let config_path = app_data_path.join("ad4m-host-config.json");
-        let bootstrap_seed_path = app_data_path.join("mainnet_seed.json");
         let holochain_data_path = app_data_path.join("ad4m").join("h");
         let languages_path = app_data_path.join("ad4m").join("languages");
 
@@ -564,10 +562,6 @@ fn clean_ad4m_data(
         info!("Deleting config path");
         if fs::metadata(&config_path).is_ok() {
             fs::remove_file(config_path)?;
-        }
-        info!("Deleting bootstrap seed path");
-        if fs::metadata(&bootstrap_seed_path).is_ok() {
-            fs::remove_file(bootstrap_seed_path)?;
         }
         info!("Deleting holochain data path");
         if fs::metadata(&holochain_data_path).is_ok() {
@@ -624,7 +618,7 @@ mod tests {
     #[test]
     fn choosing_production_is_always_said_loudly() {
         use ad4m_ldk::network::Network::*;
-        for built in [Development, Staging, Production] {
+        for built in ad4m_ldk::network::Network::ALL {
             let warning = super::selection_warning(Production, built).unwrap();
             assert!(warning.contains("PRODUCTION"), "{warning}");
         }
@@ -659,14 +653,14 @@ mod tests {
 
     fn other_network() -> &'static str {
         match built_for() {
-            Network::Development | Network::Staging => "production",
+            Network::Development | Network::Staging | Network::Local => "production",
             Network::Production => "staging",
         }
     }
 
     /// Every network but this build's.
     fn other_networks() -> Vec<Network> {
-        [Network::Development, Network::Staging, Network::Production]
+        Network::ALL
             .into_iter()
             .filter(|n| *n != built_for())
             .collect()
@@ -683,11 +677,11 @@ mod tests {
         assert!(err.to_string().contains("cannot be hashed"), "{err}");
     }
 
-    /// A build refuses the seed and the data folder of each of the other two networks, with the
+    /// A build refuses the seed and the data folder of each of the other networks, with the
     /// network named, and a folder without a seed file or with this build's seed is taken.
     #[test]
     fn a_build_refuses_the_seed_and_folder_of_every_other_network() {
-        assert_eq!(other_networks().len(), 2);
+        assert_eq!(other_networks().len(), Network::ALL.len() - 1);
         for other in other_networks() {
             let err = check_seed_text(&seed_of(other.as_str())).unwrap_err();
             assert!(err.to_string().contains(other.as_str()), "{err}");
@@ -995,12 +989,11 @@ mod tests {
         assert!(dir.path().join("other-app/config.toml").exists());
     }
 
-    /// One weak file is no evidence: `mainnet_seed.json` (the name executors
-    /// before the networks split wrote their seed under) or a lone `ad4m.log`
-    /// does not prove the folder is the executor's own.
+    /// One weak file is no evidence: a lone `ad4m.log` does not prove the
+    /// folder is the executor's own.
     #[test]
     fn reset_refuses_a_single_weak_marker() {
-        for marker in ["mainnet_seed.json", "ad4m.log", "last-seen-version"] {
+        for marker in ["ad4m.log", "last-seen-version"] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(marker), "{}").unwrap();
             fs::write(dir.path().join("notes.txt"), "mine").unwrap();

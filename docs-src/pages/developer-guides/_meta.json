@@ -8,5 +8,5 @@
     "mcp": "MCP Server (AI Agent Integration)",
     "cli": "Using the AD4M CLI",
     "executor-config": "Executor config file",
-    "networks": "Networks and network seeds"
+    "networks": "Universes and bootstrap seeds"
 }

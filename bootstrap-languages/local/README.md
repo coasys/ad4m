@@ -7,14 +7,19 @@ language on one executor. Use them with `ad4m-executor run --run-holochain false
 admin credential, or `--insecure-no-admin-credential` in tests) for local,
 standalone, Docker and test setups.
 
-`node generate-seed.mjs . dist` writes a bootstrap seed that uses them
-(`dist/docker_seed.json`), the language bundles under their addresses
-(`dist/languages/<address>/bundle.js`), and a store for the language-language
-in shared mode (`dist/language-language-store/`: the other bootstrap languages'
-`meta-<address>.json` and `bundle-<address>.js`, and `address.txt`). The Docker
-entrypoint copies it into the `storagePath` of the language-language's
-`settings.json`. When no `storagePath` is set, it uses `store/` in the
-language-language's storage directory and adds `storagePath` to the settings.
+These are the bootstrap languages of the `local` universe: `seeds/local.json` holds their
+addresses and the language-language bundle (`languages.mjs` computes them, and
+`node scripts/build-network-seeds.mjs local` at the repository root writes the seed; change a
+language here and rerun it). `ad4m-executor init --network local` uses that seed with no file.
+The seed names only loopback services.
+
+The language-language bundle in the seed is `language-language.js` with the other languages'
+`meta-<address>` and `bundle-<address>` entries in its `BOOTSTRAP` table, so a fresh executor
+needs no store to fill and no setting. Its own store (the KV, or `storagePath` below) answers
+first, so a language published there wins.
+
+`node ../../scripts/build-network-seeds.mjs local` writes `seeds/local.json` from these files; `all --check`
+fails when the committed seed is out of date.
 
 `pnpm test` runs the unit tests in `tests/` on Node (22.15 or later). `tests/ad4m-host.mjs`
 stands in for `ad4m:host` with an in-memory store.

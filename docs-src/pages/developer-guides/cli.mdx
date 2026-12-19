@@ -355,11 +355,11 @@ limit and fee agreements and its global definition, which creates the HF unit.
 For development and testing:
 
 ```bash
-# Generate bootstrap seed
-ad4m dev generate-bootstrap <agent-path> <passphrase> <seed-proto>
+# Publish a network's bootstrap languages (see Networks)
+ad4m-executor dev --network <network> generate-bootstrap <agent-path> <passphrase> <seed-proto>
 
 # Test expression language
-ad4m dev publish-and-test-expression-language <language-path> <data>
+ad4m-executor dev publish-and-test-expression-language <language-path> <data>
 ```
 
 For a complete list of commands and their options:

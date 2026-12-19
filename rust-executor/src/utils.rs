@@ -139,6 +139,7 @@ mod data_directory_tests {
             Network::Production => ".ad4m",
             Network::Staging => ".ad4m-staging",
             Network::Development => ".ad4m-dev",
+            Network::Local => ".ad4m-local",
         };
         assert_eq!(ad4m_data_directory(), home_dir().unwrap().join(name));
     }
@@ -158,6 +159,10 @@ mod data_directory_tests {
         assert_eq!(
             ad4m_data_directory_for(Network::Development),
             home.join(".ad4m-dev")
+        );
+        assert_eq!(
+            ad4m_data_directory_for(Network::Local),
+            home.join(".ad4m-local")
         );
     }
 }

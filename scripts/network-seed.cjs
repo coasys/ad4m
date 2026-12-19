@@ -25,10 +25,6 @@
 //
 //   node scripts/network-seed.cjs development|staging|production   seal the default network and
 //                                                       (production) the production seed
-//   node scripts/network-seed.cjs name-network <network> <seed file> <copy to write>
-//                                                       write a copy of a seed file that names that
-//                                                       network (a test fixture that a release executor
-//                                                       reads: test-runner's packaged seed)
 //   node scripts/network-seed.cjs check <binary> <development|staging|production>
 //                                                       fail unless the built executor (or any
 //                                                       file) compiles in that network's seed
@@ -169,13 +165,6 @@ if (require.main === module) {
       const seed = JSON.parse(fs.readFileSync(path.join(SEEDS_DIR, `${network}.json`), 'utf8'))
       checkBuilt(fs.readFileSync(binary), seed, network)
       console.log(`network-seed: ${binary} is a ${network} build (store ${seed.identityStore.url})`)
-    } else if (command === 'name-network') {
-      const [network, from, to] = rest
-      if (!NETWORKS.includes(network) || !from || !to) {
-        throw new Error('usage: network-seed.cjs name-network <development|staging|production> <seed file> <copy to write>')
-      }
-      fs.writeFileSync(to, JSON.stringify({ ...JSON.parse(fs.readFileSync(from, 'utf8')), network }))
-      console.log(`network-seed: ${to} is ${network}'s`)
     } else if (NETWORKS.includes(command)) {
       // Everything is computed before anything is written, so a refusal leaves the checkout as it was.
       const own = path.join(SEEDS_DIR, `${command}.json`)
@@ -188,7 +177,7 @@ if (require.main === module) {
       fs.writeFileSync(DEFAULT_FILE, command)
       console.log(`network-seed: the default network is ${command} (seeds/default-network.txt, seeds/${command}.json)`)
     } else {
-      throw new Error('usage: network-seed.cjs <development|staging|production> | check <binary> <development|staging|production> | name-network <network> <seed file> <copy>')
+      throw new Error('usage: network-seed.cjs <development|staging|production> | check <binary> <development|staging|production>')
     }
   } catch (error) {
     console.error(`network-seed: ${error.message}`)

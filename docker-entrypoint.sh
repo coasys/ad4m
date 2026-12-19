@@ -18,65 +18,11 @@ if [ -z "${ADMIN_CREDENTIAL:-}" ]; then
 fi
 
 # ── First-run init ──────────────────────────────────────────────────────────
-# Use the Docker seed (local bootstrap languages, no external dependencies)
-# unless the operator supplies a custom seed via NETWORK_BOOTSTRAP_SEED.
-SEED_FILE="${NETWORK_BOOTSTRAP_SEED:-/opt/ad4m/docker_seed.json}"
-
+# The image runs the local network (AD4M_NETWORK=local in the Dockerfile): its compiled-in
+# seed carries the plain-JS bootstrap languages, so there is nothing to pre-populate.
 if [ ! -f /data/mainnet_seed.seed ]; then
     echo "Initializing AD4M data directory..."
-    ad4m-executor init --data-path /data --network-bootstrap-seed "${SEED_FILE}"
-fi
-
-# Pre-populate language bundles on disk so the executor finds them
-# without needing to fetch from any external language-language store.
-# Runs on every boot but only copies bundles that don't already exist,
-# so language upgrades in a new image get picked up while runtime state
-# in existing language directories stays untouched.
-if [ -d /opt/ad4m/bootstrap-languages ]; then
-    seeded=0
-    for lang_dir in /opt/ad4m/bootstrap-languages/*/; do
-        lang_hash=$(basename "${lang_dir}")
-        target="/data/ad4m/languages/${lang_hash}"
-        if [ ! -f "${target}/bundle.js" ]; then
-            mkdir -p "${target}"
-            cp "${lang_dir}bundle.js" "${target}/bundle.js"
-            seeded=$((seeded + 1))
-        fi
-    done
-    [ "${seeded}" -gt 0 ] && echo "Pre-seeded ${seeded} bootstrap language bundle(s)."
-fi
-
-# The language-language serves the bootstrap languages' bundles and metadata
-# from files: its shared mode (`storagePath`, see
-# bootstrap-languages/local/language-language.js), pointed at a directory in
-# its own storage directory. Every boot copies the bootstrap entries in again
-# (so applyTemplateAndPublish finds them) and keeps the languages published at
-# runtime, which live in the same directory. A `storagePath` the operator set
-# in settings.json stays, and gets the entries; other settings stay too.
-LL_SEED=/opt/ad4m/language-language-store
-if [ -f "${LL_SEED}/address.txt" ]; then
-    LL_ADDR=$(cat "${LL_SEED}/address.txt")
-    LL_DIR="/data/ad4m/languages/${LL_ADDR}"
-    LL_SETTINGS="${LL_DIR}/settings.json"
-    LL_STORE="${LL_DIR}/store"
-    mkdir -p "${LL_DIR}"
-    if [ -f "${LL_SETTINGS}" ]; then
-        if ! configured=$(jq -r '.storagePath | strings | select(. != "")' "${LL_SETTINGS}"); then
-            echo "ERROR: ${LL_SETTINGS} is not a JSON object; fix or remove it" >&2
-            exit 1
-        fi
-        if [ -n "${configured}" ]; then
-            LL_STORE="${configured}"
-        else
-            jq --arg p "${LL_STORE}" '.storagePath = $p' "${LL_SETTINGS}" > "${LL_SETTINGS}.tmp"
-            mv "${LL_SETTINGS}.tmp" "${LL_SETTINGS}"
-        fi
-    else
-        jq -n --arg p "${LL_STORE}" '{storagePath: $p}' > "${LL_SETTINGS}"
-    fi
-    mkdir -p "${LL_STORE}"
-    cp "${LL_SEED}"/meta-*.json "${LL_SEED}"/bundle-*.js "${LL_STORE}/"
-    echo "Seeded the language-language store ${LL_STORE} for ${LL_ADDR}"
+    ad4m-executor init --data-path /data
 fi
 
 # ── Build executor args ─────────────────────────────────────────────────────
@@ -243,45 +189,6 @@ maybe_setup_agent() {
     fi
 }
 
-# Rewrite the bootstrap languages' meta files in the language-language store so
-# Expression.author (and data.author) is the container agent's DID.
-# generate-seed.mjs hashes local bootstrap-language files (own deploy) and
-# cannot know that DID at image build time. Runtime already trusts the local
-# DID via get_trusted_agents(); the install path still requires
-# language_author == that DID (or a seed trustedAgent). Empty author fails
-# with AgentIsUntrusted. The language reads the files on every request, so the
-# rewrite takes effect while the executor runs.
-stamp_bootstrap_language_authors() {
-    local did
-    # LL_STORE: the store the seeding above chose (a configured storagePath, or the default).
-    if [ -z "${LL_STORE:-}" ]; then
-        return 0
-    fi
-
-    local status_output
-    status_output=$(run_ad4m_cli agent status 2>&1 || true)
-    did=$(printf '%s' "${status_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'did:key:z[A-Za-z0-9]+' | head -1)
-    if [ -z "${did}" ]; then
-        echo "ERROR: could not read agent DID; cannot stamp bootstrap language authors." >&2
-        return 1
-    fi
-
-    # Only the bootstrap languages' meta: a language published at runtime
-    # keeps the author that signed it.
-    local seed_meta target
-    for seed_meta in "${LL_SEED}"/meta-*.json; do
-        target="${LL_STORE}/$(basename "${seed_meta}")"
-        if ! jq -c --arg did "${did}" '.author = $did | .data.author = $did' \
-            "${seed_meta}" > "${target}.tmp"; then
-            echo "ERROR: jq failed to stamp ${target} with ${did}" >&2
-            rm -f "${target}.tmp"
-            return 1
-        fi
-        mv "${target}.tmp" "${target}"
-    done
-    echo "Stamped bootstrap language meta authors as ${did}"
-}
-
 # ── AI endpoints from the environment ─────────────────────────────────────────
 # setup_ai_models and the AD4M_AI_* variables it reads: docker/ai-env.sh.
 ws_rpc() {
@@ -316,12 +223,12 @@ setup_global_space() {
     else
         echo "Creating global discovery space..."
 
-        # Extract link language hash from the Docker seed
+        # The local network's link language, from the seed `init` wrote
         local link_lang
-        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE '(Qm|bafk)[A-Za-z0-9]+' | head -1 || true)
+        link_lang=$(jq -r '.knownLinkLanguages[0] // empty' /data/mainnet_seed.seed)
 
         if [ -z "${link_lang}" ]; then
-            echo "WARNING: could not extract link language from docker_seed.json" >&2
+            echo "WARNING: could not read the link language from the data folder's seed" >&2
             return
         fi
 
@@ -336,7 +243,7 @@ setup_global_space() {
             return
         fi
 
-        # Publish as neighbourhood using the Docker bootstrap link language
+        # Publish as neighbourhood using the local network's link language
         local neighbourhood_output
         neighbourhood_output=$(run_ad4m_cli neighbourhoods create "${perspective_uuid}" "${link_lang}" 2>&1 || true)
         neighbourhood_url=$(printf '%s' "${neighbourhood_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'neighbourhood://[A-Za-z0-9]+' | head -1)
@@ -464,7 +371,6 @@ trap cleanup TERM INT
 
 wait_for_executor
 maybe_setup_agent
-stamp_bootstrap_language_authors
 setup_ai_models || true
 setup_global_space
 inject_we_auth

@@ -7,7 +7,7 @@ import type { NetworkIdentityStore } from "./NetworkIdentityStore";
  */
 export type NetworkDescriptor = { 
 /**
- * `development`, `staging` or `production`.
+ * `development`, `staging`, `production` or `local`.
  */
 name: string, 
 /**

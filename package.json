@@ -5,7 +5,6 @@
     "docs-src",
     "ui",
     "connect",
-    "test-runner",
     "bootstrap-languages/*",
     "tests/js",
     "rust-executor",

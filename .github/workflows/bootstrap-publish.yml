@@ -3,9 +3,10 @@
 # to staging for staging, to main for production (scripts/build-network-seeds.mjs
 # network-of). On every such push that touches cli/seed_proto.json or a language
 # it references, it builds those languages with AD4M_NETWORK set, so their
-# bundles carry that network's link server and bootstrap-store gateway from
-# networks.json (bootstrap-languages/network-defines.mjs); publishes them with
-# the trusted agent of the `bootstrap-publish` environment (`ad4m-executor dev
+# bundles carry that network's service URLs from networks.json and a banner
+# naming it, and its DNAs its network seed (bootstrap-languages/network-build.ts,
+# hc-dna-build.sh); publishes them with the trusted agent of that network's
+# environment, bootstrap-publish-<network> (`ad4m-executor dev --network <network>
 # generate-bootstrap`, which writes seeds/<network>.json); and commits that one
 # seed to the same branch. The other networks' seeds are not touched: each holds
 # its own language hashes. The release workflows refuse a seed whose languages
@@ -14,7 +15,8 @@
 # production seed has no store keys; the release fills them.
 #
 #   languages ─┐                       (no secrets, Actions cache)
-#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish)
+#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish-<network>,
+#                                        then bootstrap-publish for the App)
 #
 # - languages, executor: build with no secrets, so nothing `pnpm install` or a
 #   build script runs can read the key. They take what earlier runs built from
@@ -55,7 +57,7 @@ on:
       - bootstrap-languages/hc-dna-build.sh
       - ad4m-ldk/**
       - scripts/install-hc-toolchain.sh
-      - bootstrap-languages/network-defines.mjs
+      - bootstrap-languages/network-build.ts
       - networks.json
       - .github/workflows/bootstrap-publish.yml
       - .github/actions/check-seed-published/**
@@ -85,6 +87,8 @@ jobs:
     timeout-minutes: 120
     container:
       image: *ci-image
+    outputs:
+      network: ${{ steps.network.outputs.network }}
     env:
       WASM_BINDGEN_VERSION: 0.2.118
     steps:
@@ -99,8 +103,8 @@ jobs:
         id: network
         run: echo "network=$(node scripts/build-network-seeds.mjs network-of "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
 
-      - name: URL injection and seed generation tests
-        run: node --test bootstrap-languages/network-defines.test.mjs scripts/build-network-seeds.test.mjs
+      - name: Seed generation tests
+        run: node --test scripts/build-network-seeds.test.mjs
 
       - name: Every language the proto references starts this workflow
         # The proto names each language by its bundle,
@@ -119,6 +123,9 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+
+      - name: Network build tests (URL injection)
+        run: deno test --allow-read --allow-env bootstrap-languages/network-build.test.ts
 
       # The binaries and the script's stamps. The script compares the stamps
       # with Cargo.lock and builds only a tool whose pin changed, so the entry
@@ -167,11 +174,18 @@ jobs:
           [ "${#filters[@]}" -gt 0 ] || { echo "::error::No language found in cli/seed_proto.json"; exit 1; }
           # turbo.json hashes AD4M_NETWORK and networks.json, so no bundle of another network comes from a cache.
           pnpm exec turbo run build --concurrency=1 "${filters[@]}"
-          # Every bundle with a backend URL carries this network's.
-          for f in language-language neighbourhood-language centralized-file-storage; do
-            grep -qF "$(jq -r ".networks[\"$AD4M_NETWORK\"].bootstrapStoreGateway" networks.json)" "bootstrap-languages/$f/build/bundle.js"
+          # Every bundle carries this network's banner and no token; every bundle with a
+          # backend URL carries this network's.
+          for f in bootstrap-languages/*/build/bundle.js; do
+            grep -qxF "// ad4m-network: $AD4M_NETWORK" <(head -n 1 "$f") || { echo "::error::$f has no ad4m-network banner for $AD4M_NETWORK"; exit 1; }
+            ! grep -qF '@ad4m-network:' "$f" || { echo "::error::$f still holds an @ad4m-network: token"; exit 1; }
           done
-          grep -qF "$(jq -r ".networks[\"$AD4M_NETWORK\"].linkServer" networks.json)" bootstrap-languages/server-link-language/build/bundle.js
+          gateway="$(jq -r ".networks[\"$AD4M_NETWORK\"].bootstrapStoreGateway" networks.json)"
+          link="$(jq -r ".networks[\"$AD4M_NETWORK\"].linkServer" networks.json)"
+          for f in language-language neighbourhood-language centralized-file-storage; do
+            grep -qF "${gateway%/}" "bootstrap-languages/$f/build/bundle.js"
+          done
+          grep -qF "${link%/}" bootstrap-languages/server-link-language/build/bundle.js
 
       - uses: actions/upload-artifact@v4
         with:
@@ -224,9 +238,11 @@ jobs:
     timeout-minutes: 30
     container:
       image: *ci-image
-    # Holds AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE. Its
-    # deployment branches are dev, staging and main.
-    environment: bootstrap-publish
+    # One environment per network, the network of this branch; each holds that
+    # network's own AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE (the key of an
+    # agent in the network's trustedAgents in networks.json). Their deployment
+    # branches are dev, staging and main.
+    environment: bootstrap-publish-${{ needs.languages.outputs.network }}
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
       network: ${{ steps.network.outputs.network }}
@@ -254,12 +270,11 @@ jobs:
         env:
           AD4M_BOOTSTRAP_AGENT_JSON: ${{ secrets.AD4M_BOOTSTRAP_AGENT_JSON }}
           AD4M_BOOTSTRAP_PASSPHRASE: ${{ secrets.AD4M_BOOTSTRAP_PASSPHRASE }}
-          # The executor writes this network's services into the seed.
-          AD4M_NETWORK: ${{ steps.network.outputs.network }}
+          NETWORK: ${{ steps.network.outputs.network }}
         run: |
           set -euo pipefail
           if [ -z "$AD4M_BOOTSTRAP_AGENT_JSON" ] || [ -z "$AD4M_BOOTSTRAP_PASSPHRASE" ]; then
-            echo "::error::The bootstrap-publish environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
+            echo "::error::The bootstrap-publish-$NETWORK environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
             exit 1
           fi
           # Every file written from here on, the agent copy in
@@ -272,17 +287,10 @@ jobs:
           passphrase="$AD4M_BOOTSTRAP_PASSPHRASE"
           unset AD4M_BOOTSTRAP_AGENT_JSON AD4M_BOOTSTRAP_PASSPHRASE
           chmod +x ../target/release/ad4m-executor
-          # The proto with this network's seed as its only output.
-          proto="$RUNNER_TEMP/seed_proto.json"
-          command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq >/dev/null; }
-          jq --arg out "$PWD/../seeds/$AD4M_NETWORK.json" '.seedOutputs = [$out]' seed_proto.json > "$proto"
           # `-`: the passphrase comes from stdin, not the process's arguments.
+          # Publishes to this network's store and writes seeds/$NETWORK.json.
           printf '%s\n' "$passphrase" \
-            | ../target/release/ad4m-executor dev generate-bootstrap "$agent" - "$proto"
-          cd ..
-          # The new languages, with networks.json's profile of this network.
-          cp "seeds/$AD4M_NETWORK.json" "$RUNNER_TEMP/languages.json"
-          node scripts/build-network-seeds.mjs "$AD4M_NETWORK" --languages "$RUNNER_TEMP/languages.json"
+            | ../target/release/ad4m-executor dev --network "$NETWORK" generate-bootstrap "$agent" - seed_proto.json
 
       # A language someone else uploaded first keeps that uploader's meta: the
       # publish counts the existing key as stored. Nothing is committed then.

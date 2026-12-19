@@ -27,8 +27,8 @@ pub struct BootstrapSeed {
     #[serde(rename = "identityStore")]
     pub identity_store: IdentityStoreSeed,
     /// The network this seed belongs to. Required: a process accepts only its explicitly
-    /// selected network (or the build default), so an unnamed seed is refused. All three
-    /// embedded seeds are available; production keeps its compiled identity store.
+    /// selected network (or the build default), so an unnamed seed is refused. Every network's
+    /// seed is embedded, with languages of its own; production keeps its compiled identity store.
     pub network: Network,
     #[serde(rename = "holochainBootstrap")]
     pub holochain_bootstrap: String,
@@ -61,6 +61,7 @@ pub fn embedded_seed(network: Network) -> &'static str {
         Network::Development => include_str!("../../../seeds/development.json"),
         Network::Staging => include_str!("../../../seeds/staging.json"),
         Network::Production => include_str!("../../../seeds/production.json"),
+        Network::Local => include_str!("../../../seeds/local.json"),
     }
 }
 
@@ -105,7 +106,7 @@ pub fn check_environment_for(
             keys.push(key);
         }
     }
-    if network == Network::Development && !keys.is_empty() {
+    if network.accepts_overrides() && !keys.is_empty() {
         // Startup calls this before the logger is installed. Never print override values.
         eprintln!(
             "WARNING: development network environment overrides: {}",
@@ -350,7 +351,7 @@ fn store_for<'a>(
 ) -> &'a IdentityStoreSeed {
     match network {
         Network::Production => embedded,
-        Network::Staging | Network::Development => seed,
+        Network::Staging | Network::Development | Network::Local => seed,
     }
 }
 
@@ -811,9 +812,9 @@ mod tests {
     }
 
     #[test]
-    fn all_three_embedded_seeds_are_complete_and_distinct() {
+    fn every_embedded_seed_is_complete_and_distinct() {
         let mut hashes = std::collections::HashSet::new();
-        for network in [Network::Development, Network::Staging, Network::Production] {
+        for network in Network::ALL {
             let text = embedded_seed(network);
             let seed: BootstrapSeed = serde_json::from_str(text).unwrap();
             assert_eq!(seed.network, network);
@@ -825,6 +826,87 @@ mod tests {
         }
     }
 
+    /// Every network has bootstrap languages of its own: no language address and no
+    /// language-language bundle is in two seeds, so no network's seed resolves another's.
+    #[test]
+    fn no_two_embedded_seeds_share_a_language() {
+        let mut owner: std::collections::HashMap<String, Network> = Default::default();
+        for network in Network::ALL {
+            let seed: BootstrapSeed = serde_json::from_str(embedded_seed(network)).unwrap();
+            let mut languages = seed.known_link_languages.clone();
+            languages.push(seed.agent_language.clone());
+            languages.push(seed.perspective_language.clone());
+            languages.push(seed.neighbourhood_language.clone());
+            languages.push(seed.language_language_bundle.clone());
+            for language in languages {
+                assert!(!language.is_empty(), "{network:?} has an empty language");
+                if let Some(other) = owner.insert(language, network) {
+                    panic!("{network:?} and {other:?} share a language");
+                }
+            }
+        }
+    }
+
+    /// A built network's language-language bundle carries that network's own store gateway,
+    /// and the local network's carries no address outside this computer.
+    #[test]
+    fn each_language_language_bundle_carries_its_own_networks_gateway() {
+        let seeds: Vec<BootstrapSeed> = Network::ALL
+            .iter()
+            .map(|n| serde_json::from_str(embedded_seed(*n)).unwrap())
+            .collect();
+        let host = |url: &str| {
+            url.split("://")
+                .nth(1)
+                .unwrap()
+                .trim_end_matches('/')
+                .to_string()
+        };
+        for seed in &seeds {
+            let bundle = &seed.language_language_bundle;
+            assert!(
+                bundle.starts_with(&format!("// ad4m-network: {}\n", seed.network.as_str()))
+                    || seed.network == Network::Local,
+                "{:?} bundle has no network banner",
+                seed.network
+            );
+            if seed.network != Network::Local {
+                assert!(bundle.contains(host(&seed.bootstrap_store_gateway).as_str()));
+            }
+            for other in seeds.iter().filter(|o| o.network != seed.network) {
+                assert!(
+                    !bundle.contains(host(&other.bootstrap_store_gateway).as_str()),
+                    "{:?} bundle names {:?}'s gateway",
+                    seed.network,
+                    other.network
+                );
+            }
+        }
+    }
+
+    /// The local network names only this computer: every service is on a loopback address.
+    #[test]
+    fn the_local_seed_resolves_only_local_services() {
+        let seed: BootstrapSeed = serde_json::from_str(embedded_seed(Network::Local)).unwrap();
+        for url in [
+            &seed.identity_store.url,
+            &seed.holochain_bootstrap,
+            &seed.holochain_relay,
+            &seed.hosting_index,
+            &seed.link_server,
+            &seed.bootstrap_store_gateway,
+        ] {
+            let rest = url
+                .strip_prefix("http://")
+                .unwrap_or_else(|| panic!("{url} is not http"));
+            assert!(
+                rest.starts_with("127.0.0.1:") || rest.starts_with("localhost:"),
+                "{url}"
+            );
+        }
+        assert!(seed.trusted_agents.is_empty());
+    }
+
     /// A seed without `network` does not parse; every network survives a round trip, and the
     /// committed seed is development's.
     #[test]
@@ -833,7 +915,7 @@ mod tests {
         assert_eq!(committed.network, Network::Development);
         let mut value: serde_json::Value = serde_json::to_value(&committed).unwrap();
         assert_eq!(value["network"], "development");
-        for network in [Network::Development, Network::Production] {
+        for network in Network::ALL {
             value["network"] = network.as_str().into();
             let seed: BootstrapSeed = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(seed.network, network);
@@ -851,7 +933,7 @@ mod tests {
         let built_for = built_for();
         let mut seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
         assert_eq!(check_seed(&seed, "seed"), Ok(()));
-        for other in [Network::Development, Network::Staging, Network::Production] {
+        for other in Network::ALL {
             if other == built_for {
                 continue;
             }
@@ -883,6 +965,7 @@ mod tests {
             other.clone()
         );
         assert_eq!(*store_for(Network::Development, &other, &embedded), other);
+        assert_eq!(*store_for(Network::Local, &other, &embedded), other);
     }
 
     /// The seed this build writes at `init` names its network's identity store

@@ -1,7 +1,7 @@
 name: Seal the network
 description: >-
-  Gives the checkout its build's default network before building. All three seeds (seeds/*.json)
-  are compiled in; seeds/default-network.txt chooses production for production releases,
+  Gives the checkout its build's default network before building. Every seed (seeds/*.json,
+  each with its own bootstrap languages) is compiled in; seeds/default-network.txt chooses production for production releases,
   development for unpublished PR checks (matching CircleCI), and staging for other releases.
   A production seal fills seeds/production.json with the production identity store keys and
   refuses missing production repository variables. network-seed.cjs check verifies the binary's

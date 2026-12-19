@@ -269,11 +269,11 @@ friend(X, Y), hobby(Y, 'coding')
 
 ### Development Commands
 ```bash
-# Generate bootstrap seed
-ad4m dev generate-bootstrap <agent-path> <passphrase> <seed-proto>
+# Publish a universe's bootstrap languages (the code calls a universe a network) (see docs-src/pages/developer-guides/networks.mdx)
+ad4m-executor dev --network <network> generate-bootstrap <agent-path> <passphrase> <seed-proto>
 
 # Test expression language
-ad4m dev publish-and-test-expression-language <language-path> <data>
+ad4m-executor dev publish-and-test-expression-language <language-path> <data>
 ```
 
 For a complete list of commands and their options:

@@ -53,11 +53,8 @@ import {
 // Replaced at publish time by the executor. See README.md § Template
 // Variables and possibleTemplateParams below.
 
-// The network's link server, set at build time from networks.json (../network-defines.mjs).
-declare const __AD4M_LINK_SERVER__: string;
-
 //!@ad4m-template-variable
-const SERVER_URL = __AD4M_LINK_SERVER__;
+const SERVER_URL = "@ad4m-network:linkServer@";
 
 //!@ad4m-template-variable
 const UID = "<to-be-filled>";

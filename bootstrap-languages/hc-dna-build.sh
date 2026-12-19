@@ -43,6 +43,22 @@ else
 fi
 echo "$HC_DNA_NAME build.sh: using hc=$HC ($("$HC" --version))"
 
+# The DNA of a network is its own: the network name is the DNA's `network_seed`, so a network's
+# language, and the DHT it joins, share nothing with another network's (the network is
+# `AD4M_NETWORK`, else the build's default, as in bootstrap-languages/network-build.ts). The
+# seed is written into workdir/dna.yaml for the pack only; the committed file is put back.
+NETWORK="${AD4M_NETWORK:-$(tr -d '[:space:]' < "$REPO_ROOT/seeds/default-network.txt")}"
+DNA_YAML="workdir/dna.yaml"
+DNA_YAML_COMMITTED="$(mktemp)"
+cp "$DNA_YAML" "$DNA_YAML_COMMITTED"
+trap 'cp "$DNA_YAML_COMMITTED" "$DNA_YAML"; rm -f "$DNA_YAML_COMMITTED"' EXIT
+sed -i "s|^\([[:space:]]*network_seed:\).*|\1 ad4m-network-$NETWORK|" "$DNA_YAML"
+grep -q "network_seed: ad4m-network-$NETWORK\$" "$DNA_YAML" || {
+    echo "hc-dna-build.sh: $DNA_YAML has no network_seed to set" >&2
+    exit 2
+}
+echo "$HC_DNA_NAME build.sh: network $NETWORK"
+
 # The remaps keep build paths out of the wasm, so the packed DNA (and the
 # address of the language that bundles it) is the same wherever it is built.
 CARGO_TARGET_DIR=target \

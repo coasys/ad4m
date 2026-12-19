@@ -151,7 +151,7 @@ pub fn check_env_overrides(network: Network, set: &[&str]) -> Result<(), String>
     if set.is_empty() {
         return Ok(());
     }
-    if network == Network::Development {
+    if network.accepts_overrides() {
         log::warn!(
             "Unyt environment overrides active on a development build: {}",
             set.join(", ")
@@ -193,7 +193,7 @@ pub fn trusted_signers_for(
         .filter(|s| !is_placeholder_signer(s))
         .map(|s| s.trim().to_string())
         .collect();
-    if network == Network::Development {
+    if network.accepts_overrides() {
         if let Some(extra) = nonempty(lookup(TRUSTED_SIGNERS_ENV)) {
             signers.extend(
                 extra
@@ -1389,13 +1389,14 @@ mod tests {
     }
 
     #[test]
-    fn env_overrides_only_on_development() {
+    fn env_overrides_only_on_development_and_local() {
         let set = [TRUSTED_SIGNERS_ENV];
         assert!(check_env_overrides(Network::Development, &set).is_ok());
+        assert!(check_env_overrides(Network::Local, &set).is_ok());
         assert!(check_env_overrides(Network::Staging, &set).is_err());
         let err = check_env_overrides(Network::Production, &set).unwrap_err();
         assert!(err.contains(TRUSTED_SIGNERS_ENV));
-        for n in [Network::Development, Network::Staging, Network::Production] {
+        for n in Network::ALL {
             assert!(check_env_overrides(n, &[]).is_ok());
         }
     }

@@ -78,7 +78,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Reads `--executor-port <port>`, `--network <development|staging|production>` and `--custody-dir <dir>`
+    /// Reads `--executor-port <port>`, `--network <development|staging|production|local>` and `--custody-dir <dir>`
     /// from `args`, and refuses a custody
     /// credential in `env` ([`REFUSED_VARS`]). The identity store is not configured here: custody
     /// asks the executor which one it uses (`identity.status`), as in the Tauri app.

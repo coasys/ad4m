@@ -37,7 +37,12 @@ const __wasmBytes = __b64ToBytes(__wasmB64);
 const __wasmModule = await WebAssembly.compile(__wasmBytes);
 const wasmInstantiated = { instance: await WebAssembly.instantiate(__wasmModule, __wbg_get_imports()), module: __wasmModule };`;
 
-const inlined = js.replace(fetchPattern, replacement);
+// The bundle's network (bootstrap-languages/network-build.ts, same rule): the agent language
+// holds no service URL, so the network is what gives it another address on every network.
+const network =
+    process.env.AD4M_NETWORK?.trim() ||
+    readFileSync(join(here, "../../../seeds/default-network.txt"), "utf8").trim();
+const inlined = `// ad4m-network: ${network}\n` + js.replace(fetchPattern, replacement);
 
 mkdirSync(outDir, { recursive: true });
 writeFileSync(outPath, inlined);
