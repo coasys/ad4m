@@ -2704,6 +2704,22 @@ async fn abandoning_an_old_attempt_leaves_the_handle_of_a_newer_rejoin() {
 }
 
 #[tokio::test]
+async fn an_abandon_that_ends_its_attempt_leaves_a_handle_published_after_its_write() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+    let old = join_as(&env, "a", None).await.unwrap();
+    let old_row = row_of(&first.tenant_id).row;
+    // A newer attempt of the same tenant, with another device, has its handle when the old
+    // abandon ends handles (it can publish it between the abandon's write and that step).
+    let newer = new_handle(&old.tenant_id, Some("did:key:newer-device"));
+    abandon(&env, &old_row).await.unwrap();
+    assert_eq!(join_status(&old.join_handle).unwrap().state, "expired");
+    assert!(handles().lock().unwrap().contains_key(&newer));
+}
+
+#[tokio::test]
 async fn a_first_join_whose_account_is_not_made_removes_its_record_and_its_key() {
     fresh();
     open(SignupPolicy::Anyone);
