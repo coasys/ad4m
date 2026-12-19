@@ -28,6 +28,7 @@ export const e6Network = e2eScenario({
   id: "e6",
   name: "SFU call over a bad network",
   description: "Loss and jitter, a short outage within the grace, a long outage past it: the call holds or rebuilds itself",
+  monitor: false,
   world: {
     users: EVERYONE.map((name) => ({ name })),
     neighbourhoods: [{ name: "space", owner: "u1", members: EVERYONE, call: { mode: "designated" } }],

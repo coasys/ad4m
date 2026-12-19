@@ -68,6 +68,8 @@ export interface NetLease {
    * the host are not touched. Replaces this lease's previous impairment.
    */
   impair(ports: (number | SocketPort)[], opts: NetemOptions): void;
+  /** Add ports to the current netem impairment without reopening already-cut ports. */
+  extend(ports: SocketPort[]): void;
   /**
    * Cap the bandwidth of traffic *to* the UDP `ports` (their downlink) at
    * `rateKbit` with a token bucket filter; traffic from them is untouched, as
@@ -146,7 +148,9 @@ export async function leaseNet(
       }
     }
   };
+  let impaired = false;
   const clear = () => {
+    impaired = false;
     try {
       if (tc(`qdisc show dev ${iface}`).includes(`qdisc prio ${HANDLE} root`)) tc(`qdisc del dev ${iface} root`);
     } catch {
@@ -165,10 +169,16 @@ export async function leaseNet(
         tc(`qdisc add dev ${iface} root handle ${HANDLE} prio bands 4 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1`);
         tc(`qdisc add dev ${iface} parent ${HANDLE}4 handle 40: netem ${netem.join(" ")}`);
         filter(ports);
+        impaired = true;
       } catch (e) {
         clear();
         throw new Error(`could not impair ports ${describePorts(ports)} on ${iface}: ${(e as Error).message}`);
       }
+    },
+    extend(ports) {
+      held();
+      if (!impaired) throw new Error("cannot extend without an active netem impairment");
+      filter(ports);
     },
     limitDownlink(ports, rateKbit) {
       held();
