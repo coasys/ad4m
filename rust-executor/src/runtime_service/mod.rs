@@ -186,10 +186,14 @@ pub fn network_info() -> crate::types::NetworkDescriptor {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let bootstrap = config
-        .as_ref()
-        .and_then(|c| c.hc_bootstrap_url.clone())
-        .unwrap_or_else(|| seed.holochain_bootstrap.clone());
+    let bootstrap = effective_bootstrap_url(
+        config
+            .as_ref()
+            .map(|c| c.hc_use_bootstrap.unwrap_or(true))
+            .unwrap_or(true),
+        config.as_ref().and_then(|c| c.hc_bootstrap_url.as_deref()),
+        &seed,
+    );
     let relay = config
         .as_ref()
         .and_then(|config| {
@@ -222,15 +226,57 @@ pub fn network_info() -> crate::types::NetworkDescriptor {
     crate::types::NetworkDescriptor {
         name: seed.network.to_string(),
         seed_hash: hash,
-        holochain_bootstrap: bootstrap,
-        holochain_relay: relay,
-        hosting_index: seed.hosting_index,
-        identity_store: Some(identity_store),
-        link_server: seed.link_server,
-        bootstrap_store_gateway: seed.bootstrap_store_gateway,
+        holochain_bootstrap: public_url(&bootstrap),
+        holochain_relay: public_url(&relay),
+        hosting_index: public_url(&seed.hosting_index),
+        identity_store: Some(crate::types::NetworkIdentityStore {
+            url: identity_store.url.as_deref().map(public_url),
+            keys: identity_store.keys,
+        }),
+        link_server: public_url(&seed.link_server),
+        bootstrap_store_gateway: public_url(&seed.bootstrap_store_gateway),
         unyt_trusted_signers: seed.unyt_trusted_signers,
     }
 }
+
+/// The Holochain bootstrap URL the conductor uses: the configured `hcBootstrapUrl` while
+/// `hcUseBootstrap` is on (and an override is set), else the active seed's. The conductor
+/// (`HolochainService::new`) and the public descriptor (`network_info`) both call this, so
+/// `runtime.info` reports the URL actually in use.
+pub fn effective_bootstrap_url(
+    use_bootstrap: bool,
+    configured: Option<&str>,
+    seed: &BootstrapSeed,
+) -> String {
+    match configured {
+        Some(url) if use_bootstrap && !url.is_empty() => url.to_string(),
+        _ => seed.holochain_bootstrap.clone(),
+    }
+}
+
+/// `url` without the parts that can carry credentials: user name, password, query and
+/// fragment. `runtime.info` is open to every caller, so every URL it publishes goes through
+/// this. A string that does not parse as a URL is published as `<redacted>`.
+pub fn public_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let text = parsed.to_string();
+            // `Url` adds a `/` path to a bare origin; keep what the operator wrote.
+            if !url.ends_with('/') && text.ends_with('/') && parsed.path() == "/" {
+                text.trim_end_matches('/').to_string()
+            } else {
+                text
+            }
+        }
+        Err(_) => "<redacted>".to_string(),
+    }
+}
+
+pub use crate::config::refuse_credential_url;
 
 /// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
 /// folder that another network's build wrote is such a seed.
@@ -629,6 +675,139 @@ mod tests {
         }
         assert!(info.identity_store.is_some());
         assert!(!info.unyt_trusted_signers.is_empty());
+    }
+
+    /// `runtime.info` is open to anonymous callers: no URL it publishes may carry the user
+    /// name, password, query or fragment of a configured or seeded URL.
+    #[test]
+    fn anonymous_runtime_info_carries_no_url_credentials() {
+        let mark = |base: &str, n: &str| {
+            format!("https://user{n}:SECRETPW{n}@{base}/p?token=SECRETQ{n}#SECRETF{n}")
+        };
+        let mut seed: BootstrapSeed =
+            serde_json::from_str(embedded_seed(selected_network())).unwrap();
+        seed.holochain_bootstrap = mark("boot.seed", "1");
+        seed.holochain_relay = mark("relay.seed", "2");
+        seed.hosting_index = mark("index.seed", "3");
+        seed.link_server = mark("links.seed", "4");
+        seed.bootstrap_store_gateway = mark("gateway.seed", "5");
+        seed.identity_store.url = mark("store.seed", "6");
+        let previous_service = RUNTIME_INSTANCE.lock().unwrap().take();
+        let previous_config = crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap().clone();
+        *RUNTIME_INSTANCE.lock().unwrap() = Some(RuntimeService {
+            seed,
+            seed_hash: "sha256:test".into(),
+        });
+        let data = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Ad4mConfig::unprepared();
+        config.app_data_path = Some(data.path().to_string_lossy().into_owned());
+        config.hc_use_bootstrap = Some(true);
+        config.hc_bootstrap_url = Some(mark("boot.config", "7"));
+        config.hc_relay_url = Some(mark("relay.config", "8"));
+        config.identity_store_url = Some(mark("store.config", "9"));
+        for use_proxy in [false, true] {
+            config.hc_use_proxy = Some(use_proxy);
+            config.hc_proxy_url = Some(mark("proxy.config", "0"));
+            *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = Some(config.clone());
+            let json = serde_json::to_string(&network_info()).unwrap();
+            for secret in ["user", "SECRET", "token", "?", "#"] {
+                assert!(!json.contains(secret), "{secret} leaked: {json}");
+            }
+            assert!(
+                json.contains("boot.config") && json.contains("store.config"),
+                "{json}"
+            );
+            assert!(
+                json.contains("index.seed") && json.contains("links.seed"),
+                "{json}"
+            );
+            assert!(json.contains("gateway.seed"), "{json}");
+            let relay = if use_proxy {
+                "proxy.config"
+            } else {
+                "relay.config"
+            };
+            assert!(json.contains(relay), "{json}");
+        }
+        // Without configured overrides the seed's store and relay are published, stripped too.
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = None;
+        let json = serde_json::to_string(&network_info()).unwrap();
+        assert!(!json.contains("SECRET") && !json.contains("user"), "{json}");
+        assert!(
+            json.contains("store.seed") && json.contains("relay.seed"),
+            "{json}"
+        );
+        *RUNTIME_INSTANCE.lock().unwrap() = previous_service;
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous_config;
+    }
+
+    #[test]
+    fn a_service_url_with_credentials_is_refused_at_config_load() {
+        let mut config = crate::config::Ad4mConfig::unprepared();
+        assert!(config.check_public_service_urls().is_ok());
+        for (name, set) in [
+            ("hcBootstrapUrl", 0),
+            ("hcRelayUrl", 1),
+            ("hcProxyUrl", 2),
+            ("identity.storeUrl", 3),
+        ] {
+            for bad in [
+                "https://u:p@host.example/",
+                "https://u@host.example/",
+                "https://host.example/?token=x",
+                "https://host.example/#x",
+            ] {
+                let mut c = crate::config::Ad4mConfig::unprepared();
+                let field = match set {
+                    0 => &mut c.hc_bootstrap_url,
+                    1 => &mut c.hc_relay_url,
+                    2 => &mut c.hc_proxy_url,
+                    _ => &mut c.identity_store_url,
+                };
+                *field = Some(bad.into());
+                let err = c.check_public_service_urls().unwrap_err();
+                assert!(err.starts_with(name), "{err}");
+            }
+        }
+        config.hc_bootstrap_url = Some("https://bootstrap.example:8443/path".into());
+        assert!(config.check_public_service_urls().is_ok());
+        assert_eq!(
+            public_url("https://a:b@host.example:8443/x?y=1#z"),
+            "https://host.example:8443/x"
+        );
+        assert_eq!(public_url("https://host.example"), "https://host.example");
+        assert_eq!(public_url("not a url"), "<redacted>");
+    }
+
+    /// The conductor and `runtime.info` read the bootstrap through one resolver: with
+    /// `hcUseBootstrap` off, an override that differs from the seed is not reported.
+    #[test]
+    fn effective_bootstrap_follows_the_flag() {
+        let seed: BootstrapSeed = serde_json::from_str(embedded_seed(selected_network())).unwrap();
+        let other = "https://bootstrap.override.example";
+        assert_ne!(seed.holochain_bootstrap, other);
+        assert_eq!(effective_bootstrap_url(true, Some(other), &seed), other);
+        assert_eq!(
+            effective_bootstrap_url(false, Some(other), &seed),
+            seed.holochain_bootstrap
+        );
+        assert_eq!(
+            effective_bootstrap_url(true, None, &seed),
+            seed.holochain_bootstrap
+        );
+
+        let previous = crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap().clone();
+        let mut config = crate::config::Ad4mConfig::unprepared();
+        config.hc_bootstrap_url = Some(other.into());
+        config.hc_use_bootstrap = Some(false);
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = Some(config.clone());
+        let off = network_info().holochain_bootstrap;
+        config.hc_use_bootstrap = Some(true);
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = Some(config);
+        let on = network_info().holochain_bootstrap;
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous;
+        assert_eq!(on, other);
+        assert_eq!(off, active_seed().holochain_bootstrap);
     }
 
     #[test]

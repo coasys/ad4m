@@ -8,7 +8,7 @@ An AD4M **network** is one set of public services that executors, CLIs and apps 
 | `staging` | release candidates | `~/.ad4m-staging` |
 | `production` | public releases | `~/.ad4m` |
 
-Agents on different networks do not share an identity store, a hosting index, Unyt signers or language bundles. The three networks can run side by side on one computer, because each has its own data folder.
+Agents on different networks do not share an identity store, a hosting index or Unyt signers. The three networks can run side by side on one computer, because each has its own data folder.
 
 ## `networks.json`: the public service manifest
 
@@ -79,36 +79,23 @@ Whitespace and object-key order do not change the hash. Array order and exact bu
 
 One URL can answer for different networks over time (an executor restart on the same port can put another network behind it). So clients key what they keep by seed hash:
 
-- The TypeScript client (`core/src/apiClient.ts`) reads `runtime.info.network.seedHash` on every socket. The persistent mirror cache (`core/src/mirror/Mirror.ts`) keys on it; when the seed changes, the held data is not used, and while no seed hash is known, the persistent cache is not read.
-- The Rust client (`rust-client/src/connect.rs`) stores session tokens per executor URL + seed hash + app. A token minted on one network is never presented to another. Older keys without a seed hash are ignored.
-
-## Per-network languages
-
-Each network has its own link server, bootstrap-store gateway, bootstrap-language hashes and language-language bundle. The bootstrap languages take their backend URLs from `networks.json` when they are built: their `esbuild.ts` passes `bootstrap-languages/network-defines.mjs` to esbuild as `define`, for the network named in `AD4M_NETWORK` (default `development`). No bootstrap language source holds a backend URL.
-
-| Branch push | Network | Seed written |
-|---|---|---|
-| `dev` | development | `seeds/development.json` |
-| `staging` | staging | `seeds/staging.json` |
-| `main` | production | `seeds/production.json` |
-
-On every such push that touches `cli/seed_proto.json`, a language it references or `networks.json`, the `bootstrap-publish` workflow builds the languages for that branch's network, publishes them through that network's language-language (so to its bootstrap-store gateway), writes that network's seed and commits it to the same branch (or updates its `bootstrap-seed/<branch>` PR when the push is refused). The other seeds are not touched: release merges carry each network's seed along unchanged. No other CI job commits seeds. `seeds/` is the one source of seeds.
+- The TypeScript client (`core/src/apiClient.ts`) sends `runtime.info` on every socket open. The persistent mirror cache (`core/src/mirror/Mirror.ts`) keys on `origin|seedHash|did|key`. Before `runtime.info` answers on a socket, the mirror reads under the seed hash it remembered for that origin (`{origin}|meta`), so a reload shows the last values at once. That is a cache read, not a check: the executor may serve another network by then. When the answer names another seed, every entry, keyed value and live result is dropped, subscribers are told, and the old seed's stored entries are cleared. When `runtime.info` fails, the remembered reads stop for that socket (`seedUnknown`) and the persistent cache is not read until a seed is known. A persistent write started under another seed or DID is discarded.
+- The Rust client (`rust-client/src/connect.rs`) stores session tokens per executor URL + seed hash + app. Before it presents a stored token, it reads the live seed with `runtime.info` on an anonymous socket and selects only that seed's token (`ad4m` CLI: `login::verified_token`). When one URL has tokens for several seeds, the live seed picks; without an answer no token is sent. A token an older CLI of the same minor line stored is adopted only under the live seed. Older keys without a seed hash are ignored.
+- `runtime.info` is open to every caller. The service URLs it reports never carry a user name, password, query or fragment: an executor refuses to start with such an `hcBootstrapUrl`, `hcRelayUrl`, `hcProxyUrl` or `identity.storeUrl`, and the descriptor strips those parts again. `holochainBootstrap` is the URL the conductor uses: the configured `hcBootstrapUrl` only while `hcUseBootstrap` is on, else the seed's.
 
 ## Regenerating seeds
 
 ```sh
-node scripts/build-network-seeds.mjs development   # rewrite one seed's profile from networks.json, keeping its languages
-node scripts/build-network-seeds.mjs development --languages <seed written by generate-bootstrap>   # put newly published languages into one seed
+node scripts/build-network-seeds.mjs development   # rewrite one seed from networks.json
 node scripts/build-network-seeds.mjs all --check   # fail if any committed seed is stale
-AD4M_NETWORK=staging pnpm exec turbo run build --filter=./bootstrap-languages/language-language   # build a language for one network
 ```
 
-The script never commits.
+The script never commits. In CI, the `bootstrap-publish` workflow commits regenerated seeds to `dev` (or updates its `bootstrap-seed/dev` PR when the push is refused). No other CI job commits seeds. `seeds/` is the one source of seeds.
 
 ## Current limits
 
-- All three networks share the Holochain bootstrap and relay.
-- Until a branch's first publish run, its seed holds the languages it had before per-network builds, the same in all three seeds. `bootstrap-dev.coasys.app` and `bootstrap.coasys.app` must serve the bootstrap store before the `dev` and `main` runs can publish. The release check reads each seed's own gateway, so a production release fails until production's languages are published there.
+- The anonymous `runtime.info` read and the authenticated socket are two sockets. The token goes out on the second one; an executor that is replaced between the two reads (same URL, other network) could receive it. Binding the token to the socket that answered `runtime.info` needs a new executor call (follow-up).
+- All three seeds currently share the Holochain bootstrap and relay, the bootstrap-language hashes and the language-language bundle. So the networks can still find each other's neighbourhoods, and they share the link server and file gateway that are built into those bundles. The `linkServer` and `bootstrapStoreGateway` in the descriptor are the configured values for the network, not proof that these bundles use them.
 - The development hosting index `https://hosting-dev.coasys.app` runs in test-signer mode (private Unyt network seed `coasys-dev-hf-1`). Its signed provision carries that payment network's modifiers; the AD4M seed is not a second source of Unyt DNA modifiers.
 - The development identity-store key is the head key that `store-dev.coasys.app` serves. If it is replaced, update `networks.json` and regenerate the development seed.
 - Staging uses the live `*.ad4m.dev` services and the current worker gateway; `*-staging.coasys.app` services are not live.

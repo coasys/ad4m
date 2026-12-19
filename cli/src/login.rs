@@ -25,41 +25,75 @@ pub fn token_dir() -> PathBuf {
     crate::startup::token_dir()
 }
 
-/// The token stored for `executor_url`, after the version rule runs.
-/// `None` when this version has none and no older version of the same minor
-/// line stored one for this executor.
-///
-/// The token store keys on the network's seed hash, and no socket has opened
-/// yet when this runs: the hash is the one the remembered URL recorded, or —
-/// for another spelling of the same executor — the only seed the URL is
-/// stored under. Zero or several seeds name no token: a guess would present
-/// another network's.
-pub fn stored_token(executor_url: &str) -> Result<Option<String>> {
-    let url = normalize_base_url(executor_url);
-    let store = TokenStore::new(token_dir());
+/// What the token store holds for an executor URL before any socket opens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoredLookup {
+    /// No token for this URL, under this version or an adoptable older one.
+    Nothing,
+    /// One seed names the token: the one the remembered URL recorded, or the only one stored.
+    One(String),
+    /// Several seeds are stored for the URL (it served several networks) and the remembered
+    /// URL does not name one: only the executor's live seed can pick.
+    Ambiguous,
+}
+
+/// The candidates for `url` in `store`. Counts the tokens an older version of the same minor
+/// line stored too: [`TokenStore::token`] adopts them.
+pub fn stored_lookup(store: &TokenStore, url: &str) -> Result<StoredLookup> {
+    let url = normalize_base_url(url);
+    let candidates = store.candidate_seeds(&url, APP_NAME)?;
+    if candidates.is_empty() {
+        return Ok(StoredLookup::Nothing);
+    }
     let remembered = store
         .last_url(APP_NAME)?
         .filter(|r| normalize_base_url(&r.url) == url)
-        .and_then(|r| r.seed_hash);
-    let seed = match remembered {
-        Some(seed) => seed,
-        None => match store.stored_seeds(&url, APP_NAME)?.as_slice() {
-            [seed] => seed.clone(),
-            _ => return Ok(None),
-        },
-    };
-    store.token(&url, &seed, APP_NAME)
+        .and_then(|r| r.seed_hash)
+        .filter(|seed| candidates.contains(seed));
+    Ok(match (remembered, candidates.as_slice()) {
+        (Some(seed), _) => StoredLookup::One(seed),
+        (None, [seed]) => StoredLookup::One(seed.clone()),
+        (None, _) => StoredLookup::Ambiguous,
+    })
 }
 
-/// `stored_token` for a command that will present what it returns: the lookup's
-/// seed is the executor's live one, read over an anonymous socket first —
-/// the URL may serve another network than the one the token was stored for,
-/// and a credential presented to it would travel there. An executor that will
-/// not report its seed gets no stored credential. With nothing stored no
-/// socket is opened at all.
+/// The token stored for `executor_url`, after the version rule runs, without a socket.
+/// `None` when nothing is stored, and when the lookup is [`StoredLookup::Ambiguous`]: a
+/// guess would present another network's. A command that presents the token uses
+/// [`verified_token`], which reads the live seed first.
+pub fn stored_token(executor_url: &str) -> Result<Option<String>> {
+    let url = normalize_base_url(executor_url);
+    let store = TokenStore::new(token_dir());
+    match stored_lookup(&store, &url)? {
+        StoredLookup::One(seed) => store.token(&url, &seed, APP_NAME),
+        StoredLookup::Nothing | StoredLookup::Ambiguous => Ok(None),
+    }
+}
+
+/// The token for `url` under `live_seed`, the seed the executor reported. Selects (and,
+/// from an older version of the same minor line, adopts) only that seed's token; never
+/// another network's stored for the same URL.
+pub fn token_for_live_seed(
+    store: &TokenStore,
+    url: &str,
+    live_seed: Option<&str>,
+) -> Result<Option<String>> {
+    match live_seed {
+        Some(seed) => store.token(&normalize_base_url(url), seed, APP_NAME),
+        None => Ok(None),
+    }
+}
+
+/// The stored credential for a command that will present it. The lookup's seed is the
+/// executor's live one, read with `runtime.info` over an anonymous socket first: the URL
+/// may serve another network than the one a token was stored for, and a credential
+/// presented to it would travel there. Whether one seed or several are stored, the live
+/// seed picks. An executor that does not report its seed gets no stored credential. With
+/// nothing stored no socket is opened at all.
 pub async fn verified_token(executor_url: &str) -> Result<Option<String>> {
     let url = normalize_base_url(executor_url);
-    if stored_token(&url)?.is_none() {
+    let store = TokenStore::new(token_dir());
+    if stored_lookup(&store, &url)? == StoredLookup::Nothing {
         return Ok(None);
     }
     let client = Ad4mClient::connect(url.clone(), String::new())
@@ -72,10 +106,7 @@ pub async fn verified_token(executor_url: &str) -> Result<Option<String>> {
         .ok()
         .map(|info| info.network.seed_hash);
     client.ws().close().await;
-    let Some(seed) = seed else {
-        return Ok(None);
-    };
-    TokenStore::new(token_dir()).token(&url, &seed, APP_NAME)
+    token_for_live_seed(&store, &url, seed.as_deref())
 }
 
 /// Refuse a plaintext executor that is not on loopback, unless
@@ -370,6 +401,65 @@ pub(crate) mod transport_probe {
 
 #[cfg(test)]
 mod tests {
+    /// U serves network A, then B, then the CLI talks to V, then U serves A again, and the
+    /// CLI was upgraded within the minor line on the way. Each step selects only the live
+    /// seed's token, adopting an older version's for a URL that is not the last one.
+    #[test]
+    fn the_live_seed_picks_the_token_across_network_changes_and_an_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let (u, v) = ("ws://u.example:12000", "ws://v.example:12000");
+        let old = TokenStore::with_version(dir.path(), "0.12.0");
+        old.set_token(u, "sha256:A", APP_NAME, "token-UA").unwrap();
+        old.set_last_url(APP_NAME, u, false, Some("sha256:A"))
+            .unwrap();
+        assert_eq!(
+            stored_lookup(&old, u).unwrap(),
+            StoredLookup::One("sha256:A".into())
+        );
+        // U now serves B: a second token for U.
+        old.set_token(u, "sha256:B", APP_NAME, "token-UB").unwrap();
+        old.set_last_url(APP_NAME, u, false, Some("sha256:B"))
+            .unwrap();
+        // Then V.
+        old.set_token(v, "sha256:C", APP_NAME, "token-VC").unwrap();
+        old.set_last_url(APP_NAME, v, false, Some("sha256:C"))
+            .unwrap();
+
+        // Same-minor upgrade: the new version has stored nothing yet.
+        let new = TokenStore::with_version(dir.path(), "0.12.1");
+        assert_eq!(
+            stored_lookup(&new, "ws://w.example:12000").unwrap(),
+            StoredLookup::Nothing
+        );
+        // U is not the last URL and has two seeds: ambiguous, no guess without a socket.
+        assert_eq!(stored_lookup(&new, u).unwrap(), StoredLookup::Ambiguous);
+        // U serves A again: only A's token, adopted from the older version.
+        assert_eq!(
+            token_for_live_seed(&new, u, Some("sha256:A"))
+                .unwrap()
+                .as_deref(),
+            Some("token-UA")
+        );
+        // An executor that does not report its seed, or reports another, gets nothing.
+        assert_eq!(token_for_live_seed(&new, u, None).unwrap(), None);
+        assert_eq!(
+            token_for_live_seed(&new, u, Some("sha256:Z")).unwrap(),
+            None
+        );
+        // U serving B still finds B's (not A's).
+        assert_eq!(
+            token_for_live_seed(&new, u, Some("sha256:B"))
+                .unwrap()
+                .as_deref(),
+            Some("token-UB")
+        );
+        // The last URL keeps its single candidate.
+        assert_eq!(
+            stored_lookup(&new, v).unwrap(),
+            StoredLookup::One("sha256:C".into())
+        );
+    }
+
     use super::*;
     use std::time::Duration;
 
