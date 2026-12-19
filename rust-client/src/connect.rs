@@ -453,8 +453,14 @@ fn read_executor_ports(files: &[PathBuf]) -> Vec<u16> {
         .collect()
 }
 
-/// Tokens in [`SESSIONS_FILE`], one per executor-URL + app pair, under the
-/// package version that stored them (`#1610`, TS `${version}/ad4m-token`).
+/// Tokens in [`SESSIONS_FILE`], one per executor-URL + network-seed-hash + app
+/// pair, under the package version that stored them (`#1610`, TS
+/// `${version}/ad4m-token`). The seed hash of the network the executor runs on
+/// (`runtime.info.network.seedHash`) is part of the key: one URL that answers
+/// for two networks — one folder seen by two networks — keeps two tokens, and
+/// a token minted on one is never presented to the other. A key written before
+/// the seed joined (`url|app`) belongs to no network: it is ignored, never
+/// read and never moved.
 ///
 /// A pre-version client shares the directory and writes [`LEGACY_STORE_FILE`].
 /// That file is imported into [`SESSIONS_FILE`] and left in place, so a later
@@ -491,8 +497,10 @@ struct StoreFile {
     /// Sessions keyed by the package version that wrote them.
     #[serde(default)]
     versions: BTreeMap<String, VersionSession>,
-    /// A file from before the version rule. Folded into the current version
-    /// when `versions` is empty. Not written back.
+    /// A file from before the version rule. `urls` is folded into the
+    /// current version when `versions` is empty; `tokens` is dropped — its
+    /// `url|app` keys predate the seed and belong to no network. Neither is
+    /// written back.
     #[serde(default, skip_serializing)]
     urls: BTreeMap<String, RememberedUrl>,
     #[serde(default, skip_serializing)]
@@ -534,6 +542,13 @@ pub struct RememberedUrl {
     /// ahead of discovery. `false` = found by discovery (port file, default
     /// port): the current port file comes first next time.
     pub pinned: bool,
+    /// The seed hash of the network `url` was on when remembered
+    /// (`runtime.info.network.seedHash`): the token key is built with it, so a
+    /// read of the store before any socket opens (the CLI's `stored_token`)
+    /// finds it. Absent in files written before the field, and when the
+    /// executor did not report it.
+    #[serde(default)]
+    pub seed_hash: Option<String>,
 }
 
 impl TokenStore {
@@ -560,8 +575,8 @@ impl TokenStore {
         &self.version
     }
 
-    fn key(url: &str, app: &str) -> String {
-        session_key(url, app)
+    fn key(url: &str, seed: &str, app: &str) -> String {
+        session_key(url, seed, app)
     }
 
     fn dir(&self) -> &std::path::Path {
@@ -587,22 +602,24 @@ impl TokenStore {
         Ok(StoreFile::default())
     }
 
-    /// Move a pre-version `{tokens, urls}` file into this version when no
-    /// versioned session is stored yet. A file that already has `versions`
-    /// drops the legacy maps in memory so a later write does not keep them.
+    /// Move a pre-version `urls` map into this version when no versioned
+    /// session is stored yet. The legacy `tokens` map is dropped, not folded:
+    /// every key in it predates the seed — `url|app`, or a field with a raw
+    /// `|` posing as `url|seed|app` — and no network may claim one. A file
+    /// that already has `versions` drops the legacy maps in memory so a later
+    /// write does not keep them.
     fn fold_legacy(&self, store: &mut StoreFile) {
-        if store.tokens.is_empty() && store.urls.is_empty() {
-            return;
-        }
-        if !store.versions.is_empty() {
-            store.tokens.clear();
+        store.tokens.clear();
+        if store.versions.is_empty() {
+            if store.urls.is_empty() {
+                return;
+            }
+            let session = store.versions.entry(self.version.clone()).or_default();
+            session.urls.append(&mut store.urls);
+            store.legacy_folded = true;
+        } else {
             store.urls.clear();
-            return;
         }
-        let session = store.versions.entry(self.version.clone()).or_default();
-        session.tokens.append(&mut store.tokens);
-        session.urls.append(&mut store.urls);
-        store.legacy_folded = true;
     }
 
     /// Create the directory if needed and force it private (0700 on Unix).
@@ -671,54 +688,118 @@ impl TokenStore {
         Ok(())
     }
 
-    /// The stored token for this executor + app, if any.
+    /// The stored token for this executor + network + app, if any.
     ///
     /// When this version has none, the newest older version of the same minor
-    /// line that stored one for this executor is copied here and removed from
-    /// those older versions (`#1610`). `ws://` and `http://` name one executor.
-    /// An empty token does not count. A read that finds nothing does not
-    /// create the store.
-    pub fn token(&self, url: &str, app: &str) -> Result<Option<String>> {
+    /// line that stored one for this executor and seed is copied here and
+    /// removed from those older versions (`#1610`). `ws://` and `http://` name
+    /// one executor; a seed-less `url|app` key an older client wrote belongs
+    /// to no network and is ignored — never read and never moved. An empty
+    /// token does not count. A read that finds nothing does not create the
+    /// store.
+    pub fn token(&self, url: &str, seed: &str, app: &str) -> Result<Option<String>> {
         let loaded = self.load()?;
-        let have = token_in(&loaded, &self.version, url, app);
-        let will_adopt = have.is_none() && plan_adopt(&loaded, &self.version, url, app).is_some();
-        if !loaded.legacy_folded && !loaded.imported && !will_adopt {
+        let canonical_key = session_key(url, seed, app);
+        let canonical = loaded
+            .versions
+            .get(&self.version)
+            .and_then(|session| session.tokens.get(&canonical_key))
+            .is_some_and(|token| !token.is_empty());
+        let have = token_in(&loaded, &self.version, url, seed, app);
+        let will_adopt =
+            have.is_none() && plan_adopt(&loaded, &self.version, url, seed, app).is_some();
+        // A non-canonical spelling under this version is rewritten on read.
+        let will_migrate = !canonical && (have.is_some() || will_adopt);
+        if !loaded.legacy_folded && !loaded.imported && !will_adopt && !will_migrate {
             return Ok(have);
         }
         let version = self.version.clone();
         let url = url.to_string();
+        let seed = seed.to_string();
         let app = app.to_string();
         self.transact(move |store| {
             let mut changed = store.legacy_folded;
-            if token_in(store, &version, &url, &app).is_none() {
-                if let Some(plan) = plan_adopt(store, &version, &url, &app) {
-                    apply_adopt(store, &version, &url, &app, plan);
+            if token_in(store, &version, &url, &seed, &app).is_none() {
+                if let Some(plan) = plan_adopt(store, &version, &url, &seed, &app) {
+                    apply_adopt(store, &version, &url, &seed, &app, plan);
                     changed = true;
                 }
             }
-            let tok = token_in(store, &version, &url, &app);
+            changed |= migrate_key(store, &version, &url, &seed, &app);
+            let tok = token_in(store, &version, &url, &seed, &app);
             (changed, tok)
         })
     }
 
-    pub fn set_token(&self, url: &str, app: &str, token: &str) -> Result<()> {
+    /// The seed hashes a token is stored under for this executor + app: the
+    /// networks this executor URL has logged in as. A seed-less `url|app` key
+    /// names none.
+    pub fn stored_seeds(&self, url: &str, app: &str) -> Result<Vec<String>> {
+        let store = self.load()?;
+        let Some(session) = store.versions.get(&self.version) else {
+            return Ok(vec![]);
+        };
+        Ok(session
+            .tokens
+            .keys()
+            .filter_map(|key| {
+                let (stored_url, seed, stored_app) = key_parts(key);
+                if unescape(stored_app) == app && stored_url_is(stored_url, url) {
+                    seed.map(unescape)
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// The seeds a non-empty token for this executor + app could be read under: this
+    /// version's, and those an older version of the same minor line stored, which
+    /// [`TokenStore::token`] adopts. Sorted, without duplicates. Several seeds mean the URL
+    /// has served several networks: only the executor's live seed picks one.
+    pub fn candidate_seeds(&self, url: &str, app: &str) -> Result<Vec<String>> {
+        let store = self.load()?;
+        let mut seeds = std::collections::BTreeSet::new();
+        for (prefix, session) in &store.versions {
+            if prefix != &self.version && !adoptable_from(prefix, &self.version) {
+                continue;
+            }
+            for (key, token) in &session.tokens {
+                if token.is_empty() {
+                    continue;
+                }
+                let (stored_url, seed, stored_app) = key_parts(key);
+                if unescape(stored_app) == app && stored_url_is(stored_url, url) {
+                    if let Some(seed) = seed {
+                        seeds.insert(unescape(seed));
+                    }
+                }
+            }
+        }
+        Ok(seeds.into_iter().collect())
+    }
+
+    pub fn set_token(&self, url: &str, seed: &str, app: &str, token: &str) -> Result<()> {
         let version = self.version.clone();
         let canonical = normalize_base_url(url);
+        let seed = seed.to_string();
         let app = app.to_string();
         let token = token.to_string();
-        let key = Self::key(&canonical, &app);
+        let key = Self::key(&canonical, &seed, &app);
         self.transact(move |store| {
             let session = store.versions.entry(version).or_default();
-            // Drop any other spelling of this executor, including one that
-            // still carries a password or a query.
+            // Drop any other spelling of this executor + seed — one that
+            // still carries a password or a query. Another network's key for
+            // the same executor stays, and a seed-less `url|app` an older
+            // client wrote is no network's: it is left alone, unread.
             let extras = session
                 .tokens
                 .keys()
-                .any(|existing| existing != &key && key_matches(existing, &canonical, &app));
+                .any(|existing| existing != &key && key_matches(existing, &canonical, &seed, &app));
             let changed = extras || session.tokens.get(&key) != Some(&token);
             if extras {
                 session.tokens.retain(|existing, _| {
-                    existing == &key || !key_matches(existing, &canonical, &app)
+                    existing == &key || !key_matches(existing, &canonical, &seed, &app)
                 });
             }
             session.tokens.insert(key, token);
@@ -726,13 +807,15 @@ impl TokenStore {
         })
     }
 
-    /// Drop this executor's token for `app` on this version and on older
+    /// Drop this executor's token for `app` — under `seed` when one is given,
+    /// under every seed when it is `None` — on this version and on older
     /// same-minor versions. `set_token` leaves those older copies in place,
     /// and the next [`token`](Self::token) would adopt one. Newer versions
     /// stay. Remembered URLs stay.
-    pub fn remove_token(&self, url: &str, app: &str) -> Result<()> {
+    pub fn remove_token(&self, url: &str, seed: Option<&str>, app: &str) -> Result<()> {
         let version = self.version.clone();
         let url = url.to_string();
+        let seed = seed.map(str::to_string);
         let app = app.to_string();
         self.transact(move |store| {
             let prefixes: Vec<String> = store
@@ -749,9 +832,10 @@ impl TokenStore {
                     continue;
                 };
                 let before = session.tokens.len();
-                session
-                    .tokens
-                    .retain(|key, _| !key_matches(key, &url, &app));
+                session.tokens.retain(|key, _| match &seed {
+                    Some(seed) => !key_matches(key, &url, seed, &app),
+                    None => !key_matches_executor(key, &url, &app),
+                });
                 if session.tokens.len() != before {
                     changed = true;
                 }
@@ -781,7 +865,7 @@ impl TokenStore {
                 let before = session.tokens.len();
                 session
                     .tokens
-                    .retain(|key, _| !key_matches(key, &url, &app));
+                    .retain(|key, _| !key_matches_executor(key, &url, &app));
                 changed |= before != session.tokens.len();
                 if session
                     .urls
@@ -823,7 +907,7 @@ impl TokenStore {
                     continue;
                 };
                 session.tokens.retain(|key, value| {
-                    if key_matches(key, &url, &app) && value == &token {
+                    if key_matches_executor(key, &url, &app) && value == &token {
                         removed = true;
                         false
                     } else {
@@ -910,12 +994,19 @@ impl TokenStore {
         Ok(best.map(|(_, remembered)| remembered.clone()))
     }
 
-    pub fn set_last_url(&self, app: &str, url: &str, pinned: bool) -> Result<()> {
+    pub fn set_last_url(
+        &self,
+        app: &str,
+        url: &str,
+        pinned: bool,
+        seed_hash: Option<&str>,
+    ) -> Result<()> {
         let version = self.version.clone();
         let app = app.to_string();
         let entry = RememberedUrl {
             url: normalize_base_url(url),
             pinned,
+            seed_hash: seed_hash.map(str::to_string),
         };
         self.transact(move |store| {
             let session = store.versions.entry(version).or_default();
@@ -1040,14 +1131,38 @@ fn adoptable_from(prefix: &str, current: &str) -> bool {
     }
 }
 
-/// `|` in the URL or the app is written as `%7C`, so the first raw `|` is the
-/// separator. Lookup and removal use this same key.
-fn session_key(url: &str, app: &str) -> String {
+/// `|` in a field is written as `%7C`, so a raw `|` is a separator. Lookup
+/// and removal use this same key.
+fn session_key(url: &str, seed: &str, app: &str) -> String {
     format!(
-        "{}|{}",
+        "{}|{}|{}",
         normalize_base_url(url).replace('|', "%7C"),
+        seed.replace('|', "%7C"),
         app.replace('|', "%7C")
     )
+}
+
+/// The fields of a stored key: `url|seed|app`, or `url|app` from before the
+/// seed joined the key. A field may still carry a raw `|` from before
+/// escaping; the url is then its leading part and the app its suffix.
+fn key_parts(key: &str) -> (&str, Option<&str>, &str) {
+    let Some((head, app)) = key.rsplit_once('|') else {
+        return (key, None, "");
+    };
+    match head.rsplit_once('|') {
+        Some((url, seed)) => (url, Some(seed), app),
+        None => (head, None, app),
+    }
+}
+
+/// The `|` content of a stored field (`%7C` on the wire) back as `|`.
+fn unescape(field: &str) -> String {
+    field.replace("%7C", "|")
+}
+
+/// A field of a stored key, unescaped and normalized, is this URL.
+fn stored_url_is(stored_url: &str, url: &str) -> bool {
+    normalize_base_url(&unescape(stored_url)) == normalize_base_url(url)
 }
 
 fn read_store_file(path: &std::path::Path) -> Result<Option<StoreFile>> {
@@ -1060,14 +1175,21 @@ fn read_store_file(path: &std::path::Path) -> Result<Option<StoreFile>> {
     }
 }
 
-/// `key` is a stored `url|app` whose host is loopback and whose port is `port`.
-/// The scheme default counts: normalization omits `:80` and `:443`, and
-/// `Url::port` is then `None`.
+/// `key` is a stored `url|seed|app` (or the older `url|app`) whose host is
+/// loopback and whose port is `port`. The scheme default counts: normalization
+/// omits `:80` and `:443`, and `Url::port` is then `None`.
 fn key_is_loopback_port(key: &str, port: u16, app: &str) -> bool {
-    let Some(stored_url) = key.strip_suffix(&format!("|{app}")) else {
-        return false;
+    let (stored_url, _seed, stored_app) = key_parts(key);
+    let stored_url = if unescape(stored_app) == app {
+        stored_url.to_string()
+    } else {
+        // A field carried a raw `|`: the app is the suffix, the url the rest.
+        match key.strip_suffix(&format!("|{app}")) {
+            Some(url) => url.to_string(),
+            None => return false,
+        }
     };
-    let Ok(parsed) = reqwest::Url::parse(&normalize_base_url(stored_url)) else {
+    let Ok(parsed) = reqwest::Url::parse(&normalize_base_url(&unescape(&stored_url))) else {
         return false;
     };
     parsed.port_or_known_default() == Some(port) && host_is_loopback(&parsed)
@@ -1085,45 +1207,91 @@ fn host_is_loopback(parsed: &reqwest::Url) -> bool {
     }
 }
 
-fn key_matches(key: &str, url: &str, app: &str) -> bool {
-    if key == session_key(url, app) {
+/// `key` is a spelling of this executor + network + app: the seeded
+/// `url|seed|app` (any escaping). A seed-less `url|app` an older client wrote
+/// is no network's and never matches.
+fn key_matches(key: &str, url: &str, seed: &str, app: &str) -> bool {
+    if key == session_key(url, seed, app) {
         return true;
     }
-    let want = normalize_base_url(url);
-    // A key written before escaping kept a raw `|` in the path. The app is
-    // then the suffix, not the field after the first `|`.
-    if let Some((stored_url, stored_app)) = key.split_once('|') {
-        if stored_app == app && normalize_base_url(stored_url) == want {
-            return true;
-        }
-    }
-    let suffix = format!("|{app}");
-    key.strip_suffix(&suffix)
-        .is_some_and(|stored_url| normalize_base_url(stored_url) == want)
+    let (stored_url, stored_seed, stored_app) = key_parts(key);
+    stored_seed.is_some_and(|s| unescape(s) == seed)
+        && unescape(stored_app) == app
+        && stored_url_is(stored_url, url)
 }
 
-fn token_in(store: &StoreFile, version: &str, url: &str, app: &str) -> Option<String> {
+/// `key` belongs to this executor + app under any seed (`url|seed|app` and
+/// `url|app` alike): removal drops every network's token of the executor.
+fn key_matches_executor(key: &str, url: &str, app: &str) -> bool {
+    let (stored_url, _seed, stored_app) = key_parts(key);
+    if unescape(stored_app) == app && stored_url_is(stored_url, url) {
+        return true;
+    }
+    key.strip_suffix(&format!("|{app}"))
+        .is_some_and(|stripped| normalize_base_url(stripped) == normalize_base_url(url))
+}
+
+/// If `version`'s session holds (url, seed, app) under a non-canonical
+/// spelling — one with unescaped `|` or a `ws://` URL — move it to
+/// `url|seed|app`.
+fn migrate_key(store: &mut StoreFile, version: &str, url: &str, seed: &str, app: &str) -> bool {
+    let canonical = session_key(url, seed, app);
+    let Some(session) = store.versions.get_mut(version) else {
+        return false;
+    };
+    // A token under the canonical key stays: an empty alias (a seed-less
+    // `url|app` an older client wrote) must not overwrite it, and an empty
+    // value is no session to adopt anyway.
+    if session
+        .tokens
+        .get(&canonical)
+        .is_some_and(|t| !t.is_empty())
+    {
+        return false;
+    }
+    let old = session
+        .tokens
+        .iter()
+        .find(|(key, token)| {
+            **key != canonical && !token.is_empty() && key_matches(key, url, seed, app)
+        })
+        .map(|(key, _)| key.clone());
+    let Some(old) = old else {
+        return false;
+    };
+    let token = session.tokens.remove(&old).unwrap();
+    session.tokens.insert(canonical, token);
+    true
+}
+
+fn token_in(store: &StoreFile, version: &str, url: &str, seed: &str, app: &str) -> Option<String> {
     store
         .versions
         .get(version)
-        .and_then(|session| token_in_session(session, url, app))
+        .and_then(|session| token_in_session(session, url, seed, app))
 }
 
-fn token_in_session(session: &VersionSession, url: &str, app: &str) -> Option<String> {
-    let exact = session_key(url, app);
+fn token_in_session(session: &VersionSession, url: &str, seed: &str, app: &str) -> Option<String> {
+    let exact = session_key(url, seed, app);
     if let Some(token) = session.tokens.get(&exact).filter(|token| !token.is_empty()) {
         return Some(token.clone());
     }
     session.tokens.iter().find_map(|(key, token)| {
-        if token.is_empty() || !key_matches(key, url, app) {
+        if token.is_empty() || !key_matches(key, url, seed, app) {
             return None;
         }
         Some(token.clone())
     })
 }
 
-fn plan_adopt(store: &StoreFile, version: &str, url: &str, app: &str) -> Option<AdoptPlan> {
-    if token_in(store, version, url, app).is_some() {
+fn plan_adopt(
+    store: &StoreFile,
+    version: &str,
+    url: &str,
+    seed: &str,
+    app: &str,
+) -> Option<AdoptPlan> {
+    if token_in(store, version, url, seed, app).is_some() {
         return None;
     }
     let want = normalize_base_url(url);
@@ -1134,7 +1302,7 @@ fn plan_adopt(store: &StoreFile, version: &str, url: &str, app: &str) -> Option<
         if !adoptable_from(prefix, version) {
             continue;
         }
-        let Some(token) = token_in_session(session, &want, app) else {
+        let Some(token) = token_in_session(session, &want, seed, app) else {
             continue;
         };
         drop_versions.push(prefix.clone());
@@ -1162,11 +1330,20 @@ fn plan_adopt(store: &StoreFile, version: &str, url: &str, app: &str) -> Option<
     })
 }
 
-fn apply_adopt(store: &mut StoreFile, version: &str, url: &str, app: &str, plan: AdoptPlan) {
+fn apply_adopt(
+    store: &mut StoreFile,
+    version: &str,
+    url: &str,
+    seed: &str,
+    app: &str,
+    plan: AdoptPlan,
+) {
     let want = normalize_base_url(url);
     {
         let session = store.versions.entry(version.to_string()).or_default();
-        session.tokens.insert(session_key(&want, app), plan.token);
+        session
+            .tokens
+            .insert(session_key(&want, seed, app), plan.token);
         if let Some(remembered) = plan.remembered {
             session.urls.entry(app.to_string()).or_insert(remembered);
         }
@@ -1175,7 +1352,7 @@ fn apply_adopt(store: &mut StoreFile, version: &str, url: &str, app: &str, plan:
         if let Some(session) = store.versions.get_mut(&prefix) {
             session
                 .tokens
-                .retain(|key, _| !key_matches(key, &want, app));
+                .retain(|key, _| !key_matches(key, &want, seed, app));
             if session
                 .urls
                 .get(app)
@@ -1316,6 +1493,13 @@ pub struct Ad4mConnect<E: ExecutorIo = WsIo> {
     /// URL) rather than discovered — remembered that way.
     pinned: bool,
     rpc: Option<E::Rpc>,
+    /// The seed hash of the network `url` answered on its last `runtime.info`
+    /// read: the token store keys on it. `None` until a socket reported it.
+    network_seed: Option<String>,
+    /// The last `connect` minted a token that nothing could be stored for (the
+    /// executor would not say its network): the session works, but no later
+    /// run finds a credential.
+    credential_unsaved: bool,
     state: watch::Sender<AuthState>,
     /// The generation of the adopted socket, bumped by every `adopt` and
     /// `disconnect`. A socket's refusal callback acts only while its own
@@ -1350,6 +1534,8 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             url: None,
             pinned: false,
             rpc: None,
+            network_seed: None,
+            credential_unsaved: false,
             state,
             current: Arc::new(std::sync::Mutex::new(0)),
         })
@@ -1385,6 +1571,13 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         &self.store
     }
 
+    /// Whether the last `connect` minted a credential it could not store,
+    /// because the executor did not report its network: the session is
+    /// authenticated, but a later run starts without a login.
+    pub fn credential_unsaved(&self) -> bool {
+        self.credential_unsaved
+    }
+
     fn set_state(&self, state: AuthState) -> AuthState {
         // `send_replace`: `send` stores nothing while no receiver is alive,
         // and `state()` would keep reporting the stale value (F2).
@@ -1411,47 +1604,74 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         self.url = Some(url.clone());
         self.pinned = pinned;
 
-        // A stored token answers `agent.status` in one call on a good session.
-        // `--email` still runs email sign-in. The stored token stays until
-        // that sign-in stores its own, and stays if the sign-in fails.
+        // A stored token answers `agent.status` in one call on a good session;
+        // it is looked up under a seed hash: a token minted on another network
+        // is never presented. `--email` still runs email sign-in. The stored
+        // token stays until that sign-in stores its own, and stays if the
+        // sign-in fails.
         let email_chosen = self.opts.email.is_some();
-        if let Some(token) = self.store.token(&url, &self.opts.app.name)? {
-            match self.open_and_read(&url, &token).await {
-                Ok((Reading::Authenticated, rpc)) if !email_chosen => {
-                    let _ = self.remember_url(&url);
-                    let generation = self.adopt(rpc, &token).await;
-                    return Ok(self.publish(generation, AuthState::Authenticated));
-                }
-                Ok((Reading::Locked, rpc)) if !email_chosen => {
-                    let generation = self.adopt(rpc, &token).await;
-                    return Ok(self.publish(generation, AuthState::Locked));
-                }
-                Ok((Reading::Authenticated | Reading::Locked, rpc)) => {
-                    rpc.close().await;
-                }
-                Ok((Reading::Unauthenticated { refused }, rpc)) => {
-                    rpc.close().await;
-                    if refused {
-                        self.store
-                            .remove_token_if(&url, &self.opts.app.name, &token)?;
-                    }
-                }
-                Err(e) => {
-                    // The socket never opened: connectivity, not auth — the
-                    // token may still be good next time, so keep it.
-                    eprintln!("[ad4m-connect] stored-token connect failed: {e}");
-                }
-            }
-        }
 
-        // The anonymous socket: reads the mode and serves the auth calls.
-        // On an executor without an admin credential a loopback caller is the
+        // No credential goes out before the network is known: the anonymous
+        // socket below reads this executor's seed first, and only a token
+        // stored under that seed is ever sent (its socket URL carries it).
+        // The anonymous socket: reads the network (its seed hash keys the
+        // token store) and the mode, and serves the auth calls. On an
+        // executor without an admin credential a loopback caller is the
         // operator, so `agent.status` answers and there is nothing to mint.
         // An explicit email is an account. That session is not it, and a
         // single-user executor has no email sign-in to switch to.
         let anon = self.io.rpc(&url, "").await?;
-        if !email_chosen {
-            match self.read_auth(&anon).await {
+        // This attempt reads its own seed from the executor that answers the
+        // URL now (never a previous connection's); the auth read is only
+        // asked without `--email`, in parallel with it.
+        let (seed, anon_auth) = if email_chosen {
+            (self.network_seed(&anon).await, None)
+        } else {
+            let (seed, auth) = tokio::join!(self.network_seed(&anon), self.read_auth(&anon));
+            (seed, Some(auth))
+        };
+        self.network_seed = seed.clone();
+        self.credential_unsaved = false;
+
+        if let Some(seed) = seed.as_deref() {
+            if let Some(token) = self.store.token(&url, seed, &self.opts.app.name)? {
+                match self.open_and_read(&url, &token).await {
+                    Ok((Reading::Authenticated, rpc)) if !email_chosen => {
+                        anon.close().await;
+                        // The URL is remembered with the seed of the socket adopted, not the anonymous one's.
+                        if let Some(adopted) = self.network_seed(&rpc).await {
+                            self.network_seed = Some(adopted);
+                        }
+                        let _ = self.remember_url(&url);
+                        let generation = self.adopt(rpc, &token).await;
+                        return Ok(self.publish(generation, AuthState::Authenticated));
+                    }
+                    Ok((Reading::Locked, rpc)) if !email_chosen => {
+                        anon.close().await;
+                        let generation = self.adopt(rpc, &token).await;
+                        return Ok(self.publish(generation, AuthState::Locked));
+                    }
+                    Ok((Reading::Authenticated | Reading::Locked, rpc)) => {
+                        rpc.close().await;
+                    }
+                    Ok((Reading::Unauthenticated { refused }, rpc)) => {
+                        rpc.close().await;
+                        if refused {
+                            self.store
+                                .remove_token_if(&url, &self.opts.app.name, &token)?;
+                        }
+                    }
+                    Err(e) => {
+                        // The socket never opened: connectivity, not auth — the
+                        // token may still be good next time, so keep it.
+                        eprintln!("[ad4m-connect] stored-token connect failed: {e}");
+                    }
+                }
+            }
+        }
+
+        if let Some(anon_auth) = anon_auth {
+            match anon_auth {
                 Reading::Authenticated => {
                     let _ = self.remember_url(&url);
                     let generation = self.adopt(anon, "").await;
@@ -1493,13 +1713,23 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         let rpc = self.io.rpc(&url, &jwt).await?;
         match self.read_auth(&rpc).await {
             r @ (Reading::Authenticated | Reading::Locked) => {
+                // The anonymous socket's read may predate the agent this
+                // handshake initialized: read the seed again on the session.
+                let seed = self.network_seed(&rpc).await.or(seed);
+                self.network_seed = seed.clone();
                 // A locked wallet is a state, not a bad token: keep it (TS
-                // stores the JWT before `connect()` re-checks the wallet).
-                if let Err(e) = self.store.set_token(&url, &self.opts.app.name, &jwt) {
-                    // Nothing adopts this socket, and dropping the handle
-                    // would leave its reader running (N3).
-                    rpc.close().await;
-                    return Err(e);
+                // stores the JWT before `connect()` re-checks the wallet). An
+                // executor that still will not say its seed gets none stored:
+                // the key would not be a network's.
+                if let Some(seed) = &seed {
+                    if let Err(e) = self.store.set_token(&url, seed, &self.opts.app.name, &jwt) {
+                        // Nothing adopts this socket, and dropping the handle
+                        // would leave its reader running (N3).
+                        rpc.close().await;
+                        return Err(e);
+                    }
+                } else {
+                    self.credential_unsaved = !jwt.is_empty();
                 }
                 let _ = self.remember_url(&url);
                 let authed = matches!(r, Reading::Authenticated);
@@ -1535,12 +1765,19 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         // then report the store's error (N3).
         self.set_state(AuthState::Unauthenticated);
         if let Some(url) = &self.url {
-            let removed = self.store.remove_token(url, &self.opts.app.name);
-            let remembered = self
-                .store
-                .set_last_url(&self.opts.app.name, url, self.pinned);
-            removed?;
-            remembered?;
+            // A session whose network seed was never learnt has no token key to
+            // name: removing under every seed would drop another network's
+            // stored login at this URL. Only the known seed's token goes.
+            if let Some(seed) = self.network_seed.as_deref() {
+                self.store
+                    .remove_token(url, Some(seed), &self.opts.app.name)?;
+            }
+            self.store.set_last_url(
+                &self.opts.app.name,
+                url,
+                self.pinned,
+                self.network_seed.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -1600,9 +1837,23 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         state
     }
 
+    /// The seed hash of the network `rpc` answers for (`runtime.info.network
+    /// .seedHash`), `None` when the executor will not say — the call is open to
+    /// any caller, agent or none. The token store keys on it: a stored token is
+    /// only tried once the network is known.
+    async fn network_seed(&self, rpc: &E::Rpc) -> Option<String> {
+        let info = rpc.call("runtime.info", json!({})).await.ok()?;
+        let info: crate::types::RuntimeInfo = serde_json::from_value(info).ok()?;
+        Some(info.network.seed_hash)
+    }
+
     fn remember_url(&self, url: &str) -> Result<()> {
-        self.store
-            .set_last_url(&self.opts.app.name, url, self.pinned)
+        self.store.set_last_url(
+            &self.opts.app.name,
+            url,
+            self.pinned,
+            self.network_seed.as_deref(),
+        )
     }
 
     /// Ordered candidates, each with whether it was chosen (pinned) rather
@@ -2082,9 +2333,19 @@ mod tests {
         fn new(
             handler: impl Fn(&str, &str, &Value) -> Result<Value> + Send + Sync + 'static,
         ) -> Self {
+            // Scripted executors report the test seed on `runtime.info`
+            // unless the script answers the call itself.
+            let inner: Handler = Arc::new(handler);
+            let handler: Handler =
+                Arc::new(
+                    move |token, method, params| match inner(token, method, params) {
+                        Err(_) if method == "runtime.info" => Ok(runtime_info()),
+                        res => res,
+                    },
+                );
             Self {
                 healthy: Arc::new(|_| Ok(())),
-                handler: Arc::new(handler),
+                handler,
                 opened: Arc::new(Mutex::new(vec![])),
                 rpcs: Arc::new(Mutex::new(vec![])),
                 refuse_after_status: None,
@@ -2208,6 +2469,8 @@ mod tests {
     // ── Helpers ──
 
     const URL: &str = "http://127.0.0.1:14200";
+    /// The seed hash the scripted executors answer on `runtime.info`.
+    const SEED: &str = "sha256:test-seed";
 
     fn opts() -> ConnectOptions {
         let mut opts = ConnectOptions::new(AppInfo::new("test-app", "tests", "https://app"));
@@ -2239,6 +2502,28 @@ mod tests {
         })
     }
 
+    /// The `runtime.info` every scripted executor answers: the network is a
+    /// name plus the seed hash that keys the token store.
+    fn runtime_info() -> Value {
+        json!({
+            "ad4mExecutorVersion": "test",
+            "isInitialized": true,
+            "isUnlocked": true,
+            "installedLanguages": [],
+            "network": {
+                "name": "test",
+                "seedHash": SEED,
+                "holochainBootstrap": "https://bootstrap.test",
+                "holochainRelay": "https://relay.test",
+                "hostingIndex": "https://index.test",
+                "identityStore": { "url": "https://store.test", "keys": [] },
+                "linkServer": "https://links.test",
+                "bootstrapStoreGateway": "https://gateway.test",
+                "unytTrustedSigners": [],
+            },
+        })
+    }
+
     /// Anonymous calls fail `agent.status` 403 (executor has an admin
     /// credential); the minted `jwt` succeeds and any other token is refused
     /// — the single-user script.
@@ -2249,6 +2534,7 @@ mod tests {
             (_, "agent.status") => Err(rpc_err(401, "Unauthorized access")),
             (_, "agent.isLocked") => Ok(Value::Bool(false)),
             (_, "user.multiUserEnabled") => Ok(Value::Bool(false)),
+            (_, "runtime.info") => Ok(runtime_info()),
             (_, "agent.requestCapability") => Ok(Value::String("req-1".to_string())),
             (_, "agent.generateJwt") => Ok(Value::String(jwt.to_string())),
             (_, other) => Err(rpc_err(404, &format!("unknown method {other}"))),
@@ -2264,25 +2550,25 @@ mod tests {
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         let newer = TokenStore::with_version(dir.path(), "0.13.2");
         for s in [&older, &store, &newer] {
-            s.set_token("wss://STAGING.example:443/", "cli", "jwt")
+            s.set_token("wss://STAGING.example:443/", SEED, "cli", "jwt")
                 .unwrap();
-            s.set_last_url("cli", "https://staging.example", true)
+            s.set_last_url("cli", "https://staging.example", true, None)
                 .unwrap();
-            s.set_token("https://other.example", "cli", "other")
+            s.set_token("https://other.example", SEED, "cli", "other")
                 .unwrap();
-            s.set_token("https://staging.example", "other-app", "other-app")
+            s.set_token("https://staging.example", SEED, "other-app", "other-app")
                 .unwrap();
         }
         assert_eq!(
             store
-                .token("https://staging.example/", "cli")
+                .token("https://staging.example/", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("jwt")
         );
         assert_eq!(
             store
-                .token("wss://STAGING.example:443", "cli")
+                .token("wss://STAGING.example:443", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("jwt")
@@ -2290,21 +2576,26 @@ mod tests {
         store.logout("wss://STAGING.example:443/", "cli").unwrap();
         store.logout("https://staging.example", "cli").unwrap();
         for s in [&older, &store] {
-            assert_eq!(s.token("https://staging.example", "cli").unwrap(), None);
+            assert_eq!(
+                s.token("https://staging.example", SEED, "cli").unwrap(),
+                None
+            );
             assert_eq!(s.last_url("cli").unwrap(), None);
             assert_eq!(
-                s.token("https://other.example", "cli").unwrap().as_deref(),
+                s.token("https://other.example", SEED, "cli")
+                    .unwrap()
+                    .as_deref(),
                 Some("other")
             );
             assert_eq!(
-                s.token("https://staging.example", "other-app")
+                s.token("https://staging.example", SEED, "other-app")
                     .unwrap()
                     .as_deref(),
                 Some("other-app")
             );
         }
         assert!(newer
-            .token("https://staging.example", "cli")
+            .token("https://staging.example", SEED, "cli")
             .unwrap()
             .is_some());
         assert!(newer.last_url("cli").unwrap().is_some());
@@ -2343,11 +2634,11 @@ mod tests {
         let store_dir = dir.path().join("tokens");
         let store = TokenStore::new(&store_dir);
         store
-            .set_last_url("test-app", "ws://stored.example:9000/", true)
+            .set_last_url("test-app", "ws://stored.example:9000/", true, None)
             .unwrap();
         // Another app's choice is not this app's.
         store
-            .set_last_url("other-app", "http://other.example:1", true)
+            .set_last_url("other-app", "http://other.example:1", true, None)
             .unwrap();
 
         let mut o = opts();
@@ -2382,7 +2673,7 @@ mod tests {
 
     /// What a run that found `url` by discovery (not chosen) leaves behind.
     fn remember_discovered(store: &TokenStore, url: &str) {
-        store.set_last_url("test-app", url, false).unwrap();
+        store.set_last_url("test-app", url, false, None).unwrap();
     }
 
     /// Q2: an automatically remembered local URL must not pin discovery.
@@ -2409,12 +2700,14 @@ mod tests {
         let mut s = session(&store_dir, io, o);
         s.connect(&mut NoPrompts).await.unwrap();
         assert_eq!(s.url(), Some("http://127.0.0.1:14555"));
-        // Remembered as discovered again, for this app only.
+        // Remembered as discovered again, for this app only, with the seed
+        // the executor reported.
         assert_eq!(
             TokenStore::new(&store_dir).last_url("test-app").unwrap(),
             Some(RememberedUrl {
                 url: "http://127.0.0.1:14555".to_string(),
-                pinned: false
+                pinned: false,
+                seed_hash: Some(SEED.to_string()),
             })
         );
 
@@ -2429,7 +2722,8 @@ mod tests {
             TokenStore::new(&store_dir).last_url("test-app").unwrap(),
             Some(RememberedUrl {
                 url: URL.to_string(),
-                pinned: true
+                pinned: true,
+                seed_hash: Some(SEED.to_string()),
             })
         );
     }
@@ -2441,7 +2735,7 @@ mod tests {
         for url in ["http://192.168.1.20:12000", "ws://executor.example.com/"] {
             let dir = tempfile::tempdir().unwrap();
             TokenStore::new(dir.path())
-                .set_token(&normalize_base_url(url), "test-app", "jwt-stored")
+                .set_token(&normalize_base_url(url), SEED, "test-app", "jwt-stored")
                 .unwrap();
             let mut o = opts();
             o.url = Some(url.to_string());
@@ -2541,7 +2835,7 @@ mod tests {
     async fn a_stored_token_authenticates_without_prompts() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-stored")
+            .set_token(URL, SEED, "test-app", "jwt-stored")
             .unwrap();
         let io = FakeIo::new(|_token, method, _| match method {
             "agent.status" => Ok(authed_status()),
@@ -2550,9 +2844,14 @@ mod tests {
         let mut s = session(dir.path(), io, opts());
         let state = s.connect(&mut NoPrompts).await.unwrap();
         assert_eq!(state, AuthState::Authenticated);
+        // The anonymous socket reports the network's seed first; the stored
+        // token is tried under it.
         assert_eq!(
             s.io.opened(),
-            vec![(URL.to_string(), "jwt-stored".to_string())]
+            vec![
+                (URL.to_string(), "".to_string()),
+                (URL.to_string(), "jwt-stored".to_string()),
+            ]
         );
     }
 
@@ -2560,7 +2859,7 @@ mod tests {
     async fn a_refused_stored_token_falls_back_to_the_handshake() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "dead-jwt")
+            .set_token(URL, SEED, "test-app", "dead-jwt")
             .unwrap();
         let io = FakeIo::new(single_user_handler("jwt-fresh"));
         let mut s = session(dir.path(), io, opts());
@@ -2574,25 +2873,317 @@ mod tests {
         // The stored token is gone; the minted one is stored in its place.
         let store = TokenStore::new(dir.path());
         assert_eq!(
-            store.token(URL, "test-app").unwrap().as_deref(),
+            store.token(URL, SEED, "test-app").unwrap().as_deref(),
             Some("jwt-fresh")
         );
         assert_eq!(
             s.io.opened(),
             vec![
-                (URL.to_string(), "dead-jwt".to_string()),
                 (URL.to_string(), "".to_string()),
+                (URL.to_string(), "dead-jwt".to_string()),
                 (URL.to_string(), "jwt-fresh".to_string()),
             ]
         );
         assert_eq!(prompts.asked, vec!["capability_code:req-1".to_string()]);
     }
 
+    /// No credential goes out before the network is known: even with a
+    /// remembered seed, the anonymous socket reads `runtime.info` first, and
+    /// only then is the token stored under that seed sent.
+    #[tokio::test]
+    async fn no_token_is_sent_before_the_network_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        store
+            .set_token(URL, SEED, "test-app", "jwt-stored")
+            .unwrap();
+        store
+            .set_last_url("test-app", URL, true, Some(SEED))
+            .unwrap();
+        let io = FakeIo::new(|token, method, _| match (token, method) {
+            ("jwt-stored", "agent.status") => Ok(authed_status()),
+            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, opts());
+        assert_eq!(
+            s.connect(&mut NoPrompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        // The anonymous socket first (it reads the seed), then the token's.
+        assert_eq!(
+            s.io.opened(),
+            vec![
+                (URL.to_string(), "".to_string()),
+                (URL.to_string(), "jwt-stored".to_string()),
+            ]
+        );
+    }
+
+    /// The URL may have moved to another network since the token was stored:
+    /// the anonymous socket reads the seed that is there now, so the token
+    /// stored under the old seed is never sent to this executor.
+    #[tokio::test]
+    async fn a_token_of_another_network_is_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        store
+            .set_token(URL, "sha256:net-a", "test-app", "jwt-a")
+            .unwrap();
+        store
+            .set_last_url("test-app", URL, true, Some("sha256:net-a"))
+            .unwrap();
+        // The executor answers seed B (the fake's default `runtime.info`), and
+        // it authenticates anyone: the operator on the anonymous socket.
+        let io = FakeIo::new(|_, method, _| match method {
+            "agent.status" => Ok(authed_status()),
+            other => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, opts());
+        assert_eq!(
+            s.connect(&mut NoPrompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        assert_eq!(s.io.opened(), vec![(URL.to_string(), "".to_string())]);
+        assert_eq!(
+            store
+                .last_url("test-app")
+                .unwrap()
+                .and_then(|r| r.seed_hash)
+                .as_deref(),
+            Some(SEED)
+        );
+    }
+
+    /// A session that never learnt its network's seed has no token key to
+    /// name: disconnect must not drop another network's token stored at the
+    /// same URL.
+    #[tokio::test]
+    async fn disconnect_without_a_known_seed_removes_no_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        store
+            .set_token(URL, "sha256:net-a", "test-app", "jwt-a")
+            .unwrap();
+        // The remembered URL records no seed — the session's own
+        // `runtime.info` answers without a network descriptor, so the seed
+        // stays unknown while the operator session authenticates.
+        let io = FakeIo::new(|_, method, _| match method {
+            "runtime.info" => Ok(json!({
+                "ad4mExecutorVersion": "test",
+                "isInitialized": false,
+                "isUnlocked": false,
+            })),
+            "agent.status" => Ok(authed_status()),
+            other => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, opts());
+        assert_eq!(
+            s.connect(&mut NoPrompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        s.disconnect().await.unwrap();
+        assert_eq!(
+            store
+                .token(URL, "sha256:net-a", "test-app")
+                .unwrap()
+                .as_deref(),
+            Some("jwt-a"),
+            "the unknown-seed session dropped another network's token"
+        );
+    }
+
+    /// The remembered URL carries the seed the adopted socket reported, not the anonymous probe's.
+    #[tokio::test]
+    async fn the_remembered_seed_is_the_adopted_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        store.set_token(URL, SEED, "test-app", "jwt-a").unwrap();
+        let io = FakeIo::new(|token, method, _| match (token, method) {
+            ("jwt-a", "runtime.info") => {
+                let mut info = runtime_info();
+                info["network"]["seedHash"] = json!("sha256:moved");
+                Ok(info)
+            }
+            (_, "runtime.info") => Ok(runtime_info()),
+            ("jwt-a", "agent.status") => Ok(authed_status()),
+            (_, "agent.status") => Err(rpc_err(403, "missing capability for method")),
+            (_, "agent.isLocked") => Ok(Value::Bool(false)),
+            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, opts());
+        assert_eq!(
+            s.connect(&mut NoPrompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        assert_eq!(
+            store
+                .last_url("test-app")
+                .unwrap()
+                .and_then(|r| r.seed_hash)
+                .as_deref(),
+            Some("sha256:moved")
+        );
+    }
+
+    /// An executor that will not report its network leaves a minted token
+    /// unsaved, and the session says so.
+    #[tokio::test]
+    async fn a_minted_token_without_a_known_seed_is_reported_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = single_user_handler("jwt-fresh");
+        let io = FakeIo::new(move |token, method, params| match method {
+            "runtime.info" => Ok(json!({
+                "ad4mExecutorVersion": "test",
+                "isInitialized": false,
+                "isUnlocked": false,
+            })),
+            _ => base(token, method, params),
+        });
+        let mut s = session(dir.path(), io, opts());
+        let mut prompts = ScriptedPrompts {
+            cap_codes: ["123456".into()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.connect(&mut prompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        assert!(s.credential_unsaved());
+    }
+
+    /// A token minted on another network is never presented to this one: the
+    /// executor's `runtime.info` names the seed the store keys on, and only
+    /// that seed's tokens are tried.
+    #[tokio::test]
+    async fn a_stored_token_of_another_network_is_not_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        TokenStore::new(dir.path())
+            .set_token(URL, "sha256:other-network", "test-app", "jwt-other")
+            .unwrap();
+        let io = FakeIo::new(single_user_handler("jwt-fresh"));
+        let mut s = session(dir.path(), io, opts());
+        let mut prompts = ScriptedPrompts {
+            cap_codes: ["123456".into()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.connect(&mut prompts).await.unwrap(),
+            AuthState::Authenticated
+        );
+        // jwt-other was never offered; the handshake ran and its token is
+        // stored under this network's seed.
+        assert_eq!(
+            s.io.opened(),
+            vec![
+                (URL.to_string(), "".to_string()),
+                (URL.to_string(), "jwt-fresh".to_string()),
+            ]
+        );
+        let store = TokenStore::new(dir.path());
+        assert_eq!(
+            store
+                .token(URL, "sha256:other-network", "test-app")
+                .unwrap()
+                .as_deref(),
+            Some("jwt-other")
+        );
+        assert_eq!(
+            store.token(URL, SEED, "test-app").unwrap().as_deref(),
+            Some("jwt-fresh")
+        );
+    }
+
+    /// Each network's token is its own: a write under one seed is not read
+    /// under another, overwriting one leaves the other, and removal under
+    /// one seed leaves the other's.
+    #[test]
+    fn a_token_of_another_network_is_not_this_networks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::new(dir.path());
+        store
+            .set_token("http://node:1", "sha256:a", "cli", "tok-a")
+            .unwrap();
+        store
+            .set_token("http://node:1", "sha256:b", "cli", "tok-b")
+            .unwrap();
+        assert_eq!(
+            store
+                .token("http://node:1", "sha256:a", "cli")
+                .unwrap()
+                .as_deref(),
+            Some("tok-a")
+        );
+        assert_eq!(
+            store
+                .token("http://node:1", "sha256:b", "cli")
+                .unwrap()
+                .as_deref(),
+            Some("tok-b")
+        );
+        assert_eq!(
+            store.stored_seeds("http://node:1", "cli").unwrap(),
+            vec!["sha256:a".to_string(), "sha256:b".to_string()]
+        );
+        store
+            .set_token("http://node:1", "sha256:a", "cli", "tok-a2")
+            .unwrap();
+        assert_eq!(
+            store
+                .token("http://node:1", "sha256:b", "cli")
+                .unwrap()
+                .as_deref(),
+            Some("tok-b")
+        );
+        store
+            .remove_token("http://node:1", Some("sha256:a"), "cli")
+            .unwrap();
+        assert_eq!(
+            store.token("http://node:1", "sha256:a", "cli").unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .token("http://node:1", "sha256:b", "cli")
+                .unwrap()
+                .as_deref(),
+            Some("tok-b")
+        );
+    }
+
+    /// A `url|app` key a pre-seed client wrote belongs to no network: no seed
+    /// reads it, `stored_seeds` names none, and the key is never moved to a
+    /// seeded spelling.
+    #[test]
+    fn a_seed_less_token_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let body =
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://node:1|cli": "tok-legacy" } } } }"#;
+        write_store(dir.path(), body);
+        let store = TokenStore::with_version(dir.path(), "0.13.1");
+        assert_eq!(
+            store.token("http://node:1", "sha256:a", "cli").unwrap(),
+            None
+        );
+        assert_eq!(
+            store.token("http://node:1", "sha256:b", "cli").unwrap(),
+            None
+        );
+        assert!(store
+            .stored_seeds("http://node:1", "cli")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(SESSIONS_FILE)).unwrap(),
+            body,
+            "the seed-less key was moved"
+        );
+    }
+
     #[tokio::test]
     async fn a_403_naming_a_dead_token_also_falls_back() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "expired-jwt")
+            .set_token(URL, SEED, "test-app", "expired-jwt")
             .unwrap();
         let io = FakeIo::new(|token, method, _| match (token, method) {
             ("expired-jwt", "agent.status") => {
@@ -2619,7 +3210,7 @@ mod tests {
         );
         assert_eq!(
             TokenStore::new(dir.path())
-                .token(URL, "test-app")
+                .token(URL, SEED, "test-app")
                 .unwrap()
                 .as_deref(),
             Some("jwt-2")
@@ -2686,7 +3277,7 @@ mod tests {
         );
         assert_eq!(
             TokenStore::new(dir.path())
-                .token(URL, "test-app")
+                .token(URL, SEED, "test-app")
                 .unwrap()
                 .as_deref(),
             Some("jwt-ada")
@@ -2712,7 +3303,9 @@ mod tests {
         assert!(err.to_string().contains("email"), "{err}");
         assert!(prompts.asked.is_empty(), "asked {:?}", prompts.asked);
         assert_eq!(
-            TokenStore::new(dir.path()).token(URL, "test-app").unwrap(),
+            TokenStore::new(dir.path())
+                .token(URL, SEED, "test-app")
+                .unwrap(),
             None
         );
     }
@@ -2933,7 +3526,7 @@ mod tests {
         );
         assert_eq!(
             TokenStore::new(dir.path())
-                .token(URL, "test-app")
+                .token(URL, SEED, "test-app")
                 .unwrap()
                 .as_deref(),
             Some("jwt-mu")
@@ -3048,7 +3641,7 @@ mod tests {
     async fn a_mid_session_refusal_drops_the_token() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-stored")
+            .set_token(URL, SEED, "test-app", "jwt-stored")
             .unwrap();
         let io = FakeIo::new(|_token, method, _| match method {
             "agent.status" => Ok(authed_status()),
@@ -3065,7 +3658,9 @@ mod tests {
         watcher.changed().await.unwrap();
         assert_eq!(s.state(), AuthState::Unauthenticated);
         assert_eq!(
-            TokenStore::new(dir.path()).token(URL, "test-app").unwrap(),
+            TokenStore::new(dir.path())
+                .token(URL, SEED, "test-app")
+                .unwrap(),
             None
         );
     }
@@ -3077,7 +3672,7 @@ mod tests {
     async fn the_auth_state_is_retained_without_a_watcher() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-stored")
+            .set_token(URL, SEED, "test-app", "jwt-stored")
             .unwrap();
         let io = FakeIo::new(|_token, method, _| match method {
             "agent.status" => Ok(authed_status()),
@@ -3102,7 +3697,7 @@ mod tests {
     async fn a_refusal_during_adoption_does_not_end_authenticated() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-stored")
+            .set_token(URL, SEED, "test-app", "jwt-stored")
             .unwrap();
         let mut io = FakeIo::new(|_token, method, _| match method {
             "agent.status" => Ok(authed_status()),
@@ -3114,7 +3709,9 @@ mod tests {
         assert_ne!(state, AuthState::Authenticated, "connect returned success");
         assert_eq!(s.state(), AuthState::Unauthenticated);
         assert_eq!(
-            TokenStore::new(dir.path()).token(URL, "test-app").unwrap(),
+            TokenStore::new(dir.path())
+                .token(URL, SEED, "test-app")
+                .unwrap(),
             None
         );
     }
@@ -3129,7 +3726,7 @@ mod tests {
     async fn a_stale_socket_refusal_keeps_the_newer_token_and_state() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-old")
+            .set_token(URL, SEED, "test-app", "jwt-old")
             .unwrap();
         let io = FakeIo::new(|_token, method, _| match method {
             "agent.status" => Ok(authed_status()),
@@ -3144,7 +3741,7 @@ mod tests {
 
         // A newer token arrives (a re-sign-in); the session reconnects on it.
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-new")
+            .set_token(URL, SEED, "test-app", "jwt-new")
             .unwrap();
         assert_eq!(
             s.connect(&mut NoPrompts).await.unwrap(),
@@ -3157,7 +3754,7 @@ mod tests {
         assert_eq!(s.state(), AuthState::Authenticated, "stale state published");
         assert_eq!(
             TokenStore::new(dir.path())
-                .token(URL, "test-app")
+                .token(URL, SEED, "test-app")
                 .unwrap()
                 .as_deref(),
             Some("jwt-new"),
@@ -3167,13 +3764,13 @@ mod tests {
         // (2) Another session of the app stores a newer token; the current
         // socket (opened with jwt-new) is refused: the newer one stays.
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-newer")
+            .set_token(URL, SEED, "test-app", "jwt-newer")
             .unwrap();
         s.io.last_rpc().fail_auth("Unauthorized access");
         assert_eq!(s.state(), AuthState::Unauthenticated);
         assert_eq!(
             TokenStore::new(dir.path())
-                .token(URL, "test-app")
+                .token(URL, SEED, "test-app")
                 .unwrap()
                 .as_deref(),
             Some("jwt-newer"),
@@ -3218,7 +3815,7 @@ mod tests {
     async fn a_store_error_on_disconnect_still_publishes_unauthenticated() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "jwt-stored")
+            .set_token(URL, SEED, "test-app", "jwt-stored")
             .unwrap();
         let io = FakeIo::new(|_token, method, _| match method {
             "agent.status" => Ok(authed_status()),
@@ -3242,30 +3839,39 @@ mod tests {
     fn token_store_keeps_tokens_per_url_and_app_with_0600() {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
-        store.set_token("http://a:1", "app1", "tok-a1").unwrap();
-        store.set_token("http://a:1", "app2", "tok-a2").unwrap();
-        store.set_token("http://b:2", "app1", "tok-b1").unwrap();
-        store.set_last_url("app1", "http://b:2", true).unwrap();
+        store
+            .set_token("http://a:1", SEED, "app1", "tok-a1")
+            .unwrap();
+        store
+            .set_token("http://a:1", SEED, "app2", "tok-a2")
+            .unwrap();
+        store
+            .set_token("http://b:2", SEED, "app1", "tok-b1")
+            .unwrap();
+        store
+            .set_last_url("app1", "http://b:2", true, None)
+            .unwrap();
 
         // A second store on the same dir reads the same tokens.
         let store2 = TokenStore::new(dir.path());
         assert_eq!(
-            store2.token("http://a:1", "app1").unwrap().as_deref(),
+            store2.token("http://a:1", SEED, "app1").unwrap().as_deref(),
             Some("tok-a1")
         );
         assert_eq!(
-            store2.token("http://a:1", "app2").unwrap().as_deref(),
+            store2.token("http://a:1", SEED, "app2").unwrap().as_deref(),
             Some("tok-a2")
         );
         assert_eq!(
-            store2.token("http://b:2", "app1").unwrap().as_deref(),
+            store2.token("http://b:2", SEED, "app1").unwrap().as_deref(),
             Some("tok-b1")
         );
         assert_eq!(
             store2.last_url("app1").unwrap(),
             Some(RememberedUrl {
                 url: "http://b:2".to_string(),
-                pinned: true
+                pinned: true,
+                seed_hash: None,
             })
         );
         assert_eq!(store2.last_url("app2").unwrap(), None);
@@ -3280,10 +3886,10 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "token file mode {mode:o}");
         }
 
-        store2.remove_token("http://a:1", "app1").unwrap();
-        assert_eq!(store2.token("http://a:1", "app1").unwrap(), None);
+        store2.remove_token("http://a:1", None, "app1").unwrap();
+        assert_eq!(store2.token("http://a:1", SEED, "app1").unwrap(), None);
         assert_eq!(
-            store2.token("http://a:1", "app2").unwrap().as_deref(),
+            store2.token("http://a:1", SEED, "app2").unwrap().as_deref(),
             Some("tok-a2")
         );
     }
@@ -3301,6 +3907,7 @@ mod tests {
                 store
                     .set_token(
                         &format!("http://{who}:{i}"),
+                        SEED,
                         "app",
                         &format!("tok-{who}-{i}"),
                     )
@@ -3337,7 +3944,7 @@ mod tests {
         let mut lost = Vec::new();
         for who in ["a", "b"] {
             for i in 0..N {
-                let key = format!("http://{who}:{i}|app");
+                let key = format!("http://{who}:{i}|{SEED}|app");
                 if tokens.get(&key).and_then(Value::as_str) != Some(&format!("tok-{who}-{i}")) {
                     lost.push(key);
                 }
@@ -3361,7 +3968,7 @@ mod tests {
         std::fs::write(&path, "{\"tokens\": {\"http://a:1|app\": \"tok").unwrap();
         let store = TokenStore::new(dir.path());
         assert!(
-            store.set_token("http://b:2", "app", "tok-b").is_err(),
+            store.set_token("http://b:2", SEED, "app", "tok-b").is_err(),
             "a write over a corrupt store succeeded"
         );
         assert_eq!(
@@ -3385,7 +3992,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = TokenStore::new(&dir);
-        store.set_token("http://a:1", "app", "tok").unwrap();
+        store.set_token("http://a:1", SEED, "app", "tok").unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "directory mode {mode:o}");
         let mode = std::fs::metadata(store.path())
@@ -3460,11 +4067,11 @@ mod tests {
             r#"{
                 "versions": {
                     "0.13.0": {
-                        "tokens": { "http://node:1|cli": "same-executor" },
+                        "tokens": { "http://node:1|sha256:test-seed|cli": "same-executor" },
                         "urls": { "cli": { "url": "http://node:1", "pinned": true } }
                     },
                     "0.13.1-staging.5": {
-                        "tokens": { "http://other:1|cli": "other-executor" },
+                        "tokens": { "http://other:1|sha256:test-seed|cli": "other-executor" },
                         "urls": { "cli": { "url": "http://other:1", "pinned": false } }
                     }
                 }
@@ -3472,23 +4079,30 @@ mod tests {
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap().as_deref(),
+            store
+                .token("http://node:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("same-executor")
         );
         assert_eq!(
             store.last_url("cli").unwrap(),
             Some(RememberedUrl {
                 url: "http://node:1".to_string(),
-                pinned: true
+                pinned: true,
+                seed_hash: None,
             })
         );
         // Logout clears this version. The old copy is already gone, so the
         // next read does not log the user back in.
-        store.remove_token("http://node:1", "cli").unwrap();
-        assert_eq!(store.token("http://node:1", "cli").unwrap(), None);
+        store.remove_token("http://node:1", None, "cli").unwrap();
+        assert_eq!(store.token("http://node:1", SEED, "cli").unwrap(), None);
         let staging = TokenStore::with_version(dir.path(), "0.13.1-staging.5");
         assert_eq!(
-            staging.token("http://other:1", "cli").unwrap().as_deref(),
+            staging
+                .token("http://other:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("other-executor")
         );
     }
@@ -3501,18 +4115,21 @@ mod tests {
             r#"{
                 "versions": {
                     "0.13.1-staging.4": {
-                        "tokens": { "ws://node:1|cli": "from-ws" }
+                        "tokens": { "ws://node:1|sha256:test-seed|cli": "from-ws" }
                     }
                 }
             }"#,
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1-staging.5");
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap().as_deref(),
+            store
+                .token("http://node:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("from-ws")
         );
         let old = TokenStore::with_version(dir.path(), "0.13.1-staging.4");
-        assert_eq!(old.token("ws://node:1", "cli").unwrap(), None);
+        assert_eq!(old.token("ws://node:1", SEED, "cli").unwrap(), None);
     }
 
     #[test]
@@ -3522,20 +4139,23 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.13.1-staging.10": { "tokens": { "http://node:1|cli": "prerelease" } },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "release" } }
+                    "0.13.1-staging.10": { "tokens": { "http://node:1|sha256:test-seed|cli": "prerelease" } },
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "release" } }
                 }
             }"#,
         );
         // 0.13.2 adopts the release, not the older prerelease of that release.
         let store = TokenStore::with_version(dir.path(), "0.13.2");
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap().as_deref(),
+            store
+                .token("http://node:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("release")
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.13.1-staging.10")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap(),
             None
         );
@@ -3548,44 +4168,47 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.12.9": { "tokens": { "http://node:1|cli": "older-minor" } },
-                    "0.13.0": { "tokens": { "http://node:1|cli": "same-line" } },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "current" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "newer" } },
-                    "1.13.0": { "tokens": { "http://node:1|cli": "other-major" } },
-                    "some-app": { "tokens": { "http://node:1|cli": "not-a-version" } }
+                    "0.12.9": { "tokens": { "http://node:1|sha256:test-seed|cli": "older-minor" } },
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "same-line" } },
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "current" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer" } },
+                    "1.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "other-major" } },
+                    "some-app": { "tokens": { "http://node:1|sha256:test-seed|cli": "not-a-version" } }
                 }
             }"#,
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap().as_deref(),
+            store
+                .token("http://node:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("current")
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.13.0")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("same-line")
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.12.9")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("older-minor")
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.13.2")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("newer")
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "some-app")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("not-a-version")
@@ -3599,33 +4222,36 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.12.9": { "tokens": { "http://node:1|cli": "older-minor" } },
-                    "0.13.0": { "tokens": { "http://node:1|cli": "same-line" } },
-                    "0.13.3": { "tokens": { "http://node:1|cli": "newer" } }
+                    "0.12.9": { "tokens": { "http://node:1|sha256:test-seed|cli": "older-minor" } },
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "same-line" } },
+                    "0.13.3": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer" } }
                 }
             }"#,
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap().as_deref(),
+            store
+                .token("http://node:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("same-line")
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.13.0")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap(),
             None
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.12.9")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("older-minor")
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.13.3")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("newer")
@@ -3637,14 +4263,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_store(
             dir.path(),
-            r#"{ "versions": { "0.13.0": { "tokens": { "http://node:1|cli": "" } } } }"#,
+            r#"{ "versions": { "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "" } } } }"#,
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1");
-        assert_eq!(store.token("http://node:1", "cli").unwrap(), None);
+        assert_eq!(store.token("http://node:1", SEED, "cli").unwrap(), None);
     }
 
+    /// A pre-version `tokens.json` is imported once: its remembered URLs fold
+    /// into this version, its `url|app` tokens belong to no network and are
+    /// ignored — none is folded, claimed or read — and the file itself is
+    /// never rewritten.
     #[test]
-    fn a_pre_version_file_is_read_as_this_version() {
+    fn a_pre_version_file_folds_its_urls_and_ignores_its_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = r#"{
             "tokens": { "http://a:1|app": "tok-a", "http://b:2|app": "tok-b" },
@@ -3653,14 +4283,8 @@ mod tests {
         let legacy_path = dir.path().join(LEGACY_STORE_FILE);
         std::fs::write(&legacy_path, legacy).unwrap();
         let store = TokenStore::with_version(dir.path(), "0.13.1");
-        assert_eq!(
-            store.token("http://a:1", "app").unwrap().as_deref(),
-            Some("tok-a")
-        );
-        assert_eq!(
-            store.token("http://b:2", "app").unwrap().as_deref(),
-            Some("tok-b")
-        );
+        assert_eq!(store.token("http://a:1", SEED, "app").unwrap(), None);
+        assert_eq!(store.token("http://b:2", SEED, "app").unwrap(), None);
         assert_eq!(
             std::fs::read_to_string(&legacy_path).unwrap(),
             legacy,
@@ -3673,26 +4297,35 @@ mod tests {
             raw.get("tokens").is_none(),
             "legacy tokens were written into sessions.json: {raw}"
         );
-        assert_eq!(
-            raw["versions"]["0.13.1"]["tokens"]["http://b:2|app"],
-            "tok-b"
+        assert!(
+            raw["versions"]["0.13.1"]["tokens"]
+                .as_object()
+                .map_or(true, |tokens| tokens.is_empty()),
+            "a seed-less token was folded into this version: {raw}"
         );
         assert_eq!(
             store.last_url("app").unwrap(),
             Some(RememberedUrl {
                 url: "http://b:2".to_string(),
-                pinned: true
+                pinned: true,
+                seed_hash: None,
             })
         );
-        // An old client that rewrites tokens.json must not drop the imported session.
+        // An old client that rewrites tokens.json cannot resurrect a session:
+        // the imported file — and any later one — is never read for tokens.
         std::fs::write(
             &legacy_path,
             r#"{ "tokens": { "http://b:2|app": "clobbered" } }"#,
         )
         .unwrap();
+        assert_eq!(store.token("http://b:2", SEED, "app").unwrap(), None);
         assert_eq!(
-            store.token("http://b:2", "app").unwrap().as_deref(),
-            Some("tok-b")
+            store.last_url("app").unwrap(),
+            Some(RememberedUrl {
+                url: "http://b:2".to_string(),
+                pinned: true,
+                seed_hash: None,
+            })
         );
     }
 
@@ -3701,12 +4334,12 @@ mod tests {
     #[test]
     fn a_versioned_legacy_file_is_imported_once() {
         let dir = tempfile::tempdir().unwrap();
-        let body = r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "kept" } } } }"#;
+        let body = r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|sha256:test-seed|app": "kept" } } } }"#;
         let legacy_path = dir.path().join(LEGACY_STORE_FILE);
         std::fs::write(&legacy_path, body).unwrap();
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
-            store.token("http://a:1", "app").unwrap().as_deref(),
+            store.token("http://a:1", SEED, "app").unwrap().as_deref(),
             Some("kept")
         );
         assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), body);
@@ -3715,11 +4348,11 @@ mod tests {
             .contains("kept"));
         std::fs::write(
             &legacy_path,
-            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "gone" } } } }"#,
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|sha256:test-seed|app": "gone" } } } }"#,
         )
         .unwrap();
         assert_eq!(
-            store.token("http://a:1", "app").unwrap().as_deref(),
+            store.token("http://a:1", SEED, "app").unwrap().as_deref(),
             Some("kept")
         );
     }
@@ -3730,7 +4363,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_store(
             dir.path(),
-            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|app": "current" } } } }"#,
+            r#"{ "versions": { "0.13.1": { "tokens": { "http://a:1|sha256:test-seed|app": "current" } } } }"#,
         );
         std::fs::write(
             dir.path().join(LEGACY_STORE_FILE),
@@ -3739,7 +4372,7 @@ mod tests {
         .unwrap();
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
-            store.token("http://a:1", "app").unwrap().as_deref(),
+            store.token("http://a:1", SEED, "app").unwrap().as_deref(),
             Some("current")
         );
     }
@@ -3803,7 +4436,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         store
-            .set_token("https://alice:password@NODE.example:443/?x=1", "cli", "jwt")
+            .set_token(
+                "https://alice:password@NODE.example:443/?x=1",
+                SEED,
+                "cli",
+                "jwt",
+            )
             .unwrap();
         let raw = std::fs::read_to_string(store.path()).unwrap();
         assert!(!raw.contains("password"), "{raw}");
@@ -3811,14 +4449,14 @@ mod tests {
         assert!(!raw.contains("x=1"), "{raw}");
         assert_eq!(
             store
-                .token("https://node.example", "cli")
+                .token("https://node.example", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("jwt")
         );
         assert_eq!(
             store
-                .token("HTTPS://NODE.example:443", "cli")
+                .token("HTTPS://NODE.example:443", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("jwt")
@@ -4036,7 +4674,9 @@ mod tests {
         let err = s.connect(&mut prompts).await.unwrap_err();
         assert!(err.to_string().contains("database is down"), "{err}");
         assert_eq!(
-            TokenStore::new(dir.path()).token(URL, "test-app").unwrap(),
+            TokenStore::new(dir.path())
+                .token(URL, SEED, "test-app")
+                .unwrap(),
             None
         );
     }
@@ -4061,14 +4701,17 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.13.0.1": { "tokens": { "http://node:1|cli": "malformed" } },
-                    "0.13.0": { "tokens": { "http://node:1|cli": "real-older" } }
+                    "0.13.0.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "malformed" } },
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "real-older" } }
                 }
             }"#,
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap().as_deref(),
+            store
+                .token("http://node:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("real-older"),
             "0.13.0.1 must not beat the real older prefix"
         );
@@ -4093,24 +4736,24 @@ mod tests {
             dir.path(),
             r#"{
                 "versions": {
-                    "0.13.0": { "tokens": { "http://node:1|cli": "old-session" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "newer-session" } }
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "old-session" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer-session" } }
                 }
             }"#,
         );
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         store
-            .set_token("http://node:1", "cli", "admin-jwt")
+            .set_token("http://node:1", SEED, "cli", "admin-jwt")
             .unwrap();
-        store.remove_token("http://node:1", "cli").unwrap();
+        store.remove_token("http://node:1", None, "cli").unwrap();
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap(),
+            store.token("http://node:1", SEED, "cli").unwrap(),
             None,
             "sign-out adopted the older session"
         );
         assert_eq!(
             TokenStore::with_version(dir.path(), "0.13.2")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("newer-session")
@@ -4121,13 +4764,13 @@ mod tests {
             kept.path(),
             r#"{
                 "versions": {
-                    "0.13.0": { "tokens": { "http://node:1|cli": "old-session" } }
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "old-session" } }
                 }
             }"#,
         );
         assert_eq!(
             TokenStore::with_version(kept.path(), "0.13.1")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("old-session"),
@@ -4147,12 +4790,12 @@ mod tests {
                 "versions": {
                     "0.13.0": {
                         "tokens": {
-                            "http://node:1|cli": "old-refused",
-                            "http://other:1|cli": "other"
+                            "http://node:1|sha256:test-seed|cli": "old-refused",
+                            "http://other:1|sha256:test-seed|cli": "other"
                         }
                     },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "fresh" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "newer" } }
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "fresh" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "newer" } }
                 }
             }"#,
         );
@@ -4161,7 +4804,10 @@ mod tests {
             .remove_token_if("http://node:1", "cli", "old-refused")
             .unwrap());
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap().as_deref(),
+            store
+                .token("http://node:1", SEED, "cli")
+                .unwrap()
+                .as_deref(),
             Some("fresh")
         );
         let raw = std::fs::read_to_string(store.path()).unwrap();
@@ -4175,9 +4821,9 @@ mod tests {
             adopted.path(),
             r#"{
                 "versions": {
-                    "0.13.0": { "tokens": { "http://node:1|cli": "same" } },
-                    "0.13.1": { "tokens": { "http://node:1|cli": "same" } },
-                    "0.13.2": { "tokens": { "http://node:1|cli": "same" } }
+                    "0.13.0": { "tokens": { "http://node:1|sha256:test-seed|cli": "same" } },
+                    "0.13.1": { "tokens": { "http://node:1|sha256:test-seed|cli": "same" } },
+                    "0.13.2": { "tokens": { "http://node:1|sha256:test-seed|cli": "same" } }
                 }
             }"#,
         );
@@ -4186,13 +4832,13 @@ mod tests {
             .remove_token_if("http://node:1", "cli", "same")
             .unwrap());
         assert_eq!(
-            store.token("http://node:1", "cli").unwrap(),
+            store.token("http://node:1", SEED, "cli").unwrap(),
             None,
             "the refused value was adopted from an older copy"
         );
         assert_eq!(
             TokenStore::with_version(adopted.path(), "0.13.2")
-                .token("http://node:1", "cli")
+                .token("http://node:1", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("same"),
@@ -4207,55 +4853,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::with_version(dir.path(), "0.13.1");
         store
-            .set_token("http://127.0.0.1:80", "app", "http-default")
+            .set_token("http://127.0.0.1:80", SEED, "app", "http-default")
             .unwrap();
         store
-            .set_token("http://localhost", "app", "localhost-default")
+            .set_token("http://localhost", SEED, "app", "localhost-default")
             .unwrap();
         store
-            .set_token("https://[::1]:443", "app", "https-default")
+            .set_token("https://[::1]:443", SEED, "app", "https-default")
             .unwrap();
         store
-            .set_token("http://127.0.0.1:12000", "app", "custom")
+            .set_token("http://127.0.0.1:12000", SEED, "app", "custom")
             .unwrap();
         store
-            .set_token("https://remote.example", "app", "remote-https")
+            .set_token("https://remote.example", SEED, "app", "remote-https")
             .unwrap();
 
         store.remove_loopback_at_port(80, "app").unwrap();
-        assert_eq!(store.token("http://127.0.0.1", "app").unwrap(), None);
-        assert_eq!(store.token("http://localhost:80", "app").unwrap(), None);
+        assert_eq!(store.token("http://127.0.0.1", SEED, "app").unwrap(), None);
         assert_eq!(
-            store.token("https://[::1]", "app").unwrap().as_deref(),
+            store.token("http://localhost:80", SEED, "app").unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .token("https://[::1]", SEED, "app")
+                .unwrap()
+                .as_deref(),
             Some("https-default")
         );
         assert_eq!(
             store
-                .token("http://127.0.0.1:12000", "app")
+                .token("http://127.0.0.1:12000", SEED, "app")
                 .unwrap()
                 .as_deref(),
             Some("custom")
         );
         assert_eq!(
             store
-                .token("https://remote.example:443", "app")
+                .token("https://remote.example:443", SEED, "app")
                 .unwrap()
                 .as_deref(),
             Some("remote-https")
         );
 
         store.remove_loopback_at_port(443, "app").unwrap();
-        assert_eq!(store.token("https://[::1]", "app").unwrap(), None);
+        assert_eq!(store.token("https://[::1]", SEED, "app").unwrap(), None);
         assert_eq!(
             store
-                .token("https://remote.example", "app")
+                .token("https://remote.example", SEED, "app")
                 .unwrap()
                 .as_deref(),
             Some("remote-https")
         );
         assert_eq!(
             store
-                .token("http://127.0.0.1:12000", "app")
+                .token("http://127.0.0.1:12000", SEED, "app")
                 .unwrap()
                 .as_deref(),
             Some("custom")
@@ -4329,19 +4981,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = TokenStore::new(dir.path());
         let url = "http://example.com/team|blue";
-        store.set_token(url, "cli", "jwt-pipe").unwrap();
+        store.set_token(url, SEED, "cli", "jwt-pipe").unwrap();
         assert_eq!(
-            store.token(url, "cli").unwrap().as_deref(),
+            store.token(url, SEED, "cli").unwrap().as_deref(),
             Some("jwt-pipe")
         );
         store
-            .set_token("http://example.com/other", "cli", "other")
+            .set_token("http://example.com/other", SEED, "cli", "other")
             .unwrap();
-        store.remove_token(url, "cli").unwrap();
-        assert_eq!(store.token(url, "cli").unwrap(), None);
+        store.remove_token(url, None, "cli").unwrap();
+        assert_eq!(store.token(url, SEED, "cli").unwrap(), None);
         assert_eq!(
             store
-                .token("http://example.com/other", "cli")
+                .token("http://example.com/other", SEED, "cli")
                 .unwrap()
                 .as_deref(),
             Some("other")
@@ -4359,13 +5011,12 @@ mod tests {
             }"#,
         );
         let legacy_store = TokenStore::with_version(legacy.path(), "0.13.1");
-        assert_eq!(
-            legacy_store.token(url, "cli").unwrap().as_deref(),
-            Some("legacy-pipe"),
-            "a key written before escaping must still be found"
-        );
-        legacy_store.remove_token(url, "cli").unwrap();
-        assert_eq!(legacy_store.token(url, "cli").unwrap(), None);
+        // A key written before escaping is seed-less: no network reads it,
+        // but a removal that drops every seed still drops it.
+        assert_eq!(legacy_store.token(url, SEED, "cli").unwrap(), None);
+        legacy_store.remove_token(url, None, "cli").unwrap();
+        let raw = std::fs::read_to_string(legacy.path().join(SESSIONS_FILE)).unwrap();
+        assert!(!raw.contains("legacy-pipe"), "{raw}");
     }
 
     /// `--email` selects that account. A stored token for someone else is kept
@@ -4374,7 +5025,7 @@ mod tests {
     async fn a_requested_email_is_not_skipped_for_a_stored_token() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "ada-jwt")
+            .set_token(URL, SEED, "test-app", "ada-jwt")
             .unwrap();
         let io = FakeIo::new(|token, method, params| match (token, method) {
             ("ada-jwt", "agent.status") => Ok(authed_status()),
@@ -4419,7 +5070,7 @@ mod tests {
         );
         assert_eq!(
             TokenStore::new(dir.path())
-                .token(URL, "test-app")
+                .token(URL, SEED, "test-app")
                 .unwrap()
                 .as_deref(),
             Some("bob-jwt")
@@ -4430,7 +5081,7 @@ mod tests {
     async fn a_failed_email_login_keeps_the_stored_token() {
         let dir = tempfile::tempdir().unwrap();
         TokenStore::new(dir.path())
-            .set_token(URL, "test-app", "ada-jwt")
+            .set_token(URL, SEED, "test-app", "ada-jwt")
             .unwrap();
         let io = FakeIo::new(|token, method, _| match (token, method) {
             ("ada-jwt", "agent.status") => Ok(authed_status()),
@@ -4454,7 +5105,7 @@ mod tests {
         );
         assert_eq!(
             TokenStore::new(dir.path())
-                .token(URL, "test-app")
+                .token(URL, SEED, "test-app")
                 .unwrap()
                 .as_deref(),
             Some("ada-jwt")

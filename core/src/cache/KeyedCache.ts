@@ -112,6 +112,8 @@ export class KeyedCache<V> {
     #refused = false;
     /** Counts {@link markStale} calls (a reset or a refusal is one): a read that sees it change knows the cache was reset under it. */
     #marks = 0;
+    /** Counts {@link dropAll} calls: a stored read that sees it change knows its answer came from another network's keys. */
+    #dropped = 0;
 
     constructor(opts: KeyedCacheOptions<V>) {
         this.#opts = opts;
@@ -182,6 +184,33 @@ export class KeyedCache<V> {
     }
 
     /**
+     * The values held may be another network's (the seed `runtime.info` reported changed):
+     * every value, read in flight, error and miss is dropped — no view keeps an old value —
+     * a stored read still on its way is not served (its key space was the other network's),
+     * and every watched key reads again. Like {@link markStale}, dropping is at once while
+     * the telling and the reads wait for the caller to run `deferred`.
+     */
+    dropAll(deferred?: ((current: () => boolean) => void)[]): void {
+        this.#dropped++;
+        const keys = new Set([...this.#slots.keys(), ...this.#flights.keys(), ...this.#errors.keys(), ...this.#missing]);
+        const told: [string, Snapshot<V | null>][] = [];
+        for (const key of keys) {
+            this.#cancel(key);
+            this.#errors.delete(key);
+            this.#missing.delete(key);
+            this.#forget(key);
+            told.push([key, this.#snapshots.get(key) ?? (UNKNOWN as Snapshot<V | null>)]);
+        }
+        this.#storedUsed.clear();
+        const tell = (current: () => boolean) => {
+            for (const [key, seen] of told) this.#notify(key, seen);
+            for (const key of keys) if (current() && this.#listeners.get(key)?.size) this.#read(key, this.#loader(key)).catch(() => {});
+        };
+        if (deferred) deferred.push(tell);
+        else tell(() => true);
+    }
+
+    /**
      * The executor refused the client's token: every value is stale (shown, never served again
      * as current, whatever `staleOnReconnect` says), and the persistent tier is not read, so
      * the next read reaches the source and fails there.
@@ -244,6 +273,7 @@ export class KeyedCache<V> {
             return held.promise;
         }
         const flight = { valid: true, awaited } as Flight<V>;
+        const dropped = this.#dropped;
         const finish = (): boolean => {
             if (!flight.valid) return false;
             if (this.#flights.get(key) === flight) this.#flights.delete(key);
@@ -273,6 +303,8 @@ export class KeyedCache<V> {
                 }
                 // A refusal came while the stored value was on its way (it cancelled this flight): the read reaches the source.
                 if (loaded.stored && this.#refused) return this.#read(key, this.#loader(key), flight.awaited);
+                // A seed change did too, and the persistent tier may still hold the other network's value: only the source is read.
+                if (loaded.stored && dropped !== this.#dropped) return this.#read(key, () => this.#fromSource(key), flight.awaited);
                 return loaded.value;
             },
             (error) => {
@@ -428,12 +460,19 @@ export class KeyedCache<V> {
         });
     }
 
+    async #fromSource(key: string): Promise<Loaded<V>> {
+        const value = this.#opts.load ? await this.#opts.load(key) : (await this.#opts.loadMany([key]))[0] ?? null;
+        if (value instanceof Error) throw value;
+        return { value, stored: false };
+    }
+
     async #loadAlone(key: string, load: (key: string) => Promise<V | null>, wanted: Wanted): Promise<Loaded<V>> {
         return (await this.#stored(key)) ?? { value: wanted() ? await load(key) : null, stored: false };
     }
 
     async #loadBatch(keys: string[], wanted: Wanted[]): Promise<Map<string, Loaded<V | Error>>> {
         const loaded = new Map<string, Loaded<V | Error>>();
+        const dropped = this.#dropped;
         const stored = await Promise.all(keys.map(key => this.#stored(key)));
         const misses = keys.filter((key, i) => {
             if (stored[i]) loaded.set(key, stored[i]!);
@@ -446,6 +485,15 @@ export class KeyedCache<V> {
             const values = await this.#opts.loadMany(chunk);
             chunk.forEach((key, i) => loaded.set(key, { value: values[i] ?? null, stored: false }));
         }));
+        // A seed change while the misses were read: the stored hits are the other network's, read them from the source.
+        if (dropped !== this.#dropped) {
+            const old = keys.filter(key => loaded.get(key)?.stored);
+            for (let i = 0; i < old.length; i += size) {
+                const chunk = old.slice(i, i + size);
+                const values = await this.#opts.loadMany(chunk);
+                chunk.forEach((key, j) => loaded.set(key, { value: values[j] ?? null, stored: false }));
+            }
+        }
         return loaded;
     }
 
@@ -455,9 +503,10 @@ export class KeyedCache<V> {
             if (this.#storedUsed.has(key)) return null;
             this.#storedUsed.add(key);
         }
+        const dropped = this.#dropped;
         const entry = await this.#opts.persistent?.get(key);
-        // A refusal while the tier was read: what it returned is not served.
-        if (this.#refused) return null;
+        // A refusal or a seed change while the tier was read: what it returned is not served.
+        if (this.#refused || dropped !== this.#dropped) return null;
         // An entry without `value` was written in an older format: a miss.
         if (entry?.value == null || !(Date.now() - (entry.ts ?? 0) < (this.#opts.persistentMaxAgeMs?.() ?? Infinity))) return null;
         return { value: entry.value, stored: true, ts: entry.ts };

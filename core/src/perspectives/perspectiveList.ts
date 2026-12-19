@@ -42,7 +42,7 @@ export class PerspectiveProxies<P extends { updateHandle(handle: PerspectiveHand
     constructor(entry: Entry<PerspectiveHandle[]>, make: (handle: PerspectiveHandle) => P) {
         this.#entry = entry
         this.#make = make
-        entry.watch((handles) => this.#follow(handles))
+        entry.watch((handles) => this.#follow(handles), () => this.#drop())
     }
 
     getSnapshot(): Snapshot<P[]> {
@@ -84,6 +84,13 @@ export class PerspectiveProxies<P extends { updateHandle(handle: PerspectiveHand
         for (const { uuid } of this.#handles ?? []) if (!uuids.has(uuid)) this.#byUUID.delete(uuid)
         this.#handles = handles
         this.#list = proxies
+    }
+
+    /** The entry's list may have been another network's: the proxies derived from it go too. */
+    #drop(): void {
+        this.#handles = undefined
+        this.#list = undefined
+        this.#byUUID.clear()
     }
 }
 
