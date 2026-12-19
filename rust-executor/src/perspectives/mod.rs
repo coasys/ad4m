@@ -981,7 +981,10 @@ mod tests {
         let owner =
             crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).unwrap();
         let bob = crate::agent::signatures::TestSigner::generate();
-        Ad4mDb::with_global_instance(|db| db.add_user("bob-restore@test", &bob.did, "pw")).unwrap();
+        Ad4mDb::with_global_instance(|db| {
+            db.add_user(&bob.did, Some("bob-restore@test"), Some("pw"))
+        })
+        .unwrap();
         let mut perspective = get_perspective(&handle.uuid)
             .unwrap()
             .viewed_as(Some(&owner));

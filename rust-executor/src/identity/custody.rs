@@ -35,6 +35,19 @@ use super::types::DeviceKeys;
 /// What the channel answers a caller it does not admit.
 pub const NO_CUSTODY_CHANNEL: &str = "no-custody-channel";
 
+/// The host may keep only its owner's (main agent's) master key, never a tenant's.
+pub const MANAGED_USER_CUSTODY_ERROR: &str =
+    "no-custody-channel: a managed user's master key is never held in custody on a host";
+
+/// Defense in depth for identity services too: a custody request never targets a tenant,
+/// even when the host owner uses custody alongside multi-user mode.
+pub fn require_main_agent(agent: &AgentContext) -> Result<(), WsRpcError> {
+    if !agent.is_main_agent() {
+        return Err(WsRpcError::forbidden(MANAGED_USER_CUSTODY_ERROR));
+    }
+    Ok(())
+}
+
 /// What a method outside [`CUSTODY_METHODS`] answers the custody credential.
 pub const NOT_A_CUSTODY_CALL: &str = "not-a-custody-call";
 
@@ -75,6 +88,7 @@ pub const CUSTODY_METHODS: &[&str] = &[
 /// Dispatch's one check for a custody session (in place of the method's guard): the method is
 /// one of [`CUSTODY_METHODS`], and the session is on a loopback listener.
 pub fn admit_call(method: &str, session: &Session) -> Result<(), WsRpcError> {
+    require_main_agent(&session.acts_as())?;
     if !session.is_custody() {
         return Err(WsRpcError::forbidden(format!(
             "{NO_CUSTODY_CHANNEL}: the custody credential works only on a loopback listener"
@@ -93,6 +107,7 @@ pub fn admit_call(method: &str, session: &Session) -> Result<(), WsRpcError> {
 /// login are refused: only the credential the supervisor handed to the custody service alone
 /// opens the channel.
 pub fn admit(session: &Session, channel_on: bool) -> Result<(), WsRpcError> {
+    require_main_agent(&session.acts_as())?;
     if !channel_on {
         return Err(WsRpcError::forbidden(format!(
             "{NO_CUSTODY_CHANNEL}: this executor was not started with --custody-channel"
@@ -173,6 +188,24 @@ mod tests {
         let refused = admit_call("identity.inboxSealed", &remote).unwrap_err();
         assert_eq!(refused.code, 403);
         assert!(refused.message.starts_with(NO_CUSTODY_CHANNEL));
+    }
+
+    #[test]
+    fn no_custody_method_admits_a_managed_user() {
+        let tenant = Session::for_test(Principal::Agent(AgentContext::managed(
+            "did:key:tenant".to_string(),
+        )));
+        assert_eq!(
+            admit(&tenant, true).unwrap_err().message,
+            MANAGED_USER_CUSTODY_ERROR
+        );
+        for method in CUSTODY_METHODS {
+            assert_eq!(
+                admit_call(method, &tenant).unwrap_err().message,
+                MANAGED_USER_CUSTODY_ERROR
+            );
+        }
+        assert!(require_main_agent(&AgentContext::main_agent()).is_ok());
     }
 
     /// Every name in the allowlist is a dispatched method, so a renamed method cannot leave a

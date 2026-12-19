@@ -403,7 +403,8 @@ pub struct SetMultiUserRequest {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SetUserFreeAccessRequest {
-    pub email: String,
+    /// The managed agent's DID.
+    pub did: String,
     pub enabled: bool,
 }
 

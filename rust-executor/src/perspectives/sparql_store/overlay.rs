@@ -28,7 +28,7 @@
 //! The private store of one agent is the only private store an overlay is built from, so the
 //! privacy of a `Local` link does not depend on the query.
 
-use super::{current, type_index, LOCAL_LINKS_GRAPH, RECEIPTS_GRAPH, UNADMITTED_GRAPH};
+use super::{current, type_index, HeldStore, LOCAL_LINKS_GRAPH, RECEIPTS_GRAPH, UNADMITTED_GRAPH};
 use oxigraph::model::*;
 use oxigraph::sparql::QueryDataset;
 use oxigraph::store::{StorageError, Store};
@@ -87,9 +87,9 @@ pub(super) fn admitted_only(dataset: &mut QueryDataset) {
 #[derive(Clone)]
 pub(super) struct Overlay {
     /// The perspective's shared store; `None` for a read of the private store alone.
-    pub(super) shared: Option<Arc<Store>>,
+    pub(super) shared: Option<Arc<HeldStore>>,
     /// The caller's private store, when it has one.
-    pub(super) private: Option<Arc<Store>>,
+    pub(super) private: Option<Arc<HeldStore>>,
     /// The default graph includes [`UNADMITTED_GRAPH`].
     pub(super) unadmitted: bool,
 }
@@ -171,7 +171,7 @@ impl Pattern {
     /// the default graph of a dataset is a merge, and a merge has each triple once.
     fn unadmitted(
         &self,
-        store: &Arc<Store>,
+        store: &Arc<HeldStore>,
     ) -> impl Iterator<Item = Result<Quad, StorageError>> + use<> {
         let held = store.clone();
         store
@@ -211,7 +211,7 @@ type Quads = Box<dyn Iterator<Item = Result<Quad, StorageError>>>;
 impl Overlay {
     /// The quads of `store` the pattern matches in the graph it names, in a dataset that reads
     /// the unadmitted links as part of the default graph or not.
-    fn quads_of(&self, pattern: &Pattern, store: &Arc<Store>) -> Quads {
+    fn quads_of(&self, pattern: &Pattern, store: &Arc<HeldStore>) -> Quads {
         match &pattern.graph {
             Some(GraphName::DefaultGraph) if self.unadmitted => Box::new(
                 pattern

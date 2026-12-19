@@ -11,7 +11,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 | `mod.rs` | Global registry `PERSPECTIVES` (uuid → `PerspectiveInstance`), `add/update/remove_perspective`, `get_perspective(uuid)`, `all_perspectives()`, link-language signal routing (`handle_*_from_link_language`), telepresence publish, import/export |
 | `perspective_instance.rs` (7.6k) | **The** instance: link CRUD + batches, neighbourhood sync/commit loops, SDNA/SHACL registration, subject create/update/read, `execute_commands`, query subscriptions, notifications, telepresence signals, Prolog facade, auto-processor tick. One `impl`; being split into `perspective_instance/` |
 | `sparql_store.rs` | Per-perspective oxigraph store. Links stored as reified triples. `add_link/remove_link`, `query_links`, `query_arbitrary` (read-only SPARQL from clients), custom SPARQL fns (`expression_data`, `strip_html`), named-graph → reifier migration |
-| `sparql_store/` | `facts.rs`: the typed terms of the facts on a link's reifier (author IRI, `xsd:dateTime`, `xsd:boolean`, `wireTimestamp`). `type_index.rs`: the derived `rdf:type` graphs. `current.rs`: the derived current-value graphs and the rule that selects a value (`supersedes`, also used by hydration). Both derived graphs change in the same transaction as the links. `private.rs`: `PrivateStores`, one store per agent for its `Local` links under `{perspective}/private/{agent-key}/sparql_store` (opened on the agent's first Local write); `overlay.rs`: the dataset a read runs on, shared plus the viewer's private store. `SparqlStore::view_for(did)` is a caller's handle, `shared_only()` the background readers' and the link language's. `write_link`, `apply_diff` and the file import route by status: Shared to the shared store, Local to the private store of the agent that stores it (`local_owner`: the handle's viewer, whoever signed the link; with no viewer the signer if it is an agent of this executor, else the main agent); a removal or update acts in the shared store and that private store. A reader made for a caller goes through `PerspectiveInstance::for_caller`; an instance without a viewer reads the shared store only. No query reaches `ad4m://graph/unadmitted` by name: only a `with_unadmitted` handle reads those links, as part of the default graph |
+| `sparql_store/` | `facts.rs`: the typed terms of the facts on a link's reifier (author IRI, `xsd:dateTime`, `xsd:boolean`, `wireTimestamp`). `type_index.rs`: the derived `rdf:type` graphs. `current.rs`: the derived current-value graphs and the rule that selects a value (`supersedes`, also used by hydration). Both derived graphs change in the same transaction as the links; after a bulk import `type_index::rebuild_committed` rebuilds them (shared and private stores, admitted and wide view, one `derive` path) from the committed store in parallel chunks, one bulk load per chunk, and `types_dirty` stays set until it commits; a shape change without an import uses the transactional `rebuild`. `private.rs`: `PrivateStores`, one store per agent for its `Local` links under `{perspective}/private/{agent-key}/sparql_store` (opened on the agent's first Local write); `overlay.rs`: the dataset a read runs on, shared plus the viewer's private store. `SparqlStore::view_for(did)` is a caller's handle, `shared_only()` the background readers' and the link language's. `write_link`, `apply_diff` and the file import route by status: Shared to the shared store, Local to the private store of the agent that stores it (`local_owner`: the handle's viewer, whoever signed the link; with no viewer the signer if it is an agent of this executor, else the main agent); a removal or update acts in the shared store and that private store. A reader made for a caller goes through `PerspectiveInstance::for_caller`; an instance without a viewer reads the shared store only. No query reaches `ad4m://graph/unadmitted` by name: only a `with_unadmitted` handle reads those links, as part of the default graph |
 | `types/prefixes.rs` | (in `src/types/`) The prefix table. Write entry points expand link terms before they sign; every SPARQL parser and evaluator declares the prefixes. Use `prefixes::sparql_parser()`, not `SparqlParser::new()` |
 | `write_log.rs` | The store's log of recent writes by generation: the links each one only added, or `Other` (`SparqlStore::additions_since`) |
 | `model_query/` | Typed queries over SHACL shapes: `shape.rs` loads `ModelShape` from SHACL triples → `sparql_builder.rs` → `SparqlStore` → `hydration.rs` → `filtering.rs` → `getters.rs`/`relations.rs`/`projection.rs`. Entry: `execute_model_query` (`query.rs`). `mod.rs` has the pipeline diagram. A query reads the dataset that `SparqlStore::for_query` builds from its `linkStatus`: the default graph normally holds admitted links only (a link that is not `valid` lives in `ad4m://graph/unadmitted`), and a `local` property reads `GRAPH <ad4m://graph/local>`. No pattern tests `proofValid` or the status. `index_path.rs` gives the id phase from `scope_index/` when the query is one the index answers exactly (its module docs list the conditions); `index_path_tests.rs` checks it equals the SPARQL path on random queries |
@@ -271,16 +271,39 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   (`SparqlStore::new`), and only `PerspectiveInstance` holds it: the store's descriptors close
   when the last clone of the removed instance drops, i.e. once its background loops have seen
   `is_teardown`. A store holds 17 fixed descriptors (LOCK, LOG, MANIFEST, WAL, one directory
-  handle per column family) plus the SSTs in its table cache. `SparqlStore::new` opens with
-  `SPARQL_STORE_MAX_OPEN_FILES` (266): oxigraph's default is the process fd limit minus 48 *per
-  store*. RocksDB splits the table cache over 64 shards (oxigraph exposes `max_open_files` and
-  `fd_reserve`, not the shard bits); 266 keeps four SSTs per shard. One per shard (74) made
-  SSTs in the same shard evict each other, and lookups ran up to 8× slower. Budget:
-  `SPARQL_STORE_FD_BUDGET` = 274 per store (a full cache); a typical store holds about 70 and
-  a small one 20-30, so the soft fd limit must be raised at startup (`fd_limit`, #1462).
-  `sparql_store_fd_tests.rs` (Linux, `/proc/self/fd`) pins the option through the OPTIONS
-  file, measures a typical store against the budget, and checks the release on drop. Never open a second `SparqlStore` on a path that
-  is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
+  handle per column family) plus the SSTs its table cache keeps open. `SparqlStore::new`
+  derives a cap with `table_cache_files`: `clamp(sst_count * 3/2 + 10, 266, 4106)`, from the
+  `*.sst` files in the store directory at open, then `table_cache_allowance` may lower it.
+  The extra above 266 comes from one process-wide pool: the soft `RLIMIT_NOFILE` read at
+  open, minus a reserve (the larger of half that limit and 8192, kept for Deno runtimes,
+  Holochain, sockets and sqlx), minus extras already granted to live stores. A store's
+  allowance is `266 + min(derived - 266, pool remaining)`. The number stays for that open.
+  A limit of 8192 or below (including the old 1024 default) leaves an empty pool, so every
+  store stays at 266. A 65536 limit leaves a pool of 32768, about eight stores at the 4106
+  ceiling. An unreadable limit, a non-unix target and wasm32 grant no extra. The grant is
+  a field of the store handle, after the RocksDB `Store`, so Drop closes the database and
+  then returns the extra. A scope-index build or compaction holds that handle and keeps the
+  grant until it drops the store. An open that never produces a store returns its claim
+  before it sleeps and tries again. A same-path re-open that claims while the old store is
+  still closing sees a pool that still counts it and may get less than its derived value;
+  the store keeps that allowance until its next open. Oxigraph's default (the process fd limit
+  minus 48, per store) applies only when `max_open_files` is left unset; passing it
+  explicitly skips that logic. RocksDB splits the table cache over 64
+  shards (oxigraph exposes `max_open_files` and `fd_reserve`, not the shard bits). 266 (the
+  floor, `SPARQL_STORE_MAX_OPEN_FILES`) gives four SSTs per shard. 4106 (the ceiling,
+  `SPARQL_STORE_TABLE_CACHE_CEILING`) gives 64 per shard. One per shard (74) made SSTs in the
+  same shard evict each other, and lookups ran up to 8× slower. The cap is still not a
+  reservation of a descriptor per slot: a store holds one descriptor per open SST, not one
+  per cache slot. The extras above the floor are a shared budget of cache slots. A typical
+  store holds about 70 SSTs and a small one 20-30. `SPARQL_STORE_FD_BUDGET` = 274 is a full
+  cache at the floor (256 SSTs plus the fixed files and one SST being written). N stores
+  cost the sum of the SST files they hold open, plus 17 fixed each, not N times the cap.
+  The soft fd limit
+  must be raised at startup (`fd_limit`, #1462). `sparql_store_fd_tests.rs` (Linux,
+  `/proc/self/fd`) pins the allowance through the OPTIONS file (the derived cap when the
+  pool can fund the extra above 266), measures a typical store
+  against the floor budget, and checks the release on drop. Never open a second `SparqlStore`
+  on a path that is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
 - **Scope index writes.** Every store write path ends in `SparqlStore::commit_indexed`, under
   the writer lock, so the index commits with the quads. `E`/`M`/`F` keys are put only when absent
   and removed only with `aux_single_delete`; `C`/`B`/`V` keys only with `aux_delete` (a single
