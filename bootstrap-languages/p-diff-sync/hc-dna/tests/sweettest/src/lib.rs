@@ -8,3 +8,4 @@ pub mod test_commit_pull;
 pub mod test_render;
 pub mod test_revisions;
 pub mod test_telepresence;
+pub mod test_lost_diff;

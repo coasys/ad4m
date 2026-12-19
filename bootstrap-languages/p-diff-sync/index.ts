@@ -21,6 +21,7 @@ import {
     languageSettings,
 } from "@coasys/ad4m-ldk";
 import { getOnlineAgents, singleFlight } from "./online-agents.ts";
+import { hashToHex, storeAndConfirm } from "./store-and-confirm.ts";
 
 // =============================================================================
 // Module-level state
@@ -30,15 +31,8 @@ const dnaRole = DNA_ROLE;
 const zomeName = ZOME_NAME;
 const dnaBundle = Buffer.from(BUNDLE, "base64");
 
-function hashToHex(hash: any): string | null {
-    if (!hash) return null;
-    if (typeof hash === 'string') return hash;
-    const bytes = hash instanceof Uint8Array ? hash : (hash.length != null ? Array.from(hash) : Object.values(hash));
-    return Array.from(bytes as number[]).map((b: number) => b.toString(16).padStart(2, '0')).join('');
-}
-
 let myDid: string = "";
-let linkCallback: ((diff: any) => void) | null = null;
+let linkCallback: ((diff: any) => void | Promise<void>) | null = null;
 let syncStateChangeCallback: ((state: string) => void) | null = null;
 const telepresenceSignalCallbacks: ((signal: any, recipientDid?: string) => void)[] = [];
 let myRevision: string | null = null;
@@ -172,12 +166,11 @@ async function gossip(): Promise<void> {
             const pullHash = revisionMap.get(hex) || hex;
             try {
                 const result: any = await holochainCall(dnaRole, zomeName, "pull", { hash: pullHash, is_scribe: isScribe });
-                if (result?.current_revision) {
-                    myRevision = hashToHex(result.current_revision);
-                }
-                if (result?.diff && linkCallback) {
-                    linkCallback(result.diff);
-                }
+                await storeAndConfirm(result, {
+                    call: (fnName, payload) => holochainCall(dnaRole, zomeName, fnName, payload),
+                    linkCallback,
+                    setRevision: (hex) => { myRevision = hex; },
+                });
             } catch (e) {
                 console.error("[p-diff-sync] pull error:", e);
             }
@@ -416,7 +409,7 @@ export const {
 // read directly by the runtime.
 // =============================================================================
 
-export function linkSyncAddCallback(callback: (diff: PerspectiveDiff) => void): number {
+export function linkSyncAddCallback(callback: (diff: PerspectiveDiff) => void | Promise<void>): number {
     linkCallback = callback;
     return 1;
 }

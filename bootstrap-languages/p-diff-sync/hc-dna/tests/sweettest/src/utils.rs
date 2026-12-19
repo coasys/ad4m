@@ -224,6 +224,118 @@ pub async fn pull(
     call_zome(conductor, cell, "pull", PullArgs { hash, is_scribe }).await
 }
 
+/// What the `pull` extern returns.
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct PullOutput {
+    pub diff: PerspectiveDiff,
+    pub current_revision: Option<ActionHash>,
+    pub base_revision: Option<ActionHash>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct ConfirmRevisionInput {
+    base: Option<ActionHash>,
+    revision: ActionHash,
+}
+
+#[derive(Serialize, Debug, Clone)]
+struct PullArgs {
+    hash: ActionHash,
+    is_scribe: bool,
+}
+
+/// Confirms a pull, as the language does once the executor stored its links.
+pub async fn confirm_pull(conductor: &SweetConductor, cell: &SweetCell, out: &PullOutput) {
+    if let Some(revision) = out.current_revision.clone() {
+        if out.base_revision.as_ref() != Some(&revision) {
+            let _: bool = call_zome(
+                conductor,
+                cell,
+                "confirm_revision",
+                ConfirmRevisionInput {
+                    base: out.base_revision.clone(),
+                    revision,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+fn as_pull_result(out: &PullOutput) -> PullResult {
+    PullResult {
+        diff: out.diff.clone(),
+        current_revision: out
+            .current_revision
+            .as_ref()
+            .map(|h| serde_json::from_value(serde_json::to_value(h).unwrap()).unwrap()),
+    }
+}
+
+/// Pull `hash` and confirm it, as the language does once the executor has stored
+/// the links. Pull alone does not move `current_revision`.
+pub async fn pull_and_confirm(
+    conductor: &SweetConductor,
+    cell: &SweetCell,
+    hash: &ActionHash,
+    is_scribe: bool,
+) -> Result<PullResult, ConductorApiError> {
+    let out: PullOutput = call_zome_fallible(
+        conductor,
+        cell,
+        "pull",
+        PullArgs {
+            hash: hash.clone(),
+            is_scribe,
+        },
+    )
+    .await?;
+    confirm_pull(conductor, cell, &out).await;
+    Ok(as_pull_result(&out))
+}
+
+/// `retry_until_success` for `pull`: retries until `predicate` holds, then
+/// confirms the pulled revision (the executor stored the links).
+pub async fn retry_pull_and_confirm<F>(
+    conductor: &SweetConductor,
+    cell: &SweetCell,
+    payload: serde_json::Value,
+    max_retries: usize,
+    delay_ms: u64,
+    predicate: F,
+) -> Result<PullResult, String>
+where
+    F: Fn(&PullResult) -> bool,
+{
+    let hash: ActionHash = serde_json::from_value(payload["hash"].clone()).expect("hash");
+    let is_scribe = payload["is_scribe"].as_bool().unwrap_or(false);
+    for attempt in 1..=max_retries {
+        let out: Result<PullOutput, _> = call_zome_fallible(
+            conductor,
+            cell,
+            "pull",
+            PullArgs {
+                hash: hash.clone(),
+                is_scribe,
+            },
+        )
+        .await;
+        match out {
+            Ok(out) => {
+                let res = as_pull_result(&out);
+                if predicate(&res) {
+                    confirm_pull(conductor, cell, &out).await;
+                    return Ok(res);
+                }
+                println!("Attempt {attempt}/{max_retries}: predicate not satisfied, retrying...");
+            }
+            Err(e) => println!("Attempt {attempt}/{max_retries}: pull failed with {e:?}, retrying..."),
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+    }
+    Err(format!("Failed after {max_retries} retries"))
+}
+
 /// Get current revision hash
 pub async fn current_revision(
     conductor: &SweetConductor,

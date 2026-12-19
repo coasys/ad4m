@@ -14,9 +14,11 @@
    - collect peers from `get_online_agents` and from received broadcasts (dropped after 30 s);
    - scribe = the lowest DID in `[peers…, myDid]`, sorted. Each agent computes this from the peers it sees;
    - with peers but no known peer revision, zome `latest_revision` gives one;
-   - for each peer revision that differs, zome `pull({hash, is_scribe})`. A fast-forward applies at once; a merge only on the scribe;
+   - for each peer revision that differs, zome `pull({hash, is_scribe})`. `pull` does not move the agent's revision: it returns the links this agent has not stored, the revision it reaches once they are stored, and the base it started from. Where `theirs` descends from ours the result is that revision; otherwise only the scribe merges (a new merge action, so a retried merge gives a new revision with the same links);
+   - `storeAndConfirm` awaits the executor storing the links (the callback resolves only when `perspectiveDiffApplied` stored them), then calls zome `confirm_revision({base, revision})`. That is a compare-and-set: the revision moves only if it is still `base`. A local commit between the pull and the confirm makes it refuse, the local sibling is kept, and the remote links come back through the scribe's merge;
+   - if storing fails (the executor rejects, a store write fails, the call passes its deadline), nothing is confirmed, and the next gossip pulls the same links again. Delivery is at-least-once; a replay does not duplicate rows (reifier ids are deterministic);
    - report `Synced` or `LinkLanguageInstalledButNotSynced` (more distinct peer revisions differ from its own than match it).
-4. Pulled diffs go to the executor through `linkSyncAddCallback`.
+4. A broadcast (`HashBroadcast`) is only an advertisement: it records the sender's revision as a peer revision and does not apply links or move the revision. The links come with the next gossip pull, so the cost is up to one sync interval (3 s).
 5. Telepresence (`set_online_status`, `get_active_agents` then `get_agents_status`, `send_signal`, `send_broadcast`) uses Holochain remote signals; `recv_remote_signal` in the zome forwards them to the language.
 
 </details>
