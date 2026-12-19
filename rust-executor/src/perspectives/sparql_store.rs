@@ -12286,10 +12286,11 @@ mod table_cache_files_tests {
         use std::os::unix::fs::PermissionsExt;
 
         // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("skipped: root can write a read-only directory");
-            return;
-        }
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "run this test as a non-root user: root writes a read-only directory"
+        );
         let dir = tempfile::tempdir().unwrap();
         let pool = TableCachePool::new();
         let limit = Some(65_536);
