@@ -20,7 +20,6 @@ import { ChildProcess, execFileSync, spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { stopChildProcess } from "../utils/utils";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
@@ -43,6 +42,12 @@ export function identityServicesRef(): string {
 /** The environment the checkout's own tools run with: no `IDENTITY_SERVICES_TOKEN`, which is for the fetch alone. */
 function toolEnv(): NodeJS.ProcessEnv {
     const { IDENTITY_SERVICES_TOKEN: _fetchOnly, ...env } = process.env;
+    return env;
+}
+
+/** `toolEnv()` without `NODE_ENV`: with `NODE_ENV=production` pnpm skips the dev dependencies, wrangler among them. */
+function installEnv(): NodeJS.ProcessEnv {
+    const { NODE_ENV: _skipsDevDependencies, ...env } = toolEnv();
     return env;
 }
 
@@ -98,7 +103,7 @@ function installed(dir: string): string {
     if (!fs.existsSync(path.join(dir, "node_modules", ".bin", "wrangler"))) {
         // `--ignore-workspace`: the default checkout sits inside this repository's pnpm workspace,
         // and identity-services is a project of its own.
-        execFileSync("pnpm", ["install", "--frozen-lockfile", "--ignore-workspace"], { cwd: dir, stdio: "inherit", env: toolEnv() });
+        execFileSync("pnpm", ["install", "--frozen-lockfile", "--ignore-workspace"], { cwd: dir, stdio: "inherit", env: installEnv() });
     }
     return dir;
 }
@@ -213,7 +218,8 @@ export default { fetch: app.fetch };
         this.child = spawn(
             wrangler,
             ["dev", "--ip", "127.0.0.1", "--port", String(o.port), "--inspector-port", "0", ...common],
-            { cwd: o.dir, env, stdio: ["ignore", "pipe", "pipe"] },
+            // A group of its own: `stop` signals wrangler and the workerd it starts together.
+            { cwd: o.dir, env, stdio: ["ignore", "pipe", "pipe"], detached: true },
         );
         const take = (d: Buffer) => this.log.push(...d.toString().split("\n").filter((l) => l.trim()));
         this.child.stdout!.on("data", take);
@@ -228,8 +234,26 @@ export default { fetch: app.fetch };
         }
     }
 
+    /** Stops wrangler and its workerd: SIGTERM to the group, SIGKILL to it after 5 s. */
     async stop() {
-        if (this.child) await stopChildProcess(this.child);
+        const child = this.child;
         this.child = null;
+        if (!child?.pid) return;
+        const signal = (s: NodeJS.Signals) => {
+            try {
+                process.kill(-child.pid!, s);
+            } catch {
+                // The group is gone already.
+            }
+        };
+        signal("SIGTERM");
+        const exited = new Promise<void>((resolve) => {
+            if (child.exitCode !== null || child.signalCode !== null) resolve();
+            else child.once("exit", () => resolve());
+        });
+        const late = await Promise.race([exited.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), 5_000))]);
+        // Also after wrangler exited: a workerd left in its group ends here.
+        signal("SIGKILL");
+        if (late) await exited;
     }
 }
