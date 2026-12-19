@@ -3,13 +3,14 @@
 //! A diff from a neighbourhood is untrusted: the link language does not bind
 //! `LinkExpression.author` to whoever committed it. `diff_from_link_language`
 //! passes every diff through [`retain_ingestible`] and then writes it with
-//! [`SparqlStore::add_remote_link`] / [`SparqlStore::remove_remote_link`],
-//! and decorates and publishes only what those applied, so no reader
-//! (model_query, Prolog, raw SPARQL, `query_links`, flows) sees what is
-//! dropped:
+//! [`SparqlStore::apply_remote_diff`] — one transaction per diff, so a store
+//! failure mid-diff stores none of it and the link language's redelivery
+//! applies it whole — and decorates and publishes only what the write
+//! applied, so no reader (model_query, Prolog, raw SPARQL, `query_links`,
+//! flows) sees what is dropped:
 //!
 //! ```text
-//! link language ─► dedup ─► retain_ingestible ─► add/remove_remote_link ─► prolog / pubsub
+//! link language ─► dedup ─► retain_ingestible ─► apply_remote_diff ─► prolog / pubsub
 //!                           └ addition: verdict   └ addition or removal: link not
 //!                             not `invalid`         stored as Local (checked and
 //!                                                   written under one store lock)
@@ -67,15 +68,17 @@ pub(crate) fn retain_ingestible(additions: &mut Vec<LinkExpression>) {
 }
 
 impl PerspectiveInstance {
-    /// Write a link language's diff, removals first like
-    /// [`Self::persist_link_diff`] and under the same `persist_lock`,
-    /// skipping every link this store holds as `Local` (#1146), and counts the
-    /// links it added and removed (`metrics::record_link_writes`). Returns what
-    /// was applied, and what the diff's `ad4m://retracted` tombstones did
+    /// Write a link language's diff under `persist_lock`, in one store
+    /// transaction (`SparqlStore::apply_remote_diff`): the links the diff's
+    /// tombstones end, then its removals, then its additions, skipping every
+    /// link this store holds as `Local` (#1146). Counts the links it added
+    /// and removed (`metrics::record_link_writes`) and returns what was
+    /// applied plus what the diff's `ad4m://retracted` tombstones did
     /// (`monotonic::RetractionEffects`): the links they end are removed, and
     /// additions they cover are not written. A write that fails, or a stored
-    /// status that cannot be read, fails the whole diff (an `Err`): the link
-    /// language then does not confirm it and delivers it again.
+    /// status that cannot be read, fails the whole diff (an `Err`) and keeps
+    /// none of it: the link language does not confirm it and delivers it
+    /// again, to a store the failed call did not change.
     pub(super) fn persist_remote_diff(
         &self,
         diff: PerspectiveDiff,
@@ -104,46 +107,59 @@ impl PerspectiveInstance {
             }
             !refused
         };
-        // Only a write that changed the links held counts: the room sends an
-        // agent's own commit back, and that write changes nothing.
-        let changed = std::cell::Cell::new(0);
-        let applied = |write: RemoteWrite| {
-            changed.set(changed.get() + usize::from(write == RemoteWrite::Changed));
-            write != RemoteWrite::Local
-        };
         // A tombstone ends only a Shared link (`monotonic::ends`), so its
         // removals need no Local check; `fold_into` publishes them.
-        let mut retracted = 0;
-        for link in &effects.retracted {
-            retracted += usize::from(self.remote_write(|| {
-                self.sparql_store
-                    .remove_link(&LinkExpression::from(link.clone()))
-            })?);
-        }
-        let mut removals = Vec::new();
-        for link in diff.removals {
-            if storable("removal", &link)
-                && applied(self.remote_write(|| self.sparql_store.remove_remote_link(&link))?)
-            {
-                removals.push(link);
-            }
-        }
-        let removed = changed.replace(0);
-        let mut additions = Vec::new();
-        for link in diff.additions {
-            if !effects.covers(&link)
-                && storable("addition", &link)
-                && applied(self.remote_write(|| self.sparql_store.add_remote_link(&link))?)
-            {
-                additions.push(link);
-            }
-        }
+        let retracted: Vec<LinkExpression> = effects
+            .retracted
+            .iter()
+            .cloned()
+            .map(LinkExpression::from)
+            .collect();
+        let removals: Vec<LinkExpression> = diff
+            .removals
+            .into_iter()
+            .filter(|link| storable("removal", link))
+            .collect();
+        let additions: Vec<LinkExpression> = diff
+            .additions
+            .into_iter()
+            .filter(|link| !effects.covers(link) && storable("addition", link))
+            .collect();
+        let (retracted_len, removals_len) = (retracted.len(), removals.len());
+        let outcomes = self.remote_write(|| {
+            self.sparql_store
+                .apply_remote_diff(&retracted, &removals, &additions)
+        })?;
+        // Only a write that changed the links held counts: the room sends an
+        // agent's own commit back, and that write changes nothing.
+        let changed = |writes: &[RemoteWrite]| {
+            writes
+                .iter()
+                .filter(|write| **write == RemoteWrite::Changed)
+                .count()
+        };
+        let (retracted_w, writes) = outcomes.split_at(retracted_len);
+        let (removal_w, addition_w) = writes.split_at(removals_len);
         // Synced links count like a local write, for no caller: the
         // perspective's added/removed counters, no user's.
-        crate::metrics::record_link_writes(&self.metrics, changed.get(), removed + retracted);
+        crate::metrics::record_link_writes(
+            &self.metrics,
+            changed(addition_w),
+            changed(removal_w) + changed(retracted_w),
+        );
         let applied = PerspectiveDiff {
-            additions,
-            removals,
+            additions: additions
+                .into_iter()
+                .zip(addition_w)
+                .filter(|(_, write)| **write != RemoteWrite::Local)
+                .map(|(link, _)| link)
+                .collect(),
+            removals: removals
+                .into_iter()
+                .zip(removal_w)
+                .filter(|(_, write)| **write != RemoteWrite::Local)
+                .map(|(link, _)| link)
+                .collect(),
         };
         // The same rule as `write_link_diff`: a write that touches a shape
         // own link drops the cached shapes before it returns, so a peer that
@@ -173,9 +189,44 @@ impl PerspectiveInstance {
 mod tests {
     use crate::agent::signatures::TestSigner;
     use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
-    use crate::types::{Link, LinkExpression, PerspectiveDiff};
+    use crate::perspectives::perspective_instance::PerspectiveInstance;
+    use crate::types::{
+        DecoratedLinkExpression, Link, LinkExpression, LinkStatus, PerspectiveDiff,
+    };
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn signed(signer: &TestSigner, source: &str, predicate: &str, target: &str) -> LinkExpression {
+        let mut link = LinkExpression::from(signer.sign(Link {
+            source: source.to_string(),
+            predicate: Some(predicate.to_string()),
+            target: target.to_string(),
+        }));
+        link.status = Some(LinkStatus::Shared);
+        link
+    }
+
+    /// `link`'s author ending it: the retraction names the link's signature.
+    fn retraction_of(signer: &TestSigner, link: &LinkExpression) -> LinkExpression {
+        let tombstone = crate::perspectives::monotonic::retraction_for(link).expect("tombstone");
+        let mut tombstone = LinkExpression::from(signer.sign(tombstone.normalize()));
+        tombstone.status = Some(LinkStatus::Shared);
+        tombstone
+    }
+
+    fn present(p: &PerspectiveInstance, link: &LinkExpression) -> bool {
+        p.sparql_store
+            .get_link(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                &link.data.source,
+                link.data.predicate.as_deref(),
+                &link.data.target,
+                &link.author,
+                &link.timestamp,
+            )
+            .expect("get_link")
+            .is_some()
+    }
 
     /// The store write of a synced diff (`persist_remote_diff`) runs on the blocking pool, not
     /// on a runtime worker: while it waits for `persist_lock`, the runtime's one worker still
@@ -223,6 +274,80 @@ mod tests {
                 .len(),
             1,
             "the write applies once the lock is free"
+        );
+    }
+
+    /// A remote diff whose store write fails partway stores none of it: the
+    /// whole diff is one transaction, so the link language's redelivery (its
+    /// revision was not confirmed) applies it whole then — tombstone, the
+    /// link it ended and every other link — and every event goes out with
+    /// that write. A removal committed before the failure would be lost for
+    /// good instead: the publish was skipped, and the retry cannot re-derive
+    /// a `LinkRemoved` from a link that is already gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_remote_diff_loses_no_retraction_event() {
+        let (perspective, _, _) = setup_perspective_no_llm(&[]).await;
+        let alice = TestSigner::generate();
+        // A Shared link under a retractable predicate, stored as a peer's diff.
+        let vote = signed(
+            &alice,
+            "ad4m://flow/proposal/p1",
+            "ad4m://acceptedBy",
+            &alice.did,
+        );
+        perspective
+            .diff_from_link_language(PerspectiveDiff::from_additions(vec![vote.clone()]))
+            .await
+            .expect("the vote is stored");
+
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+
+        // The tombstone's removal of the vote is the diff's first write; the
+        // next link's write fails — the mid-diff store failure this guards.
+        let tombstone = retraction_of(&alice, &vote);
+        let other = signed(&alice, "test://s", "test://p", "test://t");
+        let diff = || PerspectiveDiff::from_additions(vec![tombstone.clone(), other.clone()]);
+        *crate::perspectives::sparql_store::FAIL_REMOTE_TX_AFTER
+            .lock()
+            .unwrap() = Some(1);
+        let failed = perspective.diff_from_link_language(diff()).await;
+        *crate::perspectives::sparql_store::FAIL_REMOTE_TX_AFTER
+            .lock()
+            .unwrap() = None;
+        assert!(
+            failed.is_err(),
+            "the store failure reaches the link language"
+        );
+        assert!(present(&perspective, &vote), "the rollback keeps the vote");
+        assert!(!present(&perspective, &tombstone));
+        assert!(!present(&perspective, &other));
+
+        perspective
+            .diff_from_link_language(diff())
+            .await
+            .expect("the redelivery applies the diff whole");
+        assert!(!present(&perspective, &vote), "the tombstone ends the vote");
+        assert!(present(&perspective, &tombstone));
+        assert!(present(&perspective, &other));
+
+        let mut removed = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.topic == crate::events::Topic::LinkRemoved
+                && event.perspective.as_deref() == Some(perspective.uuid.as_str())
+            {
+                removed.push(
+                    serde_json::from_value::<DecoratedLinkExpression>(
+                        event.payload["link"].clone(),
+                    )
+                    .expect("a link event"),
+                );
+            }
+        }
+        assert!(
+            removed
+                .iter()
+                .any(|l| l.proof.signature == vote.proof.signature),
+            "the vote's LinkRemoved goes out when the diff stores for real"
         );
     }
 }
