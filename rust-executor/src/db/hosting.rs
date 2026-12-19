@@ -133,12 +133,24 @@ fn unspend(conn: &Connection, id: &str, tenant_id: &str) -> rusqlite::Result<boo
     )? == 1)
 }
 
-/// Removes record `id` while it is `pending` (it never became a tenant).
-fn delete_pending(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
-    Ok(conn.execute(
-        "DELETE FROM tenants WHERE id = ?1 AND state = 'pending'",
-        [id],
-    )? == 1)
+/// Removes record `id` while it is `pending` (it never became a tenant). With `attempt` it must
+/// also hold that attempt's device key and expiry, so a stale attempt removes no newer one.
+fn delete_pending(
+    conn: &Connection,
+    id: &str,
+    attempt: Option<&TenantRow>,
+) -> rusqlite::Result<bool> {
+    Ok(match attempt {
+        None => conn.execute(
+            "DELETE FROM tenants WHERE id = ?1 AND state = 'pending'",
+            [id],
+        )?,
+        Some(attempt) => conn.execute(
+            "DELETE FROM tenants WHERE id = ?1 AND state = 'pending'
+                AND device_did IS ?2 AND pending_expires_at IS ?3",
+            params![id, attempt.device_did, attempt.pending_expires_at],
+        )?,
+    } == 1)
 }
 
 /// The one statement behind the transitions: record `id` in a state of `from` gets the columns of
@@ -383,23 +395,25 @@ impl Ad4mDb {
 
     /// Removes a record that never became a tenant (a `Pending` one).
     pub fn remove_tenant_row(&self, id: &str) -> Ad4mDbResult<bool> {
-        Ok(delete_pending(&self.conn, id)?)
+        Ok(delete_pending(&self.conn, id, None)?)
     }
 
-    /// Ends the `Pending` attempt `id`, in one transaction: the record is removed (`back` is
+    /// Ends the `Pending` attempt `attempt`, in one transaction: the record is removed (`back` is
     /// `None`) or written as `back`, and the invite `release` the attempt reserved is made
-    /// usable again (when `id` spent it). `false`, with nothing changed and the invite still
-    /// spent, when the record is no longer `pending`.
+    /// usable again (when the tenant spent it). `false`, with nothing changed and the invite
+    /// still spent, when the record is no longer that attempt (not `pending`, or another device
+    /// key or expiry: a newer rejoin of the same tenant).
     pub fn abandon_tenant(
         &self,
-        id: &str,
+        attempt: &TenantRow,
         back: Option<&TenantRow>,
         release: Option<&str>,
     ) -> Ad4mDbResult<bool> {
+        let id = attempt.id.as_str();
         let tx = self.conn.unchecked_transaction()?;
         let changed = match back {
-            Some(back) => update_tenant(&tx, id, &["pending"], None, back)?,
-            None => delete_pending(&tx, id)?,
+            Some(back) => update_tenant(&tx, id, &["pending"], Some(attempt), back)?,
+            None => delete_pending(&tx, id, Some(attempt))?,
         };
         if !changed {
             return Ok(false);
@@ -915,7 +929,7 @@ mod tests {
             ..pending.clone()
         };
         assert!(db.transition_tenant("t-1", &["pending"], &active).unwrap());
-        assert!(!db.abandon_tenant("t-1", None, Some("i1")).unwrap());
+        assert!(!db.abandon_tenant(&pending, None, Some("i1")).unwrap());
         assert!(db.tenant("t-1").unwrap().is_some());
         assert_eq!(
             db.invite("i1").unwrap().unwrap().used_by.as_deref(),
@@ -927,9 +941,49 @@ mod tests {
         db.insert_tenant(&again).unwrap();
         db.insert_invite(&invite_row("i2")).unwrap();
         assert!(db.spend_invite("i2", "t-2", 5).unwrap());
-        assert!(db.abandon_tenant("t-2", None, Some("i2")).unwrap());
+        assert!(db.abandon_tenant(&again, None, Some("i2")).unwrap());
         assert!(db.tenant("t-2").unwrap().is_none());
         assert_eq!(db.invite("i2").unwrap().unwrap().used_by, None);
+    }
+
+    #[test]
+    fn a_stale_attempt_abandons_no_newer_attempt_of_the_same_tenant() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.insert_invite(&invite_row("i1")).unwrap();
+        let old = TenantRow {
+            device_did: Some("did:key:old-attempt".into()),
+            pending_expires_at: Some(10),
+            ..row("t-1", "did:scid:a", "pending")
+        };
+        let newer = TenantRow {
+            device_did: Some("did:key:new-attempt".into()),
+            pending_expires_at: Some(20),
+            ..old.clone()
+        };
+        db.insert_tenant(&newer).unwrap();
+        assert!(db.spend_invite("i1", "t-1", 5).unwrap());
+        let detached = TenantRow {
+            state: "detached".into(),
+            pending_expires_at: None,
+            ..old.clone()
+        };
+
+        // Neither the delete nor the write back of the old attempt touches the newer one.
+        assert!(!db.abandon_tenant(&old, None, Some("i1")).unwrap());
+        assert!(!db
+            .abandon_tenant(&old, Some(&detached), Some("i1"))
+            .unwrap());
+        assert_eq!(
+            db.tenant("t-1").unwrap().unwrap().device_did,
+            newer.device_did
+        );
+        assert_eq!(
+            db.invite("i1").unwrap().unwrap().used_by.as_deref(),
+            Some("t-1")
+        );
+
+        assert!(db.abandon_tenant(&newer, None, Some("i1")).unwrap());
+        assert!(db.tenant("t-1").unwrap().is_none());
     }
 
     #[test]
