@@ -2650,6 +2650,18 @@ async fn the_reversal_waits_while_the_move_forward_runs() {
     // The join still runs its move: the pass at the expiry must not start the move back.
     sweep_pending(&env).await.unwrap();
     assert_eq!(row_of(&first.tenant_id).state, TenantState::Pending);
+    // The device the move finishes with is untouched: not ended, and the row still names it.
+    assert!(
+        !env.calls()
+            .iter()
+            .any(|c| c.starts_with("end did:key:dev2")),
+        "{:?}",
+        env.calls()
+    );
+    assert_eq!(
+        row_of(&first.tenant_id).row.device_did.as_deref(),
+        Some("did:key:dev2")
+    );
     assert!(
         !env.calls()
             .iter()
@@ -2663,6 +2675,32 @@ async fn the_reversal_waits_while_the_move_forward_runs() {
     *env.pend_move.lock().unwrap() = false;
     sweep_pending(&env).await.unwrap();
     assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+}
+
+/// A rejoin reuses the tenant id. An old attempt that is abandoned after a newer rejoin took
+/// the record changes nothing, and the newer attempt's handle still answers its state.
+#[tokio::test]
+async fn abandoning_an_old_attempt_leaves_the_handle_of_a_newer_rejoin() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = kept_tenant(&env).await;
+    let old = join_as(&env, "a", None).await.unwrap();
+    let old_row = row_of(&first.tenant_id).row;
+    env.advance(PENDING_SECS + 1);
+    sweep_pending(&env).await.unwrap();
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+    // The offer of the newer attempt is still valid at the later time.
+    if let Ok(facts) = env.claim.lock().unwrap().as_mut() {
+        facts.expires = T0 + 10 * PENDING_SECS;
+    }
+    let newer = join_as(&env, "a", None).await.unwrap();
+    assert_eq!(newer.tenant_id, old.tenant_id);
+    assert_eq!(join_status(&newer.join_handle).unwrap().state, "pending");
+
+    abandon(&env, &old_row).await.unwrap();
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Pending);
+    assert_eq!(join_status(&newer.join_handle).unwrap().state, "pending");
 }
 
 #[tokio::test]

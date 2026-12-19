@@ -722,6 +722,7 @@ mod tests {
     #[tokio::test]
     async fn a_rejoin_moves_the_account_to_the_new_key() {
         ensure_db_init();
+        crate::perspectives::set_opened(true);
         AgentService::init_global_test_instance();
         let db = crate::db_backend::db_backend();
         let old = "did:key:rejoin-acct-old";
@@ -813,6 +814,7 @@ mod tests {
         use crate::hosting::policy::{self, HostPolicyPatch, SignupPolicy};
         use crate::hosting::tenants::{join, JoinRequest, RateLimiter};
         ensure_db_init();
+        crate::perspectives::set_opened(true);
         AgentService::init_global_test_instance();
         let db = crate::db_backend::db_backend();
         crate::db::Ad4mDb::with_global_instance(|db| db.clear_hosting_for_test().unwrap());
@@ -937,6 +939,7 @@ mod tests {
     async fn a_move_that_stops_after_one_ownership_moved_is_finished_or_reversed_by_running_it_again(
     ) {
         ensure_db_init();
+        crate::perspectives::set_opened(true);
         AgentService::init_global_test_instance();
         let db = crate::db_backend::db_backend();
         let (old, new) = ("did:key:partial-old", "did:key:partial-new");

@@ -2802,8 +2802,22 @@ async fn finish_cloud_add<H: ExecutorRpc>(
     answer(reply, Ok(screen));
     // After the reply, so nothing waits for it, but not dropped: a push it delivered is off the
     // retry list, and no later retry writes the mark that says so if this one stops before it.
-    if retrying {
-        retry.await;
+    // A cancel that comes meanwhile is answered at once (the flow is over, so it finds nothing to
+    // cancel: the sidecar's shutdown waits for that answer). A blocking keychain unlock inside
+    // the retry still holds this thread until the unlock returns.
+    while retrying {
+        tokio::select! {
+            () = &mut retry => retrying = false,
+            cancel = next_cancel(vault, address, rx) => match cancel {
+                Some(r) => {
+                    let _ = r.send(None);
+                }
+                None => {
+                    retry.as_mut().await;
+                    retrying = false;
+                }
+            },
+        }
     }
 }
 
@@ -13778,6 +13792,47 @@ mod tests {
             assert!(marked.get(), "the retry was dropped half way ({state})");
             first.await.unwrap().unwrap();
         }
+    }
+
+    /// A cancel that comes after the reply of the add is answered while the retry still runs, and
+    /// the retry still ends with its mark: the sidecar's shutdown waits for that answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_after_the_reply_is_answered_while_the_retry_runs() {
+        let (_target, host) = host_with("anyone", false);
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "active", "reason": null }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let (address, mut rx, mut reply, window, first) = opened();
+        let marked = std::cell::Cell::new(false);
+        let retry = async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            marked.set(true);
+        };
+        let shared = SharedHost(host.clone());
+        let add = finish_cloud_add(
+            &shared,
+            "h1",
+            "Garden host".into(),
+            None,
+            retry,
+            &vault,
+            &address,
+            &mut rx,
+            &mut reply,
+        );
+        let window_side = async {
+            first.await.unwrap().unwrap();
+            let (cancel, cancelled) = oneshot::channel();
+            window.tx.send(Request::Cancel(cancel)).unwrap();
+            let answer = cancelled.await.unwrap();
+            assert!(!marked.get(), "the cancel waited for the retry");
+            answer
+        };
+        let ((), answer) = tokio::join!(add, window_side);
+        assert_eq!(answer, None);
+        assert!(marked.get(), "the retry was dropped half way");
     }
 
     #[test]

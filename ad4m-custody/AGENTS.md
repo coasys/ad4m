@@ -129,7 +129,7 @@ or gave an unknown answer before custody saw a claim, when this computer had alr
 when the add of a host was already published (`cloud-added`, with its `note`). The retry of
 pending pushes after an add runs beside that wait: neither the add's reply nor a cancel waits for it.
 The reply goes first, and the retry then runs to its end, so the mark of a push that failed is never
-lost half way (a request that comes after waits for that retry).
+lost half way. A cancel that comes meanwhile is answered at once (`null`), a state read too, and any other request is refused as busy. A keychain unlock that blocks inside the retry still holds the custody thread.
 When the executor refuses or gives an unknown answer after custody saw a claim, custody cancels that
 claim with `identity.cancelJoin`: the executor stops reading the code after its first claim, so a confirmed
 cancel answers `null`, and an unconfirmed one answers the screen.

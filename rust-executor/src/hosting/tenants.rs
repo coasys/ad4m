@@ -536,7 +536,14 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         } => Some(invite_id.as_str()),
         _ => None,
     };
-    if rejoin {
+    let ended = if rejoin {
+        // The running guard comes before any teardown: while the move forward holds it, the
+        // device is the one that move finishes with, and nothing of it may be ended.
+        let Some(_running) = begin_leaving(&row.id) else {
+            return Err(HostRefusal::internal(
+                "the kept data of this tenant is moving: it is not moved back yet",
+            ));
+        };
         if let Some((did, key)) = device {
             env.end_device(did, key).map_err(HostRefusal::internal)?;
         }
@@ -554,11 +561,6 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         ) = (&row.moving_to, &route)
         {
             if !previous_device_did.is_empty() {
-                let Some(_running) = begin_leaving(&row.id) else {
-                    return Err(HostRefusal::internal(
-                        "the kept data of this tenant is moving: it is not moved back yet",
-                    ));
-                };
                 env.move_kept_account(to, previous_device_did)
                     .await
                     .map_err(HostRefusal::internal)?;
@@ -588,19 +590,23 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         };
         db_backend()
             .abandon_tenant(row, Some(&back), release)
-            .map_err(db_err)?;
+            .map_err(db_err)?
     } else {
         env.undo_first_join(&row.id, device)
             .await
             .map_err(HostRefusal::internal)?;
         db_backend()
             .abandon_tenant(row, None, release)
-            .map_err(db_err)?;
+            .map_err(db_err)?
+    };
+    // The record is no longer this attempt when a newer rejoin took it: the handle of that one
+    // (it reuses the tenant id) is not ours to end.
+    if ended {
+        handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, id| *id != row.id);
     }
-    handles()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, id| *id != row.id);
     Ok(())
 }
 
