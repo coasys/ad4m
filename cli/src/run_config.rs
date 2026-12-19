@@ -98,7 +98,7 @@ pub struct RunArgs {
         value_parser = non_empty(StringValueParser::new())
     )]
     pub network_bootstrap_seed: Option<String>,
-    /// The network to run on: development, staging or production. Default: the network this
+    /// The network to run on: development, staging, production or local. Default: the network this
     /// build is for. Must match the data folder's network (as `init --network`).
     #[arg(long, env = "AD4M_NETWORK", value_parser = non_empty(Network::parse))]
     pub network: Option<Network>,

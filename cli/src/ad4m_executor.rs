@@ -115,6 +115,11 @@ enum Domain {
     /// Print the executor log
     Log,
     Dev {
+        /// The network the command works on: development, staging, production or local.
+        /// Default: the network this build is for. `generate-bootstrap` publishes to that
+        /// network's bootstrap store and writes that network's seed.
+        #[arg(long, env = "AD4M_NETWORK", value_parser = run_config::non_empty(Network::parse))]
+        network: Option<Network>,
         #[command(subcommand)]
         command: DevFunctions,
     },
@@ -126,9 +131,9 @@ enum Domain {
         data_path: Option<String>,
         #[arg(short, long, action)]
         network_bootstrap_seed: Option<String>,
-        /// The network to initialise for: development, staging or production. Default: the
-        /// network this build is for. Each network has its own default data folder
-        /// (`~/.ad4m-dev`, `~/.ad4m-staging`, `~/.ad4m`) and compiled-in seed. A data folder
+        /// The network to initialise for: development, staging, production or local. Default:
+        /// the network this build is for. Each network has its own default data folder
+        /// (`~/.ad4m-dev`, `~/.ad4m-staging`, `~/.ad4m`, `~/.ad4m-local`) and compiled-in seed. A data folder
         /// already initialised for another network is refused; select its network to reuse it.
         /// Choosing production is announced loudly.
         #[arg(long, env = "AD4M_NETWORK", value_parser = run_config::non_empty(Network::parse))]
@@ -279,7 +284,11 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     });
 
-    if let Domain::Dev { command } = args.domain {
+    if let Domain::Dev { network, command } = args.domain {
+        if let Err(e) = rust_executor::init::select_network(network) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         dev::run(command).await?;
         return Ok(());
     };

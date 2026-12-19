@@ -258,7 +258,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   with `scripts/network-seed.cjs production` to `store.coasys.id` and `production`,
   and a production executor refuses a store from config, and every executor a seed of another
   network; a seed with no `network` does not parse and is refused. Each network has its own default data folder
-  (`~/.ad4m` production, `~/.ad4m-staging`, `~/.ad4m-dev`: `utils::ad4m_data_directory`, from
+  (`~/.ad4m` production, `~/.ad4m-staging`, `~/.ad4m-dev`, `~/.ad4m-local`: `utils::ad4m_data_directory`, from
   `Network::folder_suffix`), so a hand-built executor never touches the installed apps'
   (`ad4m_ldk::network::Network`, checked by `runtime_service::check_seed`); every seed names
   its store, and without one there is no store; a

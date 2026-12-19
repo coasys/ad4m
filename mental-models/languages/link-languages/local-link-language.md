@@ -20,7 +20,7 @@ The **local link language** (`local-link-language`) is a link language with no n
    - The Docker image runs its language language in this mode, on a `store/` directory in that language's storage directory, and seeds the bootstrap languages' `meta-<address>.json` and `bundle-<address>.js` files there at each start.
    - The link language has no such mode.
 
-Run with `ad4m-executor run --run-holochain false` and a seed from `node generate-seed.mjs . dist`.
+Run with `ad4m-executor run --run-holochain false` and `--network local` (the seed `seeds/local.json`).
 
 </details>
 
@@ -28,7 +28,7 @@ Run with `ad4m-executor run --run-holochain false` and a seed from `node generat
 
 - [bootstrap-languages/local/link-language.js](../../../bootstrap-languages/local/link-language.js): the link language.
 - [bootstrap-languages/local/README.md](../../../bootstrap-languages/local/README.md): shared-directory mode and seed generation.
-- [bootstrap-languages/local/generate-seed.mjs](../../../bootstrap-languages/local/generate-seed.mjs): writes `docker_seed.json`, the bundles and the language language's seeded store.
+- [bootstrap-languages/local/generate-seed.mjs](../../../bootstrap-languages/local/generate-seed.mjs): writes `docker_seed.json` and the bundles.
 - [docker/generate-seed.mjs](../../../docker/generate-seed.mjs), [docker-entrypoint.sh](../../../docker-entrypoint.sh): Docker use.
 - [tests/js/utils/sharedStores.ts](../../../tests/js/utils/sharedStores.ts), [tests/js/tests/integration-local.test.ts](../../../tests/js/tests/integration-local.test.ts): tests on the local languages.
 

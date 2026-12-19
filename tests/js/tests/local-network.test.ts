@@ -1,0 +1,92 @@
+/**
+ * The `local` network: an executor started on `--network local` (AD4M_NETWORK=local) takes the
+ * compiled-in seeds/local.json with no seed file given. Its services are all on this computer
+ * (no deployed service is named), its bootstrap languages are the plain-JS ones of
+ * bootstrap-languages/local, and the system languages load from the seed's own bundles. The seed
+ * of the other networks is another one: the development seed shares no language with it.
+ * Holochain is off (AD4M_RUN_HOLOCHAIN=false): nothing here needs a conductor.
+ */
+import path from "path";
+import os from "os";
+import fs from "fs";
+import { execFileSync, ChildProcess } from "child_process";
+import { fileURLToPath } from "url";
+import { Ad4mClient } from "@coasys/ad4m";
+import * as chai from "chai";
+import chaiAsPromised from "chai-as-promised";
+import { baseUrl, executorBinary, pollUntil, quitExecutor, spawnExecutor } from "../utils/utils";
+import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
+
+const expect = chai.expect;
+chai.use(chaiAsPromised);
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SEEDS = path.join(__dirname, "..", "..", "..", "seeds");
+const readSeed = (network: string) => JSON.parse(fs.readFileSync(path.join(SEEDS, `${network}.json`), "utf8"));
+
+const ADMIN_CREDENTIAL = "local-network-test-admin";
+const PASSPHRASE = "local-network-test-passphrase";
+
+describe("The local network", () => {
+    let dir: string;
+    let apiPort: number, hcAdminPort: number, hcAppPort: number;
+    let executor: ChildProcess;
+    let admin: Ad4mClient;
+    const seed = readSeed("local");
+
+    before(async () => {
+        [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
+        registerPorts([apiPort, hcAdminPort, hcAppPort]);
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), "ad4m-local-network-"));
+        const dataPath = path.join(dir, "data");
+        const env = { ...process.env, AD4M_NETWORK: "local" };
+        // No --network-bootstrap-seed: the executor's own compiled-in seed of the network.
+        execFileSync(executorBinary(), ["init", "--data-path", dataPath], { env });
+        // Nothing else is set up: the seed's language-language carries the bootstrap languages.
+        executor = await spawnExecutor(
+            ["run", "--app-data-path", dataPath, "--port", String(apiPort),
+             "--hc-admin-port", String(hcAdminPort), "--hc-app-port", String(hcAppPort),
+             "--run-dapp-server", "false", "--admin-credential", ADMIN_CREDENTIAL],
+            apiPort,
+            { env: { AD4M_NETWORK: "local", AD4M_RUN_HOLOCHAIN: "false" } },
+        );
+        admin = new Ad4mClient(baseUrl(apiPort), ADMIN_CREDENTIAL);
+    });
+
+    after(async () => {
+        admin?.close();
+        if (executor) await quitExecutor(executor, apiPort, ADMIN_CREDENTIAL);
+        deregisterPorts([apiPort, hcAdminPort, hcAppPort]);
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("reports the local network, whose services are all on this computer", async () => {
+        const { network } = await admin.runtime.info();
+        expect(network.name).to.equal("local");
+        const urls = [
+            network.holochainBootstrap, network.holochainRelay, network.hostingIndex,
+            network.linkServer, network.bootstrapStoreGateway, network.identityStore?.url ?? "",
+        ];
+        for (const url of urls) {
+            expect(["127.0.0.1", "localhost"], url).to.include(new URL(url).hostname);
+        }
+        for (const other of ["development", "staging", "production"]) {
+            const { bootstrapStoreGateway, linkServer } = readSeed(other);
+            expect(urls).to.not.include(bootstrapStoreGateway);
+            expect(urls).to.not.include(linkServer);
+        }
+    });
+
+    it("loads the local seed's languages as its system languages, and none of another network's", async () => {
+        await admin.agent.generate(PASSPHRASE);
+        for (const address of [seed.agentLanguage, seed.perspectiveLanguage, seed.neighbourhoodLanguage]) {
+            await pollUntil(async () => (await admin.languages.byAddress(address)).address === address,
+                { timeoutMs: 60000, label: `system language ${address} loaded` });
+        }
+        for (const other of ["development", "staging", "production"]) {
+            const foreign = readSeed(other).agentLanguage;
+            expect(foreign).to.not.equal(seed.agentLanguage);
+            await expect(admin.languages.byAddress(foreign)).to.be.rejected;
+        }
+    });
+});

@@ -206,7 +206,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Neighbourhood expression** (`NeighbourhoodExpression`, `DecoratedNeighbourhoodExpression`, `bootstrap-languages/neighbourhood-language/`): The signed `Neighbourhood { link_language, meta }` that the system language with the alias `neighbourhood` stores. Example: "Publishing stores the neighbourhood expression and gives its URL." [Neighbourhood and perspective languages](languages/other-kinds/neighbourhood-and-perspective-languages.md)
 
-**Network** (`networks.json`, `seeds/<network>.json`): One set of public services (`development`, `staging`, `production`) that an executor is selected for; its seed and seed hash identify it. Example: "The dev build runs on the development network." [Networks](agents/executor/networks.md)
+**Network** (`networks.json`, `seeds/<network>.json`): One set of public services and bootstrap languages (`development`, `staging`, `production`, `local`) that an executor is selected for; its seed and seed hash identify it. Example: "The dev build runs on the development network." [Networks](agents/executor/networks.md)
 
 **Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. The executor sends each new match to the owner's events and to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
 

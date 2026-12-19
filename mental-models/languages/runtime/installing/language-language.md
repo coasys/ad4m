@@ -10,8 +10,8 @@ The **language language** is the system language that stores and serves other la
 
 | Variant | Storage | Used by |
 |---|---|---|
-| `bootstrap-languages/language-language` | HTTP: a Cloudflare Workers KV (key-value) proxy (`PROXY_URL` constant) | the compiled seeds (`seeds/development.json`, `seeds/staging.json`, `seeds/production.json`) — the same proxy for all three until per-network language builds |
-| `bootstrap-languages/local/language-language.js` | `ad4m:host` KV, or files in `storagePath` | local seed, Docker, integration tests |
+| `bootstrap-languages/language-language` | HTTP: a Cloudflare Workers KV (key-value) proxy (`PROXY_URL`, the network's `bootstrapStoreGateway` written in at build time) | the compiled seeds of `development`, `staging` and `production`, each built for its own network with its own proxy |
+| `bootstrap-languages/local/language-language.js` | `ad4m:host` KV, or files in `storagePath`; the seed's bundle also carries the bootstrap languages | local seed, Docker, integration tests |
 
 1. Publish: `expressionCreate({bundle, meta})` hashes the bundle and signs `meta` with `agentCreateSignedExpression`. The default variant stores the bundle and then `meta-<hash>`; an existing key counts as stored, and any other store failure throws. The local variant stores `meta-<hash>` and then `bundle-<hash>`, so a failed bundle write leaves the meta behind.
 2. Get meta: `expressionGet(address)` returns the signed meta expression. The default variant keeps each meta it reads in memory and answers later reads from there. A miss is not kept, so the next read asks again, and two reads of an uncached meta at the same time both go to the proxy. The local variant reads its storage on every call.

@@ -158,8 +158,10 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
   `@we/agent-tools`) stay in coasys/we and are not built here.
 
 The APK is built with the identity store (`identityStore`: URL and keys) of the
-default network's seed (`seeds/<network>.json`; `seeds/default-network.txt` names it; all three
-seeds are compiled into every executor). Each job belongs to one
+default network's seed (`seeds/<network>.json`; `seeds/default-network.txt` names it; every
+seed is compiled into every executor, each with bootstrap languages of its own: the languages are
+built and published per network by `.github/workflows/bootstrap-publish.yml`, in the GitHub
+environments `bootstrap-publish-development`, `-staging` and `-production`). Each job belongs to one
 network: the committed default is development's (a build nobody sealed), a staging release
 (`publish_staging.yml`) first runs `.github/actions/seal-network`, which writes `staging`
 into `seeds/default-network.txt`, and a production release (`publish.yml`) writes `production`

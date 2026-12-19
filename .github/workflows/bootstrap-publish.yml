@@ -1,15 +1,17 @@
-# Keeps the network seeds equal to the bootstrap languages on dev, with no
-# person in the loop. On every push to dev that touches cli/seed_proto.json or
-# a language it references, it builds those languages, publishes them with the
-# trusted agent of the `bootstrap-publish` environment (`ad4m-executor dev
-# generate-bootstrap`, which writes seeds/development.json), propagates the new
-# language fields to staging and production with scripts/build-network-seeds.mjs,
-# and commits seeds/. staging and main get the seeds through the usual
-# release merge; their release workflows refuse a seed whose languages are not
-# in the store (.github/actions/check-seed-published).
+# Keeps every network's seed equal to its own bootstrap languages, with no person in
+# the loop. Every network (development, staging, production) has languages of its own:
+# the same sources built for that network (AD4M_NETWORK, bootstrap-languages/network-build.ts),
+# so each has its own hashes, its own language-language bundle and its own store.
+# On every push to dev that touches cli/seed_proto.json or a language it references, the
+# workflow builds the languages once per network, publishes each network's with the
+# trusted agent of that network's environment (`ad4m-executor --network <network> dev
+# generate-bootstrap`, which writes seeds/<network>.json), and commits seeds/. staging and
+# main get the seeds through the usual release merge; their release workflows refuse a
+# seed whose languages are not in its store (.github/actions/check-seed-published).
 #
-#   languages ─┐                       (no secrets, Actions cache)
-#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish)
+#   languages[network] ─┐                  (no secrets, Actions cache)
+#   executor ───────────┴─▶ publish[network] ─▶ commit
+#                       (environment: bootstrap-publish-<network>)
 #
 # - languages, executor: build with no secrets, so nothing `pnpm install` or a
 #   build script runs can read the key. They take what earlier runs built from
@@ -17,12 +19,15 @@
 #   the compiled dependency crates. Every key holds the CI image, so a new
 #   image builds them again. A run on dev reads only entries that runs on dev
 #   wrote; entries from PR runs stay in the PR's scope.
-# - publish: the key, the built bundles and the built executor, nothing else.
-#   Publishing a language that is already in the store is a no-op, so a run
-#   whose bundles did not move writes the same seed and commits nothing.
-# - commit: pushes the new seed straight to dev with the GitHub App token, or,
+# - publish: one job per network, with that network's environment
+#   (bootstrap-publish-development, -staging, -production), each holding its own
+#   AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE: the key, the network's built
+#   bundles and the built executor, nothing else. Publishing a language that is already in
+#   the store is a no-op, so a run whose bundles did not move writes the same seed.
+# - commit: pushes the new seeds straight to dev with the GitHub App token, or,
 #   without the App or when dev refuses the push, opens or updates one
-#   "bootstrap seed" PR into dev.
+#   "bootstrap seed" PR into dev. It refuses seeds that share a language
+#   (scripts/build-network-seeds.mjs checks it).
 #
 # The seed files are not in the path filter, so the seed commit does not start
 # another run.
@@ -72,10 +77,15 @@ defaults:
 
 jobs:
   languages:
+    name: languages (${{ matrix.network }})
     if: ${{ github.ref == 'refs/heads/dev' }}
     # GitHub-hosted: a self-hosted runner keeps files between jobs.
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        network: [development, staging, production]
     container:
       image: *ci-image
     env:
@@ -144,7 +154,11 @@ jobs:
 
       - run: pnpm install --no-frozen-lockfile
 
-      - name: Build the languages the seed proto publishes
+      - name: Build the languages the seed proto publishes, for ${{ matrix.network }}
+        # The network enters every bundle (its service URLs, a banner) and every DNA (its
+        # network seed), so these bundles have addresses no other network's have.
+        env:
+          AD4M_NETWORK: ${{ matrix.network }}
         run: |
           mapfile -t filters < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage | .resource)][]
             | capture("^\\.\\./(?<d>bootstrap-languages/[^/]+)/").d | "--filter=./" + .' cli/seed_proto.json | sort -u)
@@ -153,7 +167,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bootstrap-bundles
+          name: bootstrap-bundles-${{ matrix.network }}
           path: bootstrap-languages/*/build/bundle.js
           if-no-files-found: error
           retention-days: 3
@@ -197,16 +211,21 @@ jobs:
           retention-days: 3
 
   publish:
+    name: publish (${{ matrix.network }})
     needs: [languages, executor]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
       image: *ci-image
-    # Holds AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE. Its
-    # deployment branches are dev, staging and main.
-    environment: bootstrap-publish
-    outputs:
-      changed: ${{ steps.diff.outputs.changed }}
+    strategy:
+      fail-fast: false
+      matrix:
+        network: [development, staging, production]
+    # One environment per network; each holds that network's own
+    # AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE (the key of an agent in
+    # the network's trustedAgents in networks.json). Their deployment branches are dev,
+    # staging and main.
+    environment: bootstrap-publish-${{ matrix.network }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -214,7 +233,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: bootstrap-bundles
+          name: bootstrap-bundles-${{ matrix.network }}
           path: bootstrap-languages
 
       - uses: actions/download-artifact@v4
@@ -227,10 +246,11 @@ jobs:
         env:
           AD4M_BOOTSTRAP_AGENT_JSON: ${{ secrets.AD4M_BOOTSTRAP_AGENT_JSON }}
           AD4M_BOOTSTRAP_PASSPHRASE: ${{ secrets.AD4M_BOOTSTRAP_PASSPHRASE }}
+          NETWORK: ${{ matrix.network }}
         run: |
           set -euo pipefail
           if [ -z "$AD4M_BOOTSTRAP_AGENT_JSON" ] || [ -z "$AD4M_BOOTSTRAP_PASSPHRASE" ]; then
-            echo "::error::The bootstrap-publish environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
+            echo "::error::The bootstrap-publish-$NETWORK environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
             exit 1
           fi
           # Every file written from here on, the agent copy in
@@ -244,42 +264,35 @@ jobs:
           unset AD4M_BOOTSTRAP_AGENT_JSON AD4M_BOOTSTRAP_PASSPHRASE
           chmod +x ../target/release/ad4m-executor
           # `-`: the passphrase comes from stdin, not the process's arguments.
-          # The proto's seedOutputs is seeds/development.json.
+          # Publishes to this network's store and writes seeds/$NETWORK.json.
           printf '%s\n' "$passphrase" \
-            | ../target/release/ad4m-executor dev generate-bootstrap "$agent" - seed_proto.json
-          cd ..
-          # The other networks' seeds pin the same languages: propagate them.
-          node scripts/build-network-seeds.mjs all
+            | ../target/release/ad4m-executor dev --network "$NETWORK" generate-bootstrap "$agent" - seed_proto.json
 
       # A language someone else uploaded first keeps that uploader's meta: the
       # publish counts the existing key as stored. Nothing is committed then.
       - name: Every language the new seed pins is installable
         uses: ./.github/actions/check-seed-published
         with:
-          seed: seeds/development.json
+          seed: seeds/${{ matrix.network }}.json
 
       - name: Did the seed change?
-        id: diff
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          if git diff --quiet -- seeds/; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "The seed did not change: dev already pins these languages." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+          if git diff --quiet -- "seeds/$NETWORK.json"; then
+            echo "The $NETWORK seed did not change: it already pins these languages." >> "$GITHUB_STEP_SUMMARY"
           fi
+        env:
+          NETWORK: ${{ matrix.network }}
 
       - uses: actions/upload-artifact@v4
-        if: ${{ steps.diff.outputs.changed == 'true' }}
         with:
-          name: seed
-          path: seeds/
+          name: seed-${{ matrix.network }}
+          path: seeds/${{ matrix.network }}.json
           if-no-files-found: error
           retention-days: 14
 
   commit:
     needs: publish
-    if: ${{ needs.publish.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Holds AD4M_SEED_APP_ID and AD4M_SEED_APP_PRIVATE_KEY: the GitHub App on
@@ -308,9 +321,10 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token || github.token }}
 
+      # seed-<network>/<network>.json, one artifact per publish job.
       - uses: actions/download-artifact@v4
         with:
-          name: seed
+          pattern: seed-*
           path: ${{ runner.temp }}/seed
 
       - name: Commit the seed to dev
@@ -329,11 +343,15 @@ jobs:
           Published and written by ad4m-executor dev generate-bootstrap in
           $RUN_URL"
           # Puts the run's languages on HEAD. Fails when HEAD already has them.
-          # Only the language fields come from the artifact (its development.json); every
-          # network profile is HEAD's own networks.json, so a profile change that reached dev
-          # after this run's build is not put back.
+          # Only the language fields come from each network's artifact; every network
+          # profile is HEAD's own networks.json, so a profile change that reached dev after
+          # this run's build is not put back. The last check refuses seeds that share a
+          # language or carry another network's URLs.
           commit_seed() {
-            node scripts/build-network-seeds.mjs all --languages "$SEED/development.json"
+            for network in development staging production; do
+              node scripts/build-network-seeds.mjs "$network" --languages "$SEED/seed-$network/$network.json"
+            done
+            node scripts/build-network-seeds.mjs all --check --no-placeholders
             if git diff --quiet -- "${files[@]/#/seeds/}"; then return 1; fi
             git commit -q -m "$message" -- "${files[@]/#/seeds/}"
           }

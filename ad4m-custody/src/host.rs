@@ -21,6 +21,7 @@ pub fn secret_namespace(network: Network) -> &'static str {
         Network::Production => "production:",
         Network::Staging => "",
         Network::Development => "development:",
+        Network::Local => "local:",
     }
 }
 
@@ -36,6 +37,7 @@ pub fn custody_dir(home: &Path, network: Network) -> PathBuf {
             Network::Production => "coasys-production",
             Network::Staging => "coasys",
             Network::Development => "coasys-dev",
+            Network::Local => "coasys-local",
         })
         .join("custody")
 }
@@ -53,6 +55,9 @@ mod tests {
         assert!(development.ends_with("coasys-dev/custody"));
         assert_ne!(development, staging);
         assert_ne!(development, production);
+        let local = custody_dir(home, Network::Local);
+        assert!(local.ends_with("coasys-local/custody"));
+        assert_ne!(local, development);
         // Staging keeps the folder of the builds made before the split: their keys stay found.
         assert!(staging.ends_with("coasys/custody"));
         assert!(production.ends_with("coasys-production/custody"));
@@ -64,5 +69,6 @@ mod tests {
         assert_eq!(secret_namespace(Network::Staging), "");
         assert_eq!(secret_namespace(Network::Production), "production:");
         assert_eq!(secret_namespace(Network::Development), "development:");
+        assert_eq!(secret_namespace(Network::Local), "local:");
     }
 }

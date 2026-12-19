@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn choosing_production_is_always_said_loudly() {
         use ad4m_ldk::network::Network::*;
-        for built in [Development, Staging, Production] {
+        for built in ad4m_ldk::network::Network::ALL {
             let warning = super::selection_warning(Production, built).unwrap();
             assert!(warning.contains("PRODUCTION"), "{warning}");
         }
@@ -659,14 +659,14 @@ mod tests {
 
     fn other_network() -> &'static str {
         match built_for() {
-            Network::Development | Network::Staging => "production",
+            Network::Development | Network::Staging | Network::Local => "production",
             Network::Production => "staging",
         }
     }
 
     /// Every network but this build's.
     fn other_networks() -> Vec<Network> {
-        [Network::Development, Network::Staging, Network::Production]
+        Network::ALL
             .into_iter()
             .filter(|n| *n != built_for())
             .collect()
@@ -683,11 +683,11 @@ mod tests {
         assert!(err.to_string().contains("cannot be hashed"), "{err}");
     }
 
-    /// A build refuses the seed and the data folder of each of the other two networks, with the
+    /// A build refuses the seed and the data folder of each of the other networks, with the
     /// network named, and a folder without a seed file or with this build's seed is taken.
     #[test]
     fn a_build_refuses_the_seed_and_folder_of_every_other_network() {
-        assert_eq!(other_networks().len(), 2);
+        assert_eq!(other_networks().len(), Network::ALL.len() - 1);
         for other in other_networks() {
             let err = check_seed_text(&seed_of(other.as_str())).unwrap_err();
             assert!(err.to_string().contains(other.as_str()), "{err}");

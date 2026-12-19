@@ -79,7 +79,7 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 ## The sidecar
 
-`ad4m-custody --executor-port <port> --network <development|staging|production> [--custody-dir <dir>]`. The
+`ad4m-custody --executor-port <port> --network <development|staging|production|local> [--custody-dir <dir>]`. The
 network is required (exit 2 without it): an app of one network keeps its master keys, pending incepts and
 Secret Service / keychain item names apart from the other two's (see below). A `--custody-dir` override must
 name a different directory for each network, or the two share one file vault. It reaches the executor with the

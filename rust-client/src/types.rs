@@ -148,7 +148,7 @@ pub struct RuntimeInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkDescriptor {
-    /// `development`, `staging` or `production`.
+    /// `development`, `staging`, `production` or `local`.
     pub name: String,
     /// The canonical hash of the bootstrap seed (`sha256:` of its canonical JSON).
     pub seed_hash: String,

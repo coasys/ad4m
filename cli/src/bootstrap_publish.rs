@@ -21,29 +21,21 @@ pub struct SeedProto {
     pub perspective_language: LanguageInstance,
     #[serde(rename = "alsoPublish")]
     pub also_publish: Vec<LanguageInstance>,
-    /// The seed's `trustedAgents`. The publishing agent must be one of them.
-    /// Without the field the seed trusts only the publishing agent.
-    #[serde(rename = "trustedAgents", default)]
-    pub trusted_agents: Vec<String>,
-    /// The files the seed is written to, relative to the working directory.
-    #[serde(rename = "seedOutputs", default = "default_seed_outputs")]
-    pub seed_outputs: Vec<String>,
 }
 
-fn default_seed_outputs() -> Vec<String> {
-    vec!["../seeds/development.json".to_string()]
-}
-
-/// A publish has to write the seed somewhere: the languages it publishes can't
-/// be taken back, so a proto with an empty `seedOutputs` is an error.
-pub fn check_seed_outputs(outputs: &[String]) -> Result<(), String> {
-    if outputs.is_empty() {
+/// The file a publish on `network` writes its seed to, relative to the working directory
+/// (`cli/`): that network's own seed. The `local` network has none: its languages are the
+/// plain-JS ones of `bootstrap-languages/local`, and `scripts/build-network-seeds.mjs`
+/// writes its seed from them.
+pub fn seed_output_path(network: ad4m_ldk::network::Network) -> Result<String, String> {
+    if network == ad4m_ldk::network::Network::Local {
         return Err(
-            "the seed proto's seedOutputs is empty: the published languages would be in no seed"
+            "the local network's seed is written by scripts/build-network-seeds.mjs from \
+             bootstrap-languages/local, not by a publish"
                 .to_string(),
         );
     }
-    Ok(())
+    Ok(format!("../seeds/{}.json", network.as_str()))
 }
 
 /// The text of the seed a publish writes: the `published` languages and trusted agents, and
@@ -72,21 +64,25 @@ pub fn seed_text(published: &BootstrapSeed) -> String {
     serde_json::to_string_pretty(&seed).expect("a seed serialises")
 }
 
-/// The seed's `trustedAgents` for a publish signed by `publisher`. Every
-/// language in the seed is signed by the publisher, and a node installs only
-/// languages signed by a trusted agent, so a list without the publisher is an
-/// error.
-pub fn seed_trusted_agents(proto: &[String], publisher: &str) -> Result<Vec<String>, String> {
-    if proto.is_empty() {
+/// The seed's `trustedAgents` for a publish signed by `publisher` on a network whose seed
+/// trusts `network_agents` (`networks.json`). Every language in the seed is signed by the
+/// publisher, and an executor installs only languages signed by a trusted agent, so a list
+/// without the publisher is an error. A network that names no agent yet trusts the
+/// publisher.
+pub fn seed_trusted_agents(
+    network_agents: &[String],
+    publisher: &str,
+) -> Result<Vec<String>, String> {
+    if network_agents.is_empty() {
         return Ok(vec![publisher.to_string()]);
     }
-    if !proto.iter().any(|did| did == publisher) {
+    if !network_agents.iter().any(|did| did == publisher) {
         return Err(format!(
-            "the publishing agent {publisher} is not in the seed proto's trustedAgents {proto:?}: \
-             nodes would refuse every language it publishes"
+            "the publishing agent {publisher} is not in the network's trustedAgents \
+             {network_agents:?}: executors would refuse every language it publishes"
         ));
     }
-    Ok(proto.to_vec())
+    Ok(network_agents.to_vec())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -131,13 +127,23 @@ pub async fn start_publishing(
     green_ln!("Unlocked agent\n");
 
     // Checked before anything is published: a published language can't be
-    // taken back.
-    if let Err(error) = check_seed_outputs(&seed_proto.seed_outputs) {
-        colour::red_ln!("Not publishing: {}", error);
-        exit(1);
-    }
+    // taken back. The network is the selected one (`--network`, `AD4M_NETWORK`); its seed is
+    // where the languages go and its `trustedAgents` are who may sign them.
+    let network = rust_executor::runtime_service::selected_network();
+    let seed_output = match seed_output_path(network) {
+        Ok(path) => path,
+        Err(error) => {
+            colour::red_ln!("Not publishing: {}", error);
+            exit(1);
+        }
+    };
+    let network_agents = serde_json::from_str::<BootstrapSeed>(
+        rust_executor::runtime_service::embedded_seed(network),
+    )
+    .expect("the compiled-in seed parses")
+    .trusted_agents;
     let trusted_agents = match seed_trusted_agents(
-        &seed_proto.trusted_agents,
+        &network_agents,
         &agent.did.expect("an unlocked agent has a DID"),
     ) {
         Ok(trusted_agents) => trusted_agents,
@@ -242,10 +248,8 @@ pub async fn start_publishing(
 
     //Save the bootstrap seed
     let bootstrap_seed_json = seed_text(&bootstrap_seed);
-    for output in &seed_proto.seed_outputs {
-        fs::write(output, &bootstrap_seed_json).unwrap();
-        green_ln!("Bootstrap seed saved to {}", output);
-    }
+    fs::write(&seed_output, &bootstrap_seed_json).unwrap();
+    green_ln!("Bootstrap seed saved to {}", seed_output);
     green_ln!("\n\nBootstrap seed generated. Finishing...");
     exit(0);
 }
@@ -261,9 +265,16 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_seed_outputs_list_is_refused() {
-        assert!(check_seed_outputs(&[]).is_err());
-        assert!(check_seed_outputs(&["../seeds/development.json".to_string()]).is_ok());
+    fn every_network_publishes_into_its_own_seed_but_local() {
+        use ad4m_ldk::network::Network;
+        for network in [Network::Development, Network::Staging, Network::Production] {
+            assert_eq!(
+                seed_output_path(network).unwrap(),
+                format!("../seeds/{}.json", network.as_str())
+            );
+        }
+        let error = seed_output_path(Network::Local).unwrap_err();
+        assert!(error.contains("build-network-seeds"), "{error}");
     }
 
     #[test]
@@ -287,17 +298,16 @@ mod tests {
         assert!(error.contains(PUBLISHER), "{error}");
     }
 
-    /// The repo's seed proto names the trusted agents of the committed development seed and
-    /// writes `seeds/development.json`, so a publish keeps them.
+    /// The repo's seed proto names languages only: the agents that sign them and the seed they
+    /// land in come from the network a publish runs on, never from the proto.
     #[test]
-    fn the_repo_seed_proto_matches_the_committed_seed() {
-        let proto = repo_proto();
-        let seed: BootstrapSeed = serde_json::from_str(
-            rust_executor::runtime_service::embedded_seed(ad4m_ldk::network::Network::Development),
-        )
-        .unwrap();
-        assert_eq!(proto.trusted_agents, seed.trusted_agents);
-        assert_eq!(proto.seed_outputs, vec!["../seeds/development.json"]);
+    fn the_repo_seed_proto_names_no_network_values() {
+        let value: serde_json::Value =
+            serde_json::from_str(include_str!("../seed_proto.json")).unwrap();
+        for field in ["trustedAgents", "seedOutputs"] {
+            assert!(value.get(field).is_none(), "the proto has {field}");
+        }
+        assert!(!repo_proto().link_languages.is_empty());
     }
 
     /// Publishing preserves language material and the network, but adds the selected

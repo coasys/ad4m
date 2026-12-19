@@ -253,14 +253,15 @@ one network, fixed when it is built: a production release carries the seed with
 builds included, is a development build: `"network": "development"` and the staging store.
 A production build refuses `identity.storeUrl`, `identity.storeKeys`, and every build a
 `--network-bootstrap-seed` or data folder of another network, and exits naming the setting; a
-staging or development build accepts the store settings (tests, a local store). The three
-networks do not share a default data folder, so one computer can keep all three:
+staging or development build accepts the store settings (tests, a local store), as does the `local` network (`--network local`, see [Networks](/developer-guides/networks)). The
+networks do not share a default data folder, so one computer can keep them all:
 
 | Build | Data folder |
 |---|---|
 | production | `~/.ad4m` |
 | staging | `~/.ad4m-staging` |
 | development | `~/.ad4m-dev` |
+| local (`--network local`) | `~/.ad4m-local` |
 
 **Upgrade from an earlier build.** Earlier builds of every network used `~/.ad4m`. A staging
 executor now starts in an empty `~/.ad4m-staging`, and a production executor refuses an existing
