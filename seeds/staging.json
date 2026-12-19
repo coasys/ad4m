@@ -1,5 +1,6 @@
 {
   "trustedAgents": [
+    "did:key:z6MkveZmYGKGJojB5YYbAQRvCjFd1DfnBMeTFpccuCuRtNuM",
     "did:key:z6MkgtBC3UaxNLt5SFJmxHtzFUUeJLCxLiP8DTqJgwF9uCkv",
     "did:key:z6MkvPpWxwXAnLtMcoc9sX7GEoJ96oNnQ3VcQJRLspNJfpE7"
   ],

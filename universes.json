@@ -4,14 +4,11 @@
     "development.identityStore.keys: the store-dev.coasys.app key was made on the dev host under Nico's dev-only exception; Josh may ask for a human-made key, which would replace it.",
     "production.identityStore: store.coasys.app or store.coasys.id is undecided; store.coasys.id is what #2206 uses. Its keys come from the repository variable PRODUCTION_IDENTITY_STORE_KEYS when a production build is sealed.",
     "staging: the -staging.coasys.app services of the design are not live yet, so staging keeps today's live services.",
-    "staging.trustedAgents, production.trustedAgents: still the development publisher; replace each with the DID of the agent whose key is in that universe's bootstrap-publish environment before its first publish."
+    "staging.trustedAgents: the first DID is the staging publisher (its key is in bootstrap-publish-staging). The two others are the earlier publishers, which signed the languages of staging spaces made before the move to bootstrap-staging.coasys.app; remove them when the staging gateway's read-through (FALLBACK_GATEWAY) ends."
   ],
   "universes": {
     "development": {
-      "trustedAgents": [
-        "did:key:z6MkgtBC3UaxNLt5SFJmxHtzFUUeJLCxLiP8DTqJgwF9uCkv",
-        "did:key:z6MkvPpWxwXAnLtMcoc9sX7GEoJ96oNnQ3VcQJRLspNJfpE7"
-      ],
+      "trustedAgents": ["did:key:z6MkoKuf8zk5FpRdu3JWywdCbECs6qSGTYegKJMu24ka2qBJ"],
       "identityStore": {
         "url": "https://store-dev.coasys.app",
         "keys": ["z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166"]
@@ -26,6 +23,7 @@
     },
     "staging": {
       "trustedAgents": [
+        "did:key:z6MkveZmYGKGJojB5YYbAQRvCjFd1DfnBMeTFpccuCuRtNuM",
         "did:key:z6MkgtBC3UaxNLt5SFJmxHtzFUUeJLCxLiP8DTqJgwF9uCkv",
         "did:key:z6MkvPpWxwXAnLtMcoc9sX7GEoJ96oNnQ3VcQJRLspNJfpE7"
       ],
@@ -42,10 +40,7 @@
       "webApp": "https://staging.coasys.app"
     },
     "production": {
-      "trustedAgents": [
-        "did:key:z6MkgtBC3UaxNLt5SFJmxHtzFUUeJLCxLiP8DTqJgwF9uCkv",
-        "did:key:z6MkvPpWxwXAnLtMcoc9sX7GEoJ96oNnQ3VcQJRLspNJfpE7"
-      ],
+      "trustedAgents": ["did:key:z6MkgGRfygE8e6KzqytmnsNqkPay1PquBt7g2asRjPgFXdSW"],
       "identityStore": {
         "url": "https://store.coasys.id",
         "keys": []
