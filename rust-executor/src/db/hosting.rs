@@ -260,7 +260,8 @@ impl Ad4mDb {
     /// [`insert_tenant`](Self::insert_tenant) and, with it in one transaction, the login of the
     /// account `did` (`users`, as `add_user_prehashed` writes it): both rows are written or
     /// neither, so a stop between them leaves no record holding a slot for an account nobody
-    /// can sign in to. `LiveExists` writes nothing.
+    /// can sign in to. `LiveExists` writes nothing. A login the table refuses (an email or a DID that
+    /// has an account) is an error, and the record is rolled back; the other account stays.
     pub fn add_user_with_tenant(
         &self,
         tenant: &TenantRow,
@@ -272,7 +273,7 @@ impl Ad4mDb {
         let inserted = insert_tenant_on(&tx, tenant)?;
         if inserted == TenantInsert::Inserted {
             tx.execute(
-                "INSERT OR IGNORE INTO users (did, email, password_hash) VALUES (?1, ?2, ?3)",
+                "INSERT INTO users (did, email, password_hash) VALUES (?1, ?2, ?3)",
                 params![did, email, password_hash],
             )?;
             tx.commit()?;
@@ -1025,6 +1026,38 @@ mod tests {
             .is_err());
         assert!(db.tenant("t-3").unwrap().is_none());
         assert_eq!(users(&db), 1);
+    }
+
+    #[test]
+    fn a_login_that_writes_no_row_rolls_the_tenant_back_and_keeps_the_other_account() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.add_user_with_tenant(
+            &row("t-1", "did:scid:a", "pending"),
+            "did:key:u1",
+            "a@x",
+            "h",
+        )
+        .unwrap();
+        // The same email for another person: the login is refused, so the tenant is too.
+        assert!(db
+            .add_user_with_tenant(
+                &row("t-2", "did:scid:b", "pending"),
+                "did:key:u2",
+                "a@x",
+                "h",
+            )
+            .is_err());
+        assert!(db.tenant("t-2").unwrap().is_none());
+        let logins: Vec<String> = db
+            .conn
+            .prepare("SELECT did FROM users")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(logins, ["did:key:u1"]);
+        assert!(db.tenant("t-1").unwrap().is_some());
     }
 
     #[test]
