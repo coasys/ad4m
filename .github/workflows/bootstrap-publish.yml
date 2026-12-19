@@ -59,7 +59,6 @@ on:
       - scripts/install-hc-toolchain.sh
       - bootstrap-languages/universe-build.ts
       - universes.json
-      - universes.json
       - .github/workflows/bootstrap-publish.yml
       - .github/actions/check-seed-published/**
   workflow_dispatch:

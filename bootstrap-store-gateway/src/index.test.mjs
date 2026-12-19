@@ -62,6 +62,17 @@ test('a body without a string key and value, or a key with other characters, is 
   assert.equal((await call(env, 'POST', '/', { key: 'QmA' })).status, 400);
   assert.equal((await call(env, 'POST', '/', { key: '../x', value: 'v' })).status, 400);
   assert.equal((await call(env, 'GET', '/?key=a/b')).status, 400);
+  assert.equal((await call(env, 'GET', '/?key=..')).status, 400);
+  assert.equal((await call(env, 'GET', '/object/%E0%A4%A')).status, 400);
+});
+
+test('the fallback gateway is followed only to an https url', async (t) => {
+  const old = 'https://old-gateway.example';
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    if (String(input) === `${old}/?key=QmA`) return Response.json({ url: 'http://169.254.169.254/latest' });
+    throw new Error(`fetched ${input}`);
+  });
+  assert.equal((await call({ STORE: bucket(), FALLBACK_GATEWAY: old }, 'GET', '/object/QmA')).status, 404);
 });
 
 test('a key only the fallback gateway holds is read from it once, then served from this bucket', async (t) => {

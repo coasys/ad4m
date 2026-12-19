@@ -13,7 +13,7 @@
 //   - a first line `// ad4m-universe: <name>`, so that a language that holds no URL (the agent
 //     language, the embedding vector language) still has another address on every universe.
 //
-// The Holochain DNAs take the universe as their `universe_seed` (`hc-dna-build.sh`), and the Rust
+// The Holochain DNAs take the universe as their `network_seed` value `ad4m-universe-<name>` (`hc-dna-build.sh`), and the Rust
 // agent language its banner (`centralized-agent-language/rust-impl/inline.mjs`), the same way.
 //
 // Usage in an esbuild.ts:

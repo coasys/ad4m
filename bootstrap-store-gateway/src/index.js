@@ -12,7 +12,8 @@ const CORS = {
   'access-control-max-age': '86400',
 };
 const MAX_VALUE_BYTES = 25 * 1024 * 1024;
-const KEY = /^[A-Za-z0-9._-]{1,256}$/;
+// No leading dot, so `.` and `..` are not keys.
+const KEY = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,255}$/;
 
 const text = (body, status = 200) => new Response(body, { status, headers: { ...CORS, 'content-type': 'text/plain' } });
 
@@ -21,10 +22,10 @@ async function readThrough(env, key) {
   if (!env.FALLBACK_GATEWAY) return null;
   const located = await fetch(`${env.FALLBACK_GATEWAY.replace(/\/$/, '')}/?key=${encodeURIComponent(key)}`);
   if (!located.ok) return null;
-  const { url } = await located.json();
-  if (typeof url !== 'string') return null;
+  const url = await located.json().then((answer) => answer?.url, () => null);
+  if (typeof url !== 'string' || !url.startsWith('https://')) return null;
   const object = await fetch(url);
-  if (!object.ok) return null;
+  if (!object.ok || Number(object.headers.get('content-length')) > MAX_VALUE_BYTES) return null;
   const value = await object.text();
   if (new TextEncoder().encode(value).length > MAX_VALUE_BYTES) return null;
   await env.STORE.put(key, value, { onlyIf: { etagDoesNotMatch: '*' } });
@@ -61,7 +62,12 @@ export default {
     }
 
     if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname.startsWith('/object/')) {
-      const key = decodeURIComponent(url.pathname.slice('/object/'.length));
+      let key;
+      try {
+        key = decodeURIComponent(url.pathname.slice('/object/'.length));
+      } catch {
+        return text('Invalid key', 400);
+      }
       if (!KEY.test(key)) return text('Invalid key', 400);
       const object = await env.STORE.get(key);
       const body = object ? object.body : await readThrough(env, key);

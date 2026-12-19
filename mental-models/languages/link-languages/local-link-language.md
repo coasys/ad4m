@@ -19,7 +19,7 @@ The **local link language** (`local-link-language`) is a link language with no n
    - Several executors that point at one directory see each other's languages, neighbourhoods and profiles.
    - The link language has no such mode.
 
-Run with `ad4m-executor run --run-holochain false` and `--network local` (the code's flag for the `local` universe; the seed `seeds/local.json`).
+Run with `ad4m-executor run --run-holochain false` and `--universe local` (the seed `seeds/local.json`).
 
 </details>
 

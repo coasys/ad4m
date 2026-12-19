@@ -8,7 +8,7 @@ The store of a universe's language bundles, language metas, neighbourhood expres
 | `GET /?key=<key>` | `200 {"url": "<gateway>/object/<key>"}` |
 | `GET /object/<key>` | `200` the value as `text/plain;charset=UTF-8`, or `404` |
 
-A key is 1 to 256 characters of `A-Z a-z 0-9 . _ -`; a value is at most 25 MiB. The binding `STORE` is the R2 bucket. The worker holds no secret. Anyone can store a new key; no key can be overwritten, and readers use only the content hashes a seed names.
+A key is 1 to 256 characters of `A-Z a-z 0-9 . _ -` and does not start with `.`; a value is at most 25 MiB. The binding `STORE` is the R2 bucket. The worker holds no secret. Anyone can store a new key; no key can be overwritten, and readers use only the content hashes a seed names.
 
 ## Universes
 
@@ -41,6 +41,7 @@ Check (replace `G` with the universe's gateway):
 ```bash
 G=https://bootstrap-dev.coasys.app
 curl -s -X POST $G/ -H 'content-type: application/json' -d '{"key":"probe-1","value":"hello"}'   # Stored
+curl -s -X POST $G/ -H 'content-type: application/json' -d '{"key":"probe-1","value":"other"}'   # Key already exists
 curl -s "$G/?key=probe-1"                                     # {"url":".../object/probe-1"}
 curl -s "$G/object/probe-1"                                   # hello
 ```
