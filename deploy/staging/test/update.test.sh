@@ -828,5 +828,32 @@ check "a deploy calls the stub for staging and prod" \
 check "and clears pending after both" \
   [ "$(jq -r .link_server_pending "$T/state23/status.json")" = null ]
 
+# 29. An automatic rollback killed while it copies the snapshot back: `current`
+# still names the rejected build and the data dir is half a snapshot. The next
+# run rolls back again; the rejected build's data, moved aside by the first
+# rollback, is the only copy and must survive, and the data dir ends whole.
+export AD4M_STAGING_STATE=$T/state24 AD4M_STAGING_DATA=$T/data24 AD4M_STAGING_SRC=$T/src24
+push_staging "$one"
+run
+push_staging "$two"
+run
+bad24=$(commit "fails the gate, rollback killed in the restore" "AD4M_UNLOCK_PASSPHRASE_FILE")
+touch "$T/bad-$bad24" "$T/kill-restore"
+run
+rm "$T/bad-$bad24"
+flock "$T/state24/update.lock" true
+check "the killed rollback left current at the rejected build" [ "$(readlink "$T/state24/current")" = "releases/$bad24" ]
+check "and the data dir is half a snapshot" [ "$(cat "$T/data24/written-by")" = partial ]
+check "and the rejected build's data is aside" grep -q "$bad24" "$T/data24.failed/written-by"
+echo marker24 >>"$T/data24.failed/written-by"
+run
+check "the next run rolls back to the deployed build" \
+  [ "$(jq -r .last_result "$T/state24/status.json")" = "rolled_back: the deploy of $bad24 was interrupted; $two runs again" ]
+check "and keeps the rejected build's data aside" grep -q marker24 "$T/data24.failed/written-by"
+check "and no partial copy is left" bash -c "! grep -q partial '$T/data24/written-by'"
+check "and the deployed build runs on it" [ "$(cat "$T/running")" = "$two" ]
+check "and the restore is marked done" [ -z "$(jq -r '.restoring // empty' "$T/state24/status.json")" ]
+check "and the failed data is still named" [ "$(jq -r .failed_data "$T/state24/status.json")" = "$bad24" ]
+
 echo "$failures failed"
 ((failures == 0))

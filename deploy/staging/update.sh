@@ -15,7 +15,9 @@
 #                                 restore fails --> nothing runs, no current)
 #
 # A deploy killed after the swap leaves `current` != deployed_sha; the next
-# run rolls that build back first, as if it had failed the gate. One killed
+# run rolls that build back first, as if it had failed the gate. A rollback
+# killed while it copies the snapshot back is finished the same way: the data
+# aside in $DATA.failed stays, the partial copy goes, the copy runs again. One killed
 # while the deployed build was stopped (before the swap, or after a
 # rollback pointed `current` back) leaves in_flight: deploy with `current`
 # = deployed_sha; the next run starts the deployed build again. An
@@ -244,29 +246,48 @@ start_and_gate() {
 # gone, so neither a restart nor the next deploy runs on a torn data dir.
 # failed_data names the build whose data is in $DATA.failed; it is null
 # until the move is done, so an operator can tell a rollback killed before
-# it from one killed after it.
+# it from one killed after it. It stays set after the rollback, so
+# `restoring` marks the unfinished one: set with the move, cleared when the
+# restore is whole or failed. A run that finds it set keeps $DATA.failed (the only
+# copy of the failed build's data) and restores again.
 # Callers run it as a condition, which turns errexit off inside it: every
 # step checks its own result. A failed status write does not stop the
 # restore: the old build and its data matter more, and without the record
 # the next run only tries the failed build again.
 roll_back() {
-  local ran
+  local ran resume=0
   ran=$(readlink "$STATE/current") || ran=
   systemctl --user stop "$UNIT" || true
-  set_status last_failed_sha "$1" failed_data null || log "could not record $1 as failed; the next run tries it again"
-  if [[ -n $2 && -d $DATA ]]; then
+  # `restoring` is set from the move of $DATA until the restore is whole. If
+  # it is still set, an earlier rollback was killed in between: $DATA.failed
+  # holds the failed build's data and $DATA is a partial copy. Keep the
+  # first, drop the second, and restore again.
+  if [[ -n $2 && -n $(field restoring) && -n $(field failed_data) && -d $DATA.failed ]]; then
+    resume=1
+    log "an earlier rollback was killed while it restored the data; restoring again, keeping the data of $(field failed_data) in $DATA.failed"
+    set_status last_failed_sha "$1" || log "could not record $1 as failed; the next run tries it again"
+    if ! rm -rf "${DATA:?}"; then
+      rm -f "$STATE/current"
+      return 2
+    fi
+  else
+    set_status last_failed_sha "$1" failed_data null restoring null || log "could not record $1 as failed; the next run tries it again"
+  fi
+  if ((resume == 0)) && [[ -n $2 && -d $DATA ]]; then
     # Keep what the failed build left, for debugging, until the next rollback.
     if ! { rm -rf "${DATA:?}.failed" && mv "$DATA" "$DATA.failed"; }; then
       rm -f "$STATE/current"
       return 2
     fi
-    set_status failed_data "${ran#releases/}" || true
+    set_status failed_data "${ran#releases/}" restoring 1 || true
   fi
   if [[ -n $2 && $2 != none ]] && ! cp -a --reflink=auto "$2" "$DATA"; then
     rm -rf "${DATA:?}"
+    set_status restoring null || true
     rm -f "$STATE/current"
     return 2
   fi
+  set_status restoring null || true
   if [[ -z $3 ]]; then
     rm -f "$STATE/current"
     return 0
