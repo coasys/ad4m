@@ -150,13 +150,17 @@ if [[ -f \$STUB_DIR/fail-jq && \$* == *'.["last_failed_sha"] ='* ]]; then
   echo "jq: error: No space left on device" >&2
   exit 2
 fi
-# With \$STUB_DIR/kill-after-pending, update.sh is killed on the status write
-# that follows the combined deployed_sha + link_server_pending commit (the
-# agent field), before release cleanup and link-server sync.
-if [[ -f \$STUB_DIR/kill-after-pending && \$* == *'.["agent"] ='* ]]; then
-  rm "\$STUB_DIR/kill-after-pending"
+# With \$STUB_DIR/kill-after-pending, update.sh is killed on the first jq call
+# after the combined deployed_sha + link_server_pending commit, before the
+# link-server sync.
+if [[ -f \$STUB_DIR/kill-next-jq ]]; then
+  rm "\$STUB_DIR/kill-next-jq"
   kill -9 "\$(cat "\$STUB_DIR/update.pid")"
   exit 1
+fi
+if [[ -f \$STUB_DIR/kill-after-pending && \$* == *'.["deployed_sha"] ='* ]]; then
+  rm "\$STUB_DIR/kill-after-pending"
+  touch "\$STUB_DIR/kill-next-jq"
 fi
 exec $(command -v jq) "\$@"
 EOF
@@ -797,7 +801,7 @@ check "and does not rebuild" bash -c "! grep -q cargo '$T/calls'"
 check "and clears link_server_pending after the retry" \
   [ "$(jq -r .link_server_pending "$T/state21/status.json")" = null ]
 
-# 32. A kill after the deployed_sha commit, before cleanup and sync, still
+# 32. A kill after the deployed_sha commit, before the link-server sync, still
 # leaves the pending marker. The next quiet check syncs it.
 export AD4M_STAGING_STATE=$T/state22 AD4M_STAGING_DATA=$T/data22 AD4M_STAGING_SRC=$T/src22
 link22=$(commit "killed after status commit" "AD4M_UNLOCK_PASSPHRASE_FILE")
@@ -808,6 +812,8 @@ check "a kill after the status commit still records deployed_sha" \
   [ "$(jq -r .deployed_sha "$T/state22/status.json")" = "$link22" ]
 check "and leaves link_server_pending set" \
   [ "$(jq -r .link_server_pending "$T/state22/status.json")" = "$link22" ]
+check "and records the unlocked agent with it" \
+  [ "$(jq -r .agent "$T/state22/status.json")" = unlocked ]
 check "and does not reach the link-server stub" \
   bash -c "! grep -q deploy-link-server '$T/calls'"
 run
