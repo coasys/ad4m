@@ -1796,8 +1796,11 @@ impl HeldStore<Store> {
         if wider.allowance() <= grant.allowance() {
             return Ok(grant.allowance());
         }
-        self.store.set_max_open_files(wider.allowance())?;
+        // Swap first: RocksDB resizes the cache before it writes the OPTIONS file, so a
+        // failed write can leave the wider cache in force. Keeping the wider grant then
+        // counts at most the extra a successful call would hold.
         *grant = wider;
+        self.store.set_max_open_files(grant.allowance())?;
         Ok(grant.allowance())
     }
 }
