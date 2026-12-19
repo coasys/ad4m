@@ -18,8 +18,8 @@ on:
         default: false
       channel:
         description: >-
-          The network every release artefact belongs to, staging or production; empty is staging.
-          Unpublished PR checks use the committed development network, matching CircleCI.
+          The universe every release artefact belongs to, staging or production; empty is staging.
+          Unpublished PR checks use the committed development universe, matching CircleCI.
           The seed of the build is sealed to it (a build nobody seals is a development build). production writes the production seed (the repository variables
           PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS) into the build and
           fails without them. Also names the release channel when publishing.
@@ -87,7 +87,7 @@ jobs:
           persist-credentials: ${{ runner.environment != 'self-hosted' }}
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -116,7 +116,7 @@ jobs:
       - name: Check the headless executor
         run: |
           target/release/ad4m-executor --version
-          node scripts/network-seed.cjs check target/release/ad4m-executor "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
+          node scripts/universe-seed.cjs check target/release/ad4m-executor "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -172,7 +172,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -246,7 +246,7 @@ jobs:
           bin=target/release/ad4m-executor
           [ "$(lipo -archs "$bin")" = arm64 ] || { echo "$bin is $(lipo -archs "$bin"), not arm64"; exit 1; }
           "$bin" --version
-          node scripts/network-seed.cjs check "$bin" "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
+          node scripts/universe-seed.cjs check "$bin" "${{ inputs.publish && (inputs.channel == 'production' && 'production' || 'staging') || 'development' }}"
           echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
 
       - name: Release the CLI client
@@ -304,7 +304,7 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -366,7 +366,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -410,7 +410,7 @@ jobs:
       - name: Check the signature and the notarisation
         if: inputs.publish
         run: |
-          # The app is named for the network ("Coasys Staging.app"): the one electron-builder made.
+          # The app is named for the universe ("Coasys Staging.app"): the one electron-builder made.
           apps=(we/apps/we-electron/dist-electron/mac-arm64/*.app)
           [ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || { echo "::error::expected one app in dist-electron/mac-arm64, found: ${apps[*]}"; exit 1; }
           app="${apps[0]}"
@@ -452,7 +452,7 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal --target wasm32-unknown-unknown
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
@@ -546,7 +546,7 @@ jobs:
           node-version: 24
 
       # Release sealing is unchanged; PRs use development to match CircleCI's source build.
-      - uses: ./.github/actions/seal-network
+      - uses: ./.github/actions/seal-universe
         with:
           channel: ${{ inputs.publish && (inputs.channel || 'staging') || 'development' }}
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}

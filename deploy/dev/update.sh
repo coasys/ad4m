@@ -11,7 +11,7 @@ export AD4M_STAGING_DATA=$HOME/.ad4m-dev
 export AD4M_STAGING_PUBLIC_STATUS=/var/www/ad4m-dev/status.json
 export AD4M_STAGING_UNIT=ad4m-dev.service
 export AD4M_STAGING_URL=http://127.0.0.1:12600
-export AD4M_STAGING_NETWORK=development
+export AD4M_STAGING_UNIVERSE=development
 export AD4M_LINK_SERVER_INSTANCE=dev
 export AD4M_LINK_SERVER_ALSO_PROD=0
 exec "$HOME/.local/share/ad4m-dev/bin/update-common.sh" "$@"

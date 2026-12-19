@@ -63,7 +63,7 @@ Do not run the staging commands unchanged.
 | `AD4M_STAGING_PUBLIC_STATUS` | `/var/www/ad4m-dev/status.json` |
 | `AD4M_STAGING_UNIT` | `ad4m-dev.service` |
 | `AD4M_STAGING_URL` | `http://127.0.0.1:12600` |
-| `AD4M_STAGING_NETWORK` | `development` |
+| `AD4M_STAGING_UNIVERSE` | `development` |
 | `AD4M_LINK_SERVER_INSTANCE` | `dev` |
 | `AD4M_LINK_SERVER_ALSO_PROD` | `0` |
 
@@ -130,7 +130,42 @@ Do not give it access to staging or production data or credentials.
    Expected: no output. `cat ~/.config/ad4m-dev/update.env` shows one
    `PATH=` line without an empty entry (`::`).
 
-6. **Units**, installed and not enabled:
+6. **Lingering**, so `ad4m-dev.service` and `ad4m-dev-update.timer` run
+   without a login session and start again after a reboot. As root, with the
+   dev service account's name:
+
+   ```bash
+   loginctl enable-linger <dev-user>
+   ```
+
+   Then, as the dev account:
+
+   ```bash
+   loginctl show-user "$USER" -p Linger
+   ```
+
+   Expected: `Linger=yes`.
+
+7. **Link-server helper.** Every run of the updater syncs link instance `dev`
+   with the deployed build, and a failed sync makes the run exit 1. The updater
+   has no setting that skips the sync. It calls `$HOME/bin/deploy-link-server.sh
+   dev <sha>` (`AD4M_LINK_SERVER_DEPLOY` names another script, but
+   `deploy/dev/update.sh` does not set it), and then reads
+   `$HOME/link-server/dev/status.json` (`deployed_sha`) and the link
+   `$HOME/link-server/dev/current` (`releases/<sha>`) to see that it worked.
+   The helper is not in this repository. Install it for the dev account so that
+   it deploys the instance `dev` only (`link-dev.coasys.app`,
+   `ad4m-link-server-dev.service`), and never the staging or the production
+   link server. Check:
+
+   ```bash
+   test -x ~/bin/deploy-link-server.sh && install -d ~/link-server/dev && echo ready
+   ```
+
+   Expected: `ready`. Without the helper, the updater logs
+   `link-server deploy script missing` and exits 1 after each deploy.
+
+8. **Units**, installed and not enabled:
 
    ```bash
    install -m 0644 -t ~/.config/systemd/user deploy/dev/ad4m-dev.service deploy/dev/ad4m-dev-update.service deploy/dev/ad4m-dev-update.timer && systemctl --user daemon-reload

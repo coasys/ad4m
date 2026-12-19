@@ -7,7 +7,7 @@
 # leave a lost status.json, a failed status write or an unfinished rollback by
 # hand (killed in its gate, in its restore or before it) to the operator,
 # refuse a rollback by hand over any of these, and start the deployed build
-# again after a deploy killed while it was stopped. AD4M_STAGING_NETWORK
+# again after a deploy killed while it was stopped. AD4M_STAGING_UNIVERSE
 # is the seed the build seals and checks (staging when unset); anything else
 # is refused before the build. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod.
 # Needs bash, git, jq, flock and GNU coreutils. Usage: update.test.sh
@@ -87,8 +87,8 @@ cat >"$T/stubs/curl" <<'EOF'
 EOF
 cat >"$T/stubs/node" <<'EOF'
 #!/usr/bin/env bash
-# network-seed.cjs: recorded, as the build's seal and check.
-if [[ $1 == scripts/network-seed.cjs ]]; then
+# universe-seed.cjs: recorded, as the build's seal and check.
+if [[ $1 == scripts/universe-seed.cjs ]]; then
   echo "node $*" >>"$STUB_DIR/calls"
   exit 0
 fi
@@ -229,10 +229,10 @@ check "first deploy succeeds" [ "$(status last_result)" = deployed ]
 check "staging builds as CircleCI does, without features" \
   bash -c "grep -qx 'cargo build --release' '$T/calls' && ! grep -q -- '--features' '$T/calls'"
 check "staging seals its seed before the build and checks the binary after it" \
-  bash -c "grep -x -e 'node scripts/network-seed.cjs staging' -e 'cargo build --release' \
-    -e 'node scripts/network-seed.cjs check target/release/ad4m-executor staging' '$T/calls' | head -3 |
-    diff - <(printf '%s\n' 'node scripts/network-seed.cjs staging' 'cargo build --release' \
-      'node scripts/network-seed.cjs check target/release/ad4m-executor staging')"
+  bash -c "grep -x -e 'node scripts/universe-seed.cjs staging' -e 'cargo build --release' \
+    -e 'node scripts/universe-seed.cjs check target/release/ad4m-executor staging' '$T/calls' | head -3 |
+    diff - <(printf '%s\n' 'node scripts/universe-seed.cjs staging' 'cargo build --release' \
+      'node scripts/universe-seed.cjs check target/release/ad4m-executor staging')"
 check "deployed_sha is the staging head" [ "$(status deployed_sha)" = "$first" ]
 check "subject is recorded" [ "$(status subject)" = PR1 ]
 check "first deploy has no previous_sha" [ -z "$(status previous_sha)" ]
@@ -830,31 +830,31 @@ check "a deploy calls the stub for staging and prod" \
 check "and clears pending after both" \
   [ "$(jq -r .link_server_pending "$T/state23/status.json")" = null ]
 
-# 34. AD4M_STAGING_NETWORK. Unset seals and checks staging (the first deploy
+# 34. AD4M_STAGING_UNIVERSE. Unset seals and checks staging (the first deploy
 # above). development is what the two seed commands receive.
 export AD4M_STAGING_STATE=$T/state24 AD4M_STAGING_DATA=$T/data24 AD4M_STAGING_SRC=$T/src24
-export AD4M_STAGING_NETWORK=development
-devnet=$(commit "development network" "AD4M_UNLOCK_PASSPHRASE_FILE")
+export AD4M_STAGING_UNIVERSE=development
+devnet=$(commit "development universe" "AD4M_UNLOCK_PASSPHRASE_FILE")
 run
-unset AD4M_STAGING_NETWORK
-check "AD4M_STAGING_NETWORK=development is what the seal and the check receive" \
-  bash -c "grep -x -e 'node scripts/network-seed.cjs development' -e 'cargo build --release' \
-    -e 'node scripts/network-seed.cjs check target/release/ad4m-executor development' '$T/calls' | head -3 |
-    diff - <(printf '%s\n' 'node scripts/network-seed.cjs development' 'cargo build --release' \
-      'node scripts/network-seed.cjs check target/release/ad4m-executor development')"
+unset AD4M_STAGING_UNIVERSE
+check "AD4M_STAGING_UNIVERSE=development is what the seal and the check receive" \
+  bash -c "grep -x -e 'node scripts/universe-seed.cjs development' -e 'cargo build --release' \
+    -e 'node scripts/universe-seed.cjs check target/release/ad4m-executor development' '$T/calls' | head -3 |
+    diff - <(printf '%s\n' 'node scripts/universe-seed.cjs development' 'cargo build --release' \
+      'node scripts/universe-seed.cjs check target/release/ad4m-executor development')"
 check "that build is deployed" [ "$(jq -r .deployed_sha "$T/state24/status.json")" = "$devnet" ]
 
-# 35. Any other network is refused before the build.
+# 35. Any other universe is refused before the build.
 export AD4M_STAGING_STATE=$T/state25 AD4M_STAGING_DATA=$T/data25 AD4M_STAGING_SRC=$T/src25
-export AD4M_STAGING_NETWORK=no-such-network
-commit "unknown network" "AD4M_UNLOCK_PASSPHRASE_FILE" >/dev/null
+export AD4M_STAGING_UNIVERSE=no-such-universe
+commit "unknown universe" "AD4M_UNLOCK_PASSPHRASE_FILE" >/dev/null
 run
-unset AD4M_STAGING_NETWORK
-check "an unknown network is refused" \
-  [ "$(jq -r .last_result "$T/state25/status.json")" = "error: AD4M_STAGING_NETWORK must be development, staging or production, not no-such-network" ]
-check "an unknown network is refused before the build" bash -c "! grep -q cargo '$T/calls'"
-check "and network-seed is not run" bash -c "! grep -q network-seed '$T/calls'"
-check "an unknown network exits non-zero" exited_non_zero
+unset AD4M_STAGING_UNIVERSE
+check "an unknown universe is refused" \
+  [ "$(jq -r .last_result "$T/state25/status.json")" = "error: AD4M_STAGING_UNIVERSE must be development, staging or production, not no-such-universe" ]
+check "an unknown universe is refused before the build" bash -c "! grep -q cargo '$T/calls'"
+check "and universe-seed is not run" bash -c "! grep -q universe-seed '$T/calls'"
+check "an unknown universe exits non-zero" exited_non_zero
 
 # 36. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod. Unset still does when
 # prod/instance.env exists (case 33).

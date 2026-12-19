@@ -42,9 +42,9 @@ export class Mirror {
     /** The seed hash the live socket's `runtime.info` reported, `null` while none has. */
     #seed: string | null = null
     /**
-     * The seed hash of the network this mirror's contents may belong to: the last reported
+     * The seed hash of the universe this mirror's contents may belong to: the last reported
      * one, or the remembered one a persistent read served under while none was reported.
-     * It survives a socket's loss — a dead socket says nothing about the network — so the
+     * It survives a socket's loss — a dead socket says nothing about the universe — so the
      * next socket's `runtime.info` can be compared against it.
      */
     #dataSeed: string | null = null
@@ -60,11 +60,11 @@ export class Mirror {
     #registrations: [EventName, (event: any) => void][] = []
 
     /**
-     * `origin` names the executor: persisted values are keyed by it, the network's seed hash,
+     * `origin` names the executor: persisted values are keyed by it, the universe's seed hash,
      * the acting DID and the key. `listen` registers an executor event handler
      * (`ApiClient.on`), for the `on` of an entry or cache spec. `actingDid` is the DID this
      * client acts as, as far as the client already knows it (it never sends a request for
-     * it): `null` while unknown. The network's seed hash comes in through
+     * it): `null` while unknown. The universe's seed hash comes in through
      * {@link seedRevealed} / {@link seedLost}: while it and the DID are unknown a persistent
      * store serves under the seed it last reconciled (the remembered one), and while no DID
      * is known nothing is read or written at all (Node has none).
@@ -79,15 +79,15 @@ export class Mirror {
         this.#actingDid = actingDid
     }
 
-    /** The seed hash the live socket reported (`runtime.info.network.seedHash`), `null` while none has. */
+    /** The seed hash the live socket reported (`runtime.info.universe.seedHash`), `null` while none has. */
     get seedHash(): string | null {
         return this.#seed
     }
 
     /**
-     * The live socket's `runtime.info` answered: `seed` is the network this client now talks
+     * The live socket's `runtime.info` answered: `seed` is the universe this client now talks
      * to. Every socket's answer is compared again — an executor restart on the same port can
-     * put another network behind the URL. When it differs from the seed the held data may
+     * put another universe behind the URL. When it differs from the seed the held data may
      * belong to — the previously reported one, or the remembered one persistent reads served
      * under — every value is dropped, every subscriber is told of the `unknown`, the stores
      * clear the origin's old-seed entries, and what is watched reads again. Two phases, as
@@ -120,7 +120,7 @@ export class Mirror {
 
     /**
      * The live socket's `runtime.info` failed, or answered without a seed: this socket cannot
-     * say which network it serves. For the rest of this socket, nothing is read under the
+     * say which universe it serves. For the rest of this socket, nothing is read under the
      * remembered seed (as if none were remembered), and values that came only from such a
      * read are dropped and their subscribers told, so they read again from the executor.
      * The next socket reads the remembered seed again until its own `runtime.info` answers.
@@ -138,7 +138,7 @@ export class Mirror {
         this.#drain(tell)
     }
 
-    /** A persistent read served under `seed`: the values this mirror holds may be that network's. */
+    /** A persistent read served under `seed`: the values this mirror holds may be that universe's. */
     #served(seed: string): void {
         if (this.#dataSeed === null) this.#dataSeed = seed
     }
@@ -173,20 +173,20 @@ export class Mirror {
 
     /**
      * A persistent store (IndexedDB in browsers) whose keys are the executor's origin, the
-     * network's seed hash, the acting DID and the key (`origin|seed|DID|key`): a second user
+     * universe's seed hash, the acting DID and the key (`origin|seed|DID|key`): a second user
      * of one browser profile reads none of the first's values, an executor that switched
-     * networks serves none of the other network's, and `clear()` removes only this client's
+     * universes serves none of the other universe's, and `clear()` removes only this client's
      * own. Without an IndexedDB, or while the DID is unknown, it keeps nothing and reads
      * nothing.
      *
      * While no socket has reported the seed this session, reads and writes go under the
      * remembered seed: the one `{origin}|meta` was last reconciled with — so a restart reads
-     * its own network's entries before `runtime.info` answers. With no meta record nothing
+     * its own universe's entries before `runtime.info` answers. With no meta record nothing
      * is read. A read under the remembered seed makes it the seed the mirror's contents may
      * belong to: a `runtime.info` that names another drops them all (see {@link seedRevealed}).
      *
      * `{origin}|meta` is reconciled to the reported seed on the first access that follows a
-     * report: a different seed there — the origin now serves another network — drops every
+     * report: a different seed there — the origin now serves another universe — drops every
      * value persisted under the origin, entries keyed by the older `origin|DID|key` form
      * included, before the access runs.
      */
@@ -208,14 +208,14 @@ export class Mirror {
             if (!seed) {
                 // This socket's runtime.info failed: serve nothing it cannot vouch for.
                 if (this.#unknownEpoch === this.#epoch) return null
-                // No live socket has said which network this origin serves.
+                // No live socket has said which universe this origin serves.
                 if (remembered?.epoch !== this.#epoch) {
                     const seed = await raw.get(metaKey)
                     remembered = { epoch: this.#epoch, seed: typeof seed === 'string' ? seed : null }
                 }
                 seed = remembered.seed
-                // The meta may lag a reveal that renamed the network: those entries are being
-                // dropped — they are not this client's network to serve.
+                // The meta may lag a reveal that renamed the universe: those entries are being
+                // dropped — they are not this client's universe to serve.
                 if (!seed || (this.#dataSeed !== null && seed !== this.#dataSeed)) return null
                 this.#served(seed)
                 return `${this.#origin()}|${seed}|${did}|`
@@ -237,7 +237,7 @@ export class Mirror {
         this.#tiers.add({
             // The unverified path then serves the reported seed, and the meta record is
             // reconciled at once: a socket lost before the next access could otherwise serve
-            // the old network's entries from under it.
+            // the old universe's entries from under it.
             revealed: (seed: string) => {
                 remembered = { epoch: this.#epoch, seed }
                 if (ensured !== seed) void scope().catch(() => {})
@@ -245,7 +245,7 @@ export class Mirror {
         })
         return {
             get: async (key) => { const p = await scope(); return p ? inner.get(p + key) : undefined },
-            // A write belongs to the network and DID it started under: when either changes while its scope resolves, it is discarded.
+            // A write belongs to the universe and DID it started under: when either changes while its scope resolves, it is discarded.
             put: async (key, value) => {
                 const changes = this.#seedChanges, did = this.#actingDid()
                 const p = await scope()

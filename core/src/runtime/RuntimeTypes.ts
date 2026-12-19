@@ -1,6 +1,6 @@
 import { PerspectiveExpression } from "../perspectives/Perspective";
 import { ExceptionType } from "../Exception";
-import type { NetworkDescriptor } from "../generated/api/NetworkDescriptor";
+import type { UniverseDescriptor } from "../generated/api/UniverseDescriptor";
 
 export class SentMessage {
     recipient: string;
@@ -13,9 +13,9 @@ export class RuntimeInfo {
     ad4mExecutorCommit: string | null;
     isInitialized: Boolean;
     isUnlocked: Boolean;
-    /** The network this executor runs on: its name, the hash of the bootstrap seed it
+    /** The universe this executor runs on: its name, the hash of the bootstrap seed it
      * uses, and the service URLs in use. */
-    network: NetworkDescriptor;
+    universe: UniverseDescriptor;
 }
 
 export class ExceptionInfo {

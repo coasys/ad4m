@@ -10,7 +10,7 @@ cp "$(dirname "$0")/../update.sh" "$bin/update.sh"
 cat > "$bin/update-common.sh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $AD4M_STAGING_BRANCH == dev && $AD4M_STAGING_NETWORK == development ]]
+[[ $AD4M_STAGING_BRANCH == dev && $AD4M_STAGING_UNIVERSE == development ]]
 [[ $AD4M_STAGING_SRC == "$HOME/ad4m-dev-src" ]]
 [[ $AD4M_STAGING_STATE == "$HOME/.local/share/ad4m-dev" ]]
 [[ $AD4M_STAGING_CONFIG == "$HOME/.config/ad4m-dev" ]]

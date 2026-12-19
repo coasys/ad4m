@@ -47,13 +47,13 @@ let rpcLog: { type: string; token: string; params: any }[] = [];
 
 class FakeWebSocket {
     static instances: FakeWebSocket[] = [];
-    /** The network every executor socket reports in `runtime.info.network.seedHash`. */
+    /** The universe every executor socket reports in `runtime.info.universe.seedHash`. */
     static seed = SEED;
     /** The `runtime.info` replies delivered — a reply's `.then` has run before the next task, so this counts the reveals applied. */
     static answered = 0;
     /** While set, `runtime.info` requests get no reply: the socket's seed stays unrevealed. */
     static holdInfo = false;
-    /** While set, `runtime.info` answers with an error: the executor cannot say its network. */
+    /** While set, `runtime.info` answers with an error: the executor cannot say its universe. */
     static failInfo = false;
     static pendingInfo: { ws: FakeWebSocket; id: number; result: any }[] = [];
     /** Deliver the `runtime.info` replies held back: the seed now reveals, as it would on a slow executor. */
@@ -90,12 +90,12 @@ class FakeWebSocket {
             type === 'agent.status' ? { did: `did:test:${this.token}`, isInitialized: true, isUnlocked: true }
             : type === 'agent.byDIDs' ? params.dids.map((did: string) => ({ did, perspective: null, directMessageLanguage: 'lang://net' }))
             : type === 'expression.get' ? { author: 'did:x', timestamp: 't', data: params.url, language: { address: 'l' }, proof: { valid: true } }
-            : type === 'runtime.info' ? { ad4mExecutorVersion: 'test', ad4mExecutorCommit: null, isInitialized: true, isUnlocked: true, network: { seedHash: FakeWebSocket.seed } }
+            : type === 'runtime.info' ? { ad4mExecutorVersion: 'test', ad4mExecutorCommit: null, isInitialized: true, isUnlocked: true, universe: { seedHash: FakeWebSocket.seed } }
             : true;
         if (type === 'runtime.info' && FakeWebSocket.failInfo) {
             setTimeout(() => {
                 FakeWebSocket.answered++;
-                this.onmessage?.({ data: JSON.stringify({ id, error: { code: 500, message: 'no network' } }) });
+                this.onmessage?.({ data: JSON.stringify({ id, error: { code: 500, message: 'no universe' } }) });
             }, 0);
             return;
         }
@@ -237,7 +237,7 @@ describe('the persistent tier never waits on a request', () => {
     });
 });
 
-describe('a network that changes under the client', () => {
+describe('a universe that changes under the client', () => {
     const storedUnder = (seed: string) => {
         databases.set('ad4m-agent-cache/agents', new Map<string, unknown>([
             [`${ORIGIN}|meta`, seed],
@@ -266,7 +266,7 @@ describe('a network that changes under the client', () => {
         alice.agent.status().subscribe(() => {});
         await alice.agent.status();
         await seedKnown();
-        // The executor could not say its network: the remembered entry is not served,
+        // The executor could not say its universe: the remembered entry is not served,
         // the profile is read from the executor instead.
         const read = await alice.agent.byDID('did:test:friend');
         expect(read.directMessageLanguage).toBe('lang://net');
@@ -290,20 +290,20 @@ describe('a network that changes under the client', () => {
         const snapshots: string[] = [];
         live.subscribe((s) => snapshots.push(`${s.state}:${s.value?.directMessageLanguage ?? 'x'}`));
 
-        // The socket reports another network: the remembered value is dropped,
+        // The socket reports another universe: the remembered value is dropped,
         // every subscriber is told of the drop, and the profile is read under B.
         FakeWebSocket.releaseInfo();
         await seedKnown();
         await until(() => live.getSnapshot().state === 'fresh' && live.getSnapshot().value?.directMessageLanguage === 'lang://net');
         expect(snapshots).toContain('unknown:x');
-        // No entry of the old network is returned after the answer landed.
+        // No entry of the old universe is returned after the answer landed.
         expect((await alice.agent.byDID('did:test:friend')).directMessageLanguage).toBe('lang://net');
         await until(() => agentStore().get(`${ORIGIN}|meta`) === 'sha256:net-b');
         expect([...agentStore().keys()].every((k) => !k.includes('net-a'))).toBe(true);
         alice.close();
     });
 
-    test('a reconnect compares the seed again: a restart as another network drops the values', async () => {
+    test('a reconnect compares the seed again: a restart as another universe drops the values', async () => {
         storedUnder(SEED);
         const alice = new Ad4mClient(ORIGIN, 'alice');
         // The status stays watched, so the DID is known again after the drop.
@@ -315,7 +315,7 @@ describe('a network that changes under the client', () => {
         live.subscribe((s) => snapshots.push(`${s.state}:${s.value?.directMessageLanguage ?? 'x'}`));
         await until(() => live.getSnapshot().state === 'fresh');
 
-        // The executor restarts on the same port as another network.
+        // The executor restarts on the same port as another universe.
         FakeWebSocket.seed = 'sha256:net-b';
         FakeWebSocket.instances[0].close();
         await seedKnown(2);
@@ -480,22 +480,22 @@ describe('Mirror', () => {
         ]);
     });
 
-    test('persistent() does not serve a meta record that lags a reveal of another network', async () => {
+    test('persistent() does not serve a meta record that lags a reveal of another universe', async () => {
         databases.set('db/store', new Map<string, unknown>([
             [`${ORIGIN}|meta`, 'sha256:net-a'],
             [`${ORIGIN}|sha256:net-a|did:a|k`, 'foreign'],
         ]));
         const mirror = new Mirror(() => ORIGIN, () => {}, () => 'did:a');
-        // The reveal names another network while no store exists yet to reconcile the
+        // The reveal names another universe while no store exists yet to reconcile the
         // meta record — it stays 'net-a' until a store's first access.
         mirror.seedRevealed('sha256:net-b');
         mirror.seedLost();
         const store = mirror.persistent<string>('db', 'store');
-        // The meta lags the reveal: the dropped network's entries are not this
+        // The meta lags the reveal: the dropped universe's entries are not this
         // client's to serve, so the lagging record serves nothing.
         expect(await store.get('k')).toBeUndefined();
         // The first reported-seed access reconciles the record and drops the
-        // other network's stored entries.
+        // other universe's stored entries.
         mirror.seedRevealed('sha256:net-b');
         await until(() => databases.get('db/store')!.get(`${ORIGIN}|meta`) === 'sha256:net-b');
         expect(databases.get('db/store')!.has(`${ORIGIN}|sha256:net-a|did:a|k`)).toBe(false);
@@ -536,7 +536,7 @@ describe('Mirror', () => {
         live.subscribe((s) => snapshots.push(`${s.state}:${s.value ?? 'x'}`));
 
         // The socket reports seed B: the remembered value is dropped at once —
-        // the view sees the drop, then the value read under the new network.
+        // the view sees the drop, then the value read under the new universe.
         mirror.seedRevealed('sha256:net-b');
         expect(cache.live('k').getSnapshot().value).toBeUndefined();
         await until(() => live.getSnapshot().state === 'fresh');
@@ -688,7 +688,7 @@ describe('the persistent scope of a client', () => {
         expect(await keysWritten('http://host:1')).toEqual(['http://host:1|meta', 'http://host:1|sha256:test|did:test:scope|k']);
     });
 
-    test('names the network by its seed hash: a cache written under one seed is not read under another, and the first access under the new seed drops it', async () => {
+    test('names the universe by its seed hash: a cache written under one seed is not read under another, and the first access under the new seed drops it', async () => {
         const store = (seed: string) => {
             const api = new ApiClient('http://host:2');
             api.mirror.seedRevealed(seed);
@@ -697,7 +697,7 @@ describe('the persistent scope of a client', () => {
         };
         await store('sha256:net-a').put('k', 'under-a');
 
-        // The origin answers another network now: 'k' is not read, and the access
+        // The origin answers another universe now: 'k' is not read, and the access
         // drops seed A's entries (the meta record rewritten) before it runs.
         const underB = store('sha256:net-b');
         expect(await underB.get('k')).toBeUndefined();

@@ -473,7 +473,7 @@ export class ApiClient {
         this._watching = '{}'
         this._watchRetries = 0
         this._flushWatch()
-        // The persistent tier keys on the network the executor runs on: every socket's
+        // The persistent tier keys on the universe the executor runs on: every socket's
         // `runtime.info` reports it again (a restart on the same port can put another
         // network behind the URL), riding along with the watch and the queued calls — it
         // is no extra round trip and nothing waits on it. A `runtime.info` that fails (an
@@ -482,7 +482,7 @@ export class ApiClient {
         this._request('runtime.info', {}, { housekeeping: true }).then(info => {
             // `undefined` when the socket was superseded before the reply (see setToken).
             if (this._liveWs !== ws) return
-            const seed = (info as any)?.network?.seedHash
+            const seed = (info as any)?.universe?.seedHash
             if (seed) this.mirror.seedRevealed(seed)
             else this.mirror.seedUnknown()
         }).catch(() => {
