@@ -142,6 +142,13 @@ pub fn create_local_user(
         }
     }
 
+    // A wallet that names keys by email hands out the key of that name if it exists: that is
+    // another account's (adopted from the shared database meanwhile), not a new one.
+    let wallet = crate::wallet::wallet_backend();
+    if !wallet.can_rename_keys() && wallet.key_exists(email) {
+        return Err("User already exists".to_string());
+    }
+
     // The agent's key, named by its DID
     let did = AgentService::create_managed_agent_key(Some(email))
         .map_err(|e| format!("Failed to create user key: {}", e))?;

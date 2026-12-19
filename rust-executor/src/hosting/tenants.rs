@@ -1394,8 +1394,14 @@ pub async fn sign_up_email_tenant<T>(
     }
 }
 
-/// Removes the account and the key of an email sign-up whose record was not written.
+/// Removes the account and the key of an email sign-up whose record was not written. A DID that
+/// has a login is another account's (a shared wallet hands out the key an email names): it
+/// stays as it is.
 async fn undo_email_account(env: &dyn HostEnv, did: &str) {
+    if db_backend().get_user_by_did(did).ok().flatten().is_some() {
+        log::warn!("a failed sign-up named the account {did}, which has a login: it stays");
+        return;
+    }
     let undone = match env.guest_device(did) {
         Ok((key_name, _)) => env.undo_first_join(did, Some((did, &key_name))).await,
         Err(e) => Err(e),

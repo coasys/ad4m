@@ -2801,6 +2801,37 @@ fn a_login_write_that_fails_rolls_back_the_record_written_with_it() {
 }
 
 #[test]
+fn a_failed_sign_up_that_names_an_existing_account_leaves_that_account() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    // A shared wallet handed the sign-up the key of an account that has a login.
+    let taken = "did:key:email-existing";
+    db_backend()
+        .add_user_prehashed(taken, Some("taken@example.org"), Some("hash"))
+        .unwrap();
+    let failed = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(sign_up_email_tenant(
+            &env,
+            false,
+            |record| {
+                write_login(taken, record(taken)?)?;
+                Ok((taken.to_string(), ()))
+            },
+            |_, _: ()| panic!("nothing is published for a failed sign-up"),
+        ));
+    assert!(failed.is_err());
+    assert!(
+        !env.calls().iter().any(|c| c.starts_with("undo ")),
+        "{:?}",
+        env.calls()
+    );
+    assert!(db_backend().get_user_by_did(taken).unwrap().is_some());
+}
+
+#[test]
 fn a_sign_up_whose_login_write_fails_gives_its_cap_slot_back() {
     fresh();
     open(SignupPolicy::Anyone);
