@@ -50,3 +50,56 @@ describe("changedFields when a property-only array is replaced by its snapshot t
     });
   });
 });
+
+describe("property-only array of cyclic objects", () => {
+  @Model({ name: "CyclicItems" })
+  class CyclicItems extends Ad4mModel {
+    @Property({ through: "cyc://items" })
+    items: any = undefined;
+  }
+
+  function cycle(): any {
+    const item: any = { id: "a", name: "ann" };
+    item.self = item;
+    return item;
+  }
+
+  it("surfaces a serialization error instead of skipping an edit to another field", async () => {
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
+    const row = new CyclicItems(perspective, "cyc://1");
+    const item = cycle();
+    row.items = [item];
+
+    let thrown: unknown;
+    let changedFields: string[] | undefined;
+    try {
+      (row as any).takeSnapshot();
+      item.name = "anne";
+      changedFields = row.changedFields();
+      await row.save("batch-1");
+    } catch (error) {
+      thrown = error;
+    }
+
+    // A cycle is not JSON. The error has to reach the caller. Falling back to
+    // the element's id makes this name edit compare equal, so changedFields
+    // omits items and save writes nothing.
+    expect({
+      message: thrown instanceof Error ? thrown.message : null,
+      changedFields: changedFields ?? null,
+      mutateCalls: perspective.mutate.mock.calls.length,
+    }).toEqual({
+      message: expect.stringContaining("Converting circular structure to JSON"),
+      changedFields: null,
+      mutateCalls: 0,
+    });
+  });
+
+  it("create save lets the serialization error reach the caller", async () => {
+    const perspective = { uuid: "p", mutate: jest.fn(async () => ({ ids: [] })) } as any;
+    const row = new CyclicItems(perspective, "cyc://2");
+    row.items = [cycle()];
+    await expect(row.save("batch-1")).rejects.toThrow(/Converting circular structure to JSON/);
+    expect(perspective.mutate).not.toHaveBeenCalled();
+  });
+});

@@ -58,19 +58,19 @@ export function isPropertyOnly(
  * relation) is one JSON value, e.g. an array of objects from
  * `fromJSONSchema`. It is compared whole, as its JSON text: reducing its
  * elements to `.id` would hide an edit that keeps the ids, sorting would hide
- * a reorder, and `save()` would then skip the field. The text is wrapped in
- * `{ jsonArray }` so it never equals a scalar string with the same contents
- * (`["x"]` vs `'["x"]'`). A plain object is wrapped in `{ jsonObject }` so an
- * ordinary value cannot equal that array tag (`["x"]` vs
- * `{ jsonArray: '["x"]' }`). `sameValue` compares either wrapper by content.
+ * a reorder, and `save()` would then skip the field. A cycle makes
+ * `JSON.stringify` throw, and that error reaches the caller, as it does when
+ * the write path stores the array through `Literal.from`. Catching it and
+ * keeping only the element ids would let an edit to another field compare
+ * equal. The text is wrapped in `{ jsonArray }` so it never equals a scalar
+ * string with the same contents (`["x"]` vs `'["x"]'`). A plain object is
+ * wrapped in `{ jsonObject }` so an ordinary value cannot equal that array
+ * tag (`["x"]` vs `{ jsonArray: '["x"]' }`). `sameValue` compares either
+ * wrapper by content.
  */
 export function snapshotOf(value: any, propertyOnly: boolean): any {
   if (propertyOnly && Array.isArray(value)) {
-    try {
-      return { jsonArray: JSON.stringify(value) };
-    } catch {
-      // Not JSON (e.g. a cycle): fall back to the relation form.
-    }
+    return { jsonArray: JSON.stringify(value) };
   }
   if (propertyOnly && isPlainObject(value)) {
     return { jsonObject: JSON.stringify(value) };
