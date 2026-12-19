@@ -1700,7 +1700,10 @@ async fn earlier_stage_reads_do_not_spend_a_later_stage_deadline() {
 }
 
 /// A tick dropped while it waits for a shape must give the read slot back.
-/// The class is registered and the shape is not stored, so the wait runs.
+/// The class has a type link and no stored shape. A hard-wired class in
+/// that state reads as empty at once, so the test sets
+/// `force_shape_sync_wait` and the tick takes the shape wait. The predicate
+/// is `rdf:type`: `rdf://type` is not the type IRI and the class scan misses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_tick_releases_its_read_slot_while_the_shape_wait_sleeps() {
     use super::read_offload::available_permits;
@@ -1712,7 +1715,7 @@ async fn a_dropped_tick_releases_its_read_slot_while_the_shape_wait_sleeps() {
     p.add_links(
         vec![Link {
             source: "ad4m://AutoProcessor".into(),
-            predicate: Some("rdf://type".into()),
+            predicate: Some("rdf:type".into()),
             target: "ad4m://SubjectClass".into(),
         }],
         LinkStatus::Shared,

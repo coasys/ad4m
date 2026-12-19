@@ -4236,7 +4236,15 @@ impl PerspectiveInstance {
             }
             one => one.clone(),
         };
-        if unstored_hardwired.iter().all(|u| *u) {
+        // `force_shape_sync_wait` asks a test to take the cross-peer wait
+        // even for a hard-wired class. Production still answers empty: this
+        // executor registers the class before it writes an instance, and a
+        // neighbourhood must not block on a class it has not stored.
+        #[cfg(test)]
+        let wait_for_unstored = self.force_shape_sync_wait.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let wait_for_unstored = false;
+        if unstored_hardwired.iter().all(|u| *u) && !wait_for_unstored {
             // The empty answer still fails what the query would be refused
             // for without a shape: a union's `after` rules, or one class's
             // unsupported cursor.

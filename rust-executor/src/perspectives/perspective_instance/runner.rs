@@ -12,6 +12,12 @@
 //! it, as a lone caller's gate always did: a run still queued for a slot never
 //! takes it, one running ends with its stop. A read made inside a run goes
 //! through [`InRun`], never back through the runner.
+//!
+//! An auto-processor prepare is already on a blocking thread, with its stage
+//! stop bound (`queries_inline`). That model query stays on the thread, so the
+//! class index sees the stage deadline and a dropped tick. It does not join a
+//! shared run: the stage stop is this caller's, and a shared run would keep
+//! going after the caller stopped.
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::subscriptions::blocking_check;
@@ -19,7 +25,9 @@ use super::subscriptions::RECHECK_SLOTS;
 use super::PerspectiveInstance;
 use crate::perspectives::flow_evaluator::RequiresQueryable;
 use crate::perspectives::model_query::QueryClasses;
-use crate::perspectives::sparql_store::{query_deadline, EvalGate, EvalStop};
+use crate::perspectives::sparql_store::{
+    queries_inline, query_deadline, BoundStop, EvalGate, EvalStop,
+};
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
 use futures::future::{BoxFuture, Shared};
@@ -103,6 +111,16 @@ impl PerspectiveInstance {
     ) -> Result<String, AnyError> {
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
+        }
+        // See the module note. The class index goes through `query_bound`,
+        // which reads the stop bound on this thread. The runner's own gate
+        // is a fresh `query_deadline()` on another thread, so a stage
+        // deadline or an abort never reaches that read.
+        if queries_inline() {
+            let _bound = BoundStop::bind(stop);
+            return self
+                .model_query_classes_within(stop, classes, query_json, shape_wait)
+                .await;
         }
         let key = self.run_key(classes, query_json, shape_wait);
         let (reply, _waiter) = self.join_run(key, classes, query_json);

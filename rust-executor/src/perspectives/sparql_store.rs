@@ -435,7 +435,7 @@ impl Drop for InlineQuery {
     }
 }
 
-fn queries_inline() -> bool {
+pub(crate) fn queries_inline() -> bool {
     INLINE_QUERY.with(|flag| flag.get())
 }
 
