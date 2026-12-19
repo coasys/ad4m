@@ -6,19 +6,19 @@ use std::sync::OnceLock;
 
 static LANGUAGES_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The data folder an executor uses when none is given: the folder of the selected network
-/// (`init --network`/`run --network`, else the build's own network).
+/// The data folder an executor uses when none is given: the folder of the selected universe
+/// (`init --universe`/`run --universe`, else the build's own universe).
 pub fn ad4m_data_directory() -> PathBuf {
-    ad4m_data_directory_for(crate::runtime_service::selected_network())
+    ad4m_data_directory_for(crate::runtime_service::selected_universe())
 }
 
-/// The default data folder of `network`: `~/.ad4m` for production, `~/.ad4m-staging` for
-/// staging, `~/.ad4m-dev` for development, so copies of different networks on one computer
+/// The default data folder of `universe`: `~/.ad4m` for production, `~/.ad4m-staging` for
+/// staging, `~/.ad4m-dev` for development, so copies of different universes on one computer
 /// share no data.
-pub fn ad4m_data_directory_for(network: ad4m_ldk::network::Network) -> PathBuf {
+pub fn ad4m_data_directory_for(universe: ad4m_ldk::universe::Universe) -> PathBuf {
     home_dir()
         .unwrap()
-        .join(format!(".ad4m{}", network.folder_suffix()))
+        .join(format!(".ad4m{}", universe.folder_suffix()))
 }
 
 /// Set the languages directory based on the app data path.
@@ -129,35 +129,40 @@ pub(crate) fn other_literal_spelling(value: &str) -> Option<String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod data_directory_tests {
     use super::*;
-    use ad4m_ldk::network::Network;
+    use ad4m_ldk::universe::Universe;
 
-    /// A build keeps to the data folder of its own network, so a hand-built development
+    /// A build keeps to the data folder of its own universe, so a hand-built development
     /// executor never opens the production folder.
     #[test]
-    fn the_default_data_folder_is_the_selected_networks() {
-        let name = match crate::runtime_service::selected_network() {
-            Network::Production => ".ad4m",
-            Network::Staging => ".ad4m-staging",
-            Network::Development => ".ad4m-dev",
+    fn the_default_data_folder_is_the_selected_universes() {
+        let name = match crate::runtime_service::selected_universe() {
+            Universe::Production => ".ad4m",
+            Universe::Staging => ".ad4m-staging",
+            Universe::Development => ".ad4m-dev",
+            Universe::Local => ".ad4m-local",
         };
         assert_eq!(ad4m_data_directory(), home_dir().unwrap().join(name));
     }
 
-    /// Each network has its own default folder, whichever network the build defaults to.
+    /// Each universe has its own default folder, whichever universe the build defaults to.
     #[test]
-    fn each_selectable_network_has_its_own_data_folder() {
+    fn each_selectable_universe_has_its_own_data_folder() {
         let home = home_dir().unwrap();
         assert_eq!(
-            ad4m_data_directory_for(Network::Production),
+            ad4m_data_directory_for(Universe::Production),
             home.join(".ad4m")
         );
         assert_eq!(
-            ad4m_data_directory_for(Network::Staging),
+            ad4m_data_directory_for(Universe::Staging),
             home.join(".ad4m-staging")
         );
         assert_eq!(
-            ad4m_data_directory_for(Network::Development),
+            ad4m_data_directory_for(Universe::Development),
             home.join(".ad4m-dev")
+        );
+        assert_eq!(
+            ad4m_data_directory_for(Universe::Local),
+            home.join(".ad4m-local")
         );
     }
 }

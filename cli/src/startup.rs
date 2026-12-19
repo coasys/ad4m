@@ -2,20 +2,20 @@ use ad4m_client::connect::TokenStore;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// `name` for the network this CLI runs on (selected, else built for): unchanged for production, with `-staging` or
+/// `name` for the universe this CLI runs on (selected, else built for): unchanged for production, with `-staging` or
 /// `-dev` after it otherwise, so a development, a staging and a production copy on one computer
 /// keep their own folders.
-fn per_network(name: &str) -> String {
+fn per_universe(name: &str) -> String {
     format!(
         "{name}{}",
-        rust_executor::runtime_service::selected_network().folder_suffix()
+        rust_executor::runtime_service::selected_universe().folder_suffix()
     )
 }
 
 /// The CLI's own folder: `~/.ad4m-cli`, `~/.ad4m-cli-staging` or `~/.ad4m-cli-dev`.
 pub fn data_path() -> Result<PathBuf> {
     let home_dir = dirs::home_dir().expect("Could not get home directory");
-    let data_path = home_dir.join(per_network(".ad4m-cli"));
+    let data_path = home_dir.join(per_universe(".ad4m-cli"));
     if !data_path.exists() {
         std::fs::create_dir_all(&data_path)
             .with_context(|| format!("Could not create directory `{}`", data_path.display()))?;
@@ -26,8 +26,8 @@ pub fn data_path() -> Result<PathBuf> {
 /// The CLI app identity shared by login and fresh-init cleanup.
 pub const CLI_APP_NAME: &str = "AD4M cli";
 
-/// `AD4M_TOKEN_DIR`, else the `ad4m-connect` folder of the config directory, with the network's
-/// suffix (`ad4m-connect-staging`, `ad4m-connect-dev`) so logins of one network never reach
+/// `AD4M_TOKEN_DIR`, else the `ad4m-connect` folder of the config directory, with the universe's
+/// suffix (`ad4m-connect-staging`, `ad4m-connect-dev`) so logins of one universe never reach
 /// another's executor.
 pub fn token_dir() -> PathBuf {
     match std::env::var_os("AD4M_TOKEN_DIR") {
@@ -35,7 +35,7 @@ pub fn token_dir() -> PathBuf {
         _ => {
             let default = ad4m_client::connect::default_token_dir();
             match default.file_name() {
-                Some(name) => default.with_file_name(per_network(&name.to_string_lossy())),
+                Some(name) => default.with_file_name(per_universe(&name.to_string_lossy())),
                 None => default,
             }
         }
@@ -62,7 +62,7 @@ pub fn reset_executor_port(data_path: Option<&str>) -> Result<Option<u16>> {
     }
 }
 
-/// The executor's default data folder for this build's network (`~/.ad4m`, `~/.ad4m-staging`,
+/// The executor's default data folder for this build's universe (`~/.ad4m`, `~/.ad4m-staging`,
 /// `~/.ad4m-dev`): the one the executor of the same build uses.
 pub fn executor_data_path() -> PathBuf {
     rust_executor::utils::ad4m_data_directory()
@@ -91,7 +91,7 @@ fn clear_login_state_under(
 /// Drop only this local executor's CLI tokens (including older same-minor
 /// copies), not remote sessions or other apps. A `tokens.json` with no
 /// `sessions.json` is imported by the removal and left as it was; its
-/// seed-less `url|app` tokens are no network's and are never carried over.
+/// seed-less `url|app` tokens are no universe's and are never carried over.
 /// Keep files that name the held reset lock; in particular never acquire that
 /// same lock via the store's lock file. Nothing on disk yet: do not create the
 /// directory.
@@ -380,7 +380,7 @@ mod tests {
     }
 
     /// A login that still lives only in `tokens.json` is seed-less `url|app`:
-    /// no network may claim it, so the reset imports the file — which it
+    /// no universe may claim it, so the reset imports the file — which it
     /// never rewrites — and none of it is read back.
     #[test]
     fn reset_clears_a_legacy_store_when_sessions_json_is_absent() {

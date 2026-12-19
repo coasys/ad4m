@@ -57,10 +57,12 @@ impl Executor {
         let seed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/js/bootstrapSeed.json");
         assert!(seed.is_file(), "missing bootstrap seed {}", seed.display());
 
+        // The test seed is a development seed. Name its universe, so a build
+        // whose default universe is another one (the `staging` branch) accepts it.
         let init = Command::new(EXECUTOR)
-            .args(["init", "--data-path"])
+            .args(["init", "--universe", "development", "--data-path"])
             .arg(&data)
-            .arg("--network-bootstrap-seed")
+            .arg("--bootstrap-seed")
             .arg(&seed)
             .output()
             .expect("ad4m-executor init runs");
@@ -80,6 +82,8 @@ impl Executor {
         command
             .args([
                 "run",
+                "--universe",
+                "development",
                 "--app-data-path",
                 data.to_str().unwrap(),
                 "--port",
@@ -546,7 +550,7 @@ async fn login_on_a_fresh_executor_stores_the_token_by_the_live_seed() {
     let executor = Executor::start("cli-1779-fresh");
 
     // No `agent.generate` ran: the call answers `isInitialized: false` and the
-    // network anyway.
+    // universe anyway.
     let admin = admin_ws(&executor.url, "cli-1779-fresh").await;
     let info = admin
         .call::<Value>("runtime.info", json!({}))
@@ -554,11 +558,11 @@ async fn login_on_a_fresh_executor_stores_the_token_by_the_live_seed() {
         .unwrap_or_else(|e| panic!("runtime.info before an agent: {e}"));
     admin.close().await;
     assert_eq!(info["isInitialized"], false, "runtime.info: {info}");
-    let seed = info["network"]["seedHash"]
+    let seed = info["universe"]["seedHash"]
         .as_str()
-        .unwrap_or_else(|| panic!("runtime.info reports no network: {info}"))
+        .unwrap_or_else(|| panic!("runtime.info reports no universe: {info}"))
         .to_string();
-    assert!(seed.starts_with("sha256:"), "runtime.info network: {info}");
+    assert!(seed.starts_with("sha256:"), "runtime.info universe: {info}");
 
     let login = run_cli(
         token_dir.path(),
@@ -592,7 +596,7 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     let seed = admin
         .call::<Value>("runtime.info", json!({}))
         .await
-        .unwrap_or_else(|e| panic!("runtime.info: {e}"))["network"]["seedHash"]
+        .unwrap_or_else(|e| panic!("runtime.info: {e}"))["universe"]["seedHash"]
         .as_str()
         .unwrap()
         .to_string();
@@ -634,7 +638,7 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     executor.child.wait().unwrap();
     let session = executor._root.path().join("hosting-session.json");
     // The reset child must not inherit this process's home: cleanup deletes
-    // `~/.ad4m-cli/cap_token` (this build's network's folder) there.
+    // `~/.ad4m-cli/cap_token` (this build's universe's folder) there.
     let home = tempfile::tempdir().unwrap();
     let cli_dir = home.path().join(format!(
         ".ad4m-cli{}",

@@ -90,7 +90,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
         - [SFU](agents/executor/services/sfu.md)
         - [Holochain service](agents/executor/services/holochain.md)
         - [Billing and hosting](agents/executor/services/billing-and-hosting.md)
-      - [Networks](agents/executor/networks.md)
+      - [Universes](agents/executor/universes.md)
       - [Executor runtime](agents/executor/runtime.md)
       - [Web executor](agents/executor/web/README.md)
         - [Web executor boot](agents/executor/web/boot.md)
