@@ -527,6 +527,6 @@ Deploy by the digest.
 Deploys: the same run calls `deploy/services/deploy.sh` on the environment's host, over SSH with that
 environment's deploy key: a push to `staging` deploys staging (`https://store.ad4m.dev`) at once, a push
 to `main` deploys production (`https://store.coasys.id`) after the `production` environment's
-reviewers approve. The two networks share no database, head key or
+reviewers approve. The two universes share no database, head key or
 host. The container's settings are the host's env file; its `/v1/health` is the deploy's gate.
 Host setup, the head key's `keygen` and rollback by hand: `deploy/services/README.md`.

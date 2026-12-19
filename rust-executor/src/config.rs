@@ -113,7 +113,7 @@ pub struct SmtpConfig {
 #[serde(rename_all = "camelCase")]
 pub struct Ad4mConfig {
     pub app_data_path: Option<String>,
-    pub network_bootstrap_seed: Option<String>,
+    pub bootstrap_seed: Option<String>,
     pub language_language_only: Option<bool>,
     pub run_dapp_server: Option<bool>,
     pub port: Option<u16>,
@@ -239,7 +239,7 @@ pub struct Ad4mConfig {
     /// the least-loaded node.
     pub sfu_preferred_node: Option<String>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
-    /// `storeUrl` setting. Unset: the network seed's `identityStore`, else no store.
+    /// `storeUrl` setting. Unset: the universe seed's `identityStore`, else no store.
     pub identity_store_url: Option<String>,
     /// `identity.storeKeys`: the store keys (Ed25519 multikeys) a head from the store must be
     /// signed by. A list, so the store's key can rotate. Unset: the seed's store keys when
@@ -390,10 +390,10 @@ impl Ad4mConfig {
                     .expect("Could not convert data path to string"),
             );
         }
-        if self.network_bootstrap_seed.is_none() {
+        if self.bootstrap_seed.is_none() {
             let mut data_path = PathBuf::from(self.app_data_path.clone().unwrap());
             data_path.push("mainnet_seed.seed");
-            self.network_bootstrap_seed = Some(
+            self.bootstrap_seed = Some(
                 data_path
                     .into_os_string()
                     .into_string()
@@ -415,11 +415,30 @@ impl Ad4mConfig {
         if self.run_holochain.is_none() {
             self.run_holochain = Some(true);
         }
-        if self.hc_proxy_url.is_none() {
-            self.hc_proxy_url = Some("ws://bootstrap.ad4m.dev:4433".to_string());
+        // Holochain bootstrap and relay default to the active universe seed's. `active_seed`
+        // falls back to the compiled-in seed of the selected universe when no seed file is
+        // loaded yet (prepare runs before the runtime service starts), and it takes the
+        // runtime lock only for the clone, so calling it here cannot deadlock.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hc_proxy_url.is_none() || self.hc_bootstrap_url.is_none() {
+            let seed = crate::runtime_service::active_seed();
+            if self.hc_proxy_url.is_none() {
+                self.hc_proxy_url = Some(seed.holochain_relay.clone());
+            }
+            if self.hc_bootstrap_url.is_none() {
+                self.hc_bootstrap_url = Some(seed.holochain_bootstrap.clone());
+            }
         }
-        if self.hc_bootstrap_url.is_none() {
-            self.hc_bootstrap_url = Some("http://bootstrap.ad4m.dev:4433".to_string());
+        // The web build has no seed service and runs no Holochain conductor: the
+        // fields keep the defaults they had before the universe seeds.
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.hc_proxy_url.is_none() {
+                self.hc_proxy_url = Some("ws://bootstrap.ad4m.dev:4433".to_string());
+            }
+            if self.hc_bootstrap_url.is_none() {
+                self.hc_bootstrap_url = Some("http://bootstrap.ad4m.dev:4433".to_string());
+            }
         }
         if self.hc_use_bootstrap.is_none() {
             self.hc_use_bootstrap = Some(true);
@@ -447,6 +466,24 @@ impl Ad4mConfig {
     /// Multi-user mode never starts without a credential, testing flag or not: a
     /// caller with no token on a loopback listener would be the operator, so any
     /// user on the host (or a user who drops their token) could act as every user.
+    /// The service URLs `runtime.info` publishes to every caller (`Guard::Open`) must not carry
+    /// credentials: a URL with a user name, a password, a query or a fragment is refused at
+    /// start, with the setting named. The descriptor strips the same parts again as a second
+    /// line (`runtime_service::public_url`).
+    pub fn check_public_service_urls(&self) -> Result<(), String> {
+        for (name, url) in [
+            ("hcBootstrapUrl", &self.hc_bootstrap_url),
+            ("hcRelayUrl", &self.hc_relay_url),
+            ("hcProxyUrl", &self.hc_proxy_url),
+            ("identity.storeUrl", &self.identity_store_url),
+        ] {
+            if let Some(url) = url {
+                refuse_credential_url(name, url)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_admin_credential(&self) -> Result<(), String> {
         if self.admin_credential.is_some() {
             return Ok(());
@@ -797,7 +834,7 @@ impl Ad4mConfig {
         Ad4mConfig {
             query_deadline_secs: None,
             app_data_path: None,
-            network_bootstrap_seed: None,
+            bootstrap_seed: None,
             language_language_only: None,
             run_dapp_server: None,
             port: None,
@@ -899,7 +936,7 @@ mod tests {
         assert!(prepared(Some(true)).check_admin_credential().is_ok());
     }
 
-    /// The start checks the network of `data_folder()` before `prepare()` runs: with no
+    /// The start checks the universe of `data_folder()` before `prepare()` runs: with no
     /// `app_data_path`, that must be the folder `prepare()` then picks, or the check would read
     /// one folder and the executor open another.
     #[test]
@@ -1312,4 +1349,23 @@ mod tests {
         assert!(validate_shared_backend_url("HTTP://LOCALHOST:8787/path", "TEST").is_ok());
         assert!(validate_shared_backend_url("HTTPS://API.COASYS.ORG/path", "TEST").is_ok());
     }
+}
+
+/// Refuses a service URL that carries credentials (user name, password, query, fragment):
+/// `runtime.info` publishes it to every caller. `name` is the setting, for the message.
+pub fn refuse_credential_url(name: &str, url: &str) -> Result<(), String> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(()); // Not ours to judge here; the service that uses it reports a bad URL.
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "{name} must not carry credentials: runtime.info publishes it to every caller. \
+             Remove the user name, password, query and fragment from the URL"
+        ));
+    }
+    Ok(())
 }

@@ -538,10 +538,10 @@ commands:
             # Drop the previous branch's outputs first (cross-branch shared
             # workdir) so nothing stale survives next to this SHA's files.
             rm -rf .turbo bootstrap-languages/*/.turbo bootstrap-languages/*/build \
-                   bootstrap-languages/local/dist ad4m-ldk/js/lib core/lib link-server/dist
+                   ad4m-ldk/js/lib core/lib link-server/dist
             tar -xf "$src"
             echo "restored $(tar -tf "$src" | wc -l) entries from $src"
-            ls -l bootstrap-languages/*/build/bundle.js bootstrap-languages/local/dist/docker_seed.json \
+            ls -l bootstrap-languages/*/build/bundle.js \
                   link-server/dist/index.js .hc-toolchain/bin/
 
   test_artifacts_dir:
@@ -951,9 +951,6 @@ jobs:
           #   link-server/dist                 spawned by tests/js/utils/linkServer.ts
           #   .hc-toolchain/bin + stamps       `hc` and `kitsune2-bootstrap-srv`,
           #                                    needed at test runtime
-          #   bootstrap-languages/local/dist   #918's local-language seed + bundles
-          #                                    (generate-seed.mjs); the tests read
-          #                                    local/*.js from git
           # A branch that adds a language output dir must add it to this list.
           name: Stash integration inputs (bootstrap languages, link-server, core, hc toolchain)
           command: |
@@ -961,7 +958,6 @@ jobs:
             dst="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/integration-inputs.tar"
             tar -cf "$dst.tmp" \
               bootstrap-languages/*/build \
-              bootstrap-languages/local/dist \
               bootstrap-languages/*/hc-dna/workdir/*.dna \
               bootstrap-languages/*/hc-dna/workdir/*.happ \
               ad4m-ldk/js/lib \
@@ -2094,8 +2090,8 @@ jobs:
   # The shell steps are in scripts/coasys-spaces.sh, which also runs by hand (`all`):
   # - the executor published on this host for the commit (the `build` job's publish step),
   #   checked against its manifest; a build only when there is none;
-  # - core and connect built and packed, and WE's ad4m pin (root pnpm.overrides) pointed at
-  #   the two tarballs; WE installs with its own pnpm (its packageManager, pnpm 10);
+  # - core built and packed, and WE's ad4m pin (root pnpm.overrides) pointed at the
+  #   tarball; WE installs with its own pnpm (its packageManager, pnpm 10);
   # - we-web built with WE_SEED=seeds/coasys.seed.json, then `test:spaces` in the real tier:
   #   Whisper in the executor, extraction on staging's llama-server (127.0.0.1:12460,
   #   model qwen3.8-27b-ud-q4_k_m). This job does not start that server and does not
@@ -2156,7 +2152,7 @@ jobs:
           command: bash scripts/coasys-spaces.sh executor
           no_output_timeout: 30m
       - run:
-          name: Build and pack core and connect
+          name: Build and pack core
           command: bash scripts/coasys-spaces.sh sdk
           no_output_timeout: 20m
       - run:
@@ -2236,7 +2232,7 @@ jobs:
           command: bash scripts/feed-scale.sh executor
           no_output_timeout: 30m
       - run:
-          name: Build and pack core and connect
+          name: Build and pack core
           command: bash scripts/feed-scale.sh sdk
           no_output_timeout: 20m
       - run:
@@ -2517,6 +2513,10 @@ jobs:
           # phone build and to give it its identity store. Node only, no network.
           name: build-we.sh helper tests
           command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
+      - run:
+          # The bootstrap store gateway answers as the bootstrap languages call it. No network.
+          name: bootstrap-store-gateway test
+          command: node --test bootstrap-store-gateway/src/index.test.mjs
       - run:
           # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
           name: find-packaged-executor.sh test
