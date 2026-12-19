@@ -28,12 +28,14 @@
 //! - A link is added or removed, or judged again: [`refresh`] recomputes the subjects of the
 //!   links, in the same transaction. A link whose predicate no rule names costs nothing.
 //! - A shape is added or changed: the perspective gives the store new [`TypeRules`], and
-//!   [`rebuild_committed`] computes every subject again from the committed links. It loads the
-//!   derived quads through the bulk loader, in one ingest: a transaction's write batch would
-//!   slow every read of the rebuild and its commit, both growing faster than the number of
-//!   subjects. The graphs are empty until the ingest, so the store is `types_dirty` meanwhile
-//!   and readers use structural membership. [`rebuild`] does the same inside a transaction, for
-//!   a caller that has links to write first (reload, restore).
+//!   [`rebuild`] computes every subject again, in one transaction: readers keep the old graphs
+//!   until the new ones commit.
+//! - A bulk import: the store is `types_dirty` from before the load commits until the rebuild
+//!   that follows it succeeds, so readers use structural membership. That rebuild is
+//!   [`rebuild_committed`]: it reads the committed links and writes the derived quads in one
+//!   small transaction per chunk of subjects. In one transaction, the write batch would slow
+//!   every read of the rebuild and its commit, both growing faster than the number of
+//!   subjects.
 //! - The executor starts: the store holds no rules, so the perspective gives them when it
 //!   opens a stored store (`initialize_from_db`), after the start-up sweep and migrations,
 //!   which do not refresh the index themselves.
@@ -416,7 +418,7 @@ fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
 }
 
 /// Throw the derived graphs away and compute every subject again with `rules`, reading and
-/// writing `tx`: for a caller whose links are not committed yet. The `rdfs:subClassOf`
+/// writing `tx`, so readers see the old graphs until it commits. The `rdfs:subClassOf`
 /// statements of the abstract classes are written in both graphs. Returns how many `rdf:type`
 /// triples the shared-or-local graph holds.
 pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
@@ -443,38 +445,50 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
 }
 
 /// [`rebuild`] for links the store already committed, the case after a bulk import. The links
-/// are read from the store, so no read merges with a write batch, and the derived quads go in
-/// through the bulk loader, which ingests them in one commit: neither a transaction's batch
-/// nor its commit grows with the number of subjects. The graphs are cleared first, so
-/// **readers see no index until the loader commits**: the caller holds the writer lock and has
-/// the store `types_dirty`, which sends readers to the structural membership meanwhile.
+/// are read from the store, so no read merges with a write batch. The derived quads go in one
+/// small transaction per chunk of subjects, so no transaction and no commit grows with the
+/// number of subjects. The graphs are cleared first, so **readers see no full index until the
+/// last chunk commits**: the caller holds the writer lock and has the store `types_dirty`
+/// (after a bulk import), which sends readers to the structural membership meanwhile.
 pub fn rebuild_committed(store: &Store, rules: &TypeRules) -> Result<usize, Error> {
     for name in DERIVED_GRAPHS {
         store.clear_graph(graph(name))?;
     }
-    let mut loader = store.bulk_loader();
     let mut held = 0;
-    let cands = candidates(store, rules)?;
-    for chunk in cands.chunks(REBUILD_CHUNK) {
-        // The reads of a subject do not depend on another's: every core derives a share.
+    for chunk in candidates(store, rules)?.chunks(REBUILD_CHUNK) {
+        // The reads of a subject do not depend on another's: every core derives a share, on
+        // threads of this call's own (not a shared pool that other work can hold).
         #[cfg(not(target_arch = "wasm32"))]
         let parts: Vec<_> = {
-            use rayon::prelude::*;
-            chunk
-                .par_chunks(REBUILD_CHUNK / 64)
-                .map(|share| derive_chunk(store, rules, share))
-                .collect()
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            std::thread::scope(|scope| {
+                let shares: Vec<_> = chunk
+                    .chunks(chunk.len().div_ceil(cores))
+                    .map(|share| scope.spawn(|| derive_chunk(store, rules, share)))
+                    .collect();
+                shares
+                    .into_iter()
+                    .map(|share| share.join().expect("type index: a derive thread panicked"))
+                    .collect()
+            })
         };
         #[cfg(target_arch = "wasm32")]
         let parts = vec![derive_chunk(store, rules, chunk)];
+        let mut tx = store.start_transaction()?;
         for part in parts {
             let (quads, count) = part?;
             held += count;
-            loader.load_quads(quads)?;
+            for quad in &quads {
+                tx.insert(quad);
+            }
         }
+        tx.commit()?;
     }
-    loader.load_quads(abstract_quads(rules))?;
-    loader.commit()?;
+    let mut tx = store.start_transaction()?;
+    for quad in &abstract_quads(rules) {
+        tx.insert(quad);
+    }
+    tx.commit()?;
     Ok(held)
 }
 
@@ -786,22 +800,6 @@ mod tests {
         let held = rebuild_committed(&store.store, &rules()).unwrap();
         assert_eq!(held, held_tx);
         assert_eq!(derived_quads(&store), incremental);
-    }
-
-    /// A rebuild that clears the graphs before it loads them must not leave readers on a
-    /// half-built index: the store is dirty while it runs, and as dirty after as before.
-    #[test]
-    fn installing_rules_keeps_the_dirty_flag_it_found() {
-        let store = SparqlStore::new(None).unwrap();
-        let generation = store.invalidate_types();
-        store.set_type_rules(rules()).unwrap();
-        assert!(store.types_dirty());
-        store.publish_types(generation, Ok(rules())).unwrap();
-        assert!(!store.types_dirty());
-        let mut changed = rules();
-        changed.classes[1].required.push(HAS_IMAGE.into());
-        store.set_type_rules(changed).unwrap();
-        assert!(!store.types_dirty());
     }
 
     /// Abstract membership comes from the conforming concrete classes, aliases already

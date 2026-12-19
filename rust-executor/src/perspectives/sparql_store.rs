@@ -3214,29 +3214,27 @@ impl SparqlStore {
     }
 
     fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
-        if !self
+        let after_import = self
             .rebuild_after_import
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && *self.type_rules() == rules
-        {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !after_import && *self.type_rules() == rules {
             return Ok(0);
         }
-        // The rebuild reads the committed links (the writer lock keeps every other write out)
-        // and loads the derived graphs in bulk, which cannot be one atomic swap with the
-        // clearing of the old ones. So readers must not trust the index meanwhile: dirty. It
-        // stays dirty when the rebuild fails, as its graphs are then empty or partial.
-        let (epoch, was_dirty) = {
-            let mut state = self.type_epoch.lock().unwrap();
-            (state.0, std::mem::replace(&mut state.1, true))
+        let held = if after_import {
+            // The import marked the index dirty before its load committed, and the mark and
+            // `rebuild_after_import` stay until this rebuild succeeds. So readers already test
+            // the links, and the graphs may be cleared and written chunk by chunk: one
+            // transaction would slow every read of the rebuild, and its commit, faster than
+            // linearly.
+            type_index::rebuild_committed(&self.store, &rules)?
+        } else {
+            // A shape change: readers may trust the index, so the old graphs stay until the
+            // new ones commit with them.
+            let mut tx = self.store.start_transaction()?;
+            let held = type_index::rebuild(&mut tx, &rules)?;
+            tx.commit()?;
+            held
         };
-        let held = type_index::rebuild_committed(&self.store, &rules)?;
-        {
-            // An invalidation that came meanwhile keeps the index dirty.
-            let mut state = self.type_epoch.lock().unwrap();
-            if state.0 == epoch {
-                state.1 = was_dirty;
-            }
-        }
         self.rebuild_after_import
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
@@ -10640,6 +10638,7 @@ mod tests {
         };
         let sizes = std::env::var("TYPE_REBUILD_SIZES").unwrap_or("10000,50000,100000".into());
         for n in sizes.split(',').map(|s| s.trim().parse::<usize>().unwrap()) {
+            assert!(n > 0, "TYPE_REBUILD_SIZES: every size must be above 0");
             let links: Vec<DecoratedLinkExpression> = (0..n * 3)
                 .into_par_iter()
                 .map(|i| {
@@ -10695,7 +10694,7 @@ mod tests {
                 .unwrap();
             eprintln!("type rebuild: {n} subjects in {:?}", t.elapsed());
             assert_eq!(
-                type_index::types_of(&svc, type_index::ALL_GRAPH, "t://m/7"),
+                type_index::types_of(&svc, type_index::ALL_GRAPH, &format!("t://m/{}", n - 1)),
                 vec!["t://Entry", "t://Message"]
             );
         }
