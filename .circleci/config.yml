@@ -853,6 +853,12 @@ jobs:
           name: Test install-browser-deps.sh
           command: bash tests/js/scripts/install-browser-deps.test.sh
       - run:
+          # Two local processes, no network; about a second. cleanup.js kills the
+          # listener on a registered port and leaves a client whose local port is
+          # also registered. Needs lsof, which this machine runner already has.
+          name: Test cleanup.js
+          command: bash tests/js/scripts/cleanup.test.sh
+      - run:
           # Fake curl with fixture PRs, no network; about a second. The heavy_gate decision.
           name: Test should-run-heavy.sh
           command: bash .circleci/scripts/should-run-heavy.test.sh
