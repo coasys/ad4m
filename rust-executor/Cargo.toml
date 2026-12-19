@@ -281,8 +281,8 @@ portpicker = "0.1.1"
 # and my JsErrorClass impl on AnyhowWrapperError was against the wrong copy,
 # leaving the op2-generated code seeing an unimplemented trait.
 deno_error = "0.7"
-# The workspace's coasys/oxigraph fork. Its
-# `aux-kv` feature is the auxiliary key-value space that holds the scope index
+# The workspace's coasys/oxigraph fork (with `Store::set_max_open_files`, which
+# resizes the table cache of an open store). Its `aux-kv` feature is the auxiliary key-value space that holds the scope index
 # (`perspectives/scope_index/`). Stores opened with `aux-kv` cannot be opened
 # by an oxigraph without the feature.
 oxigraph = { workspace = true, features = ["rocksdb", "rdf-12", "aux-kv"] }

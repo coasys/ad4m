@@ -279,7 +279,9 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                                 store
                                     .rebuild_after_import
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                                return Ok(loader.commit()?);
+                                loader.commit()?;
+                                store.widen_table_cache();
+                                return Ok(());
                             }
                         }
                     }

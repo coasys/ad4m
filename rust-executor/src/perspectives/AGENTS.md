@@ -277,7 +277,12 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   The extra above 266 comes from one process-wide pool: the soft `RLIMIT_NOFILE` read at
   open, minus a reserve (the larger of half that limit and 8192, kept for Deno runtimes,
   Holochain, sockets and sqlx), minus extras already granted to live stores. A store's
-  allowance is `266 + min(derived - 266, pool remaining)`. The number stays for that open.
+  allowance is `266 + min(derived - 266, pool remaining)`. The number stays for that open,
+  except after a bulk import: each 8 MB segment's load writes its own SSTs, so a new
+  perspective opened at 266 can hold thousands after the import and reopen a file on almost
+  every read. `import_segmented` then calls `HeldStore::widen_table_cache`, which derives the
+  cap again from the SSTs now present, claims the wider grant, sets it on the open database
+  (`Store::set_max_open_files`, RocksDB `SetDBOptions`) and returns the old grant.
   A limit of 8192 or below (including the old 1024 default) leaves an empty pool, so every
   store stays at 266. A 65536 limit leaves a pool of 32768, about eight stores at the 4106
   ceiling. An unreadable limit, a non-unix target and wasm32 grant no extra. The grant is
@@ -286,7 +291,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   grant until it drops the store. An open that never produces a store returns its claim
   before it sleeps and tries again. A same-path re-open that claims while the old store is
   still closing sees a pool that still counts it and may get less than its derived value;
-  the store keeps that allowance until its next open. Oxigraph's default (the process fd limit
+  the store keeps that allowance until its next open or import. Oxigraph's default (the process fd limit
   minus 48, per store) applies only when `max_open_files` is left unset; passing it
   explicitly skips that logic. RocksDB splits the table cache over 64
   shards (oxigraph exposes `max_open_files` and `fd_reserve`, not the shard bits). 266 (the
