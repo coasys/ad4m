@@ -2143,6 +2143,41 @@ async fn a_backoff_defers_from_the_pass_clock() {
     );
 }
 
+/// The prepare stop and the inline flag are bound for one poll. A yield
+/// on the same thread must not publish them to the next task.
+#[tokio::test(flavor = "current_thread")]
+async fn a_yield_does_not_publish_the_prepare_stop() {
+    use crate::perspectives::sparql_store::{
+        prepare_locals, queries_inline, read_stopped, BoundStop, EvalStop,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let stop = EvalStop::cancelled();
+    let saw = Arc::new(AtomicBool::new(false));
+    let flag = saw.clone();
+    let watcher = tokio::spawn(async move {
+        if read_stopped() || queries_inline() {
+            flag.store(true, Ordering::Release);
+        }
+    });
+    prepare_locals(async {
+        let _bound = BoundStop::bind(&stop);
+        tokio::task::yield_now().await;
+        assert!(read_stopped(), "the stage lost its stop after it resumed");
+        assert!(
+            queries_inline(),
+            "the prepare lost its inline flag after it resumed"
+        );
+    })
+    .await;
+    watcher.await.expect("watcher");
+    assert!(
+        !saw.load(Ordering::Acquire),
+        "a yielded prepare left its stop or inline flag on the thread"
+    );
+}
+
 /// Teardown during the first awaited pass must not drain the next config.
 /// A check before the loop has already passed.
 #[tokio::test]

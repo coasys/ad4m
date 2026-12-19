@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::perspectives::interpretation::gather_transcript_sparql_stopped;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::perspectives::sparql_store::{BoundStop, EvalGate, EvalStop, InlineQuery};
+use crate::perspectives::sparql_store::{prepare_locals, BoundStop, EvalGate, EvalStop};
 
 use super::config::load_processors_stopped;
 use super::cursor::{
@@ -260,7 +260,6 @@ async fn prepare_on_blocking_pool(
             None => return PrepareOutcome::Finished(TickOutcome::Pending),
         };
         let _permit = permit;
-        let _inline = InlineQuery::enter();
         let mut watcher = match slot_for_job
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -270,12 +269,12 @@ async fn prepare_on_blocking_pool(
             None => return PrepareOutcome::Finished(TickOutcome::Pending),
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(prepare_inner(
+            runtime.block_on(prepare_locals(prepare_inner(
                 &perspective,
                 &mut watcher,
                 now_ms,
                 &parent_for_job,
-            ))
+            )))
         }));
         // The lease the caller still holds, not a slot private to this job.
         *slot_for_job.lock().unwrap_or_else(|e| e.into_inner()) = Some(watcher);
@@ -327,7 +326,6 @@ async fn prepare_on_caller(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> PrepareOutcome {
     let _permit = permit;
-    let _inline = InlineQuery::enter();
     let mut held = ReturnWatcher {
         slot: lease.slot.clone(),
         watcher: lease.take(),
@@ -335,7 +333,7 @@ async fn prepare_on_caller(
     let Some(watcher) = held.watcher.as_mut() else {
         return PrepareOutcome::Finished(TickOutcome::Pending);
     };
-    prepare_inner(perspective, watcher, now_ms, &parent).await
+    prepare_locals(prepare_inner(perspective, watcher, now_ms, &parent)).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]

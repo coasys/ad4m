@@ -374,42 +374,113 @@ impl Drop for StopAfterPolls {
     }
 }
 
-std::thread_local! {
-    /// Stop bound for store reads that have no `EvalStop` parameter (shape
-    /// load, the abstract-class index). Unset means [`EvalStop::none`].
-    static BOUND_STOP: std::cell::RefCell<Option<EvalStop>> = const { std::cell::RefCell::new(None) };
-    /// Set while an auto-processor prepare drives queries with
-    /// `Handle::block_on` on a blocking worker. A nested `spawn_blocking`
-    /// from there would take a second pool thread.
-    static INLINE_QUERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+// Stops bound by `prepare_locals`. The value lives in the task. Each poll
+// installs it and the poll's end takes it off the thread, so a yield does
+// not publish the prepare's stop to the next task on that thread. A guard
+// pushes and pops; it does not copy the stop into a thread-local that would
+// outlive the poll.
+tokio::task_local! {
+    static STOP_STACK: std::cell::RefCell<Vec<EvalStop>>;
+    /// Set while an auto-processor prepare drives queries. A nested
+    /// `spawn_blocking` from there would take a second pool thread. On
+    /// wasm32 the prepare is the caller's task, so this must not stay set
+    /// across a yield.
+    static INLINE_QUERY: bool;
 }
 
-/// Bind `stop` for the current thread until the guard drops.
+// A bind outside `prepare_locals`: a sync test, or a load that is not
+// inside a prepare poll. Never held across an await.
+std::thread_local! {
+    static SYNC_STOP: std::cell::RefCell<Option<EvalStop>> = const { std::cell::RefCell::new(None) };
+}
+
+enum BoundKind {
+    /// Pushed onto [`STOP_STACK`].
+    Stack,
+    /// Replaced [`SYNC_STOP`]. The previous value is restored on drop.
+    Sync(Option<EvalStop>),
+}
+
+/// Bind `stop` until the guard drops. Inside [`prepare_locals`] the bind is
+/// on the task stack. Outside it, the bind is a thread-local and must not
+/// cross an await.
 pub(crate) struct BoundStop {
-    prev: Option<EvalStop>,
+    kind: BoundKind,
 }
 
 impl BoundStop {
     pub(crate) fn bind(stop: &EvalStop) -> Self {
-        let prev = BOUND_STOP.with(|slot| slot.replace(Some(stop.clone())));
-        Self { prev }
+        if STOP_STACK
+            .try_with(|stack| stack.borrow_mut().push(stop.clone()))
+            .is_ok()
+        {
+            return Self {
+                kind: BoundKind::Stack,
+            };
+        }
+        let prev = SYNC_STOP.with(|slot| slot.replace(Some(stop.clone())));
+        Self {
+            kind: BoundKind::Sync(prev),
+        }
     }
 }
 
 impl Drop for BoundStop {
     fn drop(&mut self) {
-        BOUND_STOP.with(|slot| *slot.borrow_mut() = self.prev.take());
+        match &mut self.kind {
+            BoundKind::Stack => {
+                // Dropped while the task is suspended: the stack goes with
+                // the scope value, and `try_with` misses. That is the end
+                // of the prepare, not a leaked stop.
+                let _ = STOP_STACK.try_with(|stack| {
+                    stack.borrow_mut().pop();
+                });
+            }
+            BoundKind::Sync(prev) => {
+                let prev = prev.take();
+                SYNC_STOP.with(|slot| *slot.borrow_mut() = prev);
+            }
+        }
     }
 }
 
-/// The bound stop, or [`EvalStop::none`] when the thread has not bound one.
+fn sync_stop() -> Option<EvalStop> {
+    SYNC_STOP.with(|slot| slot.borrow().clone())
+}
+
+/// The bound stop, or [`EvalStop::none`] when nothing is bound. A sync bind
+/// hides the prepare stack for the length of that guard.
 pub(crate) fn bound_or_none() -> EvalStop {
-    BOUND_STOP.with(|slot| slot.borrow().clone().unwrap_or_else(EvalStop::none))
+    if let Some(stop) = sync_stop() {
+        return stop;
+    }
+    STOP_STACK
+        .try_with(|stack| stack.borrow().last().cloned())
+        .ok()
+        .flatten()
+        .unwrap_or_else(EvalStop::none)
 }
 
 /// Whether the bound stop has fired. False when nothing is bound.
 pub(crate) fn read_stopped() -> bool {
-    BOUND_STOP.with(|slot| slot.borrow().as_ref().is_some_and(EvalStop::is_stopped))
+    if let Some(stop) = sync_stop() {
+        return stop.is_stopped();
+    }
+    STOP_STACK
+        .try_with(|stack| stack.borrow().last().is_some_and(EvalStop::is_stopped))
+        .unwrap_or(false)
+}
+
+/// Run `fut` as one auto-processor prepare: queries stay on this poll, and
+/// neither the inline flag nor a bound stop is visible to another task while
+/// `fut` is suspended.
+pub(crate) async fn prepare_locals<T>(fut: impl std::future::Future<Output = T>) -> T {
+    INLINE_QUERY
+        .scope(
+            true,
+            STOP_STACK.scope(std::cell::RefCell::new(Vec::new()), fut),
+        )
+        .await
 }
 
 /// Run `query` under the stop bound on this thread, or [`EvalStop::none`]
@@ -424,26 +495,8 @@ pub(crate) fn query_bound(store: &SparqlStore, query: &str) -> Result<String, Er
     store.query(&stop, query)
 }
 
-/// Run SPARQL on this thread instead of `spawn_blocking`.
-pub(crate) struct InlineQuery {
-    prev: bool,
-}
-
-impl InlineQuery {
-    pub(crate) fn enter() -> Self {
-        let prev = INLINE_QUERY.with(|flag| flag.replace(true));
-        Self { prev }
-    }
-}
-
-impl Drop for InlineQuery {
-    fn drop(&mut self) {
-        INLINE_QUERY.with(|flag| flag.set(self.prev));
-    }
-}
-
 pub(crate) fn queries_inline() -> bool {
-    INLINE_QUERY.with(|flag| flag.get())
+    INLINE_QUERY.try_with(|flag| *flag).unwrap_or(false)
 }
 
 /// The gate one WS query call runs under: [`read_gate`], and the call counts as one query of
