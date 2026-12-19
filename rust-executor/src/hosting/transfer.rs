@@ -25,7 +25,8 @@ pub const EXPIRY_SECS: u64 = 15 * 60;
 /// The largest import file (AR-06 4.10.2: 1 GiB, a provisional figure). No per-tenant limit.
 pub const MAX_IMPORT_BYTES: u64 = 1 << 30;
 /// The most import bytes the host holds open at once, all people together (the declared sizes
-/// count: a chunk buffer grows toward its declared size).
+/// count: a chunk buffer grows toward its declared size; a taken import counts until its commit
+/// has applied it).
 pub const MAX_HOST_IMPORT_BYTES: u64 = 4 * MAX_IMPORT_BYTES;
 /// Exports one person may prepare per hour.
 pub const EXPORTS_PER_HOUR: usize = 4;
@@ -115,6 +116,9 @@ struct Transfers {
     imports: HashMap<String, Import>,
     /// When each person prepared its exports, for the hourly limit.
     prepared: HashMap<String, Vec<u64>>,
+    /// The declared sizes of imports taken for a commit that has not ended: they still count
+    /// toward `MAX_HOST_IMPORT_BYTES` while the commit decodes and applies them.
+    applying: u64,
 }
 
 impl Transfers {
@@ -214,7 +218,7 @@ impl Transfers {
         if self.imports.values().any(|i| i.person == person) {
             return Err(TransferError::Busy);
         }
-        let open: u64 = self.imports.values().map(|i| i.size).sum();
+        let open: u64 = self.imports.values().map(|i| i.size).sum::<u64>() + self.applying;
         if open.saturating_add(size) > MAX_HOST_IMPORT_BYTES {
             return Err(TransferError::Busy);
         }
@@ -294,11 +298,18 @@ impl Transfers {
         if hex::encode(Sha256::digest(&import.bytes)) != import.sha256 {
             return Err(TransferError::Invalid("the sha256 does not match".into()));
         }
-        Ok(self
+        let bytes = self
             .imports
             .remove(import_id)
             .map(|i| i.bytes)
-            .unwrap_or_default())
+            .unwrap_or_default();
+        self.applying += bytes.len() as u64;
+        Ok(bytes)
+    }
+
+    /// A taken import of `size` bytes is applied (or its commit failed): it no longer counts.
+    fn applied(&mut self, size: u64) {
+        self.applying = self.applying.saturating_sub(size);
     }
 
     /// `person`'s exports prepared in the last hour; forgets the older ones.
@@ -396,10 +407,24 @@ pub fn import_chunk(
     transfers().import_chunk(person, import_id, index, data, now)
 }
 
-/// Ends an import and answers its bytes, once they are the size and hash it declared. An
-/// import that does not match stays open so the client may send the rest.
-pub fn take_import(person: &str, import_id: &str, now: u64) -> Result<Vec<u8>, TransferError> {
-    transfers().take_import(person, import_id, now)
+/// The bytes of a complete import. They count toward `MAX_HOST_IMPORT_BYTES` until this value
+/// drops, so a commit holds it until the import is applied.
+pub fn take_import(person: &str, import_id: &str, now: u64) -> Result<TakenImport, TransferError> {
+    let bytes = transfers().take_import(person, import_id, now)?;
+    let size = bytes.len() as u64;
+    Ok(TakenImport { bytes, size })
+}
+
+/// An import taken for its commit; see [`take_import`].
+pub struct TakenImport {
+    pub bytes: Vec<u8>,
+    size: u64,
+}
+
+impl Drop for TakenImport {
+    fn drop(&mut self) {
+        transfers().applied(self.size);
+    }
 }
 
 #[cfg(test)]

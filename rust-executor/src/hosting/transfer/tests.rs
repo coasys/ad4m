@@ -132,6 +132,29 @@ fn imports_of_many_people_share_one_host_wide_cap() {
 }
 
 #[test]
+fn a_taken_import_counts_toward_the_cap_until_it_is_applied() {
+    let mut t = Transfers::default();
+    let bytes = vec![7u8; 4];
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let id = t
+        .begin_import("p-apply", 4, &sha, MAX_IMPORT_BYTES, T0)
+        .unwrap();
+    t.import_chunk("p-apply", &id, 0, &STANDARD.encode(&bytes), T0)
+        .unwrap();
+    t.take_import("p-apply", &id, T0).unwrap();
+    let rest = MAX_HOST_IMPORT_BYTES - 4;
+    assert_eq!(
+        t.begin_import("p-next", rest + 1, "00", u64::MAX, T0),
+        Err(TransferError::Busy),
+        "the commit still decodes and applies the taken bytes"
+    );
+    t.applied(4);
+    assert!(t
+        .begin_import("p-next", rest + 1, "00", u64::MAX, T0)
+        .is_ok());
+}
+
+#[test]
 fn an_import_over_the_limit_is_refused_at_begin() {
     let mut t = Transfers::default();
     assert_eq!(
