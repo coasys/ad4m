@@ -24,6 +24,34 @@ between executors, the server-link suite (and, for p-diff-sync itself, the
 Holochain suite); such suites take a `LinkLangConfig` (`utils/linkLangConfig.ts`)
 so the same file runs on both link languages.
 
+## Identity, host and hosting-index suites
+
+Real identity-store and real executors; no part under test is faked.
+
+- `pnpm run test-identity` (`tests/identity.test.ts`, `tests/identity-web-login.test.ts`): needs
+  `link-server/dist` (`pnpm --filter @coasys/link-server build`). The web-login suite also pins that a
+  web session is an app's and never the operator's (the operator-only calls refuse it with the admin
+  rule), and that removing the browser key ends its session and refuses its renewal and a new login.
+- `pnpm run test-host-tenants` (`tests/host-tenants.test.ts`): sign-up, invites, join, leave keeping
+  or deleting; a join with the invite a deleted tenant spent is refused (`invite-invalid`).
+- `pnpm run test-hosting-index` (`tests/hosting-index.test.ts`, through `test-main-hosting-index` with
+  its `prepare-test-local`): a host lists itself in the real index of coasys/identity-services, run by
+  `wrangler dev` (workerd, local D1 with the repository's own migrations; `helpers/hosting-index.ts`).
+  - The checkout is `IDENTITY_SERVICES_DIR`, else the commit in `scripts/identity-services-ref`,
+    fetched into `tst-tmp/identity-services` (a private repository: `IDENTITY_SERVICES_TOKEN`). Move the
+    pin by editing that file.
+  - The index's allow list and its public-https rule are compiled into its Worker, so the Worker
+    started here is a small entry that mounts the repository's own `createIndexRoutes` with the
+    test's allow list and a `fetch` that sends the one public-looking host address to the host's
+    loopback port. Sign-in, key check, `host.info` check, listing and withdraw are the repository's.
+    An env-driven allow list in identity-services would let this entry go.
+  - It is not in a CI job yet: it needs a token for the private repository and a runner that can run
+    `wrangler`/workerd. A job shaped like `integration-tests-host-tenants`, with `IDENTITY_SERVICES_TOKEN`
+    in its context and `pnpm run test-main-hosting-index`, would run it.
+
+The custody service's live cases (`ad4m-custody/tests/live.rs`, including the cloud device) run in
+`integration-tests-identity` through `pnpm run test-main-custody-live`.
+
 ## AI wind tunnel
 
 `pnpm run ai-wind-tunnel` (in `tests/js`) runs every cell of providers (Ollama,

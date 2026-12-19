@@ -114,8 +114,9 @@ fn field<'a>(command: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("the command needs a string `{name}`"))
 }
 
-/// The record entry a command names: `name` (else `name_default`, else "device") and `kind`
-/// (else `kind_default`), an executor without the master key.
+/// The record entry a command names: `name` (else `name_default`, else "device"), `kind`
+/// (else `kind_default`) and the `address` it runs at, if any, an executor without the master
+/// key.
 fn device_entry(
     command: &Value,
     name_default: Option<&str>,
@@ -133,7 +134,7 @@ fn device_entry(
             .to_string(),
         kind,
         place: None,
-        address: None,
+        address: command["address"].as_str().map(str::to_string),
         runs_executor: true,
         holds_master: HoldsMaster::No,
         master_index: None,
