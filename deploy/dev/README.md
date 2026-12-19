@@ -146,9 +146,10 @@ Do not give it access to staging or production data or credentials.
 
    Expected: `Linger=yes`.
 
-7. **Link-server helper.** Every run of the updater syncs link instance `dev`
-   with the deployed build, and a failed sync makes the run exit 1. The updater
-   has no setting that skips the sync. It calls `$HOME/bin/deploy-link-server.sh
+7. **Link-server helper.** Each deploy of a new build syncs link instance `dev`
+   with that build, and a failed sync makes the run exit 1. The next run
+   retries only that unfinished sync; a run with no new build does not sync.
+   The updater has no setting that skips the sync. It calls `$HOME/bin/deploy-link-server.sh
    dev <sha>` (`AD4M_LINK_SERVER_DEPLOY` names another script, but
    `deploy/dev/update.sh` does not set it), and then reads
    `$HOME/link-server/dev/status.json` (`deployed_sha`) and the link
