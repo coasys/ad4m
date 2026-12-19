@@ -451,21 +451,40 @@ pub fn is_full() -> Result<bool, HostRefusal> {
 
 // ---- Join -------------------------------------------------------------------------------
 
-/// Join handles by tenant id, held in memory: a handle reveals nothing but the state.
-fn handles() -> &'static Mutex<HashMap<String, String>> {
-    static HANDLES: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+/// Join handles, held in memory: a handle reveals nothing but the state.
+fn handles() -> &'static Mutex<HashMap<String, Attempt>> {
+    static HANDLES: std::sync::OnceLock<Mutex<HashMap<String, Attempt>>> =
         std::sync::OnceLock::new();
     HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A handle for the join attempt that now holds `tenant_id`. A rejoin or a reactivation
-/// reuses the tenant id, so the handles of earlier attempts expire here: they answer `expired`,
-/// never the new attempt's state.
-fn new_handle(tenant_id: &str) -> String {
+/// The join attempt a handle names: its tenant id, and the device key it joins with. A rejoin
+/// reuses the tenant id with a new device.
+struct Attempt {
+    tenant_id: String,
+    device_did: Option<String>,
+}
+
+impl Attempt {
+    fn is(&self, tenant_id: &str, device_did: Option<&str>) -> bool {
+        self.tenant_id == tenant_id && self.device_did.as_deref() == device_did
+    }
+}
+
+/// A handle for the join attempt that now holds `tenant_id` with `device_did`. A rejoin or a
+/// reactivation reuses the tenant id, so the handles of earlier attempts expire here: they
+/// answer `expired`, never the new attempt's state.
+fn new_handle(tenant_id: &str, device_did: Option<&str>) -> String {
     let handle = hex::encode(rand::random::<[u8; 32]>());
     let mut handles = handles().lock().unwrap_or_else(|e| e.into_inner());
-    handles.retain(|_, id| id != tenant_id);
-    handles.insert(handle.clone(), tenant_id.to_string());
+    handles.retain(|_, attempt| attempt.tenant_id != tenant_id);
+    handles.insert(
+        handle.clone(),
+        Attempt {
+            tenant_id: tenant_id.to_string(),
+            device_did: device_did.map(str::to_string),
+        },
+    );
     handle
 }
 
@@ -475,7 +494,7 @@ pub fn join_status(handle: &str) -> Result<HostJoinStatus, HostRefusal> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(handle)
-        .cloned();
+        .map(|attempt| attempt.tenant_id.clone());
     let state = |state: &str, reason: Option<&str>| HostJoinStatus {
         state: state.into(),
         reason: reason.map(str::to_string),
@@ -536,7 +555,7 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         } => Some(invite_id.as_str()),
         _ => None,
     };
-    let ended = if rejoin {
+    if rejoin {
         // The running guard comes before any teardown: while the move forward holds it, the
         // device is the one that move finishes with, and nothing of it may be ended.
         let Some(_running) = begin_leaving(&row.id) else {
@@ -590,23 +609,20 @@ async fn abandon(env: &dyn HostEnv, row: &TenantRow) -> Result<(), HostRefusal> 
         };
         db_backend()
             .abandon_tenant(row, Some(&back), release)
-            .map_err(db_err)?
+            .map_err(db_err)?;
     } else {
         env.undo_first_join(&row.id, device)
             .await
             .map_err(HostRefusal::internal)?;
         db_backend()
             .abandon_tenant(row, None, release)
-            .map_err(db_err)?
-    };
-    // The record is no longer this attempt when a newer rejoin took it: the handle of that one
-    // (it reuses the tenant id) is not ours to end.
-    if ended {
-        handles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, id| *id != row.id);
+            .map_err(db_err)?;
     }
+    // Only this attempt's handles end: a newer rejoin reuses the tenant id, but not the device.
+    handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, attempt| !attempt.is(&row.id, row.device_did.as_deref()));
     Ok(())
 }
 
@@ -768,7 +784,7 @@ pub async fn join(
                 }
                 let device_did = held.row.device_did.clone().unwrap_or_default();
                 return Ok(JoinResult {
-                    join_handle: new_handle(&held.row.id),
+                    join_handle: new_handle(&held.row.id, held.row.device_did.as_deref()),
                     tenant_id: held.row.id.clone(),
                     device_did,
                     rejoin: false,
@@ -961,7 +977,7 @@ pub async fn join(
         }
     }
     Ok(JoinResult {
-        join_handle: new_handle(&row.id),
+        join_handle: new_handle(&row.id, Some(&key.1)),
         tenant_id: row.id,
         device_did: key.1,
         rejoin,
@@ -986,7 +1002,7 @@ fn may_replace_pending(row: &TenantRow, request: &JoinRequest, now: u64) -> bool
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(handle)
-        .is_some_and(|id| id == &row.id)
+        .is_some_and(|attempt| attempt.tenant_id == row.id)
 }
 
 fn check_offer_names(offer: &OfferString, did_scid: &str) -> Result<(), HostRefusal> {
