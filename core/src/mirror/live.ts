@@ -74,6 +74,25 @@ export class SharedLive {
         return this.subscription.getSnapshot().status !== 'error'
     }
 
+    /**
+     * The connection the result came from turned out to be another network's: the result is
+     * dropped and the views hear `loading`, then the subscription opens again on the new
+     * network. One no view holds is ended instead, like the grace timer would.
+     */
+    drop(): void {
+        this.#barrier = undefined
+        this.#written = undefined
+        if (this.idle) {
+            clearTimeout(this.#timer)
+            this.#timer = undefined
+            this.#ended = true
+            this.subscription.dispose()
+            this.#end()
+        } else {
+            this.subscription.drop()
+        }
+    }
+
     /** A new handle on the subscription; it cancels a grace running. */
     view<T>(project: (raw: any) => T, keepAliveMs: number = DEFAULT_KEEP_ALIVE_MS): LiveQuery<T> {
         clearTimeout(this.#timer)
@@ -131,11 +150,19 @@ class LiveView<T> implements LiveQuery<T> {
         this.first = new Promise<T>((resolve, reject) => {
             this.#rejectFirst = reject
             // The result the subscription has once it is ready, not the one it opened with.
-            subscription.first.then(() => {
+            const settle = () => {
                 const current = this.getSnapshot()
                 if (current.status === 'ready') resolve(current.data as T)
-                else reject(current.error)
-            }, reject)
+                else if (current.status === 'loading') {
+                    // Joined while a seed change dropped the result: wait for the reopened one.
+                    const off = this.subscribe(() => {
+                        if (this.getSnapshot().status === 'loading') return
+                        off()
+                        settle()
+                    })
+                } else reject(current.error)
+            }
+            subscription.first.then(settle, reject)
         })
         // `first` rejects for whoever reads it; one that does not must not get an unhandled rejection.
         this.first.catch(() => {})

@@ -1077,8 +1077,13 @@ pub fn joining_config() -> JoiningConfig {
     if let Some(provision) = crate::unyt_join::stored_provision() {
         return provision.config;
     }
-    let (bootstrap_url, relay_url, auth_server_url) =
-        crate::unyt_join::mainnet_network_urls(|k| std::env::var(k).ok());
+    // Startup refuses release-network overrides. Keep this fallback safe even if a caller
+    // changes the environment after startup or uses the library without the native runner.
+    let development =
+        crate::runtime_service::selected_network() == ad4m_ldk::network::Network::Development;
+    let (bootstrap_url, relay_url, auth_server_url) = crate::unyt_join::mainnet_network_urls(|k| {
+        development.then(|| std::env::var(k).ok()).flatten()
+    });
     let mut config = JoiningConfig::mainnet();
     config.bootstrap_url = bootstrap_url;
     config.relay_url = relay_url;
