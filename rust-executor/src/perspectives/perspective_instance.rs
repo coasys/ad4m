@@ -47,6 +47,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::Duration;
@@ -675,6 +677,18 @@ fn extract_predicates_from_sparql(query: &str) -> HashSet<String> {
     predicates
 }
 
+/// `Some` when `stop` has fired. The wait returns this instead of sleeping
+/// out the rest of the sync budget.
+fn shape_wait_stopped(stop: &EvalStop) -> Option<AnyError> {
+    if !stop.is_stopped() {
+        return None;
+    }
+    Some(
+        stop.stopped_err("shape wait")
+            .unwrap_or_else(|| anyhow!("shape wait stopped")),
+    )
+}
+
 /// One wake per background loop that waits on an event; see `PerspectiveInstance::wakes`.
 #[derive(Default)]
 struct LoopWakes {
@@ -848,8 +862,9 @@ pub struct PerspectiveInstance {
     /// Test-only: makes [`Self::get_shape_or_wait`] treat this perspective as
     /// joined to a neighbourhood, so a test can exercise the cross-peer wait
     /// without a running link language. Compiled out in non-test builds.
+    /// `pub(crate)` so an auto-processor tick test can force the wait.
     #[cfg(test)]
-    force_shape_sync_wait: Arc<AtomicBool>,
+    pub(crate) force_shape_sync_wait: Arc<AtomicBool>,
 }
 
 /// Before a re-check judges `stored` again: a stored person names the log its link was judged
@@ -943,6 +958,21 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
         }
         Ok(shape)
     }
+}
+
+/// How many times a shape wait has entered its poll sleep. A test waits
+/// for this before it aborts a tick, so the abort is inside the sleep.
+#[cfg(test)]
+static SHAPE_WAIT_SLEEPS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn shape_wait_sleeps() -> usize {
+    SHAPE_WAIT_SLEEPS.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+fn note_shape_wait_sleep() {
+    SHAPE_WAIT_SLEEPS.fetch_add(1, Ordering::Release);
 }
 
 impl PerspectiveInstance {
@@ -1064,39 +1094,89 @@ impl PerspectiveInstance {
         class_name: &str,
         budget: Duration,
     ) -> Result<Arc<ModelShape>, AnyError> {
-        match self.get_shape(class_name) {
+        self.get_shape_or_wait_stopped(stop, class_name, budget)
+            .await
+    }
+
+    /// [`get_shape_or_wait`] that ends when `stop` fires, including while the
+    /// poll is asleep. A dropped tick must not keep its read slot for the
+    /// rest of the sync budget.
+    pub async fn get_shape_or_wait_stopped(
+        &self,
+        stop: &EvalStop,
+        class_name: &str,
+        budget: Duration,
+    ) -> Result<Arc<ModelShape>, AnyError> {
+        if let Some(err) = shape_wait_stopped(stop) {
+            return Err(err);
+        }
+        match self.load_shape_seeing_stop(stop, class_name) {
             Ok(shape) => return Ok(shape),
             Err(e) => {
+                // A stop during the load is not a missing class. Do not wait
+                // out the sync budget for it.
+                if stop.is_stopped() {
+                    return Err(e);
+                }
                 if !self.shapes_may_still_sync().await {
                     return Err(e);
                 }
             }
         }
+        if let Some(err) = shape_wait_stopped(stop) {
+            return Err(err);
+        }
         let deadline = Instant::now() + budget;
         let poll = Duration::from_millis(100);
         loop {
+            if let Some(err) = shape_wait_stopped(stop) {
+                return Err(err);
+            }
             let now = Instant::now();
             if now >= deadline {
                 // Keeps the original message as a prefix (callers match on
                 // it) and says a wait happened, so "registerShapes first" is not
                 // read as the whole story by a peer whose shape is syncing.
-                return self.get_shape(class_name).map_err(|e| {
-                    if budget.is_zero() {
-                        e
-                    } else {
-                        anyhow!("{e} (waited {budget:?} for it to sync from a peer)")
-                    }
-                });
+                // A stop is not wrapped with that wait.
+                return match self.load_shape_seeing_stop(stop, class_name) {
+                    Ok(shape) => Ok(shape),
+                    Err(e) if stop.is_stopped() || budget.is_zero() => Err(e),
+                    Err(e) => Err(anyhow!(
+                        "{e} (waited {budget:?} for it to sync from a peer)"
+                    )),
+                };
             }
             // Never sleep past the deadline: the caller's budget is shared.
+            #[cfg(test)]
+            note_shape_wait_sleep();
             tokio::select! {
                 _ = sleep(poll.min(deadline - now)) => {}
                 err = runner::stopped(stop) => return Err(err),
             }
-            if let Ok(shape) = self.get_shape(class_name) {
-                return Ok(shape);
+            match self.load_shape_seeing_stop(stop, class_name) {
+                Ok(shape) => return Ok(shape),
+                Err(e) if stop.is_stopped() => return Err(e),
+                Err(_) => {}
             }
         }
+    }
+
+    /// `get_shape` under `stop`. The bind lasts for the load only, so it is
+    /// not held across the wait. A stop that fires during the load wins over
+    /// a shape the load still returned.
+    fn load_shape_seeing_stop(
+        &self,
+        stop: &EvalStop,
+        class_name: &str,
+    ) -> Result<Arc<ModelShape>, AnyError> {
+        let shape = {
+            let _bound = crate::perspectives::sparql_store::BoundStop::bind(stop);
+            self.get_shape(class_name)
+        };
+        if let Some(err) = shape_wait_stopped(stop) {
+            return Err(err);
+        }
+        shape
     }
 
     /// Whether a class missing from the store can still arrive from a peer:
@@ -4201,7 +4281,15 @@ impl PerspectiveInstance {
             }
             one => one.clone(),
         };
-        if unstored_hardwired.iter().all(|u| *u) {
+        // `force_shape_sync_wait` asks a test to take the cross-peer wait
+        // even for a hard-wired class. Production still answers empty: this
+        // executor registers the class before it writes an instance, and a
+        // neighbourhood must not block on a class it has not stored.
+        #[cfg(test)]
+        let wait_for_unstored = self.force_shape_sync_wait.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let wait_for_unstored = false;
+        if unstored_hardwired.iter().all(|u| *u) && !wait_for_unstored {
             // The empty answer still fails what the query would be refused
             // for without a shape: a union's `after` rules, or one class's
             // unsupported cursor.
@@ -7320,6 +7408,10 @@ impl PerspectiveInstance {
     /// after writes that only added links the kept transcript is brought up
     /// to date with a read of what they add (`TickReads::merge_transcript`).
     /// The windows and deferrals are applied at `now_ms` either way.
+    /// On native those reads and the filter after them run on a blocking
+    /// worker, under the executor read cap. On wasm32 they run on this task:
+    /// the web executor has no Tokio runtime. Claim waits, events, the model
+    /// check and writes stay on this task. Dropping the tick cancels the read.
     ///
     /// `context` is the agent this executor runs the pass as — the production
     /// loop passes the main agent; a multi-user test passes each managed user's
@@ -7327,16 +7419,16 @@ impl PerspectiveInstance {
     /// (proving two users on one executor don't double-process).
     ///
     /// Returns [`TickOutcome::Pending`] when a declared processor had turns
-    /// pending after recording, i.e. the loop must keep polling at the base
-    /// rate (#1072). It is sampled before draining, so a drained batch that is
-    /// retried (stand-down, awaiting author, missing shapes, pass error) keeps
-    /// the base rate: the next tick re-records it. `Idle` when no processor is
-    /// declared or every gathered turn was already processed or deferred. If
-    /// loading the processors fails, any queued turn counts. A per-config
-    /// query failure records nothing for that config, so a failing scope
-    /// query backs off instead of logging a warning twice a second.
-    /// `NoModel` when turns are pending but the executor has no LLM: nothing
-    /// is drained, and the loop backs off as if idle (#1682).
+    /// pending after recording, including a failed read that left a queue,
+    /// i.e. the loop must keep polling at the base rate (#1072). It is sampled
+    /// before draining, so a drained batch that is retried (stand-down,
+    /// awaiting author, missing shapes, pass error) keeps the base rate: the
+    /// next tick re-records it. `Idle` when no processor is declared or no
+    /// declared processor has a queued turn. If loading the processors fails,
+    /// any queued turn counts. A per-config query failure records nothing for
+    /// that config and is not drained. `NoModel` when a drain is about to
+    /// start but the executor has no LLM: nothing is drained, and the loop
+    /// backs off as if idle (#1682).
     ///
     /// [`TickOutcome::Pending`]: crate::perspectives::auto_processor::watcher::TickOutcome
     pub(crate) async fn run_auto_processor_tick(
@@ -7346,167 +7438,36 @@ impl PerspectiveInstance {
         context: &AgentContext,
     ) -> crate::perspectives::auto_processor::watcher::TickOutcome {
         use crate::perspectives::auto_processor::{
-            config::load_processors,
-            cursor::{load_processed_sources, processed_ids_in_window, turn_in_source_window},
-            delta_read::{delta_query, DeltaRead},
             events::{emit, AutoProcessorEvent, AutoProcessorStep},
-            watcher::{
-                model_available, run_one_pass, CachedTurn, PassOutcome, PendingTurn, TickOutcome,
-            },
+            read_offload::{prepare_reads, PrepareOutcome},
+            watcher::{model_available, run_one_pass, PassOutcome, TickOutcome},
         };
 
         let uuid = self.uuid.clone();
-        // Read before any query, so a write during one makes the next tick read again.
-        let generation = self.sparql_store.write_generation();
-        let configs = match watcher.reads.configs(generation) {
-            Some(cs) => cs,
-            None => match load_processors(self).await {
-                Ok(cs) => watcher.reads.set_configs(generation, cs),
-                Err(e) => {
-                    log::warn!(
-                        "auto_processor_tick [{}]: load_processors failed: {e:#}",
-                        uuid
-                    );
-                    return if watcher.has_pending() {
-                        TickOutcome::Pending
-                    } else {
-                        TickOutcome::Idle
-                    };
-                }
-            },
+        let prepared = prepare_reads(self, watcher, now_ms).await;
+        // Teardown can land while the reads run. Do not use that result: a
+        // finished Pending would keep the loop at the base rate, and a drain
+        // would start a pass, on a perspective that is going away.
+        if self.is_teardown.load(Ordering::Acquire) {
+            return TickOutcome::Idle;
+        }
+        let configs = match prepared {
+            PrepareOutcome::Finished(outcome) => return outcome,
+            PrepareOutcome::Drain(configs) => configs,
         };
-        if configs.is_empty() {
-            return TickOutcome::Idle;
-        }
-
-        // 1. Record new-since-last-processed turns per config (payload kept).
-        for cfg in configs.iter() {
-            let processed_rows = match watcher.reads.processed(&cfg.processor_id, generation) {
-                Some(rows) => rows,
-                None => match load_processed_sources(self, &cfg.processor_id).await {
-                    Ok(rows) => watcher
-                        .reads
-                        .set_processed(&cfg.processor_id, generation, rows),
-                    Err(e) => {
-                        log::warn!(
-                            "auto_processor `{}` [{}]: load_processed_source_ids failed: {e:#}",
-                            cfg.processor_id,
-                            uuid
-                        );
-                        continue;
-                    }
-                },
-            };
-            let processed = processed_ids_in_window(&processed_rows, now_ms, cfg.source_window_ms);
-            // Inside the window and not consumed: may be queued (unless deferred).
-            let queueable = |id: &str, timestamp: &str| {
-                cfg.source_window_ms
-                    .is_none_or(|w| turn_in_source_window(timestamp, now_ms, w))
-                    && !processed.contains(id)
-            };
-            // Turns queued at an earlier tick (kept while no model was set,
-            // or past a batch cap) are checked again: a run may have consumed
-            // them since, or they may have left the window.
-            watcher.retain_pending(&cfg.processor_id, |t| queueable(&t.id, &t.timestamp));
-            // A kept read is reused unless a turn it keeps without text has
-            // become queueable (its run aged out of the window).
-            let kept = watcher.reads.transcript(cfg).filter(|(_, turns)| {
-                !turns.iter().any(|t| {
-                    matches!(t, CachedTurn::Consumed { .. }) && queueable(t.id(), t.timestamp())
-                })
-            });
-            // After writes that only added links, read what they can add to
-            // the kept read (late turns with old timestamps included, see
-            // `delta_read`). Anything else (no kept read, a removal
-            // since, a log that no longer reaches back, a scope query a delta
-            // cannot follow) reads the whole transcript.
-            let delta = match &kept {
-                Some((kept_at, _)) if *kept_at == generation => None,
-                Some((kept_at, _)) => self
-                    .sparql_store
-                    .additions_since(*kept_at, generation)
-                    .map(|added| delta_query(&cfg.source_scope_query, &added))
-                    .filter(|d| *d != DeltaRead::Full),
-                None => None,
-            };
-            let transcript = match (kept, delta) {
-                (Some((kept_at, turns)), _) if kept_at == generation => turns,
-                (kept, Some(delta)) => {
-                    // Release the kept copy, so the merge can take it over.
-                    drop(kept);
-                    let gained = match delta {
-                        DeltaRead::Query(query) => {
-                            crate::perspectives::interpretation::gather_transcript_sparql(
-                                self, &query,
-                            )
-                            .await
-                        }
-                        _ => Ok(Vec::new()),
-                    };
-                    match gained {
-                        Ok(t) => watcher.reads.merge_transcript(
-                            cfg,
-                            generation,
-                            t.iter().map(PendingTurn::from_transcript).collect(),
-                            queueable,
-                        ),
-                        Err(e) => {
-                            log::warn!(
-                                "auto_processor `{}` [{}]: reading the turns added since the last \
-                                 tick failed: {e:#}",
-                                cfg.processor_id,
-                                uuid
-                            );
-                            continue;
-                        }
-                    }
-                }
-                _ => match crate::perspectives::interpretation::gather_transcript_sparql(
-                    self,
-                    &cfg.source_scope_query,
-                )
-                .await
-                {
-                    Ok(t) => watcher.reads.set_transcript(
-                        cfg,
-                        generation,
-                        t.iter().map(PendingTurn::from_transcript).collect(),
-                        queueable,
-                    ),
-                    Err(e) => {
-                        log::warn!(
-                            "auto_processor `{}` [{}]: gather_transcript_sparql failed: {e:#}",
-                            cfg.processor_id,
-                            uuid
-                        );
-                        continue;
-                    }
-                },
-            };
-            for turn in transcript.iter() {
-                // A turn kept without text was not queueable at this tick's `now_ms` (checked above).
-                let CachedTurn::Full(pending) = turn else {
-                    continue;
-                };
-                if !queueable(&pending.id, &pending.timestamp)
-                    || watcher.is_deferred(&cfg.processor_id, &pending.id, now_ms)
-                {
-                    continue;
-                }
-                watcher.record_item(&cfg.processor_id, pending.clone(), now_ms);
-            }
-        }
-
-        let had_pending = watcher.has_pending_for(configs.iter().map(|c| c.processor_id.as_str()));
-        if !had_pending {
-            return TickOutcome::Idle;
-        }
         // Every pass prompts the default LLM. Without one, a drained batch
         // would be claimed and fail, and the loop would retry it twice a
         // second for as long as the executor has no model. Leave the turns
         // queued instead (their debounce clocks keep running, so they drain
         // on the first tick that finds a model) and let the loop back off.
-        if !model_available().await {
+        let model_ok = model_available().await;
+        // The model check itself can observe teardown (a test, or remove
+        // landing while the readiness read runs). A miss must not report
+        // NoModel for a perspective that is going away.
+        if self.is_teardown.load(Ordering::Acquire) {
+            return TickOutcome::Idle;
+        }
+        if !model_ok {
             if !watcher.waiting_for_model {
                 log::info!(
                     "auto_processor [{uuid}]: turns are waiting but no LLM is configured; \
@@ -7521,8 +7482,13 @@ impl PerspectiveInstance {
             watcher.waiting_for_model = false;
         }
 
-        // 2. Drain + run a pass per config.
+        // 2. Drain + run a pass per config. A teardown during one awaited
+        // pass must not start the next: the checks above this loop have
+        // already passed by then.
         for cfg in configs.iter() {
+            if self.is_teardown.load(Ordering::Acquire) {
+                return TickOutcome::Idle;
+            }
             let Some(batch) = watcher.drain_ready_batch(cfg, now_ms) else {
                 continue;
             };
@@ -7550,11 +7516,17 @@ impl PerspectiveInstance {
             // that escalate together).
             let escalate = watcher.should_escalate(&batch_id, now_ms, cfg.claim_ttl_ms);
             let settle_ms = crate::perspectives::auto_processor::claim::claim_settle_ms(self).await;
+            // Debounce and escalation stay on the tick clock. The claim does
+            // not: a read queued for a slot can outlast a peer's expiry.
+            let claim_now_ms = crate::rt::time::SystemTime::now()
+                .duration_since(crate::rt::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
             let outcome = match run_one_pass(
                 &mut perspective_clone,
                 cfg,
                 &batch,
-                now_ms,
+                claim_now_ms,
                 context,
                 escalate,
                 settle_ms,
@@ -7583,8 +7555,19 @@ impl PerspectiveInstance {
                     // only reach us once their links sync. Hold the ids back
                     // until the claim would have expired so we neither re-race
                     // the batch every debounce window nor lose it if the
-                    // winner crashes before writing.
-                    watcher.defer_turns(&cfg.processor_id, &item_ids, now_ms, cfg.claim_ttl_ms);
+                    // winner crashes before writing. The deferral starts now:
+                    // `now_ms` is the tick's start, and a queued read can
+                    // already have outlasted `claim_ttl_ms`.
+                    let defer_now_ms = crate::rt::time::SystemTime::now()
+                        .duration_since(crate::rt::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64;
+                    watcher.defer_turns(
+                        &cfg.processor_id,
+                        &item_ids,
+                        defer_now_ms,
+                        cfg.claim_ttl_ms,
+                    );
                     watcher.clear_standdown(&batch_id);
                 }
                 PassOutcome::NotCandidate { .. } => {
@@ -12799,6 +12782,169 @@ mod tests {
         let mut names: Vec<_> = second.properties.iter().map(|p| p.name.as_str()).collect();
         names.sort();
         assert_eq!(names, vec!["name", "serves"]);
+    }
+
+    fn task_shape_shacl() -> String {
+        r#"{
+            "target_class": "ns://Task",
+            "interpretation_hint": "keep this hint",
+            "constructor_actions": [
+                {"action": "addLink", "source": "this", "predicate": "ns://title", "target": "from-constructor"}
+            ],
+            "properties": [
+                {"path": "ns://title", "name": "title", "datatype": "xsd://string", "min_count": 1, "max_count": 1}
+            ]
+        }"#
+        .to_string()
+    }
+
+    /// Load `Task` once under a stop that fires on `needle`, then again with
+    /// the stop clear. A cancelled optional read must not be cached as absent.
+    async fn shape_after_cancelled_read(
+        needle: &str,
+    ) -> Arc<crate::perspectives::model_query::types::ModelShape> {
+        use crate::perspectives::auto_processor::read_offload::probe;
+        use crate::perspectives::sparql_store::{BoundStop, EvalGate};
+        use std::time::Duration;
+
+        let mut perspective = setup().await;
+        perspective
+            .register_shape_json(&task_shape_shacl(), &AgentContext::main_agent())
+            .await
+            .expect("register Task");
+        let gate = EvalGate::request(Duration::from_secs(30), None);
+        let stop = gate.stop();
+        let bound = BoundStop::bind(&stop);
+        let needle_guard = probe::cancel_on_query(needle);
+        let stopped = perspective.get_shape("Task");
+        drop(needle_guard);
+        drop(bound);
+        drop(gate);
+        assert!(
+            stopped.is_err(),
+            "a cancelled shape load returned Ok and can be cached: {stopped:?}"
+        );
+        perspective.get_shape("Task").expect("unstopped load")
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_constructor_read_is_not_cached_as_no_initial_value() {
+        let shape = shape_after_cancelled_read("ad4m://constructor").await;
+        let title = shape
+            .properties
+            .iter()
+            .find(|prop| prop.name == "title")
+            .expect("title property");
+        assert_eq!(title.initial_value.as_deref(), Some("from-constructor"));
+        assert_eq!(shape.interpretation_hint.as_deref(), Some("keep this hint"));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_class_hint_read_is_not_cached_as_no_hint() {
+        let shape = shape_after_cancelled_read("SELECT ?hint").await;
+        assert_eq!(shape.interpretation_hint.as_deref(), Some("keep this hint"));
+        let title = shape
+            .properties
+            .iter()
+            .find(|prop| prop.name == "title")
+            .expect("title property");
+        assert_eq!(title.initial_value.as_deref(), Some("from-constructor"));
+    }
+
+    /// A shape wait ends when its stop fires. It does not sit out the budget.
+    #[tokio::test]
+    async fn a_shape_wait_returns_when_its_stop_fires() {
+        use crate::perspectives::sparql_store::EvalGate;
+        use std::time::Instant;
+
+        let perspective = setup().await;
+        perspective
+            .force_shape_sync_wait
+            .store(true, Ordering::SeqCst);
+        let gate = EvalGate::request(Duration::from_millis(100), None);
+        let started = Instant::now();
+        let result = perspective
+            .get_shape_or_wait_stopped(&gate.stop(), "Missing", Duration::from_secs(2))
+            .await;
+        let elapsed = started.elapsed();
+        let err = result.expect_err("a missing shape is still an error");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the wait ignored its stop and ran for {elapsed:?}: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("deadline") || msg.contains("stopped") || msg.contains("cancelled"),
+            "the error does not say the wait stopped: {msg}"
+        );
+    }
+
+    /// `get_shape_or_wait_stopped` must run the load under the caller's stop.
+    /// A recheck after an unstopped load can still return `Err` once the
+    /// caller has cancelled, without the query itself having seen the stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shape_load_sees_the_callers_stop() {
+        use crate::perspectives::auto_processor::read_offload::probe::{self, Hold, Park};
+        use crate::perspectives::sparql_store::{EvalGate, EvalStop};
+
+        let mut perspective = setup().await;
+        perspective
+            .register_shape_json(&task_shape_shacl(), &AgentContext::main_agent())
+            .await
+            .expect("register Task");
+        // `clear_shape_cache` reloads the shape while it refreshes the type
+        // index. Drop only the map, so this load is a store read.
+        perspective.shape_cache.write().unwrap().clear();
+        let gate = EvalGate::request(Duration::from_secs(30), None);
+        let stop = gate.stop();
+        let _probe = probe::install(
+            Park::All,
+            Hold::UntilRelease {
+                limit: Duration::from_secs(5),
+            },
+            None,
+            None,
+        );
+        let loading = perspective.clone();
+        let bound = stop.clone();
+        let task = tokio::spawn(async move {
+            loading
+                .get_shape_or_wait_stopped(&bound, "Task", Duration::from_secs(2))
+                .await
+        });
+        let started = Instant::now();
+        while probe::current() < 1 && started.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if probe::current() < 1 {
+            let finished = tokio::time::timeout(Duration::from_millis(200), task).await;
+            panic!(
+                "the shape load did not query: current {} entered {} finished {finished:?}",
+                probe::current(),
+                probe::entered()
+            );
+        }
+        stop.cancel();
+        probe::set_pass();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("the shape load ends")
+            .expect("shape task");
+        assert!(
+            result.is_err(),
+            "a shape load that outlived its stop returned Ok: {result:?}"
+        );
+        assert!(
+            probe::saw_stop(),
+            "the shape query did not observe the caller's stop"
+        );
+        drop(_probe);
+        perspective.clear_shape_cache();
+        let shape = perspective
+            .get_shape_or_wait_stopped(&EvalStop::none(), "Task", Duration::ZERO)
+            .await
+            .expect("an unstopped load still returns the shape");
+        assert_eq!(shape.interpretation_hint.as_deref(), Some("keep this hint"));
     }
 
     /// A shape the encoder refuses must leave the store untouched (#908,

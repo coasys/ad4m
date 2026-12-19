@@ -20,8 +20,8 @@ use super::utils::escape_sparql_string;
 use crate::perspectives::shacl_parser::{
     class_name_of, current_shape_uri, SHAPE_PREDICATE, SUBJECT_CLASS,
 };
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
-use anyhow::Error;
+use crate::perspectives::sparql_store::SparqlStore;
+use anyhow::{anyhow, Error};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -84,8 +84,8 @@ fn class_index(store: &SparqlStore) -> Result<Vec<(String, String)>, Error> {
     // sent whose stored verdict does not count must not register a class or a
     // shape of it.
     let guard = LinkGuard::default();
-    let rows: Vec<Value> = serde_json::from_str(&store.query(
-        &EvalStop::none(),
+    let rows: Vec<Value> = serde_json::from_str(&crate::perspectives::sparql_store::query_bound(
+        store,
         &format!(
             "SELECT ?class ?shape WHERE {{ {type_once} {shape_once} }}",
             type_once = guard.join_once(
@@ -194,7 +194,13 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
     let mut properties: Vec<ShapeProperty> = Vec::new();
     let mut include_relations: Vec<ShapeRelation> = Vec::new();
 
-    for prop_uri in &prop_order {
+    for (prop_i, prop_uri) in prop_order.iter().enumerate() {
+        if prop_i % 32 == 0 && crate::perspectives::sparql_store::read_stopped() {
+            let stop = crate::perspectives::sparql_store::bound_or_none();
+            return Err(stop
+                .stopped_err("shape load")
+                .unwrap_or_else(|| anyhow!("shape load stopped")));
+        }
         let rows = match grouped.get(prop_uri) {
             Some(r) => r,
             None => continue,
@@ -319,7 +325,7 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
         let initial_value = if is_flag {
             has_value.clone()
         } else {
-            initial_value_from_constructor(store, &shape_uri, &path)
+            initial_value_from_constructor(store, &shape_uri, &path)?
         };
 
         // Suppress writable-derived metadata: when explicitly false the
@@ -429,14 +435,19 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
             "?hint"
         )
     );
-    let class_hint = store
-        .query(&EvalStop::none(), &class_hint_query)
-        .ok()
-        .and_then(|json| serde_json::from_str::<Vec<Value>>(&json).ok())
-        .and_then(|rows| {
-            rows.first()
-                .and_then(|r| r["hint"].as_str().map(decode_literal_string_target))
-        });
+    let class_hint = match query_bound_optional(store, &class_hint_query)? {
+        Some(json) => serde_json::from_str::<Vec<Value>>(&json)
+            .ok()
+            .and_then(|rows| {
+                rows.first()
+                    .and_then(|r| r["hint"].as_str().map(decode_literal_string_target))
+            }),
+        None => None,
+    };
+    if let Some(err) = crate::perspectives::sparql_store::bound_or_none().stopped_err("shape load")
+    {
+        return Err(err);
+    }
 
     Ok(ModelShape {
         target_class,
@@ -445,6 +456,17 @@ pub(crate) fn load_shape(store: &SparqlStore, class_name: &str) -> Result<ModelS
         include_relations,
         interpretation_hint: class_hint,
     })
+}
+
+/// A query whose failure means "not stored", unless the bound read was
+/// cancelled. A cancel is an error, so the caller does not cache a shape
+/// that simply missed the value.
+fn query_bound_optional(store: &SparqlStore, query: &str) -> Result<Option<String>, Error> {
+    match crate::perspectives::sparql_store::query_bound(store, query) {
+        Ok(json) => Ok(Some(json)),
+        Err(err) if crate::perspectives::sparql_store::read_stopped() => Err(err),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Every field the SHACL writer emits on a property shape, by predicate, with
@@ -546,10 +568,12 @@ pub(super) fn property_rows(
     shape_uri: &str,
     guard: &LinkGuard,
 ) -> Result<Vec<Value>, Error> {
-    let triples: Vec<Value> =
-        serde_json::from_str(&store.query(&EvalStop::none(), &props_sparql(shape_uri, guard))?)?;
-    let locals: Vec<Value> =
-        serde_json::from_str(&store.query(&EvalStop::none(), &local_sparql(shape_uri, guard))?)?;
+    let triples: Vec<Value> = serde_json::from_str(
+        &crate::perspectives::sparql_store::query_bound(store, &props_sparql(shape_uri, guard))?,
+    )?;
+    let locals: Vec<Value> = serde_json::from_str(
+        &crate::perspectives::sparql_store::query_bound(store, &local_sparql(shape_uri, guard))?,
+    )?;
 
     let mut order: Vec<String> = Vec::new();
     let mut fields: HashMap<String, BTreeMap<&'static str, Vec<String>>> = HashMap::new();
@@ -626,12 +650,13 @@ pub(super) fn property_rows(
 /// Recover an initial value for a non-flag property by inspecting the
 /// constructor actions encoded as `ad4m://constructor` literal JSON on
 /// the shape.  Returns the `target` of any `addLink` action whose
-/// `predicate` matches `predicate`.
+/// `predicate` matches `predicate`. `Ok(None)` when the constructor is
+/// absent. `Err` when the read was cancelled.
 fn initial_value_from_constructor(
     store: &SparqlStore,
     shape_uri: &str,
     predicate: &str,
-) -> Option<String> {
+) -> Result<Option<String>, Error> {
     // The constructor link is anchored to the shape the class reads
     // (`find_class`), not the target class.
     let guard = LinkGuard::default();
@@ -650,23 +675,37 @@ fn initial_value_from_constructor(
             "?ctor"
         )
     );
-    let ctor_result_json = store.query(&EvalStop::none(), &ctor_query).ok()?;
-    let ctor_rows: Vec<Value> = serde_json::from_str(&ctor_result_json).ok()?;
-    let ctor_literal = ctor_rows.first()?["ctor"].as_str()?.to_string();
+    let Some(ctor_result_json) = query_bound_optional(store, &ctor_query)? else {
+        return Ok(None);
+    };
+    let Ok(ctor_rows) = serde_json::from_str::<Vec<Value>>(&ctor_result_json) else {
+        return Ok(None);
+    };
+    let Some(ctor_literal) = ctor_rows
+        .first()
+        .and_then(|row| row["ctor"].as_str())
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
 
     let ctor_json = decode_literal_string_target(&ctor_literal);
-    let actions: Value = serde_json::from_str(&ctor_json).ok()?;
-    let arr = actions.as_array()?;
+    let Ok(actions) = serde_json::from_str::<Value>(&ctor_json) else {
+        return Ok(None);
+    };
+    let Some(arr) = actions.as_array() else {
+        return Ok(None);
+    };
     for action in arr {
         let action_name = action["action"].as_str().unwrap_or("");
         let pred = action["predicate"].as_str().unwrap_or("");
         if action_name == "addLink" && pred == predicate {
             if let Some(target) = action["target"].as_str() {
-                return Some(target.to_string());
+                return Ok(Some(target.to_string()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Decode `literal:5^^xsd:integer` or `literal:number:5` into a `u32`.

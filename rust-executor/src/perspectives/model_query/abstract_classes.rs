@@ -115,8 +115,9 @@ impl AbstractIndex {
         // make a class abstract (which blocks its create) nor pick the property an abstract
         // write targets.
         let guard = super::sparql_builder::LinkGuard::default();
-        let rows: Vec<Value> =
-            serde_json::from_str(&store.query(&EvalStop::none(), &Self::marked_query(&guard))?)?;
+        let rows: Vec<Value> = serde_json::from_str(
+            &crate::perspectives::sparql_store::query_bound(store, &Self::marked_query(&guard))?,
+        )?;
         let abstract_classes = rows
             .iter()
             .filter_map(|r| r["targetClass"].as_str())
@@ -124,11 +125,18 @@ impl AbstractIndex {
             .map(str::to_string)
             .collect();
 
-        let rows: Vec<Value> =
-            serde_json::from_str(&store.query(&EvalStop::none(), &Self::aliased_query(&guard))?)?;
+        let rows: Vec<Value> = serde_json::from_str(
+            &crate::perspectives::sparql_store::query_bound(store, &Self::aliased_query(&guard))?,
+        )?;
         let mut aliases: HashMap<String, HashMap<String, BTreeMap<String, String>>> =
             HashMap::new();
-        for row in &rows {
+        for (row_i, row) in rows.iter().enumerate() {
+            if row_i % 32 == 0 && crate::perspectives::sparql_store::read_stopped() {
+                let stop = crate::perspectives::sparql_store::bound_or_none();
+                return Err(stop
+                    .stopped_err("abstract class index")
+                    .unwrap_or_else(|| anyhow::anyhow!("abstract class index stopped")));
+            }
             let (Some(class_uri), Some(prop_uri), Some(raw)) = (
                 row["targetClass"].as_str(),
                 row["prop"].as_str(),
