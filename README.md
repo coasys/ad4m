@@ -273,8 +273,7 @@ ad4m/
 ├── dapp/              # DApp server for blockchain integration
 ├── ui/               # Tauri-based system tray application (AD4M Launcher)
 ├── docs-src/        # Documentation source (VitePress)
-├── tests/           # Integration tests
-└── test-runner/    # Test automation framework
+└── tests/           # Integration tests
 ```
 
 ## Documentation

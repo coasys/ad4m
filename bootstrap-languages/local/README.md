@@ -18,9 +18,8 @@ The language-language bundle in the seed is `language-language.js` with the othe
 needs no store to fill and no setting. Its own store (the KV, or `storagePath` below) answers
 first, so a language published there wins.
 
-`node generate-seed.mjs . dist` checks the committed seed against these files and writes it
-(`dist/docker_seed.json`) and the language bundles under their addresses
-(`dist/languages/<address>/bundle.js`).
+`node ../../scripts/build-network-seeds.mjs local` writes `seeds/local.json` from these files; `all --check`
+fails when the committed seed is out of date.
 
 `pnpm test` runs the unit tests in `tests/` on Node (22.15 or later). `tests/ad4m-host.mjs`
 stands in for `ad4m:host` with an in-memory store.

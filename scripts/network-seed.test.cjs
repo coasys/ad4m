@@ -159,23 +159,3 @@ test('the staging command seals the default, and a production default is not tur
   const devRefused = runIn(root, 'development')
   assert.strictEqual(devRefused.status, 1)
 })
-
-test('the test runner packages the production seed for the release it downloads', () => {
-  // test-runner downloads `releases/latest`: the newest release that is not a prerelease, which is
-  // production's (staging releases are prereleases), and `init`s it with the packaged seed. A
-  // production executor pins its service URLs to its compiled-in production seed, so the packaged
-  // seed is seeds/production.json itself: name-network checks it names production.
-  const fixture = path.join(__dirname, '..', 'seeds', 'production.json')
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'network-seed-runner-'))
-  const copy = path.join(dir, 'bootstrapSeed.json')
-  const run = (network) => spawnSync(process.execPath, [path.join(__dirname, 'network-seed.cjs'), 'name-network', network, fixture, copy], { encoding: 'utf8' })
-
-  const ok = run('production')
-  assert.strictEqual(ok.status, 0, ok.stderr)
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(copy, 'utf8')), networkSeed('production'))
-
-  assert.strictEqual(run('nowhere').status, 1)
-  // The prepublish step of the package is that command, for production.
-  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'test-runner', 'package.json'), 'utf8'))
-  assert.match(pkg.scripts.prepublishOnly, /network-seed\.cjs name-network production \.\.\/seeds\/production\.json \.\/bootstrapSeed\.json/)
-})

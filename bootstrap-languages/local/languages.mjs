@@ -1,5 +1,6 @@
-// The local bootstrap languages and their addresses, shared by generate-seed.mjs and
-// scripts/build-network-seeds.mjs (the `local` network's seed holds exactly these).
+// The local bootstrap languages and their addresses, read by
+// scripts/build-network-seeds.mjs (the `local` network's seed holds exactly these) and by the
+// Dockerfile (the file-storage language's address).
 //
 // The address algorithm is the executor's legacy_content_hash() (ad4m-legacy-hash-v0):
 // SHA-256 -> multihash -> CIDv1 (codec 0x00) -> base58btc multibase -> "Qm" prefix. No npm

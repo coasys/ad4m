@@ -200,8 +200,7 @@ fn dangerous_reset_target(canonical: &Path) -> bool {
 /// file — a symlink at a marker name is refused outright (an executor writes no
 /// symlinks there), and anything else is skipped: a directory, so a parent that
 /// merely contains a folder named `ad4m` (a checkout, the CLI's config dir) is
-/// not the executor's, and `mainnet_seed.json` is no marker (executors before
-/// the networks split wrote a file by that name).
+/// not the executor's.
 fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), AnyError> {
     let mut primary = false;
     let mut secondary = 0;
@@ -552,7 +551,6 @@ fn clean_ad4m_data(
     if app_data_path.exists() {
         let binary_path = app_data_path.join("binary");
         let config_path = app_data_path.join("ad4m-host-config.json");
-        let bootstrap_seed_path = app_data_path.join("mainnet_seed.json");
         let holochain_data_path = app_data_path.join("ad4m").join("h");
         let languages_path = app_data_path.join("ad4m").join("languages");
 
@@ -564,10 +562,6 @@ fn clean_ad4m_data(
         info!("Deleting config path");
         if fs::metadata(&config_path).is_ok() {
             fs::remove_file(config_path)?;
-        }
-        info!("Deleting bootstrap seed path");
-        if fs::metadata(&bootstrap_seed_path).is_ok() {
-            fs::remove_file(bootstrap_seed_path)?;
         }
         info!("Deleting holochain data path");
         if fs::metadata(&holochain_data_path).is_ok() {
@@ -995,12 +989,11 @@ mod tests {
         assert!(dir.path().join("other-app/config.toml").exists());
     }
 
-    /// One weak file is no evidence: `mainnet_seed.json` (the name executors
-    /// before the networks split wrote their seed under) or a lone `ad4m.log`
-    /// does not prove the folder is the executor's own.
+    /// One weak file is no evidence: a lone `ad4m.log` does not prove the
+    /// folder is the executor's own.
     #[test]
     fn reset_refuses_a_single_weak_marker() {
-        for marker in ["mainnet_seed.json", "ad4m.log", "last-seen-version"] {
+        for marker in ["ad4m.log", "last-seen-version"] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(marker), "{}").unwrap();
             fs::write(dir.path().join("notes.txt"), "mine").unwrap();

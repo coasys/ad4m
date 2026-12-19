@@ -11,7 +11,7 @@ import os from "os";
 import fs from "fs";
 import { execFileSync, ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { Ad4mClient } from "@coasys/ad4m";
+import { Ad4mClient, Perspective } from "@coasys/ad4m";
 import * as chai from "chai";
 import chaiAsPromised from "chai-as-promised";
 import { baseUrl, executorBinary, pollUntil, quitExecutor, spawnExecutor } from "../utils/utils";
@@ -51,6 +51,7 @@ describe("The local network", () => {
             { env: { AD4M_NETWORK: "local", AD4M_RUN_HOLOCHAIN: "false" } },
         );
         admin = new Ad4mClient(baseUrl(apiPort), ADMIN_CREDENTIAL);
+        await admin.agent.generate(PASSPHRASE);
     });
 
     after(async () => {
@@ -77,8 +78,18 @@ describe("The local network", () => {
         }
     });
 
+    it("makes a community from the seed's link language with no store set up", async () => {
+        const [linkLanguage] = seed.knownLinkLanguages;
+        const templated = await admin.languages.applyTemplateAndPublish(
+            linkLanguage, JSON.stringify({ uid: "local-network-community", name: "local community" }));
+        expect(templated.address).to.not.equal(linkLanguage);
+        const perspective = await admin.perspective.add("local community");
+        const url = await admin.neighbourhood.publishFromPerspective(
+            perspective.uuid, templated.address, new Perspective([]));
+        expect(url).to.match(/^neighbourhood:\/\//);
+    });
+
     it("loads the local seed's languages as its system languages, and none of another network's", async () => {
-        await admin.agent.generate(PASSPHRASE);
         for (const address of [seed.agentLanguage, seed.perspectiveLanguage, seed.neighbourhoodLanguage]) {
             await pollUntil(async () => (await admin.languages.byAddress(address)).address === address,
                 { timeoutMs: 60000, label: `system language ${address} loaded` });
