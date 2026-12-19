@@ -34,7 +34,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **ALDK** (`ad4m-ldk/`, `defineLanguage`, `ad4m_language!`): The AD4M Language Development Kit. Developers use it to write languages in TypeScript or in Rust compiled to WASM. Example: "This link language uses the ALDK `defineLanguage`." [Language interface](languages/runtime/interface.md)
 
-**Alias** (`LanguageController::language_aliases`): One of the names `did`, `lang`, `neighbourhood` and `perspective`, each of which stands for the address of a system language. Example: "`did://<did>` is an expression URL with the alias `did`." [Language addresses](languages/expressions/addresses.md)
+**Alias** (`LanguageController::language_aliases`): One of the names `did`, `lang`, `neighbourhood`, `perspective` and `file-storage`, each of which stands for the address of a system language. Example: "`did://<did>` is an expression URL with the alias `did`." [Language addresses](languages/expressions/addresses.md)
 
 **Anchor** (`proof.anchor`, `identity::anchor_for`): The seq of the signer's key log that a link or an agent record names. The executor judges the signing key at that seq. Example: "The link's anchor is before the revocation of its key." [Link verdicts](perspectives/links/verdicts.md)
 

@@ -252,8 +252,8 @@ RUN rm -rf /home/builder/deno-local /home/builder/rusty_v8-local \
     && rm -rf /home/builder/.cargo/registry/cache
 
 # ── The local universe's file-storage language address ─────────────────
-# The WE bundle names the file-storage language by its Holochain address; stage 2a swaps in
-# this one, the address the `local` seed's language-language carries.
+# The Flux sources name the file-storage language by the old universe-independent address;
+# stage 2a swaps in this one, the address the `local` seed's `fileStorageLanguage` carries.
 RUN node --input-type=module -e \
     'import { readLocalLanguages } from "./bootstrap-languages/local/languages.mjs"; process.stdout.write(readLocalLanguages().addresses.fileStorageLanguage)' \
     > /home/builder/ad4m/local-file-storage-hash.txt
@@ -306,15 +306,9 @@ RUN if [ "${INCLUDE_WE}" != "true" ]; then exit 0; fi && \
     pnpm install --no-frozen-lockfile && \
     pnpm --filter "@we/app-web..." --workspace-concurrency=1 run build
 
-# Patch the built WE bundle: replace the hardcoded centralized
-# file-storage language hash with the Docker-local version.
+# WE names the file-storage language by the system alias `file-storage`, so its bundle needs
+# no patch. The file-storage hash is read below for Flux.
 COPY --from=builder /home/builder/ad4m/local-file-storage-hash.txt /tmp/file-storage-hash.txt
-RUN if [ "${INCLUDE_WE}" = "true" ] && [ -d /we/apps/we-web/dist ]; then \
-      LOCAL_FS_HASH=$(cat /tmp/file-storage-hash.txt) && \
-      find /we/apps/we-web/dist -name '*.js' -exec \
-        sed -i "s/QmzSYwddqhm49PrRMzSrJf3AvmmreXMKtr1u56nbTjBFVmCzS8N/${LOCAL_FS_HASH}/g" {} + && \
-      echo "Patched FILE_STORAGE_LANGUAGE → ${LOCAL_FS_HASH}"; \
-    fi
 
 RUN mkdir -p /we-dist && \
     if [ "${INCLUDE_WE}" = "true" ] && [ -d /we/apps/we-web/dist ]; then \

@@ -74,11 +74,22 @@ test('a universe that borrows another\'s languages is refused', () => {
 
 test('a seed without languages is a placeholder', () => {
   assert.deepStrictEqual(placeholders(committed.development), [])
-  assert.deepStrictEqual(placeholders({ ...committed.development, agentLanguage: '', knownLinkLanguages: [], languageLanguageBundle: '' }), [
+  assert.deepStrictEqual(placeholders({ ...committed.development, agentLanguage: '', fileStorageLanguage: '', knownLinkLanguages: [], languageLanguageBundle: '' }), [
     'agentLanguage',
+    'fileStorageLanguage',
     'knownLinkLanguages',
     'languageLanguageBundle',
   ])
+})
+
+test('every seed names a file storage language of its own, and a seed without one is refused', () => {
+  const addresses = UNIVERSES.map((n) => committed[n].fileStorageLanguage)
+  for (const address of addresses) assert.ok(address, 'a file storage language')
+  assert.strictEqual(new Set(addresses).size, UNIVERSES.length)
+  const { fileStorageLanguage: _drop, ...lacking } = languagesOf('development')
+  assert.throws(() => buildSeed('development', manifest.universes.development, lacking), /have no fileStorageLanguage/)
+  const shared = { ...committed, staging: { ...committed.staging, fileStorageLanguage: committed.development.fileStorageLanguage } }
+  assert.match(checkUniverses(shared).join('\n'), /staging and development share the same fileStorageLanguage/)
 })
 
 test('a profile that lacks a field, or names a plain-http service, is refused', () => {

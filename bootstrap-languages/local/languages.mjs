@@ -111,6 +111,7 @@ export function localLanguageFields(dir = LOCAL_DIR) {
         agentLanguage: addresses.agentLanguage,
         perspectiveLanguage: addresses.perspectiveLanguage,
         neighbourhoodLanguage: addresses.neighbourhoodLanguage,
+        fileStorageLanguage: addresses.fileStorageLanguage,
         languageLanguageBundle: bundles.languageLanguage,
     };
 }

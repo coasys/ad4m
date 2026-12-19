@@ -100,4 +100,14 @@ describe("The local universe", () => {
             await expect(admin.languages.byAddress(foreign)).to.be.rejected;
         }
     });
+
+    it("reaches the seed's file storage language by the file-storage alias", async () => {
+        await pollUntil(async () => (await admin.languages.byAddress("file-storage")).address === seed.fileStorageLanguage,
+            { timeoutMs: 60000, label: "file-storage alias resolves to the seed's file storage language" });
+        const file = { name: "a.txt", file_type: "text/plain", data_base64: "aGVsbG8=" };
+        const url = await admin.expression.create(file, "file-storage");
+        expect(url).to.match(/^file-storage:\/\/./);
+        const stored = await admin.expression.get(url);
+        expect(stored.data.data_base64).to.equal(file.data_base64);
+    });
 });

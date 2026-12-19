@@ -41,6 +41,7 @@ export const LANGUAGE_FIELDS = [
   'agentLanguage',
   'perspectiveLanguage',
   'neighbourhoodLanguage',
+  'fileStorageLanguage',
   'languageLanguageBundle',
 ]
 /** The fields a seed takes from universes.json, in the order they are written (after the universe). */
@@ -56,7 +57,7 @@ export const PROFILE_FIELDS = [
 ]
 const URL_FIELDS = ['holochainBootstrap', 'holochainRelay', 'hostingIndex', 'linkServer', 'bootstrapStoreGateway', 'webApp']
 /** The languages whose address no two universes may share. */
-const ADDRESS_FIELDS = ['agentLanguage', 'perspectiveLanguage', 'neighbourhoodLanguage', 'directMessageLanguage']
+const ADDRESS_FIELDS = ['agentLanguage', 'perspectiveLanguage', 'neighbourhoodLanguage', 'fileStorageLanguage', 'directMessageLanguage']
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
 export const seedPath = (universe, dir = SEEDS_DIR) => path.join(dir, `${universe}.json`)

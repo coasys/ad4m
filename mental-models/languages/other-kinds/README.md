@@ -23,7 +23,7 @@ The language language has its own page under [Installing languages](../runtime/i
 | `neighbourhood-language` | neighbourhood | Cloudflare KV | yes, alias `neighbourhood` |
 | `perspective-language` | perspective | none: stores nothing | yes, alias `perspective` |
 | `file-storage` | files | Holochain | also published |
-| `centralized-file-storage` | files | Cloudflare KV | also published |
+| `centralized-file-storage` | files | Cloudflare KV | system language (`file-storage` alias) |
 | `embedding-vector-language` | embedding vectors | none: the address is the deflated, base64 content | also published |
 | `eas` | Ethereum attestations (read-only) | easscan.org HTTP | also published |
 

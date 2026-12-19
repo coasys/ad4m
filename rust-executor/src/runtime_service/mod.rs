@@ -20,6 +20,11 @@ pub struct BootstrapSeed {
     pub perspective_language: String,
     #[serde(rename = "neighbourhoodLanguage")]
     pub neighbourhood_language: String,
+    /// The centralized file-storage language (`file-storage` system alias). Required in every
+    /// seed: the language holds profile pictures and file blocks, and its address differs per
+    /// universe because each universe builds it with its own gateway.
+    #[serde(rename = "fileStorageLanguage")]
+    pub file_storage_language: String,
     #[serde(rename = "languageLanguageBundle")]
     pub language_language_bundle: String,
     /// The universe's identity store (`did:scid:coasys:1` key logs), used when the config names
@@ -458,6 +463,10 @@ impl RuntimeService {
         self.seed.perspective_language.clone()
     }
 
+    pub fn get_file_storage_language(&self) -> String {
+        self.seed.file_storage_language.clone()
+    }
+
     pub fn get_direct_message_language(&self) -> String {
         self.seed.direct_message_language.clone()
     }
@@ -845,6 +854,7 @@ mod tests {
             let mut languages = seed.known_link_languages.clone();
             languages.push(seed.agent_language.clone());
             languages.push(seed.perspective_language.clone());
+            languages.push(seed.file_storage_language.clone());
             languages.push(seed.neighbourhood_language.clone());
             languages.push(seed.language_language_bundle.clone());
             for language in languages {
@@ -1002,12 +1012,24 @@ mod tests {
         );
     }
 
+    /// A seed without `fileStorageLanguage` does not parse: every seed names its file storage
+    /// language, which the `file-storage` alias resolves to.
+    #[test]
+    fn a_seed_without_a_file_storage_language_does_not_parse() {
+        let mut json: serde_json::Value =
+            serde_json::from_str(embedded_seed(Universe::Local)).expect("the local seed is JSON");
+        assert!(serde_json::from_value::<BootstrapSeed>(json.clone()).is_ok());
+        json.as_object_mut().unwrap().remove("fileStorageLanguage");
+        assert!(serde_json::from_value::<BootstrapSeed>(json).is_err());
+    }
+
     /// A seed without `identityStore` does not parse: every seed names its store.
     #[test]
     fn a_seed_without_an_identity_store_does_not_parse() {
         let json = serde_json::json!({
             "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
             "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
+            "fileStorageLanguage": "",
             "languageLanguageBundle": "", "network": "development",
         });
         assert!(serde_json::from_value::<BootstrapSeed>(json).is_err());
@@ -1021,6 +1043,7 @@ mod tests {
             serde_json::from_value::<BootstrapSeed>(serde_json::json!({
                 "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
                 "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
+                "fileStorageLanguage": "",
                 "languageLanguageBundle": "", "network": "development",
                 "holochainBootstrap": "https://b", "holochainRelay": "https://r",
                 "hostingIndex": "https://i", "linkServer": "https://l",

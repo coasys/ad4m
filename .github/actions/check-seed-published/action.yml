@@ -50,13 +50,13 @@ runs:
         }
 
         mapfile -t trusted < <(jq -r '.trustedAgents[]' "$SEED")
-        mapfile -t pinned < <(jq -r '(.knownLinkLanguages[], .agentLanguage, .perspectiveLanguage, .neighbourhoodLanguage) | select(. != "")' "$SEED")
+        mapfile -t pinned < <(jq -r '(.knownLinkLanguages[], .agentLanguage, .perspectiveLanguage, .neighbourhoodLanguage, .fileStorageLanguage) | select(. != "")' "$SEED")
         if [ "${#trusted[@]}" -eq 0 ] || [ "${#pinned[@]}" -eq 0 ]; then
           echo "::error::$SEED has no trustedAgents or no language addresses"
           exit 1
         fi
         # A placeholder seed: a role without an address, or no language-language bundle.
-        if ! jq -e '(.knownLinkLanguages | length > 0 and all(. != "")) and (.agentLanguage != "") and (.perspectiveLanguage != "") and (.neighbourhoodLanguage != "") and (.languageLanguageBundle != "")' "$SEED" >/dev/null; then
+        if ! jq -e '(.knownLinkLanguages | length > 0 and all(. != "")) and (.agentLanguage != "") and (.perspectiveLanguage != "") and (.neighbourhoodLanguage != "") and (.fileStorageLanguage != "") and (.languageLanguageBundle != "")' "$SEED" >/dev/null; then
           echo "::error::$SEED is a placeholder: a language address or the language-language bundle is empty (the bootstrap seed workflow writes them)"
           exit 1
         fi

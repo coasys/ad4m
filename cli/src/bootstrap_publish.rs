@@ -19,6 +19,8 @@ pub struct SeedProto {
     pub neighbourhood_language: LanguageInstance,
     #[serde(rename = "perspectiveLanguage")]
     pub perspective_language: LanguageInstance,
+    #[serde(rename = "fileStorageLanguage")]
+    pub file_storage_language: LanguageInstance,
     #[serde(rename = "alsoPublish")]
     pub also_publish: Vec<LanguageInstance>,
 }
@@ -57,6 +59,7 @@ pub fn seed_text(published: &BootstrapSeed) -> String {
         agent_language: published.agent_language.clone(),
         perspective_language: published.perspective_language.clone(),
         neighbourhood_language: published.neighbourhood_language.clone(),
+        file_storage_language: published.file_storage_language.clone(),
         language_language_bundle: published.language_language_bundle.clone(),
         universe,
         ..base
@@ -157,6 +160,7 @@ pub async fn start_publishing(
         seed_proto.agent_language.clone(),
         seed_proto.perspective_language.clone(),
         seed_proto.neighbourhood_language.clone(),
+        seed_proto.file_storage_language.clone(),
     ];
 
     let mut bootstrap_seed = BootstrapSeed {
@@ -167,6 +171,7 @@ pub async fn start_publishing(
         agent_language: String::from(""),
         perspective_language: String::from(""),
         neighbourhood_language: String::from(""),
+        file_storage_language: String::from(""),
         ..Default::default()
     };
 
@@ -193,6 +198,9 @@ pub async fn start_publishing(
                 .clone_from(&publish_result.address),
             2 => bootstrap_seed
                 .neighbourhood_language
+                .clone_from(&publish_result.address),
+            3 => bootstrap_seed
+                .file_storage_language
                 .clone_from(&publish_result.address),
             _ => (),
         }
@@ -314,6 +322,21 @@ mod tests {
         assert!(!repo_proto().link_languages.is_empty());
     }
 
+    /// The seed's file storage language is the centralized one, and it is published once, as a
+    /// system language: the proto's `alsoPublish` does not list it again.
+    #[test]
+    fn the_repo_seed_proto_names_the_centralized_file_storage_as_a_system_language() {
+        let proto = repo_proto();
+        assert!(proto
+            .file_storage_language
+            .resource
+            .ends_with("/centralized-file-storage/build/bundle.js"));
+        assert_eq!(proto.file_storage_language.meta.name, "fileStorageLanguage");
+        assert!(proto.also_publish.iter().all(|language| language.resource
+            != proto.file_storage_language.resource
+            && language.meta.name != "fileStorageLanguage"));
+    }
+
     /// Publishing preserves language material and the universe, but adds the selected
     /// universe's services and identity store — the proto names none.
     #[test]
@@ -332,6 +355,11 @@ mod tests {
         assert_eq!(written.trusted_agents, published.trusted_agents);
         assert_eq!(written.known_link_languages, published.known_link_languages);
         assert_eq!(written.agent_language, published.agent_language);
+        assert_eq!(
+            written.file_storage_language,
+            published.file_storage_language
+        );
+        assert!(!written.file_storage_language.is_empty());
         assert_eq!(
             written.language_language_bundle,
             published.language_language_bundle

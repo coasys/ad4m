@@ -41,3 +41,7 @@ and a service URL that is not https (only `local` may use loopback http); `deno 
 
 `local/` holds the plain-JS languages of the `local` universe: `languages.mjs` computes their
 addresses, `scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from them.
+
+The seed's `fileStorageLanguage` is `centralized-file-storage` (`fileStorageLanguage` in
+`cli/seed_proto.json`); `generate-bootstrap` writes its published address into the seed, and clients
+name it by the system alias `file-storage`, never by an address.

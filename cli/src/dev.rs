@@ -176,6 +176,7 @@ pub async fn run(command: DevFunctions) -> Result<()> {
                 agent_language: String::from(""),
                 perspective_language: String::from(""),
                 neighbourhood_language: String::from(""),
+                file_storage_language: String::from(""),
                 ..base
             };
             let temp_publish_bootstrap_path = data_path.join("publishing_bootstrap.json");
