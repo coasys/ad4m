@@ -13,20 +13,20 @@ pub(crate) mod notification_access;
 
 use crate::agent::did;
 
-/// The web executor has no seed and no data folder to name: staging, the network of a
+/// The web executor has no seed and no data folder to name: staging, the universe of a
 /// seed without the field.
-pub fn built_for() -> ad4m_ldk::network::Network {
-    ad4m_ldk::network::Network::default()
+pub fn built_for() -> ad4m_ldk::universe::Universe {
+    ad4m_ldk::universe::Universe::default()
 }
 
-/// Web builds have no local seed selection; report their existing network default.
-pub fn selected_network() -> ad4m_ldk::network::Network {
+/// Web builds have no local seed selection; report their existing universe default.
+pub fn selected_universe() -> ad4m_ldk::universe::Universe {
     built_for()
 }
 
-/// The web executor has no seed and no service URLs to report: only its network default.
-pub fn network_info() -> crate::types::NetworkDescriptor {
-    crate::types::NetworkDescriptor {
+/// The web executor has no seed and no service URLs to report: only its universe default.
+pub fn universe_info() -> crate::types::UniverseDescriptor {
+    crate::types::UniverseDescriptor {
         name: built_for().to_string(),
         ..Default::default()
     }

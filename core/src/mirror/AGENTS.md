@@ -139,10 +139,10 @@ Each of these values has this one getter.
   DID is the one the client already knows (the status entry, never a request), so a cold read
   waits on nothing, and while the DID is unknown nothing is stored or read (Node has none).
   Every socket that opens reads `runtime.info` (`ApiClient._onOpen`), riding along with the
-  watch — a restart on the same port can put another network behind the URL, so each open
+  watch — a restart on the same port can put another universe behind the URL, so each open
   compares again (`mirror.seedRevealed`). Until one answers, the tier serves under the
   remembered seed: the one `{origin}|meta` was last reconciled with, so a restart reads its
-  own network's entries before `runtime.info` answers; with no record nothing is read. A read
+  own universe's entries before `runtime.info` answers; with no record nothing is read. A read
   under the remembered seed makes it the seed the mirror's contents may belong to: a report
   of a different seed drops every value at once — entries, keyed values and live results go
   to `unknown`/`loading`, every subscriber is told, no view keeps an old value — the stores

@@ -46,7 +46,9 @@ export class IdentityClient {
     /**
      * This agent's identity, device key, `enc` key and the cached head. `storeBehind` is set
      * (`{ since, seq }`) while the configured store answers the log behind the executor's cache,
-     * and `null` once it catches up. `store` is the identity store this executor uses
+     * and `null` once it catches up. `newerFormat` is set (`{ seq, format }`) while the store's
+     * log holds an event in a format this build cannot read (install the latest Coasys), else
+     * `null`; `log` with `fresh` and `unlinkSelf` then fail `409 newer-format: …`. `store` is the identity store this executor uses
      * (`{ url, trusted }`: its config's, else its network's) and whether it trusts a key for it;
      * `null` when its network has no store, so identities cannot be created or linked there.
      */
@@ -54,7 +56,10 @@ export class IdentityClient {
         return this.#apiClient.call("identity.status", {});
     }
 
-    /** A log through the executor's cache; `fresh` refreshes it from the store first. */
+    /**
+     * A log through the executor's cache; `fresh` refreshes it from the store first and fails
+     * when it cannot (`503` store unavailable, `409 newer-format: …` a later format).
+     */
     async log(did: string, from?: number, fresh?: boolean): Promise<IdentityLog> {
         return this.#apiClient.call("identity.log", { did, from, fresh });
     }

@@ -21,7 +21,7 @@ or read the status of a `ghcr.io/coasys/<service>` image by digest in that envir
 code runs on the host: a change to `deploy.sh` or `ssh-command.sh` reaches a host only when its
 operator updates the host's checkout (step 2).
 
-The two networks share no database, head key, secret or host. A staging deploy never touches a
+The two universes share no database, head key, secret or host. A staging deploy never touches a
 production file: each environment has its own env file, state dir, container and data volume,
 named `coasys-<service>-<environment>`.
 
@@ -136,7 +136,7 @@ when they share a host), `AUTO_ADMIT` (`true` or `false`), `OPERATOR_TOKEN_FILE`
 published by this deploy. A secret file goes into the dir named by `DEPLOY_SECRETS_DIR`, mounted
 read-only at `/secrets` for the container's user (uid 1000): `OPERATOR_TOKEN_FILE=/secrets/operator-token`.
 
-### 4. The identity store's head key (once per network)
+### 4. The identity store's head key (once per universe)
 
 The key signs every head the store serves; clients pin its public multikey. Make it before the
 first start, so the multikey is known before anything is deployed. Take any image digest of a
@@ -151,7 +151,7 @@ Expect one line, the public multikey: `z6Mk…`. The key itself stays in the dat
 `store-key`); never print it. Run it again and it refuses to overwrite the key.
 
 Publish the multikey. **Production**: set the repository variables that a production release
-writes into the executor's seed (`scripts/network-seed.cjs production`, from
+writes into the executor's seed (`scripts/universe-seed.cjs production`, from
 [#2206](https://github.com/coasys/ad4m/pull/2206); until both are set, a production release fails
 at its first step and names them):
 
@@ -160,14 +160,14 @@ gh variable set PRODUCTION_IDENTITY_STORE_URL --repo coasys/ad4m --body https://
 gh variable set PRODUCTION_IDENTITY_STORE_KEYS --repo coasys/ad4m --body 'z6Mk…'
 ```
 
-The staging network's key is the one in the committed seed (`seeds/staging.json`,
-`identityStore.keys`): a new staging key is a change to `networks.json`'s staging
-`identityStore` entry, then `node scripts/build-network-seeds.mjs staging` regenerates the
+The staging universe's key is the one in the committed seed (`seeds/staging.json`,
+`identityStore.keys`): a new staging key is a change to `universes.json`'s staging
+`identityStore` entry, then `node scripts/build-universe-seeds.mjs staging` regenerates the
 seed with it.
 Later, the running store prints its key on its `listening` line: `docker logs coasys-identity-store-<env> | grep 'store-key'`.
 
 Clients get the store's public head key from the executor's seed, `identityStore.keys`
-(`seeds/<network>.json`), so the seed must name the store's key before clients use it.
+(`seeds/<universe>.json`), so the seed must name the store's key before clients use it.
 
 **Moving a store that already runs** (for example a store outside these containers): do not run
 `keygen`. The new container keeps the old key, so the seed and every signed head stay valid.

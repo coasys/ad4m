@@ -32,7 +32,7 @@ pub enum StoredLookup {
     Nothing,
     /// One seed names the token: the one the remembered URL recorded, or the only one stored.
     One(String),
-    /// Several seeds are stored for the URL (it served several networks) and the remembered
+    /// Several seeds are stored for the URL (it served several universes) and the remembered
     /// URL does not name one: only the executor's live seed can pick.
     Ambiguous,
 }
@@ -59,7 +59,7 @@ pub fn stored_lookup(store: &TokenStore, url: &str) -> Result<StoredLookup> {
 
 /// The token stored for `executor_url`, after the version rule runs, without a socket.
 /// `None` when nothing is stored, and when the lookup is [`StoredLookup::Ambiguous`]: a
-/// guess would present another network's. A command that presents the token uses
+/// guess would present another universe's. A command that presents the token uses
 /// [`verified_token`], which reads the live seed first.
 pub fn stored_token(executor_url: &str) -> Result<Option<String>> {
     let url = normalize_base_url(executor_url);
@@ -72,7 +72,7 @@ pub fn stored_token(executor_url: &str) -> Result<Option<String>> {
 
 /// The token for `url` under `live_seed`, the seed the executor reported. Selects (and,
 /// from an older version of the same minor line, adopts) only that seed's token; never
-/// another network's stored for the same URL.
+/// another universe's stored for the same URL.
 pub fn token_for_live_seed(
     store: &TokenStore,
     url: &str,
@@ -86,7 +86,7 @@ pub fn token_for_live_seed(
 
 /// The stored credential for a command that will present it. The lookup's seed is the
 /// executor's live one, read with `runtime.info` over an anonymous socket first: the URL
-/// may serve another network than the one a token was stored for, and a credential
+/// may serve another universe than the one a token was stored for, and a credential
 /// presented to it would travel there. Whether one seed or several are stored, the live
 /// seed picks. An executor that does not report its seed gets no stored credential. With
 /// nothing stored no socket is opened at all.
@@ -104,7 +104,7 @@ pub async fn verified_token(executor_url: &str) -> Result<Option<String>> {
         .info()
         .await
         .ok()
-        .map(|info| info.network.seed_hash);
+        .map(|info| info.universe.seed_hash);
     client.ws().close().await;
     token_for_live_seed(&store, &url, seed.as_deref())
 }
@@ -193,12 +193,12 @@ pub async fn login(
     }
 }
 
-/// A login whose token could not be saved did not log in: an executor that reports no network
+/// A login whose token could not be saved did not log in: an executor that reports no universe
 /// leaves nothing to key the token by.
 fn ensure_credential_saved(credential_unsaved: bool, logged_in: &str, url: &str) -> Result<()> {
     if credential_unsaved {
         bail!(
-            "{logged_in} did not report its network, so no credential was saved. Run `ad4m login {url}` again once it does"
+            "{logged_in} did not report its universe, so no credential was saved. Run `ad4m login {url}` again once it does"
         );
     }
     Ok(())
@@ -225,15 +225,15 @@ async fn login_with_admin(url: &str, credential: &str) -> Result<()> {
         .status()
         .await
         .with_context(|| format!("the admin credential was refused by {url}"))?;
-    // The token store keys on the seed hash of the network the executor runs
+    // The token store keys on the seed hash of the universe the executor runs
     // on: one that cannot report it records no login — a "Logged in" whose
     // token nothing can find is a lie.
     let seed = client
         .runtime
         .info()
         .await
-        .with_context(|| format!("{url} did not report its network"))?
-        .network
+        .with_context(|| format!("{url} did not report its universe"))?
+        .universe
         .seed_hash;
     let store = TokenStore::new(token_dir());
     store.set_token(url, &seed, APP_NAME, credential)?;
@@ -401,11 +401,11 @@ pub(crate) mod transport_probe {
 
 #[cfg(test)]
 mod tests {
-    /// U serves network A, then B, then the CLI talks to V, then U serves A again, and the
+    /// U serves universe A, then B, then the CLI talks to V, then U serves A again, and the
     /// CLI was upgraded within the minor line on the way. Each step selects only the live
     /// seed's token, adopting an older version's for a URL that is not the last one.
     #[test]
-    fn the_live_seed_picks_the_token_across_network_changes_and_an_upgrade() {
+    fn the_live_seed_picks_the_token_across_universe_changes_and_an_upgrade() {
         let dir = tempfile::tempdir().unwrap();
         let (u, v) = ("ws://u.example:12000", "ws://v.example:12000");
         let old = TokenStore::with_version(dir.path(), "0.12.0");

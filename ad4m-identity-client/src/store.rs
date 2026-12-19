@@ -853,7 +853,15 @@ impl ViaStore {
             .iter()
             .map(Event::from_json)
             .collect::<Result<_, _>>()
-            .map_err(|e| bad_request(format!("{} ({e})", e.name())))?;
+            .map_err(|e| match &e {
+                ad4m_identity_core::FoldError::Format(f) => match f.later_format() {
+                    Some((seq, format)) => {
+                        error(409, ad4m_identity_core::newer_format_message(seq, &format))
+                    }
+                    None => bad_request(format!("{} ({e})", e.name())),
+                },
+                _ => bad_request(format!("{} ({e})", e.name())),
+            })?;
         let chain =
             crate::fold(&events).map_err(|e| bad_request(format!("the log does not fold: {e}")))?;
         // The folded log's own SCID (self-certifying, from its incept) is the one read: the
@@ -1067,6 +1075,7 @@ impl ViaStore {
             "head": Value::Null,
             "fork": Value::Null,
             "storeBehind": Value::Null,
+            "newerFormat": Value::Null,
             "store": {
                 "url": self.endpoint.url,
                 "trusted": self.trusted(),

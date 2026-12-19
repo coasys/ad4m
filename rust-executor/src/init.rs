@@ -16,7 +16,7 @@ use crate::runtime_service::{check_seed, BootstrapSeed};
 /// Sets up the ad4m data directory and config files ready for the executor to consume
 pub fn init(
     data_path: Option<String>,
-    network_bootstrap_seed: Option<String>,
+    bootstrap_seed: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
     // Initialize CLI logging with default configuration
     crate::logging::init_cli_logging(None);
@@ -28,9 +28,9 @@ pub fn init(
     };
 
     // Nothing is touched before the seed and the data folder are known to be this build's
-    // network: the cleanup below deletes state.
-    let seed_file_data = read_seed(network_bootstrap_seed)?;
-    check_seed_network(&seed_file_data, &app_data_path)?;
+    // universe: the cleanup below deletes state.
+    let seed_file_data = read_seed(bootstrap_seed)?;
+    check_seed_universe(&seed_file_data, &app_data_path)?;
 
     // last-seen-version file path
     let last_seen_file = app_data_path.join("last-seen-version");
@@ -200,8 +200,7 @@ fn dangerous_reset_target(canonical: &Path) -> bool {
 /// file — a symlink at a marker name is refused outright (an executor writes no
 /// symlinks there), and anything else is skipped: a directory, so a parent that
 /// merely contains a folder named `ad4m` (a checkout, the CLI's config dir) is
-/// not the executor's, and `mainnet_seed.json` is no marker (executors before
-/// the networks split wrote a file by that name).
+/// not the executor's.
 fn check_executor_state(folder: &Path, entries: &[fs::DirEntry]) -> Result<(), AnyError> {
     let mut primary = false;
     let mut secondary = 0;
@@ -367,8 +366,8 @@ pub fn reset_data_folder(app_data_path: &Path) -> Result<(DataFolderLock, PathBu
 }
 
 /// What a reset removes, in the order it removes them: every listed entry but the held lock,
-/// with the seed last. The seed is the folder's network stamp, so a wipe cut short leaves the
-/// state it did not remove stamped, and the other network's build still refuses the folder.
+/// with the seed last. The seed is the folder's universe stamp, so a wipe cut short leaves the
+/// state it did not remove stamped, and the other universe's build still refuses the folder.
 fn wipe_order(
     listed: Vec<PathBuf>,
     is_lock: impl Fn(&Path) -> bool,
@@ -398,7 +397,7 @@ fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
 }
 
 /// Writes the seed whole or not at all (a temporary file, then one rename): the seed is the
-/// folder's network stamp, and a write cut short must not leave it unreadable.
+/// folder's universe stamp, and a write cut short must not leave it unreadable.
 fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
     // One temporary file per call, created new: two `init`s at once, in one process or two,
     // never write or rename each other's. A name a dead process left behind is passed over.
@@ -438,107 +437,107 @@ fn partial_seed(app_data_path: &Path, call: u64) -> PathBuf {
     app_data_path.join(format!("{SEED_FILE}.{}-{call}.partial", std::process::id()))
 }
 
-/// Selects the network this process runs on (`init --network`, `run --network`), before any data
+/// Selects the universe this process runs on (`init --universe`, `run --universe`), before any data
 /// folder or seed is looked at: the default data folder, the compiled-in seed and every seed check
-/// follow it. `None` keeps the build's own network. Choosing production on a build that is not a
+/// follow it. `None` keeps the build's own universe. Choosing production on a build that is not a
 /// production build is allowed, and said loudly on stderr; so is choosing it explicitly at all.
-/// A data folder of another network stays refused: the selection must match the folder.
-pub fn select_network(network: Option<ad4m_ldk::network::Network>) -> Result<(), String> {
-    let Some(network) = network else {
+/// A data folder of another universe stays refused: the selection must match the folder.
+pub fn select_universe(universe: Option<ad4m_ldk::universe::Universe>) -> Result<(), String> {
+    let Some(universe) = universe else {
         return Ok(());
     };
-    if let Some(warning) = selection_warning(network, crate::runtime_service::built_for()) {
+    if let Some(warning) = selection_warning(universe, crate::runtime_service::built_for()) {
         eprintln!("{warning}");
         warn!("{warning}");
     }
-    crate::runtime_service::select_network(network)
+    crate::runtime_service::select_universe(universe)
 }
 
 /// What to tell the operator when `selected` is chosen on a build of `built`. Production always
-/// gets a banner: it is the network with real agents and real money.
+/// gets a banner: it is the universe with real agents and real money.
 fn selection_warning(
-    selected: ad4m_ldk::network::Network,
-    built: ad4m_ldk::network::Network,
+    selected: ad4m_ldk::universe::Universe,
+    built: ad4m_ldk::universe::Universe,
 ) -> Option<String> {
-    use ad4m_ldk::network::Network;
+    use ad4m_ldk::universe::Universe;
     match (selected, built) {
-        (Network::Production, Network::Production) => Some(
-            "*** NETWORK: PRODUCTION (selected explicitly). Real agents, real identities, \
+        (Universe::Production, Universe::Production) => Some(
+            "*** UNIVERSE: PRODUCTION (selected explicitly). Real agents, real identities, \
              real HoloFuel. ***"
                 .to_string(),
         ),
-        (Network::Production, built) => Some(format!(
-            "*** NETWORK: PRODUCTION, selected on a {built} build. This executor joins the \
-             production network with its production identity store and services. ***"
+        (Universe::Production, built) => Some(format!(
+            "*** UNIVERSE: PRODUCTION, selected on a {built} build. This executor joins the \
+             production universe with its production identity store and services. ***"
         )),
         (selected, built) if selected != built => Some(format!(
-            "Network: {selected} (selected explicitly; this build defaults to {built})."
+            "Universe: {selected} (selected explicitly; this build defaults to {built})."
         )),
         _ => None,
     }
 }
 
-/// The seed to write: the one at `network_bootstrap_seed`, else the compiled-in seed of the
-/// selected network.
-fn read_seed(network_bootstrap_seed: Option<String>) -> Result<String, Box<dyn Error>> {
-    Ok(match network_bootstrap_seed {
+/// The seed to write: the one at `bootstrap_seed`, else the compiled-in seed of the
+/// selected universe.
+fn read_seed(bootstrap_seed: Option<String>) -> Result<String, Box<dyn Error>> {
+    Ok(match bootstrap_seed {
         None => {
-            let network = crate::runtime_service::selected_network();
-            info!("No bootstrap seed supplied: using the compiled-in {network} seed");
-            crate::runtime_service::embedded_seed(network).to_string()
+            let universe = crate::runtime_service::selected_universe();
+            info!("No bootstrap seed supplied: using the compiled-in {universe} seed");
+            crate::runtime_service::embedded_seed(universe).to_string()
         }
         Some(seed_path) => fs::read_to_string(PathBuf::from(seed_path))?,
     })
 }
 
-/// The network checks `init` makes before it touches the data folder, without touching it: the
-/// seed (the file at `network_bootstrap_seed`, else this build's) and the folder are this build's
-/// network. For a caller that writes into the folder before `init` runs.
-pub fn check_network(
+/// The universe checks `init` makes before it touches the data folder, without touching it: the
+/// seed (the file at `bootstrap_seed`, else this build's) and the folder are this build's
+/// universe. For a caller that writes into the folder before `init` runs.
+pub fn check_universe(
     app_data_path: &Path,
-    network_bootstrap_seed: Option<&str>,
+    bootstrap_seed: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    let seed = read_seed(network_bootstrap_seed.map(str::to_string))?;
-    check_seed_network(&seed, app_data_path)
+    let seed = read_seed(bootstrap_seed.map(str::to_string))?;
+    check_seed_universe(&seed, app_data_path)
 }
 
-/// A data folder belongs to one network. Refuses a seed of another network than this build's, and
-/// a seed over a data folder whose seed file is another network's (a folder without the field is
-/// staging's): the folder holds that network's agents and store.
-fn check_seed_network(seed: &str, app_data_path: &Path) -> Result<(), Box<dyn Error>> {
+/// A data folder belongs to one universe. Refuses a seed of another universe than this build's, and
+/// a seed over a data folder whose seed file is another universe's (a folder without the field is
+/// staging's): the folder holds that universe's agents and store.
+fn check_seed_universe(seed: &str, app_data_path: &Path) -> Result<(), Box<dyn Error>> {
     check_seed_text(seed)?;
-    check_data_folder_network(app_data_path)
+    check_data_folder_universe(app_data_path)
 }
 
-/// Refuses seed text that does not parse or is another network's than this build's. For a caller
+/// Refuses seed text that does not parse or is another universe's than this build's. For a caller
 /// that holds the seed's bytes and must know `init` will take them before it deletes anything.
 pub fn check_seed_text(seed: &str) -> Result<(), Box<dyn Error>> {
     let new = serde_json::from_str::<BootstrapSeed>(seed)
         .map_err(|e| format!("The bootstrap seed does not parse: {e}"))?;
     check_seed(&new, "the bootstrap seed")?;
-    // The runtime hashes the seed to name its network: a seed that cannot be canonicalised is refused here.
+    // The runtime hashes the seed to name its universe: a seed that cannot be canonicalised is refused here.
     crate::runtime_service::seed_hash(seed)
         .map_err(|e| format!("The bootstrap seed cannot be hashed: {e}"))?;
     Ok(())
 }
 
-/// Refuses a data folder whose seed file is another network's. A folder without a seed file is
-/// new; a seed file that cannot be read or parsed leaves the folder's network unknown, which is
+/// Refuses a data folder whose seed file is another universe's. A folder without a seed file is
+/// new; a seed file that cannot be read or parsed leaves the folder's universe unknown, which is
 /// refused too. Runs before anything is written, deleted or opened in the folder.
-pub fn check_data_folder_network(app_data_path: &Path) -> Result<(), Box<dyn Error>> {
+pub fn check_data_folder_universe(app_data_path: &Path) -> Result<(), Box<dyn Error>> {
     let seed_path = app_data_path.join(SEED_FILE);
     let text = match fs::read_to_string(&seed_path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
             return Err(format!(
-                "Cannot read the data folder's {SEED_FILE} ({e}): its network is unknown"
+                "Cannot read the data folder's {SEED_FILE} ({e}): its universe is unknown"
             )
             .into())
         }
     };
     let existing = serde_json::from_str::<BootstrapSeed>(&text).map_err(|e| {
-        format!("The data folder's {SEED_FILE} does not parse ({e}): its network is unknown")
+        format!("The data folder's {SEED_FILE} does not parse ({e}): its universe is unknown")
     })?;
     check_seed(&existing, "the data folder's mainnet_seed.seed")?;
     Ok(())
@@ -552,7 +551,6 @@ fn clean_ad4m_data(
     if app_data_path.exists() {
         let binary_path = app_data_path.join("binary");
         let config_path = app_data_path.join("ad4m-host-config.json");
-        let bootstrap_seed_path = app_data_path.join("mainnet_seed.json");
         let holochain_data_path = app_data_path.join("ad4m").join("h");
         let languages_path = app_data_path.join("ad4m").join("languages");
 
@@ -564,10 +562,6 @@ fn clean_ad4m_data(
         info!("Deleting config path");
         if fs::metadata(&config_path).is_ok() {
             fs::remove_file(config_path)?;
-        }
-        info!("Deleting bootstrap seed path");
-        if fs::metadata(&bootstrap_seed_path).is_ok() {
-            fs::remove_file(bootstrap_seed_path)?;
         }
         info!("Deleting holochain data path");
         if fs::metadata(&holochain_data_path).is_ok() {
@@ -623,16 +617,16 @@ fn clean_ad4m_data(
 mod tests {
     #[test]
     fn choosing_production_is_always_said_loudly() {
-        use ad4m_ldk::network::Network::*;
-        for built in [Development, Staging, Production] {
+        use ad4m_ldk::universe::Universe::*;
+        for built in ad4m_ldk::universe::Universe::ALL {
             let warning = super::selection_warning(Production, built).unwrap();
             assert!(warning.contains("PRODUCTION"), "{warning}");
         }
     }
 
     #[test]
-    fn choosing_another_network_than_the_build_is_said_and_the_own_one_is_quiet() {
-        use ad4m_ldk::network::Network::*;
+    fn choosing_another_universe_than_the_build_is_said_and_the_own_one_is_quiet() {
+        use ad4m_ldk::universe::Universe::*;
         assert!(super::selection_warning(Development, Staging)
             .unwrap()
             .contains("development"));
@@ -641,32 +635,32 @@ mod tests {
     }
 
     #[test]
-    fn no_selection_keeps_the_build_network() {
-        let before = crate::runtime_service::selected_network();
-        super::select_network(None).unwrap();
-        assert_eq!(crate::runtime_service::selected_network(), before);
+    fn no_selection_keeps_the_build_universe() {
+        let before = crate::runtime_service::selected_universe();
+        super::select_universe(None).unwrap();
+        assert_eq!(crate::runtime_service::selected_universe(), before);
     }
 
     use super::*;
     use crate::runtime_service::built_for;
-    use ad4m_ldk::network::Network;
+    use ad4m_ldk::universe::Universe;
 
-    fn seed_of(network: &str) -> String {
+    fn seed_of(universe: &str) -> String {
         let mut seed: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
-        seed["network"] = network.into();
+        seed["network"] = universe.into();
         seed.to_string()
     }
 
-    fn other_network() -> &'static str {
+    fn other_universe() -> &'static str {
         match built_for() {
-            Network::Development | Network::Staging => "production",
-            Network::Production => "staging",
+            Universe::Development | Universe::Staging | Universe::Local => "production",
+            Universe::Production => "staging",
         }
     }
 
-    /// Every network but this build's.
-    fn other_networks() -> Vec<Network> {
-        [Network::Development, Network::Staging, Network::Production]
+    /// Every universe but this build's.
+    fn other_universes() -> Vec<Universe> {
+        Universe::ALL
             .into_iter()
             .filter(|n| *n != built_for())
             .collect()
@@ -683,34 +677,34 @@ mod tests {
         assert!(err.to_string().contains("cannot be hashed"), "{err}");
     }
 
-    /// A build refuses the seed and the data folder of each of the other two networks, with the
-    /// network named, and a folder without a seed file or with this build's seed is taken.
+    /// A build refuses the seed and the data folder of each of the other universes, with the
+    /// universe named, and a folder without a seed file or with this build's seed is taken.
     #[test]
-    fn a_build_refuses_the_seed_and_folder_of_every_other_network() {
-        assert_eq!(other_networks().len(), 2);
-        for other in other_networks() {
+    fn a_build_refuses_the_seed_and_folder_of_every_other_universe() {
+        assert_eq!(other_universes().len(), Universe::ALL.len() - 1);
+        for other in other_universes() {
             let err = check_seed_text(&seed_of(other.as_str())).unwrap_err();
             assert!(err.to_string().contains(other.as_str()), "{err}");
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(SEED_FILE), seed_of(other.as_str())).unwrap();
-            let err = check_data_folder_network(dir.path()).unwrap_err();
+            let err = check_data_folder_universe(dir.path()).unwrap_err();
             assert!(err.to_string().contains(other.as_str()), "{err}");
         }
         let dir = tempfile::tempdir().unwrap();
-        check_data_folder_network(dir.path()).unwrap();
+        check_data_folder_universe(dir.path()).unwrap();
         fs::write(dir.path().join(SEED_FILE), seed_of(built_for().as_str())).unwrap();
-        check_data_folder_network(dir.path()).unwrap();
+        check_data_folder_universe(dir.path()).unwrap();
     }
 
-    /// A folder whose seed has no `network` does not parse: its network is unknown, so every
+    /// A folder whose seed has no `universe` does not parse: its universe is unknown, so every
     /// build refuses it.
     #[test]
-    fn a_data_folder_seed_without_a_network_is_refused() {
+    fn a_data_folder_seed_without_a_universe_is_refused() {
         let mut seed: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
         seed.as_object_mut().unwrap().remove("network");
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(SEED_FILE), seed.to_string()).unwrap();
-        assert!(check_data_folder_network(dir.path()).is_err());
+        assert!(check_data_folder_universe(dir.path()).is_err());
     }
 
     /// A data folder with state `init`'s cleanup deletes, a last-seen version old enough to
@@ -754,9 +748,9 @@ mod tests {
         assert_eq!(written, MAINNET_JSON);
         let seed: BootstrapSeed = serde_json::from_str(&written).unwrap();
         assert_eq!(
-            seed.network,
+            seed.universe,
             built_for(),
-            "a new folder records its network"
+            "a new folder records its universe"
         );
     }
 
@@ -856,23 +850,23 @@ mod tests {
     }
 
     #[test]
-    fn init_refuses_a_seed_of_another_network_before_touching_the_folder() {
+    fn init_refuses_a_seed_of_another_universe_before_touching_the_folder() {
         let dir = folder_with_old_state(None);
         let foreign = dir.path().join("foreign.json");
-        fs::write(&foreign, seed_of(other_network())).unwrap();
+        fs::write(&foreign, seed_of(other_universe())).unwrap();
         let err = init(
             Some(dir.path().to_string_lossy().into_owned()),
             Some(foreign.to_string_lossy().into_owned()),
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("Refusing to mix network data"), "{err}");
+        assert!(err.contains("Refusing to mix universe data"), "{err}");
         assert_untouched(dir.path(), None);
     }
 
     #[test]
-    fn init_refuses_a_data_folder_of_another_network_and_keeps_its_state() {
-        let foreign_seed = seed_of(other_network());
+    fn init_refuses_a_data_folder_of_another_universe_and_keeps_its_state() {
+        let foreign_seed = seed_of(other_universe());
         let dir = folder_with_old_state(Some(&foreign_seed));
         let err = init(Some(dir.path().to_string_lossy().into_owned()), None)
             .unwrap_err()
@@ -882,25 +876,25 @@ mod tests {
     }
 
     #[test]
-    fn init_refuses_a_data_folder_whose_network_stamp_is_unreadable() {
+    fn init_refuses_a_data_folder_whose_universe_stamp_is_unreadable() {
         let dir = folder_with_old_state(Some("{ not json"));
         let err = init(Some(dir.path().to_string_lossy().into_owned()), None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("network is unknown"), "{err}");
+        assert!(err.contains("universe is unknown"), "{err}");
         assert_untouched(dir.path(), Some("{ not json"));
     }
 
     #[test]
-    fn the_run_check_refuses_another_networks_or_an_unreadable_folder() {
+    fn the_run_check_refuses_another_universes_or_an_unreadable_folder() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(check_data_folder_network(dir.path()).is_ok());
+        assert!(check_data_folder_universe(dir.path()).is_ok());
         fs::write(dir.path().join(SEED_FILE), MAINNET_JSON).unwrap();
-        assert!(check_data_folder_network(dir.path()).is_ok());
-        fs::write(dir.path().join(SEED_FILE), seed_of(other_network())).unwrap();
-        assert!(check_data_folder_network(dir.path()).is_err());
+        assert!(check_data_folder_universe(dir.path()).is_ok());
+        fs::write(dir.path().join(SEED_FILE), seed_of(other_universe())).unwrap();
+        assert!(check_data_folder_universe(dir.path()).is_err());
         fs::write(dir.path().join(SEED_FILE), "").unwrap();
-        assert!(check_data_folder_network(dir.path()).is_err());
+        assert!(check_data_folder_universe(dir.path()).is_err());
     }
 
     use crate::exit::{exit_code_of, ExitReason};
@@ -995,12 +989,11 @@ mod tests {
         assert!(dir.path().join("other-app/config.toml").exists());
     }
 
-    /// One weak file is no evidence: `mainnet_seed.json` (the name executors
-    /// before the networks split wrote their seed under) or a lone `ad4m.log`
-    /// does not prove the folder is the executor's own.
+    /// One weak file is no evidence: a lone `ad4m.log` does not prove the
+    /// folder is the executor's own.
     #[test]
     fn reset_refuses_a_single_weak_marker() {
-        for marker in ["mainnet_seed.json", "ad4m.log", "last-seen-version"] {
+        for marker in ["ad4m.log", "last-seen-version"] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(marker), "{}").unwrap();
             fs::write(dir.path().join("notes.txt"), "mine").unwrap();

@@ -158,15 +158,17 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
   `@we/agent-tools`) stay in coasys/we and are not built here.
 
 The APK is built with the identity store (`identityStore`: URL and keys) of the
-default network's seed (`seeds/<network>.json`; `seeds/default-network.txt` names it; all three
-seeds are compiled into every executor). Each job belongs to one
-network: the committed default is development's (a build nobody sealed), a staging release
-(`publish_staging.yml`) first runs `.github/actions/seal-network`, which writes `staging`
-into `seeds/default-network.txt`, and a production release (`publish.yml`) writes `production`
+default universe's seed (`seeds/<universe>.json`; `seeds/default-universe.txt` names it; every
+seed is compiled into every executor, each with bootstrap languages of its own: the languages are
+built and published per universe by `.github/workflows/bootstrap-publish.yml`, in the GitHub
+environments `bootstrap-publish-development`, `-staging` and `-production`). Each job belongs to one
+universe: the committed default is development's (a build nobody sealed), a staging release
+(`publish_staging.yml`) first runs `.github/actions/seal-universe`, which writes `staging`
+into `seeds/default-universe.txt`, and a production release (`publish.yml`) writes `production`
 and the production store into `seeds/production.json`
 from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
 `PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
-executor jobs run `scripts/network-seed.cjs check` on the built binary. `build-we.sh` fails on an
+executor jobs run `scripts/universe-seed.cjs check` on the built binary. `build-we.sh` fails on an
 empty store, and when the built app does not hold it.
 
 The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same two

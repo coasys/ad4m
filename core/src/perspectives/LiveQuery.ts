@@ -318,10 +318,10 @@ export class LiveSubscription {
     }
 
     /**
-     * The connection the result came from turned out to be another network's (the seed
+     * The connection the result came from turned out to be another universe's (the seed
      * `runtime.info` reported changed): the result is dropped — the snapshot goes back to
      * `loading`, so no view or one-shot read serves it again — and the subscription opens
-     * again on the new network. `changes` keeps counting: a write's barrier is not lowered.
+     * again on the new universe. `changes` keeps counting: a write's barrier is not lowered.
      */
     drop(): void {
         if (this.#disposed) return
