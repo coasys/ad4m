@@ -38,6 +38,7 @@ import {
   startExecutor,
   runHcLocalServices,
   gracefulShutdown,
+  resetAppDataPath,
 } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { addE2eLlm, E2E_PASS_TIMEOUT_MS, waitUntil } from "../helpers/index";
@@ -87,9 +88,7 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
   before(async () => {
     [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
     registerPorts([apiPort, hcAdminPort, hcAppPort]);
-    // rmSync with force also clears a dangling symlink, which existsSync reports as missing.
-    fs.rmSync(appDataPath, { recursive: true, force: true });
-    fs.mkdirSync(appDataPath, { recursive: true });
+    resetAppDataPath(appDataPath);
 
     const localServices = await runHcLocalServices();
     proxyUrl = localServices.proxyUrl;
