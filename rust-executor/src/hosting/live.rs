@@ -337,6 +337,10 @@ impl HostEnv for LiveEnv {
         Ok((name, guest_did.to_string()))
     }
 
+    fn owns_new_keys(&self) -> bool {
+        crate::wallet::wallet_backend().can_rename_keys()
+    }
+
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
         if keep_data {
             return Ok(LeaveResult {
@@ -795,6 +799,9 @@ mod tests {
         }
         fn guest_device(&self, guest_did: &str) -> Result<(String, String), String> {
             LiveEnv.guest_device(guest_did)
+        }
+        fn owns_new_keys(&self) -> bool {
+            LiveEnv.owns_new_keys()
         }
         async fn leave_person(
             &self,
