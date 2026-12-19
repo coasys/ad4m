@@ -216,6 +216,9 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
 
         // Spawn async task to initialize perspective
         tasks.push(crate::rt::spawn(async move {
+            // Failed until inserted: a panic below ends the task before any later mark, and
+            // `open_at_start` opens the barrier whatever the tasks did.
+            note_open(&handle_clone.uuid, false);
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // Run literal:// → literal: URI migration (idempotent)
@@ -299,6 +302,8 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                         "Perspective {} was initialized by another task, discarding duplicate",
                         handle_clone.uuid
                     );
+                    // The other task opened it.
+                    note_open(&handle_clone.uuid, true);
                     false
                 } else {
                     perspectives.insert(handle_clone.uuid.clone(), RwLock::new(p.clone()));
