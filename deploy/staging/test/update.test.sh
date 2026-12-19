@@ -855,5 +855,18 @@ check "and the deployed build runs on it" [ "$(cat "$T/running")" = "$two" ]
 check "and the restore is marked done" [ -z "$(jq -r '.restoring // empty' "$T/state24/status.json")" ]
 check "and the failed data is still named" [ "$(jq -r .failed_data "$T/state24/status.json")" = "$bad24" ]
 
+# 30. A stale `restoring` marker (its clear failed) names an earlier build.
+# A later build that fails its gate is not a resume: its data goes aside.
+jq '.restoring = 1' "$T/state24/status.json" >"$T/status24.json" && mv "$T/status24.json" "$T/state24/status.json"
+bad25=$(commit "fails the gate after a stale restore marker" "AD4M_UNLOCK_PASSPHRASE_FILE")
+touch "$T/bad-$bad25"
+run
+rm "$T/bad-$bad25"
+check "a stale marker: the later build is rolled back" [ "$(cat "$T/running")" = "$two" ]
+check "and its data is aside" grep -q "$bad25" "$T/data24.failed/written-by"
+check "and the earlier build's data is replaced" bash -c "! grep -q marker24 '$T/data24.failed/written-by'"
+check "and failed_data names it" [ "$(jq -r .failed_data "$T/state24/status.json")" = "$bad25" ]
+check "and the marker is clear" [ -z "$(jq -r '.restoring // empty' "$T/state24/status.json")" ]
+
 echo "$failures failed"
 ((failures == 0))

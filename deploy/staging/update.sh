@@ -248,7 +248,8 @@ start_and_gate() {
 # until the move is done, so an operator can tell a rollback killed before
 # it from one killed after it. It stays set after the rollback, so
 # `restoring` marks the unfinished one: set with the move, cleared when the
-# restore is whole or failed. A run that finds it set keeps $DATA.failed (the only
+# restore failed or `current` no longer names the failed build. A run that
+# finds it set for the build `current` names keeps $DATA.failed (the only
 # copy of the failed build's data) and restores again.
 # Callers run it as a condition, which turns errexit off inside it: every
 # step checks its own result. A failed status write does not stop the
@@ -258,11 +259,12 @@ roll_back() {
   local ran resume=0
   ran=$(readlink "$STATE/current") || ran=
   systemctl --user stop "$UNIT" || true
-  # `restoring` is set from the move of $DATA until the restore is whole. If
-  # it is still set, an earlier rollback was killed in between: $DATA.failed
-  # holds the failed build's data and $DATA is a partial copy. Keep the
-  # first, drop the second, and restore again.
-  if [[ -n $2 && -n $(field restoring) && -n $(field failed_data) && -d $DATA.failed ]]; then
+  # `restoring` is set from the move of $DATA until `current` names the
+  # restored build. If it is still set and failed_data is the build that
+  # `current` still names, a rollback of that build was killed in between:
+  # $DATA.failed holds its data and $DATA is a partial copy. Keep the first,
+  # drop the second, and restore again. A marker of another build is stale.
+  if [[ -n $2 && -n $ran && -n $(field restoring) && $(field failed_data) == "${ran#releases/}" && -d $DATA.failed ]]; then
     resume=1
     log "an earlier rollback was killed while it restored the data; restoring again, keeping the data of $(field failed_data) in $DATA.failed"
     set_status last_failed_sha "$1" || log "could not record $1 as failed; the next run tries it again"
@@ -287,12 +289,13 @@ roll_back() {
     rm -f "$STATE/current"
     return 2
   fi
-  set_status restoring null || true
   if [[ -z $3 ]]; then
     rm -f "$STATE/current"
+    set_status restoring null || true
     return 0
   fi
   link current "$3" || return 1
+  set_status restoring null || true
   start_and_gate
 }
 restore_failed() { fail "error: could not restore the data of $1; staging is stopped" "${@:2}"; }
