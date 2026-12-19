@@ -1806,6 +1806,58 @@ async fn a_teardown_during_the_model_check_does_not_drain() {
     assert_eq!(pending_texts(&watcher, "teardown-model"), vec!["hello"]);
 }
 
+/// Teardown during the first awaited pass must not drain the next config.
+/// A check before the loop has already passed.
+#[tokio::test]
+async fn a_teardown_during_the_first_pass_does_not_drain_the_next() {
+    use super::watcher::test_hooks::{PassHooks, HOOKS};
+    use super::watcher::TickOutcome;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    for id in ["teardown-a", "teardown-b"] {
+        write_processor(&mut p, &config(id, 0, None), Some(false), &ctx)
+            .await
+            .expect("write_processor");
+    }
+    let started = Arc::new(AtomicUsize::new(0));
+    let flag = p.is_teardown.clone();
+    let count = started.clone();
+    let hooks = PassHooks {
+        on_pass_start: Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            flag.store(true, Ordering::Release);
+        })),
+        ..Default::default()
+    };
+    let mut watcher = WatcherState::new();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let outcome = HOOKS
+        .scope(hooks, p.run_auto_processor_tick(&mut watcher, now_ms, &ctx))
+        .await;
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "the second ready processor started a pass"
+    );
+    assert_eq!(outcome, TickOutcome::Idle);
+    assert!(
+        pending_texts(&watcher, "teardown-a").is_empty(),
+        "the first pass did not drain"
+    );
+    assert_eq!(pending_texts(&watcher, "teardown-b"), vec!["hello"]);
+}
+
 /// Cancelling the prepare after the job has taken the watcher must not drop
 /// that watcher. The lease is held outside the cancelled future, and the job
 /// writes the watcher back into it.

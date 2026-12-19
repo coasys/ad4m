@@ -1109,6 +1109,8 @@ pub async fn run_one_pass(
     escalate_past_election: bool,
     settle_ms: u64,
 ) -> anyhow::Result<PassOutcome> {
+    #[cfg(test)]
+    test_hooks::on_pass_start();
     // Step signals (P-B2c): observable pass lifecycle for tests + the WS layer.
     // `me` (the acting agent's DID) is resolved up front so every signal is
     // tagged with which peer emitted it — the multi-user/executor observer uses
@@ -1740,6 +1742,9 @@ pub(crate) mod test_hooks {
         /// Runs when a tick asks [`model_available`]. A test sets teardown here,
         /// after the reads have returned and before the drain.
         pub on_model_check: Option<Arc<dyn Fn() + Send + Sync>>,
+        /// Runs at the start of [`run_one_pass`], before that pass awaits.
+        /// A test sets teardown here so the next config is still queued.
+        pub on_pass_start: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     tokio::task_local! {
@@ -1810,6 +1815,12 @@ pub(crate) mod test_hooks {
                 })
                 .collect(),
         ))
+    }
+
+    pub(super) fn on_pass_start() {
+        if let Some(hook) = hooks().on_pass_start {
+            hook();
+        }
     }
 
     pub(super) fn model_available() -> bool {

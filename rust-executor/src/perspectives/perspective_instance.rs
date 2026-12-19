@@ -7433,8 +7433,13 @@ impl PerspectiveInstance {
             return TickOutcome::Idle;
         }
 
-        // 2. Drain + run a pass per config.
+        // 2. Drain + run a pass per config. A teardown during one awaited
+        // pass must not start the next: the checks above this loop have
+        // already passed by then.
         for cfg in configs.iter() {
+            if self.is_teardown.load(Ordering::Acquire) {
+                return TickOutcome::Idle;
+            }
             let Some(batch) = watcher.drain_ready_batch(cfg, now_ms) else {
                 continue;
             };
