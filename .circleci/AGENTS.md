@@ -105,11 +105,26 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   it compiles, and `target/release/.release-units-keep`, the artifact hashes
   Cargo reported for that build, including a unit it reused. `save` archives
   those slots and any slot newer than the marker, then the deps those units
-  link, including a dep this build reused. A slot this build did not compile
-  and Cargo did not report is not archived, so a test whose feature set the
-  build did not compile builds that unit from this checkout. `restore`
-  still gives the archived files one mtime, after the test checkout, so the
-  units this build did produce stay fresh. It is not part of `rust-tests`: nextest
+  link, including a dep this build reused. ad4m-ldk is `cdylib` and `rlib`,
+  so its library filenames have no hash. A reused unit of that kind is older
+  than the marker and is not in the keep file. `save` still packs
+  `deps/libad4m_ldk.rlib` and `.so` with the fingerprint the executor's unit
+  names. Without them Cargo misses the output and rebuilds the executor.
+  A slot this build did not compile and Cargo did not report is not archived,
+  so a test whose feature set the build did not compile builds that unit from
+  this checkout. The identity-client test passes
+  `ad4m-identity-client/ws,test-vault,store` and `ad4m-client/vendored`.
+  `build` records that list twice: `cargo build` for the identity-store
+  binary and the holder example, then `cargo test --no-run` for the same
+  package. The test links dev-dependencies, and that feature unification is
+  a different registry hash from `cargo build`. The `--no-run` compile can
+  overwrite `deps/libad4m_ldk.rlib`. `shelter` / `unshelter` put the
+  executor's copy back and drop the ldk fingerprint that compile added, so
+  the cli test links the rlib the executor unit names and the identity-client
+  test rebuilds ldk instead of trusting the other graph's output.
+  `restore` still gives the archived files
+  one mtime, after the test checkout, so the units this build did produce
+  stay fresh. It is not part of `rust-tests`: nextest
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
