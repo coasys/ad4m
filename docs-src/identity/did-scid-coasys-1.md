@@ -489,8 +489,12 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   seq. A signature by a key that only the later events list is "can't check" (the key is not
   found), never "not listed", and is judged again once the log reads. The effect is wider than
   those keys: no refresh of that log succeeds on a format-1 build, so the store never confirms
-  the head again, and every new link of every key of that identity (also keys the format-1
-  events list) is "can't check" on that build; links it counted before stay valid. Format-1
+  the head again. A failed refresh does not clear the last confirmation, so a new link from a
+  peer by a key the cached log lists stays valid until that confirmation is 60 s old
+  (`ADMIT_FRESHNESS`); after that, every new such link (also by keys the format-1 events list)
+  is "can't check" on that build. Links it counted before stay valid, a link already judged
+  invalid stays invalid, and a link this executor signs itself in the write call needs no
+  fresh head. Format-1
   events on the same page as the first later-format event are not appended (a page is read as a
   whole), so a format-1 `revoke` on that page does not reach the old build; its links are "can't
   check" anyway. Rollout rule: a person's log gets a later-format event only once the builds in

@@ -839,13 +839,33 @@ fn unsigned_rival(fork: &ForkEvidence) -> CacheError {
 }
 
 impl KelCache {
-    /// The events of a store's page, each checked by `Event::from_json`.
-    fn page_events(page: &ad4m_ldk::identity::LogPage) -> Result<Vec<Event>, CacheError> {
+    /// The events of a store's page, each checked by `Event::from_json`. The page's head
+    /// signature is checked before its events are read, so a later format is named only from a
+    /// page a store key signed. A later format at a seq the cached log (head at `cached_seq`)
+    /// already holds as a valid event contradicts that log: no later format, a broken page.
+    fn page_events(
+        page: &ad4m_ldk::identity::LogPage,
+        store_keys: &[String],
+        cached_seq: Option<u64>,
+    ) -> Result<Vec<Event>, CacheError> {
+        if !verify_head(&page.head, store_keys) {
+            return Err(CacheError::BadHeadSignature);
+        }
         page.events
             .iter()
             .map(Event::from_json)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CacheError::Fold(ChainError::Policy(e)))
+            .map_err(|e| {
+                let e = CacheError::Fold(ChainError::Policy(e));
+                match e.later_format() {
+                    Some((seq, format)) if cached_seq.is_some_and(|held| seq <= held) => {
+                        CacheError::Fold(ChainError::Malformed(format!(
+                            "the store's page names {format} at seq {seq}, which the cached log holds as coasys/1"
+                        )))
+                    }
+                    _ => e,
+                }
+            })
     }
 
     /// The cache in the database file at `path` (the executor's `ad4m_db.sqlite`), trusting
@@ -1699,6 +1719,8 @@ impl KelCache {
         backend: &dyn IdentityBackend,
         did: &str,
         seq: u64,
+        store_keys: &[String],
+        cached_seq: Option<u64>,
     ) -> Result<Vec<Event>, CacheError> {
         let mut events: Vec<Event> = Vec::new();
         let mut from = 0;
@@ -1713,7 +1735,7 @@ impl KelCache {
                     "the store's log of {did} up to seq {seq} passes {MAX_STORE_LOG_BYTES} bytes"
                 ))
             })?;
-            let page = Self::page_events(&page)?;
+            let page = Self::page_events(&page, store_keys, cached_seq)?;
             let Some(last) = page.iter().map(|e| e.seq).max() else {
                 break;
             };
@@ -1767,32 +1789,21 @@ impl KelCache {
                     _ => Err(CacheError::NotFound),
                 };
             };
-            // The page's head signature is checked before its events are read, so a later
-            // format is named only from a page a store key signed.
-            if !verify_head(&page.head, &self.store_keys) {
-                return Err(CacheError::BadHeadSignature);
-            }
-            let events = match Self::page_events(&page) {
-                // A later format at a seq the cached log already holds as a valid event
-                // contradicts that log: no later format, a broken page.
-                Err(e)
-                    if e.later_format().is_some_and(|(seq, _)| {
-                        cached.as_ref().is_some_and(|c| seq <= c.head().seq)
-                    }) =>
-                {
-                    let (seq, format) = e.later_format().unwrap_or_default();
-                    return Err(CacheError::Fold(ChainError::Malformed(format!(
-                        "the store's page names {format} at seq {seq}, which the cached log holds as coasys/1"
-                    ))));
-                }
-                other => other?,
-            };
+            let cached_seq = cached.as_ref().map(|c| c.head().seq);
+            let events = Self::page_events(&page, &self.store_keys, cached_seq)?;
             let reached = match self.accept(scid, &page.head, &events).await {
                 // The head disagrees with the cached log below this page: read the store's log
                 // from seq 0 up to the head's seq once, so a rival event of its that holds is
                 // recorded as a fork wherever it sits.
                 Err(CacheError::Conflict(_)) if page.head.seq < from => {
-                    let events = Self::store_events_to(backend, &did, page.head.seq).await?;
+                    let events = Self::store_events_to(
+                        backend,
+                        &did,
+                        page.head.seq,
+                        &self.store_keys,
+                        cached_seq,
+                    )
+                    .await?;
                     answered = now();
                     self.accept(scid, &page.head, &events).await?
                 }
@@ -3389,6 +3400,41 @@ pub(crate) mod tests {
             cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
             1
         );
+    }
+
+    /// The reread a conflicting lower head triggers is read like the first page: a later format
+    /// at a seq the cached log holds is a broken page (no `newer-format`), and a page no store
+    /// key signed names no later format.
+    #[tokio::test]
+    async fn a_conflict_reread_names_no_later_format_at_a_cached_seq_or_from_an_unsigned_page() {
+        let mut log = TestLog::new(1);
+        for seed in [40, 41] {
+            let event = add_device(&log.chain(), &log.master, seed);
+            log.events.push(event);
+        }
+        let scid = log.scid();
+        let did = ad4m_identity_core::did_of(&scid);
+        // The store's log forks at seq 1: its head is a signed one below the cached seq 2.
+        let mut forked = log.events[..1].to_vec();
+        let at_incept = ad4m_identity_core::fold(&forked).unwrap();
+        forked.push(add_device(&at_incept, &log.master, 42));
+        let store = FakeStore::new(forked);
+        let cache = in_memory(vec![store.key.multikey()]);
+        accept_signed(&cache, &log.events).await;
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+
+        let err = cache.refresh(&store, &scid).await.unwrap_err();
+        assert_eq!(err.later_format(), None, "{err:?}");
+        assert!(matches!(err, CacheError::Fold(_)), "{err:?}");
+
+        // The reread alone: a page whose head no store key signed is refused before its
+        // events are read, so it names no later format.
+        let other = vec![TestStoreKey::new(3).multikey()];
+        let err = KelCache::store_events_to(&store, &did, 1, &other, Some(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CacheError::BadHeadSignature), "{err:?}");
     }
 
     /// The pages before the one that holds a later-format event were accepted already; that
