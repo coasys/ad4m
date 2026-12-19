@@ -488,7 +488,7 @@ async fn prepare_inner(
             {
                 continue;
             }
-            watcher.record_item(&cfg.processor_id, pending.clone(), now_ms);
+            watcher.record_item(&cfg.processor_id, (**pending).clone(), now_ms);
         }
         prepared.push(cfg.clone());
     }

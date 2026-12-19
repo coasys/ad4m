@@ -315,8 +315,12 @@ pub(crate) struct TickReads {
 /// the window, and then the tick reads the transcript again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CachedTurn {
-    Full(PendingTurn),
-    Consumed { id: String, timestamp: String },
+    /// Shared so an incremental merge can keep a turn without copying its text.
+    Full(Arc<PendingTurn>),
+    Consumed {
+        id: String,
+        timestamp: String,
+    },
 }
 
 impl CachedTurn {
@@ -404,6 +408,24 @@ impl TickReads {
             self.restore_transcript(cfg, kept_at, query, original);
             return Err(());
         }
+        // Nothing new, and every kept turn still has the text a fresh read
+        // would keep. Reuse the allocation. The checks above are the mutating
+        // path's poll count; this one is only on the path that does not edit.
+        if gained.is_empty()
+            && !original.iter().any(|turn| {
+                matches!(turn, CachedTurn::Full(pending) if !queueable(&pending.id, &pending.timestamp))
+            })
+        {
+            if read_stopped_now() {
+                self.restore_transcript(cfg, kept_at, query, original);
+                return Err(());
+            }
+            self.transcripts.insert(
+                cfg.processor_id.clone(),
+                (generation, query, original.clone()),
+            );
+            return Ok(original);
+        }
         let mut turns = (*original).clone();
         let mut stopped = false;
         for (i, turn) in turns.iter_mut().enumerate() {
@@ -413,9 +435,11 @@ impl TickReads {
             }
             if let CachedTurn::Full(t) = turn {
                 if !queueable(&t.id, &t.timestamp) {
+                    // The payload is shared with the pre-merge transcript.
+                    // Copy the id out; do not take it from that Arc.
                     *turn = CachedTurn::Consumed {
-                        id: std::mem::take(&mut t.id),
-                        timestamp: std::mem::take(&mut t.timestamp),
+                        id: t.id.clone(),
+                        timestamp: t.timestamp.clone(),
                     };
                 }
             }
@@ -551,7 +575,7 @@ fn transcript_cmp(a: &CachedTurn, b: &CachedTurn, descending: bool) -> std::cmp:
 /// `turn` as [`TickReads`] keeps it: with its text only when `queueable`.
 fn cached(turn: PendingTurn, queueable: &impl Fn(&str, &str) -> bool) -> CachedTurn {
     if queueable(&turn.id, &turn.timestamp) {
-        CachedTurn::Full(turn)
+        CachedTurn::Full(Arc::new(turn))
     } else {
         CachedTurn::Consumed {
             id: turn.id,
@@ -3137,5 +3161,49 @@ mod tests {
             Some(CachedTurn::Full(t)) if t.id == "a" && t.text == "a" => {}
             other => panic!("a stopped merge stored a partial transcript: {other:?}"),
         }
+    }
+
+    /// An incremental merge with nothing new to add keeps the allocation the
+    /// caller already holds.
+    #[test]
+    fn an_unchanged_merge_keeps_the_same_turn_allocation() {
+        let c = cfg("merge-same", 0, 32);
+        let mut reads = TickReads::default();
+        let kept = reads
+            .set_transcript(&c, 1, vec![pt("a"), pt("b")], |_, _| true)
+            .expect("kept transcript");
+        let merged = reads
+            .merge_transcript(&c, 2, vec![], |_, _| true)
+            .expect("merged transcript");
+        assert!(
+            std::sync::Arc::ptr_eq(&kept, &merged),
+            "an empty gain cloned the kept turns"
+        );
+        assert_eq!(reads.transcript(&c), Some((2, kept)));
+    }
+
+    /// A merge that adds a turn still shares the kept turn's text.
+    #[test]
+    fn a_merge_that_adds_a_turn_shares_the_kept_turn() {
+        let c = cfg("merge-share", 0, 32);
+        let mut reads = TickReads::default();
+        let kept = reads
+            .set_transcript(&c, 1, vec![pt("a"), pt("b")], |_, _| true)
+            .expect("kept transcript");
+        let original_a = match &kept[0] {
+            CachedTurn::Full(turn) => std::sync::Arc::clone(turn),
+            other => panic!("the kept turn has no text: {other:?}"),
+        };
+        let merged = reads
+            .merge_transcript(&c, 2, vec![pt("c")], |_, _| true)
+            .expect("merged transcript");
+        match &merged[0] {
+            CachedTurn::Full(turn) => assert!(
+                std::sync::Arc::ptr_eq(turn, &original_a),
+                "adding a turn copied a turn that stayed"
+            ),
+            other => panic!("the kept turn lost its text: {other:?}"),
+        }
+        assert!(merged.iter().any(|turn| turn.id() == "c"));
     }
 }
