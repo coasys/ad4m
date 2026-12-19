@@ -393,7 +393,7 @@ async fn prepare_inner(
     }
 
     let mut prepared = Vec::new();
-    for cfg in configs.iter() {
+    'configs: for cfg in configs.iter() {
         if job_cancelled(parent) {
             return PrepareOutcome::Finished(TickOutcome::Pending);
         }
@@ -559,10 +559,23 @@ async fn prepare_inner(
         };
 
         for (i, turn) in transcript.iter().enumerate() {
+            #[cfg(test)]
+            if i == 0 {
+                probe::maybe_expire_source_record(stage.stop());
+            }
             if i % 32 == 0 && (job_cancelled(parent) || stage.stop().is_stopped()) {
-                // Partial records stay. The next tick records the rest from
-                // the kept transcript. Do not drain this one.
-                return PrepareOutcome::Finished(TickOutcome::Pending);
+                // The parent going away ends the tick: nobody drains.
+                // A source deadline keeps the turns already recorded, skips
+                // this processor, and still drains the ones that prepared.
+                // The next tick continues from the kept transcript.
+                if job_cancelled(parent) {
+                    return PrepareOutcome::Finished(TickOutcome::Pending);
+                }
+                log::warn!(
+                    "auto_processor `{}` [{uuid}]: stopped while recording the transcript",
+                    cfg.processor_id
+                );
+                continue 'configs;
             }
             let CachedTurn::Full(pending) = turn else {
                 continue;
@@ -817,6 +830,39 @@ pub(crate) mod probe {
 
     pub(crate) fn query_thread() -> Option<ThreadId> {
         *QUERY_THREAD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    static RECORD_EXPIRE_AFTER: AtomicUsize = AtomicUsize::new(0);
+    static RECORD_LOOPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Expire the source stage's stop on the Nth recording loop (`n` is
+    /// 1-based). `0` is off. The parent token stays open.
+    pub(crate) struct ExpireRecordGuard;
+
+    impl ExpireRecordGuard {
+        pub(crate) fn on_loop(n: usize) -> Self {
+            RECORD_LOOPS.store(0, Ordering::Release);
+            RECORD_EXPIRE_AFTER.store(n, Ordering::Release);
+            Self
+        }
+    }
+
+    impl Drop for ExpireRecordGuard {
+        fn drop(&mut self) {
+            RECORD_EXPIRE_AFTER.store(0, Ordering::Release);
+            RECORD_LOOPS.store(0, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn maybe_expire_source_record(stop: &EvalStop) {
+        let after = RECORD_EXPIRE_AFTER.load(Ordering::Acquire);
+        if after == 0 {
+            return;
+        }
+        let n = RECORD_LOOPS.fetch_add(1, Ordering::AcqRel) + 1;
+        if n >= after {
+            stop.expire();
+        }
     }
 
     pub(crate) fn deadline_for(stage: Stage) -> Option<Duration> {

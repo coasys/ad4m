@@ -2045,6 +2045,51 @@ async fn a_failed_read_with_a_queue_stays_pending_without_a_model() {
     assert_eq!(pending_texts(&watcher, "a-queued"), vec!["hello"]);
 }
 
+/// A source deadline while recording one processor skips that processor.
+/// A sibling that already prepared still drains. The parent's cancel is
+/// what ends the whole tick.
+#[tokio::test]
+async fn a_source_deadline_while_recording_does_not_block_a_sibling() {
+    use super::read_offload::probe;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    for id in ["sib-a", "sib-b"] {
+        write_processor(&mut p, &config(id, 0, None), Some(false), &ctx)
+            .await
+            .expect("write_processor");
+    }
+    let mut rx = subscribe().await;
+    // Loop 1 is sib-a (it prepares). Loop 2 is sib-b: its stage stop fires
+    // as a deadline before it records, and the parent stays open.
+    let _expire = probe::ExpireRecordGuard::on_loop(2);
+    let mut watcher = WatcherState::new();
+    p.run_auto_processor_tick(&mut watcher, unix_now_ms(), &ctx)
+        .await;
+    let events = drain_events(&mut rx);
+    let batch_ready = |id: &str| {
+        events
+            .iter()
+            .any(|event| event.processor_id == id && event.step == AutoProcessorStep::BatchReady)
+    };
+    assert!(
+        batch_ready("sib-a"),
+        "the processor that prepared did not drain: {events:?}"
+    );
+    assert!(
+        !batch_ready("sib-b"),
+        "the processor whose recording stopped still drained: {events:?}"
+    );
+}
+
 /// A backoff defers from the clock when the pass backs off. The tick's
 /// start time can already be older than `claim_ttl_ms`.
 #[tokio::test]

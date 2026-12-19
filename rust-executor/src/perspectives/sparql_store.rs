@@ -127,6 +127,13 @@ impl EvalStop {
         self.token.cancel();
     }
 
+    /// Fire this stop as a deadline, without cancelling the caller's token.
+    /// A recording loop treats that differently from the parent going away.
+    #[cfg(test)]
+    pub(crate) fn expire(&self) {
+        self.stop.mark(STOP_DEADLINE);
+    }
+
     /// Whether the eval carrying this stop must end. The evaluator checks the
     /// token itself; manual scans (`for_each_matched_link`) check this.
     pub(crate) fn is_stopped(&self) -> bool {
