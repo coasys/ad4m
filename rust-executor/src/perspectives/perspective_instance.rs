@@ -7444,21 +7444,30 @@ impl PerspectiveInstance {
         };
 
         let uuid = self.uuid.clone();
-        let configs = match prepare_reads(self, watcher, now_ms).await {
-            PrepareOutcome::Finished(outcome) => return outcome,
-            PrepareOutcome::Drain(configs) => configs,
-        };
-        // Teardown can land while the reads run. Do not drain a perspective
-        // that is going away.
+        let prepared = prepare_reads(self, watcher, now_ms).await;
+        // Teardown can land while the reads run. Do not use that result: a
+        // finished Pending would keep the loop at the base rate, and a drain
+        // would start a pass, on a perspective that is going away.
         if self.is_teardown.load(Ordering::Acquire) {
             return TickOutcome::Idle;
         }
+        let configs = match prepared {
+            PrepareOutcome::Finished(outcome) => return outcome,
+            PrepareOutcome::Drain(configs) => configs,
+        };
         // Every pass prompts the default LLM. Without one, a drained batch
         // would be claimed and fail, and the loop would retry it twice a
         // second for as long as the executor has no model. Leave the turns
         // queued instead (their debounce clocks keep running, so they drain
         // on the first tick that finds a model) and let the loop back off.
-        if !model_available().await {
+        let model_ok = model_available().await;
+        // The model check itself can observe teardown (a test, or remove
+        // landing while the readiness read runs). A miss must not report
+        // NoModel for a perspective that is going away.
+        if self.is_teardown.load(Ordering::Acquire) {
+            return TickOutcome::Idle;
+        }
+        if !model_ok {
             if !watcher.waiting_for_model {
                 log::info!(
                     "auto_processor [{uuid}]: turns are waiting but no LLM is configured; \
@@ -7471,12 +7480,6 @@ impl PerspectiveInstance {
         if watcher.waiting_for_model {
             log::info!("auto_processor [{uuid}]: an LLM is configured; processing resumes");
             watcher.waiting_for_model = false;
-        }
-        // The model check itself can observe teardown (a test, or remove
-        // landing while the readiness read runs). Drain would start a pass
-        // on a perspective that is going away.
-        if self.is_teardown.load(Ordering::Acquire) {
-            return TickOutcome::Idle;
         }
 
         // 2. Drain + run a pass per config. A teardown during one awaited

@@ -1800,6 +1800,115 @@ async fn a_teardown_during_the_model_check_does_not_drain() {
     assert_eq!(pending_texts(&watcher, "teardown-model"), vec!["hello"]);
 }
 
+/// Teardown during the model check, when the executor has no model, is
+/// still idle. The tick must not report `NoModel` for a perspective that
+/// is going away.
+#[tokio::test]
+async fn a_teardown_during_a_model_miss_is_idle() {
+    use super::watcher::test_hooks::{PassHooks, HOOKS};
+    use super::watcher::TickOutcome;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    write_processor(
+        &mut p,
+        &config("teardown-nomodel", 0, None),
+        Some(false),
+        &ctx,
+    )
+    .await
+    .expect("write_processor");
+    let flag = p.is_teardown.clone();
+    let hooks = PassHooks {
+        no_model: Arc::new(AtomicBool::new(true)),
+        on_model_check: Some(Arc::new(move || {
+            flag.store(true, Ordering::Release);
+        })),
+        ..Default::default()
+    };
+    let mut watcher = WatcherState::new();
+    let now_ms = unix_now_ms();
+    let outcome = HOOKS
+        .scope(hooks, p.run_auto_processor_tick(&mut watcher, now_ms, &ctx))
+        .await;
+    assert_eq!(
+        outcome,
+        TickOutcome::Idle,
+        "teardown during a model miss returned {outcome:?}"
+    );
+}
+
+/// A read that fails after teardown, with a turn still queued, ends idle.
+/// `Finished(Pending)` must not skip the teardown check.
+#[tokio::test]
+async fn a_teardown_during_a_failed_read_is_idle() {
+    use super::read_offload::probe::{self, Hold, Park};
+    use super::read_offload::Stage;
+    use super::watcher::TickOutcome;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    write_processor(
+        &mut p,
+        &config("teardown-fail", 600_000, None),
+        Some(false),
+        &ctx,
+    )
+    .await
+    .expect("write_processor");
+    let mut watcher = WatcherState::new();
+    let now_ms = unix_now_ms();
+    p.run_auto_processor_tick(&mut watcher, now_ms, &ctx).await;
+    assert_eq!(pending_texts(&watcher, "teardown-fail"), vec!["hello"]);
+    // A new link misses the transcript cache, so this tick reads the source
+    // and the probe can stop that read.
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://2",
+        "did:key:alice",
+        "again",
+        "ns://body",
+    )
+    .await;
+
+    p.is_teardown
+        .store(true, std::sync::atomic::Ordering::Release);
+    let _guard = probe::install(
+        Park::Only(Stage::Source),
+        Hold::Timed(Duration::from_millis(200)),
+        None,
+        Some((Stage::Source, Duration::from_millis(40))),
+    );
+    let outcome = p
+        .run_auto_processor_tick(&mut watcher, now_ms + 1_000, &ctx)
+        .await;
+    assert_eq!(
+        outcome,
+        TickOutcome::Idle,
+        "a failed read after teardown returned {outcome:?}"
+    );
+    assert_eq!(pending_texts(&watcher, "teardown-fail"), vec!["hello"]);
+}
+
 /// A successful read of an empty queue is idle, including when no model is
 /// configured. It is not `NoModel`: nothing is waiting on an LLM.
 #[tokio::test]
