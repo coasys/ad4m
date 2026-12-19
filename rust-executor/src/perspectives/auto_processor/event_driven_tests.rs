@@ -2028,3 +2028,148 @@ ORDER BY ?timestamp"#;
     assert_eq!(kept, fresh);
     assert_eq!(pending_texts(&watcher, "optional"), vec!["one", "two"]);
 }
+
+fn drain_events(rx: &mut EventReceiver) -> Vec<super::events::AutoProcessorEvent> {
+    let mut out = Vec::new();
+    while let Ok(json) = rx.try_recv() {
+        if let Ok(event) = serde_json::from_str(&json) {
+            out.push(event);
+        }
+    }
+    out
+}
+
+fn unix_now_ms() -> i64 {
+    crate::rt::time::SystemTime::now()
+        .duration_since(crate::rt::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// A cursor that stops is not a successful prepare. The sibling that did
+/// prepare can drain. The failed one keeps its queue, including a turn a
+/// peer run would have retired, until a later tick reads the cursor.
+#[tokio::test]
+async fn a_stopped_cursor_does_not_drain_while_a_sibling_does() {
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    for id in ["fresh", "stale"] {
+        write_processor(&mut p, &config(id, 5_000, None), Some(false), &ctx)
+            .await
+            .expect("write_processor");
+    }
+    let mut watcher = WatcherState::new();
+    let now_ms = unix_now_ms();
+    p.run_auto_processor_tick(&mut watcher, now_ms, &ctx).await;
+    assert_eq!(pending_texts(&watcher, "stale"), vec!["hello"]);
+    assert_eq!(pending_texts(&watcher, "fresh"), vec!["hello"]);
+
+    let hello = turn_ids(&p)
+        .await
+        .into_iter()
+        .find(|turn| turn.text == "hello")
+        .expect("hello turn");
+    mint_run(&mut p, &ctx, "run-stale", "stale", vec![hello.id], now_ms).await;
+
+    let mut rx = subscribe().await;
+    // The cursor query names this processor. A class-wide config read can
+    // mention the same node, so the needle is the cursor's triple.
+    let _cancel = super::read_offload::probe::cancel_on_query(
+        "<ad4m://interp/processor> <ad4m://autoprocessor/stale>",
+    );
+    p.run_auto_processor_tick(&mut watcher, now_ms + 5_000, &ctx)
+        .await;
+    let events = drain_events(&mut rx);
+    let batch_ready = |id: &str| {
+        events
+            .iter()
+            .any(|event| event.processor_id == id && event.step == AutoProcessorStep::BatchReady)
+    };
+    assert_eq!(
+        pending_texts(&watcher, "stale"),
+        vec!["hello"],
+        "a stopped cursor drained a turn the peer run had retired"
+    );
+    assert!(
+        !batch_ready("stale"),
+        "a stopped cursor emitted BatchReady: {events:?}"
+    );
+    assert!(
+        pending_texts(&watcher, "fresh").is_empty(),
+        "the sibling that prepared did not drain"
+    );
+    assert!(
+        batch_ready("fresh"),
+        "the sibling that prepared emitted no BatchReady: {events:?}"
+    );
+}
+
+/// A source read that stops must not drain turns queued on an earlier tick,
+/// and must not record the turn written while that read was failing.
+#[tokio::test]
+async fn a_stopped_source_does_not_drain_the_queued_turn() {
+    use super::read_offload::probe::{self, Hold, Park};
+    use super::read_offload::Stage;
+
+    let (mut p, _shapes, ctx) = setup_perspective_no_llm(&[]).await;
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://1",
+        "did:key:alice",
+        "hello",
+        "ns://body",
+    )
+    .await;
+    write_processor(
+        &mut p,
+        &config("source-gap", 5_000, None),
+        Some(false),
+        &ctx,
+    )
+    .await
+    .expect("write_processor");
+    let mut watcher = WatcherState::new();
+    let now_ms = unix_now_ms();
+    p.run_auto_processor_tick(&mut watcher, now_ms, &ctx).await;
+    assert_eq!(pending_texts(&watcher, "source-gap"), vec!["hello"]);
+
+    seed_message(
+        &mut p,
+        &ctx,
+        "msg://2",
+        "did:key:alice",
+        "again",
+        "ns://body",
+    )
+    .await;
+    let mut rx = subscribe().await;
+    let _guard = probe::install(
+        Park::Only(Stage::Source),
+        Hold::Timed(Duration::from_millis(500)),
+        None,
+        Some((Stage::Source, Duration::from_millis(80))),
+    );
+    p.run_auto_processor_tick(&mut watcher, now_ms + 5_000, &ctx)
+        .await;
+    assert_eq!(
+        pending_texts(&watcher, "source-gap"),
+        vec!["hello"],
+        "a stopped source read drained the turn queued before it"
+    );
+    let events = drain_events(&mut rx);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.step == AutoProcessorStep::BatchReady),
+        "a stopped source read emitted BatchReady: {events:?}"
+    );
+}

@@ -308,6 +308,7 @@ async fn prepare_inner(
         return PrepareOutcome::Finished(TickOutcome::Idle);
     }
 
+    let mut prepared = Vec::new();
     for cfg in configs.iter() {
         if job_cancelled(parent) {
             return PrepareOutcome::Finished(TickOutcome::Pending);
@@ -489,16 +490,24 @@ async fn prepare_inner(
             }
             watcher.record_item(&cfg.processor_id, pending.clone(), now_ms);
         }
+        prepared.push(cfg.clone());
     }
 
-    let had_pending = watcher.has_pending_for(configs.iter().map(|cfg| cfg.processor_id.as_str()));
-    if !had_pending {
-        return PrepareOutcome::Finished(TickOutcome::Idle);
+    // A cursor or source that failed is not in `prepared`. Draining it would
+    // emit BatchReady for a turn this tick did not successfully re-read.
+    if prepared.is_empty() {
+        let had_pending =
+            watcher.has_pending_for(configs.iter().map(|cfg| cfg.processor_id.as_str()));
+        return PrepareOutcome::Finished(if had_pending {
+            TickOutcome::Pending
+        } else {
+            TickOutcome::Idle
+        });
     }
     if job_cancelled(parent) {
         return PrepareOutcome::Finished(TickOutcome::Pending);
     }
-    PrepareOutcome::Drain(configs)
+    PrepareOutcome::Drain(Arc::new(prepared))
 }
 
 fn hash_turns(
