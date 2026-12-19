@@ -4,7 +4,7 @@
  * A seed's or a setting's identity store: the store's base URL and the keys (bare Ed25519
  * multikeys) its signed heads must carry.
  */
-export type NetworkIdentityStore = { 
+export type UniverseIdentityStore = { 
 /**
  * The store's base URL; `null` when no store is configured.
  */

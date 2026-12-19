@@ -18,7 +18,7 @@ if [ -z "${ADMIN_CREDENTIAL:-}" ]; then
 fi
 
 # ── First-run init ──────────────────────────────────────────────────────────
-# The image runs the local network (AD4M_NETWORK=local in the Dockerfile): its compiled-in
+# The image runs the local universe (AD4M_UNIVERSE=local in the Dockerfile): its compiled-in
 # seed carries the plain-JS bootstrap languages, so there is nothing to pre-populate.
 if [ ! -f /data/mainnet_seed.seed ]; then
     echo "Initializing AD4M data directory..."
@@ -223,7 +223,7 @@ setup_global_space() {
     else
         echo "Creating global discovery space..."
 
-        # The local network's link language, from the seed `init` wrote
+        # The local universe's link language, from the seed `init` wrote
         local link_lang
         link_lang=$(jq -r '.knownLinkLanguages[0] // empty' /data/mainnet_seed.seed)
 
@@ -243,7 +243,7 @@ setup_global_space() {
             return
         fi
 
-        # Publish as neighbourhood using the local network's link language
+        # Publish as neighbourhood using the local universe's link language
         local neighbourhood_output
         neighbourhood_output=$(run_ad4m_cli neighbourhoods create "${perspective_uuid}" "${link_lang}" 2>&1 || true)
         neighbourhood_url=$(printf '%s' "${neighbourhood_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'neighbourhood://[A-Za-z0-9]+' | head -1)

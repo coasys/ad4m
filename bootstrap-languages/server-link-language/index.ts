@@ -54,7 +54,7 @@ import {
 // Variables and possibleTemplateParams below.
 
 //!@ad4m-template-variable
-const SERVER_URL = "@ad4m-network:linkServer@";
+const SERVER_URL = "@ad4m-universe:linkServer@";
 
 //!@ad4m-template-variable
 const UID = "<to-be-filled>";

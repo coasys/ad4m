@@ -6,7 +6,7 @@
 //! `--admin-credential`): see [`ExecutorSecrets::from_env`].
 //! `ad4m-executor config print` shows the merged result, secrets redacted.
 
-use ad4m_ldk::network::Network;
+use ad4m_ldk::universe::Universe;
 use anyhow::{bail, Context, Result};
 use clap::builder::{BoolValueParser, PathBufValueParser, StringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
@@ -94,14 +94,14 @@ pub struct RunArgs {
         short,
         long,
         action,
-        env = "AD4M_NETWORK_BOOTSTRAP_SEED",
+        env = "AD4M_BOOTSTRAP_SEED",
         value_parser = non_empty(StringValueParser::new())
     )]
-    pub network_bootstrap_seed: Option<String>,
-    /// The network to run on: development, staging, production or local. Default: the network this
-    /// build is for. Must match the data folder's network (as `init --network`).
-    #[arg(long, env = "AD4M_NETWORK", value_parser = non_empty(Network::parse))]
-    pub network: Option<Network>,
+    pub bootstrap_seed: Option<String>,
+    /// The universe to run in: development, staging, production or local. Default: the universe this
+    /// build is for. Must match the data folder's universe (as `init --universe`).
+    #[arg(long, env = "AD4M_UNIVERSE", value_parser = non_empty(Universe::parse))]
+    pub universe: Option<Universe>,
     #[arg(
         short,
         long,
@@ -386,7 +386,7 @@ pub struct RunArgs {
     )]
     pub sfu_preferred_node: Option<String>,
     /// The identity store's base URL (`identity.storeUrl`), given to the agent language.
-    /// Default: the store the network's seed names (`identityStore` in the seed `init`
+    /// Default: the store the universe's seed names (`identityStore` in the seed `init`
     /// wrote); without one, no store. Refused by a production build, which uses its seed's.
     #[arg(
         long,
@@ -612,7 +612,7 @@ impl RunArgs {
             .iter()
             .filter_map(|key| Some((key.clone(), merged.get(key)?.clone())))
             .collect();
-        config.network_bootstrap_seed = self.network_bootstrap_seed;
+        config.bootstrap_seed = self.bootstrap_seed;
         config.language_language_only = self.language_language_only;
         config.hc_use_bootstrap = self.hc_use_bootstrap;
         config.hc_use_local_proxy = self.hc_use_local_proxy;

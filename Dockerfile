@@ -16,9 +16,9 @@
 #                           become ready.
 #   RUN_HOLOCHAIN=true    — include Holochain conductor (false = standalone mode)
 #
-# The image runs the `local` network (AD4M_NETWORK=local): loopback services and the plain-JS
+# The image runs the `local` universe (AD4M_UNIVERSE=local): loopback services and the plain-JS
 # languages of bootstrap-languages/local, which need no Holochain and no store. A /data volume
-# from another network is refused; use a new volume.
+# from another universe is refused; use a new volume.
 # =============================================================================
 
 ARG RUST_VERSION=1.92
@@ -169,7 +169,7 @@ COPY --chown=builder:builder ad4m-ldk/ ./ad4m-ldk/
 COPY --chown=builder:builder ad4m-hooks/ ./ad4m-hooks/
 COPY --chown=builder:builder link-server/ ./link-server/
 COPY --chown=builder:builder tests/ ./tests/
-# The network seeds the executor embeds (include_str!).
+# The universe seeds the executor embeds (include_str!).
 COPY --chown=builder:builder seeds/ ./seeds/
 COPY --chown=builder:builder patches/ ./patches/
 COPY --chown=builder:builder hooks/ ./hooks/
@@ -251,7 +251,7 @@ RUN rm -rf /home/builder/deno-local /home/builder/rusty_v8-local \
     && rm -rf /tmp/rustc* \
     && rm -rf /home/builder/.cargo/registry/cache
 
-# ── The local network's file-storage language address ─────────────────
+# ── The local universe's file-storage language address ─────────────────
 # The WE bundle names the file-storage language by its Holochain address; stage 2a swaps in
 # this one, the address the `local` seed's language-language carries.
 RUN node --input-type=module -e \
@@ -372,8 +372,8 @@ RUN mkdir -p /opt/ad4m/local-ai /opt/ad4m/local-ai-state && \
 FROM ubuntu:24.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
-# `init` and `run` both read it: the image is the local network's.
-ENV AD4M_NETWORK=local
+# `init` and `run` both read it: the image is the local universe's.
+ENV AD4M_UNIVERSE=local
 
 ARG CADDY_VERSION=2.9.1
 

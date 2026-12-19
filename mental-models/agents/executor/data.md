@@ -31,7 +31,7 @@ Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Tr
 3. `executor.lock` is taken (`exit::DataFolderLock`). It stays held through the wipe, the `init` and the operator record after it — a `run` never starts on a half-initialized folder.
 4. The locked folder is re-canonicalized. It must still resolve to the checked target.
 5. Every entry but `executor.lock` is removed. The folder itself and the lock file stay.
-6. `init` writes `last-seen-version` and `mainnet_seed.seed`. The next `run` starts with no agent. A `--network-bootstrap-seed` is read before the wipe and staged at `mainnet_seed.seed` after it, so `init` consumes the captured bytes even when the seed's path was inside the folder.
+6. `init` writes `last-seen-version` and `mainnet_seed.seed`. The next `run` starts with no agent. A `--bootstrap-seed` is read before the wipe and staged at `mainnet_seed.seed` after it, so `init` consumes the captured bytes even when the seed's path was inside the folder.
 
 The reset refuses:
 

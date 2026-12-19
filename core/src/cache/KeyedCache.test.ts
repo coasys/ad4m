@@ -472,7 +472,7 @@ describe('KeyedCache stored value shown while a subscriber resets', () => {
         off();
     });
 
-    test('dropAll() while a batch waits for its misses: a stored hit of the old network is read again', async () => {
+    test('dropAll() while a batch waits for its misses: a stored hit of the old universe is read again', async () => {
         const persistent = new MapStore<string>();
         persistent.entries.set('a', { value: 'net-a', ts: Date.now() });
         const slow = deferred<void>();
@@ -486,7 +486,7 @@ describe('KeyedCache stored value shown while a subscriber resets', () => {
         expect(loadMany.mock.calls[0][0]).toEqual(['b']);
         cache.dropAll();
         slow.resolve();
-        // 'a' came from the old network's key space: it is read from the executor now.
+        // 'a' came from the old universe's key space: it is read from the executor now.
         expect(await both).toEqual(['loaded-a', 'loaded-b']);
     });
 
@@ -496,14 +496,14 @@ describe('KeyedCache stored value shown while a subscriber resets', () => {
         let dropped = false;
         // The batch hands the stored value over with `instanceof Error`: the one point between its
         // seed check and the read's own callback. The probe drops the cache there.
-        const oldNetwork = new Proxy({ network: 'old' }, {
+        const oldUniverse = new Proxy({ universe: 'old' }, {
             getPrototypeOf(target) {
                 if (!dropped) { dropped = true; cache.dropAll(); }
                 return Reflect.getPrototypeOf(target);
             },
         });
-        persistent.entries.set('a', { value: oldNetwork, ts: Date.now() });
-        const source = { network: 'new' };
+        persistent.entries.set('a', { value: oldUniverse, ts: Date.now() });
+        const source = { universe: 'new' };
         cache = new KeyedCache<object>({ loadMany: async keys => keys.map(() => source), persistent });
         expect(await cache.get('a')).toBe(source);
         expect(dropped).toBe(true);

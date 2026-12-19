@@ -85,8 +85,8 @@ cat >"$T/stubs/curl" <<'EOF'
 EOF
 cat >"$T/stubs/node" <<'EOF'
 #!/usr/bin/env bash
-# network-seed.cjs: recorded, as the build's seal and check.
-if [[ $1 == scripts/network-seed.cjs ]]; then
+# universe-seed.cjs: recorded, as the build's seal and check.
+if [[ $1 == scripts/universe-seed.cjs ]]; then
   echo "node $*" >>"$STUB_DIR/calls"
   exit 0
 fi
@@ -227,10 +227,10 @@ check "first deploy succeeds" [ "$(status last_result)" = deployed ]
 check "staging builds as CircleCI does, without features" \
   bash -c "grep -qx 'cargo build --release' '$T/calls' && ! grep -q -- '--features' '$T/calls'"
 check "staging seals its seed before the build and checks the binary after it" \
-  bash -c "grep -x -e 'node scripts/network-seed.cjs staging' -e 'cargo build --release' \
-    -e 'node scripts/network-seed.cjs check target/release/ad4m-executor staging' '$T/calls' | head -3 |
-    diff - <(printf '%s\n' 'node scripts/network-seed.cjs staging' 'cargo build --release' \
-      'node scripts/network-seed.cjs check target/release/ad4m-executor staging')"
+  bash -c "grep -x -e 'node scripts/universe-seed.cjs staging' -e 'cargo build --release' \
+    -e 'node scripts/universe-seed.cjs check target/release/ad4m-executor staging' '$T/calls' | head -3 |
+    diff - <(printf '%s\n' 'node scripts/universe-seed.cjs staging' 'cargo build --release' \
+      'node scripts/universe-seed.cjs check target/release/ad4m-executor staging')"
 check "deployed_sha is the staging head" [ "$(status deployed_sha)" = "$first" ]
 check "subject is recorded" [ "$(status subject)" = PR1 ]
 check "first deploy has no previous_sha" [ -z "$(status previous_sha)" ]

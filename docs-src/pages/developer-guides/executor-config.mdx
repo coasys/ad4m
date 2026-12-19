@@ -247,13 +247,13 @@ the rest wait (default: no limit). A `model_type` is `LLM`, `EMBEDDING`,
 identity store and the keys its signed heads must carry. Leave both out to
 use the store of the executor's universe: the `identityStore` of the seed
 `ad4m-executor init` writes into the data folder. A build belongs to
-one universe (the code calls it a network), fixed when it is built: a production release carries the seed with
+one universe, fixed when it is built: a production release carries the seed with
 `"network": "production"` and `https://store.coasys.id`; a staging release carries
 `"network": "staging"` and `https://store.ad4m.dev`; every other build, source
 builds included, is a development build: `"network": "development"` and the staging store.
 A production build refuses `identity.storeUrl`, `identity.storeKeys`, and every build a
-`--network-bootstrap-seed` or data folder of another universe, and exits naming the setting; a
-staging or development build accepts the store settings (tests, a local store), as does the `local` universe (`--network local`, see [Universes](/developer-guides/networks)). The
+`--bootstrap-seed` or data folder of another universe, and exits naming the setting; a
+staging or development build accepts the store settings (tests, a local store), as does the `local` universe (`--universe local`, see [Universes](/developer-guides/universes)). The
 universes do not share a default data folder, so one computer can keep them all:
 
 | Build | Data folder |
@@ -261,7 +261,7 @@ universes do not share a default data folder, so one computer can keep them all:
 | production | `~/.ad4m` |
 | staging | `~/.ad4m-staging` |
 | development | `~/.ad4m-dev` |
-| local (`--network local`) | `~/.ad4m-local` |
+| local (`--universe local`) | `~/.ad4m-local` |
 
 **Upgrade from an earlier build.** Earlier builds of every universe used `~/.ad4m`. A staging
 executor now starts in an empty `~/.ad4m-staging`, and a production executor refuses an existing
@@ -274,7 +274,7 @@ folder in `AD4M_TOKEN_DIR`), so a staging CLI asks for its logins again.
 **Docker.** The image is built from your checkout, which no release has sealed, so it is a
 development build. Its `/data` volume holds that universe's data. A volume that an earlier image
 filled has a seed that reads as staging: the new image refuses it and names the universe. Start with
-a new volume, or run `node scripts/network-seed.cjs staging` in the checkout before `docker build`
+a new volume, or run `node scripts/universe-seed.cjs staging` in the checkout before `docker build`
 for a staging image that keeps the old volume.
 
 A seed without `identityStore`, such as one an older `init` wrote, uses the
@@ -326,7 +326,7 @@ per crate over the defaults `rust_executor: info`, `holochain: warn`,
 `wasmer_compiler_cranelift: warn`, `warp::server: info`.
 
 Settings with no config key are flags only, each with its
-`AD4M_<FLAG>` variable: `--network-bootstrap-seed`,
+`AD4M_<FLAG>` variable: `--bootstrap-seed`,
 `--language-language-only`, `--connect-holochain`, `--run-holochain`,
 `--hc-use-bootstrap`, `--hc-use-local-proxy`, `--hc-use-mdns`,
 `--hc-use-proxy`, `--hc-proxy-url`, `--hc-bootstrap-url`, `--hc-relay-url`,

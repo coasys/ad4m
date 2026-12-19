@@ -1,9 +1,9 @@
 /**
- * The `local` network: an executor started on `--network local` (AD4M_NETWORK=local) takes the
+ * The `local` universe: an executor started on `--universe local` (AD4M_UNIVERSE=local) takes the
  * compiled-in seeds/local.json with no seed file given. Its services are all on this computer
  * (no deployed service is named), its bootstrap languages are the plain-JS ones of
  * bootstrap-languages/local, and the system languages load from the seed's own bundles. The seed
- * of the other networks is another one: the development seed shares no language with it.
+ * of the other universes is another one: the development seed shares no language with it.
  * Holochain is off (AD4M_RUN_HOLOCHAIN=false): nothing here needs a conductor.
  */
 import path from "path";
@@ -22,12 +22,12 @@ chai.use(chaiAsPromised);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SEEDS = path.join(__dirname, "..", "..", "..", "seeds");
-const readSeed = (network: string) => JSON.parse(fs.readFileSync(path.join(SEEDS, `${network}.json`), "utf8"));
+const readSeed = (universe: string) => JSON.parse(fs.readFileSync(path.join(SEEDS, `${universe}.json`), "utf8"));
 
-const ADMIN_CREDENTIAL = "local-network-test-admin";
-const PASSPHRASE = "local-network-test-passphrase";
+const ADMIN_CREDENTIAL = "local-universe-test-admin";
+const PASSPHRASE = "local-universe-test-passphrase";
 
-describe("The local network", () => {
+describe("The local universe", () => {
     let dir: string;
     let apiPort: number, hcAdminPort: number, hcAppPort: number;
     let executor: ChildProcess;
@@ -37,10 +37,10 @@ describe("The local network", () => {
     before(async () => {
         [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
         registerPorts([apiPort, hcAdminPort, hcAppPort]);
-        dir = fs.mkdtempSync(path.join(os.tmpdir(), "ad4m-local-network-"));
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), "ad4m-local-universe-"));
         const dataPath = path.join(dir, "data");
-        const env = { ...process.env, AD4M_NETWORK: "local" };
-        // No --network-bootstrap-seed: the executor's own compiled-in seed of the network.
+        const env = { ...process.env, AD4M_UNIVERSE: "local" };
+        // No --bootstrap-seed: the executor's own compiled-in seed of the universe.
         execFileSync(executorBinary(), ["init", "--data-path", dataPath], { env });
         // Nothing else is set up: the seed's language-language carries the bootstrap languages.
         executor = await spawnExecutor(
@@ -48,7 +48,7 @@ describe("The local network", () => {
              "--hc-admin-port", String(hcAdminPort), "--hc-app-port", String(hcAppPort),
              "--run-dapp-server", "false", "--admin-credential", ADMIN_CREDENTIAL],
             apiPort,
-            { env: { AD4M_NETWORK: "local", AD4M_RUN_HOLOCHAIN: "false" } },
+            { env: { AD4M_UNIVERSE: "local", AD4M_RUN_HOLOCHAIN: "false" } },
         );
         admin = new Ad4mClient(baseUrl(apiPort), ADMIN_CREDENTIAL);
         await admin.agent.generate(PASSPHRASE);
@@ -61,12 +61,12 @@ describe("The local network", () => {
         fs.rmSync(dir, { recursive: true, force: true });
     });
 
-    it("reports the local network, whose services are all on this computer", async () => {
-        const { network } = await admin.runtime.info();
-        expect(network.name).to.equal("local");
+    it("reports the local universe, whose services are all on this computer", async () => {
+        const { universe } = await admin.runtime.info();
+        expect(universe.name).to.equal("local");
         const urls = [
-            network.holochainBootstrap, network.holochainRelay, network.hostingIndex,
-            network.linkServer, network.bootstrapStoreGateway, network.identityStore?.url ?? "",
+            universe.holochainBootstrap, universe.holochainRelay, universe.hostingIndex,
+            universe.linkServer, universe.bootstrapStoreGateway, universe.identityStore?.url ?? "",
         ];
         for (const url of urls) {
             expect(["127.0.0.1", "localhost"], url).to.include(new URL(url).hostname);
@@ -81,7 +81,7 @@ describe("The local network", () => {
     it("makes a community from the seed's link language with no store set up", async () => {
         const [linkLanguage] = seed.knownLinkLanguages;
         const templated = await admin.languages.applyTemplateAndPublish(
-            linkLanguage, JSON.stringify({ uid: "local-network-community", name: "local community" }));
+            linkLanguage, JSON.stringify({ uid: "local-universe-community", name: "local community" }));
         expect(templated.address).to.not.equal(linkLanguage);
         const perspective = await admin.perspective.add("local community");
         const url = await admin.neighbourhood.publishFromPerspective(
@@ -89,7 +89,7 @@ describe("The local network", () => {
         expect(url).to.match(/^neighbourhood:\/\//);
     });
 
-    it("loads the local seed's languages as its system languages, and none of another network's", async () => {
+    it("loads the local seed's languages as its system languages, and none of another universe's", async () => {
         for (const address of [seed.agentLanguage, seed.perspectiveLanguage, seed.neighbourhoodLanguage]) {
             await pollUntil(async () => (await admin.languages.byAddress(address)).address === address,
                 { timeoutMs: 60000, label: `system language ${address} loaded` });

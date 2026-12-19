@@ -8,8 +8,8 @@
 import axiod from "https://deno.land/x/axiod/mod.ts";
 import { defineLanguage, agentCreateSignedExpression, hash } from "@coasys/ad4m-ldk";
 
-// The network's bootstrap store gateway: replaced when the bundle is built (network-build.ts).
-const PROXY_URL = "@ad4m-network:bootstrapStoreGateway@/";
+// The universe's bootstrap store gateway: replaced when the bundle is built (universe-build.ts).
+const PROXY_URL = "@ad4m-universe:bootstrapStoreGateway@/";
 
 export interface FileData {
     name: string;

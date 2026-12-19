@@ -1,21 +1,21 @@
-# Keeps each network's seed equal to the bootstrap languages built for that
-# network, with no person in the loop. A push to dev builds for development,
-# to staging for staging, to main for production (scripts/build-network-seeds.mjs
-# network-of). On every such push that touches cli/seed_proto.json or a language
-# it references, it builds those languages with AD4M_NETWORK set, so their
-# bundles carry that network's service URLs from networks.json and a banner
-# naming it, and its DNAs its network seed (bootstrap-languages/network-build.ts,
-# hc-dna-build.sh); publishes them with the trusted agent of that network's
-# environment, bootstrap-publish-<network> (`ad4m-executor dev --network <network>
-# generate-bootstrap`, which writes seeds/<network>.json); and commits that one
-# seed to the same branch. The other networks' seeds are not touched: each holds
+# Keeps each universe's seed equal to the bootstrap languages built for that
+# universe, with no person in the loop. A push to dev builds for development,
+# to staging for staging, to main for production (scripts/build-universe-seeds.mjs
+# universe-of). On every such push that touches cli/seed_proto.json or a language
+# it references, it builds those languages with AD4M_UNIVERSE set, so their
+# bundles carry that universe's service URLs from universes.json and a banner
+# naming it, and its DNAs its `network_seed` value (bootstrap-languages/universe-build.ts,
+# hc-dna-build.sh); publishes them with the trusted agent of that universe's
+# environment, bootstrap-publish-<universe> (`ad4m-executor dev --universe <universe>
+# generate-bootstrap`, which writes seeds/<universe>.json); and commits that one
+# seed to the same branch. The other universes' seeds are not touched: each holds
 # its own language hashes. The release workflows refuse a seed whose languages
 # are not in its gateway (.github/actions/check-seed-published). The production
-# seal (scripts/network-seed.cjs production) is unchanged: the committed
+# seal (scripts/universe-seed.cjs production) is unchanged: the committed
 # production seed has no store keys; the release fills them.
 #
 #   languages ─┐                       (no secrets, Actions cache)
-#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish-<network>,
+#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish-<universe>,
 #                                        then bootstrap-publish for the App)
 #
 # - languages, executor: build with no secrets, so nothing `pnpm install` or a
@@ -57,8 +57,8 @@ on:
       - bootstrap-languages/hc-dna-build.sh
       - ad4m-ldk/**
       - scripts/install-hc-toolchain.sh
-      - bootstrap-languages/network-build.ts
-      - networks.json
+      - bootstrap-languages/universe-build.ts
+      - universes.json
       - .github/workflows/bootstrap-publish.yml
       - .github/actions/check-seed-published/**
   workflow_dispatch:
@@ -88,7 +88,7 @@ jobs:
     container:
       image: *ci-image
     outputs:
-      network: ${{ steps.network.outputs.network }}
+      universe: ${{ steps.universe.outputs.universe }}
     env:
       WASM_BINDGEN_VERSION: 0.2.118
     steps:
@@ -99,12 +99,12 @@ jobs:
       - name: jq
         run: command -v jq >/dev/null || { apt-get update && apt-get install -y jq; }
 
-      - name: The network of this branch
-        id: network
-        run: echo "network=$(node scripts/build-network-seeds.mjs network-of "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
+      - name: The universe of this branch
+        id: universe
+        run: echo "universe=$(node scripts/build-universe-seeds.mjs universe-of "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
 
       - name: Seed generation tests
-        run: node --test scripts/build-network-seeds.test.mjs
+        run: node --test scripts/build-universe-seeds.test.mjs
 
       - name: Every language the proto references starts this workflow
         # The proto names each language by its bundle,
@@ -124,8 +124,8 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Network build tests (URL injection)
-        run: deno test --allow-read --allow-env bootstrap-languages/network-build.test.ts
+      - name: Universe build tests (URL injection)
+        run: deno test --allow-read --allow-env bootstrap-languages/universe-build.test.ts
 
       # The binaries and the script's stamps. The script compares the stamps
       # with Cargo.lock and builds only a tool whose pin changed, so the entry
@@ -165,23 +165,23 @@ jobs:
 
       - run: pnpm install --no-frozen-lockfile
 
-      - name: Build the languages the seed proto publishes, for this branch's network
+      - name: Build the languages the seed proto publishes, for this branch's universe
         env:
-          AD4M_NETWORK: ${{ steps.network.outputs.network }}
+          AD4M_UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
           mapfile -t filters < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage | .resource)][]
             | capture("^\\.\\./(?<d>bootstrap-languages/[^/]+)/").d | "--filter=./" + .' cli/seed_proto.json | sort -u)
           [ "${#filters[@]}" -gt 0 ] || { echo "::error::No language found in cli/seed_proto.json"; exit 1; }
-          # turbo.json hashes AD4M_NETWORK and networks.json, so no bundle of another network comes from a cache.
+          # turbo.json hashes AD4M_UNIVERSE and universes.json, so no bundle of another universe comes from a cache.
           pnpm exec turbo run build --concurrency=1 "${filters[@]}"
-          # Every bundle carries this network's banner and no token; every bundle with a
-          # backend URL carries this network's.
+          # Every bundle carries this universe's banner and no token; every bundle with a
+          # backend URL carries this universe's.
           for f in bootstrap-languages/*/build/bundle.js; do
-            grep -qxF "// ad4m-network: $AD4M_NETWORK" <(head -n 1 "$f") || { echo "::error::$f has no ad4m-network banner for $AD4M_NETWORK"; exit 1; }
-            ! grep -qF '@ad4m-network:' "$f" || { echo "::error::$f still holds an @ad4m-network: token"; exit 1; }
+            grep -qxF "// ad4m-universe: $AD4M_UNIVERSE" <(head -n 1 "$f") || { echo "::error::$f has no ad4m-universe banner for $AD4M_UNIVERSE"; exit 1; }
+            ! grep -qF '@ad4m-universe:' "$f" || { echo "::error::$f still holds an @ad4m-universe: token"; exit 1; }
           done
-          gateway="$(jq -r ".networks[\"$AD4M_NETWORK\"].bootstrapStoreGateway" networks.json)"
-          link="$(jq -r ".networks[\"$AD4M_NETWORK\"].linkServer" networks.json)"
+          gateway="$(jq -r ".universes[\"$AD4M_UNIVERSE\"].bootstrapStoreGateway" universes.json)"
+          link="$(jq -r ".universes[\"$AD4M_UNIVERSE\"].linkServer" universes.json)"
           for f in language-language neighbourhood-language centralized-file-storage; do
             grep -qF "${gateway%/}" "bootstrap-languages/$f/build/bundle.js"
           done
@@ -238,22 +238,22 @@ jobs:
     timeout-minutes: 30
     container:
       image: *ci-image
-    # One environment per network, the network of this branch; each holds that
-    # network's own AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE (the key of an
-    # agent in the network's trustedAgents in networks.json). Their deployment
+    # One environment per universe, the universe of this branch; each holds that
+    # universe's own AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE (the key of an
+    # agent in the universe's trustedAgents in universes.json). Their deployment
     # branches are dev, staging and main.
-    environment: bootstrap-publish-${{ needs.languages.outputs.network }}
+    environment: bootstrap-publish-${{ needs.languages.outputs.universe }}
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
-      network: ${{ steps.network.outputs.network }}
+      universe: ${{ steps.universe.outputs.universe }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: The network of this branch
-        id: network
-        run: echo "network=$(node scripts/build-network-seeds.mjs network-of "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
+      - name: The universe of this branch
+        id: universe
+        run: echo "universe=$(node scripts/build-universe-seeds.mjs universe-of "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v4
         with:
@@ -270,15 +270,15 @@ jobs:
         env:
           AD4M_BOOTSTRAP_AGENT_JSON: ${{ secrets.AD4M_BOOTSTRAP_AGENT_JSON }}
           AD4M_BOOTSTRAP_PASSPHRASE: ${{ secrets.AD4M_BOOTSTRAP_PASSPHRASE }}
-          NETWORK: ${{ steps.network.outputs.network }}
+          UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
           set -euo pipefail
           if [ -z "$AD4M_BOOTSTRAP_AGENT_JSON" ] || [ -z "$AD4M_BOOTSTRAP_PASSPHRASE" ]; then
-            echo "::error::The bootstrap-publish-$NETWORK environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
+            echo "::error::The bootstrap-publish-$UNIVERSE environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
             exit 1
           fi
           # Every file written from here on, the agent copy in
-          # ~/.ad4m-publish (with the network's suffix) included, is readable by this user only.
+          # ~/.ad4m-publish (with the universe's suffix) included, is readable by this user only.
           umask 077
           agent="$RUNNER_TEMP/agent.json"
           trap 'rm -f "$agent"; rm -rf "$HOME"/.ad4m-publish "$HOME"/.ad4m-publish-*' EXIT
@@ -288,16 +288,16 @@ jobs:
           unset AD4M_BOOTSTRAP_AGENT_JSON AD4M_BOOTSTRAP_PASSPHRASE
           chmod +x ../target/release/ad4m-executor
           # `-`: the passphrase comes from stdin, not the process's arguments.
-          # Publishes to this network's store and writes seeds/$NETWORK.json.
+          # Publishes to this universe's store and writes seeds/$UNIVERSE.json.
           printf '%s\n' "$passphrase" \
-            | ../target/release/ad4m-executor dev --network "$NETWORK" generate-bootstrap "$agent" - seed_proto.json
+            | ../target/release/ad4m-executor dev --universe "$UNIVERSE" generate-bootstrap "$agent" - seed_proto.json
 
       # A language someone else uploaded first keeps that uploader's meta: the
       # publish counts the existing key as stored. Nothing is committed then.
       - name: Every language the new seed pins is installable
         uses: ./.github/actions/check-seed-published
         with:
-          seed: seeds/${{ steps.network.outputs.network }}.json
+          seed: seeds/${{ steps.universe.outputs.universe }}.json
 
       - name: Did the seed change?
         id: diff
@@ -357,26 +357,26 @@ jobs:
       - name: Commit the seed to its branch
         env:
           BRANCH: ${{ github.ref_name }}
-          NETWORK: ${{ needs.publish.outputs.network }}
+          UNIVERSE: ${{ needs.publish.outputs.universe }}
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           APP: ${{ steps.app.outputs.configured }}
           SEED: ${{ runner.temp }}/seed
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          files=("$NETWORK.json")
+          files=("$UNIVERSE.json")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          message="chore(seed): pin the $NETWORK bootstrap languages of ${GITHUB_SHA::9}
+          message="chore(seed): pin the $UNIVERSE bootstrap languages of ${GITHUB_SHA::9}
 
           Published and written by ad4m-executor dev generate-bootstrap in
           $RUN_URL"
           # Puts the run's languages on HEAD. Fails when HEAD already has them.
-          # Only the language fields come from the artifact (its $NETWORK.json); the
-          # profile is HEAD's own networks.json, so a profile change that reached the
+          # Only the language fields come from the artifact (its $UNIVERSE.json); the
+          # profile is HEAD's own universes.json, so a profile change that reached the
           # branch after this run's build is not put back. Other seeds stay as they are.
           commit_seed() {
-            node scripts/build-network-seeds.mjs "$NETWORK" --languages "$SEED/$NETWORK.json"
+            node scripts/build-universe-seeds.mjs "$UNIVERSE" --languages "$SEED/$UNIVERSE.json"
             if git diff --quiet -- "${files[@]/#/seeds/}"; then return 1; fi
             git commit -q -m "$message" -- "${files[@]/#/seeds/}"
           }
@@ -418,12 +418,12 @@ jobs:
             exit 0
           fi
           git push -q origin "HEAD:refs/heads/$branch"
-          body="Written by [the bootstrap seed workflow]($RUN_URL) for ${GITHUB_SHA}. Every language this seed pins is in the store, signed by a trusted agent. Merging puts the $NETWORK seed on $BRANCH; a later run updates this PR."
+          body="Written by [the bootstrap seed workflow]($RUN_URL) for ${GITHUB_SHA}. Every language this seed pins is in the store, signed by a trusted agent. Merging puts the $UNIVERSE seed on $BRANCH; a later run updates this PR."
           pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$BRANCH" --state open --json url -q '.[0].url')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --body "$body" >/dev/null
           else
             pr=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$BRANCH" \
-              --title "chore(seed): $NETWORK bootstrap seed" --body "$body")
+              --title "chore(seed): $UNIVERSE bootstrap seed" --body "$body")
           fi
           echo "The new seed is in $pr" >> "$GITHUB_STEP_SUMMARY"

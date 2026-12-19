@@ -1079,7 +1079,7 @@ pub fn joining_config() -> JoiningConfig {
     }
     // Startup refuses release-network overrides. Keep this fallback safe even if a caller
     // changes the environment after startup or uses the library without the native runner.
-    let development = crate::runtime_service::selected_network().accepts_overrides();
+    let development = crate::runtime_service::selected_universe().accepts_overrides();
     let (bootstrap_url, relay_url, auth_server_url) = crate::unyt_join::mainnet_network_urls(|k| {
         development.then(|| std::env::var(k).ok()).flatten()
     });

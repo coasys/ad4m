@@ -219,7 +219,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'expression.interact': 'interaction-result',
 
     // ── Runtime ──
-    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true, network: { name: 'test', seedHash: 'sha256:test-seed' } },
+    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true, universe: { name: 'test', seedHash: 'sha256:test-seed' } },
     'runtime.tlsDomain': 'test.domain.com',
     'runtime.quit': true,
     'runtime.openLink': true,
@@ -905,7 +905,7 @@ describe('PerspectiveClient', () => {
         freshClient.on('link-added', jest.fn(), { perspective: 'A' });
         await freshClient.perspective.snapshotByUUID('A');
         const ws = lastOf(MockWebSocket.instances);
-        // `runtime.info` names the network the persistent tier keys on; it goes
+        // `runtime.info` names the universe the persistent tier keys on; it goes
         // out once per socket open, behind the watch.
         expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'runtime.info', 'perspective.snapshot']);
 

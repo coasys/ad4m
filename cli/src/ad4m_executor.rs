@@ -60,7 +60,7 @@ mod run_config;
 mod runtime;
 mod unyt;
 
-use ad4m_ldk::network::Network;
+use ad4m_ldk::universe::Universe;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dev::DevFunctions;
@@ -115,11 +115,11 @@ enum Domain {
     /// Print the executor log
     Log,
     Dev {
-        /// The network the command works on: development, staging, production or local.
-        /// Default: the network this build is for. `generate-bootstrap` publishes to that
-        /// network's bootstrap store and writes that network's seed.
-        #[arg(long, env = "AD4M_NETWORK", value_parser = run_config::non_empty(Network::parse))]
-        network: Option<Network>,
+        /// The universe the command works on: development, staging, production or local.
+        /// Default: the universe this build is for. `generate-bootstrap` publishes to that
+        /// universe's bootstrap store and writes that universe's seed.
+        #[arg(long, env = "AD4M_UNIVERSE", value_parser = run_config::non_empty(Universe::parse))]
+        universe: Option<Universe>,
         #[command(subcommand)]
         command: DevFunctions,
     },
@@ -130,18 +130,18 @@ enum Domain {
         #[arg(short, long, action)]
         data_path: Option<String>,
         #[arg(short, long, action)]
-        network_bootstrap_seed: Option<String>,
-        /// The network to initialise for: development, staging, production or local. Default:
-        /// the network this build is for. Each network has its own default data folder
+        bootstrap_seed: Option<String>,
+        /// The universe to initialise for: development, staging, production or local. Default:
+        /// the universe this build is for. Each universe has its own default data folder
         /// (`~/.ad4m-dev`, `~/.ad4m-staging`, `~/.ad4m`, `~/.ad4m-local`) and compiled-in seed. A data folder
-        /// already initialised for another network is refused; select its network to reuse it.
+        /// already initialised for another universe is refused; select its universe to reuse it.
         /// Choosing production is announced loudly.
-        #[arg(long, env = "AD4M_NETWORK", value_parser = run_config::non_empty(Network::parse))]
-        network: Option<Network>,
+        #[arg(long, env = "AD4M_UNIVERSE", value_parser = run_config::non_empty(Universe::parse))]
+        universe: Option<Universe>,
         /// The did:scid of the identity that operates this executor. Recorded only while the
         /// data folder has no operator; another identity never replaces it (only the recorded
         /// operator can). On a data folder already initialized, only the operator is recorded
-        /// (the seed stays, unless --network-bootstrap-seed is given too). The operator is
+        /// (the seed stays, unless --bootstrap-seed is given too). The operator is
         /// recorded in this data folder: give `init` the same --data-path that `run` uses.
         #[arg(long)]
         operator: Option<String>,
@@ -284,8 +284,8 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     });
 
-    if let Domain::Dev { network, command } = args.domain {
-        if let Err(e) = rust_executor::init::select_network(network) {
+    if let Domain::Dev { universe, command } = args.domain {
+        if let Err(e) = rust_executor::init::select_universe(universe) {
             eprintln!("{e}");
             std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         }
@@ -295,13 +295,13 @@ async fn main() -> Result<()> {
 
     if let Domain::Init {
         data_path,
-        network_bootstrap_seed,
-        network,
+        bootstrap_seed,
+        universe,
         operator,
         reset,
     } = args.domain
     {
-        if let Err(e) = rust_executor::init::select_network(network) {
+        if let Err(e) = rust_executor::init::select_universe(universe) {
             eprintln!("{e}");
             std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         }
@@ -313,7 +313,7 @@ async fn main() -> Result<()> {
         };
         let done = identity::init_with_operator(
             data_path,
-            network_bootstrap_seed,
+            bootstrap_seed,
             operator.as_deref(),
             reset,
             &crate::unyt::session_path(),
@@ -409,8 +409,8 @@ async fn main() -> Result<()> {
         command: ConfigCommand::Print(run_args),
     } = args.domain
     {
-        // As `run` does: the network picks the data folder and the transport defaults printed.
-        if let Err(e) = rust_executor::init::select_network(run_args.network) {
+        // As `run` does: the universe picks the data folder and the transport defaults printed.
+        if let Err(e) = rust_executor::init::select_universe(run_args.universe) {
             eprintln!("{e}");
             std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         }
@@ -447,8 +447,8 @@ async fn main() -> Result<()> {
             eprintln!("{message}");
             exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         };
-        // Before anything resolves the data folder or reads a seed: both follow the network.
-        if let Err(e) = rust_executor::init::select_network(run_args.network) {
+        // Before anything resolves the data folder or reads a seed: both follow the universe.
+        if let Err(e) = rust_executor::init::select_universe(run_args.universe) {
             refused(e);
         }
         let ResolvedRun {

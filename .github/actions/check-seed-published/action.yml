@@ -1,10 +1,10 @@
-# Fails unless every language a network seed pins can be installed by an
+# Fails unless every language a universe seed pins can be installed by an
 # executor that runs the seed: for each address, the store holds the bundle and a meta
 # for that address, and the meta's author is one of the seed's trustedAgents.
-# The store is the seed's own bootstrapStoreGateway: a network's languages live in its
+# The store is the seed's own bootstrapStoreGateway: a universe's languages live in its
 # own store. A seed that is still a placeholder (a language address or the
 # language-language bundle missing, or a language-language bundle built for another
-# network) fails before any request.
+# universe) fails before any request.
 #
 # It needs no key and computes no address: it reads what the store answers for
 # the addresses the seed names. It reads the meta's author; the signature is
@@ -12,7 +12,7 @@
 # language_by_ref), so a forged meta still fails closed there.
 
 name: The seed's languages are published
-description: Every address in a network seed downloads from the bootstrap store, with a meta by a trusted agent.
+description: Every address in a universe seed downloads from the bootstrap store, with a meta by a trusted agent.
 
 inputs:
   seed:
@@ -60,10 +60,10 @@ runs:
           echo "::error::$SEED is a placeholder: a language address or the language-language bundle is empty (the bootstrap seed workflow writes them)"
           exit 1
         fi
-        # The language-language bundle is the network's own: built for it, never for another.
-        network=$(jq -r .network "$SEED")
-        if [ "$(jq -r '.languageLanguageBundle | startswith("// ad4m-network: " + $n + "\n")' --arg n "$network" "$SEED")" != true ]; then
-          echo "::error::the language-language bundle of $SEED is not built for $network"
+        # The language-language bundle is the universe's own: built for it, never for another.
+        universe=$(jq -r .network "$SEED")
+        if [ "$(jq -r '.languageLanguageBundle | startswith("// ad4m-universe: " + $n + "\n")' --arg n "$universe" "$SEED")" != true ]; then
+          echo "::error::the language-language bundle of $SEED is not built for $universe"
           exit 1
         fi
 

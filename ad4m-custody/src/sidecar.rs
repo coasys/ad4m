@@ -48,7 +48,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::host::{custody_dir, Network};
+use crate::host::{custody_dir, Universe};
 use crate::service::{
     spawn, CustodyHandle, ExecutorAddress, IdentityStep, Screen, StepInput, StepOutcome,
 };
@@ -69,16 +69,16 @@ const DRAIN: Duration = Duration::from_secs(5);
 pub struct Config {
     /// The executor's address, `http://127.0.0.1:<port>`.
     pub executor_url: String,
-    /// Where the master keys and pending incepts live: [`custody_dir`] of `network` unless
+    /// Where the master keys and pending incepts live: [`custody_dir`] of `universe` unless
     /// `--custody-dir`.
     pub custody_dir: PathBuf,
-    /// The network of the app that runs this sidecar (`--network`): the names its keys have in the
+    /// The universe of the app that runs this sidecar (`--universe`): the names its keys have in the
     /// computer's secret store.
-    pub network: Network,
+    pub universe: Universe,
 }
 
 impl Config {
-    /// Reads `--executor-port <port>`, `--network <development|staging|production|local>` and `--custody-dir <dir>`
+    /// Reads `--executor-port <port>`, `--universe <development|staging|production|local>` and `--custody-dir <dir>`
     /// from `args`, and refuses a custody
     /// credential in `env` ([`REFUSED_VARS`]). The identity store is not configured here: custody
     /// asks the executor which one it uses (`identity.status`), as in the Tauri app.
@@ -88,7 +88,7 @@ impl Config {
     ) -> Result<Config, String> {
         let mut port = None;
         let mut dir = None;
-        let mut network = None;
+        let mut universe = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let value = |name: &str, v: Option<String>| v.ok_or(format!("{name} needs a value"));
@@ -100,7 +100,9 @@ impl Config {
                             .map_err(|_| "--executor-port is not a port".to_string())?,
                     );
                 }
-                "--network" => network = Some(Network::parse(&value("--network", args.next())?)?),
+                "--universe" => {
+                    universe = Some(Universe::parse(&value("--universe", args.next())?)?)
+                }
                 "--custody-dir" => dir = Some(PathBuf::from(value("--custody-dir", args.next())?)),
                 _ => return Err(format!("unknown argument `{flag}`")),
             }
@@ -112,15 +114,15 @@ impl Config {
                  never from the environment"
             ));
         }
-        let network = network.ok_or("--network is required")?;
+        let universe = universe.ok_or("--universe is required")?;
         let custody_dir = match dir {
             Some(dir) => dir,
-            None => custody_dir(&dirs::home_dir().ok_or("no home folder")?, network),
+            None => custody_dir(&dirs::home_dir().ok_or("no home folder")?, universe),
         };
         Ok(Config {
             executor_url: format!("http://127.0.0.1:{port}"),
             custody_dir,
-            network,
+            universe,
         })
     }
 
@@ -185,7 +187,7 @@ pub fn main(config: Config) -> Result<(), Stopped> {
             .await
             .map_err(Stopped::NoCredential)?;
         let vault = DesktopVault::new(
-            system_store(config.custody_dir.clone(), config.network),
+            system_store(config.custody_dir.clone(), config.universe),
             PendingIncepts::file(config.custody_dir.clone()),
         );
         let custody = spawn(vault, config.executor(credential));
@@ -691,7 +693,7 @@ mod tests {
             args(&[
                 "--executor-port",
                 "12001",
-                "--network",
+                "--universe",
                 "staging",
                 "--custody-dir",
                 "/tmp/custody",
@@ -705,7 +707,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.executor_url, "http://127.0.0.1:12001");
         assert_eq!(config.custody_dir, PathBuf::from("/tmp/custody"));
-        assert_eq!(config.network, Network::Staging);
+        assert_eq!(config.universe, Universe::Staging);
         let shown = format!("{config:?}");
         assert!(!shown.contains("store.example") && !shown.contains("the-admin-credential"));
         // The credential never shows in a debug print of the address either.
@@ -719,7 +721,7 @@ mod tests {
     #[tokio::test]
     async fn custody_connects_with_the_custody_credential_not_the_admin_one() {
         let config = Config::parse(
-            args(&["--executor-port", "1", "--network", "production"]),
+            args(&["--executor-port", "1", "--universe", "production"]),
             env(&[("AD4M_ADMIN_CREDENTIAL", "the-admin-credential")]),
         )
         .unwrap();
@@ -795,20 +797,20 @@ mod tests {
         assert_eq!(refused, "unknown argument `--admin-credential`");
     }
 
-    /// No network, no sidecar: its folder and its names in the secret store are the network's, and
+    /// No universe, no sidecar: its folder and its names in the secret store are the universe's, and
     /// a default would put a staging app's keys beside production's.
     #[test]
-    fn the_network_is_required_and_must_be_known() {
+    fn the_universe_is_required_and_must_be_known() {
         let with = |a: &[&str]| Config::parse(args(a), env(&[]));
         assert_eq!(
             with(&["--executor-port", "1"]).unwrap_err(),
-            "--network is required"
+            "--universe is required"
         );
-        assert!(with(&["--executor-port", "1", "--network", "testnet"])
+        assert!(with(&["--executor-port", "1", "--universe", "testnet"])
             .unwrap_err()
-            .contains("unknown network"));
-        let folder = |network: &str| {
-            with(&["--executor-port", "1", "--network", network])
+            .contains("unknown universe"));
+        let folder = |universe: &str| {
+            with(&["--executor-port", "1", "--universe", universe])
                 .unwrap()
                 .custody_dir
         };

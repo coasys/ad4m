@@ -798,18 +798,18 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
-    /// The public network this executor runs on, with the URLs in use: `name`, `seedHash`,
+    /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
     /// `bootstrapStoreGateway`, `unytTrustedSigners`.
-    pub network: NetworkDescriptor,
+    pub universe: UniverseDescriptor,
 }
 
-/// The network a `runtime.info` answers for: its name, the hash of the bootstrap seed it runs
+/// The universe a `runtime.info` answers for: its name, the hash of the bootstrap seed it runs
 /// on (what clients key their persistent caches on), and the service URLs in use.
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct NetworkDescriptor {
+pub struct UniverseDescriptor {
     /// `development`, `staging`, `production` or `local`.
     pub name: String,
     /// The canonical hash of the bootstrap seed (`sha256:` of its canonical JSON).
@@ -820,14 +820,14 @@ pub struct NetworkDescriptor {
     pub holochain_relay: String,
     /// The hosting index URL (Unyt host accounts, membrane proofs).
     pub hosting_index: String,
-    /// The identity store this executor uses, when the network names one: its base URL and the
+    /// The identity store this executor uses, when the universe names one: its base URL and the
     /// store keys it trusts (`url` is `null` when a configured store names no URL).
-    pub identity_store: Option<NetworkIdentityStore>,
+    pub identity_store: Option<UniverseIdentityStore>,
     /// The link server URL neighbourhoods share links through.
     pub link_server: String,
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
-    /// The Unyt signers this network's `unytJoin` accepts.
+    /// The Unyt signers this universe's `unytJoin` accepts.
     pub unyt_trusted_signers: Vec<String>,
 }
 
@@ -836,7 +836,7 @@ pub struct NetworkDescriptor {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct NetworkIdentityStore {
+pub struct UniverseIdentityStore {
     /// The store's base URL; `null` when no store is configured.
     pub url: Option<String>,
     /// The store keys (multikeys) a signed head must carry.

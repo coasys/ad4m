@@ -310,23 +310,23 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // start it (`exit::request_shutdown`), and it exits with the reason they give.
     let shutdown_rx = exit::graceful_stop_channel();
 
-    // A data folder of another network is not run, and nothing in it is opened or swept first:
-    // it holds that network's identities and store. A seed file whose network cannot be read
+    // A data folder of another universe is not run, and nothing in it is opened or swept first:
+    // it holds that universe's identities and store. A seed file whose universe cannot be read
     // refuses the same way. With no `app_data_path`, the folder checked is the default that
     // `prepare` picks later.
-    if let Err(e) = init::check_data_folder_network(&config.data_folder()) {
+    if let Err(e) = init::check_data_folder_universe(&config.data_folder()) {
         return refused_start(
             exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
         );
     }
 
     if let Err(e) =
-        runtime_service::check_environment_for(runtime_service::selected_network(), |key| {
+        runtime_service::check_environment_for(runtime_service::selected_universe(), |key| {
             std::env::var(key).ok()
         })
     {
         // This precedes logger initialization; stderr makes a CLI refusal actionable too.
-        eprintln!("Network configuration refused: {e}");
+        eprintln!("Universe configuration refused: {e}");
         return refused_start(
             exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
         );
@@ -335,7 +335,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
     // this folder's active seed rather than a second compiled-in default.
     let seed_path = config
-        .network_bootstrap_seed
+        .bootstrap_seed
         .as_ref()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| config.data_folder().join("mainnet_seed.seed"));
@@ -660,12 +660,12 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // A turn left `running` by the process that just died is interrupted, not still going.
     ai_sessions::service::startup_sweep();
 
-    // The seed names the network's identity store, which the identity module reads below. A
+    // The seed names the universe's identity store, which the identity module reads below. A
     // folder without a seed file starts without the runtime service, as before; a seed file
     // that is there and fails to load refuses the start.
     info!("Initializing Runtime service...");
     let seed_path = config
-        .network_bootstrap_seed
+        .bootstrap_seed
         .clone()
         .expect("prepare sets the seed path");
     if std::path::Path::new(&seed_path).exists() {

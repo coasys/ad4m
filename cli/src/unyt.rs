@@ -15,27 +15,27 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-/// The hosting index of the network this CLI runs on: the `hostingIndex` of the compiled-in seed
-/// of the selected network (the build's own unless one was selected). `--index` overrides it.
+/// The hosting index of the universe this CLI runs in: the `hostingIndex` of the compiled-in seed
+/// of the selected universe (the build's own unless one was selected). `--index` overrides it.
 pub fn default_index() -> String {
     index_of_seed(rust_executor::runtime_service::embedded_seed(
-        rust_executor::runtime_service::selected_network(),
+        rust_executor::runtime_service::selected_universe(),
     ))
     .expect("the compiled-in seed names its hosting index")
 }
 
-/// The hosting index of the network the connected executor runs on (`runtime.info`'s
-/// `network.hostingIndex`), else [`default_index`] (an executor that will not say).
+/// The hosting index of the universe the connected executor runs in (`runtime.info`'s
+/// `universe.hostingIndex`), else [`default_index`] (an executor that will not say).
 pub async fn executor_index(client: &ad4m_client::Ad4mClient) -> String {
     let info = client.runtime.info().await.ok();
-    index_of_network_info(info.as_ref().map(|i| &i.network)).unwrap_or_else(default_index)
+    index_of_universe_info(info.as_ref().map(|i| &i.universe)).unwrap_or_else(default_index)
 }
 
-/// `hostingIndex` of a `runtime.info` network descriptor, without a trailing slash.
-fn index_of_network_info(
-    network: Option<&ad4m_client::types::NetworkDescriptor>,
+/// `hostingIndex` of a `runtime.info` universe descriptor, without a trailing slash.
+fn index_of_universe_info(
+    universe: Option<&ad4m_client::types::UniverseDescriptor>,
 ) -> Option<String> {
-    let index = network?.hosting_index.trim_end_matches('/');
+    let index = universe?.hosting_index.trim_end_matches('/');
     (!index.is_empty()).then(|| index.to_string())
 }
 
@@ -3004,9 +3004,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_index_is_the_selected_networks_seed_index() {
+    fn the_default_index_is_the_selected_universes_seed_index() {
         let seed = rust_executor::runtime_service::embedded_seed(
-            rust_executor::runtime_service::selected_network(),
+            rust_executor::runtime_service::selected_universe(),
         );
         let named: Value = serde_json::from_str(seed).unwrap();
         assert_eq!(
@@ -3019,8 +3019,8 @@ mod tests {
     }
 
     #[test]
-    fn every_network_seed_names_a_hosting_index_of_its_own() {
-        use ad4m_ldk::network::Network::*;
+    fn every_universe_seed_names_a_hosting_index_of_its_own() {
+        use ad4m_ldk::universe::Universe::*;
         let indexes: Vec<String> = [Development, Staging, Production]
             .into_iter()
             .map(|n| index_of_seed(rust_executor::runtime_service::embedded_seed(n)).unwrap())
@@ -3037,19 +3037,19 @@ mod tests {
     }
 
     #[test]
-    fn a_connected_executor_names_the_index_of_its_network() {
-        let mut network = ad4m_client::types::NetworkDescriptor {
+    fn a_connected_executor_names_the_index_of_its_universe() {
+        let mut universe = ad4m_client::types::UniverseDescriptor {
             name: "development".to_string(),
             seed_hash: "sha256:test".to_string(),
             hosting_index: "https://hosting-dev.coasys.app/".to_string(),
             ..Default::default()
         };
         assert_eq!(
-            index_of_network_info(Some(&network)).as_deref(),
+            index_of_universe_info(Some(&universe)).as_deref(),
             Some("https://hosting-dev.coasys.app")
         );
-        assert_eq!(index_of_network_info(None), None);
-        network.hosting_index.clear();
-        assert_eq!(index_of_network_info(Some(&network)), None);
+        assert_eq!(index_of_universe_info(None), None);
+        universe.hosting_index.clear();
+        assert_eq!(index_of_universe_info(Some(&universe)), None);
     }
 }

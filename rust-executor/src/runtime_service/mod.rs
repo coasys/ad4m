@@ -4,7 +4,7 @@ pub(crate) mod notification_access;
 pub mod runtime_service_extension;
 use std::sync::Arc;
 
-/// A network's bootstrap seed (`mainnet_seed.seed` in the data folder, written by `init`): its
+/// A universe's bootstrap seed (`mainnet_seed.seed` in the data folder, written by `init`): its
 /// system languages, the agents whose languages it installs, and its identity store.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapSeed {
@@ -22,14 +22,17 @@ pub struct BootstrapSeed {
     pub neighbourhood_language: String,
     #[serde(rename = "languageLanguageBundle")]
     pub language_language_bundle: String,
-    /// The network's identity store (`did:scid:coasys:1` key logs), used when the config names
+    /// The universe's identity store (`did:scid:coasys:1` key logs), used when the config names
     /// none (`identity::IdentitySettings::from_config`). Required in every seed.
     #[serde(rename = "identityStore")]
     pub identity_store: IdentityStoreSeed,
-    /// The network this seed belongs to. Required: a process accepts only its explicitly
-    /// selected network (or the build default), so an unnamed seed is refused. Every network's
+    /// The universe this seed belongs to. Required: a process accepts only its explicitly
+    /// selected universe (or the build default), so an unnamed seed is refused. Every universe's
     /// seed is embedded, with languages of its own; production keeps its compiled identity store.
-    pub network: Network,
+    /// The JSON key stays `network`: the copy of the seed in every existing data folder
+    /// (`mainnet_seed.seed`) names it so.
+    #[serde(rename = "network")]
+    pub universe: Universe,
     #[serde(rename = "holochainBootstrap")]
     pub holochain_bootstrap: String,
     #[serde(rename = "holochainRelay")]
@@ -44,56 +47,56 @@ pub struct BootstrapSeed {
     pub unyt_trusted_signers: Vec<String>,
 }
 
-/// Shared network names and folder suffixes. The build supplies a default; an explicit
-/// selection changes the process network before any folder or service is opened.
-use ad4m_ldk::network::Network;
+/// Shared universe names and folder suffixes. The build supplies a default; an explicit
+/// selection changes the process universe before any folder or service is opened.
+use ad4m_ldk::universe::Universe;
 
-/// The network this executor was built for.
-pub fn built_for() -> Network {
+/// The universe this executor was built for.
+pub fn built_for() -> Universe {
     // Observable reference keeps the default marker through linker garbage collection.
-    std::hint::black_box(crate::globals::DEFAULT_NETWORK_MARKER);
+    std::hint::black_box(crate::globals::DEFAULT_UNIVERSE_MARKER);
     *BUILT_FOR
 }
 
-/// All network seeds ship in every binary. Only this small marker selects the build default.
-pub fn embedded_seed(network: Network) -> &'static str {
-    match network {
-        Network::Development => include_str!("../../../seeds/development.json"),
-        Network::Staging => include_str!("../../../seeds/staging.json"),
-        Network::Production => include_str!("../../../seeds/production.json"),
-        Network::Local => include_str!("../../../seeds/local.json"),
+/// All universe seeds ship in every binary. Only this small marker selects the build default.
+pub fn embedded_seed(universe: Universe) -> &'static str {
+    match universe {
+        Universe::Development => include_str!("../../../seeds/development.json"),
+        Universe::Staging => include_str!("../../../seeds/staging.json"),
+        Universe::Production => include_str!("../../../seeds/production.json"),
+        Universe::Local => include_str!("../../../seeds/local.json"),
     }
 }
 
-static SELECTED_NETWORK: std::sync::OnceLock<Network> = std::sync::OnceLock::new();
+static SELECTED_UNIVERSE: std::sync::OnceLock<Universe> = std::sync::OnceLock::new();
 
-/// The explicitly selected network, otherwise the release's default. Never inferred from a seed.
-pub fn selected_network() -> Network {
-    SELECTED_NETWORK.get().copied().unwrap_or_else(built_for)
+/// The explicitly selected universe, otherwise the release's default. Never inferred from a seed.
+pub fn selected_universe() -> Universe {
+    SELECTED_UNIVERSE.get().copied().unwrap_or_else(built_for)
 }
 
 /// Explicit opt-in before opening data or starting services. Selection is immutable per process.
-pub fn select_network(network: Network) -> Result<(), String> {
-    if let Some(selected) = SELECTED_NETWORK.get() {
-        if *selected == network {
+pub fn select_universe(universe: Universe) -> Result<(), String> {
+    if let Some(selected) = SELECTED_UNIVERSE.get() {
+        if *selected == universe {
             return Ok(());
         }
         return Err(format!(
-            "network already selected as {selected}; cannot change to {network}"
+            "universe already selected as {selected}; cannot change to {universe}"
         ));
     }
-    SELECTED_NETWORK
-        .set(network)
-        .map_err(|_| "network selection raced".to_string())?;
-    if network != built_for() {
-        log::warn!("EXPLICIT NETWORK SELECTION: {}-default build using {}; separate data, custody and payment network apply", built_for(), network);
+    SELECTED_UNIVERSE
+        .set(universe)
+        .map_err(|_| "universe selection raced".to_string())?;
+    if universe != built_for() {
+        log::warn!("EXPLICIT UNIVERSE SELECTION: {}-default build using {}; separate data, custody and payment universe apply", built_for(), universe);
     }
     Ok(())
 }
 
-/// Refuse URL/trust environment overrides before opening network services.
+/// Refuse URL/trust environment overrides before opening universe services.
 pub fn check_environment_for(
-    network: Network,
+    universe: Universe,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(), String> {
     let mut keys = crate::unyt_join::set_env_overrides(&lookup);
@@ -106,14 +109,14 @@ pub fn check_environment_for(
             keys.push(key);
         }
     }
-    if network.accepts_overrides() && !keys.is_empty() {
+    if universe.accepts_overrides() && !keys.is_empty() {
         // Startup calls this before the logger is installed. Never print override values.
         eprintln!(
-            "WARNING: development network environment overrides: {}",
+            "WARNING: development universe environment overrides: {}",
             keys.join(", ")
         );
     }
-    crate::unyt_join::check_env_overrides(network, &keys)
+    crate::unyt_join::check_env_overrides(universe, &keys)
 }
 
 /// Loaded seed, or the selected embedded seed before the runtime is initialized.
@@ -124,19 +127,19 @@ pub fn active_seed() -> BootstrapSeed {
         .as_ref()
         .map(|service| service.seed.clone())
         .unwrap_or_else(|| {
-            serde_json::from_str(embedded_seed(selected_network())).expect("embedded seed parses")
+            serde_json::from_str(embedded_seed(selected_universe())).expect("embedded seed parses")
         })
 }
 
 /// Canonicalization v1: recursively sort JSON object keys by UTF-8 bytes, preserve array order,
 /// serialize compact JSON with serde_json string escaping and no trailing newline. Numbers are
-/// forbidden: network seeds contain only objects, arrays, strings, booleans and null. This avoids
+/// forbidden: universe seeds contain only objects, arrays, strings, booleans and null. This avoids
 /// language-dependent floating point formatting; it is deliberately not general RFC 8785.
 pub fn canonical_seed_json(text: &str) -> Result<String, String> {
     fn canonical(value: serde_json::Value) -> Result<serde_json::Value, String> {
         Ok(match value {
             serde_json::Value::Number(_) => {
-                return Err("network seed canonicalization v1 forbids numbers".into())
+                return Err("universe seed canonicalization v1 forbids numbers".into())
             }
             serde_json::Value::Object(map) => {
                 let mut entries: Vec<_> = map.into_iter().collect();
@@ -168,14 +171,14 @@ pub fn seed_hash(text: &str) -> Result<String, String> {
     ))
 }
 
-/// Public network descriptor. URL overrides are reflected by the caller when configured.
-pub fn network_info() -> crate::types::NetworkDescriptor {
+/// Public universe descriptor. URL overrides are reflected by the caller when configured.
+pub fn universe_info() -> crate::types::UniverseDescriptor {
     let (seed, hash) = {
         let lock = RUNTIME_INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
         match lock.as_ref() {
             Some(service) => (service.seed.clone(), service.seed_hash.clone()),
             None => {
-                let text = embedded_seed(selected_network());
+                let text = embedded_seed(selected_universe());
                 (
                     serde_json::from_str(text).expect("embedded seed parses"),
                     seed_hash(text).expect("embedded seed canonicalizes"),
@@ -207,30 +210,30 @@ pub fn network_info() -> crate::types::NetworkDescriptor {
         })
         .unwrap_or_else(|| seed.holochain_relay.clone());
     let embedded: BootstrapSeed =
-        serde_json::from_str(embedded_seed(selected_network())).expect("embedded seed parses");
+        serde_json::from_str(embedded_seed(selected_universe())).expect("embedded seed parses");
     let seed_store = store_for(
-        selected_network(),
+        selected_universe(),
         &seed.identity_store,
         &embedded.identity_store,
     );
     let identity_store = config
         .as_ref()
         .map(|config| crate::identity::IdentitySettings::from_config(config, Some(seed_store)))
-        .map(|settings| crate::types::NetworkIdentityStore {
+        .map(|settings| crate::types::UniverseIdentityStore {
             url: settings.store_url,
             keys: settings.store_keys,
         })
-        .unwrap_or_else(|| crate::types::NetworkIdentityStore {
+        .unwrap_or_else(|| crate::types::UniverseIdentityStore {
             url: Some(seed_store.url.clone()),
             keys: seed_store.keys.clone(),
         });
-    crate::types::NetworkDescriptor {
-        name: seed.network.to_string(),
+    crate::types::UniverseDescriptor {
+        name: seed.universe.to_string(),
         seed_hash: hash,
         holochain_bootstrap: public_url(&bootstrap),
         holochain_relay: public_url(&relay),
         hosting_index: public_url(&seed.hosting_index),
-        identity_store: Some(crate::types::NetworkIdentityStore {
+        identity_store: Some(crate::types::UniverseIdentityStore {
             url: identity_store.url.as_deref().map(public_url),
             keys: identity_store.keys,
         }),
@@ -242,7 +245,7 @@ pub fn network_info() -> crate::types::NetworkDescriptor {
 
 /// The Holochain bootstrap URL the conductor uses: the configured `hcBootstrapUrl` while
 /// `hcUseBootstrap` is on (and an override is set), else the active seed's. The conductor
-/// (`HolochainService::new`) and the public descriptor (`network_info`) both call this, so
+/// (`HolochainService::new`) and the public descriptor (`universe_info`) both call this, so
 /// `runtime.info` reports the URL actually in use.
 pub fn effective_bootstrap_url(
     use_bootstrap: bool,
@@ -279,13 +282,13 @@ pub fn public_url(url: &str) -> String {
 
 pub use crate::config::refuse_credential_url;
 
-/// Why `seed` may not run on this build: it belongs to another network. A seed file in a data
-/// folder that another network's build wrote is such a seed.
+/// Why `seed` may not run on this build: it belongs to another universe. A seed file in a data
+/// folder that another universe's build wrote is such a seed.
 pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
-    let built_for = selected_network();
-    if seed.network == built_for {
-        if seed.network == Network::Production {
-            let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(Network::Production))
+    let built_for = selected_universe();
+    if seed.universe == built_for {
+        if seed.universe == Universe::Production {
+            let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(Universe::Production))
                 .expect("embedded seed parses");
             // A seed labelled production cannot redirect the production profile: its service
             // URLs and Unyt signers are the compiled-in production seed's, exactly.
@@ -323,10 +326,10 @@ pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{source} is a {} network seed, but this executor selected {}. Refusing to mix network \
-         data. Explicitly pass --network {} to both init and run, or choose this network's \
+        "{source} is a {} universe seed, but this executor selected {}. Refusing to mix universe \
+         data. Explicitly pass --universe {} to both init and run, or choose this universe's \
          own data folder.",
-        seed.network, built_for, seed.network,
+        seed.universe, built_for, seed.universe,
     ))
 }
 
@@ -341,17 +344,17 @@ pub struct IdentityStoreSeed {
     pub keys: Vec<String>,
 }
 
-/// The store a build of `network` uses: production's is the compiled-in one, never the loaded
+/// The store a build of `universe` uses: production's is the compiled-in one, never the loaded
 /// seed's (a seed labelled production may still name another store); development and staging
 /// builds take the loaded seed's, so a test seed can name a test store.
 fn store_for<'a>(
-    network: Network,
+    universe: Universe,
     seed: &'a IdentityStoreSeed,
     embedded: &'a IdentityStoreSeed,
 ) -> &'a IdentityStoreSeed {
-    match network {
-        Network::Production => embedded,
-        Network::Staging | Network::Development | Network::Local => seed,
+    match universe {
+        Universe::Production => embedded,
+        Universe::Staging | Universe::Development | Universe::Local => seed,
     }
 }
 
@@ -365,9 +368,9 @@ use crate::{agent::did, types::SentMessage};
 lazy_static! {
     static ref RUNTIME_INSTANCE: Arc<Mutex<Option<RuntimeService>>> = Arc::new(Mutex::new(None));
     /// The build default, selected by release sealing. All three seeds remain embedded.
-    static ref BUILT_FOR: Network =
-        Network::parse(include_str!("../../../seeds/default-network.txt").trim())
-            .expect("the compiled-in default network is valid");
+    static ref BUILT_FOR: Universe =
+        Universe::parse(include_str!("../../../seeds/default-universe.txt").trim())
+            .expect("the compiled-in default universe is valid");
 
 }
 
@@ -420,9 +423,9 @@ impl RuntimeService {
     /// name another store).
     pub fn identity_store(&self) -> IdentityStoreSeed {
         store_for(
-            selected_network(),
+            selected_universe(),
             &self.seed.identity_store,
-            &serde_json::from_str::<BootstrapSeed>(embedded_seed(selected_network()))
+            &serde_json::from_str::<BootstrapSeed>(embedded_seed(selected_universe()))
                 .expect("embedded seed parses")
                 .identity_store,
         )
@@ -607,16 +610,16 @@ mod tests {
             "AD4M_HC_PROXY_URL",
             "AD4M_UNYT_TRUSTED_SIGNERS",
         ] {
-            for network in [Network::Production, Network::Staging] {
+            for universe in [Universe::Production, Universe::Staging] {
                 let result =
-                    check_environment_for(network, |k| (k == key).then(|| "override".to_string()));
+                    check_environment_for(universe, |k| (k == key).then(|| "override".to_string()));
                 assert!(result.unwrap_err().contains(key));
             }
-            assert!(check_environment_for(Network::Development, |k| (k == key)
+            assert!(check_environment_for(Universe::Development, |k| (k == key)
                 .then(|| "override".to_string()))
             .is_ok());
         }
-        assert!(check_environment_for(Network::Production, |_| None).is_ok());
+        assert!(check_environment_for(Universe::Production, |_| None).is_ok());
     }
 
     #[test]
@@ -661,9 +664,9 @@ mod tests {
     }
 
     #[test]
-    fn runtime_descriptor_reports_network_hash_and_services() {
-        let info = network_info();
-        assert_eq!(info.name, selected_network().as_str());
+    fn runtime_descriptor_reports_universe_hash_and_services() {
+        let info = universe_info();
+        assert_eq!(info.name, selected_universe().as_str());
         assert!(info.seed_hash.starts_with("sha256:"));
         for url in [
             info.holochain_bootstrap,
@@ -686,7 +689,7 @@ mod tests {
             format!("https://user{n}:SECRETPW{n}@{base}/p?token=SECRETQ{n}#SECRETF{n}")
         };
         let mut seed: BootstrapSeed =
-            serde_json::from_str(embedded_seed(selected_network())).unwrap();
+            serde_json::from_str(embedded_seed(selected_universe())).unwrap();
         seed.holochain_bootstrap = mark("boot.seed", "1");
         seed.holochain_relay = mark("relay.seed", "2");
         seed.hosting_index = mark("index.seed", "3");
@@ -710,7 +713,7 @@ mod tests {
             config.hc_use_proxy = Some(use_proxy);
             config.hc_proxy_url = Some(mark("proxy.config", "0"));
             *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = Some(config.clone());
-            let json = serde_json::to_string(&network_info()).unwrap();
+            let json = serde_json::to_string(&universe_info()).unwrap();
             for secret in ["user", "SECRET", "token", "?", "#"] {
                 assert!(!json.contains(secret), "{secret} leaked: {json}");
             }
@@ -732,7 +735,7 @@ mod tests {
         }
         // Without configured overrides the seed's store and relay are published, stripped too.
         *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = None;
-        let json = serde_json::to_string(&network_info()).unwrap();
+        let json = serde_json::to_string(&universe_info()).unwrap();
         assert!(!json.contains("SECRET") && !json.contains("user"), "{json}");
         assert!(
             json.contains("store.seed") && json.contains("relay.seed"),
@@ -784,7 +787,7 @@ mod tests {
     /// `hcUseBootstrap` off, an override that differs from the seed is not reported.
     #[test]
     fn effective_bootstrap_follows_the_flag() {
-        let seed: BootstrapSeed = serde_json::from_str(embedded_seed(selected_network())).unwrap();
+        let seed: BootstrapSeed = serde_json::from_str(embedded_seed(selected_universe())).unwrap();
         let other = "https://bootstrap.override.example";
         assert_ne!(seed.holochain_bootstrap, other);
         assert_eq!(effective_bootstrap_url(true, Some(other), &seed), other);
@@ -802,10 +805,10 @@ mod tests {
         config.hc_bootstrap_url = Some(other.into());
         config.hc_use_bootstrap = Some(false);
         *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = Some(config.clone());
-        let off = network_info().holochain_bootstrap;
+        let off = universe_info().holochain_bootstrap;
         config.hc_use_bootstrap = Some(true);
         *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = Some(config);
-        let on = network_info().holochain_bootstrap;
+        let on = universe_info().holochain_bootstrap;
         *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous;
         assert_eq!(on, other);
         assert_eq!(off, active_seed().holochain_bootstrap);
@@ -814,10 +817,10 @@ mod tests {
     #[test]
     fn every_embedded_seed_is_complete_and_distinct() {
         let mut hashes = std::collections::HashSet::new();
-        for network in Network::ALL {
-            let text = embedded_seed(network);
+        for universe in Universe::ALL {
+            let text = embedded_seed(universe);
             let seed: BootstrapSeed = serde_json::from_str(text).unwrap();
-            assert_eq!(seed.network, network);
+            assert_eq!(seed.universe, universe);
             assert!(!seed.holochain_bootstrap.is_empty());
             assert!(!seed.holochain_relay.is_empty());
             assert!(!seed.hosting_index.is_empty());
@@ -826,32 +829,32 @@ mod tests {
         }
     }
 
-    /// Every network has bootstrap languages of its own: no language address and no
-    /// language-language bundle is in two seeds, so no network's seed resolves another's.
+    /// Every universe has bootstrap languages of its own: no language address and no
+    /// language-language bundle is in two seeds, so no universe's seed resolves another's.
     #[test]
     fn no_two_embedded_seeds_share_a_language() {
-        let mut owner: std::collections::HashMap<String, Network> = Default::default();
-        for network in Network::ALL {
-            let seed: BootstrapSeed = serde_json::from_str(embedded_seed(network)).unwrap();
+        let mut owner: std::collections::HashMap<String, Universe> = Default::default();
+        for universe in Universe::ALL {
+            let seed: BootstrapSeed = serde_json::from_str(embedded_seed(universe)).unwrap();
             let mut languages = seed.known_link_languages.clone();
             languages.push(seed.agent_language.clone());
             languages.push(seed.perspective_language.clone());
             languages.push(seed.neighbourhood_language.clone());
             languages.push(seed.language_language_bundle.clone());
             for language in languages {
-                assert!(!language.is_empty(), "{network:?} has an empty language");
-                if let Some(other) = owner.insert(language, network) {
-                    panic!("{network:?} and {other:?} share a language");
+                assert!(!language.is_empty(), "{universe:?} has an empty language");
+                if let Some(other) = owner.insert(language, universe) {
+                    panic!("{universe:?} and {other:?} share a language");
                 }
             }
         }
     }
 
-    /// A built network's language-language bundle carries that network's own store gateway,
-    /// and the local network's carries no address outside this computer.
+    /// A built universe's language-language bundle carries that universe's own store gateway,
+    /// and the local universe's carries no address outside this computer.
     #[test]
-    fn each_language_language_bundle_carries_its_own_networks_gateway() {
-        let seeds: Vec<BootstrapSeed> = Network::ALL
+    fn each_language_language_bundle_carries_its_own_universes_gateway() {
+        let seeds: Vec<BootstrapSeed> = Universe::ALL
             .iter()
             .map(|n| serde_json::from_str(embedded_seed(*n)).unwrap())
             .collect();
@@ -865,29 +868,29 @@ mod tests {
         for seed in &seeds {
             let bundle = &seed.language_language_bundle;
             assert!(
-                bundle.starts_with(&format!("// ad4m-network: {}\n", seed.network.as_str()))
-                    || seed.network == Network::Local,
-                "{:?} bundle has no network banner",
-                seed.network
+                bundle.starts_with(&format!("// ad4m-universe: {}\n", seed.universe.as_str()))
+                    || seed.universe == Universe::Local,
+                "{:?} bundle has no universe banner",
+                seed.universe
             );
-            if seed.network != Network::Local {
+            if seed.universe != Universe::Local {
                 assert!(bundle.contains(host(&seed.bootstrap_store_gateway).as_str()));
             }
-            for other in seeds.iter().filter(|o| o.network != seed.network) {
+            for other in seeds.iter().filter(|o| o.universe != seed.universe) {
                 assert!(
                     !bundle.contains(host(&other.bootstrap_store_gateway).as_str()),
                     "{:?} bundle names {:?}'s gateway",
-                    seed.network,
-                    other.network
+                    seed.universe,
+                    other.universe
                 );
             }
         }
     }
 
-    /// The local network names only this computer: every service is on a loopback address.
+    /// The local universe names only this computer: every service is on a loopback address.
     #[test]
     fn the_local_seed_resolves_only_local_services() {
-        let seed: BootstrapSeed = serde_json::from_str(embedded_seed(Network::Local)).unwrap();
+        let seed: BootstrapSeed = serde_json::from_str(embedded_seed(Universe::Local)).unwrap();
         for url in [
             &seed.identity_store.url,
             &seed.holochain_bootstrap,
@@ -907,21 +910,21 @@ mod tests {
         assert!(seed.trusted_agents.is_empty());
     }
 
-    /// A seed without `network` does not parse; every network survives a round trip, and the
+    /// A seed without `universe` does not parse; every universe survives a round trip, and the
     /// committed seed is development's.
     #[test]
-    fn the_network_of_a_seed_is_required_and_round_trips() {
+    fn the_universe_of_a_seed_is_required_and_round_trips() {
         let committed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
-        assert_eq!(committed.network, Network::Development);
+        assert_eq!(committed.universe, Universe::Development);
         let mut value: serde_json::Value = serde_json::to_value(&committed).unwrap();
         assert_eq!(value["network"], "development");
-        for network in Network::ALL {
-            value["network"] = network.as_str().into();
+        for universe in Universe::ALL {
+            value["network"] = universe.as_str().into();
             let seed: BootstrapSeed = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(seed.network, network);
+            assert_eq!(seed.universe, universe);
             assert_eq!(
                 serde_json::to_value(&seed).unwrap()["network"],
-                network.as_str()
+                universe.as_str()
             );
         }
         value.as_object_mut().unwrap().remove("network");
@@ -929,15 +932,15 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_of_another_network_than_the_build_is_refused() {
+    fn a_seed_of_another_universe_than_the_build_is_refused() {
         let built_for = built_for();
         let mut seed: BootstrapSeed = serde_json::from_str(crate::globals::MAINNET_JSON).unwrap();
         assert_eq!(check_seed(&seed, "seed"), Ok(()));
-        for other in Network::ALL {
+        for other in Universe::ALL {
             if other == built_for {
                 continue;
             }
-            seed.network = other;
+            seed.universe = other;
             let err = check_seed(&seed, "seed").unwrap_err();
             assert!(
                 err.contains(other.as_str()) && err.contains(built_for.as_str()),
@@ -957,21 +960,21 @@ mod tests {
         let embedded = store("https://store.coasys.id");
         let other = store("https://elsewhere.example");
         assert_eq!(
-            *store_for(Network::Production, &other, &embedded),
+            *store_for(Universe::Production, &other, &embedded),
             embedded.clone()
         );
         assert_eq!(
-            *store_for(Network::Staging, &other, &embedded),
+            *store_for(Universe::Staging, &other, &embedded),
             other.clone()
         );
-        assert_eq!(*store_for(Network::Development, &other, &embedded), other);
-        assert_eq!(*store_for(Network::Local, &other, &embedded), other);
+        assert_eq!(*store_for(Universe::Development, &other, &embedded), other);
+        assert_eq!(*store_for(Universe::Local, &other, &embedded), other);
     }
 
-    /// The seed this build writes at `init` names its network's identity store
+    /// The seed this build writes at `init` names its universe's identity store
     /// (`https://store.ad4m.dev`) with a key the executor can match against a signed head.
     #[test]
-    fn the_embedded_seed_names_the_networks_identity_store() {
+    fn the_embedded_seed_names_the_universes_identity_store() {
         let seed: BootstrapSeed =
             serde_json::from_str(include_str!("../../../seeds/development.json")).unwrap();
         let store = &seed.identity_store;
@@ -1052,7 +1055,7 @@ mod tests {
             RuntimeService::new(path.to_str().unwrap())
         };
         let mut seed = serde_json::to_value(BootstrapSeed {
-            network: Network::Development,
+            universe: Universe::Development,
             identity_store: IdentityStoreSeed {
                 url: "https://other".into(),
                 keys: vec!["z6MkO".into()],

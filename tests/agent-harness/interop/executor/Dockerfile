@@ -2,7 +2,7 @@
 #
 # Wraps binaries that were already built on the host (target/release/ad4m-executor
 # and target/release/ad4m) with the repo's docker-entrypoint.sh, which runs the local
-# network (its seed is compiled into the executor), so the scenarios test the executor of this checkout
+# universe (its seed is compiled into the executor), so the scenarios test the executor of this checkout
 # without the root Dockerfile's full toolchain build. Built by build-image.sh,
 # which stages the build context; do not `docker build` this directory directly.
 #
@@ -11,8 +11,8 @@
 FROM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c
 
 ENV DEBIAN_FRONTEND=noninteractive
-# `init` and `run` both read it: the image is the local network's.
-ENV AD4M_NETWORK=local
+# `init` and `run` both read it: the image is the local universe's.
+ENV AD4M_UNIVERSE=local
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl jq gosu \
  && rm -rf /var/lib/apt/lists/*

@@ -180,8 +180,8 @@ async fn single_user_handshake_token_reuse_and_reauth() {
 
     // Revoking the grant closes the session socket with 1008: the session
     // flips to Unauthenticated and drops the stored token, and a fresh
-    // connect re-runs the handshake. The store keys on the network's seed.
-    let seed = admin.runtime.info().await.unwrap().network.seed_hash;
+    // connect re-runs the handshake. The store keys on the universe's seed.
+    let seed = admin.runtime.info().await.unwrap().universe.seed_hash;
     let mut watcher = session.watch_state();
     let stored = session
         .store()

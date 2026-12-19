@@ -112,7 +112,7 @@ fn model() -> Model {
         ad4m_executor_commit: Some("eed4dcb98".to_string()),
         is_initialized: true,
         is_unlocked: true,
-        network: ad4m_client::types::NetworkDescriptor {
+        universe: ad4m_client::types::UniverseDescriptor {
             name: "development".to_string(),
             seed_hash: "sha256:example".to_string(),
             ..Default::default()

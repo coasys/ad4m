@@ -25,19 +25,19 @@ this fix when imported from its standalone repo.)
 ## Every universe has its own languages
 
 A universe is one deployment's own set of bootstrap languages, defined by a hashed bootstrap seed;
-the code and configuration name it "network" (`AD4M_NETWORK`, `--network`, `networks.json`,
-`seeds/<name>.json`). A bootstrap language is built for one universe, `AD4M_NETWORK=<development|staging|production|local>`
-(else `seeds/default-network.txt`), so its hash is that universe's alone. Do not hard-code a
-service URL in a language source: write it as a token in a string, `"@ad4m-network:<field>@"`
-(a field of `networks.json`, for example `bootstrapStoreGateway` or `linkServer`), and add
-`networkBuild()` from `network-build.ts` to the language's `esbuild.ts` (`plugins: [network.plugin, ...]`,
-`banner: network.banner`). A Holochain DNA gets the universe from `hc-dna-build.sh`
-(`network_seed: ad4m-network-<network>`); the Rust agent language from
+its names in code and configuration are `AD4M_UNIVERSE`, `--universe`, `universes.json` and
+`seeds/<name>.json`. A bootstrap language is built for one universe, `AD4M_UNIVERSE=<development|staging|production|local>`
+(else `seeds/default-universe.txt`), so its hash is that universe's alone. Do not hard-code a
+service URL in a language source: write it as a token in a string, `"@ad4m-universe:<field>@"`
+(a field of `universes.json`, for example `bootstrapStoreGateway` or `linkServer`), and add
+`universeBuild()` from `universe-build.ts` to the language's `esbuild.ts` (`plugins: [universe.plugin, ...]`,
+`banner: universe.banner`). A Holochain DNA gets the universe from `hc-dna-build.sh`
+(`network_seed: ad4m-universe-<universe>`); the Rust agent language from
 `centralized-agent-language/rust-impl/inline.mjs`. A new language that goes into a seed follows
-the same rules, or two universes would share its hash. `node scripts/build-network-seeds.mjs all --check`
-fails on a seed that shares a language with another. The build refuses an unknown `AD4M_NETWORK`
+the same rules, or two universes would share its hash. `node scripts/build-universe-seeds.mjs all --check`
+fails on a seed that shares a language with another. The build refuses an unknown `AD4M_UNIVERSE`
 and a service URL that is not https (only `local` may use loopback http); `deno test --allow-read
---allow-env bootstrap-languages/network-build.test.ts` pins both.
+--allow-env bootstrap-languages/universe-build.test.ts` pins both.
 
 `local/` holds the plain-JS languages of the `local` universe: `languages.mjs` computes their
-addresses, `scripts/build-network-seeds.mjs local` writes `seeds/local.json` from them.
+addresses, `scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from them.

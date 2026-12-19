@@ -188,7 +188,7 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
 
     // `log` and `login` must not read the store: `stored_token` adopts and writes.
     // A credential a command presents is looked up under the executor's live
-    // seed, read anonymously first — the URL may serve another network now.
+    // seed, read anonymously first — the URL may serve another universe now.
     let stored = if args.admin_credential.is_some() || args.no_capability {
         None
     } else {
@@ -519,7 +519,7 @@ mod client_transport_tests {
     }
 
     /// `ad4m log` reads `ad4m.log` in the executor's default data folder (`~/.ad4m`, or the
-    /// folder of the network this build belongs to). A plaintext remote URL must not
+    /// folder of the universe this build belongs to). A plaintext remote URL must not
     /// refuse it, and the command must not dial.
     #[tokio::test]
     async fn log_reads_the_file_without_connecting() {

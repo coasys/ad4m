@@ -177,10 +177,10 @@ export class Entry<T> implements Live<T> {
     }
 
     /**
-     * The value held may be another network's (the seed `runtime.info` reported changed):
+     * The value held may be another universe's (the seed `runtime.info` reported changed):
      * it is dropped — the snapshot goes back to `unknown` with no value, so no view keeps
      * the old one — a read in flight is not kept (the version moves), and a watched entry
-     * reads again on the new network. Like {@link invalidate}, dropping is at once while
+     * reads again on the new universe. Like {@link invalidate}, dropping is at once while
      * the telling and the read wait for the caller to run `deferred`, so every value is
      * dropped before any subscriber can read one.
      */

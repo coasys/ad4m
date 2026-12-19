@@ -1,5 +1,5 @@
 // The local bootstrap languages and their addresses, read by
-// scripts/build-network-seeds.mjs (the `local` network's seed holds exactly these) and by the
+// scripts/build-universe-seeds.mjs (the `local` universe's seed holds exactly these) and by the
 // Dockerfile (the file-storage language's address).
 //
 // The address algorithm is the executor's legacy_content_hash() (ad4m-legacy-hash-v0):
@@ -58,7 +58,7 @@ export function legacyAddress(bundle) {
 /**
  * `{ addresses, bundles }` by role, read from `dir` (default: this directory). The language-language
  * bundle is the file with the other languages' store entries put in its `BOOTSTRAP` table
- * (language-language.js), so a fresh executor of the local network finds every system language
+ * (language-language.js), so a fresh executor of the local universe finds every system language
  * with no store to fill.
  */
 export function readLocalLanguages(dir = LOCAL_DIR) {
@@ -102,7 +102,7 @@ export function readLocalLanguages(dir = LOCAL_DIR) {
     return { addresses, bundles };
 }
 
-/** The language fields of the `local` network's seed, in `{ field: value }` form. */
+/** The language fields of the `local` universe's seed, in `{ field: value }` form. */
 export function localLanguageFields(dir = LOCAL_DIR) {
     const { addresses, bundles } = readLocalLanguages(dir);
     return {

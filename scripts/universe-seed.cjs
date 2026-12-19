@@ -1,56 +1,56 @@
 #!/usr/bin/env node
-// The network a build belongs to, fixed when it is built. Every ad4m and WE build is for exactly one
-// network, development, staging or production. The seeds of all three networks live in
-// seeds/<network>.json and are all compiled into every build; seeds/default-network.txt names the
-// one a build uses when `init` is not given --network, and is what a release seals. The committed
+// The universe a build belongs to, fixed when it is built. Every ad4m and WE build is for exactly one
+// universe, development, staging or production. The seeds of all three universes live in
+// seeds/<universe>.json and are all compiled into every build; seeds/default-universe.txt names the
+// one a build uses when `init` is not given --universe, and is what a release seals. The committed
 // default is development: a source build and every build nobody sealed is a development build, with
 // its own data folder and custody keys. A staging release runs
 //
-//   node scripts/network-seed.cjs staging
+//   node scripts/universe-seed.cjs staging
 //
-// before it builds anything, which writes `staging` into seeds/default-network.txt of that job's
+// before it builds anything, which writes `staging` into seeds/default-universe.txt of that job's
 // checkout. A production release (publish.yml) runs
 //
-//   node scripts/network-seed.cjs production
+//   node scripts/universe-seed.cjs production
 //
 // which also writes the production identity store into seeds/production.json. The store comes from
 // the repository variables PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS
 // (comma-separated); the command fails, and so the release, when either is unset. There is no
 // command that turns a production seed or default into a staging or development one: the executor
-// refuses a seed of the other network (rust-executor runtime_service::Network), and a production
+// refuses a seed of the other universe (rust-executor runtime_service::Universe), and a production
 // executor refuses a store set by config or environment.
 //
-// The executor and CLI compile default-network.txt in as the marker
-// `ad4m-default-network:<network>` (DEFAULT_MARKER), which `check` looks for.
+// The executor and CLI compile default-universe.txt in as the marker
+// `ad4m-default-universe:<universe>` (DEFAULT_MARKER), which `check` looks for.
 //
-//   node scripts/network-seed.cjs development|staging|production   seal the default network and
+//   node scripts/universe-seed.cjs development|staging|production   seal the default universe and
 //                                                       (production) the production seed
-//   node scripts/network-seed.cjs check <binary> <development|staging|production>
+//   node scripts/universe-seed.cjs check <binary> <development|staging|production>
 //                                                       fail unless the built executor (or any
-//                                                       file) compiles in that network's seed
+//                                                       file) compiles in that universe's seed
 
 const fs = require('node:fs')
 const path = require('node:path')
 
 const ROOT = path.join(__dirname, '..')
 const SEEDS_DIR = path.join(ROOT, 'seeds')
-const DEFAULT_FILE = path.join(SEEDS_DIR, 'default-network.txt')
-/** The text a build compiles in to name its default network; `check` looks for it. */
-const DEFAULT_MARKER = 'ad4m-default-network:'
-const NETWORKS = ['development', 'staging', 'production']
-const NETWORKS_TEXT = 'development, staging or production'
+const DEFAULT_FILE = path.join(SEEDS_DIR, 'default-universe.txt')
+/** The text a build compiles in to name its default universe; `check` looks for it. */
+const DEFAULT_MARKER = 'ad4m-default-universe:'
+const UNIVERSES = ['development', 'staging', 'production']
+const UNIVERSES_TEXT = 'development, staging or production'
 /** The staging identity store, which a production seed must never name. */
 const STAGING_STORE_URL = 'https://store.ad4m.dev'
 const STAGING_STORE_ORIGIN = new URL(STAGING_STORE_URL).origin
 const PRODUCTION_VARIABLES = 'PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS'
 
-/** The network a seed belongs to: its required `network`. */
-function networkOf(seed) {
-  const network = seed.network
-  if (!NETWORKS.includes(network)) {
-    throw new Error(`the seed's network is ${JSON.stringify(network)}: it is ${NETWORKS_TEXT}`)
+/** The universe a seed belongs to: its required `network` key (the key the seed has always had in every data folder). */
+function universeOf(seed) {
+  const universe = seed.network
+  if (!UNIVERSES.includes(universe)) {
+    throw new Error(`the seed's universe is ${JSON.stringify(universe)}: it is ${UNIVERSES_TEXT}`)
   }
-  return network
+  return universe
 }
 
 /** Whether `url` names the staging store, in any spelling of its scheme, host case or default port. */
@@ -100,57 +100,57 @@ function seedText(seed) {
   return JSON.stringify(seed, null, 2)
 }
 
-/** The network named by the text of seeds/default-network.txt. */
+/** The universe named by the text of seeds/default-universe.txt. */
 function parseDefault(text) {
-  const network = String(text).trim()
-  if (!NETWORKS.includes(network)) throw new Error(`seeds/default-network.txt names ${JSON.stringify(network)}: it is ${NETWORKS_TEXT}`)
-  return network
+  const universe = String(text).trim()
+  if (!UNIVERSES.includes(universe)) throw new Error(`seeds/default-universe.txt names ${JSON.stringify(universe)}: it is ${UNIVERSES_TEXT}`)
+  return universe
 }
 
 /**
- * The network seed of `network` sealed for it: the production seed gets the production store from the
+ * The universe seed of `universe` sealed for it: the production seed gets the production store from the
  * environment (checked against the staging seed's keys); the others are returned unchanged.
  */
-function sealNetworkSeed(seed, network, env, stagingKeys) {
-  if (seed.network !== network) throw new Error(`seeds/${network}.json names the network ${JSON.stringify(seed.network)}`)
-  if (network !== 'production') return seed
+function sealUniverseSeed(seed, universe, env, stagingKeys) {
+  if (seed.network !== universe) throw new Error(`seeds/${universe}.json names the universe ${JSON.stringify(seed.network)}`)
+  if (universe !== 'production') return seed
   const store = productionStore(env, stagingKeys)
   if (store.url !== seed.identityStore?.url) {
-    throw new Error(`the production identity store ${store.url} is not the one networks.json names (${seed.identityStore?.url})`)
+    throw new Error(`the production identity store ${store.url} is not the one universes.json names (${seed.identityStore?.url})`)
   }
   return { ...seed, identityStore: store }
 }
 
 /**
- * Fails unless `bytes` (a built executor or CLI) has `network` as its default: the marker
- * `ad4m-default-network:<network>` and no other network's marker, and that network's seed (its store
+ * Fails unless `bytes` (a built executor or CLI) has `universe` as its default: the marker
+ * `ad4m-default-universe:<universe>` and no other universe's marker, and that universe's seed (its store
  * URL and keys). Every build holds all three seeds, so the other seeds' URLs are not looked at.
  */
-function checkBuilt(bytes, seed, network) {
+function checkBuilt(bytes, seed, universe) {
   const store = seed.identityStore
   const missing = []
-  if (networkOf(seed) !== network) missing.push(`the seed is ${networkOf(seed)}, not ${network}`)
+  if (universeOf(seed) !== universe) missing.push(`the seed is ${universeOf(seed)}, not ${universe}`)
   const has = (text) => bytes.includes(Buffer.from(text))
-  const markers = NETWORKS.filter((n) => new RegExp(`${DEFAULT_MARKER}${n}(?![a-z])`).test(bytes.toString('latin1')))
-  if (!markers.includes(network)) missing.push(`the default marker ${DEFAULT_MARKER}${network}`)
-  const others = markers.filter((n) => n !== network)
+  const markers = UNIVERSES.filter((n) => new RegExp(`${DEFAULT_MARKER}${n}(?![a-z])`).test(bytes.toString('latin1')))
+  if (!markers.includes(universe)) missing.push(`the default marker ${DEFAULT_MARKER}${universe}`)
+  const others = markers.filter((n) => n !== universe)
   if (others.length > 0) missing.push(`no other default marker, but it has ${others.map((n) => DEFAULT_MARKER + n).join(', ')}`)
-  if (!has(`"network": "${network}"`)) missing.push(`the ${network} seed ("network": "${network}")`)
+  if (!has(`"network": "${universe}"`)) missing.push(`the ${universe} seed ("network": "${universe}")`)
   if (!has(store.url)) missing.push(`the identity store ${store.url}`)
-  if (network === 'production' && store.keys.length === 0) missing.push('production store keys in the seed (it is not sealed)')
+  if (universe === 'production' && store.keys.length === 0) missing.push('production store keys in the seed (it is not sealed)')
   for (const key of store.keys) if (!has(key)) missing.push(`the store key ${key}`)
-  if (network === 'production' && !isHttpsUrl(store.url)) missing.push(`an https identity store URL (${store.url} is not one)`)
-  if (missing.length > 0) throw new Error(`the build is not a ${network} build: it lacks ${missing.join('; ')}`)
+  if (universe === 'production' && !isHttpsUrl(store.url)) missing.push(`an https identity store URL (${store.url} is not one)`)
+  if (missing.length > 0) throw new Error(`the build is not a ${universe} build: it lacks ${missing.join('; ')}`)
 }
 
 module.exports = {
   SEEDS_DIR,
   DEFAULT_FILE,
   DEFAULT_MARKER,
-  NETWORKS,
+  UNIVERSES,
   STAGING_STORE_URL,
-  networkOf,
-  sealNetworkSeed,
+  universeOf,
+  sealUniverseSeed,
   parseDefault,
   seedText,
   checkBuilt,
@@ -160,27 +160,27 @@ if (require.main === module) {
   try {
     const [command, ...rest] = process.argv.slice(2)
     if (command === 'check') {
-      const [binary, network] = rest
-      if (!binary || !NETWORKS.includes(network)) throw new Error('usage: network-seed.cjs check <binary> <development|staging|production>')
-      const seed = JSON.parse(fs.readFileSync(path.join(SEEDS_DIR, `${network}.json`), 'utf8'))
-      checkBuilt(fs.readFileSync(binary), seed, network)
-      console.log(`network-seed: ${binary} is a ${network} build (store ${seed.identityStore.url})`)
-    } else if (NETWORKS.includes(command)) {
+      const [binary, universe] = rest
+      if (!binary || !UNIVERSES.includes(universe)) throw new Error('usage: universe-seed.cjs check <binary> <development|staging|production>')
+      const seed = JSON.parse(fs.readFileSync(path.join(SEEDS_DIR, `${universe}.json`), 'utf8'))
+      checkBuilt(fs.readFileSync(binary), seed, universe)
+      console.log(`universe-seed: ${binary} is a ${universe} build (store ${seed.identityStore.url})`)
+    } else if (UNIVERSES.includes(command)) {
       // Everything is computed before anything is written, so a refusal leaves the checkout as it was.
       const own = path.join(SEEDS_DIR, `${command}.json`)
       const stagingKeys = JSON.parse(fs.readFileSync(path.join(SEEDS_DIR, 'staging.json'), 'utf8')).identityStore?.keys ?? []
-      const sealed = sealNetworkSeed(JSON.parse(fs.readFileSync(own, 'utf8')), command, process.env, stagingKeys)
+      const sealed = sealUniverseSeed(JSON.parse(fs.readFileSync(own, 'utf8')), command, process.env, stagingKeys)
       if (fs.existsSync(DEFAULT_FILE) && parseDefault(fs.readFileSync(DEFAULT_FILE, 'utf8')) === 'production' && command !== 'production') {
-        throw new Error(`the default network is production already, and is not turned into ${command}`)
+        throw new Error(`the default universe is production already, and is not turned into ${command}`)
       }
       fs.writeFileSync(own, seedText(sealed))
       fs.writeFileSync(DEFAULT_FILE, command)
-      console.log(`network-seed: the default network is ${command} (seeds/default-network.txt, seeds/${command}.json)`)
+      console.log(`universe-seed: the default universe is ${command} (seeds/default-universe.txt, seeds/${command}.json)`)
     } else {
-      throw new Error('usage: network-seed.cjs <development|staging|production> | check <binary> <development|staging|production>')
+      throw new Error('usage: universe-seed.cjs <development|staging|production> | check <binary> <development|staging|production>')
     }
   } catch (error) {
-    console.error(`network-seed: ${error.message}`)
+    console.error(`universe-seed: ${error.message}`)
     process.exit(1)
   }
 }

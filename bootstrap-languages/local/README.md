@@ -9,8 +9,8 @@ standalone, Docker and test setups.
 
 These are the bootstrap languages of the `local` universe: `seeds/local.json` holds their
 addresses and the language-language bundle (`languages.mjs` computes them, and
-`node scripts/build-network-seeds.mjs local` at the repository root writes the seed; change a
-language here and rerun it). `ad4m-executor init --network local` uses that seed with no file.
+`node scripts/build-universe-seeds.mjs local` at the repository root writes the seed; change a
+language here and rerun it). `ad4m-executor init --universe local` uses that seed with no file.
 The seed names only loopback services.
 
 The language-language bundle in the seed is `language-language.js` with the other languages'
@@ -18,7 +18,7 @@ The language-language bundle in the seed is `language-language.js` with the othe
 needs no store to fill and no setting. Its own store (the KV, or `storagePath` below) answers
 first, so a language published there wins.
 
-`node ../../scripts/build-network-seeds.mjs local` writes `seeds/local.json` from these files; `all --check`
+`node ../../scripts/build-universe-seeds.mjs local` writes `seeds/local.json` from these files; `all --check`
 fails when the committed seed is out of date.
 
 `pnpm test` runs the unit tests in `tests/` on Node (22.15 or later). `tests/ad4m-host.mjs`

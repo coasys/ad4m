@@ -7,7 +7,7 @@ on:
 
 jobs:
   # The binaries and packages below compile in seeds/ as committed in this push,
-  # with seeds/default-network.txt sealed to production. A node can install only
+  # with seeds/default-universe.txt sealed to production. A node can install only
   # the languages that seed pins if they are in the bootstrap store, signed by
   # one of its trustedAgents. The bootstrap seed workflow publishes them on dev;
   # this refuses a release whose seed got ahead of the store.

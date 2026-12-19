@@ -75,9 +75,9 @@ export class SharedLive {
     }
 
     /**
-     * The connection the result came from turned out to be another network's: the result is
+     * The connection the result came from turned out to be another universe's: the result is
      * dropped and the views hear `loading`, then the subscription opens again on the new
-     * network. One no view holds is ended instead, like the grace timer would.
+     * universe. One no view holds is ended instead, like the grace timer would.
      */
     drop(): void {
         this.#barrier = undefined

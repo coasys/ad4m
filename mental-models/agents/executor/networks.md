@@ -1,9 +1,0 @@
-# Universes
-
-A **universe** (`development`, `staging`, `production`, `local`) is one deployment's own set of bootstrap languages and public services: identity store, Holochain bootstrap and relay, hosting index, link server, bootstrap-store gateway, Unyt signers, and the agents that sign its languages. A hashed bootstrap seed defines it. The code and the configuration still call a universe a "network": `networks.json` lists the universes; `scripts/build-network-seeds.mjs` compiles one seed per universe into `seeds/`, together with that universe's own bootstrap-language hashes (the same sources built per universe, so no two universes share a language). A **network** in the narrow sense is what one language defines (its DHT or link server). `local` names only loopback services and uses the plain-JS languages of `bootstrap-languages/local`. Every executor and CLI holds every seed; `seeds/default-network.txt` picks the default, `--network` / `AD4M_NETWORK` picks another, and each universe has its own data folder. `runtime.info.network` reports the selected universe and its `seedHash`; clients key caches and session tokens by that hash. Before `runtime.info` answers, the TypeScript mirror reads the remembered seed's cache (a display shortcut, not a check); a token is sent only after the live seed was read, on a separate anonymous socket (a known limit: the token goes on a second socket). `runtime.info` is open, so its URLs never carry credentials.
-
-**Why:** One build must never mix data, identities or tokens of two universes, but a developer must be able to run every universe on one machine, and one universe's seed must never resolve another universe's languages.
-
-**Parent:** [Executor](README.md)
-
-Details (fields, sealing, hash canonicalization, regeneration, current limits): [Networks and network seeds](../../../docs-src/pages/developer-guides/networks.mdx) (universes and their seeds). The file name `networks.md` keeps the code's name.

@@ -23,31 +23,31 @@ pub struct SeedProto {
     pub also_publish: Vec<LanguageInstance>,
 }
 
-/// The file a publish on `network` writes its seed to, relative to the working directory
-/// (`cli/`): that network's own seed. The `local` network has none: its languages are the
-/// plain-JS ones of `bootstrap-languages/local`, and `scripts/build-network-seeds.mjs`
+/// The file a publish on `universe` writes its seed to, relative to the working directory
+/// (`cli/`): that universe's own seed. The `local` universe has none: its languages are the
+/// plain-JS ones of `bootstrap-languages/local`, and `scripts/build-universe-seeds.mjs`
 /// writes its seed from them.
-pub fn seed_output_path(network: ad4m_ldk::network::Network) -> Result<String, String> {
-    if network == ad4m_ldk::network::Network::Local {
+pub fn seed_output_path(universe: ad4m_ldk::universe::Universe) -> Result<String, String> {
+    if universe == ad4m_ldk::universe::Universe::Local {
         return Err(
-            "the local network's seed is written by scripts/build-network-seeds.mjs from \
+            "the local universe's seed is written by scripts/build-universe-seeds.mjs from \
              bootstrap-languages/local, not by a publish"
                 .to_string(),
         );
     }
-    Ok(format!("../seeds/{}.json", network.as_str()))
+    Ok(format!("../seeds/{}.json", universe.as_str()))
 }
 
 /// The text of the seed a publish writes: the `published` languages and trusted agents, and
-/// the network of this build. The services and the identity store come from the compiled-in
-/// seed of the selected network — `seeds/` is the one source of them, never the proto.
+/// the universe of this build. The services and the identity store come from the compiled-in
+/// seed of the selected universe — `seeds/` is the one source of them, never the proto.
 pub fn seed_text(published: &BootstrapSeed) -> String {
-    // The network's services (bootstrap, relay, hosting index, link server, gateway, Unyt
-    // signers, identity store) come from the compiled-in seed of the selected network: a
-    // publish replaces the languages and agents, never where the network lives.
-    let network = rust_executor::runtime_service::selected_network();
+    // The universe's services (bootstrap, relay, hosting index, link server, gateway, Unyt
+    // signers, identity store) come from the compiled-in seed of the selected universe: a
+    // publish replaces the languages and agents, never where the universe lives.
+    let universe = rust_executor::runtime_service::selected_universe();
     let base = serde_json::from_str::<BootstrapSeed>(
-        rust_executor::runtime_service::embedded_seed(network),
+        rust_executor::runtime_service::embedded_seed(universe),
     )
     .expect("the compiled-in seed parses");
     let seed = BootstrapSeed {
@@ -58,31 +58,31 @@ pub fn seed_text(published: &BootstrapSeed) -> String {
         perspective_language: published.perspective_language.clone(),
         neighbourhood_language: published.neighbourhood_language.clone(),
         language_language_bundle: published.language_language_bundle.clone(),
-        network,
+        universe,
         ..base
     };
     serde_json::to_string_pretty(&seed).expect("a seed serialises")
 }
 
-/// The seed's `trustedAgents` for a publish signed by `publisher` on a network whose seed
-/// trusts `network_agents` (`networks.json`). Every language in the seed is signed by the
+/// The seed's `trustedAgents` for a publish signed by `publisher` on a universe whose seed
+/// trusts `universe_agents` (`universes.json`). Every language in the seed is signed by the
 /// publisher, and an executor installs only languages signed by a trusted agent, so a list
-/// without the publisher is an error. A network that names no agent yet trusts the
+/// without the publisher is an error. A universe that names no agent yet trusts the
 /// publisher.
 pub fn seed_trusted_agents(
-    network_agents: &[String],
+    universe_agents: &[String],
     publisher: &str,
 ) -> Result<Vec<String>, String> {
-    if network_agents.is_empty() {
+    if universe_agents.is_empty() {
         return Ok(vec![publisher.to_string()]);
     }
-    if !network_agents.iter().any(|did| did == publisher) {
+    if !universe_agents.iter().any(|did| did == publisher) {
         return Err(format!(
-            "the publishing agent {publisher} is not in the network's trustedAgents \
-             {network_agents:?}: executors would refuse every language it publishes"
+            "the publishing agent {publisher} is not in the universe's trustedAgents \
+             {universe_agents:?}: executors would refuse every language it publishes"
         ));
     }
-    Ok(network_agents.to_vec())
+    Ok(universe_agents.to_vec())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -127,23 +127,23 @@ pub async fn start_publishing(
     green_ln!("Unlocked agent\n");
 
     // Checked before anything is published: a published language can't be
-    // taken back. The network is the selected one (`--network`, `AD4M_NETWORK`); its seed is
+    // taken back. The universe is the selected one (`--universe`, `AD4M_UNIVERSE`); its seed is
     // where the languages go and its `trustedAgents` are who may sign them.
-    let network = rust_executor::runtime_service::selected_network();
-    let seed_output = match seed_output_path(network) {
+    let universe = rust_executor::runtime_service::selected_universe();
+    let seed_output = match seed_output_path(universe) {
         Ok(path) => path,
         Err(error) => {
             colour::red_ln!("Not publishing: {}", error);
             exit(1);
         }
     };
-    let network_agents = serde_json::from_str::<BootstrapSeed>(
-        rust_executor::runtime_service::embedded_seed(network),
+    let universe_agents = serde_json::from_str::<BootstrapSeed>(
+        rust_executor::runtime_service::embedded_seed(universe),
     )
     .expect("the compiled-in seed parses")
     .trusted_agents;
     let trusted_agents = match seed_trusted_agents(
-        &network_agents,
+        &universe_agents,
         &agent.did.expect("an unlocked agent has a DID"),
     ) {
         Ok(trusted_agents) => trusted_agents,
@@ -265,16 +265,20 @@ mod tests {
     }
 
     #[test]
-    fn every_network_publishes_into_its_own_seed_but_local() {
-        use ad4m_ldk::network::Network;
-        for network in [Network::Development, Network::Staging, Network::Production] {
+    fn every_universe_publishes_into_its_own_seed_but_local() {
+        use ad4m_ldk::universe::Universe;
+        for universe in [
+            Universe::Development,
+            Universe::Staging,
+            Universe::Production,
+        ] {
             assert_eq!(
-                seed_output_path(network).unwrap(),
-                format!("../seeds/{}.json", network.as_str())
+                seed_output_path(universe).unwrap(),
+                format!("../seeds/{}.json", universe.as_str())
             );
         }
-        let error = seed_output_path(Network::Local).unwrap_err();
-        assert!(error.contains("build-network-seeds"), "{error}");
+        let error = seed_output_path(Universe::Local).unwrap_err();
+        assert!(error.contains("build-universe-seeds"), "{error}");
     }
 
     #[test]
@@ -299,9 +303,9 @@ mod tests {
     }
 
     /// The repo's seed proto names languages only: the agents that sign them and the seed they
-    /// land in come from the network a publish runs on, never from the proto.
+    /// land in come from the universe a publish runs on, never from the proto.
     #[test]
-    fn the_repo_seed_proto_names_no_network_values() {
+    fn the_repo_seed_proto_names_no_universe_values() {
         let value: serde_json::Value =
             serde_json::from_str(include_str!("../seed_proto.json")).unwrap();
         for field in ["trustedAgents", "seedOutputs"] {
@@ -310,19 +314,20 @@ mod tests {
         assert!(!repo_proto().link_languages.is_empty());
     }
 
-    /// Publishing preserves language material and the network, but adds the selected
-    /// network's services and identity store — the proto names none.
+    /// Publishing preserves language material and the universe, but adds the selected
+    /// universe's services and identity store — the proto names none.
     #[test]
-    fn a_publish_preserves_languages_and_selected_network_services() {
-        let published: BootstrapSeed = serde_json::from_str(
-            rust_executor::runtime_service::embedded_seed(ad4m_ldk::network::Network::Development),
-        )
-        .unwrap();
+    fn a_publish_preserves_languages_and_selected_universe_services() {
+        let published: BootstrapSeed =
+            serde_json::from_str(rust_executor::runtime_service::embedded_seed(
+                ad4m_ldk::universe::Universe::Development,
+            ))
+            .unwrap();
         let written: BootstrapSeed = serde_json::from_str(&seed_text(&published)).unwrap();
-        let network = rust_executor::runtime_service::selected_network();
+        let universe = rust_executor::runtime_service::selected_universe();
         let profile: BootstrapSeed =
-            serde_json::from_str(rust_executor::runtime_service::embedded_seed(network)).unwrap();
-        assert_eq!(written.network, network);
+            serde_json::from_str(rust_executor::runtime_service::embedded_seed(universe)).unwrap();
+        assert_eq!(written.universe, universe);
         assert_eq!(written.identity_store, profile.identity_store);
         assert_eq!(written.trusted_agents, published.trusted_agents);
         assert_eq!(written.known_link_languages, published.known_link_languages);

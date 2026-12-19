@@ -1,12 +1,12 @@
 {
-  "$comment": "The public inputs of each AD4M universe (one deployment's own set of bootstrap languages; the code calls it a network, hence the key networks): its services (URLs), its public keys and the agents that sign its languages. scripts/build-network-seeds.mjs writes seeds/<network>.json from this file and from the universe's own languages (each universe has its own: bootstrap-languages are built once per universe with these URLs, see bootstrap-languages/network-build.ts). Only public URLs and public keys belong here, never a secret. A value that starts with TODO is not decided yet; see todo.",
+  "$comment": "The public inputs of each AD4M universe (one deployment's own set of bootstrap languages): its services (URLs), its public keys and the agents that sign its languages. scripts/build-universe-seeds.mjs writes seeds/<universe>.json from this file and from the universe's own languages (each universe has its own: bootstrap-languages are built once per universe with these URLs, see bootstrap-languages/universe-build.ts). Only public URLs and public keys belong here, never a secret. A value that starts with TODO is not decided yet; see todo.",
   "todo": [
     "development.identityStore.keys: the store-dev.coasys.app key was made on the dev host under Nico's dev-only exception; Josh may ask for a human-made key, which would replace it.",
     "production.identityStore: store.coasys.app or store.coasys.id is undecided; store.coasys.id is what #2206 uses. Its keys come from the repository variable PRODUCTION_IDENTITY_STORE_KEYS when a production build is sealed.",
     "staging: the -staging.coasys.app services of the design are not live yet, so staging keeps today's live services.",
     "staging.trustedAgents, production.trustedAgents: still the development publisher; replace each with the DID of the agent whose key is in that universe's bootstrap-publish environment before its first publish."
   ],
-  "networks": {
+  "universes": {
     "development": {
       "trustedAgents": [
         "did:key:z6MkgtBC3UaxNLt5SFJmxHtzFUUeJLCxLiP8DTqJgwF9uCkv",
