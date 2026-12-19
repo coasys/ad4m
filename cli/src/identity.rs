@@ -65,11 +65,11 @@ pub fn record_operator(db: &Path, did: &str) -> Result<()> {
 /// guard — so no `run` can come up on a half-initialized folder.
 /// Without `--reset`, on a data folder `init` made before (it holds the seed),
 /// `--operator` records (or refuses) the operator
-/// first, and without `--network-bootstrap-seed` it stops there: the folder keeps its seed
+/// first, and without `--bootstrap-seed` it stops there: the folder keeps its seed
 /// and everything else, and a refused operator changes nothing. A folder with the database but
 /// no seed has the operator checked (or recorded) before `init` writes the seed. On a new folder
-/// `init` makes it, then the operator is recorded. A folder whose seed is another network's is
-/// refused before the operator is checked or recorded, and so is a supplied seed of another network.
+/// `init` makes it, then the operator is recorded. A folder whose seed is another universe's is
+/// refused before the operator is checked or recorded, and so is a supplied seed of another universe.
 pub fn init_with_operator(
     data_path: Option<String>,
     seed: Option<String>,
@@ -99,7 +99,7 @@ pub fn init_with_operator(
                     .with_context(|| format!("cannot read the bootstrap seed {path}"))
             })
             .transpose()?;
-        // A seed `init` would refuse (another network's, or unparsable) is refused before the
+        // A seed `init` would refuse (another universe's, or unparsable) is refused before the
         // wipe: the folder is not deleted for an `init` that then cannot run.
         if let Some(seed_data) = &seed_data {
             rust_executor::init::check_seed_text(seed_data).map_err(|e| anyhow!("{e}"))?;
@@ -168,10 +168,10 @@ pub fn init_with_operator(
     // writes the seed, so a refused operator changes nothing there either.
     let check_first = existing || db.exists();
     if let (Some(operator), true) = (operator, check_first) {
-        // Another network's folder or seed is refused before the database is opened or recorded
+        // Another universe's folder or seed is refused before the database is opened or recorded
         // into: `init` would refuse the seed only after the operator is recorded.
         if let Some(folder) = db.parent() {
-            rust_executor::init::check_network(folder, seed.as_deref())
+            rust_executor::init::check_universe(folder, seed.as_deref())
                 .map_err(|e| anyhow!("{e}"))?;
         }
         record_operator(&db, operator)?;
@@ -874,43 +874,33 @@ mod tests {
         );
     }
 
-    /// A seed file of the network named `network`.
-    fn seed_of(network: &str) -> String {
-        let mut seed = serde_json::to_value(rust_executor::runtime_service::BootstrapSeed {
-            trusted_agents: vec![],
-            known_link_languages: vec![],
-            direct_message_language: String::new(),
-            agent_language: String::new(),
-            perspective_language: String::new(),
-            neighbourhood_language: String::new(),
-            language_language_bundle: String::new(),
-            identity_store: None,
-            network: Default::default(),
-        })
-        .unwrap();
-        seed["network"] = network.into();
-        seed.to_string()
+    /// A seed file of the universe named `universe`: that universe's own embedded
+    /// seed, so a refused one fails on its universe, not on dev-build fields a
+    /// production build never had.
+    fn seed_of(universe: &str) -> String {
+        let parsed: ad4m_ldk::universe::Universe = universe.parse().unwrap();
+        rust_executor::runtime_service::embedded_seed(parsed).to_string()
     }
 
-    fn own_network() -> &'static str {
-        rust_executor::runtime_service::built_for().as_str()
+    fn own_universe() -> &'static str {
+        rust_executor::runtime_service::selected_universe().as_str()
     }
 
-    fn other_network() -> &'static str {
-        match own_network() {
+    fn other_universe() -> &'static str {
+        match own_universe() {
             "staging" => "production",
             _ => "staging",
         }
     }
 
-    /// `--operator` on a folder of another network is refused with its database untouched, on
+    /// `--operator` on a folder of another universe is refused with its database untouched, on
     /// the branch that runs no `init` and the one that does.
     #[test]
-    fn init_with_an_operator_refuses_a_folder_of_another_network() {
+    fn init_with_an_operator_refuses_a_folder_of_another_universe() {
         let dir = std::env::temp_dir().join(format!("ad4m-cli-foreign-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(other_network())).unwrap();
+        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(other_universe())).unwrap();
         let path = Some(dir.to_str().unwrap().to_string());
         let init = |_: Option<String>, _: Option<String>| panic!("init must not run");
 
@@ -942,7 +932,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ad4m-cli-init-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(own_network())).unwrap();
+        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(own_universe())).unwrap();
         let path = Some(dir.to_str().unwrap().to_string());
         let ran = std::cell::Cell::new(0);
         let init = |_: Option<String>, _: Option<String>| {
@@ -951,13 +941,13 @@ mod tests {
         };
 
         let supplied = dir.join("supplied.json");
-        std::fs::write(&supplied, seed_of(own_network())).unwrap();
+        std::fs::write(&supplied, seed_of(own_universe())).unwrap();
         let supplied = Some(supplied.to_str().unwrap().to_string());
         let foreign = dir.join("foreign.json");
-        std::fs::write(&foreign, seed_of(other_network())).unwrap();
+        std::fs::write(&foreign, seed_of(other_universe())).unwrap();
         let foreign = Some(foreign.to_str().unwrap().to_string());
 
-        // A supplied seed of another network is refused before the operator is recorded, so the
+        // A supplied seed of another universe is refused before the operator is recorded, so the
         // operator can still be recorded afterwards.
         let session = dir.with_file_name("session.json");
         let ok = |_: &rust_executor::exit::DataFolderLock, _: &Path| Ok(());
@@ -1007,7 +997,7 @@ mod tests {
             &session,
             |_, _| {
                 std::fs::create_dir_all(&fresh)?;
-                std::fs::write(fresh.join("mainnet_seed.seed"), seed_of(own_network()))?;
+                std::fs::write(fresh.join("mainnet_seed.seed"), seed_of(own_universe()))?;
                 Ok(())
             },
             ok,
@@ -1017,7 +1007,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--reset` with a replacement seed of another network, or one that does not parse, is
+    /// `--reset` with a replacement seed of another universe, or one that does not parse, is
     /// refused before the wipe: the files are as they were, and neither `on_reset` nor `init` ran.
     #[test]
     fn reset_with_a_refused_seed_leaves_the_folder_unchanged() {
@@ -1031,7 +1021,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(own_network())).unwrap();
+        std::fs::write(dir.join("mainnet_seed.seed"), seed_of(own_universe())).unwrap();
         std::fs::write(dir.join("agent.json"), "agent").unwrap();
         // A primary marker, so the folder passes the executor-state check and only the seed
         // check refuses the reset.
@@ -1041,7 +1031,7 @@ mod tests {
         let init = |_: Option<String>, _: Option<String>| panic!("init must not run");
         let on_reset = |_: &rust_executor::exit::DataFolderLock, _: &Path| panic!("no reset");
         for (name, text, why) in [
-            ("foreign.json", seed_of(other_network()), "network seed"),
+            ("foreign.json", seed_of(other_universe()), "universe seed"),
             ("garbage.json", "not json".to_string(), "does not parse"),
         ] {
             let supplied = outside.join(name);
@@ -1065,7 +1055,7 @@ mod tests {
             );
             assert_eq!(
                 std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
-                seed_of(own_network())
+                seed_of(own_universe())
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1083,7 +1073,7 @@ mod tests {
         record_operator(&database_path(path.as_deref()), A).unwrap();
         let seed = dir.join("mainnet_seed.seed");
         let init = |_: Option<String>, _: Option<String>| {
-            std::fs::write(&seed, seed_of(own_network()))?;
+            std::fs::write(&seed, seed_of(own_universe()))?;
             Ok(())
         };
 
@@ -1229,7 +1219,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `--network-bootstrap-seed` inside the data folder is read before the
+    /// A `--bootstrap-seed` inside the data folder is read before the
     /// wipe and staged at `mainnet_seed.seed` after it, so `init` consumes the
     /// captured bytes: the wiped-away path is not re-read.
     #[test]
@@ -1238,16 +1228,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir.join("my-seed.json"), seed_of(own_network())).unwrap();
+        std::fs::write(dir.join("my-seed.json"), seed_of(own_universe())).unwrap();
         let seed_path = dir.join("my-seed.json").to_str().unwrap().to_string();
         let path = Some(dir.to_str().unwrap().to_string());
         let holder = dir.clone();
         let init = move |_: Option<String>, seed: Option<String>| {
             assert_eq!(
                 std::fs::read_to_string(seed.unwrap()).unwrap(),
-                seed_of(own_network())
+                seed_of(own_universe())
             );
-            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_network()))?;
+            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_universe()))?;
             Ok(())
         };
         init_with_operator(
@@ -1262,7 +1252,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
-            seed_of(own_network())
+            seed_of(own_universe())
         );
         assert!(
             !dir.join("my-seed.json").exists(),
@@ -1271,7 +1261,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `--network-bootstrap-seed` inside the data folder that is a symlink to
+    /// A `--bootstrap-seed` inside the data folder that is a symlink to
     /// a file outside it: the bytes are captured before the wipe removes the
     /// alias, so `init` still gets them — and the outside target survives.
     #[cfg(unix)]
@@ -1285,7 +1275,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(outside.join("seed.json"), seed_of(own_network())).unwrap();
+        std::fs::write(outside.join("seed.json"), seed_of(own_universe())).unwrap();
         std::os::unix::fs::symlink(outside.join("seed.json"), dir.join("alias.seed")).unwrap();
         let alias = dir.join("alias.seed").to_str().unwrap().to_string();
         let holder = dir.clone();
@@ -1294,9 +1284,9 @@ mod tests {
             // path did not survive the wipe.
             assert_eq!(
                 std::fs::read_to_string(seed.unwrap()).unwrap(),
-                seed_of(own_network())
+                seed_of(own_universe())
             );
-            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_network()))?;
+            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_universe()))?;
             Ok(())
         };
         init_with_operator(
@@ -1311,7 +1301,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
-            seed_of(own_network())
+            seed_of(own_universe())
         );
         assert!(
             !dir.join("alias.seed").exists(),
@@ -1319,7 +1309,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(outside.join("seed.json")).unwrap(),
-            seed_of(own_network()),
+            seed_of(own_universe()),
             "the outside target survives"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1337,7 +1327,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("child")).unwrap();
         std::fs::write(dir.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir.join("seed.json"), seed_of(own_network())).unwrap();
+        std::fs::write(dir.join("seed.json"), seed_of(own_universe())).unwrap();
         let spelling = dir.join("child").join("..").to_str().unwrap().to_string();
         let canonical = dir.canonicalize().unwrap();
         let seed_path = dir.join("seed.json").to_str().unwrap().to_string();
@@ -1348,9 +1338,9 @@ mod tests {
             assert_eq!(data_path.as_deref(), holder.to_str());
             assert_eq!(
                 std::fs::read_to_string(seed.unwrap()).unwrap(),
-                seed_of(own_network())
+                seed_of(own_universe())
             );
-            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_network()))?;
+            std::fs::write(holder.join("mainnet_seed.seed"), seed_of(own_universe()))?;
             Ok(())
         };
         init_with_operator(
@@ -1370,7 +1360,7 @@ mod tests {
         assert!(!dir.join("child").exists(), "the wiped child stays gone");
         assert_eq!(
             std::fs::read_to_string(dir.join("mainnet_seed.seed")).unwrap(),
-            seed_of(own_network())
+            seed_of(own_universe())
         );
         // The operator was recorded on the canonical database.
         let refused = record_operator(&database_path(canonical.to_str()), B)
@@ -1385,7 +1375,7 @@ mod tests {
 
     /// Inputs the wipe would destroy or that cannot be used are refused before
     /// it runs: an `--operator` that is no identity and an unreadable
-    /// `--network-bootstrap-seed` leave the old state untouched — and the login
+    /// `--bootstrap-seed` leave the old state untouched — and the login
     /// state stays.
     #[test]
     fn init_with_reset_refuses_bad_inputs_before_wiping() {
@@ -1489,7 +1479,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::write(dir2.join("ad4m_db.sqlite"), "db").unwrap();
-        std::fs::write(dir2.join("seed.json"), seed_of(own_network())).unwrap();
+        std::fs::write(dir2.join("seed.json"), seed_of(own_universe())).unwrap();
         let cleaned = std::cell::Cell::new(0);
         let err = init_with_operator(
             Some(dir2.to_str().unwrap().to_string()),

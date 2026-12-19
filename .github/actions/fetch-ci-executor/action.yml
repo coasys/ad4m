@@ -17,7 +17,7 @@ runs:
         EXECUTOR_SHA: ${{ inputs.sha }}
       run: |
         if python3 scripts/fetch-ci-executor.py "$EXECUTOR_SHA" target/release/ad4m-executor &&
-           node scripts/network-seed.cjs check target/release/ad4m-executor development; then
+           node scripts/universe-seed.cjs check target/release/ad4m-executor development; then
           echo 'reused=true' >> "$GITHUB_OUTPUT"
         else
           rm -f target/release/ad4m-executor

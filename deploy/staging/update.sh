@@ -204,7 +204,7 @@ prune_snapshots() {
   rm -f "$STATE/snapshots.list"
 }
 
-# `init` writes the network seed of this build and clears state the build
+# `init` writes the universe seed of this build and clears state the build
 # can no longer read, as the launcher does on every start.
 init_data() { "$STATE/current/ad4m-executor" init --data-path "$DATA"; }
 
@@ -437,9 +437,9 @@ if ! timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
   # The committed seed is a development seed: seal it as staging, or the executor refuses the
   # staging data folder. The forced checkout above restores both seed files on the next build.
-  node scripts/network-seed.cjs staging
+  node scripts/universe-seed.cjs staging
   (cd cli && cargo build --release)
-  node scripts/network-seed.cjs check target/release/ad4m-executor staging
+  node scripts/universe-seed.cjs check target/release/ad4m-executor staging
 ' build "$SRC" "$sha" >"$build_log" 2>&1; then
   set_status last_failed_sha "$sha"
   fail "build failed for $sha (logs/build-$sha.log in the state directory)"

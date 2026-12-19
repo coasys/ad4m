@@ -5,7 +5,7 @@ use std::fs;
 use std::process::exit;
 
 /// The seed type the executor reads, so a written seed always parses there.
-pub use rust_executor::runtime_service::{BootstrapSeed, IdentityStoreSeed};
+pub use rust_executor::runtime_service::BootstrapSeed;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SeedProto {
@@ -19,69 +19,73 @@ pub struct SeedProto {
     pub neighbourhood_language: LanguageInstance,
     #[serde(rename = "perspectiveLanguage")]
     pub perspective_language: LanguageInstance,
+    #[serde(rename = "fileStorageLanguage")]
+    pub file_storage_language: LanguageInstance,
     #[serde(rename = "alsoPublish")]
     pub also_publish: Vec<LanguageInstance>,
-    /// The seed's `trustedAgents`. The publishing agent must be one of them.
-    /// Without the field the seed trusts only the publishing agent.
-    #[serde(rename = "trustedAgents", default)]
-    pub trusted_agents: Vec<String>,
-    /// The files the seed is written to, relative to the working directory.
-    #[serde(rename = "seedOutputs", default = "default_seed_outputs")]
-    pub seed_outputs: Vec<String>,
-    /// The seed's `identityStore`: the network's identity store, copied into the seed as
-    /// given. Absent: the network has no store.
-    #[serde(
-        rename = "identityStore",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub identity_store: Option<IdentityStoreSeed>,
 }
 
-fn default_seed_outputs() -> Vec<String> {
-    vec!["mainnet_seed.json".to_string()]
-}
-
-/// A publish has to write the seed somewhere: the languages it publishes can't
-/// be taken back, so a proto with an empty `seedOutputs` is an error.
-pub fn check_seed_outputs(outputs: &[String]) -> Result<(), String> {
-    if outputs.is_empty() {
+/// The file a publish on `universe` writes its seed to, relative to the working directory
+/// (`cli/`): that universe's own seed. The `local` universe has none: its languages are the
+/// plain-JS ones of `bootstrap-languages/local`, and `scripts/build-universe-seeds.mjs`
+/// writes its seed from them.
+pub fn seed_output_path(universe: ad4m_ldk::universe::Universe) -> Result<String, String> {
+    if universe == ad4m_ldk::universe::Universe::Local {
         return Err(
-            "the seed proto's seedOutputs is empty: the published languages would be in no seed"
+            "the local universe's seed is written by scripts/build-universe-seeds.mjs from \
+             bootstrap-languages/local, not by a publish"
                 .to_string(),
         );
     }
-    Ok(())
+    Ok(format!("../seeds/{}.json", universe.as_str()))
 }
 
-/// The text of the seed a publish writes: the `published` languages and trusted agents, with
-/// the proto's `identityStore` and the network of this build (a seed with no `network` reads as
-/// staging, so a development build's publish would otherwise turn the committed seed into
-/// staging's).
-pub fn seed_text(proto: &SeedProto, published: &BootstrapSeed) -> String {
+/// The text of the seed a publish writes: the `published` languages and trusted agents, and
+/// the universe of this build. The services and the identity store come from the compiled-in
+/// seed of the selected universe — `seeds/` is the one source of them, never the proto.
+pub fn seed_text(published: &BootstrapSeed) -> String {
+    // The universe's services (bootstrap, relay, hosting index, link server, gateway, Unyt
+    // signers, identity store) come from the compiled-in seed of the selected universe: a
+    // publish replaces the languages and agents, never where the universe lives.
+    let universe = rust_executor::runtime_service::selected_universe();
+    let base = serde_json::from_str::<BootstrapSeed>(
+        rust_executor::runtime_service::embedded_seed(universe),
+    )
+    .expect("the compiled-in seed parses");
     let seed = BootstrapSeed {
-        identity_store: proto.identity_store.clone(),
-        network: rust_executor::runtime_service::built_for(),
-        ..published.clone()
+        trusted_agents: published.trusted_agents.clone(),
+        known_link_languages: published.known_link_languages.clone(),
+        direct_message_language: published.direct_message_language.clone(),
+        agent_language: published.agent_language.clone(),
+        perspective_language: published.perspective_language.clone(),
+        neighbourhood_language: published.neighbourhood_language.clone(),
+        file_storage_language: published.file_storage_language.clone(),
+        language_language_bundle: published.language_language_bundle.clone(),
+        universe,
+        ..base
     };
     serde_json::to_string_pretty(&seed).expect("a seed serialises")
 }
 
-/// The seed's `trustedAgents` for a publish signed by `publisher`. Every
-/// language in the seed is signed by the publisher, and a node installs only
-/// languages signed by a trusted agent, so a list without the publisher is an
-/// error.
-pub fn seed_trusted_agents(proto: &[String], publisher: &str) -> Result<Vec<String>, String> {
-    if proto.is_empty() {
+/// The seed's `trustedAgents` for a publish signed by `publisher` on a universe whose seed
+/// trusts `universe_agents` (`universes.json`). Every language in the seed is signed by the
+/// publisher, and an executor installs only languages signed by a trusted agent, so a list
+/// without the publisher is an error. A universe that names no agent yet trusts the
+/// publisher.
+pub fn seed_trusted_agents(
+    universe_agents: &[String],
+    publisher: &str,
+) -> Result<Vec<String>, String> {
+    if universe_agents.is_empty() {
         return Ok(vec![publisher.to_string()]);
     }
-    if !proto.iter().any(|did| did == publisher) {
+    if !universe_agents.iter().any(|did| did == publisher) {
         return Err(format!(
-            "the publishing agent {publisher} is not in the seed proto's trustedAgents {proto:?}: \
-             nodes would refuse every language it publishes"
+            "the publishing agent {publisher} is not in the universe's trustedAgents \
+             {universe_agents:?}: executors would refuse every language it publishes"
         ));
     }
-    Ok(proto.to_vec())
+    Ok(universe_agents.to_vec())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -126,13 +130,23 @@ pub async fn start_publishing(
     green_ln!("Unlocked agent\n");
 
     // Checked before anything is published: a published language can't be
-    // taken back.
-    if let Err(error) = check_seed_outputs(&seed_proto.seed_outputs) {
-        colour::red_ln!("Not publishing: {}", error);
-        exit(1);
-    }
+    // taken back. The universe is the selected one (`--universe`, `AD4M_UNIVERSE`); its seed is
+    // where the languages go and its `trustedAgents` are who may sign them.
+    let universe = rust_executor::runtime_service::selected_universe();
+    let seed_output = match seed_output_path(universe) {
+        Ok(path) => path,
+        Err(error) => {
+            colour::red_ln!("Not publishing: {}", error);
+            exit(1);
+        }
+    };
+    let universe_agents = serde_json::from_str::<BootstrapSeed>(
+        rust_executor::runtime_service::embedded_seed(universe),
+    )
+    .expect("the compiled-in seed parses")
+    .trusted_agents;
     let trusted_agents = match seed_trusted_agents(
-        &seed_proto.trusted_agents,
+        &universe_agents,
         &agent.did.expect("an unlocked agent has a DID"),
     ) {
         Ok(trusted_agents) => trusted_agents,
@@ -146,6 +160,7 @@ pub async fn start_publishing(
         seed_proto.agent_language.clone(),
         seed_proto.perspective_language.clone(),
         seed_proto.neighbourhood_language.clone(),
+        seed_proto.file_storage_language.clone(),
     ];
 
     let mut bootstrap_seed = BootstrapSeed {
@@ -156,8 +171,8 @@ pub async fn start_publishing(
         agent_language: String::from(""),
         perspective_language: String::from(""),
         neighbourhood_language: String::from(""),
-        identity_store: None,
-        network: Default::default(),
+        file_storage_language: String::from(""),
+        ..Default::default()
     };
 
     //Publish the core bootstrap languages
@@ -183,6 +198,9 @@ pub async fn start_publishing(
                 .clone_from(&publish_result.address),
             2 => bootstrap_seed
                 .neighbourhood_language
+                .clone_from(&publish_result.address),
+            3 => bootstrap_seed
+                .file_storage_language
                 .clone_from(&publish_result.address),
             _ => (),
         }
@@ -237,11 +255,9 @@ pub async fn start_publishing(
     }
 
     //Save the bootstrap seed
-    let bootstrap_seed_json = seed_text(&seed_proto, &bootstrap_seed);
-    for output in &seed_proto.seed_outputs {
-        fs::write(output, &bootstrap_seed_json).unwrap();
-        green_ln!("Bootstrap seed saved to {}", output);
-    }
+    let bootstrap_seed_json = seed_text(&bootstrap_seed);
+    fs::write(&seed_output, &bootstrap_seed_json).unwrap();
+    green_ln!("Bootstrap seed saved to {}", seed_output);
     green_ln!("\n\nBootstrap seed generated. Finishing...");
     exit(0);
 }
@@ -257,9 +273,20 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_seed_outputs_list_is_refused() {
-        assert!(check_seed_outputs(&[]).is_err());
-        assert!(check_seed_outputs(&["mainnet_seed.json".to_string()]).is_ok());
+    fn every_universe_publishes_into_its_own_seed_but_local() {
+        use ad4m_ldk::universe::Universe;
+        for universe in [
+            Universe::Development,
+            Universe::Staging,
+            Universe::Production,
+        ] {
+            assert_eq!(
+                seed_output_path(universe).unwrap(),
+                format!("../seeds/{}.json", universe.as_str())
+            );
+        }
+        let error = seed_output_path(Universe::Local).unwrap_err();
+        assert!(error.contains("build-universe-seeds"), "{error}");
     }
 
     #[test]
@@ -283,53 +310,63 @@ mod tests {
         assert!(error.contains(PUBLISHER), "{error}");
     }
 
-    /// The repo's seed proto writes both seed copies with the trusted agents
-    /// and the identity store of the committed seed, so a publish keeps them.
-    /// `globals.rs` compiles the `rust-executor/src` copy into the binary.
+    /// The repo's seed proto names languages only: the agents that sign them and the seed they
+    /// land in come from the universe a publish runs on, never from the proto.
     #[test]
-    fn the_repo_seed_proto_matches_the_committed_seed() {
+    fn the_repo_seed_proto_names_no_universe_values() {
+        let value: serde_json::Value =
+            serde_json::from_str(include_str!("../seed_proto.json")).unwrap();
+        for field in ["trustedAgents", "seedOutputs"] {
+            assert!(value.get(field).is_none(), "the proto has {field}");
+        }
+        assert!(!repo_proto().link_languages.is_empty());
+    }
+
+    /// The seed's file storage language is the centralized one, and it is published once, as a
+    /// system language: the proto's `alsoPublish` does not list it again.
+    #[test]
+    fn the_repo_seed_proto_names_the_centralized_file_storage_as_a_system_language() {
         let proto = repo_proto();
-        let seed: BootstrapSeed =
-            serde_json::from_str(include_str!("../../rust-executor/src/mainnet_seed.json"))
-                .unwrap();
-        assert_eq!(proto.trusted_agents, seed.trusted_agents);
-        assert_eq!(proto.identity_store, seed.identity_store);
-        assert_eq!(
-            proto.identity_store,
-            Some(IdentityStoreSeed {
-                url: "https://store.ad4m.dev".into(),
-                keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],
-            })
-        );
-        assert_eq!(
-            proto.seed_outputs,
-            vec![
-                "mainnet_seed.json",
-                "../rust-executor/src/mainnet_seed.json"
-            ]
-        );
+        assert!(proto
+            .file_storage_language
+            .resource
+            .ends_with("/centralized-file-storage/build/bundle.js"));
+        assert_eq!(proto.file_storage_language.meta.name, "fileStorageLanguage");
+        assert!(proto.also_publish.iter().all(|language| language.resource
+            != proto.file_storage_language.resource
+            && language.meta.name != "fileStorageLanguage"));
     }
 
-    /// The committed seed is exactly what a publish of its languages writes from the proto
-    /// ([`seed_text`]), `identityStore` included; a seed whose languages came from an earlier
-    /// publish gets the proto's `identityStore` in place of its own.
+    /// Publishing preserves language material and the universe, but adds the selected
+    /// universe's services and identity store — the proto names none.
     #[test]
-    fn the_committed_seed_is_what_the_proto_writes() {
-        let committed = include_str!("../../rust-executor/src/mainnet_seed.json");
-        // `start_publishing` builds its seed with the default network (staging) and no store.
-        let published = BootstrapSeed {
-            identity_store: None,
-            network: Default::default(),
-            ..serde_json::from_str::<BootstrapSeed>(committed).unwrap()
-        };
-        assert_eq!(seed_text(&repo_proto(), &published), committed);
-    }
-
-    #[test]
-    fn both_seed_copies_are_the_same() {
+    fn a_publish_preserves_languages_and_selected_universe_services() {
+        let published: BootstrapSeed =
+            serde_json::from_str(rust_executor::runtime_service::embedded_seed(
+                ad4m_ldk::universe::Universe::Development,
+            ))
+            .unwrap();
+        let written: BootstrapSeed = serde_json::from_str(&seed_text(&published)).unwrap();
+        let universe = rust_executor::runtime_service::selected_universe();
+        let profile: BootstrapSeed =
+            serde_json::from_str(rust_executor::runtime_service::embedded_seed(universe)).unwrap();
+        assert_eq!(written.universe, universe);
+        assert_eq!(written.identity_store, profile.identity_store);
+        assert_eq!(written.trusted_agents, published.trusted_agents);
+        assert_eq!(written.known_link_languages, published.known_link_languages);
+        assert_eq!(written.agent_language, published.agent_language);
         assert_eq!(
-            include_str!("../mainnet_seed.json"),
-            include_str!("../../rust-executor/src/mainnet_seed.json")
+            written.file_storage_language,
+            published.file_storage_language
         );
+        assert!(!written.file_storage_language.is_empty());
+        assert_eq!(
+            written.language_language_bundle,
+            published.language_language_bundle
+        );
+        assert_eq!(written.holochain_bootstrap, profile.holochain_bootstrap);
+        assert_eq!(written.holochain_relay, profile.holochain_relay);
+        assert_eq!(written.hosting_index, profile.hosting_index);
+        assert_eq!(written.unyt_trusted_signers, profile.unyt_trusted_signers);
     }
 }

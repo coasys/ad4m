@@ -10,7 +10,6 @@
 !skills/ad4m/waker/*.js
 !bootstrap-languages/local/*.js
 !rust-executor/src/tool_bundles/*.js
-bootstrap-languages/local/dist/
 build/*
 node_modules
 !executor/src/rollup-plugin-hc-dna.js
@@ -63,7 +62,6 @@ tests/ad4m1
 tests/ad4m2
 /tests/ad4mJS
 
-test-runner/.ad4m-test
 
 temp
 
