@@ -2302,13 +2302,15 @@ mod tests {
     #[tokio::test]
     async fn a_web_login_never_gets_the_operator_role() {
         // The operator record's identity: a native login is the operator, a web one is not.
-        let (world, _bound) = main_agent_world(160).await;
+        let (world, _bound) = main_agent_world(161).await;
         world.operate();
         let code = world.web_code().await;
         let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
         assert_eq!(session.role, SessionRole::App);
         assert!(!open(&session.token).unwrap().is_operator());
         no_operator();
+        // A world holds the operator-record lock: the next world waits for this one to end.
+        drop(world);
 
         // The operator record and no agent that speaks for the identity: no grant at all.
         let world = super::tests::world(162).await;
