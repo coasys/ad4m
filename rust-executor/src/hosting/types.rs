@@ -75,7 +75,9 @@ impl std::fmt::Display for HostRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             HostRefusal::NotAHost => "multi-user mode is off",
-            HostRefusal::SignupsClosed => "the host's sign-up setting is No one",
+            HostRefusal::SignupsClosed => {
+                "the host's sign-up setting refuses this sign-up: No one, or By invite without an invite"
+            }
             HostRefusal::InviteInvalid => "no invite, or it is used, revoked, expired or unknown",
             HostRefusal::AlreadyATenant => "a live record exists for this identity",
             HostRefusal::HostFull => "the host has reached its tenant cap",
