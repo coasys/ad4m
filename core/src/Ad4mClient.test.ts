@@ -1402,7 +1402,7 @@ describe('HostClient', () => {
     test('join() sends the identity, the offer and the invite secret', async () => {
         const joined = await ad4m.host.join('did:scid:coasys:1:QmTest', 'coasys:offer:1:x', 'c2VjcmV0');
         expect(lastRpcCall!.type).toBe('host.join');
-        expect(lastRpcCall!.params).toEqual({ didScid: 'did:scid:coasys:1:QmTest', offer: 'coasys:offer:1:x', inviteSecret: 'c2VjcmV0' });
+        expect(lastRpcCall!.params).toEqual({ didScid: 'did:scid:coasys:1:QmTest', offer: 'coasys:offer:1:x', inviteSecret: 'c2VjcmV0', joinHandle: null });
         expect(joined.joinHandle).toBe('h1');
     });
 
