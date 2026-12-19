@@ -22,7 +22,9 @@ client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
 `languages`, `neighbourhoods`, `perspectives` (largest; also SHACL + interpretation
 handlers), `runtime`, `config` (`runtime.config`, `runtime.setConfig`), `users`, `identity`,
 `key_login` (login with a device key and the calls of key sessions; the work is in
-`identity::key_login`), `agent_session` (`perspective.runAgent`), and `perspective_instances` (`perspective.mutate`:
+`identity::key_login`), `agent_session` (`perspective.runAgent`, which runs its
+perspective guard on the person's `library` too when one is named, where the template tools may
+also act), and `perspective_instances` (`perspective.mutate`:
 an ordered list of validated instance writes over `perspectives/instances/`, the same
 functions as the MCP `instance_*` tools; a refused write is a `WsRpcError` with the
 `InstanceError` plus the failing op's `opIndex` as `data`: 422 for a shape violation, see the
