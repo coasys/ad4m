@@ -941,22 +941,20 @@ pub async fn join(
             abandon(env, &keyed).await?;
             return Err(HostRefusal::AlreadyATenant);
         }
-        // The tenant's mark is held while the data moves, so the sweep does not move it back
-        // under this move; it is let go before any abandon, which takes it itself.
-        let moved = {
-            let Some(_running) = begin_leaving(&row.id) else {
-                return Err(HostRefusal::AlreadyATenant);
-            };
-            env.move_kept_account(previous, &key.1).await
+        // The tenant's mark is held while the data moves and until the record says so, so the
+        // sweep does not move it back under this move; it is let go before any abandon, which
+        // takes it itself.
+        let Some(running) = begin_leaving(&row.id) else {
+            return Err(HostRefusal::AlreadyATenant);
         };
-        if let Err(e) = moved {
+        if let Err(e) = env.move_kept_account(previous, &key.1).await {
+            drop(running);
             abandon(env, &marked).await?;
             return Err(HostRefusal::internal(e));
         }
-        if !db_backend()
-            .transition_tenant_if(&row.id, &["pending"], &marked, &keyed)
-            .map_err(db_err)?
-        {
+        let written = db_backend().transition_tenant_if(&row.id, &["pending"], &marked, &keyed);
+        drop(running);
+        if !written.map_err(db_err)? {
             // The record changed under this attempt: its data goes back with it.
             abandon(env, &marked).await?;
             return Err(HostRefusal::AlreadyATenant);

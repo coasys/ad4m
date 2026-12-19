@@ -255,8 +255,9 @@ async fn import_chunk(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 
 async fn import_commit(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let p: DataImportCommitParams = params(raw)?;
-    let bytes = transfer::take_import(&person(&ctx), &p.import_id, now_secs())?;
-    let file = transfer::decode(&bytes, transfer::MAX_IMPORT_BYTES)?;
+    // Held until the import is applied: its bytes count toward the host's import budget.
+    let taken = transfer::take_import(&person(&ctx), &p.import_id, now_secs())?;
+    let file = transfer::decode(&taken.bytes, transfer::MAX_IMPORT_BYTES)?;
     let mut sink = LivePerspectives {
         owner: ctx.user_did().map(str::to_string),
     };
