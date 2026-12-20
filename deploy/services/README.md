@@ -9,7 +9,7 @@ calls the host's own copy of [`deploy.sh`](deploy.sh). It reads the host's own e
 | | Staging | Production |
 |---|---|---|
 | Identity store | `https://store.ad4m.dev` | `https://store.coasys.id` |
-| Link server | `https://link.ad4m.dev` | repository variable `PRODUCTION_LINK_SERVER_URL` |
+| Link server | not deployed here: the staging updater deploys it (below) | repository variable `PRODUCTION_LINK_SERVER_URL` |
 | GitHub environment | `staging`, branch `staging` only | `production`, branch `main` only, required reviewers |
 | Deploy key | secret `DEPLOY_SSH_KEY` of `staging` | secret `DEPLOY_SSH_KEY` of `production` |
 | Started by | a push to the `staging` branch, at once | a push to the `main` branch, once a reviewer approves |
@@ -25,16 +25,15 @@ The two universes share no database, head key, secret or host. A staging deploy 
 production file: each environment has its own env file, state dir, container and data volume,
 named `coasys-<service>-<environment>`.
 
-The staging executor's updater (`deploy/staging/update.sh`, `sync_link_servers`) also deploys the
-link server, from source, on every staging executor update. On a host where that updater runs, the
-two deploys replace each other's link server. Turn off one of them before the first link-server
-deploy through this workflow on that host. The identity store has no other deploy.
+The staging link server is not deployed by this workflow. The staging executor's updater
+(`deploy/staging/update.sh`, `sync_link_servers`) deploys it from source, on its own host, on every
+staging executor update. The workflow refuses a link-server run on `staging`, so the two deploys
+never replace each other's link server. The identity store has no other deploy.
 
 Moving a link-server endpoint to this deploy does not move its data: the container keeps
 `data.sqlite` (room history, admission state) in the new volume
 `coasys-link-server-<environment>-data` (`DATA_DIR=/data`), which starts empty. The old server's
-`data.sqlite` stays with the old deploy. The staging link server deliberately starts fresh; to
-keep the old data instead, stop the old server and copy its `data.sqlite` (with `-wal` and `-shm`
+`data.sqlite` stays with the old deploy. To keep the old data instead, stop the old server and copy its `data.sqlite` (with `-wal` and `-shm`
 if present) into that volume before the first deploy.
 
 ## How a deploy runs
@@ -46,14 +45,15 @@ push to the branch staging (or main) that touches a service's sources
        <service>   both services: tests, then pushes ghcr.io/coasys/<service>:<commit sha>
        deploy      environment staging (branch staging) or production (branch main; waits for
                    its reviewers): ssh <host> deploy <service> <image>@<digest>, then the
-                   public health URL (a service whose build failed is not deployed)
+                   public health URL (a service whose build failed is not deployed).
+                   Staging gets only the identity store.
 ```
 
-Each run deploys both services from its commit, so a host comes back to the branch head at the
+Each run deploys its environment's services from its commit, so a host comes back to the branch head at the
 next run even after a failed deploy. One run per branch runs at a time, and a newer push replaces
 a run that still waits. GitHub does not start runs in push order, so each push deploy first reads
 the last 200 commits of the branch. If any commit after its own changes a service source, the
-deploy does nothing: that commit's own run deploys both services. If its own commit is not among
+deploy does nothing: that commit's own run deploys the environment's services. If its own commit is not among
 those 200, the deploy fails; deploy by hand if it must run. So an older image never
 replaces a newer one. A deploy by hand skips this check, so a rollback still works.
 
@@ -130,8 +130,7 @@ The script fixes `IDENTITY_STORE_LISTEN`, `IDENTITY_STORE_DB` and `IDENTITY_STOR
 `/data/store-key` is in the data volume `coasys-identity-store-<env>-data`); a line for them in the env
 file does not take effect. The store reads no `TRUSTED_PROXIES`: it does not use the client address.
 
-Link server variables (`link-server/src/index.ts`): `DEPLOY_PORT` (staging 13456, production 13457
-when they share a host), `AUTO_ADMIT` (`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`,
+Link server variables (`link-server/src/index.ts`): `DEPLOY_PORT` (production 13457), `AUTO_ADMIT` (`true` or `false`), `OPERATOR_TOKEN_FILE`, `OPERATOR_ORIGINS`,
 `OPERATOR_LABEL`. The script fixes `PORT`, `HOST` and `DATA_DIR`. The operator console's port is not
 published by this deploy. A secret file goes into the dir named by `DEPLOY_SECRETS_DIR`, mounted
 read-only at `/secrets` for the container's user (uid 1000): `OPERATOR_TOKEN_FILE=/secrets/operator-token`.
@@ -300,8 +299,7 @@ shred -u deploy-<env>
 Check the `DEPLOY_SSH_KNOWN_HOSTS` line against the host's own `/etc/ssh/ssh_host_ed25519_key.pub`
 before you set it. Repository variables (Settings → Variables), all optional but the last:
 `STAGING_IDENTITY_STORE_URL` (default `https://store.ad4m.dev`), `PRODUCTION_IDENTITY_STORE_URL`
-(default `https://store.coasys.id`), `STAGING_LINK_SERVER_URL` (default `https://link.ad4m.dev`),
-`PRODUCTION_LINK_SERVER_URL` (no default; the production link-server deploy fails until it is set).
+(default `https://store.coasys.id`), `PRODUCTION_LINK_SERVER_URL` (no default; the production link-server deploy fails until it is set).
 
 The host pulls the images with no login, so the packages `ghcr.io/coasys/identity-store` and
 `ghcr.io/coasys/link-server` must be public (Package settings → Change visibility); they hold only

@@ -8,8 +8,10 @@ name: Services
 #     -> deploy:      each service whose image was pushed, by digest over SSH to the environment of
 #                     the branch (`staging` -> staging, `main` -> production), then the public
 #                     health URL. Production waits for a reviewer of the `production` environment.
+#                     Staging gets only the identity store: the staging link server runs on the
+#                     staging executor's host, deployed by deploy/staging/update.sh.
 #
-# Every push run deploys both services from the commit it ran for, so the hosts follow the
+# Every push run deploys its environment's services from the commit it ran for, so the hosts follow the
 # branch head even when an earlier deploy failed. One run per branch at a time: a newer push
 # replaces a run still waiting. A push deploy does nothing when the branch has moved past its
 # commit with a service change (that newer run deploys), so an older image never replaces a newer
@@ -128,6 +130,19 @@ jobs:
               services=$(jq -nc --arg s "$INPUT_SERVICE" '[$s]') ;;
             *) services='["identity-store","link-server"]' ;;
           esac
+
+          # The staging link server runs on the staging executor's host, deployed by its updater
+          # (deploy/staging/update.sh, sync_link_servers). This workflow deploys only production's.
+          if [ "$environment" = staging ]; then
+            case "$EVENT" in
+              workflow_dispatch)
+                if [ "$INPUT_SERVICE" = link-server ]; then
+                  echo "::error::the staging updater deploys the staging link server, not this workflow"
+                  exit 1
+                fi ;;
+              *) services='["identity-store"]' ;;
+            esac
+          fi
 
           {
             echo "build=$build"
@@ -287,7 +302,6 @@ jobs:
           LINK_SERVER_DIGEST: ${{ needs.link-server.outputs.digest }}
           STAGING_IDENTITY_STORE_URL: ${{ vars.STAGING_IDENTITY_STORE_URL || 'https://store.ad4m.dev' }}
           PRODUCTION_IDENTITY_STORE_URL: ${{ vars.PRODUCTION_IDENTITY_STORE_URL || 'https://store.coasys.id' }}
-          STAGING_LINK_SERVER_URL: ${{ vars.STAGING_LINK_SERVER_URL || 'https://link.ad4m.dev' }}
           PRODUCTION_LINK_SERVER_URL: ${{ vars.PRODUCTION_LINK_SERVER_URL }}
         run: |
           set -euo pipefail
@@ -298,8 +312,8 @@ jobs:
           else
             source="commit \`$GITHUB_SHA\`"
             # GitHub does not start runs in push order. When any commit on the branch after this one
-            # changes a service source (the paths of on.push), that commit's own run deploys both
-            # services, so this older run must not replace them. The check reads the branch's recent
+            # changes a service source (the paths of on.push), that commit's own run deploys the
+            # environment's services, so this older run must not replace them. The check reads the branch's recent
             # history and fails closed when this commit is not in it. Keep the paths in step with
             # on.push.paths.
             git fetch --quiet --no-tags --filter=blob:none --depth=200 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
@@ -329,7 +343,6 @@ jobs:
           case "$SERVICE-$ENVIRONMENT" in
             identity-store-staging) url=$STAGING_IDENTITY_STORE_URL; health_path=/v1/health ;;
             identity-store-production) url=$PRODUCTION_IDENTITY_STORE_URL; health_path=/v1/health ;;
-            link-server-staging) url=$STAGING_LINK_SERVER_URL; health_path=/health ;;
             link-server-production) url=$PRODUCTION_LINK_SERVER_URL; health_path=/health ;;
           esac
           if [ -z "$url" ]; then
