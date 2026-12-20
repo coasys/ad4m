@@ -22,15 +22,31 @@ before you work there.
 | `connect/` | `@coasys/ad4m-connect`, browser/Node connection helper |
 | `bootstrap-languages/` | `bootstrap-languages/AGENTS.md` (system Languages) |
 | `link-server/` | `link-server/AGENTS.md` (self-hosted link server) |
+| `bootstrap-store-gateway/` | `bootstrap-store-gateway/README.md` (each universe's store of language bundles: a Cloudflare Worker over R2) |
 | `ad4m-ldk/` | Language Development Kit (Rust + JS crates) |
 | `ad4m-hooks/`, `hooks/` | React/Vue hooks for the SDK |
 | `ui/` | Launcher UI (Tauri) |
 | `dapp/` | Web dapp bundled into the executor; builds against the **published** `@coasys/ad4m`, so SDK changes reach it only after a release |
 | `tests/js/` | `tests/js/AGENTS.md` (integration suites) |
-| `test-runner/` | Language test harness |
-| `docs-src/` | Docs site and language interface specs (`language-interface-spec.md`, `host-contract.md`) |
+| `docs-src/` | `docs-src/README.md` (the docs site, built and deployed by the release workflows, never committed) and the language interface specs (`language-interface-spec.md`, `host-contract.md`) |
 | `mental-models/` | `mental-models/README.md` (the mental models of this code base: a tree of short pages, one concept each, from ADAM down to links into the code) |
 | `planning/` | Dated design specs |
+| `we.ref`, `we/` | `we.ref` pins the commit of WE (the Coasys apps, https://github.com/coasys/we). `we/` is a git-ignored checkout of it, not part of this repo's pnpm or Cargo workspace; its own `AGENTS.md` |
+
+## The WE pin
+
+ad4m pins the WE commit in `we.ref` (one line); the release builds the Coasys app from that
+commit against this checkout's packages. WE releases and deploys WE itself (its own Electron
+app, its Netlify site, its phone CI, `@we/agent-tools`); ad4m ships only the Coasys app. WE's own ad4m pin (`pnpm.overrides` in WE) serves only WE's
+development and CI. WE is not a submodule: the jobs that build it fetch it
+(`.github/actions/setup-build-we`), and `scripts/build-we.sh` clones the pinned commit into
+an empty `we/` (or `WE_DIR`). `scripts/build-we.sh <target>`
+(`web`, `electron-linux`, `electron-mac`, `android`, `verify`) builds the Coasys
+app (WE with `seeds/coasys.seed.json`) or tests WE against the ad4m code of this checkout: the
+`@coasys/*` packages, the phone's Rust and the executor all come from here, not
+from the versions WE pins. The release workflows, the PR check and CircleCI's
+`we-live` job all run it; its header lists the environment it reads. Change WE in
+coasys/we, then move the pin (`bump-we.yml` does so daily).
 
 There is no `executor/` package any more: ignore references to it in older docs.
 
@@ -73,6 +89,10 @@ There is no `executor/` package any more: ignore references to it in older docs.
     Index): change it there, and on any other page write at most one clause with
     a link. A fact the PR adds goes on that owner page; the parent's Parts entry
     may summarise a new component in one line with a link.
+  - A new or renamed command, RPC or option: search `mental-models/` for the
+    name of a sibling (another subcommand of the same command, another method of
+    the same RPC group) and update every page that lists them, not only the
+    owner page.
   - Before pushing, check that every relative link in the changed pages resolves.
 - **RPC contracts are generated.** Every executor method registers
   `map.method::<Params, Result>(name, handler)` (`.read()`, `.long()`). After

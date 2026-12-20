@@ -10,7 +10,6 @@
 !skills/ad4m/waker/*.js
 !bootstrap-languages/local/*.js
 !rust-executor/src/tool_bundles/*.js
-bootstrap-languages/local/dist/
 build/*
 node_modules
 !executor/src/rollup-plugin-hc-dna.js
@@ -63,7 +62,6 @@ tests/ad4m1
 tests/ad4m2
 /tests/ad4mJS
 
-test-runner/.ad4m-test
 
 temp
 
@@ -77,6 +75,10 @@ rust-executor/src/resources/alliance_*.dna
 
 .npmrc
 docs-src/out
+# The docs site is built and deployed by CI, never committed. Only the CLI TUI snapshots
+# (cli/src/tui/snapshots.rs) live in docs/.
+/docs/*
+!/docs/assets/
 docs-src/api.md
 docs-src/typedoc
 docs-src/_book
@@ -109,3 +111,6 @@ rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
 
 # Multi-machine verification config (contains SSH hosts / network details)
 tests/js/helpers/sfu/multi-machine.config.json
+
+# A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
+/we/

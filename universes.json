@@ -1,0 +1,71 @@
+{
+  "$comment": "The public inputs of each AD4M universe (one deployment's own set of bootstrap languages): its services (URLs), its public keys and the agents that sign its languages. scripts/build-universe-seeds.mjs writes seeds/<universe>.json from this file and from the universe's own languages (each universe has its own: bootstrap-languages are built once per universe with these URLs, see bootstrap-languages/universe-build.ts). Only public URLs and public keys belong here, never a secret. A value that starts with TODO is not decided yet; see todo.",
+  "todo": [
+    "development.identityStore.keys: the store-dev.coasys.app key was made on the dev host under Nico's dev-only exception; Josh may ask for a human-made key, which would replace it.",
+    "production.identityStore: store.coasys.app or store.coasys.id is undecided; store.coasys.id is what #2206 uses. Its keys come from the repository variable PRODUCTION_IDENTITY_STORE_KEYS when a production build is sealed.",
+    "staging: the -staging.coasys.app services of the design are not live yet, so staging keeps today's live services.",
+    "staging.trustedAgents: the first DID is the staging publisher (its key is in bootstrap-publish-staging). The two others are the earlier publishers, which signed the languages of staging spaces made before the move to bootstrap-staging.coasys.app; remove them when the staging gateway's read-through (FALLBACK_GATEWAY) ends."
+  ],
+  "universes": {
+    "development": {
+      "trustedAgents": ["did:key:z6MkoKuf8zk5FpRdu3JWywdCbECs6qSGTYegKJMu24ka2qBJ"],
+      "identityStore": {
+        "url": "https://store-dev.coasys.app",
+        "keys": ["z6Mkgy6ktQoSb5o5gmCs2Z9Pbd5nADKiAb2iQnjg1SV1e166"]
+      },
+      "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
+      "holochainRelay": "http://bootstrap.ad4m.dev:4433",
+      "hostingIndex": "https://hosting-dev.coasys.app",
+      "linkServer": "https://link-dev.coasys.app",
+      "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
+      "unytTrustedSigners": ["uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"],
+      "webApp": "https://dev.coasys.app"
+    },
+    "staging": {
+      "trustedAgents": [
+        "did:key:z6MkveZmYGKGJojB5YYbAQRvCjFd1DfnBMeTFpccuCuRtNuM",
+        "did:key:z6MkgtBC3UaxNLt5SFJmxHtzFUUeJLCxLiP8DTqJgwF9uCkv",
+        "did:key:z6MkvPpWxwXAnLtMcoc9sX7GEoJ96oNnQ3VcQJRLspNJfpE7"
+      ],
+      "identityStore": {
+        "url": "https://store.ad4m.dev",
+        "keys": ["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]
+      },
+      "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
+      "holochainRelay": "http://bootstrap.ad4m.dev:4433",
+      "hostingIndex": "https://hosting.ad4m.dev",
+      "linkServer": "https://link.ad4m.dev",
+      "bootstrapStoreGateway": "https://bootstrap-staging.coasys.app",
+      "unytTrustedSigners": ["uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"],
+      "webApp": "https://staging.coasys.app"
+    },
+    "production": {
+      "trustedAgents": ["did:key:z6MkgGRfygE8e6KzqytmnsNqkPay1PquBt7g2asRjPgFXdSW"],
+      "identityStore": {
+        "url": "https://store.coasys.id",
+        "keys": []
+      },
+      "holochainBootstrap": "http://bootstrap.ad4m.dev:4433",
+      "holochainRelay": "http://bootstrap.ad4m.dev:4433",
+      "hostingIndex": "https://hosting.coasys.app",
+      "linkServer": "https://link.coasys.app",
+      "bootstrapStoreGateway": "https://bootstrap.coasys.app",
+      "unytTrustedSigners": ["uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"],
+      "webApp": "https://beta.coasys.app"
+    },
+    "local": {
+      "trustedAgents": [],
+      "identityStore": {
+        "url": "http://127.0.0.1:8080",
+        "keys": []
+      },
+      "holochainBootstrap": "http://127.0.0.1:4433",
+      "holochainRelay": "http://127.0.0.1:4433",
+      "hostingIndex": "http://127.0.0.1:8081",
+      "linkServer": "http://127.0.0.1:3456",
+      "bootstrapStoreGateway": "http://127.0.0.1:8787",
+      "unytTrustedSigners": ["PLACEHOLDER-local-trusts-no-signer"],
+      "webApp": "http://127.0.0.1:5173"
+    }
+  }
+}

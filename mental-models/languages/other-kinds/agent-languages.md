@@ -10,7 +10,7 @@ An **agent language** is the expression language behind the `did` alias. Its exp
 
 | Package | Backend | Built with |
 |---|---|---|
-| `centralized-agent-language` (default seed) | HTTP, the identity store's `/v1/agents/{did}` at the `storeUrl` setting, which the executor writes from `identity.storeUrl` or the network seed (`install_agent_language`) | Rust ALDK → WASM |
+| `centralized-agent-language` (default seed) | HTTP, the identity store's `/v1/agents/{did}` at the `storeUrl` setting, which the executor writes from `identity.storeUrl` or the bootstrap seed (`install_agent_language`) | Rust ALDK → WASM |
 | `agent-language` | Holochain DNA | TypeScript `index.ts` (name `agent-expression-store`) and a Rust implementation |
 | `local/agent-language.js` | `ad4m:host` KV, or files in `storagePath` | plain JS (name `local-agent-store`) |
 
@@ -25,6 +25,8 @@ Resolve:
 1. `expressionGet(did)` GETs `/v1/agents/{did}` and keeps the record only when its signature holds: by the `did:key` itself, or for a `did:scid` by a device key that the person's key log lists at the record's anchor. A `did:scid` answer adds `proof.record`.
 2. The executor checks the proof ([Expressions and addresses](../expressions/README.md)).
 
+Universes: staging and production each run their own identity store, with its own head key and data. `services.yml` deploys a store image by digest to one universe's host over SSH (a push to the branch `staging` deploys staging, a push to `main` deploys production); the host's `deploy.sh` gates the new container on `/v1/health` and removes the container when the gate fails and starts the previous image again when one is recorded (a first deploy has none, and when that start fails its own gate the deploy is recorded `failed_down`, nothing running, or `failed_unknown` when Docker cannot confirm the container's removal). Production deploys only after a reviewer of its GitHub environment approves.
+
 </details>
 
 <details><summary>Where in the code</summary>
@@ -34,5 +36,6 @@ Resolve:
 - [bootstrap-languages/local/agent-language.js](../../../bootstrap-languages/local/agent-language.js): local agent language.
 - [rust-executor/src/agent/mod.rs](../../../rust-executor/src/agent/mod.rs): `publish_agent_to_language`, `publish_profile`.
 - [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): `get_agent_language`, `install_agent_language`, `agent_language_for`; the `did` special case in `expression_create` and `parse_expr_url`.
+- [.github/workflows/services.yml](../../../.github/workflows/services.yml), [deploy/services/deploy.sh](../../../deploy/services/deploy.sh), [ssh-command.sh](../../../deploy/services/ssh-command.sh): the store's deploy per universe.
 
 </details>

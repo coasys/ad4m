@@ -62,8 +62,8 @@ describe("flow replica state — flowStates, flowFired, flow-state-changed", fun
     admin = agent.client;
     await admin.runtime.setMultiUserEnabled(true);
 
-    await admin.agent.createUser("alice@replica-state.local", "pass");
-    await admin.runtime.setUserFreeAccess("alice@replica-state.local", true);
+    const aliceCreated = await admin.agent.createUser("alice@replica-state.local", "pass");
+    await admin.runtime.setUserFreeAccess(aliceCreated.did, true);
     const aliceToken = await admin.agent.loginUser("alice@replica-state.local", "pass");
     alice = new Ad4mClient(baseUrl(agent.apiPort), aliceToken);
     aliceDid = (await alice.agent.me()).did;

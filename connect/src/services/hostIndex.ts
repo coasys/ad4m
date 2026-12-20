@@ -33,6 +33,7 @@ export async function fetchHosts(indexUrl?: string): Promise<RemoteHost[]> {
 /** The executor's `HostingUserInfo` (credits as text) as the `UserInfo` connect shows. */
 export function toUserInfo(info: HostingUserInfo): UserInfo {
   return {
+    did: info.did,
     email: info.email,
     remainingCredits: info.remainingCredits === "unlimited" ? Infinity : (parseFloat(info.remainingCredits) || 0),
     hotWalletAddress: info.hotWalletAddress || null,

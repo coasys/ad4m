@@ -48,11 +48,13 @@
 use base64::Engine;
 use deno_core::anyhow::anyhow;
 use deno_core::error::AnyError;
+use ed25519_dalek::{Signer, SigningKey};
 use holochain::prelude::{AgentPubKey, DnaHash};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::unyt_service::JoiningConfig;
+use ad4m_ldk::universe::Universe;
 
 /// The DB setting that holds the joining config and the membrane proof together.
 pub const PROVISION_SETTING: &str = "unyt_joining_provision";
@@ -122,19 +124,96 @@ pub struct StoredProvision {
     pub agent_key: String,
 }
 
-/// The joining-service signers this executor accepts proofs from.
-pub fn trusted_signers() -> Vec<String> {
-    let mut signers = vec![JoiningConfig::mainnet().joining_server_signer];
-    if let Ok(extra) = std::env::var(TRUSTED_SIGNERS_ENV) {
-        signers.extend(
-            extra
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+/// Every environment variable that overrides Unyt trust or network URLs.
+pub const ENV_OVERRIDES: [&str; 7] = [
+    TRUSTED_SIGNERS_ENV,
+    TEST_BOOTSTRAP_URL_ENV,
+    TEST_RELAY_URL_ENV,
+    TEST_AUTH_URL_ENV,
+    MAINNET_BOOTSTRAP_URL_ENV,
+    MAINNET_RELAY_URL_ENV,
+    MAINNET_AUTH_URL_ENV,
+];
+
+/// The Unyt override variables `lookup` sees set (non-blank).
+pub fn set_env_overrides(lookup: &impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    ENV_OVERRIDES
+        .iter()
+        .copied()
+        .filter(|k| nonempty(lookup(k)).is_some())
+        .collect()
+}
+
+/// Whether a build of this universe may take Unyt overrides from the environment. Only a development
+/// build may (with a warning); staging and production refuse to join with any set, so a
+/// released artifact trusts exactly the signers and URLs its seed names.
+pub fn check_env_overrides(universe: Universe, set: &[&str]) -> Result<(), String> {
+    if set.is_empty() {
+        return Ok(());
+    }
+    if universe.accepts_overrides() {
+        log::warn!(
+            "Unyt environment overrides active on a development build: {}",
+            set.join(", ")
         );
+        return Ok(());
+    }
+    Err(format!(
+        "{} set, and this is a {universe} universe: Unyt environment overrides are accepted only \
+         by a development build. Unset them; trust and URLs come from the universe's seed.",
+        set.join(", ")
+    ))
+}
+
+/// The environment as a lookup for this executor's universe: the process environment after
+/// [`check_env_overrides`] passed.
+pub fn checked_env_lookup(universe: Universe) -> Result<impl Fn(&str) -> Option<String>, AnyError> {
+    let lookup = |k: &str| std::env::var(k).ok();
+    check_env_overrides(universe, &set_env_overrides(&lookup)).map_err(|e| anyhow!(e))?;
+    Ok(lookup)
+}
+
+/// A seed entry that is not a real signer: blank, or the development seed's placeholder.
+fn is_placeholder_signer(signer: &str) -> bool {
+    let s = signer.trim();
+    s.is_empty() || s.to_ascii_lowercase().contains("placeholder") || s.starts_with("TODO-")
+}
+
+/// The joining-service signers a build of this universe accepts proofs from: the seed's
+/// `unytTrustedSigners`, replacing the old pinned MainNet signer. Placeholders are dropped, so a
+/// seed naming none (the development seed) trusts no signer and every join fails closed; there
+/// is no fallback to a pinned key. A development build adds [`TRUSTED_SIGNERS_ENV`] signers.
+pub fn trusted_signers_for(
+    universe: Universe,
+    seed_signers: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut signers: Vec<String> = seed_signers
+        .iter()
+        .filter(|s| !is_placeholder_signer(s))
+        .map(|s| s.trim().to_string())
+        .collect();
+    if universe.accepts_overrides() {
+        if let Some(extra) = nonempty(lookup(TRUSTED_SIGNERS_ENV)) {
+            signers.extend(
+                extra
+                    .split(',')
+                    .filter(|s| !is_placeholder_signer(s))
+                    .map(|s| s.trim().to_string()),
+            );
+        }
     }
     signers
+}
+
+/// The joining-service signers this executor accepts proofs from ([`trusted_signers_for`] with
+/// the active seed and the selected universe).
+pub fn trusted_signers() -> Vec<String> {
+    trusted_signers_for(
+        crate::runtime_service::selected_universe(),
+        &crate::runtime_service::active_seed().unyt_trusted_signers,
+        |k| std::env::var(k).ok(),
+    )
 }
 
 /// The decoded parts of a joining-service membrane proof
@@ -250,7 +329,8 @@ pub const UNYT_DOMAIN: &str = "unyt.co";
 /// outside [`UNYT_DOMAIN`] is logged as a warning, not refused.
 fn check_network_url(key: &str, url: &str) -> Result<(), AnyError> {
     let parsed = url::Url::parse(url)
-        .map_err(|e| anyhow!("the provision's network_config.{key} {url} is not a URL: {e}"))?;
+        .map_err(|e| anyhow!("the provision's network_config.{key} is not a URL: {e}"))?;
+    let shown = crate::unyt_service::url_origin(url);
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1";
     match parsed.scheme() {
@@ -258,17 +338,23 @@ fn check_network_url(key: &str, url: &str) -> Result<(), AnyError> {
         "http" if loopback => {}
         other => {
             return Err(anyhow!(
-                "the provision's network_config.{key} {url} uses {other}; only https is accepted"
+                "the provision's network_config.{key} {shown} uses {other}; only https is accepted"
             ))
         }
     }
     let trimmed = host.trim_end_matches('.');
     if !(trimmed == UNYT_DOMAIN || trimmed.ends_with(&format!(".{UNYT_DOMAIN}"))) {
-        log::warn!(
-            "!!! UNYT NETWORK URL OUTSIDE {UNYT_DOMAIN}: network_config.{key} = {url}. It is used as the joining service sent it, but the membrane proof does not sign network URLs, so this cannot be told apart from a tampered provision. Check it. !!!"
-        );
+        log::warn!("{}", outside_domain_warning(key, &shown));
     }
     Ok(())
+}
+
+/// The loud warning for a network URL outside [`UNYT_DOMAIN`]. `shown` is the URL's origin
+/// only ([`crate::unyt_service::url_origin`]): user info, path and query may carry secrets.
+fn outside_domain_warning(key: &str, shown: &str) -> String {
+    format!(
+        "!!! UNYT NETWORK URL OUTSIDE {UNYT_DOMAIN}: network_config.{key} = {shown}. It is used as the joining service sent it, but the membrane proof does not sign network URLs, so this cannot be told apart from a tampered provision. Check it. !!!"
+    )
 }
 
 /// Authenticates a provision (the hosting index's `request-membrane-proof` answer, or a raw
@@ -461,10 +547,10 @@ fn restore_provision(previous: Option<String>) -> Result<(), AnyError> {
 #[derive(Debug, PartialEq, Eq)]
 enum FailedInstallState {
     /// The previous provision's DNA is the new one: the cell was kept, only network setup failed.
-    KeptCell,
-    PreviousCell,
-    NewCell,
-    NoCell,
+    Kept,
+    Previous,
+    New,
+    Missing,
 }
 
 fn failed_install_state(
@@ -474,13 +560,13 @@ fn failed_install_state(
 ) -> Result<FailedInstallState, AnyError> {
     match live {
         Some(hash) if hash == new_hash && previous.is_some_and(|p| p.dna_hash == new_hash) => {
-            Ok(FailedInstallState::KeptCell)
+            Ok(FailedInstallState::Kept)
         }
-        Some(hash) if hash == new_hash => Ok(FailedInstallState::NewCell),
+        Some(hash) if hash == new_hash => Ok(FailedInstallState::New),
         Some(hash) if previous.is_some_and(|p| p.dna_hash == hash) => {
-            Ok(FailedInstallState::PreviousCell)
+            Ok(FailedInstallState::Previous)
         }
-        None => Ok(FailedInstallState::NoCell),
+        None => Ok(FailedInstallState::Missing),
         Some(_) => Err(anyhow!(
             "failed install left an unknown alliance cell; refusing to restore mismatched settings"
         )),
@@ -511,11 +597,11 @@ async fn reconcile_failed_install(
         .map(serde_json::from_str::<StoredProvision>)
         .transpose()?;
     match failed_install_state(previous_provision.as_ref(), new_hash, live.as_deref())? {
-        FailedInstallState::PreviousCell => restore_provision(previous),
+        FailedInstallState::Previous => restore_provision(previous),
         state => {
             // Do not remove a kept or partially enabled wallet: it may have a source chain.
             // Keep its authenticated provision and capture its actual override key for retry.
-            if state != FailedInstallState::NoCell {
+            if state != FailedInstallState::Missing {
                 crate::unyt_service::capture_dna_hash().await?;
             }
             Err(anyhow!(failed_install_error(&state)))
@@ -526,14 +612,14 @@ async fn reconcile_failed_install(
 /// The error a failed install reports for a state that does not restore the previous provision.
 fn failed_install_error(state: &FailedInstallState) -> &'static str {
     match state {
-        FailedInstallState::KeptCell => "network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup",
-        FailedInstallState::NewCell => "replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup",
-        FailedInstallState::NoCell => "no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored",
-        FailedInstallState::PreviousCell => "previous wallet cell is installed; its provision was restored",
+        FailedInstallState::Kept => "network configuration of the kept wallet cell failed; its source chain is intact and the new provision is retained. Retry join/status to finish network setup",
+        FailedInstallState::New => "replacement cell remains installed; retained its matching provision. Previous wallet was not restored; retry join/status to finish network setup",
+        FailedInstallState::Missing => "no alliance cell remains installed; retained requested provision for retry. Previous wallet was not restored",
+        FailedInstallState::Previous => "previous wallet cell is installed; its provision was restored",
     }
 }
 
-static JOIN_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+pub(crate) static JOIN_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
 /// Authenticates a provision and decides what to do with the installed cell
@@ -555,13 +641,15 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     }
     // One join at a time from the plan to the end of its install and rollback: the install
     // reads the stored provision, so an overlapping join would swap it underneath.
+    let universe = crate::runtime_service::selected_universe();
+    let lookup = checked_env_lookup(universe)?;
     let join_guard = JOIN_LOCK.clone().lock_owned().await;
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
     let provision = authenticate_provision(
         response,
         &agent_key,
         &trusted_signers(),
-        |signer| network_urls_for_signer(signer, |k| std::env::var(k).ok()),
+        |signer| network_urls_for_signer(signer, &lookup),
         |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
     )
     .await?;
@@ -623,52 +711,175 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     })
 }
 
+// ---------------------------------------------------------------------------
+// A private test network's own joining signer
+// ---------------------------------------------------------------------------
+
+/// The Holochain agent key (`uhCAk...`) of an ed25519 public key.
+pub fn agent_from_core(core: [u8; 32]) -> AgentPubKey {
+    AgentPubKey::from_raw_32(core.to_vec())
+}
+
+/// A membrane proof in the joining service's format, signed by `signing` for `for_agent` on
+/// `dna`: base64 of the msgpack envelope `{signature, data{for_agent, dna_hash, timestamp,
+/// nonce}, signer}`, the signature over the msgpack of `data`. [`verify_proof`] checks exactly
+/// this. Only the signer of a private test network calls it: the MainNet signer's key is the
+/// joining service's.
+pub fn make_proof(signing: &SigningKey, for_agent: &AgentPubKey, dna: &DnaHash) -> String {
+    let nonce: [u8; 16] = rand::random();
+    let data = rmpv::Value::Map(vec![
+        (
+            "for_agent".into(),
+            rmpv::Value::Binary(for_agent.get_raw_39().to_vec()),
+        ),
+        (
+            "dna_hash".into(),
+            rmpv::Value::Binary(dna.get_raw_39().to_vec()),
+        ),
+        (
+            "timestamp".into(),
+            chrono::Utc::now()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                .into(),
+        ),
+        ("nonce".into(), hex::encode(nonce).into()),
+    ]);
+    let mut data_bytes = Vec::new();
+    rmpv::encode::write_value(&mut data_bytes, &data).expect("msgpack to a Vec cannot fail");
+    let sig = signing.sign(&data_bytes);
+    let signer = agent_from_core(signing.verifying_key().to_bytes());
+    let env = rmpv::Value::Map(vec![
+        (
+            "signature".into(),
+            rmpv::Value::Binary(sig.to_bytes().to_vec()),
+        ),
+        ("data".into(), data),
+        (
+            "signer".into(),
+            rmpv::Value::Binary(signer.get_raw_39().to_vec()),
+        ),
+    ]);
+    let mut out = Vec::new();
+    rmpv::encode::write_value(&mut out, &env).expect("msgpack to a Vec cannot fail");
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+/// The joining signer of a private test network: the ed25519 secret (64 hex characters) in
+/// `path`, created with a random key when the file is missing. Returns the key and its agent
+/// key string, the value for `AD4M_UNYT_TRUSTED_SIGNERS` and a provision's
+/// `joining_server_signer`.
+pub fn load_or_create_testnet_signer(
+    path: &std::path::Path,
+) -> Result<(SigningKey, String), AnyError> {
+    let secret = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let bytes = hex::decode(text.trim())
+                .map_err(|e| anyhow!("{} is not a hex secret: {e}", path.display()))?;
+            <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| anyhow!("{} does not hold a 32-byte secret", path.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let secret: [u8; 32] = rand::random();
+            write_private(path, &hex::encode(secret))?;
+            secret
+        }
+        Err(e) => return Err(anyhow!("cannot read {}: {e}", path.display())),
+    };
+    let signing = SigningKey::from_bytes(&secret);
+    let signer = agent_from_core(signing.verifying_key().to_bytes()).to_string();
+    Ok((signing, signer))
+}
+
+/// Writes `text` to a new file `path` readable by its owner only.
+fn write_private(path: &std::path::Path, text: &str) -> Result<(), AnyError> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| anyhow!("cannot create {}: {e}", path.display()))?;
+    file.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// The provision a private test network's signer issues to the executor with `agent_key`:
+/// the document `runtime.unytJoin` takes, and the alliance DNA hash the proof is for (the
+/// bundled DNA with `network_seed`, `progenitor` and the signer as modifiers). It has no
+/// `network_config`: the executor takes the URLs from `AD4M_UNYT_BOOTSTRAP_URL`,
+/// `AD4M_UNYT_RELAY_URL` and `AD4M_UNYT_AUTH_URL`.
+pub async fn testnet_provision(
+    signing: &SigningKey,
+    network_seed: &str,
+    progenitor: &str,
+    agent_key: &str,
+) -> Result<(String, JsonValue), AnyError> {
+    let signer = agent_from_core(signing.verifying_key().to_bytes()).to_string();
+    let for_agent = AgentPubKey::try_from(agent_key)
+        .map_err(|e| anyhow!("agent key {agent_key} is invalid: {e:?}"))?;
+    AgentPubKey::try_from(progenitor)
+        .map_err(|e| anyhow!("progenitor {progenitor} is not an agent key: {e:?}"))?;
+    if network_seed.is_empty() {
+        return Err(anyhow!("the network seed is empty"));
+    }
+    let config = JoiningConfig {
+        network_seed: network_seed.to_string(),
+        progenitor_pubkey: progenitor.to_string(),
+        joining_server_signer: signer.clone(),
+        ..JoiningConfig::mainnet()
+    };
+    let dna_hash = crate::unyt_service::alliance_dna_hash(&config).await?;
+    let dna = DnaHash::try_from(dna_hash.as_str())
+        .map_err(|e| anyhow!("DNA hash {dna_hash} invalid: {e:?}"))?;
+    let provision = serde_json::json!({
+        "roles": { "alliance": {
+            "membrane_proof": make_proof(signing, &for_agent, &dna),
+            "dna_modifiers": {
+                "network_seed": network_seed,
+                "properties": {
+                    "progenitor_pubkey": progenitor,
+                    "joining_server_signer": signer,
+                },
+            },
+        } },
+    });
+    Ok((dna_hash, provision))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-    use serde_json::json;
-
-    fn agent_from_core(core: [u8; 32]) -> AgentPubKey {
-        AgentPubKey::from_raw_32(core.to_vec())
+    /// Neither the outside-unyt.co warning nor a refusal echoes user info, path, query or
+    /// fragment of the provision's URL.
+    #[test]
+    fn network_url_diagnostics_contain_no_url_secrets() {
+        let secret = "u-SECRET:pw-SECRET@evil.example/p-SECRET?token=q-SECRET#f-SECRET";
+        let ok = format!("https://{secret}");
+        assert!(check_network_url("auth_server_url", &ok).is_ok());
+        let warning =
+            outside_domain_warning("auth_server_url", &crate::unyt_service::url_origin(&ok));
+        assert!(!warning.contains("SECRET"), "{warning}");
+        assert!(warning.contains("https://evil.example"), "{warning}");
+        for bad in [
+            format!("ftp://{secret}"),
+            format!("http://{secret}"),
+            format!("::{secret}"),
+        ] {
+            let err = check_network_url("auth_server_url", &bad)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("SECRET"), "{bad}: {err}");
+        }
     }
+
+    use super::*;
+    use serde_json::json;
 
     fn dna_from_core(core: [u8; 32]) -> DnaHash {
         DnaHash::from_raw_32(core.to_vec())
-    }
-
-    /// A proof built exactly as joining-service v0.0.6 `LairProofGenerator` builds it.
-    fn make_proof(signing: &SigningKey, for_agent: &AgentPubKey, dna: &DnaHash) -> String {
-        let data = rmpv::Value::Map(vec![
-            (
-                "for_agent".into(),
-                rmpv::Value::Binary(for_agent.get_raw_39().to_vec()),
-            ),
-            (
-                "dna_hash".into(),
-                rmpv::Value::Binary(dna.get_raw_39().to_vec()),
-            ),
-            ("timestamp".into(), "2026-12-04T01:00:00.000Z".into()),
-            ("nonce".into(), "00112233445566778899aabbccddeeff".into()),
-        ]);
-        let mut data_bytes = Vec::new();
-        rmpv::encode::write_value(&mut data_bytes, &data).unwrap();
-        let sig = signing.sign(&data_bytes);
-        let signer = agent_from_core(signing.verifying_key().to_bytes());
-        let env = rmpv::Value::Map(vec![
-            (
-                "signature".into(),
-                rmpv::Value::Binary(sig.to_bytes().to_vec()),
-            ),
-            ("data".into(), data),
-            (
-                "signer".into(),
-                rmpv::Value::Binary(signer.get_raw_39().to_vec()),
-            ),
-        ]);
-        let mut out = Vec::new();
-        rmpv::encode::write_value(&mut out, &env).unwrap();
-        base64::engine::general_purpose::STANDARD.encode(out)
     }
 
     struct Fixture {
@@ -743,7 +954,9 @@ mod tests {
             "relay_url": "https://elsewhere.example/relay",
             "auth_server_url": "https://1-0-0-auth.unyt.co"
         });
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.config.bootstrap_url, "https://1-0-0-bootstrap.unyt.co");
         assert_eq!(p.config.relay_url, "https://elsewhere.example/relay");
         assert_eq!(p.config.auth_server_url, "https://1-0-0-auth.unyt.co");
@@ -751,13 +964,17 @@ mod tests {
         // Left out: the signer's URLs fill the gap.
         let mut resp = index_response(&f, &proof, &f.signer);
         resp.as_object_mut().unwrap().remove("network_config");
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.config.auth_server_url, "https://auth.test");
 
         // Plain http to a public host is refused.
         let mut resp = index_response(&f, &proof, &f.signer);
         resp["network_config"]["relay_url"] = json!("http://relay.unyt.co");
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("relay_url"), "{err}");
     }
 
@@ -837,7 +1054,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let p = auth(&f, &resp, &[f.signer.clone()]).await.unwrap();
+        let p = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(p.membrane_proof, proof);
         assert_eq!(p.dna_hash, f.dna.to_string());
         assert_eq!(p.config.network_seed, "prod-1-0-0");
@@ -861,7 +1080,9 @@ mod tests {
         let other = SigningKey::from_bytes(&[8u8; 32]);
         let proof = make_proof(&other, &f.agent, &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another key"), "{err}");
     }
 
@@ -891,7 +1112,9 @@ mod tests {
         rmpv::encode::write_value(&mut out, &env).unwrap();
         let tampered = base64::engine::general_purpose::STANDARD.encode(out);
         let resp = index_response(&f, &tampered, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("does not verify"), "{err}");
     }
 
@@ -900,7 +1123,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &agent_from_core([1u8; 32]), &f.dna);
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another agent"), "{err}");
     }
 
@@ -909,7 +1134,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &dna_from_core([6u8; 32]));
         let resp = index_response(&f, &proof, &f.signer);
-        let err = auth(&f, &resp, &[f.signer.clone()]).await.unwrap_err();
+        let err = auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("another DNA"), "{err}");
     }
 
@@ -918,7 +1145,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let resp = json!({ "membrane_proofs": { f.dna.to_string(): proof } });
-        assert!(auth(&f, &resp, &[f.signer.clone()]).await.is_err());
+        assert!(auth(&f, &resp, std::slice::from_ref(&f.signer))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -932,7 +1161,7 @@ mod tests {
         let p = auth(
             &f,
             &index_response(&f, &proof, &f.signer),
-            &[f.signer.clone()],
+            std::slice::from_ref(&f.signer),
         )
         .await
         .unwrap();
@@ -1012,7 +1241,9 @@ mod tests {
         let f = fixture();
         let proof = make_proof(&f.signing, &f.agent, &f.dna);
         let response = index_response(&f, &format!(" {proof}\n"), &f.signer);
-        let stored = auth(&f, &response, &[f.signer.clone()]).await.unwrap();
+        let stored = auth(&f, &response, std::slice::from_ref(&f.signer))
+            .await
+            .unwrap();
         assert_eq!(stored.membrane_proof, proof);
         assert!(base64::engine::general_purpose::STANDARD
             .decode(&stored.membrane_proof)
@@ -1029,15 +1260,15 @@ mod tests {
         };
         assert_eq!(
             failed_install_state(Some(&previous), "B", Some("B")).unwrap(),
-            FailedInstallState::NewCell
+            FailedInstallState::New
         );
         assert_eq!(
             failed_install_state(Some(&previous), "B", Some("A")).unwrap(),
-            FailedInstallState::PreviousCell
+            FailedInstallState::Previous
         );
         assert_eq!(
             failed_install_state(Some(&previous), "B", None).unwrap(),
-            FailedInstallState::NoCell
+            FailedInstallState::Missing
         );
         assert!(failed_install_state(Some(&previous), "B", Some("unknown")).is_err());
     }
@@ -1052,7 +1283,7 @@ mod tests {
             agent_key: "agent".into(),
         };
         let state = failed_install_state(Some(&previous), "A", Some("A")).unwrap();
-        assert_eq!(state, FailedInstallState::KeptCell);
+        assert_eq!(state, FailedInstallState::Kept);
         let error = failed_install_error(&state);
         assert!(error.starts_with("network configuration of the kept wallet cell failed"));
         assert!(error.contains("source chain is intact"));
@@ -1060,5 +1291,149 @@ mod tests {
         // A replacement with another DNA still reports the replacement error.
         let state = failed_install_state(Some(&previous), "B", Some("B")).unwrap();
         assert!(failed_install_error(&state).starts_with("replacement cell remains installed"));
+    }
+
+    /// The signer file is created once (0600) and read back as the same key.
+    #[test]
+    fn testnet_signer_is_created_once_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.key");
+        let (key, signer) = load_or_create_testnet_signer(&path).unwrap();
+        let (again, signer_again) = load_or_create_testnet_signer(&path).unwrap();
+        assert_eq!(key.to_bytes(), again.to_bytes());
+        assert_eq!(signer, signer_again);
+        assert!(signer.starts_with("uhCAk"), "{signer}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::write(&path, "not hex").unwrap();
+        assert!(load_or_create_testnet_signer(&path).is_err());
+    }
+
+    /// A provision the test-network tool writes passes the executor's own checks: the signer
+    /// is trusted by env, the proof is for the agent and the DNA hash the bundled DNA gives
+    /// the seed, progenitor and signer. Another seed gives another hash.
+    #[tokio::test]
+    async fn testnet_provision_passes_authenticate_provision() {
+        let signing = SigningKey::from_bytes(&[3u8; 32]);
+        let signer = agent_from_core(signing.verifying_key().to_bytes()).to_string();
+        let agent = agent_from_core([11u8; 32]).to_string();
+        let progenitor = agent_from_core([12u8; 32]).to_string();
+        let (hash, provision) = testnet_provision(&signing, "seed-a", &progenitor, &agent)
+            .await
+            .unwrap();
+        let stored = authenticate_provision(
+            &provision,
+            &agent,
+            std::slice::from_ref(&signer),
+            |_| {
+                Some((
+                    "http://127.0.0.1:1".to_string(),
+                    "http://127.0.0.1:1".to_string(),
+                    "http://127.0.0.1:2".to_string(),
+                ))
+            },
+            |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored.dna_hash, hash);
+        assert_eq!(stored.config.network_seed, "seed-a");
+        assert_eq!(stored.config.progenitor_pubkey, progenitor);
+        assert_eq!(stored.config.joining_server_signer, signer);
+
+        let (other, _) = testnet_provision(&signing, "seed-b", &progenitor, &agent)
+            .await
+            .unwrap();
+        assert_ne!(other, hash);
+        // A proof for another executor key does not authenticate for this one.
+        let stranger = agent_from_core([13u8; 32]).to_string();
+        let (_, for_other) = testnet_provision(&signing, "seed-a", &progenitor, &stranger)
+            .await
+            .unwrap();
+        let err = authenticate_provision(
+            &for_other,
+            &agent,
+            std::slice::from_ref(&signer),
+            |_| {
+                Some((
+                    "http://127.0.0.1:1".into(),
+                    "http://127.0.0.1:1".into(),
+                    "http://127.0.0.1:2".into(),
+                ))
+            },
+            |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("another agent"), "{err}");
+    }
+
+    /// Bad inputs are refused before anything is signed.
+    #[tokio::test]
+    async fn testnet_provision_refuses_bad_keys_and_an_empty_seed() {
+        let signing = SigningKey::from_bytes(&[3u8; 32]);
+        let agent = agent_from_core([11u8; 32]).to_string();
+        assert!(testnet_provision(&signing, "s", "not-a-key", &agent)
+            .await
+            .is_err());
+        assert!(testnet_provision(&signing, "s", &agent, "not-a-key")
+            .await
+            .is_err());
+        assert!(testnet_provision(&signing, "", &agent, &agent)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn env_overrides_only_on_development_and_local() {
+        let set = [TRUSTED_SIGNERS_ENV];
+        assert!(check_env_overrides(Universe::Development, &set).is_ok());
+        assert!(check_env_overrides(Universe::Local, &set).is_ok());
+        assert!(check_env_overrides(Universe::Staging, &set).is_err());
+        let err = check_env_overrides(Universe::Production, &set).unwrap_err();
+        assert!(err.contains(TRUSTED_SIGNERS_ENV));
+        for n in Universe::ALL {
+            assert!(check_env_overrides(n, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn set_env_overrides_ignores_blank() {
+        let lookup = |k: &str| match k {
+            MAINNET_RELAY_URL_ENV => Some("https://r".to_string()),
+            TEST_AUTH_URL_ENV => Some("   ".to_string()),
+            _ => None,
+        };
+        assert_eq!(set_env_overrides(&lookup), vec![MAINNET_RELAY_URL_ENV]);
+    }
+
+    #[test]
+    fn trusted_signers_replace_pinned_and_fail_closed() {
+        let env = |k: &str| (k == TRUSTED_SIGNERS_ENV).then(|| "uhCAkExtra, ,".to_string());
+        let pinned = JoiningConfig::mainnet().joining_server_signer;
+        let seed = vec!["uhCAkSeed".to_string()];
+        assert_eq!(
+            trusted_signers_for(Universe::Production, &seed, env),
+            vec!["uhCAkSeed".to_string()]
+        );
+        assert!(!trusted_signers_for(Universe::Production, &seed, env).contains(&pinned));
+        // Development placeholder: trusts nothing, no pinned fallback.
+        let placeholder = vec![
+            "PLACEHOLDER-unyt-signer".to_string(),
+            "TODO-development-unyt-signer".to_string(),
+            "".to_string(),
+        ];
+        assert!(trusted_signers_for(Universe::Staging, &placeholder, |_| None).is_empty());
+        assert!(trusted_signers_for(Universe::Development, &placeholder, |_| None).is_empty());
+        // Only development takes env signers.
+        assert_eq!(
+            trusted_signers_for(Universe::Development, &placeholder, env),
+            vec!["uhCAkExtra".to_string()]
+        );
+        assert!(trusted_signers_for(Universe::Staging, &placeholder, env).is_empty());
     }
 }

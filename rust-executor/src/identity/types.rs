@@ -73,8 +73,12 @@ pub struct IdentityStatus {
     /// Set while the configured store answers the log behind the cache (a store restored from
     /// a backup, or not caught up): the cached log answers meanwhile. `null` once it catches up.
     pub store_behind: Option<StoreBehind>,
-    /// The identity store this executor uses (the config's, else its network seed's), and
-    /// whether it trusts a key for it; `null` when it has none (a network without a store).
+    /// Set while the store's log holds an event of a later format than this build reads: the
+    /// cached log (the events before it) answers meanwhile, and this build signs nothing on the
+    /// identity. Not stored: every status call reads the store again.
+    pub newer_format: Option<NewerFormat>,
+    /// The identity store this executor uses (the config's, else its universe seed's), and
+    /// whether it trusts a key for it; `null` when it has none (a universe without a store).
     pub store: Option<StoreInfo>,
 }
 
@@ -88,6 +92,12 @@ pub struct StoreInfo {
     /// keys). Without one it accepts no head from it, so no `did:scid` record verifies, and
     /// `identity.publish` and `identity.claimOffer` refuse `no-store-keys`.
     pub trusted: bool,
+    /// The interface number the store's `/v1/health` names (`0`: it names none); `null` when the
+    /// store did not answer, or was not asked (`identity.status` only).
+    pub protocol: Option<u32>,
+    /// The store serves an older interface than this build needs: it lacks routes a flow calls,
+    /// and the person is told to update it (`ad4m_ldk::identity::STORE_PROTOCOL`).
+    pub outdated: bool,
 }
 
 /// The configured store answering a log behind this executor's cache (`identity.status`).
@@ -100,6 +110,17 @@ pub struct StoreBehind {
     /// The seq of the store's head at its last answer; `null` when it answered no log.
     #[ts(type = "number | null")]
     pub seq: Option<u64>,
+}
+
+/// The first event of a format this build cannot read (`identity.status`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct NewerFormat {
+    /// The seq of that event.
+    #[ts(type = "number")]
+    pub seq: u64,
+    /// Its format, `coasys/<n>`.
+    pub format: String,
 }
 
 /// `identity.log` params.

@@ -43,7 +43,7 @@ pub async fn run(command: DevFunctions) -> Result<()> {
 
             let run_handle = tokio::task::spawn(run_executor(rust_executor::Ad4mConfig {
                 app_data_path: Some(ad4m_test_dir_clone),
-                network_bootstrap_seed: None,
+                bootstrap_seed: None,
                 language_language_only: Some(false),
                 run_dapp_server: Some(false),
                 // Off the default port, so a running dev executor is not in the
@@ -136,10 +136,14 @@ pub async fn run(command: DevFunctions) -> Result<()> {
             let seed_proto: SeedProto = serde_json::from_str(&seed_proto)?;
             green_ln!("Loaded seed prototype file!\n");
 
-            //Create a new ~/.ad4m-publish path with agent.json file supplied
+            //Create a new ~/.ad4m-publish path (`-staging` or `-dev` after it for a build of
+            //another universe) with agent.json file supplied
             let data_path = dirs::home_dir()
                 .expect("Could not get home directory")
-                .join(".ad4m-publish");
+                .join(format!(
+                    ".ad4m-publish{}",
+                    rust_executor::runtime_service::selected_universe().folder_suffix()
+                ));
             let data_path_files = std::fs::read_dir(&data_path);
             if data_path_files.is_ok() {
                 fs::remove_dir_all(&data_path)?;
@@ -160,15 +164,20 @@ pub async fn run(command: DevFunctions) -> Result<()> {
 
             green_ln!("Creating temporary bootstrap seed for publishing purposes...\n");
             let lang_lang_source = fs::read_to_string(&seed_proto.language_language_ref)?;
+            let universe = rust_executor::runtime_service::selected_universe();
+            let base: BootstrapSeed =
+                serde_json::from_str(rust_executor::runtime_service::embedded_seed(universe))?;
             let temp_bootstrap_seed = BootstrapSeed {
                 trusted_agents: vec![],
                 known_link_languages: vec![],
                 language_language_bundle: lang_lang_source.clone(),
-                identity_store: None,
+                universe,
                 direct_message_language: String::from(""),
                 agent_language: String::from(""),
                 perspective_language: String::from(""),
                 neighbourhood_language: String::from(""),
+                file_storage_language: String::from(""),
+                ..base
             };
             let temp_publish_bootstrap_path = data_path.join("publishing_bootstrap.json");
             green_ln!(
@@ -204,9 +213,7 @@ pub async fn run(command: DevFunctions) -> Result<()> {
 
             let run_handle = tokio::task::spawn(run_executor(rust_executor::Ad4mConfig {
                 app_data_path: Some(data_path.to_str().unwrap().to_string()),
-                network_bootstrap_seed: Some(
-                    temp_publish_bootstrap_path.to_str().unwrap().to_string(),
-                ),
+                bootstrap_seed: Some(temp_publish_bootstrap_path.to_str().unwrap().to_string()),
                 language_language_only: Some(true),
                 run_dapp_server: Some(false),
                 port: None,
@@ -372,6 +379,14 @@ fn exit_with(outcome: Result<()>, workflow: &str) -> ! {
     }
 }
 
+/// 32 random bytes, hex-encoded.
+fn random_admin_credential() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,12 +518,4 @@ mod tests {
         assert!(report.contains("could not connect"), "{report}");
         assert!(report.contains("port taken"), "{report}");
     }
-}
-
-/// 32 random bytes, hex-encoded.
-fn random_admin_credential() -> String {
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -1,6 +1,5 @@
 /// Utilities for recognizing and parsing assert queries
 /// These functions help identify and extract assertion operations from Prolog queries
-
 /// Check if a query contains assertion operations
 pub fn is_assert_query(query: &str) -> bool {
     query.contains("assert_link_and_triple")

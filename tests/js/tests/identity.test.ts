@@ -241,7 +241,8 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(before.deviceKey).to.match(/^z6Mk/);
         expect(before.deviceEnc).to.match(/^z6LS/);
         // The configured store (AD4M_IDENTITY_STORE_URL/KEYS) wins over the seed's, trusted.
-        expect(before.store).to.deep.equal({ url: store.url, trusted: true });
+        // The store's /v1/health names its interface number (ad4m_ldk STORE_PROTOCOL), which status reports.
+        expect(before.store).to.deep.equal({ url: store.url, trusted: true, protocol: 1, outdated: false });
 
         const created = await holder.send({ cmd: "create" });
         did = created.did;
@@ -488,12 +489,12 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(String(refused?.message ?? refused)).to.contain("no-operator");
 
         // With an operator recorded for another identity, the first link must come from it.
-        execSync(`"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --network-bootstrap-seed "${SEED_PATH}" --operator ${STRANGER}`);
+        execSync(`"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --bootstrap-seed "${SEED_PATH}" --operator ${STRANGER}`);
         refused = await c.client.identity.claimOffer(opened.link).then(() => null, (e) => e);
         expect(String(refused?.message ?? refused)).to.contain("first-link");
         // `init` never replaces a recorded operator.
         expect(() => execSync(
-            `"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --network-bootstrap-seed "${SEED_PATH}" --operator ${did}`,
+            `"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --bootstrap-seed "${SEED_PATH}" --operator ${did}`,
             { stdio: "pipe" },
         )).to.throw(/This executor's operator is/);
         expect((await c.client.identity.status()).did).to.be.null;
@@ -541,7 +542,9 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         };
         /** The notes that a logic read on the reader counts. */
         const counted = async () => (await RevocationNote.findAll(readerProxy)).map((n) => n.id).sort();
-        const shown = async () =>
+        /** The notes that a model read with the opt-in returns. Class membership reads
+         *  verified links only, so the opt-in does not add a note. */
+        const optedIn = async () =>
             (await RevocationNote.findAll(readerProxy, { includeUnverified: true })).map((n) => n.id).sort();
 
         // 1. d2 signs L1 before the revocation. The reader counts it, for the person.
@@ -641,10 +644,11 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(l3.person).to.equal(did);
 
         // 7. At the end, the logic read counts L1 and L3, not the late link. L1 is still
-        // valid. With includeUnverified, the late link is there too.
+        // valid. The late link is not evidence of class membership, also with includeUnverified.
         expect((await onReaderLink("l1"))!.verdict).to.deep.equal({ kind: "valid" });
         expect(await counted()).to.deep.equal(["rev://l1", "rev://l3"]);
-        expect(await shown()).to.deep.equal(["rev://l1", "rev://l3", "rev://late"]);
+        expect(await optedIn()).to.deep.equal(["rev://l1", "rev://l3"]);
+        expect((await onReaderLink("late"))!.verdict).to.deep.equal({ kind: "flagged" });
     });
 
     it("flags a pre-revocation link for a reader that syncs after the revocation", async () => {
@@ -807,7 +811,12 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         fs.writeFileSync(seedPath, JSON.stringify(seed));
         const e = await startNode("e", [], { seedPath, env: {} });
 
-        expect((await e.client.identity.status()).store).to.deep.equal({ url: store.url, trusted: true });
+        expect((await e.client.identity.status()).store).to.deep.equal({
+            url: store.url,
+            trusted: true,
+            protocol: 1,
+            outdated: false,
+        });
         // The seed's store serves the log under the seed's key: e resolves the DID at its head.
         const resolved = await e.client.identity.resolve(did, { fresh: true });
         const meta = resolved.didResolutionMetadata;
@@ -827,7 +836,17 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         await store.restart();
 
         for (let i = 0; i < 2; i++) {
-            const log = await a.client.identity.log(did, 0, true);
+            // A read that asks for the store's log (the kind a signing flow makes) fails while
+            // the store is behind: a cached prefix is no basis to sign on. A read from the cache
+            // still answers A's whole history.
+            let refused = "";
+            try {
+                await a.client.identity.log(did, 0, true);
+            } catch (e) {
+                refused = String(e);
+            }
+            expect(refused, "a fresh read of a log the store is behind on fails").to.match(/unavailable/);
+            const log = await a.client.identity.log(did, 0, false);
             expect(log.events).to.have.length(3);
             expect(log.head!.seq).to.equal(2);
             expect(log.fork).to.be.null;

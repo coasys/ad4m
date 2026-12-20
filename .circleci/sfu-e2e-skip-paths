@@ -11,11 +11,9 @@
 # rust-toolchain.toml and .circleci/.
 
 # Docs and other apps.
-docs/
 docs-src/
 ui/
 ad4m-hooks/
-test-runner/
 plugins/
 
 # Deployment and repo tooling.
@@ -44,8 +42,6 @@ tests/js/helpers/ai-models.ts
 tests/js/helpers/ai-upstream.ts
 tests/js/helpers/ai-wind-tunnel/
 tests/js/helpers/identity.ts
-tests/js/demo-multi-user.js
-tests/js/demo-working.js
 tests/js/email-verification-test-with-setup.sh
 tests/js/test-multi-user-with-setup.sh
 tests/binaries.bats

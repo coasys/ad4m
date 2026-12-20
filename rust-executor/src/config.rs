@@ -80,10 +80,10 @@ pub fn get_global_config() -> Ad4mConfig {
 /// Set the global SMTP config (called during server initialization)
 pub fn set_smtp_config(config: Option<SmtpConfig>) -> Result<(), AnyError> {
     let mut smtp_config = SMTP_CONFIG.lock().map_err(|e| {
-        AnyError::from(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("Failed to acquire SMTP config mutex lock: {}", e),
-        ))
+        AnyError::from(std::io::Error::other(format!(
+            "Failed to acquire SMTP config mutex lock: {}",
+            e
+        )))
     })?;
     *smtp_config = config;
     Ok(())
@@ -113,7 +113,7 @@ pub struct SmtpConfig {
 #[serde(rename_all = "camelCase")]
 pub struct Ad4mConfig {
     pub app_data_path: Option<String>,
-    pub network_bootstrap_seed: Option<String>,
+    pub bootstrap_seed: Option<String>,
     pub language_language_only: Option<bool>,
     pub run_dapp_server: Option<bool>,
     pub port: Option<u16>,
@@ -171,8 +171,8 @@ pub struct Ad4mConfig {
     /// This executor serves the custody channel: the desktop app's custody service, which keeps
     /// the master key, reads the main agent's device keys from it and reads the sealed messages
     /// of the main agent's joined inbox, which the executor keeps for it and never opens (a
-    /// master key in them is sealed to the custody service's own key); with the custody credential on a loopback listener (`--custody-channel`). Never together
-    /// with multi-user mode ([`refuse_custody_channel_with_multi_user`]), never without a custody
+    /// master key in them is sealed to the custody service's own key); with the custody credential on a loopback listener (`--custody-channel`). It runs with
+    /// multi-user mode too: it serves only the owner's main agent, never a tenant. Never without a custody
     /// credential ([`refuse_custody_channel_without_its_credential`]).
     pub custody_channel: Option<bool>,
     /// The custody channel's own credential: the first line of stdin at start
@@ -239,7 +239,7 @@ pub struct Ad4mConfig {
     /// the least-loaded node.
     pub sfu_preferred_node: Option<String>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
-    /// `storeUrl` setting. Unset: the network seed's `identityStore`, else no store.
+    /// `storeUrl` setting. Unset: the universe seed's `identityStore`, else no store.
     pub identity_store_url: Option<String>,
     /// `identity.storeKeys`: the store keys (Ed25519 multikeys) a head from the store must be
     /// signed by. A list, so the store's key can rotate. Unset: the seed's store keys when
@@ -387,10 +387,10 @@ impl Ad4mConfig {
                     .expect("Could not convert data path to string"),
             );
         }
-        if self.network_bootstrap_seed.is_none() {
+        if self.bootstrap_seed.is_none() {
             let mut data_path = PathBuf::from(self.app_data_path.clone().unwrap());
             data_path.push("mainnet_seed.seed");
-            self.network_bootstrap_seed = Some(
+            self.bootstrap_seed = Some(
                 data_path
                     .into_os_string()
                     .into_string()
@@ -412,11 +412,30 @@ impl Ad4mConfig {
         if self.run_holochain.is_none() {
             self.run_holochain = Some(true);
         }
-        if self.hc_proxy_url.is_none() {
-            self.hc_proxy_url = Some("ws://bootstrap.ad4m.dev:4433".to_string());
+        // Holochain bootstrap and relay default to the active universe seed's. `active_seed`
+        // falls back to the compiled-in seed of the selected universe when no seed file is
+        // loaded yet (prepare runs before the runtime service starts), and it takes the
+        // runtime lock only for the clone, so calling it here cannot deadlock.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hc_proxy_url.is_none() || self.hc_bootstrap_url.is_none() {
+            let seed = crate::runtime_service::active_seed();
+            if self.hc_proxy_url.is_none() {
+                self.hc_proxy_url = Some(seed.holochain_relay.clone());
+            }
+            if self.hc_bootstrap_url.is_none() {
+                self.hc_bootstrap_url = Some(seed.holochain_bootstrap.clone());
+            }
         }
-        if self.hc_bootstrap_url.is_none() {
-            self.hc_bootstrap_url = Some("http://bootstrap.ad4m.dev:4433".to_string());
+        // The web build has no seed service and runs no Holochain conductor: the
+        // fields keep the defaults they had before the universe seeds.
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.hc_proxy_url.is_none() {
+                self.hc_proxy_url = Some("ws://bootstrap.ad4m.dev:4433".to_string());
+            }
+            if self.hc_bootstrap_url.is_none() {
+                self.hc_bootstrap_url = Some("http://bootstrap.ad4m.dev:4433".to_string());
+            }
         }
         if self.hc_use_bootstrap.is_none() {
             self.hc_use_bootstrap = Some(true);
@@ -444,6 +463,24 @@ impl Ad4mConfig {
     /// Multi-user mode never starts without a credential, testing flag or not: a
     /// caller with no token on a loopback listener would be the operator, so any
     /// user on the host (or a user who drops their token) could act as every user.
+    /// The service URLs `runtime.info` publishes to every caller (`Guard::Open`) must not carry
+    /// credentials: a URL with a user name, a password, a query or a fragment is refused at
+    /// start, with the setting named. The descriptor strips the same parts again as a second
+    /// line (`runtime_service::public_url`).
+    pub fn check_public_service_urls(&self) -> Result<(), String> {
+        for (name, url) in [
+            ("hcBootstrapUrl", &self.hc_bootstrap_url),
+            ("hcRelayUrl", &self.hc_relay_url),
+            ("hcProxyUrl", &self.hc_proxy_url),
+            ("identity.storeUrl", &self.identity_store_url),
+        ] {
+            if let Some(url) = url {
+                refuse_credential_url(name, url)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_admin_credential(&self) -> Result<(), String> {
         if self.admin_credential.is_some() {
             return Ok(());
@@ -546,20 +583,6 @@ pub fn refuse_multi_user_from_db(
             "Refusing to start: multi-user mode is on in this executor's database. {}",
             MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR
         ));
-    }
-    Ok(())
-}
-
-/// The custody channel and multi-user mode never run together: the channel hands a master key
-/// to the process that started the executor, and on a multi-user executor that is a host, not
-/// the person whose key it is. The one place of this rule: the CLI (exit 78), `run` (with the mode
-/// read from the database) and `user.setMultiUserEnabled` all call it.
-pub fn refuse_custody_channel_with_multi_user(
-    custody_channel: bool,
-    multi_user_on: bool,
-) -> Result<(), String> {
-    if custody_channel && multi_user_on {
-        return Err(CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR.to_string());
     }
     Ok(())
 }
@@ -701,12 +724,6 @@ pub fn is_custody_credential(token: &str) -> bool {
         .is_some_and(|custody| !custody.is_empty() && custody.expose_for_compare(token))
 }
 
-/// Why an executor refuses the custody channel with multi-user mode.
-pub const CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR: &str =
-    "Refusing the custody channel with multi-user mode: the channel gives a master key to the \
-     process that started the executor, which on a multi-user executor is not the key's owner. \
-     Start without --custody-channel, or turn multi-user mode off.";
-
 /// Why `run` refused to start; names both ways out.
 pub const NO_ADMIN_CREDENTIAL_ERROR: &str =
     "Refusing to start: no admin credential is set, and without one every caller \
@@ -749,8 +766,7 @@ pub fn validate_shared_backend_url(url: &str, label: &str) -> Result<(), String>
     }
 
     // HTTP only allowed for local/Docker addresses
-    if lower.starts_with("http://") {
-        let host_part = &lower["http://".len()..];
+    if let Some(host_part) = lower.strip_prefix("http://") {
         // Strip path, query, fragment to get host:port
         let host_and_port = host_part.split('/').next().unwrap_or(host_part);
         // IPv6 addresses use [addr]:port — extract the bracketed address intact
@@ -815,7 +831,7 @@ impl Ad4mConfig {
         Ad4mConfig {
             query_deadline_secs: None,
             app_data_path: None,
-            network_bootstrap_seed: None,
+            bootstrap_seed: None,
             language_language_only: None,
             run_dapp_server: None,
             port: None,
@@ -916,6 +932,18 @@ mod tests {
         assert!(prepared(Some(true)).check_admin_credential().is_ok());
     }
 
+    /// The start checks the universe of `data_folder()` before `prepare()` runs: with no
+    /// `app_data_path`, that must be the folder `prepare()` then picks, or the check would read
+    /// one folder and the executor open another.
+    #[test]
+    fn the_data_folder_checked_before_prepare_is_the_one_prepare_picks() {
+        let mut config = Ad4mConfig::unprepared();
+        assert!(config.app_data_path.is_none());
+        let checked = config.data_folder();
+        config.prepare();
+        assert_eq!(PathBuf::from(config.app_data_path.unwrap()), checked);
+    }
+
     /// `prepare()` turns an empty credential into `None`, so every reader after
     /// it (capabilities, the MCP bind host and auth) sees the same "no
     /// credential" that `check_admin_credential` refused or let through.
@@ -985,18 +1013,6 @@ mod tests {
         };
         assert!(single_user.check_admin_credential().is_ok());
         assert!(MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR.contains("--admin-credential"));
-    }
-
-    /// The custody channel refuses multi-user mode, whichever came first; each alone passes.
-    #[test]
-    fn the_custody_channel_refuses_multi_user_mode() {
-        assert_eq!(
-            refuse_custody_channel_with_multi_user(true, true).unwrap_err(),
-            CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
-        );
-        assert!(refuse_custody_channel_with_multi_user(true, false).is_ok());
-        assert!(refuse_custody_channel_with_multi_user(false, true).is_ok());
-        assert!(refuse_custody_channel_with_multi_user(false, false).is_ok());
     }
 
     /// A custody credential of the shape the desktop app makes (a UUID).
@@ -1080,16 +1096,14 @@ mod tests {
             b"\xff\xfe\n",
         ] {
             let error = read_custody_credential(&mut std::io::Cursor::new(refused), &admin)
-                .err()
-                .expect("refused");
+                .expect_err("refused");
             assert_eq!(
                 error, CUSTODY_CHANNEL_WITHOUT_CREDENTIAL_ERROR,
                 "{refused:?}"
             );
         }
         let error = read_custody_credential(&mut std::io::Cursor::new(b"admin\n"), &admin)
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert_eq!(error, CUSTODY_CREDENTIAL_IS_ADMIN_CREDENTIAL_ERROR);
         assert!(!error.contains("admin\n"));
     }
@@ -1103,7 +1117,7 @@ mod tests {
             read_custody_credential(&mut std::io::Cursor::new(format!("{value}\n")), &None)
         };
         for short in ["x", &"x".repeat(CUSTODY_CREDENTIAL_MIN_BYTES - 1)] {
-            let error = read(short).err().expect("refused");
+            let error = read(short).expect_err("refused");
             assert_eq!(error, CUSTODY_CREDENTIAL_TOO_SHORT_ERROR, "{short}");
             assert_eq!(
                 refuse_custody_channel_without_its_credential(true, &Some(short.into()), &None)
@@ -1331,4 +1345,23 @@ mod tests {
         assert!(validate_shared_backend_url("HTTP://LOCALHOST:8787/path", "TEST").is_ok());
         assert!(validate_shared_backend_url("HTTPS://API.COASYS.ORG/path", "TEST").is_ok());
     }
+}
+
+/// Refuses a service URL that carries credentials (user name, password, query, fragment):
+/// `runtime.info` publishes it to every caller. `name` is the setting, for the message.
+pub fn refuse_credential_url(name: &str, url: &str) -> Result<(), String> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(()); // Not ours to judge here; the service that uses it reports a bad URL.
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "{name} must not carry credentials: runtime.info publishes it to every caller. \
+             Remove the user name, password, query and fragment from the URL"
+        ));
+    }
+    Ok(())
 }

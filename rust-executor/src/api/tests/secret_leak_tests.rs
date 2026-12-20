@@ -124,13 +124,13 @@ impl RuntimeServiceGuard {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("seed.json");
-        let empty = json!({
-            "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-            "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-            "languageLanguageBundle": "",
-        });
+        let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+            universe: crate::runtime_service::selected_universe(),
+            ..Default::default()
+        })
+        .unwrap();
         std::fs::write(&seed, empty.to_string()).unwrap();
-        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned());
+        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned()).unwrap();
         assert!(RuntimeService::global_instance().lock().unwrap().is_some());
         RuntimeServiceGuard
     }
@@ -174,7 +174,7 @@ fn perspective(owners: Option<Vec<String>>) -> String {
 /// What the parameters of a call refer to.
 struct Fixture {
     main_did: String,
-    user_email: String,
+    user_did: String,
     perspective: String,
     model_id: String,
     ai_session: String,
@@ -229,7 +229,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "runtime.verifySignature" => {
             json!({ "did": fx.main_did, "data": "leak", "signedData": "00" })
         }
-        "user.wallet" => json!({ "email": fx.user_email }),
+        "user.wallet" => json!({ "did": fx.user_did }),
         "sfu.getConfig" | "sfu.sfuPeerForNeighbourhood" | "sfu.sfuPeersForNeighbourhood" => {
             json!({ "neighbourhoodUrl": "neighbourhood://leak" })
         }
@@ -496,7 +496,7 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
 
     let fixture = Fixture {
         main_did,
-        user_email: user_email.clone(),
+        user_did: user_did.clone(),
         perspective: main_perspective.clone(),
         model_id: model_id.clone(),
         ai_session,

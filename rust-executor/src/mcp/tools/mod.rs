@@ -187,7 +187,6 @@ impl ServerHandler for Ad4mMcpHandler {
                 website_url: Some("https://ad4m.dev".to_string()),
             },
             instructions: Some(SERVER_INSTRUCTIONS.to_string()),
-            ..Default::default()
         }
     }
 
@@ -910,13 +909,14 @@ pub(crate) mod test_support {
             use crate::runtime_service::RuntimeService as Service;
             let dir = tempfile::tempdir().expect("a temp dir");
             let seed = dir.path().join("seed.json");
-            let empty = json!({
-                "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-                "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-                "languageLanguageBundle": "",
-            });
+            let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+                universe: crate::runtime_service::selected_universe(),
+                ..Default::default()
+            })
+            .expect("a seed serialises");
             std::fs::write(&seed, empty.to_string()).expect("a seed file");
-            Service::init_global_instance(seed.to_string_lossy().into_owned());
+            Service::init_global_instance(seed.to_string_lossy().into_owned())
+                .expect("the seed loads");
             RuntimeService
         }
     }
@@ -943,7 +943,7 @@ pub(crate) mod test_support {
             "target_class": format!("attack://{class}"),
             "constructor_actions": [{
                 "action": "addLink", "source": "this",
-                "predicate": "rdf://type", "target": format!("attack://{class}"),
+                "predicate": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "target": format!("attack://{class}"),
             }],
             "properties": [
                 {

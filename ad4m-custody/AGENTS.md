@@ -6,14 +6,18 @@ here: the Tauri app links this crate into its main process, and the Electron app
 the flows, reading the identity store from the executor — for both shells.
 
 `DesktopVault` keeps master keys over the macOS keychain, or sealed under a passphrase (Argon2id,
-XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin`
+XChaCha20-Poly1305) in the Linux Secret Service, or in `<data dir>/coasys/custody/<scid>.bin` (`<data dir>/coasys-production/custody` for a production app, `<data dir>/coasys-dev/custody` for a development build)
 (mode 0600) — on Linux where there is no Secret Service (`$XDG_DATA_HOME`), and on macOS where the
 build lacks the `keychain-access-groups` entitlement (`~/Library/Application Support`), which the
 data-protection keychain requires: an unsigned or ad-hoc-signed build, as a dev build is (the app
 writes and deletes a test item once at start: only a write shows the missing entitlement, a read
 finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
-account and both desktop apps on the computer, so each key is used wherever it already rests — a
+account and every desktop app of the same universe on the computer (a production app has its own folder,
+and its names in the keychain and the Secret Service start with `production:`, `host::secret_namespace`;
+a development build, one nobody sealed, has the folder `coasys-dev` and the prefix `development:`;
+staging keeps the folder and the bare names of the builds made before the universes split, which
+were staging builds, so their keys stay found and a production build never sees them; `host::Universe` is `ad4m_ldk::universe::Universe`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
 keychain beside it asks for none — and only a new key goes to the keychain or the Secret Service
 when this build can use one. Nothing moves on its own; a key kept on both sides, or a store that
@@ -75,7 +79,10 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 ## The sidecar
 
-`ad4m-custody --executor-port <port> [--custody-dir <dir>]`. It reaches the executor with the
+`ad4m-custody --executor-port <port> --universe <development|staging|production|local> [--custody-dir <dir>]`. The
+universe is required (exit 2 without it): an app of one universe keeps its master keys, pending incepts and
+Secret Service / keychain item names apart from the other two's (see below). A `--custody-dir` override must
+name a different directory for each universe, or the two share one file vault. It reaches the executor with the
 **custody credential** — the one the executor's `--custody-channel` admits, distinct from the admin
 credential the app's window gets — and reads it from the **first line of its stdin**, before any
 request. Never an argument (`ps` shows arguments to every user) and never the environment (a process's
@@ -164,23 +171,28 @@ The copies made before the sidecar have no such guarantee, and cannot be given o
 
 ## The identity store
 
-**The network names its identity store, not the app.** The executor's bootstrap seed carries
+**The universe names its identity store, not the app.** The executor's bootstrap seed carries
 `identityStore: { url, keys }` — the store's URL and the keys that sign its heads — and the
 executor uses that store unless it is given another. An app holds no store URL or key of its own; the
-mainnet seed names `https://store.ad4m.dev` and its key, so an ordinary build makes, links and
-revokes identities with no configuration. An account set up before seeds carried `identityStore`
-keeps its old `mainnet_seed.seed` (both apps run `init` only when there is none); the executor
-reads a seed without the field as its compiled-in network's store, so that account needs nothing
-either.
+mainnet seed names its store and key (`https://store.coasys.id` in a production release,
+`https://store.ad4m.dev` in every other build, fixed when it is built), so an ordinary build
+makes, links and revokes identities with no configuration. Every seed field is required: an account
+set up before seeds carried `identityStore` keeps its old `mainnet_seed.seed` (both apps run `init`
+only when there is none), and an executor built for a release that still defaulted the missing
+fields reads it; a seed that does not parse as the current full shape is refused — `init`
+writes nothing over it. To recover, remove the old `mainnet_seed.seed` and run `init` on the
+folder again: it writes the build's seed (the rest of the folder predates the universes and
+belongs to staging, so a build of another universe's should start on a fresh folder instead).
 
-A build on another store passes it to the executor as two settings, named as the executor's own CLI
+A staging or dev build on another store passes it to the executor as two settings, named as the executor's own CLI
 names them: `AD4M_IDENTITY_STORE_URL` (where the store is) and `AD4M_IDENTITY_STORE_KEYS` (its
 signing keys, comma-separated multikeys — the executor accepts a head from the store only when one
 of these signed it). Given, they win over the seed's store. The Tauri app reads each from its
 run-time environment, and otherwise from the value the build was compiled with (`option_env!`), so
 a build handed to somebody carries them; the Electron app passes its environment to the executor it
 starts. Either app only passes them on: nothing in an app — this crate and the sidecar included —
-reads them to decide anything.
+reads them to decide anything. A production build refuses either setting and does not start: it
+uses only the store its sealed seed names.
 
 ```sh
 # A demo Tauri build that carries its store. Set both while compiling; cargo rebuilds when they change.
@@ -200,7 +212,7 @@ app and the sidecar alike; it restates no rule of the executor's. Link a device 
 its offer link, which the claiming device publishes through.
 
 **With no store, or one the executor trusts no key for, nothing can make or change an identity, and
-the app says so.** That is a network whose seed names no store, or a build that names a store URL
+the app says so.** That is a universe whose seed names no store, or a build that names a store URL
 without its key: the executor would refuse every publish (`no-store-keys`). So the custody service
 refuses make, add-device, unlink and revoke before anything starts — before any words are made — and
 reports `blocked` in its public state. The first-run screen then draws "Make my identity here"
@@ -270,8 +282,13 @@ Beside it, `custody-notes.json` holds the identity client's custody notes: per i
 key, that device's account of its own custody decisions (a key kept here whose record mark is owed,
 a release). The notes do not replace `owed-marks.json`. The client reads the note to know that a
 take or promote here still owes its mark, so `publicState` runs `refresh_master` for it, and while
-it stays owed `publicState` answers `masterWaiting`, so that `take-master` makes the mark from the
-note, after asking a sealed item's passphrase. The notes are not secret, and a notes file that was
+it stays owed `publicState` answers `recordOwed`, apart from `masterWaiting`, so that `take-master`
+makes the mark from the note, after asking a sealed item's passphrase. A take that kept the key and
+failed its record write leaves the inbox message too, so both can be true; which card the app shows
+then is item 11 of `mental-models/agents/identity/person-identity/README.md` (the waiting key, whose
+take makes the mark). With only `recordOwed`, the Devices page shows "Finish setting up this
+computer", and a
+make whose record write failed ends on `identity-ready` with a `note` that says so. The notes are not secret, and a notes file that was
 written and is gone is an error, never "no note".
 
 A kept key can also be lost with no removal (a wiped store, a reinstall), and the record then still
@@ -531,7 +548,12 @@ What did not happen yet is said on the last screen (`Linked.note`):
 On the device, a master key waiting in its inbox stays there (`masterWaiting`) until the person takes
 it with `take-master`. Where the store unlocks itself (the macOS keychain) it asks for nothing more:
 the key is then behind the OS unlock like any other, and the device marks itself a holder in the
-private record (a mark that fails is owed, see Marks above). A sealed store (a passphrase file, the
+private record (a mark that fails is owed, see Marks above). An error from the identity service
+reaches a screen only as a sentence (`ad4m-identity-steps` `rpc_sentence`); the raw code and
+message go to the log. A refusal of the identity itself (publish refused for good) is said by
+`refusal_sentence`, which points at Discard and never says to try again. A create retried after
+its publish failed finishes the kept incept; its screen carries the "device list wasn't saved"
+note while the custody receipt is still owed. A sealed store (a passphrase file, the
 Linux Secret Service) asks for the passphrase, or for a new one when this computer keeps no master
 key yet.
 
@@ -545,7 +567,7 @@ fails is logged, and the next take only acknowledges.
 
 `publicState` carries what the Devices page draws: `devices` (the private record's names, kinds and
 `holdsMaster`: `true`, `false` or `"offered"`), `requests` (what other devices asked, never their
-signed parts), `masterWaiting`, `pending`, `unsent`, `masterLeft` and `encMismatch` (the log lists another enc key for this computer
+signed parts), `masterWaiting`, `recordOwed` (the mark or the device list is still owed, apart from `masterWaiting`; both are defined in `mental-models/agents/identity/person-identity/README.md`), `pending`, `unsent`, `masterLeft`, `blocked` (the store is untrusted or out of date: `identity.status.store.outdated`, said as "The identity service is out of date": while it is set, no step that publishes to or writes the store starts, and the state read skips its automatic refresh of keys and record; its reads and the forgetting of a key kept for an identity this computer no longer speaks for (`forget_unlinked`) still run. `remove-master` does not: its safe removal acknowledges a master key waiting in the inbox and may write the record, so it is refused whole with the same sentence, the kept key staying. One check, `store_block` (which also says `NO_STORE`), is applied by `trusted_store` (create, link, scan, show-code, answer, revoke, unlink, rotate, restore), by `holder_of` (so also retry-send and rename), and by the take-master, ask-master and remove-master steps) and `encMismatch` (the log lists another enc key for this computer
 than the one kept here: a master key sent to it cannot be opened, and `take-master` and `ask-master`
 say to revoke this computer and link it again). Saying no to a request is closing the window: the
 request waits until it expires.

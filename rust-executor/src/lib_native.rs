@@ -28,6 +28,7 @@ pub mod secret;
 pub mod sfu;
 pub mod unyt_join;
 pub mod unyt_service;
+pub mod unyt_testnet;
 pub mod user_management;
 pub mod utils;
 pub mod wallet;
@@ -309,6 +310,51 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // start it (`exit::request_shutdown`), and it exits with the reason they give.
     let shutdown_rx = exit::graceful_stop_channel();
 
+    // A data folder of another universe is not run, and nothing in it is opened or swept first:
+    // it holds that universe's identities and store. A seed file whose universe cannot be read
+    // refuses the same way. With no `app_data_path`, the folder checked is the default that
+    // `prepare` picks later.
+    if let Err(e) = init::check_data_folder_universe(&config.data_folder()) {
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
+    }
+
+    if let Err(e) =
+        runtime_service::check_environment_for(runtime_service::selected_universe(), |key| {
+            std::env::var(key).ok()
+        })
+    {
+        // This precedes logger initialization; stderr makes a CLI refusal actionable too.
+        eprintln!("Universe configuration refused: {e}");
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
+    }
+
+    // Load the checked seed before prepare resolves transport defaults, so URLs come from
+    // this folder's active seed rather than a second compiled-in default.
+    let seed_path = config
+        .bootstrap_seed
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| config.data_folder().join("mainnet_seed.seed"));
+    if seed_path.exists() {
+        let text = std::fs::read_to_string(&seed_path).map_err(|e| e.to_string());
+        match text.and_then(|text| init::check_seed_text(&text).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                if let Err(handle) = load_runtime_seed(seed_path.to_string_lossy().into_owned()) {
+                    return handle;
+                }
+            }
+            Err(e) => {
+                return refused_start(
+                    exit::StartRefused::new(exit::ExitReason::ConfigRefused, e).into(),
+                )
+            }
+        }
+    }
+
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
     // It is the process's only handler for them: the executor binaries install none of their
     // own (one would replace this one). SIGHUP, a closed terminal, gets the same cleanup, unless
@@ -423,7 +469,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     config.prepare();
 
-    if let Err(message) = config.check_admin_credential() {
+    if let Err(message) = config
+        .check_admin_credential()
+        .and_then(|()| config.check_public_service_urls())
+    {
         error!("{}", message);
         panic!("{}", message);
     }
@@ -601,14 +650,19 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // A turn left `running` by the process that just died is interrupted, not still going.
     ai_sessions::service::startup_sweep();
 
-    // The seed names the network's identity store, which the identity module reads below.
+    // The seed names the universe's identity store, which the identity module reads below. A
+    // folder without a seed file starts without the runtime service, as before; a seed file
+    // that is there and fails to load refuses the start.
     info!("Initializing Runtime service...");
-    RuntimeService::init_global_instance(
-        std::path::Path::new(&config.app_data_path.clone().unwrap().to_string())
-            .join("mainnet_seed.seed")
-            .to_string_lossy()
-            .into_owned(),
-    );
+    let seed_path = config
+        .bootstrap_seed
+        .clone()
+        .expect("prepare sets the seed path");
+    if std::path::Path::new(&seed_path).exists() {
+        if let Err(handle) = load_runtime_seed(seed_path) {
+            return handle;
+        }
+    }
 
     // Grants are the allowlist of tokens: load them before the identity module starts its
     // watchers, so a verdict change they answer acts on the loaded grants (a revoked row is
@@ -655,12 +709,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     let multi_user_on = crate::user_management::is_multi_user_enabled();
     if let Err(reason) =
         crate::config::refuse_multi_user_from_db(&config.admin_credential, multi_user_on)
-            .and_then(|()| {
-                crate::config::refuse_custody_channel_with_multi_user(
-                    config.custody_channel == Some(true),
-                    multi_user_on,
-                )
-            })
             .and_then(|()| {
                 crate::config::refuse_custody_channel_without_its_credential(
                     config.custody_channel == Some(true),
@@ -852,9 +900,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 return;
             }
             // Wait for the conductor without a limit: the agent unlock may take a while.
-            while !crate::holochain_service::maybe_get_holochain_service()
+            while crate::holochain_service::maybe_get_holochain_service()
                 .await
-                .is_some_and(|service| !service.is_stopped())
+                .is_none_or(|service| service.is_stopped())
             {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             }
@@ -889,7 +937,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
             // Drain dirty users
-            let dirty_emails: Vec<String> = {
+            let dirty_dids: Vec<String> = {
                 let mut set = match DIRTY_CREDIT_USERS.lock() {
                     Ok(set) => set,
                     Err(e) => {
@@ -900,7 +948,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 set.drain().collect()
             };
 
-            if dirty_emails.is_empty() {
+            if dirty_dids.is_empty() {
                 continue;
             }
 
@@ -912,16 +960,16 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     true // default to free on transient errors to avoid wrongly blocking users
                 }
             };
-            for email in &dirty_emails {
+            for did in &dirty_dids {
                 let free_access = if global_free {
                     true
                 } else {
-                    match crate::db_backend::db_backend().get_user_free_access(email) {
+                    match crate::db_backend::db_backend().get_agent_free_access(did) {
                         Ok(v) => v,
                         Err(e) => {
                             error!(
-                                "Credit flush: get_user_free_access failed for {}: {}",
-                                email, e
+                                "Credit flush: get_agent_free_access failed for {}: {}",
+                                did, e
                             );
                             continue;
                         }
@@ -930,28 +978,32 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 let remaining_credits = if free_access {
                     "unlimited".to_string()
                 } else {
-                    match crate::db_backend::db_backend().get_user_credits(email) {
+                    match crate::db_backend::db_backend().get_agent_credits(did) {
                         Ok(credits) => format!("{}", credits),
                         Err(e) => {
-                            error!("Credit flush: get_user_credits failed for {}: {}", email, e);
+                            error!("Credit flush: get_agent_credits failed for {}: {}", did, e);
                             continue;
                         }
                     }
                 };
                 let hot_wallet_address =
-                    match crate::db_backend::db_backend().get_user_hot_wallet(email) {
+                    match crate::db_backend::db_backend().get_agent_hot_wallet(did) {
                         Ok(v) => v,
                         Err(e) => {
                             error!(
-                                "Credit flush: get_user_hot_wallet failed for {}: {}",
-                                email, e
+                                "Credit flush: get_agent_hot_wallet failed for {}: {}",
+                                did, e
                             );
                             continue;
                         }
                     };
 
                 let info = crate::types::HostingUserInfo {
-                    email: email.clone(),
+                    did: did.clone(),
+                    email: crate::db_backend::db_backend()
+                        .get_email_by_did(did)
+                        .ok()
+                        .flatten(),
                     remaining_credits,
                     hot_wallet_address,
                     free_access,
@@ -1090,6 +1142,16 @@ fn failed_start(reason: String) -> JoinHandle<Result<(), AnyError>> {
     refused_start(deno_core::anyhow::anyhow!(reason))
 }
 
+/// Loads the seed into the runtime service. A seed that fails to load refuses the start
+/// (`ConfigRefused`, exit 78), so the executor never runs with a seed file it could not read.
+fn load_runtime_seed(path: String) -> Result<(), JoinHandle<Result<(), AnyError>>> {
+    RuntimeService::init_global_instance(path).map_err(|e| {
+        refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        )
+    })
+}
+
 /// [`failed_start`] with the error itself, so a [`exit::StartRefused`] keeps its exit code.
 fn refused_start(error: AnyError) -> JoinHandle<Result<(), AnyError>> {
     error!("{error}");
@@ -1177,6 +1239,23 @@ pub fn exit_when_api_fails(api_thread: JoinHandle<Result<(), AnyError>>) {
 mod start_tests {
     // Grants that did not load used to panic inside `run`, which the launcher runs in its own
     // process. The failure now comes back through the handle `run` returns.
+
+    // A seed file that exists but fails to load must stop the start with the config exit code,
+    // not leave the executor running without a runtime service.
+    #[test]
+    fn a_seed_that_fails_to_load_refuses_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.json");
+        std::fs::write(&seed, "not json").unwrap();
+        let handle = super::load_runtime_seed(seed.to_string_lossy().into_owned())
+            .expect_err("an unreadable seed refuses the start");
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(
+            super::exit::exit_code_of(&error),
+            super::exit::ExitReason::ConfigRefused.code()
+        );
+    }
+
     #[test]
     fn a_failed_start_reports_its_reason_through_the_handle() {
         let reason = super::failed_start("Could not load the grants: no database".to_string())

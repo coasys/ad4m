@@ -43,7 +43,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'agent.get': { did: 'did:test:123', perspective: new Perspective(), directMessageLanguage: 'lang://dm', identity: 'did:scid:coasys:1:QmTest' },
     'agent.status': { did: 'did:test:123', didDocument: 'doc', isInitialized: true, isUnlocked: true, identity: 'did:scid:coasys:1:QmTest' },
     // ── Identity ──
-    'identity.status': { did: 'did:scid:coasys:1:QmTest', deviceKey: 'z6MkTest', deviceEnc: 'z6LSTest', keyId: 'd1', revoked: null, head: null, fork: null, storeBehind: null, store: { url: 'https://store.ad4m.dev', trusted: true } },
+    'identity.status': { did: 'did:scid:coasys:1:QmTest', deviceKey: 'z6MkTest', deviceEnc: 'z6LSTest', keyId: 'd1', revoked: null, head: null, fork: null, storeBehind: null, newerFormat: null, store: { url: 'https://store.ad4m.dev', trusted: true } },
     'identity.claimOffer': (p: Record<string, unknown>) => ({ did: 'did:scid:coasys:1:QmTest', offerId: 'offer', matchCode: 'R7K Q2M', kind: 'node', expires: 1, needsAccept: false, echo: p }),
     'identity.acceptJoin': { accepted: true },
     'identity.cancelJoin': { cancelled: true },
@@ -219,7 +219,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'expression.interact': 'interaction-result',
 
     // ── Runtime ──
-    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true },
+    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true, universe: { name: 'test', seedHash: 'sha256:test-seed' } },
     'runtime.tlsDomain': 'test.domain.com',
     'runtime.quit': true,
     'runtime.openLink': true,
@@ -305,7 +305,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
 
     // ── Hosting ──
     'hosting.info': {
-        userInfo: { email: 'test@test.com', credits: 5, hotWalletAddress: null, freeAccess: false },
+        userInfo: { did: 'did:test:user', email: 'test@test.com', credits: 5, hotWalletAddress: null, freeAccess: false },
         rates: null,
         version: { dnaHash: null, buildVersion: 'test' },
     },
@@ -319,6 +319,9 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'runtime.unytHotAgentPubkey': 'unyt-hot-pubkey-456',
     'runtime.unytWalletBalance': { balance: '1000.50' },
     'runtime.unytWalletHistory': [],
+    'runtime.unytIncomingProposals': [{ id: 'uhCkkproposal', tx_type: 'Proposal' }],
+    'runtime.unytCommit': 'uhCkkcommitment',
+    'runtime.unytInitializeNetwork': { globalDefinition: 'uhCkkdefinition', units: [] },
     'runtime.unytVersionInfo': { installed: null, bundled: '0.61.0', installError: 'install failed' },
     'runtime.setUnytMembraneProof': true,
     'runtime.unytReinstallDna': true,
@@ -902,12 +905,14 @@ describe('PerspectiveClient', () => {
         freshClient.on('link-added', jest.fn(), { perspective: 'A' });
         await freshClient.perspective.snapshotByUUID('A');
         const ws = lastOf(MockWebSocket.instances);
-        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
+        // `runtime.info` names the universe the persistent tier keys on; it goes
+        // out once per socket open, behind the watch.
+        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'runtime.info', 'perspective.snapshot']);
 
         // Open socket: a listener added in the same tick as the call.
         freshClient.on('link-removed', jest.fn(), { perspective: 'A' });
         await freshClient.perspective.snapshotByUUID('A');
-        expect(ws.rpc.slice(2).map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
+        expect(ws.rpc.slice(3).map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
     });
 
     test('a failed events.watch is sent again, a bounded number of times', async () => {
@@ -1130,7 +1135,7 @@ describe('NeighbourhoodClient', () => {
         freshClient.neighbourhood.subscribeSfuDataChannel(data);
         await freshClient.runtime.sfuStatus();
         const ws = lastOf(MockWebSocket.instances);
-        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'sfu.status']);
+        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'runtime.info', 'sfu.status']);
         expect(ws.rpc[0].params).toEqual({ 'sfu-call-renegotiation-offer': null, 'sfu-data': null, 'sfu-migrate': null });
 
         const room = { neighbourhoodUrl: 'neighbourhood://n', roomName: 'r' };
@@ -1643,22 +1648,23 @@ describe('Multi-user and Hosting', () => {
     });
 
     test('setUserCredits() sets credits for a user', async () => {
-        const result = await ad4m.runtime.setUserCredits('user@test.com', 500);
+        const result = await ad4m.runtime.setUserCredits('did:test:user', 500);
         expect(result).toBe(true);
-        expect(lastRpcCall!.params.email).toBe('user@test.com');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
         expect(lastRpcCall!.params.amount).toBe(500);
     });
 
     test('setUserFreeAccess() toggles free access', async () => {
-        const result = await ad4m.runtime.setUserFreeAccess('user@test.com', true);
+        const result = await ad4m.runtime.setUserFreeAccess('did:test:user', true);
         expect(result).toBe(true);
-        expect(lastRpcCall!.params.email).toBe('user@test.com');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
         expect(lastRpcCall!.params.enabled).toBe(true);
     });
 
     test('userWalletAddress() returns wallet address', async () => {
-        const addr = await ad4m.runtime.userWalletAddress('user@test.com');
+        const addr = await ad4m.runtime.userWalletAddress('did:test:user');
         expect(addr).toBe('0x1234567890abcdef');
+        expect(lastRpcCall!.params.did).toBe('did:test:user');
     });
 
     test('emailTestModeEnable() enables email test mode', async () => {
@@ -1711,6 +1717,18 @@ describe('Unyt Integration', () => {
     test('unytWalletBalance() returns balance', async () => {
         const balance = await ad4m.runtime.unytWalletBalance();
         expect(balance).toEqual({ balance: '1000.50' });
+    });
+
+    test('unytIncomingProposals() lists the proposals', async () => {
+        expect(await ad4m.runtime.unytIncomingProposals()).toEqual([{ id: 'uhCkkproposal', tx_type: 'Proposal' }]);
+    });
+
+    test('unytInitializeNetwork() returns the definition and the units', async () => {
+        expect(await ad4m.runtime.unytInitializeNetwork()).toEqual({ globalDefinition: 'uhCkkdefinition', units: [] });
+    });
+
+    test('unytCommit() returns the commitment hash', async () => {
+        expect(await ad4m.runtime.unytCommit('uhCkkproposal')).toBe('uhCkkcommitment');
     });
 
     test('unytWalletHistory() returns history', async () => {
@@ -1810,7 +1828,7 @@ describe('Ad4mClient', () => {
             requestId: 'app1', token: 'tok', revoked: null,
             auth: { appName: 'a', appDesc: 'd', appDomain: null, appUrl: null, appIconPath: null, capabilities: null, userEmail: null },
         }));
-        ws.emit(event('hosting-user-info-changed', { email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
+        ws.emit(event('hosting-user-info-changed', { did: 'did:test:user', email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(perspectiveAdded('uuid-a'));
         ws.emit(event('perspective-updated', { perspectiveUuid: 'uuid-a', perspective: wireHandle('uuid-a') }));
         ws.emit(event('perspective-removed', { perspectiveUuid: 'uuid-a', uuid: 'uuid-a' }));
@@ -1842,7 +1860,7 @@ describe('Ad4mClient', () => {
         await freshClient.agent.me();
 
         const ws = lastOf(MockWebSocket.instances);
-        ws.emit(event('hosting-user-info-changed', { email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
+        ws.emit(event('hosting-user-info-changed', { did: 'did:test:user', email: 'a@b.c', remainingCredits: '1', hotWalletAddress: null, freeAccess: false }));
         ws.emit(event('exception-occurred', { exception: { addon: null, title: 't', message: 'm', type: 'CAPABILITY_REQUESTED' } }));
 
         expect(hosting).not.toHaveBeenCalled();

@@ -15,6 +15,14 @@ node dist/index.js --port 3456 --data ./my-data
 
 If `npm install` reports "N packages have install scripts not yet covered by allowScripts" (better-sqlite3's native build, esbuild's postinstall), run `npm approve-scripts <pkg>` for each and re-run install. This writes an `allowScripts` block into `package.json` — that's expected and should stay committed.
 
+Images: a push to the branch `staging` or `main` that touches `link-server/` or the identity store's sources makes `.github/workflows/services.yml` run `npm ci`, the build and the tests on Node 22 and push `ghcr.io/coasys/link-server:<commit sha>`. Deploy by the digest.
+
+Deploys: the same run calls
+`deploy/services/deploy.sh` on the environment's host over SSH (a push to `staging` deploys staging at once,
+a push to `main` deploys production after the `production` environment's reviewers approve); the host's env file sets
+`PORT`, `AUTO_ADMIT`, the operator variables; `/health` is the gate. Host setup and rollback by
+hand: `deploy/services/README.md`. `docker-compose.yml` stays for a community's own host.
+
 ## Architecture
 
 Composition root is `src/server.ts` (`buildServer(opts)`), wired in this dependency order (no cycles):

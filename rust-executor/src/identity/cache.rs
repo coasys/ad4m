@@ -539,6 +539,17 @@ pub enum CacheError {
     Storage(String),
 }
 
+impl CacheError {
+    /// `Some((seq, format))` when the store's events name a later format of this identity's log
+    /// ([`FormatError::later_format`]): this build cannot read the log past `seq`.
+    pub fn later_format(&self) -> Option<(u64, String)> {
+        match self {
+            CacheError::Fold(ChainError::Policy(FoldError::Format(f))) => f.later_format(),
+            _ => None,
+        }
+    }
+}
+
 impl From<IdentityError> for CacheError {
     fn from(e: IdentityError) -> Self {
         match e {
@@ -620,8 +631,9 @@ impl Drop for FetchGate<'_> {
 /// Test seam: [`KelCache::fetch`] stores the time of the store's answer in `at` and notifies
 /// right after it takes that time, for the log `id`.
 #[cfg(test)]
-static ANSWERED_AT: StdMutex<Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>> =
-    StdMutex::new(None);
+type AnsweredAtSlot = Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>;
+#[cfg(test)]
+static ANSWERED_AT: StdMutex<AnsweredAtSlot> = StdMutex::new(None);
 
 /// The verified key logs, by SCID.
 pub struct KelCache {
@@ -827,13 +839,33 @@ fn unsigned_rival(fork: &ForkEvidence) -> CacheError {
 }
 
 impl KelCache {
-    /// The events of a store's page, each checked by `Event::from_json`.
-    fn page_events(page: &ad4m_ldk::identity::LogPage) -> Result<Vec<Event>, CacheError> {
+    /// The events of a store's page, each checked by `Event::from_json`. The page's head
+    /// signature is checked before its events are read, so a later format is named only from a
+    /// page a store key signed. A later format at a seq the cached log (head at `cached_seq`)
+    /// already holds as a valid event contradicts that log: no later format, a broken page.
+    fn page_events(
+        page: &ad4m_ldk::identity::LogPage,
+        store_keys: &[String],
+        cached_seq: Option<u64>,
+    ) -> Result<Vec<Event>, CacheError> {
+        if !verify_head(&page.head, store_keys) {
+            return Err(CacheError::BadHeadSignature);
+        }
         page.events
             .iter()
             .map(Event::from_json)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CacheError::Fold(ChainError::Policy(e)))
+            .map_err(|e| {
+                let e = CacheError::Fold(ChainError::Policy(e));
+                match e.later_format() {
+                    Some((seq, format)) if cached_seq.is_some_and(|held| seq <= held) => {
+                        CacheError::Fold(ChainError::Malformed(format!(
+                            "the store's page names {format} at seq {seq}, which the cached log holds as coasys/1"
+                        )))
+                    }
+                    _ => e,
+                }
+            })
     }
 
     /// The cache in the database file at `path` (the executor's `ad4m_db.sqlite`), trusting
@@ -1687,6 +1719,8 @@ impl KelCache {
         backend: &dyn IdentityBackend,
         did: &str,
         seq: u64,
+        store_keys: &[String],
+        cached_seq: Option<u64>,
     ) -> Result<Vec<Event>, CacheError> {
         let mut events: Vec<Event> = Vec::new();
         let mut from = 0;
@@ -1701,7 +1735,7 @@ impl KelCache {
                     "the store's log of {did} up to seq {seq} passes {MAX_STORE_LOG_BYTES} bytes"
                 ))
             })?;
-            let page = Self::page_events(&page)?;
+            let page = Self::page_events(&page, store_keys, cached_seq)?;
             let Some(last) = page.iter().map(|e| e.seq).max() else {
                 break;
             };
@@ -1755,15 +1789,21 @@ impl KelCache {
                     _ => Err(CacheError::NotFound),
                 };
             };
-            let reached = match self
-                .accept(scid, &page.head, &Self::page_events(&page)?)
-                .await
-            {
+            let cached_seq = cached.as_ref().map(|c| c.head().seq);
+            let events = Self::page_events(&page, &self.store_keys, cached_seq)?;
+            let reached = match self.accept(scid, &page.head, &events).await {
                 // The head disagrees with the cached log below this page: read the store's log
                 // from seq 0 up to the head's seq once, so a rival event of its that holds is
                 // recorded as a fork wherever it sits.
                 Err(CacheError::Conflict(_)) if page.head.seq < from => {
-                    let events = Self::store_events_to(backend, &did, page.head.seq).await?;
+                    let events = Self::store_events_to(
+                        backend,
+                        &did,
+                        page.head.seq,
+                        &self.store_keys,
+                        cached_seq,
+                    )
+                    .await?;
                     answered = now();
                     self.accept(scid, &page.head, &events).await?
                 }
@@ -2192,6 +2232,9 @@ pub(crate) mod tests {
         /// How many times a page serves each of its events (1: once), as a store that pads its
         /// answers with copies.
         pub repeat: AtomicUsize,
+        /// A raw event the last page ends with: one the format-1 reader cannot fold (a later
+        /// format), under the head of the events before it.
+        pub raw_tail: StdMutex<Option<serde_json::Value>>,
     }
 
     impl FakeStore {
@@ -2224,6 +2267,7 @@ pub(crate) mod tests {
                 requests: StdMutex::new(vec![]),
                 page_limit: StdMutex::new(None),
                 repeat: AtomicUsize::new(1),
+                raw_tail: StdMutex::new(None),
             }
         }
 
@@ -2277,10 +2321,12 @@ pub(crate) mod tests {
             }
             let chain = ad4m_identity_core::fold(&events).unwrap();
             let head = chain.head();
-            let page: Vec<serde_json::Value> = events
+            let limit = self.page_limit.lock().unwrap().unwrap_or(usize::MAX);
+            let last_page = events.iter().filter(|e| e.seq >= from).count() <= limit;
+            let mut page: Vec<serde_json::Value> = events
                 .iter()
                 .filter(|e| e.seq >= from)
-                .take(self.page_limit.lock().unwrap().unwrap_or(usize::MAX))
+                .take(limit)
                 .flat_map(|e| {
                     std::iter::repeat_n(
                         serde_json::to_value(e).unwrap(),
@@ -2288,6 +2334,11 @@ pub(crate) mod tests {
                     )
                 })
                 .collect();
+            if let Some(tail) = self.raw_tail.lock().unwrap().clone() {
+                if last_page && tail["seq"].as_u64().is_some_and(|s| s >= from) {
+                    page.push(tail);
+                }
+            }
             Some(LogPage {
                 appended_at: vec![0; page.len()],
                 events: page,
@@ -3290,6 +3341,142 @@ pub(crate) mod tests {
             }) | Err(CacheError::Fold(_))
         ));
         assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_with_a_later_format_event_appends_nothing_and_names_the_format() {
+        let log = TestLog::new(1);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        // The store now serves event 1 in a format this build does not read.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert_eq!(err.later_format(), Some((1, "coasys/2".to_string())));
+        // The log it holds is unchanged and still readable.
+        assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            0
+        );
+        // A broken event of format 1 is no later format.
+        *store.raw_tail.lock().unwrap() = Some(serde_json::json!({"format": "coasys/1", "seq": 1}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::Fold(_)));
+        assert_eq!(err.later_format(), None);
+    }
+
+    /// A later format is named only from a signed page, and only above the cached head.
+    #[tokio::test]
+    async fn a_later_format_needs_a_signed_head_and_a_seq_above_the_cached_head() {
+        let mut log = TestLog::new(1);
+        let chain = log.chain();
+        let event = add_device_from(&chain, &log.master, [9u8; 32]);
+        log.events.push(event);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            1
+        );
+        // Seq 1 is held as a valid coasys/1 event: no later format there.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::Fold(_)), "{err:?}");
+        assert_eq!(err.later_format(), None);
+        // A page whose head no store key signed names nothing.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 2, "kind": "unknown"}));
+        let other = in_memory(vec![TestStoreKey::new(3).multikey()]);
+        let err = other.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::BadHeadSignature), "{err:?}");
+        // Signed and above the head: the later format is named.
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert_eq!(err.later_format(), Some((2, "coasys/2".to_string())));
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            1
+        );
+    }
+
+    /// The reread a conflicting lower head triggers is read like the first page: a later format
+    /// at a seq the cached log holds is a broken page (no `newer-format`), and a page no store
+    /// key signed names no later format.
+    #[tokio::test]
+    async fn a_conflict_reread_names_no_later_format_at_a_cached_seq_or_from_an_unsigned_page() {
+        let mut log = TestLog::new(1);
+        for seed in [40, 41] {
+            let event = add_device(&log.chain(), &log.master, seed);
+            log.events.push(event);
+        }
+        let scid = log.scid();
+        let did = ad4m_identity_core::did_of(&scid);
+        // The store's log forks at seq 1: its head is a signed one below the cached seq 2.
+        let mut forked = log.events[..1].to_vec();
+        let at_incept = ad4m_identity_core::fold(&forked).unwrap();
+        forked.push(add_device(&at_incept, &log.master, 42));
+        let store = FakeStore::new(forked);
+        let cache = in_memory(vec![store.key.multikey()]);
+        accept_signed(&cache, &log.events).await;
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+
+        let err = cache.refresh(&store, &scid).await.unwrap_err();
+        assert_eq!(err.later_format(), None, "{err:?}");
+        assert!(matches!(err, CacheError::Fold(_)), "{err:?}");
+
+        // The reread alone: a page whose head no store key signed is refused before its
+        // events are read, so it names no later format.
+        let other = vec![TestStoreKey::new(3).multikey()];
+        let err = KelCache::store_events_to(&store, &did, 1, &other, Some(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CacheError::BadHeadSignature), "{err:?}");
+    }
+
+    /// The pages before the one that holds a later-format event were accepted already; that
+    /// page appends nothing, and the head does not move past what was read.
+    #[tokio::test]
+    async fn an_earlier_page_stays_accepted_when_a_later_page_holds_a_later_format() {
+        let mut log = TestLog::new(1);
+        let mut chain = log.chain();
+        // One event more than a page holds, so the later format sits on the second page.
+        for n in 0..PAGE as u32 {
+            let mut seed = [7u8; 32];
+            seed[..4].copy_from_slice(&n.to_be_bytes());
+            let event = add_device_from(&chain, &log.master, seed);
+            chain
+                .append(&ad4m_identity_core::KelPolicy, &event)
+                .unwrap();
+            log.events.push(event);
+        }
+        let accepted = log.events.len() as u64;
+        let store = FakeStore::new(log.events.clone());
+        *store.page_limit.lock().unwrap() = Some(PAGE as usize);
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": accepted, "kind": "unknown"}));
+        let cache = in_memory(vec![store.key.multikey()]);
+
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+
+        assert_eq!(
+            err.later_format(),
+            Some((accepted, "coasys/2".to_string())),
+            "{err:?}"
+        );
+        assert!(
+            store.log_calls.load(Ordering::SeqCst) >= 2,
+            "the later format was on a later page"
+        );
+        let head = cache.chain(&log.scid()).await.unwrap().unwrap().head();
+        assert!(
+            head.seq >= PAGE - 1 && head.seq < accepted,
+            "the pages before the later format stay accepted: head {}",
+            head.seq
+        );
     }
 
     #[tokio::test]
