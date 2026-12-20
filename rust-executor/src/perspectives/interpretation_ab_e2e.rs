@@ -9,7 +9,9 @@
 //! - duplicates: new topics about a subject that an old topic already holds;
 //! - wrong attaches: new points or decisions whose topic is not the marked
 //!   topic (the old topic, or the one new topic);
-//! - fallbacks (arm B), completions and tool calls, seconds per pass.
+//! - the mode (`harness` or `fallback`) and seconds per pass. Completions and
+//!   tool calls are `n/a`: arm B uses the production completion path, so a
+//!   fallback goes through `prompt_interpretation_pass` like arm A.
 //!
 //! It prints one `AB` line per pass and asserts nothing about quality.
 //! Gated like the other real-model suites:
@@ -26,14 +28,8 @@ use super::interpretation::{
     run_interpretation_with_strategy_and_model, DedupStrategy, TranscriptTurn,
 };
 use super::interpretation_test_support::*;
-use crate::ai_service::harness::provider::ToolSchema;
-use crate::ai_service::harness::{CompletionSource, HarnessCompletion};
 use crate::types::{Link, LinkQuery, LinkStatus};
-use anyhow::Result;
-use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 const TOPIC: &str = r#"{
   "target_class":"ns://Topic",
@@ -169,33 +165,6 @@ fn mark_of(text: &str) -> Option<Mark> {
     }
 }
 
-/// Counts the completions and tool calls of a harness pass.
-struct Counting {
-    inner: Arc<dyn CompletionSource>,
-    completions: AtomicUsize,
-    tool_calls: AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl CompletionSource for Counting {
-    async fn complete(
-        &self,
-        model_id: &str,
-        messages: &[Value],
-        tools: Vec<ToolSchema>,
-    ) -> Result<HarnessCompletion> {
-        self.completions.fetch_add(1, Ordering::SeqCst);
-        let out = self.inner.complete(model_id, messages, tools).await?;
-        self.tool_calls
-            .fetch_add(out.tool_calls.len(), Ordering::SeqCst);
-        Ok(out)
-    }
-
-    async fn tool_result_max_bytes(&self, model_id: &str) -> usize {
-        self.inner.tool_result_max_bytes(model_id).await
-    }
-}
-
 /// The model the e2e variables name, as the default LLM.
 async fn add_model() {
     use crate::ai_service::AIService;
@@ -296,20 +265,6 @@ async fn one_pass(arm: &str, run: usize) {
         .map(|(s, t)| TranscriptTurn::from_speaker_text(*s, *t))
         .collect();
     let started = std::time::Instant::now();
-    let counting = Arc::new(Counting {
-        inner: Arc::new(
-            crate::api::openai_compat::harness_bridge::OpenAiCompatBridge::new(
-                Arc::new(
-                    crate::ai_service::AIService::global_instance()
-                        .await
-                        .expect("AIService"),
-                ),
-                None,
-            ),
-        ),
-        completions: AtomicUsize::new(0),
-        tool_calls: AtomicUsize::new(0),
-    });
     let outcome = if arm == "A" {
         run_interpretation_with_strategy_and_model(
             &mut p,
@@ -345,7 +300,9 @@ async fn one_pass(arm: &str, run: usize) {
             None,
             &DedupStrategy::default(),
             false,
-            Some(counting.clone()),
+            // Production completion path, including the single-shot fallback.
+            // Counts from an injected source would replace that fallback.
+            None,
         )
         .await
     };
@@ -414,18 +371,12 @@ async fn one_pass(arm: &str, run: usize) {
             }
         }
     }
-    // Arm A's single-shot pass does not go through the counting bridge: its counts are
-    // unavailable, not zero.
-    let count = |n: &AtomicUsize| match arm {
-        "A" => "n/a".to_string(),
-        _ => n.load(Ordering::SeqCst).to_string(),
-    };
+    // Neither arm injects a counting completion source: arm A never had one, and
+    // arm B must keep the production fallback. The counts are unavailable.
     eprintln!(
-        "AB arm={arm} run={run} mode={} secs={secs:.0} completions={} tool_calls={} \
+        "AB arm={arm} run={run} mode={} secs={secs:.0} completions=n/a tool_calls=n/a \
          new_topics={} duplicates={duplicates} rows={rows} wrong_attaches={} topics={:?} wrong={:?}",
         outcome.mode,
-        count(&counting.completions),
-        count(&counting.tool_calls),
         new_topics.len(),
         wrong.len(),
         new_topics.iter().map(|(_, t)| t).collect::<Vec<_>>(),
