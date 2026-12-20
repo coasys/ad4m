@@ -323,27 +323,9 @@ mod order_tests {
     use serde_json::json;
 
     fn scalar(name: &str) -> ShapeProperty {
-        ShapeProperty {
-            name: name.to_string(),
-            predicate: format!("pt://{name}"),
-            is_collection: false,
-            is_flag: false,
-            is_required: false,
-            initial_value: None,
-            resolve_language: None,
-            datatype: None,
-            direction: None,
-            is_scalar_relation: false,
-            getter: None,
-            where_filter: None,
-            where_predicates: None,
-            transform: None,
-            interpretation_hint: None,
-            identity: false,
-            in_values: None,
-            local: false,
-            ordering: None,
-        }
+        // `transform` is pub(super) on ShapeProperty, so a literal here cannot
+        // set it. The model-query test helper can.
+        crate::perspectives::model_query::test_helpers::prop(name, &format!("pt://{name}"))
     }
 
     fn shape(properties: Vec<ShapeProperty>) -> ModelShape {

@@ -124,7 +124,7 @@ pub(crate) mod shape;
 mod sparql_builder;
 pub(crate) use sparql_builder::default_guard_on_reifier;
 #[cfg(test)]
-mod test_helpers;
+pub(crate) mod test_helpers;
 #[cfg(test)]
 mod timestamp_probe_tests;
 pub(crate) mod types;
