@@ -16,25 +16,34 @@
 #   scripts/feed-scale.sh executor    \
 #   scripts/feed-scale.sh sdk          | coasys-spaces.sh's steps of the same names, in this job's
 #   scripts/feed-scale.sh we           | own work dir: the executor for the commit, the packed SDK,
-#   scripts/feed-scale.sh build-web   /  WE with that SDK, we-web built with the Coasys seed
+#   scripts/feed-scale.sh devtools     | WE with that SDK, the AD4M DevTools' page-inject.js (a
+#   scripts/feed-scale.sh build-web   /  failure is logged: the suite then runs without a trace),
+#                                     we-web built with the Coasys seed and source maps
 #   scripts/feed-scale.sh test        run test:feed-scale; its log, results.json and the executor
 #                                     log go to the artifacts. The executor's data (tens of GB at a
 #                                     million messages) goes to <work>/tmp, emptied before and
 #                                     after — also when the step is stopped: the suite runs in a
 #                                     process group of its own so a kill reaches the executor and
 #                                     the browser too; a child the launcher leaves behind is
-#                                     ended too. The step clears results.json and metrics.json and
-#                                     writes <artifacts>/build.id first
+#                                     ended too. The step clears results.json, metrics.json and the
+#                                     last run's RPC trace and writes <artifacts>/build.id first.
+#                                     With the DevTools built, each tab's AD4M RPC calls go to
+#                                     <artifacts>/rpc/ (AD4M_DEVTOOLS_INJECT)
+#   scripts/feed-scale.sh rpc-report  the call report over those files: <artifacts>/rpc-report/
+#                                     (rpc-report.md, rpc-metrics.json); coasys-
+#                                     spaces.sh's step, labelled feed-scale. No trace: "rpc: no trace"
 #   scripts/feed-scale.sh cleanup     kill what a stopped run left (the executor, a process with
 #                                     its data under <work>/tmp; both paths matched as literal
 #                                     text) and empty the data dir
-#   scripts/feed-scale.sh perf        hand metrics.json to the performance history, only for the
+#   scripts/feed-scale.sh perf        hand metrics.json (and rpc-report/rpc-metrics.json, the `rpc.*` metrics of
+#                                     the call report) to the performance history, only for the
 #                                     results of this build's test step (build.id):
 #                                     scripts/perf/record, scripts/perf/report (the trend page),
 #                                     then scripts/perf/check on a passed run (a serious
 #                                     regression fails the step)
 #   scripts/feed-scale.sh record      note this commit pair as measured (for preflight)
-#   scripts/feed-scale.sh summary     print the run's summary line (the job log's last)
+#   scripts/feed-scale.sh summary     print the run's summary line (the job log's last) and the
+#                                     call report's totals line (calls, peak in flight, p95)
 #   scripts/feed-scale.sh all         every step above, preflight forced; test and perf each run as a
 #                                     process of their own, and `all` fails if either fails
 #
@@ -56,6 +65,7 @@
 #   FEED_SCALE_MIN_FREE_GB  free GB on <work> the test step insists on before it seeds (40; a
 #                           million-message store is ~12 GB on disk, and its links file ~6 GB,
 #                           twice that while the file is put together)
+#   AD4M_DEVTOOLS_REF       the coasys/ad4m-devtools commit of the trace (see coasys-spaces.sh)
 #   FEED_SCALE_*            every other knob of the suite (runs, generation workers, page
 #                           timeout) passes through to it; see the suite's README
 #   PERF_HISTORY_*          where scripts/perf keeps the history (a git repository; see the header
@@ -129,7 +139,7 @@ coasys_spaces() {
         COASYS_SPACES_ARTIFACTS="$ARTIFACTS" \
         COASYS_SPACES_NO_BUILD="${FEED_SCALE_NO_BUILD:-}" \
         AD4M_SHA="$AD4M_SHA" WE_REPO="$WE_REPO" WE_REF="${2:-$WE_REF}" \
-        bash "$REPO/scripts/coasys-spaces.sh" "$1"
+        bash "$REPO/scripts/coasys-spaces.sh" "$1" "${@:3}"
 }
 
 # What the we step clones: the commit preflight pinned in we.pinned, or WE_REF when the steps
@@ -249,10 +259,15 @@ cmd_test() {
     ' "$WE_DIR/apps/we-web/package.json" "$WE_PACKAGE" ||
         die "WE $WE_REF has no $WE_PACKAGE with a test:feed-scale script at apps/we-web"
     use_we_pnpm
+    # The devtools step's file, when it built one: the suite then records each tab's RPC calls.
+    local inject
+    inject="$(cat "$WORK/devtools-inject" 2>/dev/null || true)"
+    if [ -n "$inject" ] && [ -f "$inject" ]; then export AD4M_DEVTOOLS_INJECT="$inject"; fi
     mkdir -p "$ARTIFACTS"
     # Both files are this attempt's or none: perf must not pair a new verdict with the metrics of an
     # earlier attempt. The marker says the files below belong to this build (see results_status).
     rm -f "$RESULTS" "$METRICS" "$ARTIFACTS/build.id"
+    rm -rf "$ARTIFACTS/rpc" "$ARTIFACTS/rpc-report"
     build_id >"$ARTIFACTS/build.id"
     {
         echo "ad4m $AD4M_SHA"
@@ -322,7 +337,7 @@ results_status() {
 # metrics.json, which the suite writes in the results format, and asks for the verdict. Its limits
 # are the `feed-scale` rules in scripts/perf/thresholds.json.
 cmd_perf() {
-    local status we_sha run_id
+    local status we_sha run_id results=("$METRICS")
     [ -x "$REPO/scripts/perf/record" ] && [ -x "$REPO/scripts/perf/check" ] ||
         die "no scripts/perf/record and scripts/perf/check in this checkout (the performance history tool)"
     status="$(results_status)"
@@ -332,6 +347,8 @@ cmd_perf() {
     fi
     [ -s "$METRICS" ] || die "results.json but no metrics.json in $ARTIFACTS (a WE suite older than metrics.json?)"
     we_sha="$(cat "$WORK/we.sha" 2>/dev/null || true)"
+    # The call report's metrics, when the run had a trace.
+    if [ -s "$ARTIFACTS/rpc-report/rpc-metrics.json" ]; then results+=("$ARTIFACTS/rpc-report/rpc-metrics.json"); fi
     # One run id for record and check. In CI it is the one record would choose itself; by hand,
     # record's own (local-<now>) is one that check cannot work out again.
     run_id="${PERF_RUN_ID:-${CIRCLE_BUILD_NUM:+circleci-$CIRCLE_BUILD_NUM}}"
@@ -340,7 +357,7 @@ cmd_perf() {
     # push to the history failed.
     export PERF_ARTIFACTS_DIR="${PERF_ARTIFACTS_DIR:-$ARTIFACTS/perf}"
     "$REPO/scripts/perf/record" --job "$JOB" --ad4m-sha "$AD4M_SHA" ${we_sha:+--we-sha "$we_sha"} \
-        --run-id "$run_id" --status "$status" "$METRICS"
+        --run-id "$run_id" --status "$status" "${results[@]}"
     # The trend page, beside the records in the artifacts. It never fails the step.
     if [ -x "$REPO/scripts/perf/report" ]; then
         "$REPO/scripts/perf/report" --job "$JOB" || log "the trend page was not drawn"
@@ -369,14 +386,16 @@ cmd_record() {
 cmd_summary() {
     if [ ! -s "$RESULTS" ]; then
         echo "feed-scale failed: no results ($RESULTS); the log of the step that stopped says why"
-        return 0
+    else
+        node -e 'console.log(require(process.argv[1]).summary ?? "feed-scale: results.json has no summary line")' "$RESULTS"
     fi
-    node -e 'console.log(require(process.argv[1]).summary ?? "feed-scale: results.json has no summary line")' "$RESULTS"
+    coasys_spaces rpc-summary
 }
 
 case "${1:-}" in
     preflight) cmd_preflight ;;
-    executor | sdk | build-web) coasys_spaces "$1" ;;
+    executor | sdk | devtools | build-web) coasys_spaces "$1" ;;
+    rpc-report) coasys_spaces rpc-report "$WE_REF" "$JOB" ;;
     we) cmd_we ;;
     test) cmd_test ;;
     cleanup) cmd_cleanup ;;
@@ -388,11 +407,13 @@ case "${1:-}" in
         coasys_spaces executor
         coasys_spaces sdk
         cmd_we
+        coasys_spaces devtools
         coasys_spaces build-web
         rc=0
         # Each in its own process: inside a subshell on the left of `||` errexit is off, and a
         # failing step inside perf would pass when its last command did.
         bash "$0" test || rc=$?
+        bash "$0" rpc-report
         p=0
         bash "$0" perf || p=$?
         rc=$((rc ? rc : p))

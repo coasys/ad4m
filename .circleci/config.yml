@@ -2096,6 +2096,8 @@ jobs:
       # Its own directory, which preflight empties; one coasys-spaces runs at a time (serial
       # group nightly-llm).
       COASYS_SPACES_ARTIFACTS: /tmp/coasys-spaces-artifacts
+      # The record's `pipeline` field (scripts/perf/record reads it from here only).
+      PERF_PIPELINE_NUMBER: << pipeline.number >>
     steps:
       - fix_workdir
       - checkout
@@ -2133,9 +2135,17 @@ jobs:
           command: |
             ./tests/js/scripts/install-browser-deps.sh
       - run:
+          # Never fails: without the build the suite runs, and the report says "no trace".
+          name: Build the AD4M DevTools (the RPC trace)
+          command: bash scripts/coasys-spaces.sh devtools
+          no_output_timeout: 20m
+      - run:
           name: Build we-web with the Coasys seed
           command: bash scripts/coasys-spaces.sh build-web
           no_output_timeout: 20m
+      # add_ssh_keys takes no `when: always`: loaded before the suite so a failed run still
+      # pushes its record.
+      - perf_history_key
       - run:
           # Model calls share staging's one llama-server slot and may wait a few
           # minutes in the queue, then generate. The suite prints a wait line
@@ -2146,12 +2156,28 @@ jobs:
           command: bash scripts/coasys-spaces.sh test
           no_output_timeout: 60m
       - run:
+          # The AD4M RPC calls of the suite's tabs: rpc-report/ in the artifacts.
+          name: Report the AD4M RPC calls
+          when: always
+          command: bash scripts/coasys-spaces.sh rpc-report coasys-spaces
+      - run:
+          # A failed run is recorded too (as failed), and only a passed one is judged.
+          name: Record the RPC numbers in the performance history and check them
+          when: always
+          command: bash scripts/coasys-spaces.sh perf
+      - run:
           name: Record this commit pair as passed
           command: bash scripts/coasys-spaces.sh record
       - store_artifacts:
           when: always
           path: /tmp/coasys-spaces-artifacts
           destination: coasys-spaces
+      - perf_history_cleanup:
+          job: coasys-spaces
+      - run:
+          name: Summary
+          when: always
+          command: bash scripts/coasys-spaces.sh rpc-summary
 
   # How the Feed behaves in a space with a million messages, on this commit's executor: WE web
   # opens the space in Chromium, and the job measures the newest page (cold, then warm), the
@@ -2212,6 +2238,11 @@ jobs:
           command: |
             ./tests/js/scripts/install-browser-deps.sh
       - run:
+          # Never fails: without the build the suite runs, and the report says "no trace".
+          name: Build the AD4M DevTools (the RPC trace)
+          command: bash scripts/feed-scale.sh devtools
+          no_output_timeout: 20m
+      - run:
           name: Build we-web
           command: bash scripts/feed-scale.sh build-web
           no_output_timeout: 20m
@@ -2223,6 +2254,11 @@ jobs:
           name: Run the feed-scale suite (WE test:feed-scale)
           command: bash scripts/feed-scale.sh test
           no_output_timeout: 60m
+      - run:
+          # The AD4M RPC calls of the suite's tabs: rpc-report/ in the artifacts, its rpc-metrics.json for perf.
+          name: Report the AD4M RPC calls
+          when: always
+          command: bash scripts/feed-scale.sh rpc-report
       - run:
           # A failed run is recorded too (as failed), and only a passed one is judged.
           name: Record the numbers in the performance history and check them
