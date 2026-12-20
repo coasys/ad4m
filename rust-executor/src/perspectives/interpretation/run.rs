@@ -63,7 +63,11 @@ where
                 {
                     return Err(e);
                 }
-                log::warn!("interpretation: prompt attempt {attempt} failed: {e:#}");
+                // Status and body length: Display of an upstream error includes
+                // the body, which can be a prompt the server echoed.
+                let shown = crate::ai_service::providers::http::upstream_status_and_body_len(&e)
+                    .unwrap_or_else(|| format!("{e:#}"));
+                log::warn!("interpretation: prompt attempt {attempt} failed: {shown}");
                 last_err = Some(e);
                 continue;
             }
@@ -1204,9 +1208,11 @@ async fn run_single_shot(
             } else {
                 log::Level::Error
             };
+            let shown = crate::ai_service::providers::http::upstream_status_and_body_len(&e)
+                .unwrap_or_else(|| format!("{e:#}"));
             log::log!(
                 level,
-                "❌ 🧠 interpretation failed model={} latency={}ms err={e:#}",
+                "❌ 🧠 interpretation failed model={} latency={}ms err={shown}",
                 model_override.unwrap_or("<default>"),
                 interpretation_started.elapsed().as_millis(),
             );

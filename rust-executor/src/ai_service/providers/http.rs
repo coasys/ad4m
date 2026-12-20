@@ -112,6 +112,26 @@ impl std::error::Error for UpstreamStatus {}
 /// must not dump a prompt the server echoed back.
 pub(crate) const LOG_ERROR_EXCERPT: usize = 500;
 
+/// Status and retained-body length for a log line, when `error`'s chain
+/// carries an [`UpstreamStatus`]. [`Display`](std::fmt::Display) of that
+/// error includes the body, which can be a prompt the server echoed, so
+/// later warnings use this instead of the error text. No body prefix: those
+/// lines treat any excerpt of the body as unsafe. The provider already
+/// logged its own scrubbed excerpt in [`log_upstream_error`].
+pub(crate) fn upstream_status_and_body_len(error: &anyhow::Error) -> Option<String> {
+    // `chain`, not `source`: an `anyhow` wrapper's `source()` skips the
+    // concrete error `downcast_ref` has to see.
+    error.chain().find_map(|cause| {
+        cause.downcast_ref::<UpstreamStatus>().map(|answered| {
+            format!(
+                "HTTP {} body_len={}",
+                answered.status.as_u16(),
+                answered.body.len()
+            )
+        })
+    })
+}
+
 /// Log a failed model-server call: status (when the server answered) and a
 /// bounded excerpt of the body. `error` has already had its key scrubbed
 /// ([`UpstreamStatus::read`], [`UpstreamUnreachable`]). Called where the
@@ -383,6 +403,29 @@ mod tests {
 
     fn safe(url: &str) -> bool {
         is_transport_safe(&url::Url::parse(url).expect("parses"))
+    }
+
+    #[test]
+    fn an_upstream_log_line_names_the_status_and_the_body_length() {
+        use anyhow::Context;
+        let secret = "transcript-echoed-by-the-server";
+        let body = format!("{secret}{}", "x".repeat(100));
+        let error = anyhow::anyhow!(UpstreamStatus {
+            url: "http://model.example/v1/chat".into(),
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body: body.clone(),
+            retry_after: None,
+        });
+        let direct = upstream_status_and_body_len(&error).unwrap();
+        assert_eq!(direct, format!("HTTP 500 body_len={}", body.len()));
+        assert!(!direct.contains(secret), "{direct}");
+        let wrapped = error.context("prompt attempt failed");
+        let full = format!("{wrapped:#}");
+        assert!(full.contains(secret), "{full}");
+        let line = upstream_status_and_body_len(&wrapped).unwrap();
+        assert_eq!(line, format!("HTTP 500 body_len={}", body.len()));
+        assert!(!line.contains(secret), "{line}");
+        assert!(upstream_status_and_body_len(&anyhow::anyhow!("local parse error")).is_none());
     }
 
     #[tokio::test]

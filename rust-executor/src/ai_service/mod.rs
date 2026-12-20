@@ -1360,12 +1360,15 @@ impl AIService {
         let reply = match reply_result {
             Ok(reply) => reply,
             Err(e) => {
+                // Status and body length when the server answered: Display
+                // includes the body, which can echo the prompt.
+                let shown = providers::http::upstream_status_and_body_len(&e)
+                    .unwrap_or_else(|| e.to_string());
                 log::error!(
-                    "❌ 🤖 prompt failed model={} latency={}ms tokens_in={} err={}",
+                    "❌ 🤖 prompt failed model={} latency={}ms tokens_in={} err={shown}",
                     model_id,
                     started.elapsed().as_millis(),
                     prompt_tokens,
-                    e
                 );
                 return Err(e);
             }
