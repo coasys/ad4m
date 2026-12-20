@@ -9,7 +9,7 @@ use super::test_helpers::execute_model_query_from_json;
 use super::types::{ModelQueryInput, OrderDirection};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
-use crate::types::{Link, LinkExpression, LinkStatus};
+use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
 
 const TOPIC_SHAPE_JSON: &str = r#"{
     "className": "Topic",
@@ -409,4 +409,65 @@ async fn meta_activity_key_ignores_a_declared_activity_property() {
     .map(|i| i["id"].as_str().unwrap().to_string())
     .collect();
     assert_eq!(got, vec!["pt://topic/2", "pt://topic/1"]);
+}
+
+/// `2025-01-01T10:00:00+02:00` is 08:00Z, earlier than `2025-01-01T09:00:00Z`,
+/// but it sorts later as text. A later epoch-digit timestamp sorts earlier as
+/// text than either. Activity order follows the instant. The stored text is
+/// unchanged. An unparseable timestamp does not win on its spelling.
+#[tokio::test]
+async fn activity_orders_timestamps_as_instants() {
+    let store = SparqlStore::new(None).unwrap();
+    // Lexical descending order would be garbage, offset, zulu, digits.
+    for (id, ts) in [
+        ("pt://topic/offset", "2025-01-01T10:00:00+02:00"),
+        ("pt://topic/zulu", "2025-01-01T09:00:00Z"),
+        ("pt://topic/digits", "1893456000000"),
+        ("pt://topic/garbage", "not-a-time"),
+    ] {
+        store
+            .add_link(&LinkExpression {
+                author: "did:key:activity-order".to_string(),
+                timestamp: ts.to_string(),
+                data: Link {
+                    source: id.to_string(),
+                    predicate: Some("ad4m://type".to_string()),
+                    target: "pt://Topic".to_string(),
+                },
+                proof: ExpressionProof {
+                    key: "key".to_string(),
+                    signature: "00".to_string(),
+                },
+                status: Some(LinkStatus::Shared),
+            })
+            .unwrap();
+    }
+    let q = ModelQueryInput {
+        order: Some(vec![("activity".to_string(), OrderDirection::DESC)]),
+        include_unverified: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&store, q).await,
+        vec![
+            "pt://topic/digits",
+            "pt://topic/zulu",
+            "pt://topic/offset",
+            "pt://topic/garbage",
+        ]
+    );
+    let stored = store
+        .query(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            r#"SELECT ?ts WHERE {
+                <pt://topic/offset> ?p ?o .
+                ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <pt://topic/offset> ?p ?o )>> .
+                ?r <ad4m://ontology/timestamp> ?ts
+            }"#,
+        )
+        .unwrap();
+    assert!(
+        stored.contains("2025-01-01T10:00:00+02:00"),
+        "the stored timestamp stays the signed text: {stored}"
+    );
 }

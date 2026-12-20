@@ -165,19 +165,21 @@ pub(super) fn build_timestamp_probe(shape: &ModelShape, guard: LinkGuard) -> Str
     )
 }
 
-/// The pattern that binds `?_act_v` to the timestamp of each link that
-/// `?source` is the source of or the target of, for the `activity` order key
-/// ([`SortKey::Activity`]). The newest of them is the instance's last
-/// activity: its creation, its last change (`updatedAt`), or the last link
-/// that points to it (a row that attached to it). Only links the guard admits
-/// count.
+/// The pattern that binds `?_act_ms` to the instant, in epoch milliseconds, of
+/// each link that `?source` is the source of or the target of, for the
+/// `activity` order key ([`SortKey::Activity`]). The newest of them is the
+/// instance's last activity: its creation, its last change (`updatedAt`), or
+/// the last link that points to it (a row that attached to it). Only links the
+/// guard admits count. The stored timestamp text is not rewritten; `MAX` sees
+/// the integer so an offset and a `Z` form of the same instant agree, and a
+/// digit timestamp is not beaten by an earlier RFC 3339 string.
 pub(super) fn build_activity_probe(guard: LinkGuard) -> String {
     let rdf_reifies = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
     let ont_ts = "ad4m://ontology/timestamp";
     let out_verified = guard.on_reifier("?_act_ro");
     let in_verified = guard.on_reifier("?_act_ri");
     format!(
-        "{{ ?source ?_act_op ?_act_ot . ?_act_ro <{rdf_reifies}> <<( ?source ?_act_op ?_act_ot )>> . ?_act_ro <{ont_ts}> ?_act_v .{out_verified} }}\n            UNION\n            {{ ?_act_is ?_act_ip ?source . ?_act_ri <{rdf_reifies}> <<( ?_act_is ?_act_ip ?source )>> . ?_act_ri <{ont_ts}> ?_act_v .{in_verified} }}"
+        "{{ ?source ?_act_op ?_act_ot . ?_act_ro <{rdf_reifies}> <<( ?source ?_act_op ?_act_ot )>> . ?_act_ro <{ont_ts}> ?_act_v . BIND(<ad4m://fn/timestamp_millis>(?_act_v) AS ?_act_ms){out_verified} }}\n            UNION\n            {{ ?_act_is ?_act_ip ?source . ?_act_ri <{rdf_reifies}> <<( ?_act_is ?_act_ip ?source )>> . ?_act_ri <{ont_ts}> ?_act_v . BIND(<ad4m://fn/timestamp_millis>(?_act_v) AS ?_act_ms){in_verified} }}"
     )
 }
 
@@ -316,7 +318,7 @@ pub(super) fn build_instance_sparql(
             SortKey::Activity => {
                 let probe = build_activity_probe(guard);
                 format!(
-                    r#"SELECT DISTINCT ?source{anchor_select} (MAX(?_act_v) AS ?_activity) WHERE {{
+                    r#"SELECT DISTINCT ?source{anchor_select} (MAX(?_act_ms) AS ?_activity) WHERE {{
 {conformance}
 {where_extra}
             {probe}

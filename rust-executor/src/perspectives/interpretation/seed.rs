@@ -399,12 +399,14 @@ pub(crate) fn activity_of(
         let out_guard = crate::perspectives::model_query::default_guard_on_reifier("?r");
         let in_guard = crate::perspectives::model_query::default_guard_on_reifier("?r2");
         // `filter` follows the UNION, where `?s` is already bound.
+        // `?ms` is the instant. `MAX` of the stored text would rank
+        // `T10:00+02:00` (08:00Z) after `T09:00Z`.
         let query = format!(
-            "SELECT ?s (MAX(?ts) AS ?a) WHERE {{ {values} \
+            "SELECT ?s (MAX(?ms) AS ?a) WHERE {{ {values} \
              {{ ?s ?p ?o . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s ?p ?o )>> . \
-                ?r <ad4m://ontology/timestamp> ?ts .{out_guard} }} UNION \
+                ?r <ad4m://ontology/timestamp> ?ts . BIND(<ad4m://fn/timestamp_millis>(?ts) AS ?ms){out_guard} }} UNION \
              {{ ?x ?q ?s . ?r2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?x ?q ?s )>> . \
-                ?r2 <ad4m://ontology/timestamp> ?ts .{in_guard} }} {filter} }} GROUP BY ?s"
+                ?r2 <ad4m://ontology/timestamp> ?ts . BIND(<ad4m://fn/timestamp_millis>(?ts) AS ?ms){in_guard} }} {filter} }} GROUP BY ?s"
         );
         let rows: Vec<Value> = match perspective
             .sparql_query(query)

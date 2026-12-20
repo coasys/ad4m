@@ -700,6 +700,37 @@ fn strip_html_fn(args: &[Term]) -> Option<Term> {
     Some(Literal::new_simple_literal(&result).into())
 }
 
+/// Milliseconds since the epoch of a stored timestamp, as `xsd:integer`.
+///
+/// Epoch-millisecond digits and RFC 3339 (any offset) become the same integer,
+/// so `MAX` compares instants. A value that is neither is 0: its text must not
+/// outrank a real timestamp. The stored literal is not rewritten.
+fn timestamp_millis_fn(args: &[Term]) -> Option<Term> {
+    if args.len() != 1 {
+        return None;
+    }
+    let raw = match &args[0] {
+        Term::Literal(lit) => lit.value(),
+        Term::NamedNode(node) => node.as_str(),
+        _ => return None,
+    };
+    let millis = stored_timestamp_millis(raw);
+    Some(
+        Literal::new_typed_literal(&millis.to_string(), NamedNode::new_unchecked(XSD_INTEGER))
+            .into(),
+    )
+}
+
+/// Epoch-millisecond digits, or RFC 3339. Anything else is 0.
+fn stored_timestamp_millis(ts: &str) -> i64 {
+    let ts = ts.trim();
+    ts.parse::<i64>().ok().unwrap_or_else(|| {
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .map(|t| t.timestamp_millis())
+            .unwrap_or(0)
+    })
+}
+
 /// Validates that a SPARQL query is read-only by parsing it with the SPARQL parser.
 /// Only SELECT, ASK, CONSTRUCT, and DESCRIBE queries are accepted.
 /// UPDATE operations (INSERT, DELETE, DROP, etc.) will fail to parse as a Query.
@@ -2063,6 +2094,10 @@ impl SparqlStore {
             .with_custom_function(
                 NamedNode::new_unchecked("ad4m://fn/parse_literal"),
                 parse_literal_fn,
+            )
+            .with_custom_function(
+                NamedNode::new_unchecked("ad4m://fn/timestamp_millis"),
+                timestamp_millis_fn,
             )
     }
 
