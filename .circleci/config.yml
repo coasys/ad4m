@@ -2249,25 +2249,28 @@ jobs:
           name: Build we-web
           command: bash scripts/feed-scale.sh build-web
           no_output_timeout: 20m
-      # add_ssh_keys takes no `when: always`, so this cannot go between the suite and
-      # perf steps: a failed suite would skip it and the run's record would not push.
-      - perf_history_key
       - run:
           # The seed logs every 1%; one page load at a million may wait several minutes.
+          # The step goes on after a failed suite: the history key (add_ssh_keys takes
+          # no `when: always`) loads only after the suite, so WE's test dependencies
+          # never run beside it, and a failed run still pushes its record. The suite's
+          # status is in test.exit; the record step below fails the job on it.
           name: Run the feed-scale suite (WE test:feed-scale)
-          command: bash scripts/feed-scale.sh test
+          command: bash scripts/feed-scale.sh test || true
           no_output_timeout: 60m
       - run:
           # The AD4M RPC calls of the suite's tabs: rpc-report/ in the artifacts, its rpc-metrics.json for perf.
           name: Report the AD4M RPC calls
           when: always
           command: bash scripts/feed-scale.sh rpc-report
+      - perf_history_key
       - run:
           # A failed run is recorded too (as failed), and only a passed one is judged.
           name: Record the numbers in the performance history and check them
           when: always
           command: bash scripts/feed-scale.sh perf
       - run:
+          # Fails the job unless the suite exited 0 with passed results.
           name: Record this commit pair and size as measured
           command: bash scripts/feed-scale.sh record
       - run:

@@ -275,10 +275,12 @@ A completion in this job may wait a few minutes on llama-server's one
 slot, behind staging. Screenshots, traces and logs are under the
 job's artifacts, `coasys-spaces/`.
 
-The performance history's deploy key (`perf_history_key`) loads only after the suite, so WE's
-test dependencies never run beside it. The suite step goes on after a failed suite so that the
-key still loads and the `perf` step pushes the failed run's record. The suite's status is in
-`test.exit`, and the `record` step fails the job unless it is 0.
+In both browser jobs, `coasys-spaces` and `feed-scale`, the performance history's deploy key
+(`perf_history_key`, a write key on `coasys/ad4m-wind-tunnel`) loads only after the suite, so
+WE's test dependencies never run beside it. The suite step goes on after a failed suite so that
+the key still loads and the `perf` step pushes the failed run's record. The suite's status is in
+`test.exit`, and the `record` step fails the job unless it is 0 (`feed-scale` also needs passed
+results). The jobs that use `perf_setup` still load the key before their tests.
 
 Each step is a subcommand of `scripts/coasys-spaces.sh`. `bash
 scripts/coasys-spaces.sh all` runs the whole job. The real tier needs the model
