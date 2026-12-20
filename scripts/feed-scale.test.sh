@@ -62,7 +62,8 @@ make_we_remote() {
 
 # What the we and executor steps leave: an executor, WE's pnpm (a fake that runs the script with
 # node, as `pnpm --filter <pkg> <script>` would), and a WE whose test:feed-scale is a small Node
-# program. FAKE_SUITE says what it does: pass, fail (results written, exit 1), or crash (no results).
+# program. FAKE_SUITE says what it does: pass, fail (results written, exit 1), crash (no results), or
+# late-fail (passed results written, exit 2).
 make_installed_we() {
     local work="$FEED_SCALE_WORK"
     mkdir -p "$work/we/apps/we-web" "$work/pnpm/node_modules/.bin"
@@ -113,7 +114,8 @@ if (mode === 'hang') {
   writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'suite-up'), '');
   await new Promise(() => {});
 }
-const status = mode === 'pass' ? 'passed' : 'failed';
+// late-fail: results say passed, then the process fails (a teardown that throws).
+const status = mode === 'pass' || mode === 'late-fail' ? 'passed' : 'failed';
 const metrics = [{ metric: 'feed.newest_page.median', value: 1, unit: 'ms', better: 'lower', params: {} }];
 writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'results.json'), JSON.stringify({
   job: 'feed-scale', status, summary: `feed-scale ${status}: messages=${process.env.FEED_SCALE_MESSAGES}`,
@@ -123,7 +125,7 @@ if (mode !== 'no-metrics') writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 
 console.log(`suite ${status}`);
 // The test is over, a handle stays open and keeps printing.
 if (mode === 'linger') setInterval(() => console.log('WebSocket error'), 500);
-else process.exit(status === 'passed' ? 0 : 1);
+else process.exit(mode === 'late-fail' ? 2 : status === 'passed' ? 0 : 1);
 EOF
 }
 
@@ -164,6 +166,24 @@ test_record_needs_a_passed_run() {
     FAKE_SUITE=fail bash "$SCRIPT" test >/dev/null 2>&1
     out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed on a failed run: $out"
     [ ! -e "$FEED_SCALE_STATE/last-success" ] || fail "a failed run was recorded as measured"
+    # CI goes on after a failed suite (the history key loads after it), so record is the job's
+    # verdict: the suite's exit status counts, not only what its results say.
+    FAKE_SUITE=late-fail bash "$SCRIPT" test >/dev/null 2>&1
+    out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed after the suite exited 2: $out"
+    grep -qF "test.exit: 2" <<<"$out" || fail "record does not name the suite's status: $out"
+    [ ! -e "$FEED_SCALE_STATE/last-success" ] || fail "a failed suite was recorded as measured"
+}
+
+# A dirty checkout records nothing, but a failed suite still fails the job there.
+test_dirty_checkout_still_fails_a_failed_suite() {
+    make_we_remote
+    make_installed_we
+    echo '# an edit' >>"$SCRIPT"
+    preflight_exits 0
+    [ -e "$FEED_SCALE_WORK/unrecorded" ] || fail "preflight did not mark the run as not recorded"
+    FAKE_SUITE=fail bash "$SCRIPT" test >/dev/null 2>&1
+    out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed a failed suite in a dirty checkout: $out"
+    [ ! -e "$FEED_SCALE_STATE/last-success" ] || fail "a dirty checkout was recorded as measured"
 }
 
 test_dirty_checkout_is_not_recorded() {

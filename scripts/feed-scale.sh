@@ -266,7 +266,7 @@ cmd_test() {
     mkdir -p "$ARTIFACTS"
     # Both files are this attempt's or none: perf must not pair a new verdict with the metrics of an
     # earlier attempt. The marker says the files below belong to this build (see results_status).
-    rm -f "$RESULTS" "$METRICS" "$ARTIFACTS/build.id"
+    rm -f "$RESULTS" "$METRICS" "$ARTIFACTS/build.id" "$ARTIFACTS/test.exit"
     rm -rf "$ARTIFACTS/rpc" "$ARTIFACTS/rpc-report"
     build_id >"$ARTIFACTS/build.id"
     {
@@ -311,6 +311,9 @@ cmd_test() {
     # 124 is timeout's own status.
     [ "$rc" != 124 ] ||
         echo "feed-scale: ERROR: the suite did not exit within FEED_SCALE_TEST_TIMEOUT=$TEST_TIMEOUT; ended it" >&2
+    # The suite's status, for record: CI goes on after a failed suite so its record reaches the
+    # history, and record fails the job.
+    echo "$rc" >"$ARTIFACTS/test.exit"
     # Not disarmed: the launcher can return while the suite's group still holds a child. The
     # EXIT trap, suite_cleanup, ends the group if it is alive, empties the data dir and keeps
     # this status.
@@ -369,12 +372,14 @@ cmd_perf() {
 }
 
 cmd_record() {
-    local we_sha
+    local we_sha rc
+    rc="$(cat "$ARTIFACTS/test.exit" 2>/dev/null || true)"
+    [ "$rc" = 0 ] || die "the suite did not pass (test.exit: ${rc:-none}): not recorded"
+    [ "$(results_status)" = passed ] || die "no passed results in $RESULTS"
     if [ -e "$WORK/unrecorded" ]; then
         log "not recorded: the checkout had changes at preflight ($(wc -l <"$WORK/unrecorded") paths)"
         return 0
     fi
-    [ "$(results_status)" = passed ] || die "no passed results in $RESULTS"
     we_sha="$(cat "$WORK/we.sha" 2>/dev/null || true)"
     is_sha "$we_sha" || die "no tested WE commit in $WORK/we.sha"
     mkdir -p "$STATE"
