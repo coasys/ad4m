@@ -412,8 +412,11 @@ if [[ $sha == "$(field deployed_sha)" ]]; then
   set_status staging_sha "$sha"
   # Retry only a link-server deploy this script started and did not finish.
   # A historical mismatch is not a reason to move the link server on a quiet check.
+  # With no instance set, a marker left from an older setup is cleared unsynced.
   if [[ $(field link_server_pending) == "$sha" ]]; then
-    sync_link_server "$sha" || exit 1
+    if [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]]; then
+      sync_link_server "$sha" || exit 1
+    fi
     set_status link_server_pending null
   fi
   exit 0
@@ -523,13 +526,13 @@ if start_and_gate; then
   # Write the pending marker and the agent record in this same update. A kill
   # during the cleanup below must still retry; a later quiet check syncs only
   # when the marker matches. Clear it only after the link-server deploy
-  # succeeds. Without AD4M_LINK_SERVER_INSTANCE there is no marker.
+  # succeeds. Without AD4M_LINK_SERVER_INSTANCE the marker is null.
   # A gate that saw the agent unlocked records it here too: a kill
   # after a separate write would accept this build but lose the record, and a
   # later build with no agent would then pass its gate.
   agent_record=()
   [[ $agent_state == unlocked ]] && agent_record=(agent unlocked)
-  link_pending=()
+  link_pending=(link_server_pending null)
   [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]] && link_pending=(link_server_pending "$sha")
   set_status deployed_sha "$sha" subject "$subject" deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     previous_sha "${deployed:-null}" in_flight null last_result "deployed$note" \

@@ -879,6 +879,30 @@ check "and no deploy-link-server call is made" \
 check "and link_server_pending stays null" \
   [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
 
+# 37. A marker left from a setup that had an instance, then the instance is
+# removed. A quiet check clears it without a call; a new deploy writes null.
+mark_pending() {
+  jq --arg s "$1" '.link_server_pending = $s' "$T/state26/status.json" >"$T/status26.json"
+  mv "$T/status26.json" "$T/state26/status.json"
+}
+mark_pending "$link26"
+unset AD4M_LINK_SERVER_INSTANCE
+run
+export AD4M_LINK_SERVER_INSTANCE=dev
+check "a quiet check with a stale marker and no instance exits zero" bash -c "! grep -q '^exit [1-9]' '$T/out'"
+check "and makes no deploy-link-server call" bash -c "! grep -q deploy-link-server '$T/calls'"
+check "and clears the stale marker" \
+  [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
+mark_pending "$link26"
+link26b=$(commit "no link instance, stale marker" "AD4M_UNLOCK_PASSPHRASE_FILE")
+unset AD4M_LINK_SERVER_INSTANCE
+run
+export AD4M_LINK_SERVER_INSTANCE=dev
+check "a new deploy with no instance is deployed" \
+  [ "$(jq -r .deployed_sha "$T/state26/status.json")" = "$link26b" ]
+check "and clears the stale marker" \
+  [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
+
 # 29. An automatic rollback killed while it copies the snapshot back: `current`
 # still names the rejected build and the data dir is half a snapshot. The next
 # run rolls back again; the rejected build's data, moved aside by the first
