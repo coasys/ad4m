@@ -325,10 +325,13 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             std::env::var(key).ok()
         })
     {
-        // This precedes logger initialization; stderr makes a CLI refusal actionable too.
-        eprintln!("Universe configuration refused: {e}");
+        // `exit_when_api_fails` prints the reason on stderr: this precedes the logger.
         return refused_start(
-            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+            exit::StartRefused::new(
+                exit::ExitReason::ConfigRefused,
+                format!("Universe configuration refused: {e}"),
+            )
+            .into(),
         );
     }
 
@@ -1222,6 +1225,9 @@ pub fn exit_when_api_fails(api_thread: JoinHandle<Result<(), AnyError>>) {
             Err(_) => (String::from("the REST API thread panicked"), 1),
         };
         error!("REST API server failed, exiting with {code}: {reason}");
+        // Also on stderr: most refusals come before the logger is installed, and without this
+        // line the process exits with nothing said. A launcher shows its child's last stderr lines.
+        eprintln!("ad4m-executor did not start (exit {code}): {reason}");
         std::process::exit(code);
     });
 }
