@@ -1365,7 +1365,8 @@ pub(crate) fn upstream_status_label(error: &anyhow::Error) -> String {
         .find_map(|cause| {
             cause
                 .downcast_ref::<crate::ai_service::providers::http::UpstreamStatus>()
-                .map(|status| format!("HTTP {}", status.status))
+                // Display is "500 Internal Server Error". The label is the code.
+                .map(|status| format!("HTTP {}", status.status.as_u16()))
         })
         .unwrap_or_else(|| error.to_string())
 }
