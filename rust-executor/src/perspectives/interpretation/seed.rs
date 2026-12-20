@@ -169,17 +169,15 @@ pub(crate) fn build_seed(
         }
         focus -= 1;
     }
-    // Then the oldest scope rows: the longest newest-first prefix that fits. A seed only
-    // grows with its rows, so a binary search finds it in O(log n) renders instead of
-    // one render per dropped row. `fits` is the longest prefix known to fit (the empty
-    // one fits, checked above), `over` the shortest known not to.
-    let (mut fits, mut over) = (0, scope.len());
-    while over - fits > 1 {
-        let mid = fits + (over - fits) / 2;
-        if render(existing, graph, &scope[..mid], 0).tokens <= budget_tokens {
-            fits = mid;
-        } else {
-            over = mid;
+    // Then the oldest scope rows: the longest newest-first prefix that fits.
+    // Closing a parent cycle drops indentation, so a longer prefix can cost
+    // less than a shorter one. A binary search would treat the expensive
+    // shorter prefix as an upper bound and never check the longer one.
+    // The empty prefix fits, checked above.
+    let mut fits = 0;
+    for n in 1..=scope.len() {
+        if render(existing, graph, &scope[..n], 0).tokens <= budget_tokens {
+            fits = n;
         }
     }
     Some(render(existing, graph, &scope[..fits], 0))
@@ -697,7 +695,7 @@ pub(crate) mod tests {
     use crate::perspectives::interpretation_test_support::{
         existing_map, seed_instance, setup_perspective_no_llm,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     fn row(id: &str, class: &str, title: &str) -> InstanceContext {
         InstanceContext {
@@ -835,6 +833,59 @@ pub(crate) mod tests {
                 assert!(seed.is_none(), "budget {budget}: {seed:?}");
             }
         }
+    }
+
+    /// Scope `a, g, f, x` with parents `a→b→c→d→e→f→a`, `g→b`, `x→e`.
+    /// The two-row prefix does not reach `f` within the ancestor depth, so it
+    /// stays indented. Adding `f` closes the cycle and the outline goes flat,
+    /// which can cost less. `x` has a long title, so the four-row prefix does not.
+    #[test]
+    fn a_cycle_can_make_a_longer_prefix_cheaper_and_the_longest_fit_is_kept() {
+        let ids = ["s:a", "s:g", "s:f", "s:x"];
+        let rows: Vec<InstanceContext> = ids
+            .iter()
+            .map(|id| {
+                let title = if *id == "s:x" {
+                    "x".repeat(400)
+                } else {
+                    (*id).to_string()
+                };
+                row(id, "Note", &title)
+            })
+            .collect();
+        let existing = existing_map(rows);
+        let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+        for (child, parent) in [
+            ("s:a", "s:b"),
+            ("s:b", "s:c"),
+            ("s:c", "s:d"),
+            ("s:d", "s:e"),
+            ("s:e", "s:f"),
+            ("s:f", "s:a"),
+            ("s:g", "s:b"),
+            ("s:x", "s:e"),
+        ] {
+            parents.insert(child.to_string(), vec![parent.to_string()]);
+        }
+        let graph = SeedGraph {
+            scope: ids.iter().map(|id| (*id).to_string()).collect(),
+            parents,
+            rows_total: 8,
+            ..Default::default()
+        };
+        let scope: Vec<&String> = graph.scope.iter().collect();
+        let cost = |n: usize| render(&existing, &graph, &scope[..n], 0).tokens;
+        assert!(
+            cost(3) < cost(2),
+            "closing the cycle flattens the outline: prefix 3 costs {}, prefix 2 costs {}",
+            cost(3),
+            cost(2)
+        );
+        let seed = build_seed(&existing, &graph, cost(3)).expect("the three-row prefix fits");
+        assert_eq!(seed, render(&existing, &graph, &scope[..3], 0));
+        let outline = seed.json["outline"].as_str().unwrap();
+        assert!(outline.contains("(s:f)"), "{outline}");
+        assert!(!outline.contains("(s:x)"), "{outline}");
     }
 
     #[test]
