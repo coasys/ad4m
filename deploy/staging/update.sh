@@ -94,7 +94,7 @@ log() { echo "update: $*"; }
 # the same commit. A failure here does not roll the executor back; the next
 # check retries. A matching deploy is a no-op.
 sync_link_server() {
-  local sha=$1 script instance=$AD4M_LINK_SERVER_INSTANCE status current link
+  local sha=$1 script instance=${AD4M_LINK_SERVER_INSTANCE:?sync_link_server needs AD4M_LINK_SERVER_INSTANCE} status current link
   script=${AD4M_LINK_SERVER_DEPLOY:-$HOME/bin/deploy-link-server.sh}
   status=$HOME/link-server/$instance/status.json
   link=$HOME/link-server/$instance/current
