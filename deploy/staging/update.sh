@@ -46,9 +46,7 @@
 #   AD4M_STAGING_URL            executor URL [http://127.0.0.1:12400]
 #   AD4M_STAGING_BUILD_TIMEOUT  build time limit, timeout(1) syntax [3h]
 #   AD4M_LINK_SERVER_DEPLOY     link-server deploy script [~/bin/deploy-link-server.sh]
-#   AD4M_LINK_SERVER_INSTANCE   link-server instance to move with this branch [staging]
-#   AD4M_LINK_SERVER_ALSO_PROD  also deploy prod (link.ad4m.dev) when that instance exists [yes]
-#                                 0 skips that deploy; unset keeps it
+#   AD4M_LINK_SERVER_INSTANCE   link-server instance to move with this branch [unset: no link-server deploy]
 #   AD4M_STAGING_GATE_SECONDS   time the new build has to become healthy [180]
 #   AD4M_STAGING_RETRY=1        build the last failed SHA again
 #   AD4M_STAGING_KEEP_DATA=1    rollback: go back without a snapshot, on the current data
@@ -89,15 +87,15 @@ REF=refs/ad4m-staging/$BRANCH
 
 log() { echo "update: $*"; }
 
-# The link-server has no timer of its own. This is the one caller: when this
-# branch's executor is the deployed build, the link-server of the same
-# instance moves to that commit. A failure here does not roll the executor
-# back; the next check retries. A matching deploy is a no-op.
+# Only a host that sets AD4M_LINK_SERVER_INSTANCE (the dev entry point) deploys
+# a link server here. The Services workflow deploys the staging and production
+# link servers as containers, so the staging unit leaves it unset. When it is
+# set and this branch's executor is the deployed build, that instance moves to
+# the same commit. A failure here does not roll the executor back; the next
+# check retries. A matching deploy is a no-op.
 sync_link_server() {
-  local sha=$1 script instance status current link
+  local sha=$1 script instance=$AD4M_LINK_SERVER_INSTANCE status current link
   script=${AD4M_LINK_SERVER_DEPLOY:-$HOME/bin/deploy-link-server.sh}
-  # $2 overrides the env instance. link.ad4m.dev (prod) tracks staging.
-  instance=${2:-${AD4M_LINK_SERVER_INSTANCE:-staging}}
   status=$HOME/link-server/$instance/status.json
   link=$HOME/link-server/$instance/current
   current=$(jq -r '.deployed_sha // empty' "$status" 2>/dev/null || true)
@@ -115,19 +113,6 @@ sync_link_server() {
   fi
   log "link-server deploy of $sha failed; the executor is left as it is; the next check retries"
   return 1
-}
-
-# Staging executor deploys move every link-server that serves that branch.
-# prod is link.ad4m.dev (Nico 2026-10-26): the hardcoded SERVER_URL, used by
-# staging executors. A missing instance.env is not a failure. A dev unit sets
-# AD4M_LINK_SERVER_ALSO_PROD=0 and does not deploy prod.
-sync_link_servers() {
-  local sha=$1 rc=0
-  sync_link_server "$sha" "${AD4M_LINK_SERVER_INSTANCE:-staging}" || rc=1
-  if [[ ${AD4M_LINK_SERVER_ALSO_PROD:-} != 0 && -f $HOME/link-server/prod/instance.env ]]; then
-    sync_link_server "$sha" prod || rc=1
-  fi
-  return $rc
 }
 
 # A CI runner's checkout pins its branch when a worktree hangs off it.
@@ -426,9 +411,9 @@ if [[ $sha == "$(field deployed_sha)" ]]; then
   log "$BRANCH is $sha, already deployed"
   set_status staging_sha "$sha"
   # Retry only a link-server deploy this script started and did not finish.
-  # A historical mismatch is not a reason to move link-staging on a quiet check.
+  # A historical mismatch is not a reason to move the link server on a quiet check.
   if [[ $(field link_server_pending) == "$sha" ]]; then
-    sync_link_servers "$sha" || exit 1
+    sync_link_server "$sha" || exit 1
     set_status link_server_pending null
   fi
   exit 0
@@ -537,22 +522,26 @@ if start_and_gate; then
   if [[ -n $deployed ]]; then link previous "$deployed"; fi
   # Write the pending marker and the agent record in this same update. A kill
   # during the cleanup below must still retry; a later quiet check syncs only
-  # when the marker matches. Clear it only after both requested link-servers
-  # succeed. A gate that saw the agent unlocked records it here too: a kill
+  # when the marker matches. Clear it only after the link-server deploy
+  # succeeds. Without AD4M_LINK_SERVER_INSTANCE there is no marker.
+  # A gate that saw the agent unlocked records it here too: a kill
   # after a separate write would accept this build but lose the record, and a
   # later build with no agent would then pass its gate.
   agent_record=()
   [[ $agent_state == unlocked ]] && agent_record=(agent unlocked)
+  link_pending=()
+  [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]] && link_pending=(link_server_pending "$sha")
   set_status deployed_sha "$sha" subject "$subject" deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     previous_sha "${deployed:-null}" in_flight null last_result "deployed$note" \
-    link_server_pending "$sha" "${agent_record[@]}"
+    "${link_pending[@]}" "${agent_record[@]}"
   # Keep what a rollback by hand to $deployed needs: its build and its data.
   prune_snapshots "${deployed:-none}"
   find "$STATE/releases" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' |
     while read -r old; do
       [[ $old == "$sha" || $old == "$deployed" ]] || rm -rf "${STATE:?}/releases/$old"
     done
-  if sync_link_servers "$sha"; then
+  [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]] || exit 0
+  if sync_link_server "$sha"; then
     set_status link_server_pending null
     exit 0
   fi
