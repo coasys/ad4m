@@ -1123,6 +1123,7 @@ pub async fn run_with_tools_outcome(
     };
     // The wind-down answer can come back empty the same way a round's
     // completion can — give it the same nudges before returning silence.
+    // A credit refusal is a halt, not a capped answer that happens to be empty.
     recover_empty_answer(
         completions.as_ref(),
         model_id,
@@ -1134,13 +1135,25 @@ pub async fn run_with_tools_outcome(
     )
     .await
     .map(|text| HarnessOutcome::new(text, HarnessEnd::CapReached, calls_used))
+    .or_else(|e| {
+        if is_credit_refusal(&e) {
+            Ok(HarnessOutcome::new(
+                String::new(),
+                HarnessEnd::CreditHalted,
+                calls_used,
+            ))
+        } else {
+            Err(e)
+        }
+    })
 }
 
 /// A tool-free completion's text, asked for again while it comes back empty:
 /// at most `max_nudges` nudges across the whole loop (`empty_nudges` counts
-/// those already spent), the credit gate checked before each one. When the
-/// gate refuses, the text is empty; when the nudges run out, the empty reply
-/// goes back as it came.
+/// those already spent), the credit gate checked before each one. A gate
+/// refusal is a credit error, so the caller can halt instead of labelling
+/// the silence `CapReached` or `Degraded`. When the nudges run out, or none
+/// were allowed, the empty reply goes back as it came.
 async fn recover_empty_answer(
     completions: &dyn CompletionSource,
     model_id: &str,
@@ -1165,24 +1178,24 @@ async fn recover_empty_answer(
             if let Err(e) = gate.check().await {
                 log::warn!(
                     "harness: credit gate refused an empty-reply nudge: {e}. \
-                     Returning empty content; buffer holds whatever the loop produced."
+                     Halting; buffer holds whatever the loop produced."
                 );
-                return Ok(String::new());
+                return Err(credit_refusal(e));
             }
         }
         // A nudge is a completion like any other: a transient failure gets
-        // the one retry, a refused retry ends with empty content.
+        // the one retry, and a refused retry is the same credit halt.
         completion =
             match complete_or_retry(completions, model_id, messages, Vec::new(), credit_gate, 0)
                 .await
             {
                 Ok(completion) => completion,
-                Err(e) if e.downcast_ref::<CreditRefused>().is_some() => {
+                Err(e) if is_credit_refusal(&e) => {
                     log::warn!(
                         "harness: credit gate refused the retry of an empty-reply nudge: {e}. \
-                     Returning empty content."
+                     Halting."
                     );
-                    return Ok(String::new());
+                    return Err(e);
                 }
                 Err(e) => return Err(e),
             };
@@ -2554,6 +2567,123 @@ mod tests {
         .unwrap();
         assert_eq!(out, "");
         assert_eq!(llm.call_count(), 4, "the refused retry was not sent");
+    }
+
+    /// Wind-down returned empty and the nudge's credit check refused. That is
+    /// a halt, not a capped answer. The text-only wrapper still yields "".
+    #[tokio::test]
+    async fn a_credit_refusal_on_an_empty_wind_down_nudge_halts() {
+        let script = vec![tool_call_turn("c1", "noop", json!({})), plain_answer("")];
+        let llm = Arc::new(ScriptedLLM::new(script));
+        let provider = Arc::new(EchoProvider {
+            tools: vec![ToolSchema::zero_arg("noop", "")],
+        });
+        let gate = Arc::new(FiniteCreditGate {
+            remaining: std::sync::atomic::AtomicUsize::new(2),
+        });
+        let config = HarnessConfig {
+            max_tool_calls: 1,
+            empty_completion_nudges: 2,
+            ..HarnessConfig::default()
+        };
+        let out = run_with_tools_outcome(
+            "m",
+            vec![user_message("go")],
+            provider.clone(),
+            llm.clone(),
+            config,
+            None,
+            Some(gate),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.end, HarnessEnd::CreditHalted);
+        assert_eq!(out.text, "");
+        assert_eq!(llm.call_count(), 2, "the refused nudge was not sent");
+
+        let text = run_with_tools(
+            "m",
+            vec![user_message("go")],
+            provider,
+            Arc::new(ScriptedLLM::new(vec![
+                tool_call_turn("c1", "noop", json!({})),
+                plain_answer(""),
+            ])),
+            HarnessConfig {
+                max_tool_calls: 1,
+                empty_completion_nudges: 2,
+                ..HarnessConfig::default()
+            },
+            None,
+            Some(Arc::new(FiniteCreditGate {
+                remaining: std::sync::atomic::AtomicUsize::new(2),
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "");
+    }
+
+    /// The no-tools answer after an upstream failure is empty, and the nudge
+    /// is refused. Callers that read the outcome must see a credit halt, not
+    /// a degraded empty answer.
+    #[tokio::test]
+    async fn a_credit_refusal_on_a_degraded_empty_nudge_halts() {
+        let llm = Arc::new(ScriptedLLM::new(vec![plain_answer("")]).failing_on(&[1, 2]));
+        let gate = Arc::new(FiniteCreditGate {
+            remaining: std::sync::atomic::AtomicUsize::new(3),
+        });
+        let out = run_with_tools_outcome(
+            "m",
+            vec![user_message("find it")],
+            Arc::new(EchoProvider {
+                tools: vec![ToolSchema::zero_arg("lookup", "")],
+            }),
+            llm.clone(),
+            HarnessConfig {
+                max_tool_calls: 4,
+                empty_completion_nudges: 2,
+                ..HarnessConfig::default()
+            },
+            None,
+            Some(gate),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.end, HarnessEnd::CreditHalted);
+        assert_eq!(out.text, "");
+        assert_eq!(llm.call_count(), 3, "the refused nudge was not sent");
+    }
+
+    /// Silence the gate can still afford stays a capped answer. A refusal is
+    /// the halt above; running out of nudges is not.
+    #[tokio::test]
+    async fn an_affordable_empty_wind_down_stays_capped() {
+        let llm = Arc::new(ScriptedLLM::new(vec![
+            tool_call_turn("c1", "noop", json!({})),
+            plain_answer(""),
+        ]));
+        let out = run_with_tools_outcome(
+            "m",
+            vec![user_message("go")],
+            Arc::new(EchoProvider {
+                tools: vec![ToolSchema::zero_arg("noop", "")],
+            }),
+            llm,
+            HarnessConfig {
+                max_tool_calls: 1,
+                empty_completion_nudges: 0,
+                ..HarnessConfig::default()
+            },
+            None,
+            Some(Arc::new(FiniteCreditGate {
+                remaining: std::sync::atomic::AtomicUsize::new(8),
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.end, HarnessEnd::CapReached);
+        assert_eq!(out.text, "");
     }
 
     #[tokio::test]
