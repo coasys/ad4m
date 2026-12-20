@@ -438,6 +438,93 @@ pub(crate) fn try_extract_content_tool_call(
     })
 }
 
+/// Whether this content-channel refusal should increment `declined_calls`.
+///
+/// Dispatch stays strict: prose and several fences are never executed. They
+/// count as a refused call only when a fence is a recognizable tool call
+/// (a `name` plus `arguments`, or a `name` of an offered tool, including a
+/// `tool_call` wrapper and a single-element array). An unknown name and a
+/// schema failure are already that kind of proposal.
+fn content_refusal_counts(
+    decision: &ContentToolCallDecision,
+    content: &str,
+    offered_tools: &[provider::ToolSchema],
+) -> bool {
+    match decision {
+        ContentToolCallDecision::DeclinedUnknownTool
+        | ContentToolCallDecision::DeclinedSchemaValidation(_) => true,
+        ContentToolCallDecision::DeclinedProse | ContentToolCallDecision::DeclinedPlural => {
+            fenced_blocks_include_tool_call(content, offered_tools)
+        }
+        ContentToolCallDecision::Extracted(_) | ContentToolCallDecision::NoCandidate => false,
+    }
+}
+
+/// A finished content-channel turn. Prose and plural fences log and count a
+/// refusal only when `content_refusal_counts` says the fence was a tool call.
+fn finish_content_refusal(
+    content: &str,
+    tools: &[provider::ToolSchema],
+    calls_used: usize,
+    decision: ContentToolCallDecision,
+    round: usize,
+    rule: &str,
+) -> HarnessOutcome {
+    let outcome = HarnessOutcome::new(content.to_string(), HarnessEnd::Finished, calls_used);
+    if !content_refusal_counts(&decision, content, tools) {
+        return outcome;
+    }
+    log::warn!(
+        "harness: DECLINED content-channel tool call \
+         ({rule}) at round={round}. \
+         A possible tool call was not honoured.",
+    );
+    outcome.declined()
+}
+
+/// True when any fenced block in `text` is a tool-call candidate.
+fn fenced_blocks_include_tool_call(text: &str, offered_tools: &[provider::ToolSchema]) -> bool {
+    let mut in_block = false;
+    let mut inner = String::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_block {
+                if fenced_inner_is_tool_call(inner.trim(), offered_tools) {
+                    return true;
+                }
+                inner.clear();
+                in_block = false;
+            } else {
+                in_block = true;
+            }
+        } else if in_block {
+            if !inner.is_empty() {
+                inner.push('\n');
+            }
+            inner.push_str(line);
+        }
+    }
+    false
+}
+
+/// A fence is a tool-call candidate when its JSON has a string `name` and
+/// either `arguments` or a name of an offered tool. A `tool_call` wrapper and
+/// a one-element array are unwrapped the same way extraction does.
+fn fenced_inner_is_tool_call(inner: &str, offered_tools: &[provider::ToolSchema]) -> bool {
+    let Ok(json) = serde_json::from_str::<Value>(inner) else {
+        return false;
+    };
+    let json = match json {
+        Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
+        other => other,
+    };
+    let call = json.get("tool_call").unwrap_or(&json);
+    let Some(name) = call.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    call.get("arguments").is_some() || offered_tools.iter().any(|tool| tool.name == name)
+}
+
 /// A single tool_call emitted by the LLM, in the shape the harness loop
 /// works with. Matches OpenAI's `tool_calls[]` element (id / type=function /
 /// function.name / function.arguments) but with `arguments` already parsed
@@ -601,10 +688,11 @@ pub struct HarnessOutcome {
     pub text: String,
     pub end: HarnessEnd,
     pub tool_calls: usize,
-    /// Tool calls the loop refused before dispatch: a content-channel call that one of
-    /// the content rules declined (prose around it, several blocks, an unknown tool,
-    /// argument keys that fail the schema). The provider never saw them, so a caller
-    /// counting refused writes must add these.
+    /// Tool calls the loop refused before dispatch. An unknown tool and a schema
+    /// failure always count. Prose around a fence, or several fences, count only
+    /// when one of them is a tool-call candidate — a fenced note such as
+    /// `{"summary":"no new items"}` is an answer, not a refused call. The provider
+    /// never saw them, so a caller counting refused writes must add these.
     pub declined_calls: usize,
 }
 
@@ -844,36 +932,29 @@ pub async fn run_with_tools_outcome(
                     vec![tc]
                 }
                 ContentToolCallDecision::DeclinedProse => {
-                    // COVERAGE: tool_calls[] was empty; content contained a
-                    // fenced tool-call block but rule 1 (prose surrounds the
-                    // fence) rejected it. A possible tool call was not honoured.
-                    log::warn!(
-                        "harness: DECLINED content-channel tool call \
-                         (rule 1 — prose surrounds the fenced block) at round={round}. \
-                         A possible tool call was not honoured.",
-                    );
-                    return Ok(HarnessOutcome::new(
-                        completion.content,
-                        HarnessEnd::Finished,
+                    // Rule 1 still refuses to execute. It counts as a refused
+                    // call only when a fence is a tool-call candidate: a fenced
+                    // example in an ordinary answer must not look like a refusal.
+                    return Ok(finish_content_refusal(
+                        &completion.content,
+                        &tools,
                         calls_used,
-                    )
-                    .declined());
+                        ContentToolCallDecision::DeclinedProse,
+                        round,
+                        "rule 1 — prose surrounds the fenced block",
+                    ));
                 }
                 ContentToolCallDecision::DeclinedPlural => {
-                    // COVERAGE: tool_calls[] was empty; content contained
-                    // multiple fenced blocks and rule 2 (never pick from many)
-                    // rejected it. A possible tool call was not honoured.
-                    log::warn!(
-                        "harness: DECLINED content-channel tool call \
-                         (rule 2 — multiple fenced blocks) at round={round}. \
-                         A possible tool call was not honoured.",
-                    );
-                    return Ok(HarnessOutcome::new(
-                        completion.content,
-                        HarnessEnd::Finished,
+                    // Rule 2 still refuses to pick one block. Same accounting
+                    // as rule 1: several fences of notes are not refused calls.
+                    return Ok(finish_content_refusal(
+                        &completion.content,
+                        &tools,
                         calls_used,
-                    )
-                    .declined());
+                        ContentToolCallDecision::DeclinedPlural,
+                        round,
+                        "rule 2 — multiple fenced blocks",
+                    ));
                 }
                 ContentToolCallDecision::DeclinedUnknownTool => {
                     // SECURITY: a fenced block named a tool outside the offered
@@ -1782,6 +1863,77 @@ mod tests {
         };
         assert_eq!(tc.name, "my_tool");
         assert_eq!(tc.arguments["x"], "hello");
+    }
+
+    #[test]
+    fn prose_around_a_note_does_not_count_as_a_refused_call() {
+        // A fenced example in an ordinary answer is DeclinedProse (the fence
+        // is not executed) but it is not a tool call, so declined_calls stays 0.
+        let tools = vec![ToolSchema::zero_arg("my_tool", "")];
+        let content = "Done.\n```json\n{\"summary\":\"no new items\"}\n```";
+        let decision = try_extract_content_tool_call(content, &tools);
+        assert_eq!(decision, ContentToolCallDecision::DeclinedProse);
+        assert!(!content_refusal_counts(&decision, content, &tools));
+    }
+
+    #[test]
+    fn prose_around_a_tool_call_still_counts_as_a_refused_call() {
+        let tools = vec![ToolSchema {
+            name: "my_tool".into(),
+            description: "".into(),
+            parameters: schema_with_required("x"),
+            side_effect: provider::SideEffect::Write,
+        }];
+        let content =
+            "Here is the call:\n```json\n{\"name\": \"my_tool\", \"arguments\": {\"x\": \"v\"}}\n```";
+        let decision = try_extract_content_tool_call(content, &tools);
+        assert_eq!(decision, ContentToolCallDecision::DeclinedProse);
+        assert!(content_refusal_counts(&decision, content, &tools));
+    }
+
+    #[test]
+    fn several_note_fences_do_not_count_as_a_refused_call() {
+        let tools = vec![ToolSchema::zero_arg("my_tool", "")];
+        let notes = "```json\n{\"summary\":\"a\"}\n```\n```json\n{\"summary\":\"b\"}\n```";
+        let decision = try_extract_content_tool_call(notes, &tools);
+        assert_eq!(decision, ContentToolCallDecision::DeclinedPlural);
+        assert!(!content_refusal_counts(&decision, notes, &tools));
+
+        let mixed = "```json\n{\"summary\":\"a\"}\n```\n\
+             ```json\n{\"name\": \"other\", \"arguments\": {}}\n```";
+        let decision = try_extract_content_tool_call(mixed, &tools);
+        assert_eq!(decision, ContentToolCallDecision::DeclinedPlural);
+        assert!(
+            content_refusal_counts(&decision, mixed, &tools),
+            "a name plus arguments is a tool-call candidate even when the tool was not offered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fenced_note_after_a_read_does_not_count_as_refused() {
+        // The read dispatched. The following answer fences a note, not a tool
+        // call. declined_calls must stay 0 so a read-only pass is not treated
+        // as all-refused.
+        let tools = vec![ToolSchema::zero_arg("instance_query", "")];
+        let llm = Arc::new(ScriptedLLM::new(vec![
+            tool_call_turn("1", "instance_query", json!({})),
+            plain_answer("Nothing new.\n```json\n{\"summary\":\"no new items\"}\n```"),
+        ]));
+        let provider = Arc::new(EchoProvider { tools });
+        let outcome = run_with_tools_outcome(
+            "m",
+            vec![user_message("go")],
+            provider,
+            llm,
+            HarnessConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.end, HarnessEnd::Finished);
+        assert_eq!(outcome.tool_calls, 1);
+        assert_eq!(outcome.declined_calls, 0);
     }
 
     #[test]
