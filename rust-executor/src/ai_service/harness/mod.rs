@@ -667,6 +667,11 @@ pub(crate) fn is_credit_refusal(error: &anyhow::Error) -> bool {
     error.downcast_ref::<CreditRefused>().is_some()
 }
 
+/// The gate's own error, marked so a parse retry does not send the request again.
+pub(crate) fn credit_refusal(error: anyhow::Error) -> anyhow::Error {
+    CreditRefused(error).into()
+}
+
 /// How a [`run_with_tools_outcome`] loop ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessEnd {

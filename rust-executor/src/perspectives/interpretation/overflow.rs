@@ -32,10 +32,16 @@ use std::sync::Arc;
 /// source it talks to (`None`: the AI service). A plain single-shot pass uses
 /// [`SingleShot::plain`]; a harness pass that falls back uses `fallback` with its own
 /// source, so a fallback that does not fit the window is split as a plain pass is.
+///
+/// `credit_gate` and `bill_to` are the caller's billing decision for every model
+/// request of the pass, including a no-thinking retry, a parse retry, and each
+/// slice. Both are `None` on an executor-owned pass, which stays unbilled.
 #[derive(Clone)]
 pub(crate) struct SingleShot {
     pub mode: &'static str,
     pub completions: Option<Arc<dyn crate::ai_service::harness::CompletionSource>>,
+    pub credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
+    pub bill_to: Option<String>,
 }
 
 impl SingleShot {
@@ -43,6 +49,8 @@ impl SingleShot {
         Self {
             mode: RUN_MODE_SINGLE_SHOT,
             completions: None,
+            credit_gate: None,
+            bill_to: None,
         }
     }
 }

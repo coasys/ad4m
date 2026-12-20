@@ -705,3 +705,19 @@ async fn a_credit_halt_returns_the_credit_error_and_does_not_fall_back() {
     assert_eq!(count(&titles, "from fallback"), 0, "{titles:?}");
     assert_eq!(count(&titles, "from harness"), 0, "{titles:?}");
 }
+
+// CodeRabbit on #1812: a normal finish falls back, and that fallback is a
+// billed completion. The gate that allowed the harness round refuses the
+// fallback before its completion runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_checks_the_credit_gate_before_its_completion() {
+    let (out, model, titles) =
+        gated_pass(vec![Step::Say("no tools"), Step::Say(FALLBACK_ANSWER)], 1).await;
+    let err = out.expect_err("the fallback completion is refused");
+    assert!(
+        format!("{err:#}").contains("credit") || format!("{err:#}").contains("no credits"),
+        "{err:#}"
+    );
+    assert_eq!(model.left(), 1, "the fallback completion did not run");
+    assert_eq!(count(&titles, "from fallback"), 0, "{titles:?}");
+}

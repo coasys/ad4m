@@ -1222,17 +1222,24 @@ impl AIService {
         task_id: String,
         prompt: String,
     ) -> Result<PromptResult> {
-        self.prompt_interpretation_pass(task_id, prompt, None).await
+        self.prompt_interpretation_pass(task_id, prompt, None, None, None)
+            .await
     }
 
     /// [`Self::prompt_interpretation`] with a flag the parse loop shares.
     /// Once a pass falls back to no reasoning, later calls that see the flag
     /// stay there instead of spending another reasoning attempt.
+    ///
+    /// `bill_to` is the billing identity (`None`: an executor-owned pass, unbilled).
+    /// `credit_gate` is checked once before each request this function sends,
+    /// including the no-thinking retry. A refusal is returned and not retried here.
     pub(crate) async fn prompt_interpretation_pass(
         &self,
         task_id: String,
         prompt: String,
         stick_no_thinking: Option<&std::sync::atomic::AtomicBool>,
+        bill_to: Option<String>,
+        credit_gate: Option<&dyn crate::ai_service::harness::CreditGate>,
     ) -> Result<PromptResult> {
         let task = crate::db_backend::db_backend()
             .get_task(task_id.clone())
@@ -1253,13 +1260,20 @@ impl AIService {
         let already_off =
             stick_no_thinking.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
         if already_off {
+            Self::check_interpretation_gate(credit_gate).await?;
             return self
-                .prompt_with(task_id, prompt, None, Some((true, cap)))
+                .prompt_with(task_id, prompt, bill_to, Some((true, cap)))
                 .await;
         }
 
+        Self::check_interpretation_gate(credit_gate).await?;
         let first = self
-            .prompt_with(task_id.clone(), prompt.clone(), None, Some((false, cap)))
+            .prompt_with(
+                task_id.clone(),
+                prompt.clone(),
+                bill_to.clone(),
+                Some((false, cap)),
+            )
             .await;
         let size_problem = match &first {
             Ok(result) => interpretation_reply_needs_no_thinking(&result),
@@ -1275,8 +1289,22 @@ impl AIService {
             "interpretation: reasoning reply was empty, cut at the cap, or exceeded \
              the context; retrying once with thinking off"
         );
-        self.prompt_with(task_id, prompt, None, Some((true, cap)))
+        Self::check_interpretation_gate(credit_gate).await?;
+        self.prompt_with(task_id, prompt, bill_to, Some((true, cap)))
             .await
+    }
+
+    /// One model request of an interpretation pass. A refusal is the gate's error,
+    /// marked so the parse loop does not send it again.
+    async fn check_interpretation_gate(
+        credit_gate: Option<&dyn crate::ai_service::harness::CreditGate>,
+    ) -> Result<()> {
+        if let Some(gate) = credit_gate {
+            if let Err(error) = gate.check().await {
+                return Err(crate::ai_service::harness::credit_refusal(error));
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::prompt`] with a generation constraint. `disable_thinking` asks
@@ -2886,13 +2914,13 @@ mod tests {
         let stick = std::sync::atomic::AtomicBool::new(false);
 
         service
-            .prompt_interpretation_pass(task_id.clone(), "p".into(), Some(&stick))
+            .prompt_interpretation_pass(task_id.clone(), "p".into(), Some(&stick), None, None)
             .await
             .unwrap();
         assert!(stick.load(std::sync::atomic::Ordering::Relaxed));
         // The next parse retry must not spend another reasoning attempt.
         service
-            .prompt_interpretation_pass(task_id, "p".into(), Some(&stick))
+            .prompt_interpretation_pass(task_id, "p".into(), Some(&stick), None, None)
             .await
             .unwrap();
         reasoning.assert_async().await;

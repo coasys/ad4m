@@ -56,7 +56,9 @@ where
                 // A prompt that does not fit the window will not fit on a
                 // retry. Surface it once so the caller can split the batch
                 // instead of asking the model again.
-                if crate::ai_service::prompt_does_not_fit(&e) {
+                if crate::ai_service::prompt_does_not_fit(&e)
+                    || crate::ai_service::harness::is_credit_refusal(&e)
+                {
                     return Err(e);
                 }
                 log::warn!("interpretation: prompt attempt {attempt} failed: {e:#}");
@@ -859,8 +861,7 @@ pub(super) async fn run_interpretation_once(
         emit_debug_events,
         emit_ctx,
         flow_filter,
-        single_shot.mode,
-        single_shot.completions.clone(),
+        single_shot,
     )
     .await
 }
@@ -880,9 +881,9 @@ async fn run_single_shot(
     emit_debug_events: bool,
     emit_ctx: Option<&crate::perspectives::auto_processor::events::InterpretationEmitContext>,
     flow_filter: Option<&[String]>,
-    mode: &'static str,
-    completions: Option<Arc<dyn crate::ai_service::harness::CompletionSource>>,
+    single_shot: &super::overflow::SingleShot,
 ) -> anyhow::Result<InterpretationOutcome> {
+    let mode = single_shot.mode;
     // The task row `prompt` reads (see `ensure_interpretation_task_for_model`).
     let task = ensure_interpretation_task_for_model(model_override)?;
     let interpretation_started = std::time::Instant::now();
@@ -966,6 +967,7 @@ async fn run_single_shot(
         );
 
         // The model: the AI service, or the source a test passes.
+        let completions = single_shot.completions.clone();
         let service = match &completions {
             Some(_) => None,
             None => Some(
@@ -1007,6 +1009,8 @@ async fn run_single_shot(
             let capture = debug_response_capture.clone();
             let emit_ctx_cloned = emit_ctx.cloned();
             let stick_no_thinking = stick_no_thinking.clone();
+            let credit_gate = single_shot.credit_gate.clone();
+            let bill_to = single_shot.bill_to.clone();
             async move {
                 use crate::perspectives::auto_processor::events::{
                     emit, AutoProcessorEvent, AutoProcessorStep,
@@ -1029,6 +1033,14 @@ async fn run_single_shot(
 
                 let text = match (completions, service) {
                     (Some(source), _) => {
+                        // The service path checks inside `prompt_interpretation_pass`,
+                        // once per request it sends. A scripted source has no such
+                        // check, so the gate runs here, before the completion.
+                        if let Some(gate) = credit_gate.as_ref() {
+                            if let Err(error) = gate.check().await {
+                                return Err(crate::ai_service::harness::credit_refusal(error));
+                            }
+                        }
                         let messages = [serde_json::json!({ "role": "user", "content": prompt })];
                         source
                             .complete(&model_id, &messages, Vec::new())
@@ -1036,14 +1048,18 @@ async fn run_single_shot(
                             .content
                     }
                     (None, Some(service)) => {
+                        // The caller's gate and billing identity. An executor-owned
+                        // pass leaves both unset, and the request stays unbilled.
+                        // Reasoning first, capped so thinking cannot overflow the window.
+                        // A size failure retries once with thinking off. The gate is
+                        // checked inside the pass, once per request, including that retry.
                         service
-                            // Internal caller (interpretation runner) — no user auth context; billing skipped.
-                            // Reasoning first, capped so thinking cannot overflow the window.
-                            // A size failure retries once with thinking off.
                             .prompt_interpretation_pass(
                                 task_id,
                                 prompt,
                                 Some(stick_no_thinking.as_ref()),
+                                bill_to,
+                                credit_gate.as_deref(),
                             )
                             .await
                             .context("AIService::prompt failed")?
@@ -1594,6 +1610,13 @@ pub(crate) async fn run_harness_pass(
 
     // The AD4M MCP handler is the read-tool surface (see `pass_mcp_context`).
     let has_caller = caller.is_some();
+    // A pass with a caller bills the agent it acts as (by DID); the caller's session
+    // named that agent. An executor-owned pass (no caller) bills no one. The fallback
+    // uses the same decision, including when a test injects the completion source.
+    let bill_to = context
+        .managed_did()
+        .map(str::to_string)
+        .filter(|_| has_caller);
     let mcp_context = pass_mcp_context(perspective, context, caller).await;
     let mcp_handler = Arc::new(crate::mcp::tools::Ad4mMcpHandler::new(mcp_context));
     let ad4m_provider = Arc::new(crate::mcp::tools::provider_impl::Ad4mToolProvider::new(
@@ -1666,16 +1689,10 @@ pub(crate) async fn run_harness_pass(
                 .map_err(|e| {
                     anyhow::anyhow!("run_interpretation_harness: AIService not ready: {e:#}")
                 })?;
-            // A pass with a caller bills the agent it acts as (by DID); the caller's session
-            // named that agent. An executor-owned pass (no caller) bills no one.
-            let bill_to = context
-                .managed_did()
-                .map(str::to_string)
-                .filter(|_| has_caller);
             Arc::new(
                 crate::api::openai_compat::harness_bridge::OpenAiCompatBridge::new(
                     Arc::new(service),
-                    bill_to,
+                    bill_to.clone(),
                 ),
             )
         }
@@ -1696,6 +1713,9 @@ pub(crate) async fn run_harness_pass(
     // propose_* tools, which populated `buffer`. How the loop ended decides
     // whether the pass falls back to single-shot (see the doc above).
     let pass_started = std::time::Instant::now();
+    // The harness call takes the gate. The fallback, including each slice, checks
+    // the same gate. Cloning keeps it for that path.
+    let fallback_gate = credit_gate.clone();
     let harness = run_with_tools_outcome(
         &task.model_id,
         initial_messages,
@@ -1775,6 +1795,8 @@ pub(crate) async fn run_harness_pass(
             &super::overflow::SingleShot {
                 mode: RUN_MODE_FALLBACK,
                 completions: completions_for_fallback,
+                credit_gate: fallback_gate,
+                bill_to,
             },
         )
         .await;
