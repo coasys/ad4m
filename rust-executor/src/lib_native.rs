@@ -335,6 +335,37 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         );
     }
 
+    // The folder's own seed, written by an older build of this universe, is replaced with this
+    // build's before it is loaded (`init::refresh_outdated_seed`): otherwise every folder made
+    // before a seed field became required refuses to start. The folder's lock is taken first, so
+    // a seed is never rewritten under an executor running on it; the lock taken below keeps it.
+    if config.bootstrap_seed.is_none() {
+        let folder = config.data_folder();
+        if folder.join("mainnet_seed.seed").exists() {
+            if let Err(e) = exit::hold_data_folder(&folder) {
+                return refused_start(e);
+            }
+            match init::refresh_outdated_seed(&folder) {
+                Ok(Some(reason)) => {
+                    let note = format!(
+                        "Replaced the data folder's seed, written by an older build ({reason}), \
+                         with this build's {} seed. The old one is mainnet_seed.seed.outdated.",
+                        runtime_service::selected_universe()
+                    );
+                    eprintln!("{note}");
+                    warn!("{note}");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return refused_start(
+                        exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string())
+                            .into(),
+                    )
+                }
+            }
+        }
+    }
+
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
     // this folder's active seed rather than a second compiled-in default.
     let seed_path = config

@@ -549,6 +549,38 @@ pub fn check_data_folder_universe(app_data_path: &Path) -> Result<(), Box<dyn Er
     Ok(())
 }
 
+/// Replaces the data folder's seed with this build's copy of its universe's seed when the folder's
+/// seed names this universe but does not load: an older build wrote it, before the seed format
+/// gained fields (#2265 made seven required). `init` replaces such a seed too, but a host may not
+/// run `init` on every start: on an old enough `last-seen-version` it cleans the folder's state.
+/// This writes the seed alone and touches nothing else. The old seed is kept beside it as
+/// `mainnet_seed.seed.outdated`.
+///
+/// Answers why the old seed was replaced, or `None` when the folder has no seed or one that
+/// loads. A seed of another universe, or whose universe cannot be read, is refused as
+/// [`check_data_folder_universe`] refuses it. The caller holds the folder's lock: a seed is never
+/// written under an executor that is running on the folder.
+pub fn refresh_outdated_seed(app_data_path: &Path) -> Result<Option<String>, Box<dyn Error>> {
+    let seed_path = app_data_path.join(SEED_FILE);
+    let text = match fs::read_to_string(&seed_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let outdated = match check_seed_text(&text) {
+        Ok(()) => return Ok(None),
+        Err(e) => e.to_string(),
+    };
+    check_data_folder_universe(app_data_path)?;
+    let universe = crate::runtime_service::selected_universe();
+    fs::write(app_data_path.join(format!("{SEED_FILE}.outdated")), &text)?;
+    write_seed_config(
+        app_data_path,
+        crate::runtime_service::embedded_seed(universe),
+    )?;
+    Ok(Some(outdated))
+}
+
 fn clean_ad4m_data(
     app_data_path: &Path,
     should_clear_state: bool,
@@ -786,6 +818,60 @@ mod tests {
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             MAINNET_JSON
         );
+    }
+
+    /// A folder whose seed an older build wrote: `run` replaces the seed alone, keeps the old one
+    /// beside it, and leaves the folder's state as it was (`init` would clean an old enough one).
+    #[test]
+    fn an_outdated_seed_of_its_own_universe_is_replaced_and_nothing_else() {
+        let mut old: serde_json::Value = serde_json::from_str(MAINNET_JSON).unwrap();
+        old.as_object_mut().unwrap().remove("linkServer");
+        let old = old.to_string();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SEED_FILE), &old).unwrap();
+        fs::write(dir.path().join("last-seen-version"), "0.0.1").unwrap();
+        fs::write(dir.path().join("ad4m_db.sqlite"), "state").unwrap();
+
+        let reason = refresh_outdated_seed(dir.path()).unwrap().expect("replaced");
+        assert!(reason.contains("linkServer"), "{reason}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            MAINNET_JSON
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(format!("{SEED_FILE}.outdated"))).unwrap(),
+            old
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ad4m_db.sqlite")).unwrap(),
+            "state"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("last-seen-version")).unwrap(),
+            "0.0.1"
+        );
+        // Once replaced, the seed loads: a second start changes nothing.
+        assert_eq!(refresh_outdated_seed(dir.path()).unwrap(), None);
+    }
+
+    /// No seed, or another universe's: nothing is written.
+    #[test]
+    fn a_missing_seed_or_another_universes_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(refresh_outdated_seed(dir.path()).unwrap(), None);
+        assert!(!dir.path().join(SEED_FILE).exists());
+
+        let theirs = r#"{"network":"production"}"#;
+        fs::write(dir.path().join(SEED_FILE), theirs).unwrap();
+        if crate::runtime_service::selected_universe()
+            != ad4m_ldk::universe::Universe::Production
+        {
+            assert!(refresh_outdated_seed(dir.path()).is_err());
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                theirs
+            );
+        }
     }
 
     /// The seed write replaces the stamp whole and leaves no temporary file.
