@@ -275,11 +275,36 @@ A completion in this job may wait a few minutes on llama-server's one
 slot, behind staging. Screenshots, traces and logs are under the
 job's artifacts, `coasys-spaces/`.
 
+In both browser jobs, `coasys-spaces` and `feed-scale`, the performance history's deploy key
+(`perf_history_key`, a write key on `coasys/ad4m-wind-tunnel`) loads only after the suite, so
+WE's test dependencies never run beside it. The suite step goes on after a failed suite so that
+the key still loads and the `perf` step pushes the failed run's record. The suite's status is in
+`test.exit`, and the `record` step fails the job unless it is 0 (`feed-scale` also needs passed
+results). The jobs that use `perf_setup` still load the key before their tests.
+
 Each step is a subcommand of `scripts/coasys-spaces.sh`. `bash
 scripts/coasys-spaces.sh all` runs the whole job. The real tier needs the model
 server named by `COASYS_SPACES_LLM_*` (the nightly job uses staging's
 llama-server). `COASYS_SPACES_TIER=stub` needs no model. `bash
 scripts/coasys-spaces.test.sh` tests the script.
+
+Both browser jobs, `coasys-spaces` and `feed-scale`, trace the AD4M RPC calls of every
+browser tab, to show what causes latency (for example a flood of calls while a space
+opens). The `devtools` step builds `coasys/ad4m-devtools` at the commit `AD4M_DEVTOOLS_REF`
+pins in `scripts/coasys-spaces.sh` (once per commit, in the job's work dir). Move the pin to
+use a newer report. The step never fails the job: when the build fails, the suite runs with no
+trace. With the build, the suite step sets `AD4M_DEVTOOLS_INJECT` and WE writes
+`rpc/<device>-<tab>.json` in the artifacts. The `build-web` step sets `WE_SOURCEMAP=1`, which
+WE's `apps/we-web/vite.config.ts` must read to build source maps, so that callers show as
+source file and line. The `rpc-report` step runs the DevTools' `rpc-report.mjs` over those files:
+`rpc-report/rpc-report.md` and `rpc-metrics.json` in the artifacts, and a last log line `rpc: N
+calls, peak P in flight, p95 T ms` (`rpc: no trace` with no trace). The numbers go to the
+performance history as the `rpc.*` metrics of the job (`rpc.calls`, `rpc.peak_in_flight`,
+`rpc.p95_ms`, `rpc.max_ms`, `rpc.wall_ms`, `rpc.errors`, `rpc.repeated_calls`,
+`rpc.method.<method>.calls`): `coasys-spaces` has a `perf` step for them, `feed-scale`'s `perf`
+step records them with its own. Their limits are in `scripts/perf/thresholds.json`: the counts
+limit at 2 times the median (and 50 calls), the times at 3 times (and 5 s, 60 s for the
+model-bound `coasys-spaces`), as they depend on the host.
 
 `feed-scale` measures WE's Feed in a space with a million messages
 (`pnpm --filter @we/app-web test:feed-scale`, WE `apps/we-web/e2e/feed-scale/`).
@@ -313,7 +338,8 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
   draws the trend page with `scripts/perf/report`, and for a passed run asks
   `scripts/perf/check` for the verdict, by the `feed-scale` rules in
   `scripts/perf/thresholds.json`. The records and the trend page are in the artifacts
-  under `feed-scale/perf/`.
+  under `feed-scale/perf/`. The `rpc-report` step (see above) runs before `perf`, and `perf`
+  records its `rpc-report/rpc-metrics.json` in the same record.
 - The executor, SDK, WE and we-web steps are `coasys-spaces.sh`'s, run in
   `~/.cache/ad4m-ci/feed-scale`. The executor's data goes there too, not to /tmp
   (a shared tmpfs): a million messages take tens of GB.
@@ -323,7 +349,7 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
 - It halts green when the same ad4m commit, WE commit and size were already measured
   (`~/.local/state/ad4m-ci/feed-scale/last-success`; `FEED_SCALE_FORCE=1` runs anyway).
   Results, logs and failure screenshots are under the job's artifacts, `feed-scale/`. The
-  job log ends with the suite's summary line.
+  job log ends with the suite's summary line and the RPC totals line.
 
 `bash scripts/feed-scale.sh all` runs the whole job by hand
 (`FEED_SCALE_MESSAGES=10000` for a short run). `bash scripts/feed-scale.test.sh` tests the
