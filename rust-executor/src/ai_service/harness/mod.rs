@@ -1317,11 +1317,16 @@ async fn best_effort_after_upstream_failure(
             )
             .await
         }
-        Err(final_error) => Err(anyhow::anyhow!(
-            "upstream model server failed ({}); a final request without tools \
-             also failed: {final_error}",
-            upstream_status_label(&final_error),
-        )),
+        Err(final_error) => {
+            // Context keeps `UpstreamStatus` on the chain, so a later label
+            // can still read the status. Display of the context is the status
+            // only: interpolating `{final_error}` would put the response body
+            // — a prompt the server echoed — on the fallback warning.
+            let status = upstream_status_label(&final_error);
+            Err(final_error.context(format!(
+                "upstream model server failed ({status}); a final request without tools also failed"
+            )))
+        }
     }
 }
 
@@ -2758,6 +2763,71 @@ mod tests {
         assert!(
             message.contains("HTTP 500"),
             "the error must name the upstream status, got: {message}"
+        );
+        assert!(
+            !message.contains("qwen tool call parsing failed"),
+            "the fallback error must not carry the upstream body: {message}"
+        );
+        assert_eq!(upstream_status_label(&error), "HTTP 500");
+    }
+
+    /// The direct status path and the nested final-request path both name the
+    /// status and leave the response body off the text a warning would print.
+    #[tokio::test]
+    async fn a_nested_upstream_failure_keeps_the_status_and_drops_the_body() {
+        let secret = "user-prompt-echoed-by-the-final-request";
+        struct EchoBody(String);
+        #[async_trait::async_trait]
+        impl CompletionSource for EchoBody {
+            async fn complete(
+                &self,
+                _model_id: &str,
+                _messages: &[Value],
+                _tools: Vec<ToolSchema>,
+            ) -> Result<HarnessCompletion> {
+                Err(anyhow::anyhow!(
+                    crate::ai_service::providers::http::UpstreamStatus {
+                        url: "http://127.0.0.1:11434/api/chat".into(),
+                        status: reqwest::StatusCode::BAD_GATEWAY,
+                        body: self.0.clone(),
+                        retry_after: None,
+                    }
+                ))
+            }
+        }
+        let direct = anyhow::anyhow!(crate::ai_service::providers::http::UpstreamStatus {
+            url: "http://127.0.0.1:11434/api/chat".into(),
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            body: secret.to_string(),
+            retry_after: None,
+        });
+        assert_eq!(upstream_status_label(&direct), "HTTP 502");
+        assert!(!upstream_status_label(&direct).contains(secret));
+        let warn = retry_warn_line(2, &direct);
+        assert!(warn.contains("HTTP 502"), "{warn}");
+        assert!(!warn.contains(secret), "{warn}");
+
+        let mut nudges = 0;
+        let err = best_effort_after_upstream_failure(
+            &EchoBody(secret.to_string()),
+            "m",
+            &mut vec![user_message("find it")],
+            None,
+            &direct,
+            &mut nudges,
+            0,
+        )
+        .await
+        .unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("HTTP 502"), "{shown}");
+        assert!(!shown.contains(secret), "{shown}");
+        assert_eq!(upstream_status_label(&err), "HTTP 502");
+        assert!(
+            err.chain().any(|cause| cause
+                .downcast_ref::<crate::ai_service::providers::http::UpstreamStatus>()
+                .is_some()),
+            "the typed status must stay on the chain"
         );
     }
 
