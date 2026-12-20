@@ -634,6 +634,7 @@ pub(crate) async fn run_interpretation_harness_e2e(
         // The single-shot fallback (#1804): default dedup, no debug capture.
         &DedupStrategy::default(),
         false,
+        None,
     )
     .await
     .expect("run_interpretation_with_harness against real LLM to succeed");

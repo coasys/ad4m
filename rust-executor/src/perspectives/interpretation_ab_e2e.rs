@@ -308,6 +308,7 @@ async fn one_pass(arm: &str, run: usize) {
             // Production completion path, including the single-shot fallback.
             // Counts from an injected source would replace that fallback.
             None,
+            None,
         )
         .await
     };

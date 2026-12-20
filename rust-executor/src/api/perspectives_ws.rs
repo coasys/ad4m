@@ -1327,11 +1327,11 @@ async fn run_interpretation_handler(
     // `model_query_handler` / `evaluate_getters_handler`, but with a longer
     // budget appropriate for the interpretation pass (see
     // `RUN_INTERPRETATION_TIMEOUT_SECS`).
-    // Same per-slice link as the watcher, on the single-shot path (#1808).
-    // A later half that fails has already committed earlier halves, and this
-    // handler only links after `Ok`. The trailing link below stays, and skips
-    // an edge already written. The harness path has no split; it gets the
-    // trailing link only.
+    // Same per-slice link as the watcher (#1808). A later half that fails has
+    // already committed earlier halves, and this handler only links after `Ok`.
+    // The trailing link below stays, and skips an edge already written. The
+    // harness path passes the same hook into a fallback that splits; an unsplit
+    // harness run still gets only the trailing link.
     let slice_link = body.mint_scope.as_ref().map(|mint_scope| {
         crate::perspectives::interpretation::SliceScopeLink {
             mint_scope,
@@ -1373,6 +1373,7 @@ async fn run_interpretation_handler(
                     None,
                     &crate::perspectives::interpretation::DedupStrategy::default(),
                     false,
+                    slice_link.as_ref(),
                 )
                 .await
                 .map(|outcome| outcome.bases)
@@ -1629,6 +1630,8 @@ async fn run_interpretation_with_harness_handler(
             // `runInterpretation` does, and no debug capture.
             &crate::perspectives::interpretation::DedupStrategy::default(),
             false,
+            // This request has no mint scope; the other handler passes its hook.
+            None,
         ),
     )
     .await

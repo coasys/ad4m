@@ -1429,6 +1429,7 @@ pub async fn run_interpretation_with_harness_and_model(
     flow_filter: Option<&[String]>,
     dedup_strategy: &DedupStrategy,
     emit_debug_events: bool,
+    slice_link: Option<&super::overflow::SliceScopeLink<'_>>,
 ) -> anyhow::Result<InterpretationOutcome> {
     run_harness_pass(
         perspective,
@@ -1448,6 +1449,7 @@ pub async fn run_interpretation_with_harness_and_model(
         dedup_strategy,
         emit_debug_events,
         None,
+        slice_link,
     )
     .await
 }
@@ -1515,6 +1517,10 @@ pub(crate) async fn run_harness_pass(
     dedup_strategy: &DedupStrategy,
     emit_debug_events: bool,
     completions: Option<Arc<dyn crate::ai_service::harness::CompletionSource>>,
+    /// Mint-scope hook for a fallback that splits. `None` on a pass that has
+    /// no mint scope. A successful unsplit harness run still uses the caller's
+    /// trailing link.
+    slice_link: Option<&super::overflow::SliceScopeLink<'_>>,
 ) -> anyhow::Result<InterpretationOutcome> {
     // Same task-row selection as the single-shot path so the model + system
     // prompt + few-shots + billing meta come from the same row the operator
@@ -1765,7 +1771,7 @@ pub(crate) async fn run_harness_pass(
             emit_debug_events,
             emit_ctx,
             flow_filter,
-            None,
+            slice_link,
             &super::overflow::SingleShot {
                 mode: RUN_MODE_FALLBACK,
                 completions: completions_for_fallback,

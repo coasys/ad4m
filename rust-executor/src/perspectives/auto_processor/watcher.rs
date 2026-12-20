@@ -1542,6 +1542,7 @@ pub async fn run_one_pass(
                     // processor's dedup and debug settings.
                     &dedup,
                     cfg.emit_debug_events,
+                    slice_link.as_ref(),
                 )
                 .await
             );

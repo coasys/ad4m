@@ -205,6 +205,7 @@ async fn pass_with_cursor(
         &DedupStrategy::default(),
         false,
         Some(model),
+        None,
     )
     .await
     .expect("the pass")
@@ -573,6 +574,7 @@ async fn a_fallback_that_does_not_fit_the_window_runs_in_halves() {
         &DedupStrategy::default(),
         false,
         Some(model.clone()),
+        None,
     )
     .await
     .expect("the pass");
@@ -641,6 +643,7 @@ async fn gated_pass(
         &DedupStrategy::default(),
         false,
         Some(model.clone()),
+        None,
     )
     .await;
     let titles = graph_titles_lower(&p, &shapes).await;
