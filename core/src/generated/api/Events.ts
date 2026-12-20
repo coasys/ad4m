@@ -9,6 +9,7 @@ import type { Apps } from "./Apps";
 import type { AutoProcessorEvent } from "./AutoProcessorEvent";
 import type { AutoProcessorNeighbourhoodState } from "./AutoProcessorNeighbourhoodState";
 import type { ConfigChanged } from "./ConfigChanged";
+import type { DirectMessageEvent } from "./DirectMessageEvent";
 import type { ExceptionOccurredEvent } from "./ExceptionOccurredEvent";
 import type { FlowStateChangedEvent } from "./FlowStateChangedEvent";
 import type { HostingUserInfo } from "./HostingUserInfo";
@@ -66,6 +67,7 @@ export interface EventMap {
   "config-changed": ConfigChanged;
   "link-ticket": LinkTicketEvent;
   "inbox-message": InboxMessageEvent;
+  "direct-message": DirectMessageEvent;
 }
 
 export type EventName = keyof EventMap;

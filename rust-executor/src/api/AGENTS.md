@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-259 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 45, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+259 methods: Cap 87, CapAnyPointer 1, Executor 42, Open 9, Operator 45, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -414,7 +414,7 @@ the guard checked:
 | `runtime.removeLinkLanguageTemplates` | `Executor(runtime.known_link_languages:DELETE)` |
 | `runtime.restart` | `Operator`, local only |
 | `runtime.restartHolochain` | `Operator` |
-| `runtime.sendFriendMessage` | `Executor(runtime.messages:CREATE)` |
+| `runtime.sendFriendMessage` | `Cap(runtime.messages:CREATE)` |
 | `runtime.setConfig` | `Operator` |
 | `runtime.setFreeHostingEnabled` | `Executor(*:*)` |
 | `runtime.setHostRates` | `Operator` |

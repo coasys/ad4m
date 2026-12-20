@@ -25,7 +25,7 @@ Email and the **runtime service** (bootstrap seed, trust and friend lists, notif
 | Email | `EmailService` | through user signup and login | no |
 | Runtime | `RuntimeService` (seed, trusted agents, known link languages, friends, outbox) | `api/runtime_ws.rs` (`runtime.*`: info, quit, restart, friends, notifications, export and import, link-language templates) | yes: `friends`, `add_message_outbox`, `get_trusted_agents` ops |
 
-Direct messages are not implemented: `runtime.sendFriendMessage` answers 501, and `runtime.inbox` answers an empty list ([runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs)).
+Direct messages go through each agent's inbox, the seed's direct-message template applied to the agent's DID ([Direct message language](../../../languages/other-kinds/direct-message-language.md)). `runtime.sendFriendMessage`, `runtime.inbox`, `runtime.setStatus` and `runtime.friendStatus` run as the calling agent, a managed user included, and a message arrives as the `direct-message` event: at once for a recipient hosted on the same executor, otherwise when it is signalled to an online recipient ([direct_messages/](../../../../rust-executor/src/direct_messages)). Only the main agent's sent messages are kept in the outbox.
 
 Each RPC method of a service registers a guard. Some refuse user sessions (`Guard::Executor`, for example `ai.addModel`), some admit the operator only (`Guard::Operator`, for example `runtime.setHostRates`), and most `sfu.*` methods check a capability (`Guard::Cap`) ([Access checks](../../access/checks.md)).
 

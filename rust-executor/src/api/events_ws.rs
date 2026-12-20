@@ -49,6 +49,7 @@
 //! | `config-changed`              | (inline)      | the operator           | `runtime.setConfig` wrote keys to the config file; they take effect at the next start |
 //! | `link-ticket`                 | (inline)      | the operator on this machine | The executor claimed the offer a holder sent to an open `identity.prepareDevice`: the identity, the match code, and `needsAccept` (a first-run claim binds only after `identity.acceptJoin`) |
 //! | `inbox-message`               | (inline)      | the operator on this machine | A message waits in this executor's inbox (`{id}`, never a body); the custody service reads it sealed with `identity.inboxSealed` |
+//! | `direct-message`              | (inline)      | `recipient`            | A direct message reached the recipient's inbox: at once for a recipient on this executor, else while it was online (`runtime.inbox` holds it too) |
 //!
 //! Every session also needs the event's capability (`Event::capability`).
 
@@ -148,6 +149,7 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::config_rpc::ConfigChanged>(ConfigChanged, false),
         EventSpec::of::<crate::identity::types::LinkTicketEvent>(LinkTicket, false),
         EventSpec::of::<crate::identity::types::InboxMessageEvent>(InboxMessage, false),
+        EventSpec::of::<crate::types::DirectMessageEvent>(DirectMessage, false),
     ]
 }
 
@@ -284,7 +286,8 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::IdentityFork
         | Topic::ConfigChanged
         | Topic::LinkTicket
-        | Topic::InboxMessage => None,
+        | Topic::InboxMessage
+        | Topic::DirectMessage => None,
     }
 }
 
@@ -2472,6 +2475,13 @@ mod event_spec_tests {
             (
                 Topic::InboxMessage,
                 serde_json::to_value(crate::identity::types::InboxMessageEvent { id: "m".into() }),
+            ),
+            (
+                Topic::DirectMessage,
+                serde_json::to_value(crate::types::DirectMessageEvent {
+                    recipient: "did:key:z6Mk".into(),
+                    message: Default::default(),
+                }),
             ),
         ];
         let unscoped: BTreeSet<&str> = event_specs()

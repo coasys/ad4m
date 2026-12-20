@@ -475,22 +475,34 @@ async fn operator_imports_a_perspective_snapshot_into_the_store() {
         && l.verdict == Some(crate::identity::verdict::LinkVerdict::CantCheck)));
 }
 
-// Nothing delivers a friend message and the outbox has no owner, so storing one would let
-// every user read it through `runtime.outbox`.
+/// A user may send a friend message, as the user: the guard admits it and the message is
+/// signed. Without a direct-message template in the seed the send is refused with 409.
 #[tokio::test]
-async fn send_friend_message_is_not_implemented_and_stores_nothing() {
+async fn a_user_may_send_a_friend_message() {
     use crate::agent::capabilities::RUNTIME_MESSAGES_CREATE_CAPABILITY;
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let did = crate::test_utils::create_test_user(&format!(
+        "dm-{}@example.org",
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut map = HandlerMap::new();
     register_ws_handlers(&mut map);
-    let ctx = Arc::new(RequestContext::app_for_test(vec![
-        RUNTIME_MESSAGES_CREATE_CAPABILITY.clone(),
-    ]));
+    let ctx = Arc::new(RequestContext::user_for_test(
+        &did,
+        vec![RUNTIME_MESSAGES_CREATE_CAPABILITY.clone()],
+    ));
     let message = json!({ "did": "did:key:friend", "message": { "links": [] } });
     let err = map
         .dispatch("runtime.sendFriendMessage", message, ctx)
         .await
         .unwrap_err();
-    assert_eq!(err.code, 501, "{}", err.message);
+    assert_eq!(err.code, 409, "{}", err.message);
+    assert!(
+        err.message.contains("direct-message language"),
+        "{}",
+        err.message
+    );
 }
 
 /// `runtime.setLogFilter` turns `ws_rpc=debug` on for its ttl, and `runtime.logFilter`

@@ -11,9 +11,9 @@ pub use core::*;
 pub use domain::{
     AIPromptExamplesInput, AITaskInput, Agent, AgentSignature, AgentStatus, Apps, AuthInfoInput,
     CapabilityInput, DateTime, DecoratedNeighbourhoodExpression, DecoratedPerspectiveDiff,
-    EndpointInput, EntanglementProof, ExceptionInfo, ExceptionType, ExpressionProofInput,
-    ExpressionRendered, HostingUserInfo, Icon, ImportResult, ImportStats, InteractionCall,
-    InteractionMeta, InteractionParameter, JsResultType, Language, LanguageHandle,
+    DirectMessageEvent, EndpointInput, EntanglementProof, ExceptionInfo, ExceptionType,
+    ExpressionProofInput, ExpressionRendered, HostingUserInfo, Icon, ImportResult, ImportStats,
+    InteractionCall, InteractionMeta, InteractionParameter, JsResultType, Language, LanguageHandle,
     LanguageLanguageInput, LanguageMeta, LanguageMetaInput, LinkExpressionInput,
     LinkExpressionUpdated, LinkInput, LinkMutations, LinkQuery, LinkStatus, LinkUpdated,
     ModelInput, NeighbourhoodSignalFilter, NotificationInput, OnlineAgent, PaymentRequestResult,

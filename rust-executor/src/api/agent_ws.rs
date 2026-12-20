@@ -412,13 +412,9 @@ async fn generate_agent(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
             ));
         }
         agent_service.create_new_keys();
-
-        let dm_language = crate::runtime_service::RuntimeService::with_global_instance(|rt| {
-            rt.get_direct_message_language()
-        });
-        if let Some(ref mut agent) = agent_service.agent {
-            agent.direct_message_language = Some(dm_language);
-        }
+        // No direct-message language yet: the seed names a template, not an inbox. The
+        // agent's own inbox is templated on its DID when it first reads or sets its status
+        // (`direct_messages::own_inbox`), which also names it here.
 
         agent_service.save(body.passphrase.clone());
         agent_service.passphrase = Some(body.passphrase.clone());

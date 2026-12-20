@@ -37,6 +37,11 @@ const languagesToPublish = {
     "file-storage-language": {name: "file-storage-language", description: "", possibleTemplateParams: []} as LanguageMetaInput,
     // The agent language on the identity store; the identity suite seeds it.
     "centralized-agent-language": {name: "centralized-agent-language", description: "", possibleTemplateParams: []} as LanguageMetaInput,
+    // The direct-message template: every agent's inbox is it applied to the agent's DID.
+    // Holochain only: local mode leaves the seed without one.
+    ...(localMode ? {} : {
+        "direct-message-language": {name: "direct-message-language", description: "", possibleTemplateParams: ["recipient_did"]} as LanguageMetaInput,
+    }),
 }
 
 const languageHashes = {
@@ -46,7 +51,8 @@ const languageHashes = {
     "fileStorageLanguage": "",
     "perspectiveDiffSync": "",
     "serverLinkLanguage": "",
-    "centralizedAgentLanguage": ""
+    "centralizedAgentLanguage": "",
+    "directMessageLanguage": ""
 }
 
 // Kill the listening process on each port (TCP:LISTEN filter ensures we only
@@ -70,7 +76,7 @@ function createTestingAgent() {
 function injectSystemLanguages() {
     if (fs.existsSync(bootstrapSeedPath)) {
         const bootstrapSeed = JSON.parse(fs.readFileSync(bootstrapSeedPath).toString());
-        bootstrapSeed["directMessageLanguage"] = "";
+        bootstrapSeed["directMessageLanguage"] = languageHashes["directMessageLanguage"];
         bootstrapSeed["agentLanguage"] = languageHashes["agentLanguage"];
         bootstrapSeed["perspectiveLanguage"] = languageHashes["perspectiveLanguage"];
         bootstrapSeed["neighbourhoodLanguage"] = languageHashes["neighbourhoodLanguage"];
@@ -161,6 +167,9 @@ async function publish() {
             }
             if (language === "centralized-agent-language") {
                 languageHashes["centralizedAgentLanguage"] = publishedLang.address;
+            }
+            if (language === "direct-message-language") {
+                languageHashes["directMessageLanguage"] = publishedLang.address;
             }
         }
         injectSystemLanguages();
