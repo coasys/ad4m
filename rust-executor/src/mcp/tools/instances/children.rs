@@ -214,7 +214,7 @@ impl Ad4mMcpHandler {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let mut held: Vec<Neighbour> = row["children"]
+            let held: Vec<Neighbour> = row["children"]
                 .as_array()
                 .map(|c| {
                     c.iter()
@@ -237,22 +237,22 @@ impl Ad4mMcpHandler {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Err(e) = name_children(perspective, &classes, &mut held).await {
-                return error_json(format!("Error getting children: {e}"));
-            }
             rows.extend(held);
         }
         // One row per child: a row both held and pointing keeps its first
-        // edge.
+        // edge. Class and title do not change identity or timestamp order, so
+        // containment rows are named only after the page is chosen.
         let mut seen = std::collections::HashSet::new();
         rows.retain(|r| seen.insert(r.id.clone()));
         rows.sort_by_key(|r| millis(&r.timestamp));
         let total = rows.len();
-        let children: Vec<Value> = rows
-            .iter()
-            .skip(total.saturating_sub(limit))
-            .map(Neighbour::to_json)
-            .collect();
+        let mut page: Vec<Neighbour> = rows.into_iter().skip(total.saturating_sub(limit)).collect();
+        if via == Via::All {
+            if let Err(e) = name_children(perspective, &classes, &mut page).await {
+                return error_json(format!("Error getting children: {e}"));
+            }
+        }
+        let children: Vec<Value> = page.iter().map(Neighbour::to_json).collect();
         pretty(&json!({
             "parent": parent,
             "count": children.len(),
