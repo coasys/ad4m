@@ -57,8 +57,10 @@ impl Executor {
         let seed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/js/bootstrapSeed.json");
         assert!(seed.is_file(), "missing bootstrap seed {}", seed.display());
 
+        // The test seed is a development seed. Name its universe, so a build
+        // whose default universe is another one (the `staging` branch) accepts it.
         let init = Command::new(EXECUTOR)
-            .args(["init", "--data-path"])
+            .args(["init", "--universe", "development", "--data-path"])
             .arg(&data)
             .arg("--bootstrap-seed")
             .arg(&seed)
@@ -80,6 +82,8 @@ impl Executor {
         command
             .args([
                 "run",
+                "--universe",
+                "development",
                 "--app-data-path",
                 data.to_str().unwrap(),
                 "--port",
