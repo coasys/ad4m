@@ -574,17 +574,34 @@ pub(crate) async fn run_interpretation_e2e_scoped(
     bases
 }
 
+/// One harness e2e attempt. `mode` is `harness` when the pass stayed on the
+/// harness. `fallback` did not exercise the harness, so a harness-only
+/// scenario must treat it as a failed attempt rather than as a pass.
+pub(crate) struct HarnessE2ePass {
+    pub placements: Vec<(String, Vec<Link>)>,
+    pub mode: &'static str,
+}
+
+/// A harness-only scenario accepts an attempt only when the pass stayed on
+/// the harness. Fallback and single-shot are failed attempts.
+pub(crate) fn harness_attempt_ok(mode: &str) -> bool {
+    mode == "harness"
+}
+
 /// Run the tool-calling harness interpretation path against the real LLM,
 /// returning affected bases with their written links (parallel to
 /// [`run_interpretation_e2e`], but through the harness dispatch — the LLM
 /// drives extraction by tool calls rather than one big JSON blob).
+///
+/// Does not panic when the pass falls back. One-attempt callers assert
+/// [`harness_attempt_ok`]. Retrying callers skip the attempt and try again.
 pub(crate) async fn run_interpretation_harness_e2e(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
     transcript: &[(&str, &str)],
     ctx: &AgentContext,
     max_tool_calls: u32,
-) -> Vec<(String, Vec<Link>)> {
+) -> HarnessE2ePass {
     let transcript: Vec<TranscriptTurn> = transcript
         .iter()
         .map(|(s, t)| TranscriptTurn::from_speaker_text(*s, *t))
@@ -620,17 +637,13 @@ pub(crate) async fn run_interpretation_harness_e2e(
     )
     .await
     .expect("run_interpretation_with_harness against real LLM to succeed");
-    // These scenarios test the harness's own query discipline: a pass that fell back
-    // to single-shot did not exercise it, so it fails here instead of passing on the
-    // fallback's placements.
-    assert_eq!(
-        outcome.mode, "harness",
-        "the harness pass fell back to single-shot; the scenario did not run on the harness"
-    );
     let bases = outcome.bases;
     let placements = read_back_placements(perspective, &bases).await;
     print_placements(&placements);
-    placements
+    HarnessE2ePass {
+        placements,
+        mode: outcome.mode,
+    }
 }
 
 /// Set up + drive the harness path in one call. Same shape as [`run_e2e`], but
@@ -646,10 +659,17 @@ pub(crate) async fn run_harness_e2e(
     Vec<(String, Vec<Link>)>,
 ) {
     let (mut perspective, shapes, ctx) = setup_interpretation_e2e(class_sdnas).await;
-    let placements =
+    let pass =
         run_interpretation_harness_e2e(&mut perspective, &shapes, transcript, &ctx, max_tool_calls)
             .await;
-    (perspective, shapes, placements)
+    // One attempt: a fallback fails here. Retrying callers use
+    // [`run_harness_e2e_until`] or their own loop, which skip the attempt.
+    assert!(
+        harness_attempt_ok(pass.mode),
+        "the harness pass fell back to {}; the scenario did not run on the harness",
+        pass.mode
+    );
+    (perspective, shapes, pass.placements)
 }
 
 /// [`run_harness_e2e`] with retry: LLM tool-calling is more variable than the
@@ -668,19 +688,40 @@ pub(crate) async fn run_harness_e2e_until(
     Vec<(String, Vec<Link>)>,
 ) {
     let mut last = None;
+    let mut fell_back = 0u8;
     for i in 1..=attempts {
-        let (p, shapes, placements) =
-            run_harness_e2e(class_sdnas, transcript, max_tool_calls).await;
-        let counts = graph_count_by_type(&p, &shapes).await;
+        let (mut perspective, shapes, ctx) = setup_interpretation_e2e(class_sdnas).await;
+        let pass = run_interpretation_harness_e2e(
+            &mut perspective,
+            &shapes,
+            transcript,
+            &ctx,
+            max_tool_calls,
+        )
+        .await;
+        if !harness_attempt_ok(pass.mode) {
+            fell_back += 1;
+            eprintln!(
+                "[harness-e2e] attempt {i}/{attempts} fell back to {}; retrying",
+                pass.mode
+            );
+            continue;
+        }
+        let placements = pass.placements;
+        let counts = graph_count_by_type(&perspective, &shapes).await;
         if ok(&counts) {
-            return (p, shapes, placements);
+            return (perspective, shapes, placements);
         }
         eprintln!(
             "[harness-e2e] attempt {i}/{attempts} did not satisfy retry guard (got {counts:?}); retrying"
         );
-        last = Some((p, shapes, placements));
+        last = Some((perspective, shapes, placements));
     }
-    last.expect("run_harness_e2e_until: attempts must be >= 1")
+    last.unwrap_or_else(|| {
+        panic!(
+            "run_harness_e2e_until: all {attempts} attempts fell back ({fell_back}); the harness scenario did not run"
+        )
+    })
 }
 
 /// Convenience for the simple single-shot tests: set up + run in one call.
@@ -1261,5 +1302,17 @@ pub(crate) async fn seed_flow(
             .add_link(link, LinkStatus::Local, None, ctx)
             .await
             .expect("add_link(flow definition)");
+    }
+}
+
+#[cfg(test)]
+mod harness_attempt_tests {
+    use super::harness_attempt_ok;
+
+    #[test]
+    fn a_fallback_is_a_failed_harness_attempt() {
+        assert!(harness_attempt_ok("harness"));
+        assert!(!harness_attempt_ok("fallback"));
+        assert!(!harness_attempt_ok("single-shot"));
     }
 }

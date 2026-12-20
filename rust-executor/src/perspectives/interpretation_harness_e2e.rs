@@ -251,7 +251,7 @@ async fn harness_intention_links_to_seeded_beliefs() {
             seed_instance(&mut perspective, &ctx, belief_shape, base, title).await;
         }
 
-        let placements = run_interpretation_harness_e2e(
+        let pass = run_interpretation_harness_e2e(
             &mut perspective,
             &shapes,
             &[
@@ -268,6 +268,14 @@ async fn harness_intention_links_to_seeded_beliefs() {
             16,
         )
         .await;
+        if !harness_attempt_ok(pass.mode) {
+            eprintln!(
+                "[harness-e2e] attempt {attempt}/{MAX_ATTEMPTS} fell back to {}; retrying",
+                pass.mode
+            );
+            continue;
+        }
+        let placements = pass.placements;
 
         let counts = graph_count_by_type(&perspective, &shapes).await;
         let intentions = counts.get("intention").copied().unwrap_or(0);
@@ -349,7 +357,8 @@ async fn harness_intention_links_to_seeded_beliefs() {
         );
     }
 
-    let (perspective, shapes, placements) = last.expect("retry loop ran at least once");
+    let (perspective, shapes, placements) =
+        last.expect("every attempt fell back; the harness scenario did not run");
 
     assert_persisted(&perspective, &shapes, &placements).await;
 
@@ -522,7 +531,7 @@ async fn harness_intention_selects_only_relevant_beliefs() {
         // being tested is not "can the LLM understand the utterance" but
         // "does the LLM use `belief_query` to find the right existing URIs
         // instead of linking to everything it sees".
-        let placements = run_interpretation_harness_e2e(
+        let pass = run_interpretation_harness_e2e(
             &mut perspective,
             &shapes,
             &[
@@ -539,6 +548,14 @@ async fn harness_intention_selects_only_relevant_beliefs() {
             20,
         )
         .await;
+        if !harness_attempt_ok(pass.mode) {
+            eprintln!(
+                "[harness-e2e] attempt {attempt}/{MAX_ATTEMPTS} fell back to {}; retrying",
+                pass.mode
+            );
+            continue;
+        }
+        let placements = pass.placements;
 
         let counts = graph_count_by_type(&perspective, &shapes).await;
         let intentions = counts.get("intention").copied().unwrap_or(0);
@@ -612,7 +629,7 @@ async fn harness_intention_selects_only_relevant_beliefs() {
     }
 
     let (perspective, shapes, placements, relevant_targets, distractor_targets) =
-        last.expect("retry loop ran at least once");
+        last.expect("every attempt fell back; the harness scenario did not run");
 
     assert_persisted(&perspective, &shapes, &placements).await;
 
