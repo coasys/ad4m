@@ -11,6 +11,15 @@
 
 use crate::perspectives::flow_evaluator::SatisfiedTransition;
 use anyhow::Result;
+use std::sync::Arc;
+
+/// A scripted confirmation, so a test can record the call without a model.
+/// Production leaves it unset and [`AIServiceSemanticCheck::confirm`] calls
+/// `prompt_interpretation_pass`.
+#[async_trait::async_trait]
+pub(crate) trait ConfirmationSource: Send + Sync {
+    async fn complete(&self, prompt: &str, bill_to: Option<&str>) -> Result<String>;
+}
 
 /// The one LLM call the gate needs, behind a trait so tests can script it.
 #[async_trait::async_trait]
@@ -100,21 +109,81 @@ pub fn semantic_check_passed(raw: &str) -> bool {
 }
 
 /// Runs the check on the same AIService task as the extraction pass, so both
-/// share one worker and billing scope.
+/// share one worker and the caller's billing scope. `credit_gate` is checked
+/// once per request. The service path hands it to `prompt_interpretation_pass`,
+/// which checks before each request it sends, including a no-thinking retry.
+/// A scripted completion has no such check, so the gate runs before that
+/// completion. Checking before both would reserve twice. `bill_to` is the
+/// billing identity handed to `prompt_interpretation_pass`. Both are `None` on
+/// an executor-owned pass, which stays unbilled and ungated, exactly as the
+/// extraction is.
 pub struct AIServiceSemanticCheck {
     pub task_id: String,
+    pub credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
+    pub bill_to: Option<String>,
+    /// Scripted stand-in for the completion. Tests use it. Production is `None`.
+    completions: Option<Arc<dyn ConfirmationSource>>,
+}
+
+impl AIServiceSemanticCheck {
+    pub(crate) fn new(
+        task_id: String,
+        credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
+        bill_to: Option<String>,
+    ) -> Self {
+        Self {
+            task_id,
+            credit_gate,
+            bill_to,
+            completions: None,
+        }
+    }
+
+    /// Answer from `source` instead of AIService. Tests only.
+    #[cfg(test)]
+    pub(crate) fn with_completions(mut self, source: Arc<dyn ConfirmationSource>) -> Self {
+        self.completions = Some(source);
+        self
+    }
 }
 
 #[async_trait::async_trait]
 impl SemanticCheckLlm for AIServiceSemanticCheck {
     async fn confirm(&self, prompt: &str) -> Result<String> {
+        if let Some(source) = &self.completions {
+            // A scripted source does not check the gate. The service path
+            // checks inside `prompt_interpretation_pass`, once per request it
+            // sends, including a no-thinking retry. Checking here as well
+            // would reserve twice. A refusal makes no completion.
+            if let Some(gate) = self.credit_gate.as_ref() {
+                if let Err(error) = gate.check().await {
+                    return Err(crate::ai_service::harness::credit_refusal(error));
+                }
+            }
+            return source.complete(prompt, self.bill_to.as_deref()).await;
+        }
         let ai = crate::ai_service::AIService::global_instance()
             .await
             .map_err(|e| anyhow::anyhow!("AIService not ready: {e:#}"))?;
         let res = ai
-            .prompt(self.task_id.clone(), prompt.to_string(), None)
+            .prompt_interpretation_pass(
+                self.task_id.clone(),
+                prompt.to_string(),
+                None,
+                self.bill_to.clone(),
+                self.credit_gate.as_deref(),
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("AIService::prompt failed: {e:#}"))?;
+            .map_err(|e| {
+                // The pass already returns a credit refusal. Wrapping it would
+                // drop the marker the caller uses to tell a refusal from an
+                // upstream failure.
+                if crate::ai_service::harness::is_credit_refusal(&e) {
+                    e
+                } else {
+                    anyhow::anyhow!("AIService::prompt_interpretation_pass failed: {e:#}")
+                }
+            })?;
         Ok(res.text)
     }
 }
@@ -124,6 +193,208 @@ mod tests {
     use super::*;
 
     use crate::perspectives::flow_evaluator::EvidenceItem;
+    use anyhow::Result;
+    use std::sync::{Arc, Mutex};
+
+    /// Records each confirmation it is asked for, including the `bill_to` it was handed.
+    struct RecordingConfirmation {
+        calls: Mutex<Vec<Option<String>>>,
+        answer: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ConfirmationSource for RecordingConfirmation {
+        async fn complete(&self, _prompt: &str, bill_to: Option<&str>) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("recording")
+                .push(bill_to.map(str::to_string));
+            Ok(self.answer.clone())
+        }
+    }
+
+    struct Refuse;
+
+    #[async_trait::async_trait]
+    impl crate::ai_service::harness::CreditGate for Refuse {
+        async fn check(&self) -> Result<()> {
+            anyhow::bail!("no credits left")
+        }
+    }
+
+    struct Allow;
+
+    #[async_trait::async_trait]
+    impl crate::ai_service::harness::CreditGate for Allow {
+        async fn check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Counts each `check`. `refuse` makes that check the credit refusal.
+    struct Counted {
+        checks: std::sync::atomic::AtomicUsize,
+        refuse: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ai_service::harness::CreditGate for Counted {
+        async fn check(&self) -> Result<()> {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse {
+                anyhow::bail!("no credits left")
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn checks_of(gate: &Counted) -> usize {
+        gate.checks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A refusing gate returns the credit refusal and never asks for a completion.
+    #[tokio::test]
+    async fn a_refusing_gate_makes_no_completion_and_returns_the_credit_refusal() {
+        let source = Arc::new(RecordingConfirmation {
+            calls: Mutex::new(Vec::new()),
+            answer: "YES".into(),
+        });
+        let check = AIServiceSemanticCheck::new(
+            "task-1".into(),
+            Some(Arc::new(Refuse)),
+            Some("did:key:payer".into()),
+        )
+        .with_completions(source.clone());
+        let err = check
+            .confirm("does the transition apply?")
+            .await
+            .expect_err("the gate refused");
+        assert!(
+            crate::ai_service::harness::is_credit_refusal(&err),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains("no credits left"), "{err:#}");
+        assert!(
+            source.calls.lock().expect("recording").is_empty(),
+            "a refusal must not start a completion"
+        );
+    }
+
+    /// `bill_to` is an argument of the confirmation call, not only a field on the adapter.
+    #[tokio::test]
+    async fn bill_to_reaches_the_confirmation_call() {
+        let source = Arc::new(RecordingConfirmation {
+            calls: Mutex::new(Vec::new()),
+            answer: "YES".into(),
+        });
+        let check = AIServiceSemanticCheck::new(
+            "task-1".into(),
+            Some(Arc::new(Allow)),
+            Some("did:key:payer".into()),
+        )
+        .with_completions(source.clone());
+        let text = check
+            .confirm("does the transition apply?")
+            .await
+            .expect("the gate allowed the call");
+        assert_eq!(text, "YES");
+        assert_eq!(
+            source.calls.lock().expect("recording").as_slice(),
+            &[Some("did:key:payer".to_string())]
+        );
+    }
+
+    /// The service path (`completions` unset) hands the gate to
+    /// `prompt_interpretation_pass`. A refusal is the credit refusal and the
+    /// model is not called. An accepting gate is checked once for one
+    /// confirmation: the pass checks before the request it sends, and a
+    /// complete answer is not retried.
+    #[tokio::test]
+    async fn the_service_path_checks_the_gate_once_and_a_refusal_makes_no_request() {
+        crate::db::Ad4mDb::init_global_instance(":memory:").expect("db");
+        crate::ai_service::AIService::init_global_instance()
+            .await
+            .expect("ai service");
+        let ai = crate::ai_service::AIService::global_instance()
+            .await
+            .expect("ai service");
+        ai.wait_loaded().await;
+
+        let mut upstream = mockito::Server::new_async().await;
+        let chats = upstream
+            .mock("POST", "/v1/chat/completions")
+            .with_body(r#"{"choices":[{"message":{"content":"YES"},"finish_reason":"stop"}]}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut endpoint = crate::types::Endpoint::for_test(
+            "llama",
+            crate::types::EndpointKind::LlamaServer,
+            &upstream.url(),
+            "",
+        );
+        endpoint.max_num_ctx = Some(8_192);
+        crate::db::Ad4mDb::with_global_instance(|db| db.insert_endpoint(&endpoint)).unwrap();
+        let model_id = ai
+            .add_model(crate::types::ModelInput {
+                name: "llm-model".into(),
+                model_type: crate::types::ModelType::Llm,
+                endpoint_id: endpoint.id.clone(),
+                remote_model: "m".into(),
+                native_tools: Some(false),
+            })
+            .await
+            .expect("model");
+        let task_id = ai
+            .add_task(
+                crate::types::AITaskInput {
+                    name: "confirm".into(),
+                    model_id,
+                    system_prompt: "s".into(),
+                    prompt_examples: vec![],
+                    meta_data: None,
+                },
+                None,
+            )
+            .await
+            .expect("task")
+            .task_id;
+
+        let refusing = Arc::new(Counted {
+            checks: std::sync::atomic::AtomicUsize::new(0),
+            refuse: true,
+        });
+        let refused = AIServiceSemanticCheck::new(task_id.clone(), Some(refusing.clone()), None);
+        let err = refused
+            .confirm("does the transition apply?")
+            .await
+            .expect_err("the gate refused");
+        assert!(
+            crate::ai_service::harness::is_credit_refusal(&err),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains("no credits left"), "{err:#}");
+        assert_eq!(checks_of(&refusing), 1, "a refusal is one check");
+
+        let accepting = Arc::new(Counted {
+            checks: std::sync::atomic::AtomicUsize::new(0),
+            refuse: false,
+        });
+        let accepted = AIServiceSemanticCheck::new(task_id, Some(accepting.clone()), None);
+        let text = accepted
+            .confirm("does the transition apply?")
+            .await
+            .expect("the gate allowed the call");
+        assert_eq!(text, "YES");
+        assert_eq!(
+            checks_of(&accepting),
+            1,
+            "one confirmation checks the gate once"
+        );
+        chats.assert_async().await;
+    }
 
     fn transition() -> SatisfiedTransition {
         SatisfiedTransition {

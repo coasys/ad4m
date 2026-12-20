@@ -1178,6 +1178,8 @@ async fn run_single_shot(
             &llm_proposals,
             &flow_subjects,
             flow_filter,
+            single_shot.credit_gate.clone(),
+            single_shot.bill_to.clone(),
         )
         .await?;
 
@@ -1271,6 +1273,10 @@ pub(crate) fn flow_subjects_for_pass(
 /// in some flow's `inputTypes` gets its `FlowInstance` minted now, so the
 /// flow's first-state `requires` are evaluated against this run's own evidence
 /// in the same pass rather than the next one.
+///
+/// `credit_gate` and `bill_to` are the pass's billing decision, forwarded to
+/// the flow confirmation. An executor-owned pass passes `None` for both, and
+/// the confirmation stays unbilled and ungated, exactly as the extraction is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_ops_and_run_flow_passes(
     perspective: &mut PerspectiveInstance,
@@ -1286,6 +1292,8 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     llm_proposals: &[crate::perspectives::interpretation::LlmFlowProposal],
     flow_subjects: &[String],
     flow_filter: Option<&[String]>,
+    credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
+    bill_to: Option<String>,
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     // Captured before `ops` moves into the apply: the spawn pass below is
     // scoped to *created* instances (design §10 v1), and the returned
@@ -1329,6 +1337,8 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
         llm_proposals,
         &task.task_id,
         flow_filter,
+        credit_gate,
+        bill_to,
     )
     .await;
     Ok((bases, flow_proposals))
@@ -1340,7 +1350,8 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
 /// of what this pass wrote (`bases`) and what the LLM was shown
 /// (`flow_subjects`, see [`flow_subjects_for_pass`]). The LLM's own
 /// proposals only contribute a rationale; the semantic check reuses the
-/// extraction task so both share one worker and billing scope.
+/// extraction task so both share one worker and the caller's billing scope
+/// (`credit_gate` and `bill_to`).
 ///
 /// The subject set is bounded to: everything the pass wrote plus everything
 /// the LLM was shown flow context for, deduplicated. Never empty-by-accident
@@ -1353,6 +1364,8 @@ async fn run_flow_post_pass(
     llm_proposals: &[crate::perspectives::interpretation::LlmFlowProposal],
     task_id: &str,
     flow_filter: Option<&[String]>,
+    credit_gate: Option<Arc<dyn crate::ai_service::harness::CreditGate>>,
+    bill_to: Option<String>,
 ) -> Vec<String> {
     let mut subjects: Vec<String> = bases.to_vec();
     for s in flow_subjects {
@@ -1360,9 +1373,11 @@ async fn run_flow_post_pass(
             subjects.push(s.clone());
         }
     }
-    let semantic_check = crate::perspectives::flow_semantic_check::AIServiceSemanticCheck {
-        task_id: task_id.to_string(),
-    };
+    let semantic_check = crate::perspectives::flow_semantic_check::AIServiceSemanticCheck::new(
+        task_id.to_string(),
+        credit_gate,
+        bill_to,
+    );
     let minted = crate::perspectives::flow_evaluator::run_engine_proposal_pass(
         perspective,
         &subjects,
@@ -1888,6 +1903,8 @@ pub(crate) async fn run_harness_pass(
         &flow_buffer.drain(),
         &flow_subjects,
         flow_filter,
+        fallback_gate,
+        bill_to,
     )
     .await?;
 
@@ -3114,6 +3131,8 @@ mod tests {
             &[],
             &[],
             flow_filter,
+            None,
+            None,
         )
         .await
         .expect("apply_ops_and_run_flow_passes failed")

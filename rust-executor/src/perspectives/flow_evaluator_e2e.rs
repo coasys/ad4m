@@ -640,6 +640,80 @@ async fn semantic_check_gate_fires_only_on_yes_e2e() {
     }
 }
 
+/// A confirmation that returns the credit refusal is not a YES. The engine
+/// pass already treats any `confirm` error as "not confirmed": it does not
+/// mint, and the sweep that follows a mint therefore has nothing to settle.
+struct CreditRefusalLlm;
+
+#[async_trait::async_trait]
+impl SemanticCheckLlm for CreditRefusalLlm {
+    async fn confirm(&self, _prompt: &str) -> anyhow::Result<String> {
+        Err(crate::ai_service::harness::credit_refusal(anyhow::anyhow!(
+            "no credits left"
+        )))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credit_refusal_on_confirm_does_not_mint_or_settle() {
+    let mut f = seed_satisfied_fixture(Some(SCOPE_HINT)).await;
+    assert_eq!(f.derived().await.state, "identified");
+
+    let minted = f.run_pass(&[], Some(&CreditRefusalLlm)).await;
+    assert!(
+        minted.is_empty(),
+        "a refused confirmation must not mint: {minted:?}"
+    );
+
+    // The post-pass sweeps after the mint. With `{ n: 1 }` a proposal that
+    // had been written would settle here. Nothing was written, so the
+    // transition stays where the fixture started.
+    let only = [f.instance_uri.clone()];
+    let settled = crate::perspectives::flow_instance::pass::run_flow_consensus_pass(
+        &mut f.perspective,
+        None,
+        &f.ctx,
+        None,
+        Some(&only),
+    )
+    .await;
+    crate::perspectives::flow_instance::pass::run_flow_pass_for_co_owners(
+        &mut f.perspective,
+        &f.ctx,
+        None,
+        Some(&only),
+    )
+    .await;
+    f.perspective.settle_flow_passes().await;
+
+    assert!(
+        settled.is_empty(),
+        "the sweep must not settle the refused transition: {settled:?}"
+    );
+    assert_eq!(
+        f.derived().await.state,
+        "identified",
+        "the transition stays unconfirmed"
+    );
+    assert!(
+        f.marked().await.is_empty(),
+        "nothing was fired for this instance"
+    );
+    let proposals = f
+        .perspective
+        .get_links(&LinkQuery {
+            predicate: Some("ad4m://flow/instance".to_string()),
+            target: Some(f.instance_uri.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("proposal links");
+    assert!(
+        proposals.is_empty(),
+        "no proposal was written: {proposals:?}"
+    );
+}
+
 /// A `semanticCheck` whose transition carries no hydrated evidence (the
 /// guard here is a negative `max: 0` — satisfied by the ABSENCE of matches)
 /// discards fail-closed without consulting the LLM: there is no content a
