@@ -476,27 +476,27 @@ cmd_rpc_report() {
     local label="${1:?rpc-report needs a label}" maps="$WE_DIR/apps/we-web/dist" out="$ARTIFACTS/rpc-report"
     local script="$DEVTOOLS_DIR/scripts/rpc-report.mjs" files=() map_args=()
     [ ! -d "$maps" ] || map_args=(--sourcemaps "$maps")
+    # The recorded calls hold every request and answer in full, and the job uploads its artifacts:
+    # they go when this step ends, however it ends. The step runs as its own process (a subshell in
+    # `all`), so EXIT is the step's end; the TERM and INT traps make a stopped step exit through it.
+    trap 'rm -rf "$ARTIFACTS/rpc"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
     rm -rf "$out"
     shopt -s nullglob
     files=("$ARTIFACTS"/rpc/*.json)
     shopt -u nullglob
     if [ "${#files[@]}" = 0 ] || [ ! -f "$script" ]; then
-        rm -rf "$ARTIFACTS/rpc"
         log "no trace: no recorded calls in $ARTIFACTS/rpc"
         echo "rpc: no trace"
         return 0
     fi
-    local ok=1
-    node "$script" "${files[@]}" --out "$out" --label "$label" "${map_args[@]}" || ok=0
-    # The recorded calls hold every request and answer in full: the job uploads its artifacts,
-    # so they go once the report has what it needs, whatever the outcome.
-    rm -rf "$ARTIFACTS/rpc"
-    if [ "$ok" = 0 ]; then
+    node "$script" "${files[@]}" --out "$out" --label "$label" "${map_args[@]}" || {
         log "the call report failed"
         rm -rf "$out"
         echo "rpc: no trace"
         return 0
-    fi
+    }
     cmd_rpc_summary
 }
 

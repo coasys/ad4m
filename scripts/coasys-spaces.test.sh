@@ -187,6 +187,23 @@ test_dirty_checkout_is_not_recorded() {
     grep -qF "will not be recorded" <<<"$out" || fail "an untracked file does not count as a change: $out"
 }
 
+# A step stopped mid-report (a cancel or a timeout sends SIGTERM to its process group) still
+# deletes the recorded calls, so they never reach the upload.
+test_rpc_report_stopped_leaves_no_calls() {
+    local work="$COASYS_SPACES_WORK" art="$COASYS_SPACES_ARTIFACTS" pid
+    mkdir -p "$work/ad4m-devtools/scripts" "$art/rpc"
+    echo '[]' >"$art/rpc/dev-1.json"
+    printf 'import { writeFileSync } from "node:fs";\nwriteFileSync(%s, "");\nsetTimeout(() => {}, 60000);\n' \
+        "'$TMP/report-started'" >"$work/ad4m-devtools/scripts/rpc-report.mjs"
+    setsid bash "$SCRIPT" rpc-report coasys-spaces >/dev/null 2>&1 &
+    pid=$!
+    for _ in $(seq 100); do [ -e "$TMP/report-started" ] && break; sleep 0.1; done
+    [ -e "$TMP/report-started" ] || fail "the report never started"
+    kill -TERM -- "-$pid"
+    wait "$pid" 2>/dev/null || true
+    [ ! -e "$art/rpc" ] || fail "a stopped report left the recorded calls: $(ls -A "$art/rpc")"
+}
+
 suite_passed() {
     mkdir -p "$COASYS_SPACES_ARTIFACTS" && echo 0 >"$COASYS_SPACES_ARTIFACTS/test.exit"
 }
@@ -479,7 +496,7 @@ test_llm_context_window() {
 
 for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_executor_checksum_mismatch test_executor_other_commit test_executor_size_mismatch \
-    test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_record_needs_a_passed_suite test_we_ref_must_be_a_name \
+    test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_record_needs_a_passed_suite test_rpc_report_stopped_leaves_no_calls test_we_ref_must_be_a_name \
     test_sdk_needs_the_checkout_at_ad4m_sha test_chromium_package test_test_records_llm_registration \
     test_test_needs_the_suite test_check_override_missing_package test_llm_check \
     test_llm_context_window test_devtools_step_never_fails_and_builds_once \
