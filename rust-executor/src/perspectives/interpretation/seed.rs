@@ -51,7 +51,7 @@ The graph can hold the row that an item belongs under, also when the seed does \
 not show it. Find it before you create a new one:
   - get_children(parent) shows the rows under a node, across classes.
   - instance_query(class_name, filter, order, limit) lists rows of one class. A \
-filter on a relation gives the rows that point to a node. order `activity` \
+filter on a relation gives the rows that point to a node. order `@activity` \
 shows the most recent rows first.
   - instance_get(class_name, base_uri) reads one row in full. Use it only when \
 you must decide about that row.

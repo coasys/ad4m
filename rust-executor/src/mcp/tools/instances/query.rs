@@ -33,10 +33,12 @@ pub struct InstanceQueryParams {
     pub limit: Option<usize>,
     /// Number of instances to skip, for pagination.
     pub offset: Option<usize>,
-    /// Optional sort key. `activity`: the newest activity first (creation,
-    /// last change, or a row that attached to it). `createdAt`: the newest
-    /// first. A property name: ascending by its value. Default: creation
-    /// order, oldest first.
+    /// Optional sort key. `@activity`: always the newest activity first
+    /// (creation, last change, or a row that attached to it), even when the
+    /// class declares a property named `activity`. `activity`: that property,
+    /// ascending, when it is declared; otherwise the same newest-activity
+    /// order. `createdAt`: the newest first. A property name: ascending by
+    /// its value. Default: creation order, oldest first.
     pub order: Option<String>,
     /// How much of each instance to return. `full` (default): every
     /// property. `outline`: `id`, `title` and the forward relation values
@@ -58,7 +60,7 @@ pub struct InstanceGetParams {
 impl Ad4mMcpHandler {
     /// Query instances of any subject class, with typed property values.
     #[tool(
-        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's we://child), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Optional order: activity (newest activity first: created, changed, or a row attached to it), createdAt (newest first), or a property name (ascending). Optional fields: full (default; each instance has id (its base_uri), author, timestamp, and one key per property) or outline (id, title and the forward relation values, one short row each)."
+        description = "List instances of a subject class with their property values. class_name is one of the class names from describe_perspective. Optional filter is a where clause on property values: exact match {\"status\": \"open\"}, IN {\"status\": [\"open\", \"doing\"]}, operators {\"count\": {\"gt\": 5}} / {\"title\": {\"contains\": \"mcp\"}} / {\"owner\": {\"not\": \"…\"}}, combinators \"OR\" / \"AND\" / \"NOT\"; \"id\" filters on the instance URI. Optional parent restricts to what one node contains (e.g. messages of a channel): its ad4m://has_child children, plus the children of its class's own children relation (e.g. a block's we://child), whatever the node is. Paginate with limit (default 100) and offset; total_count reports the full match count. Optional order: @activity (always newest activity first, even when the class has a property named activity), activity (that property ascending when declared, otherwise newest activity first), createdAt (newest first), or a property name (ascending). Optional fields: full (default; each instance has id (its base_uri), author, timestamp, and one key per property) or outline (id, title and the forward relation values, one short row each)."
     )]
     pub async fn instance_query(&self, params: Parameters<InstanceQueryParams>) -> String {
         let p = &params.0;

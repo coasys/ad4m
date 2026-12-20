@@ -368,13 +368,22 @@ fn total_from_short_page(
 /// The order key that sorts instances by last activity ([`SortKey::Activity`]):
 /// the newest link an instance is the source or the target of. A row that an
 /// earlier run wrote, a row changed since, and a node a new row attached to
-/// all count as recent.
+/// all count as recent. When the shape declares a scalar property of this
+/// name, the key means that property instead — see [`ACTIVITY_META_ORDER_KEY`].
 pub const ACTIVITY_ORDER_KEY: &str = "activity";
 
-/// Whether `key` orders by last activity: [`ACTIVITY_ORDER_KEY`], unless the shape declares a
-/// scalar property of that name. A declared property keeps its value order, as before the
-/// metadata key existed.
-fn is_activity_key(shape: &ModelShape, key: &str) -> bool {
+/// Order key that always sorts by last activity, even when the shape declares
+/// a scalar property named [`ACTIVITY_ORDER_KEY`]. The harness injects this
+/// when the model omits `order`.
+pub const ACTIVITY_META_ORDER_KEY: &str = "@activity";
+
+/// Whether `key` orders by last activity. [`ACTIVITY_META_ORDER_KEY`] always
+/// does. [`ACTIVITY_ORDER_KEY`] does only when the shape has no scalar property
+/// of that name, so a declared property keeps its value order.
+pub(crate) fn is_activity_key(shape: &ModelShape, key: &str) -> bool {
+    if key == ACTIVITY_META_ORDER_KEY {
+        return true;
+    }
     key == ACTIVITY_ORDER_KEY
         && !shape
             .properties
@@ -639,6 +648,7 @@ pub(super) async fn execute_model_query_inner(
                         || name == "createdAt"
                         || name == "updatedAt"
                         || name == ACTIVITY_ORDER_KEY
+                        || name == ACTIVITY_META_ORDER_KEY
                         || shape
                             .properties
                             .iter()

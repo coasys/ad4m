@@ -74,9 +74,11 @@ impl WalkToolsProvider {
         if tool.name == "instance_query" {
             if let Some(order) = props.get_mut("order") {
                 order["description"] = json!(
-                    "Sort key. Default `activity`: the newest activity first (created, changed, \
-                     or a row attached to it). `createdAt`: the newest first. A property name: \
-                     ascending."
+                    "Sort key. Default `@activity`: the newest activity first (created, changed, \
+                     or a row attached to it), even when the class has a property named \
+                     activity. `activity`: that property, ascending, when the class declares \
+                     it; otherwise the same newest-activity order. `createdAt`: the newest \
+                     first. A property name: ascending."
                 );
             }
             if let Some(fields) = props.get_mut("fields") {
@@ -129,7 +131,7 @@ impl WalkToolsProvider {
                 if order_missing {
                     map.insert(
                         "order".into(),
-                        json!(crate::perspectives::model_query::ACTIVITY_ORDER_KEY),
+                        json!(crate::perspectives::model_query::ACTIVITY_META_ORDER_KEY),
                     );
                 }
             }
@@ -325,7 +327,7 @@ mod tests {
         let calls = inner.recorded_calls();
         assert_eq!(
             calls[0].1,
-            json!({"class_name": "Topic", "fields": "outline", "limit": DEFAULT_LIMIT, "order": "activity"})
+            json!({"class_name": "Topic", "fields": "outline", "limit": DEFAULT_LIMIT, "order": "@activity"})
         );
         assert_eq!(calls[1].1["limit"], json!(MAX_LIMIT));
         assert_eq!(calls[1].1["order"], json!("createdAt"));

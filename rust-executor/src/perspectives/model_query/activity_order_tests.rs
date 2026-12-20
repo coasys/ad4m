@@ -220,3 +220,51 @@ async fn a_declared_activity_property_orders_by_its_value() {
             .collect();
     assert_eq!(got, vec!["pt://topic/1", "pt://topic/2"]);
 }
+
+/// `@activity` stays last-activity order when the class declares a property
+/// named `activity`. Topic 2 was written later, so it comes first even though
+/// its property value is the smaller one.
+#[tokio::test]
+async fn meta_activity_key_ignores_a_declared_activity_property() {
+    const SHAPE: &str = r#"{
+    "className": "Topic",
+    "properties": {
+        "type": {"predicate":"ad4m://type","required":true,"flag":true,"initial":"pt://Topic"},
+        "activity": {"predicate":"pt://activity"}
+    },
+    "relations": {}
+}"#;
+    let store = SparqlStore::new(None).unwrap();
+    let a = TestSigner::generate();
+    add(&store, &a, "pt://topic/1", "ad4m://type", "pt://Topic", 1);
+    add(
+        &store,
+        &a,
+        "pt://topic/1",
+        "pt://activity",
+        "literal:number:100",
+        1,
+    );
+    add(&store, &a, "pt://topic/2", "ad4m://type", "pt://Topic", 2);
+    add(
+        &store,
+        &a,
+        "pt://topic/2",
+        "pt://activity",
+        "literal:number:1",
+        2,
+    );
+    let got: Vec<String> = execute_model_query_from_json(
+        &store,
+        "Topic",
+        &ordered(super::query::ACTIVITY_META_ORDER_KEY, None),
+        SHAPE,
+    )
+    .await
+    .unwrap()
+    .instances
+    .iter()
+    .map(|i| i["id"].as_str().unwrap().to_string())
+    .collect();
+    assert_eq!(got, vec!["pt://topic/2", "pt://topic/1"]);
+}

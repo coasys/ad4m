@@ -138,7 +138,9 @@ pub(crate) use filtering::matches_condition;
 pub(crate) use getters::conformance_predicates;
 pub use getters::evaluate_getters_batch;
 pub(crate) use links::{links_rows, links_trigger_predicates};
-pub use query::{execute_model_query, execute_model_query_stopped, ACTIVITY_ORDER_KEY};
+pub use query::{
+    execute_model_query, execute_model_query_stopped, ACTIVITY_META_ORDER_KEY, ACTIVITY_ORDER_KEY,
+};
 pub use relations::resolve_reverse_relations;
 pub(crate) use shape::{load_shape_from_store, MissingShape};
 pub use types::{

@@ -8,35 +8,50 @@
 
 use super::run_model_query;
 use crate::perspectives::model_query::types::ModelShape;
-use crate::perspectives::model_query::ACTIVITY_ORDER_KEY;
+use crate::perspectives::model_query::{ACTIVITY_META_ORDER_KEY, ACTIVITY_ORDER_KEY};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-/// The sort keys that are not properties. `activity` and the timestamps sort
-/// newest first.
-const TIME_KEYS: [&str; 3] = [ACTIVITY_ORDER_KEY, "createdAt", "updatedAt"];
+/// Timestamp keys. They sort newest first even when a property shares the name.
+const TIMESTAMP_KEYS: [&str; 2] = ["createdAt", "updatedAt"];
 
-/// The model-query `order` for the tool's `order` argument: `activity` and
-/// `createdAt` / `updatedAt` newest first, a scalar property ascending. An
-/// unknown key is an error that names the valid ones.
+/// A non-collection property the shape declares under `key`.
+fn declared_scalar(shape: &ModelShape, key: &str) -> bool {
+    shape
+        .properties
+        .iter()
+        .any(|p| p.name == key && !p.is_collection && !p.predicate.is_empty())
+}
+
+/// The model-query `order` for the tool's `order` argument.
+///
+/// `@activity` is always last-activity metadata, newest first. `activity` is
+/// that same metadata only when the class has no scalar property of that name;
+/// otherwise it is the property, ascending, like any other property.
+/// `createdAt` / `updatedAt` are newest first. An unknown key is an error
+/// that names the valid ones.
 pub(crate) fn order_json(shape: &ModelShape, key: &str) -> Result<Value, String> {
     let key = key.trim();
-    if TIME_KEYS.contains(&key) {
+    let metadata_desc = key == ACTIVITY_META_ORDER_KEY
+        || TIMESTAMP_KEYS.contains(&key)
+        || (key == ACTIVITY_ORDER_KEY && !declared_scalar(shape, key));
+    if metadata_desc {
         let mut order = Map::new();
         order.insert(key.to_string(), json!("DESC"));
         return Ok(Value::Object(order));
     }
-    if shape
-        .properties
-        .iter()
-        .any(|p| p.name == key && !p.is_collection && !p.predicate.is_empty())
-    {
+    if declared_scalar(shape, key) {
         let mut order = Map::new();
         order.insert(key.to_string(), json!("ASC"));
         return Ok(Value::Object(order));
     }
-    let mut valid: Vec<String> = TIME_KEYS.iter().map(|k| k.to_string()).collect();
+    let mut valid = vec![
+        ACTIVITY_META_ORDER_KEY.to_string(),
+        ACTIVITY_ORDER_KEY.to_string(),
+        "createdAt".to_string(),
+        "updatedAt".to_string(),
+    ];
     valid.extend(
         shape
             .properties
@@ -44,6 +59,8 @@ pub(crate) fn order_json(shape: &ModelShape, key: &str) -> Result<Value, String>
             .filter(|p| !p.is_collection && !p.predicate.is_empty() && !p.is_flag)
             .map(|p| p.name.clone()),
     );
+    valid.sort();
+    valid.dedup();
     Err(format!(
         "Unknown order key '{key}'. Valid keys: {}.",
         valid.join(", ")
@@ -283,5 +300,72 @@ pub(crate) fn millis(value: &Value) -> i64 {
                 .unwrap_or(0)
         }),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::order_json;
+    use crate::perspectives::model_query::types::{ModelShape, ShapeProperty};
+    use crate::perspectives::model_query::{ACTIVITY_META_ORDER_KEY, ACTIVITY_ORDER_KEY};
+    use serde_json::json;
+
+    fn scalar(name: &str) -> ShapeProperty {
+        ShapeProperty {
+            name: name.to_string(),
+            predicate: format!("pt://{name}"),
+            is_collection: false,
+            is_flag: false,
+            is_required: false,
+            initial_value: None,
+            resolve_language: None,
+            datatype: None,
+            direction: None,
+            is_scalar_relation: false,
+            getter: None,
+            where_filter: None,
+            where_predicates: None,
+            transform: None,
+            interpretation_hint: None,
+            identity: false,
+            in_values: None,
+            local: false,
+            ordering: None,
+        }
+    }
+
+    fn shape(properties: Vec<ShapeProperty>) -> ModelShape {
+        ModelShape {
+            target_class: "Topic".into(),
+            shape_uri: "TopicShape".into(),
+            properties,
+            include_relations: Vec::new(),
+            interpretation_hint: None,
+        }
+    }
+
+    #[test]
+    fn activity_is_metadata_desc_until_the_class_declares_it() {
+        let plain = shape(vec![scalar("title")]);
+        assert_eq!(
+            order_json(&plain, ACTIVITY_ORDER_KEY).unwrap(),
+            json!({"activity": "DESC"})
+        );
+        assert_eq!(
+            order_json(&plain, ACTIVITY_META_ORDER_KEY).unwrap(),
+            json!({"@activity": "DESC"})
+        );
+
+        let declared = shape(vec![scalar("activity"), scalar("title")]);
+        assert_eq!(
+            order_json(&declared, "activity").unwrap(),
+            json!({"activity": "ASC"}),
+            "an explicit order on the declared property stays ascending"
+        );
+        assert_eq!(
+            order_json(&declared, ACTIVITY_META_ORDER_KEY).unwrap(),
+            json!({"@activity": "DESC"}),
+            "the harness metadata key stays last-activity, newest first"
+        );
     }
 }
