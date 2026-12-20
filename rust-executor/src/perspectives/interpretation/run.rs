@@ -21,7 +21,7 @@ use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use crate::types::LinkStatus;
 use anyhow::Context;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Max attempts for [`retry_interpretation_parse`]. Mirrors Flux's `LLMutils`
@@ -298,6 +298,9 @@ pub(crate) fn dedup_ops_against_existing(
     }
     let rename = |uri: String| survivor.get(&uri).cloned().unwrap_or(uri);
     let mut kept = Vec::with_capacity(out.len());
+    // Triples already kept in this drain, after both ends are rewritten.
+    // Two discarded creates that linked to the same target become one triple.
+    let mut retained: HashSet<(String, String, String)> = HashSet::new();
     for op in out {
         match op {
             InterpretationOp::AddLinks { source, links } => {
@@ -310,12 +313,16 @@ pub(crate) fn dedup_ops_against_existing(
                         link
                     })
                     .filter(|link| {
-                        let predicate = link.predicate.clone().unwrap_or_default();
-                        !existing_links.contains(&(
-                            link.source.clone(),
-                            predicate,
-                            link.target.clone(),
-                        ))
+                        // Empty and absent predicates are the same triple.
+                        let predicate = match &link.predicate {
+                            Some(p) if !p.is_empty() => p.clone(),
+                            _ => String::new(),
+                        };
+                        let triple = (link.source.clone(), predicate, link.target.clone());
+                        if existing_links.contains(&triple) {
+                            return false;
+                        }
+                        retained.insert(triple)
                     })
                     .collect();
                 if novel.is_empty() {
@@ -2778,6 +2785,67 @@ mod tests {
             InterpretationOp::AddLinks { source, .. } => assert_eq!(source, "soa://existing/1"),
             other => panic!("expected AddLinks, got {other:?}"),
         }
+    }
+
+    /// Two discarded creates that both link to the same target rewrite to one
+    /// triple. A link to a different target stays.
+    #[tokio::test]
+    async fn dedup_ops_keeps_one_triple_after_endpoint_rewrite() {
+        let (_perspective, shapes, _ctx) =
+            setup_perspective_no_llm(&[("Intention", INTENTION_SDNA)]).await;
+        let existing = existing_map(vec![InstanceContext {
+            id: "soa://existing/1".to_string(),
+            title: "Ship the MVP".to_string(),
+            class: "Intention".to_string(),
+            properties: std::collections::BTreeMap::new(),
+            updated_at: String::new(),
+        }]);
+        let create = |base: &str| InterpretationOp::Create {
+            base: base.to_string(),
+            class: "Intention".to_string(),
+            values: serde_json::Map::from_iter([(
+                "title".to_string(),
+                serde_json::json!("ship the mvp"),
+            )]),
+        };
+        let link = |s: &str, t: &str| crate::types::Link {
+            source: s.to_string(),
+            predicate: Some("ns://about".to_string()),
+            target: t.to_string(),
+        };
+        let ops = vec![
+            create("soa://new/1"),
+            create("soa://new/2"),
+            InterpretationOp::AddLinks {
+                source: "soa://new/1".to_string(),
+                links: vec![link("soa://new/1", "soa://topic/1")],
+            },
+            InterpretationOp::AddLinks {
+                source: "soa://new/2".to_string(),
+                links: vec![
+                    link("soa://new/2", "soa://topic/1"),
+                    link("soa://new/2", "soa://topic/2"),
+                ],
+            },
+        ];
+        let deduped = dedup_ops_against_existing(ops, &existing, &shapes, &ExistingLinks::new());
+        let links: Vec<(String, String)> = deduped
+            .iter()
+            .filter_map(|op| match op {
+                InterpretationOp::AddLinks { links, .. } => Some(links),
+                _ => None,
+            })
+            .flatten()
+            .map(|l| (l.source.clone(), l.target.clone()))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("soa://existing/1".to_string(), "soa://topic/1".to_string()),
+                ("soa://existing/1".to_string(), "soa://topic/2".to_string()),
+            ],
+            "{deduped:#?}"
+        );
     }
 
     #[tokio::test]
