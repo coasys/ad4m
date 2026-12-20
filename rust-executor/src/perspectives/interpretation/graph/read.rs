@@ -395,6 +395,26 @@ pub async fn existing_relation_links(
     perspective: &PerspectiveInstance,
     shapes: &[ModelShape],
 ) -> anyhow::Result<ExistingLinks> {
+    relation_links(perspective, shapes, false).await
+}
+
+/// Forward relation edges whose stored proof verdict is valid.
+///
+/// The seed's parent outline uses this. The planner's duplicate guard still
+/// reads [`existing_relation_links`], which keeps an unverified edge so a later
+/// pass does not write it again.
+pub async fn verified_relation_links(
+    perspective: &PerspectiveInstance,
+    shapes: &[ModelShape],
+) -> anyhow::Result<ExistingLinks> {
+    relation_links(perspective, shapes, true).await
+}
+
+async fn relation_links(
+    perspective: &PerspectiveInstance,
+    shapes: &[ModelShape],
+    verified_only: bool,
+) -> anyhow::Result<ExistingLinks> {
     use crate::types::LinkQuery;
     let mut out: ExistingLinks = HashSet::new();
     let mut queried: HashSet<String> = HashSet::new();
@@ -419,6 +439,9 @@ pub async fn existing_relation_links(
                     )
                 })?;
             for l in links {
+                if verified_only && l.proof.valid != Some(true) {
+                    continue;
+                }
                 if let Some(pred) = &l.data.predicate {
                     out.insert((l.data.source.clone(), pred.clone(), l.data.target.clone()));
                 }

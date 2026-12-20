@@ -1579,15 +1579,8 @@ pub(crate) async fn run_harness_pass(
         &speaker_names,
         None,
     );
-    let mut seed_graph = read_seed_graph(
-        perspective,
-        shapes,
-        &existing_ctx,
-        &existing_links,
-        base_prefix,
-        scope,
-    )
-    .await;
+    let mut seed_graph =
+        read_seed_graph(perspective, shapes, &existing_ctx, base_prefix, scope).await?;
     seed_graph.unshown_checked = dedup_on_drain;
     let (seed_budget_tokens, window) = seed_budget(&task, &without_seed).await;
     let seed = build_seed(&existing_ctx, &seed_graph, seed_budget_tokens);

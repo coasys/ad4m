@@ -28,7 +28,7 @@
 use super::class_label;
 use super::existing_budget::{existing_budget_tokens, timestamp_millis, ASSUMED_WINDOW_TOKENS};
 use super::prompt::existing_entry_json;
-use super::types::{ExistingInstances, ExistingLinks};
+use super::types::ExistingInstances;
 use crate::ai_service::estimate_token_count;
 use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
@@ -474,10 +474,9 @@ pub(crate) async fn read_seed_graph(
     perspective: &PerspectiveInstance,
     shapes: &[ModelShape],
     existing: &ExistingInstances,
-    existing_links: &ExistingLinks,
     base_prefix: &str,
     scope: Option<&Scope>,
-) -> SeedGraph {
+) -> anyhow::Result<SeedGraph> {
     let mut scope_rows = scope_ids(existing, base_prefix, scope);
     let activity = activity_of(perspective, &scope_rows);
     // Newest activity first. Without a store answer, the newest of updatedAt
@@ -497,10 +496,12 @@ pub(crate) async fn read_seed_graph(
         tb.cmp(&ta).then_with(|| a.cmp(b))
     });
 
-    // Parent links: forward hasOne relation values, then containment.
+    // Parent links: verified forward hasOne relation values, then containment.
+    // An unverified `about` is stored, but it is not evidence of a parent.
     let predicates = parent_predicates(shapes);
+    let existing_links = super::verified_relation_links(perspective, shapes).await?;
     let mut relation_parents: HashMap<String, Vec<String>> = HashMap::new();
-    for (source, predicate, target) in existing_links {
+    for (source, predicate, target) in &existing_links {
         if predicates.contains(predicate) {
             relation_parents
                 .entry(source.clone())
@@ -573,14 +574,14 @@ pub(crate) async fn read_seed_graph(
             scope_rows.len()
         );
     }
-    SeedGraph {
+    Ok(SeedGraph {
         scope: scope_rows,
         parents,
         other_rows,
         rows_total,
         unshown_checked: false,
         scoped: scope.is_some(),
-    }
+    })
 }
 
 /// Class and title of each of `ids`: its most specific class, and the class's
@@ -700,8 +701,8 @@ pub(crate) fn log_seed(seed: &Seed, budget: usize, window: Option<usize>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::perspectives::interpretation::existing_instance_context;
     use crate::perspectives::interpretation::InstanceContext;
-    use crate::perspectives::interpretation::{existing_instance_context, existing_relation_links};
     use crate::perspectives::interpretation_test_support::{
         existing_map, seed_instance, setup_perspective_no_llm,
     };
@@ -1019,8 +1020,9 @@ pub(crate) mod tests {
         .unwrap();
 
         let existing = existing_instance_context(&p, &shapes, None).await.unwrap();
-        let links = existing_relation_links(&p, &shapes).await.unwrap();
-        let graph = read_seed_graph(&p, &shapes, &existing, &links, "run://", None).await;
+        let graph = read_seed_graph(&p, &shapes, &existing, "run://", None)
+            .await
+            .unwrap();
         assert_eq!(
             graph.scope,
             vec!["run://a", "run://b"],
@@ -1030,7 +1032,9 @@ pub(crate) mod tests {
 
         // The note is not in the scope; with the base prefix of its source,
         // its parent topic is an ancestor in the outline.
-        let graph = read_seed_graph(&p, &shapes, &existing, &links, "other://", None).await;
+        let graph = read_seed_graph(&p, &shapes, &existing, "other://", None)
+            .await
+            .unwrap();
         assert_eq!(graph.scope, vec!["other://n1"]);
         assert_eq!(graph.parents["other://n1"], vec!["run://a"]);
         let seed = must_seed(&existing, &graph, usize::MAX);
@@ -1074,8 +1078,9 @@ pub(crate) mod tests {
             .unwrap();
 
         let existing = existing_instance_context(&p, &shapes, None).await.unwrap();
-        let links = existing_relation_links(&p, &shapes).await.unwrap();
-        let graph = read_seed_graph(&p, &shapes, &existing, &links, "run://", None).await;
+        let graph = read_seed_graph(&p, &shapes, &existing, "run://", None)
+            .await
+            .unwrap();
         assert_eq!(
             graph.scope,
             vec!["run://b", "run://a"],
@@ -1085,6 +1090,58 @@ pub(crate) mod tests {
             !graph.parents.contains_key("run://b"),
             "a forged has_child is no parent: {:?}",
             graph.parents
+        );
+    }
+
+    // An unverified `about` whose source is inside the traversed scope is not
+    // a parent. A signed `about` from the same note still is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unverified_about_inside_the_scope_is_not_a_parent() {
+        let (mut p, shapes, ctx) =
+            setup_perspective_no_llm(&[("Topic", TOPIC_SDNA), ("Note", NOTE_SDNA)]).await;
+        seed_instance(&mut p, &ctx, &shapes[0], "run://a", "Topic A").await;
+        seed_instance(&mut p, &ctx, &shapes[0], "run://b", "Topic B").await;
+        seed_instance(&mut p, &ctx, &shapes[1], "run://n", "A note").await;
+        p.add_link(
+            crate::types::Link {
+                source: "run://n".to_string(),
+                predicate: Some("ns://about".to_string()),
+                target: "run://a".to_string(),
+            },
+            crate::types::LinkStatus::Shared,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let forged = crate::types::LinkExpression {
+            author: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            data: crate::types::Link {
+                source: "run://n".to_string(),
+                predicate: Some("ns://about".to_string()),
+                target: "run://b".to_string(),
+            },
+            proof: crate::types::ExpressionProof {
+                key: "#key".to_string(),
+                signature: "00".to_string(),
+            },
+            status: Some(crate::types::LinkStatus::Shared),
+        };
+        p.sparql_store.add_link(&forged).unwrap();
+
+        let existing = existing_instance_context(&p, &shapes, None).await.unwrap();
+        let graph = read_seed_graph(&p, &shapes, &existing, "run://", None)
+            .await
+            .unwrap();
+        let parents = graph.parents.get("run://n").cloned().unwrap_or_default();
+        assert!(
+            parents.contains(&"run://a".to_string()),
+            "a verified about stays a parent: {parents:?}"
+        );
+        assert!(
+            !parents.contains(&"run://b".to_string()),
+            "an unverified about is not a parent: {parents:?}"
         );
     }
 
@@ -1100,8 +1157,9 @@ pub(crate) mod tests {
         assert!(parent_predicates(&shapes).is_empty());
 
         let existing = existing_instance_context(&p, &shapes, None).await.unwrap();
-        let links = existing_relation_links(&p, &shapes).await.unwrap();
-        let graph = read_seed_graph(&p, &shapes, &existing, &links, "run://", None).await;
+        let graph = read_seed_graph(&p, &shapes, &existing, "run://", None)
+            .await
+            .unwrap();
         assert_eq!(graph.scope, vec!["run://n", "run://t"]);
         assert!(graph.parents.is_empty());
         let seed = must_seed(&existing, &graph, usize::MAX);
