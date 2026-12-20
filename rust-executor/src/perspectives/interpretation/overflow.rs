@@ -273,6 +273,7 @@ mod tests {
         build_interpretation_input, build_speaker_name_map, ensure_interpretation_task_for_model,
         run_interpretation_with_strategy_and_model, DedupStrategy, ExistingInstances,
         InterpretationRunCursor, TranscriptTurn, BODY_AUTHOR_TIMESTAMP_SCOPE_QUERY,
+        RUN_MODE_SINGLE_SHOT,
     };
     use crate::ai_service::{estimate_token_count, AIService};
     use crate::db::Ad4mDb;
