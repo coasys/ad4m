@@ -336,6 +336,14 @@ fn class_names(by_iri: HashMap<String, Vec<String>>) -> HashMap<String, Vec<Stri
         .collect()
 }
 
+// Fires in `indexed_class_iris_of` between the dirt snapshot and the row
+// reads, so a test lands a shape write's mark exactly there.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DIRT_MID_READ: std::cell::RefCell<Option<Box<dyn Fn(&SparqlStore)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Each URI's classes by target class IRI, most specific first, read from a graph of the type
 /// index: one triple lookup per URI, no join. Two classes of one name are told apart here, so a
 /// reader hydrates an instance through the class it conforms to.
@@ -345,14 +353,43 @@ pub(crate) fn indexed_class_iris_of(
     resolver: &dyn ShapeResolver,
     uris: &[String],
 ) -> HashMap<String, Vec<String>> {
-    let dirty = store.dirty_classes();
-    if dirty.is_none() && store.types_dirty() {
+    // The dirt applied below is read before the row reads: a shape write that marks a
+    // class between them would leave it answered from rows its rebuild may rewrite.
+    // Recompute while the marked set moves; when it does not settle, every class is
+    // tested on the links.
+    for _ in 0..3 {
+        let before = store.type_dirt();
+        #[cfg(test)]
+        DIRT_MID_READ.with(|mark| {
+            if let Some(observe) = mark.borrow_mut().take() {
+                observe(store);
+            }
+        });
+        let out = classify_indexed(store, graph, resolver, uris, &before);
+        if store.type_dirt() == before {
+            return out;
+        }
+    }
+    classify_indexed(store, graph, resolver, uris, &(true, None))
+}
+
+/// One pass of [`indexed_class_iris_of`], classifying under `dirt` — `(any, set)` as
+/// [`SparqlStore::type_dirt`] reads it.
+fn classify_indexed(
+    store: &SparqlStore,
+    graph: &str,
+    resolver: &dyn ShapeResolver,
+    uris: &[String],
+    dirt: &(bool, Option<BTreeSet<String>>),
+) -> HashMap<String, Vec<String>> {
+    let guard = LinkGuard {
+        status: (graph == super::sparql_store::type_index::SHARED_GRAPH)
+            .then_some(&crate::types::LinkStatus::Shared),
+        include_unverified: None,
+    };
+    let (any_dirty, classes) = dirt;
+    if *any_dirty && classes.is_none() {
         // Every class's rows can be stale: classify them all from the links.
-        let guard = LinkGuard {
-            status: (graph == super::sparql_store::type_index::SHARED_GRAPH)
-                .then_some(&crate::types::LinkStatus::Shared),
-            include_unverified: None,
-        };
         return structural_classes(&EvalStop::none(), store, resolver, uris, &[], guard, None)
             .unwrap_or_else(|e| {
                 log::warn!("structural classification failed: {e}");
@@ -361,15 +398,10 @@ pub(crate) fn indexed_class_iris_of(
     }
     // The classes a scoped rebuild is recomputing answer structurally; the stored
     // `rdf:type` rows of every other class are trusted as they are.
-    let dirty = dirty.unwrap_or_default();
-    let mut structural = if dirty.is_empty() {
+    let dirty = classes.clone().unwrap_or_default();
+    let structural = if dirty.is_empty() {
         HashMap::new()
     } else {
-        let guard = LinkGuard {
-            status: (graph == super::sparql_store::type_index::SHARED_GRAPH)
-                .then_some(&crate::types::LinkStatus::Shared),
-            include_unverified: None,
-        };
         structural_classes(
             &EvalStop::none(),
             store,
@@ -388,8 +420,8 @@ pub(crate) fn indexed_class_iris_of(
     for uri in uris.iter().filter(|u| looks_like_absolute_iri(u)) {
         let mut classes = concrete_types_of(store, graph, uri);
         classes.retain(|class| !dirty.contains(class));
-        if let Some(found) = structural.remove(uri) {
-            classes.extend(found);
+        if let Some(found) = structural.get(uri) {
+            classes.extend(found.iter().cloned());
         }
         let mut matches: Vec<(String, usize)> = Vec::new();
         for class in classes {

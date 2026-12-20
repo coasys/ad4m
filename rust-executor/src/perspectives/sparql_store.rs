@@ -1015,6 +1015,14 @@ thread_local! {
     static TYPE_DIRT_MARK: std::cell::RefCell<TypeDirtMark> =
         const { std::cell::RefCell::new(None) };
 }
+
+// Runs inside `commit_indexed` before its transaction commits, while the caller holds the
+// writer lock: a test observes the store mid-write — `settled_write_generation`, say.
+#[cfg(test)]
+thread_local! {
+    static IN_INDEX_COMMIT: std::cell::RefCell<Option<Box<dyn Fn(&SparqlStore)>>> =
+        const { std::cell::RefCell::new(None) };
+}
 fn diff_of<'l>(links: impl IntoIterator<Item = &'l LinkExpression>) -> VerifiedDiff {
     let mut diff = VerifiedDiff::default();
     for link in links {
@@ -1916,13 +1924,29 @@ type CountedLinks = (u64, (u64, u64));
 /// What of the type index a write left stale ([`SparqlStore::type_epoch`]): `All` after a
 /// bulk import, whose rebuild clears and rewrites the graphs; `Classes` for the types a
 /// shape write's scoped rebuild ([`type_index::rebuild_classes`]) recomputes — a type it
-/// does not name keeps answering from the index while it runs.
+/// does not name keeps answering from the index while it runs. `Classes` outlives a failed
+/// rebuild: its set still names the classes whose rebuild is owed, kept in
+/// [`SparqlStore::type_pending`] until the next install rebuilds them.
 #[derive(Debug, Default, PartialEq, Eq)]
 enum TypeDirt {
     #[default]
     Clean,
     All,
     Classes(BTreeSet<String>),
+}
+
+/// Set `flag` while the guard lives, on every path out of it.
+struct SetWhileHeld<'a>(&'a std::sync::atomic::AtomicBool);
+impl<'a> SetWhileHeld<'a> {
+    fn new(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        Self(flag)
+    }
+}
+impl Drop for SetWhileHeld<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Oxigraph-backed SPARQL store for AD4M link data.
@@ -1971,6 +1995,18 @@ pub struct SparqlStore {
     type_epoch: Arc<std::sync::Mutex<(u64, TypeDirt)>>,
     /// Bulk loads bypass incremental maintenance. Only a committed rebuild resets this.
     rebuild_after_import: Arc<std::sync::atomic::AtomicBool>,
+    /// The classes and touched abstracts a scoped rebuild did not finish, owed to the
+    /// index: merged into the next install's diff so a failed shape write is retried even
+    /// when the rules the next install brings equal the installed ones or name other
+    /// classes. In-memory only: a restart installs on top of `TypeRules::default()`, which
+    /// takes the full rebuild, and that covers every set.
+    type_pending: Arc<std::sync::Mutex<type_index::RulesDiff>>,
+    /// Raised for the span of the scoped type-index rebuild ([`install_rules_locked`]'s
+    /// `rebuild_classes` call): the one writer hold that is not a link write, which
+    /// `settled_write_generation` answers with. Kept apart from [`TypeDirt::Classes`]:
+    /// that dirt stays marked after a failed rebuild, and a link write holding the lock
+    /// while it is left must still unsettle the generation.
+    type_rebuild_active: Arc<std::sync::atomic::AtomicBool>,
     /// The RocksDB directory; `None` for an in-memory store.
     store_dir: Option<Arc<std::path::Path>>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
@@ -2941,6 +2977,8 @@ impl SparqlStore {
             scope_index,
             type_epoch: Default::default(),
             rebuild_after_import: Default::default(),
+            type_pending: Default::default(),
+            type_rebuild_active: Default::default(),
             store_dir,
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             _open: Arc::new(crate::metrics::OpenStore::open()),
@@ -2988,6 +3026,12 @@ impl SparqlStore {
         }) {
             self.invalidate_types();
         }
+        #[cfg(test)]
+        IN_INDEX_COMMIT.with(|hook| {
+            if let Some(observe) = hook.borrow_mut().take() {
+                observe(self);
+            }
+        });
         tx.commit()?;
         if deltas
             .iter()
@@ -3247,6 +3291,7 @@ impl SparqlStore {
         state.0
     }
 
+    #[cfg(test)]
     pub(crate) fn types_dirty(&self) -> bool {
         self.type_epoch.lock().unwrap().1 != TypeDirt::Clean
     }
@@ -3261,14 +3306,18 @@ impl SparqlStore {
         }
     }
 
-    /// The classes the index is rebuilding, for a reader that answers them structurally.
-    /// `None` when the dirt is not per-class (`Clean`, or `All` — a caller checks
-    /// [`SparqlStore::types_dirty`] for that).
-    pub(crate) fn dirty_classes(&self) -> Option<BTreeSet<String>> {
-        match &self.type_epoch.lock().unwrap().1 {
-            TypeDirt::Classes(classes) => Some(classes.clone()),
-            _ => None,
-        }
+    /// The dirt a reader must respect, in one lock read: `true` when any class's index
+    /// rows can be stale, and the per-class set when the dirt is per class. Two snapshots
+    /// differ exactly when the dirt moved between them.
+    pub(crate) fn type_dirt(&self) -> (bool, Option<BTreeSet<String>>) {
+        let state = self.type_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.1 != TypeDirt::Clean,
+            match &state.1 {
+                TypeDirt::Classes(classes) => Some(classes.clone()),
+                _ => None,
+            },
+        )
     }
 
     /// Narrow the dirt to the classes the rebuild in flight recomputes. `Classes` replaces
@@ -3328,7 +3377,13 @@ impl SparqlStore {
             .rebuild_after_import
             .load(std::sync::atomic::Ordering::Relaxed);
         let old = self.type_rules();
-        if !after_import && *old == rules {
+        // What a scoped rebuild that did not finish still owes the index — a failed shape
+        // write leaves the diff's classes pending, and the next install rebuilds them:
+        // a retry of the same rules must not take the shortcut, and a diff of its own
+        // joins with the set that is owed.
+        let pending =
+            std::mem::take(&mut *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if !after_import && pending.is_empty() && *old == rules {
             return Ok(0);
         }
         let held = if after_import || *old == TypeRules::default() {
@@ -3337,15 +3392,28 @@ impl SparqlStore {
             // the links, and the graphs may be cleared and written chunk by chunk: one
             // transaction would slow every read of the rebuild, and its commit, faster than
             // linearly. The first install of a stored store is the same shape: every class's
-            // rows are stale or absent, and the whole rebuild cleans the graphs.
+            // rows are stale or absent, and the whole rebuild cleans the graphs — the
+            // pending set `pending` was taken is covered by it.
             type_index::rebuild_committed(&self.store, &rules)?
         } else {
             // A shape change: only the types the diff reaches are rebuilt, in chunks, and
             // only they are marked dirty while it runs — a reader of any other class keeps
-            // the index path.
-            let diff = type_index::rules_diff(&old, &rules);
-            let mut dirty = diff.touched_abstracts(&old, &rules);
+            // the index path. The pending classes join the diff: their rebuild is owed.
+            let mut diff = type_index::rules_diff(&old, &rules);
+            diff.classes.extend(pending.classes.iter().cloned());
+            diff.abstracts.extend(pending.abstracts.iter().cloned());
+            let touched = diff.touched_abstracts(&old, &rules);
+            let mut dirty = touched.clone();
             dirty.extend(diff.classes.iter().cloned());
+            // Owed until the rebuild's swap commits: on failure the next install gets
+            // the attempt back as `pending`.
+            *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) = type_index::RulesDiff {
+                classes: diff.classes.clone(),
+                abstracts: touched,
+            };
+            // The scoped rebuild's own writer hold is not a link write in flight:
+            // the marker covers the mark and the rebuild both.
+            let _active = SetWhileHeld::new(&self.type_rebuild_active);
             self.mark_classes_dirty(dirty);
             #[cfg(test)]
             TYPE_DIRT_MARK.with(|mark| {
@@ -3353,7 +3421,10 @@ impl SparqlStore {
                     observe(self);
                 }
             });
-            type_index::rebuild_classes(&self.store, &old, &rules, &diff)?
+            let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff)?;
+            *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                type_index::RulesDiff::default();
+            held
         };
         self.rebuild_after_import
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3374,18 +3445,21 @@ impl SparqlStore {
     /// and raises the generation only after that, still under the lock: a
     /// generation read here counts every write a reader could have seen.
     ///
-    /// A writer hold that is the scoped type-index rebuild — the only state
-    /// marked [`TypeDirt::Classes`], and itself taken under the lock — keeps the
-    /// generation settled: it writes derived graphs and cannot interleave with a
-    /// link write, so index readers keep their path for the whole rebuild.
+    /// A writer hold that is the scoped type-index rebuild — [`SetWhileHeld`] raises
+    /// [`SparqlStore::type_rebuild_active`] for exactly that call's span, and for
+    /// nothing else — keeps the generation settled: it writes derived graphs and
+    /// cannot interleave with a link write, so index readers keep their path for the
+    /// whole rebuild. Leftover [`TypeDirt::Classes`] dirt does not settle it: after a
+    /// failed rebuild a link write holds the lock, and its reads must not be trusted
+    /// as settled.
     pub(crate) fn settled_write_generation(&self) -> Result<Option<u64>, Error> {
         match self.writer.try_lock() {
             Ok(_writer) => Ok(Some(self.write_generation())),
             Err(std::sync::TryLockError::WouldBlock) => Ok(
-                if matches!(
-                    self.type_epoch.lock().unwrap_or_else(|e| e.into_inner()).1,
-                    TypeDirt::Classes(_)
-                ) {
+                if self
+                    .type_rebuild_active
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
                     Some(self.write_generation())
                 } else {
                     None
@@ -4768,18 +4842,16 @@ impl SparqlStore {
         // index is emptied after it, with every class unready in between.
         self.scope_index.begin_rebuild(&self.store)?;
         let cleared = self.store.clear_graph(GraphNameRef::DefaultGraph);
-        // The classes and current values are derived from the links: no link, neither.
-        let derived = [
-            type_index::SHARED_GRAPH,
-            type_index::ALL_GRAPH,
-            current::SHARED_GRAPH,
-            current::ALL_GRAPH,
-        ]
-        .iter()
-        .try_for_each(|g| {
-            self.store
-                .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
-        });
+        // The classes and current values are derived from the links: no link, neither —
+        // and a scoped rebuild's shadow graphs are derived the same way.
+        let derived = type_index::DERIVED_GRAPHS
+            .iter()
+            .copied()
+            .chain(type_index::SHADOW_GRAPHS.iter().map(|(shadow, _)| *shadow))
+            .try_for_each(|g| {
+                self.store
+                    .clear_graph(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(g)))
+            });
         self.note_write(WriteDelta::Other);
         cleared?;
         derived?;
@@ -10005,6 +10077,368 @@ mod tests {
         assert_eq!(
             type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s99"),
             vec!["t://Post"]
+        );
+    }
+
+    /// A rule for `t://Post` whose flag and required property tests use.
+    fn post_rule(required: &[&str]) -> type_index::ClassRule {
+        type_index::ClassRule {
+            class: "t://Post".into(),
+            flags: vec![("t://flag".into(), "t://post".into())],
+            required: required.iter().map(|r| r.to_string()).collect(),
+            single: vec![],
+        }
+    }
+
+    /// A scoped rebuild that fails leaves its classes pending: the next install
+    /// owes them their rebuild even when the rules it brings are the installed
+    /// ones, so an equal-rules retry runs — it does not shortcut — and clears
+    /// the leftover dirt only after the rebuild succeeded.
+    #[test]
+    fn a_failed_scoped_rebuild_stays_pending_and_is_retried() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let rules = TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        };
+        svc.set_type_rules(rules.clone()).unwrap();
+        svc.add_link(&make_link(&signer, "t://s0", "t://flag", "t://post"))
+            .unwrap();
+        svc.add_link(&make_link(
+            &signer,
+            "t://s0",
+            "t://text",
+            "literal:string:x",
+        ))
+        .unwrap();
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s0"),
+            vec!["t://Post"]
+        );
+
+        // The shape change fails its rebuild after the dirt was marked.
+        type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+        let changed = TypeRules {
+            classes: vec![post_rule(&["t://text", "t://image"])],
+            ..Default::default()
+        };
+        assert!(svc.set_type_rules(changed).is_err());
+        assert!(svc.types_dirty());
+        assert!(svc.class_dirty("t://Post"));
+        // The attempt's rules were not installed.
+        assert_eq!(*svc.type_rules(), rules);
+
+        // A retry of the installed rules owes the failed diff its rebuild: it
+        // does not take the equal-rules shortcut.
+        let held = svc.set_type_rules(rules).unwrap();
+        assert!(
+            held > 0,
+            "the pending rebuild ran for the equal rules: {held}"
+        );
+        assert!(!svc.types_dirty());
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s0"),
+            vec!["t://Post"]
+        );
+    }
+
+    /// The pending set joins the next install's own diff: a shape write that
+    /// names another class also rebuilds the classes a failed rebuild left
+    /// dirty.
+    #[test]
+    fn a_pending_rebuild_joins_the_next_installs_diff() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        svc.set_type_rules(TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        })
+        .unwrap();
+        svc.add_link(&make_link(&signer, "t://s0", "t://flag", "t://post"))
+            .unwrap();
+        svc.add_link(&make_link(
+            &signer,
+            "t://s0",
+            "t://text",
+            "literal:string:x",
+        ))
+        .unwrap();
+
+        type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+        assert!(svc
+            .set_type_rules(TypeRules {
+                classes: vec![post_rule(&["t://text", "t://image"])],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(svc.class_dirty("t://Post"));
+
+        // The next install names a different class; the pending class is
+        // marked dirty alongside it.
+        TYPE_DIRT_MARK.with(|m| {
+            *m.borrow_mut() = Some(Box::new(|store: &SparqlStore| {
+                assert!(store.class_dirty("t://Post"));
+                assert!(store.class_dirty("t://Message"));
+            }));
+        });
+        svc.add_link(&make_link(
+            &signer,
+            "t://m",
+            "t://entry_type",
+            "t://message",
+        ))
+        .unwrap();
+        svc.add_link(&make_link(
+            &signer,
+            "t://m",
+            "t://body",
+            "literal:string:hi",
+        ))
+        .unwrap();
+        let held = svc
+            .set_type_rules(TypeRules {
+                classes: vec![
+                    post_rule(&["t://text"]),
+                    type_index::ClassRule {
+                        class: "t://Message".into(),
+                        flags: vec![("t://entry_type".into(), "t://message".into())],
+                        required: vec!["t://body".into()],
+                        single: vec![],
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        TYPE_DIRT_MARK.with(|m| m.borrow_mut().take());
+        assert_eq!(held, 2, "s0's Post row and m's Message row were written");
+        assert!(!svc.types_dirty());
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s0"),
+            vec!["t://Post"]
+        );
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://m"),
+            vec!["t://Message"]
+        );
+    }
+
+    /// Leftover `Classes` dirt of a failed rebuild is not a rebuild in flight:
+    /// a link write that holds the writer lock while the dirt is left still
+    /// unsettles the write generation.
+    #[test]
+    fn leftover_dirt_does_not_settle_a_link_write() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        svc.set_type_rules(TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        })
+        .unwrap();
+        type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+        assert!(svc
+            .set_type_rules(TypeRules {
+                classes: vec![post_rule(&["t://text", "t://image"])],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(svc.types_dirty());
+
+        // A real link write holds the writer lock: no settled generation.
+        IN_INDEX_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|store: &SparqlStore| {
+                assert_eq!(store.settled_write_generation().unwrap(), None);
+            }));
+        });
+        svc.add_link(&make_link(&signer, "t://s1", "t://text", "t://x"))
+            .unwrap();
+        // Nor does a bare writer hold, with the same dirt left.
+        {
+            let _in_flight = svc.writer.lock().unwrap();
+            assert_eq!(svc.settled_write_generation().unwrap(), None);
+        }
+        assert_eq!(
+            svc.settled_write_generation().unwrap(),
+            Some(svc.write_generation())
+        );
+    }
+
+    /// A shape write that marks a class between `indexed_class_iris_of`'s dirt
+    /// snapshot and its row reads must not leave the batch answered from rows
+    /// the rebuild still owns: the read starts over with the marked set.
+    #[test]
+    fn a_mark_landing_mid_read_reclassifies_from_the_links() {
+        use crate::perspectives::model_query::test_helpers::{
+            flag, prop, shape, StaticShapeResolver,
+        };
+        use crate::perspectives::subject_classes_of::{indexed_class_iris_of, DIRT_MID_READ};
+
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        // Post is a registered concrete class, so structural classification can
+        // find it while it is dirty.
+        for (p, o) in [
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+            ),
+            ("ad4m://shape", "t://PostShape"),
+        ] {
+            svc.add_link(&make_link(&signer, "t://Post", p, o)).unwrap();
+        }
+        svc.set_type_rules(TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        })
+        .unwrap();
+        svc.add_link(&make_link(&signer, "t://s0", "t://flag", "t://post"))
+            .unwrap();
+        svc.add_link(&make_link(
+            &signer,
+            "t://s0",
+            "t://text",
+            "literal:string:x",
+        ))
+        .unwrap();
+        // The index row is gone: only the links can still name Post.
+        let mut tx = svc.raw_store().start_transaction().unwrap();
+        tx.remove(&Quad::new(
+            NamedNode::new_unchecked("t://s0"),
+            NamedNode::new_unchecked(type_index::RDF_TYPE),
+            NamedNode::new_unchecked("t://Post"),
+            NamedNode::new_unchecked(type_index::ALL_GRAPH),
+        ));
+        tx.commit().unwrap();
+
+        let resolver = StaticShapeResolver::new();
+        resolver.register(
+            "Post",
+            shape(
+                "Post",
+                vec![
+                    flag("flag", "t://flag", "t://post"),
+                    prop("text", "t://text"),
+                ],
+            ),
+        );
+        // The shape write lands between the snapshot and the reads: it marks
+        // Post and fails before its swap, leaving the dirt.
+        DIRT_MID_READ.with(|m| {
+            *m.borrow_mut() = Some(Box::new(|store: &SparqlStore| {
+                type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+                assert!(store
+                    .set_type_rules(TypeRules {
+                        classes: vec![post_rule(&["t://text", "t://image"])],
+                        ..Default::default()
+                    })
+                    .is_err());
+            }));
+        });
+        let out = indexed_class_iris_of(
+            &svc,
+            type_index::ALL_GRAPH,
+            &resolver,
+            &["t://s0".to_string()],
+        );
+        assert_eq!(
+            out.get("t://s0"),
+            Some(&vec!["t://Post".to_string()]),
+            "Post is answered structurally once its mark is seen"
+        );
+    }
+
+    /// A URI repeated in the batch keeps the classes the structural pass found
+    /// for it: its second pass reads the same matches, not the ones only the
+    /// index still holds.
+    #[test]
+    fn a_repeated_uri_keeps_its_structural_matches() {
+        use crate::perspectives::model_query::test_helpers::{
+            flag, prop, shape, StaticShapeResolver,
+        };
+        use crate::perspectives::subject_classes_of::indexed_class_iris_of;
+
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        for class in ["t://Post", "t://Info"] {
+            for (p, o) in [
+                (
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "ad4m://SubjectClass",
+                ),
+                ("ad4m://shape", &format!("{class}Shape") as &str),
+            ] {
+                svc.add_link(&make_link(&signer, class, p, o)).unwrap();
+            }
+        }
+        svc.set_type_rules(TypeRules {
+            classes: vec![
+                post_rule(&["t://text"]),
+                type_index::ClassRule {
+                    class: "t://Info".into(),
+                    flags: vec![("t://flag".into(), "t://info".into())],
+                    required: vec!["t://i".into()],
+                    single: vec![],
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        for (p, o) in [
+            ("t://flag", "t://post"),
+            ("t://flag", "t://info"),
+            ("t://text", "literal:string:x"),
+            ("t://i", "literal:string:y"),
+        ] {
+            svc.add_link(&make_link(&signer, "t://s0", p, o)).unwrap();
+        }
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s0"),
+            vec!["t://Info", "t://Post"]
+        );
+        // Post stays dirty: its rebuild failed before the swap.
+        type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+        assert!(svc
+            .set_type_rules(TypeRules {
+                classes: vec![
+                    post_rule(&["t://text", "t://image"]),
+                    type_index::ClassRule {
+                        class: "t://Info".into(),
+                        flags: vec![("t://flag".into(), "t://info".into())],
+                        required: vec!["t://i".into()],
+                        single: vec![],
+                    },
+                ],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(svc.class_dirty("t://Post"));
+
+        let resolver = StaticShapeResolver::new();
+        resolver.register(
+            "Post",
+            shape(
+                "Post",
+                vec![
+                    flag("flag", "t://flag", "t://post"),
+                    prop("text", "t://text"),
+                ],
+            ),
+        );
+        resolver.register(
+            "Info",
+            shape(
+                "Info",
+                vec![flag("flag", "t://flag", "t://info"), prop("i", "t://i")],
+            ),
+        );
+        let uris = vec!["t://s0".to_string(), "t://s0".to_string()];
+        let out = indexed_class_iris_of(&svc, type_index::ALL_GRAPH, &resolver, &uris);
+        let mut found = out.get("t://s0").cloned().unwrap_or_default();
+        found.sort();
+        assert_eq!(
+            found,
+            vec!["t://Info".to_string(), "t://Post".to_string()],
+            "the repeated URI kept its structural Post match and its indexed Info"
         );
     }
 

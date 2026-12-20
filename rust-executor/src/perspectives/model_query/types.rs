@@ -1404,8 +1404,8 @@ mod produced_by_flow_filter_tests {
 /// result rows, then consumed by [`super::hydration::hydrate_one`] to build
 /// a fully typed JSON object.
 #[derive(Debug)]
-pub(super) struct InstanceLinks {
-    pub(super) source: String,
+pub(crate) struct InstanceLinks {
+    pub(crate) source: String,
     /// (predicate, target, author, timestamp) for each link
-    pub(super) links: Vec<(String, String, String, String)>,
+    pub(crate) links: Vec<(String, String, String, String)>,
 }
