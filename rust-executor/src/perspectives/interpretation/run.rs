@@ -1535,9 +1535,9 @@ pub(crate) async fn run_harness_pass(
     dedup_strategy: &DedupStrategy,
     emit_debug_events: bool,
     completions: Option<Arc<dyn crate::ai_service::harness::CompletionSource>>,
-    /// Mint-scope hook for a fallback that splits. `None` on a pass that has
-    /// no mint scope. A successful unsplit harness run still uses the caller's
-    /// trailing link.
+    // Mint-scope hook for a fallback that splits. `None` on a pass that has
+    // no mint scope. A successful unsplit harness run still uses the caller's
+    // trailing link.
     slice_link: Option<&super::overflow::SliceScopeLink<'_>>,
 ) -> anyhow::Result<InterpretationOutcome> {
     // Same task-row selection as the single-shot path so the model + system
