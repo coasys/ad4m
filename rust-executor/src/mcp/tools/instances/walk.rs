@@ -125,6 +125,18 @@ pub(crate) fn outline_properties(shape: &ModelShape) -> Vec<String> {
     names
 }
 
+/// Outline keys the row owns. A forward relation of the same name is written
+/// as `relation:{name}` so it cannot replace the instance id or its title.
+const OUTLINE_RESERVED: [&str; 2] = ["id", "title"];
+
+fn outline_relation_key(name: &str) -> String {
+    if OUTLINE_RESERVED.contains(&name) {
+        format!("relation:{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 /// One outline row from a hydrated instance: `id`, `title` when the class has
 /// an identity value, and each forward relation that has a value.
 pub(crate) fn outline_row(shape: &ModelShape, instance: &Value) -> Value {
@@ -140,7 +152,7 @@ pub(crate) fn outline_row(shape: &ModelShape, instance: &Value) -> Value {
             None | Some(Value::Null) => {}
             Some(Value::Array(items)) if items.is_empty() => {}
             Some(value) => {
-                row.insert(name.to_string(), value.clone());
+                row.insert(outline_relation_key(name), value.clone());
             }
         }
     }
@@ -305,8 +317,8 @@ pub(crate) fn millis(value: &Value) -> i64 {
 
 #[cfg(test)]
 mod order_tests {
-    use super::order_json;
-    use crate::perspectives::model_query::types::{ModelShape, ShapeProperty};
+    use super::{order_json, outline_row};
+    use crate::perspectives::model_query::types::{ModelShape, ShapeProperty, ShapeRelation};
     use crate::perspectives::model_query::{ACTIVITY_META_ORDER_KEY, ACTIVITY_ORDER_KEY};
     use serde_json::json;
 
@@ -367,5 +379,42 @@ mod order_tests {
             json!({"@activity": "DESC"}),
             "the harness metadata key stays last-activity, newest first"
         );
+    }
+
+    fn forward(name: &str) -> ShapeRelation {
+        ShapeRelation {
+            name: name.to_string(),
+            predicate: format!("pt://{name}"),
+            direction: "forward".into(),
+            kind: "hasOne".into(),
+            max_count: Some(1),
+            target_class_name: "Parent".into(),
+            target_class_uri: "pt://Parent".into(),
+        }
+    }
+
+    #[test]
+    fn a_relation_named_title_does_not_replace_the_outline_title() {
+        let mut name = scalar("name");
+        name.identity = true;
+        let shape = ModelShape {
+            target_class: "Budget".into(),
+            shape_uri: "BudgetShape".into(),
+            properties: vec![name],
+            include_relations: vec![forward("title"), forward("about")],
+            interpretation_hint: None,
+        };
+        let instance = json!({
+            "id": "pt://budget/1",
+            "name": "Budget",
+            "title": "app://parent",
+            "about": "pt://topic/1",
+        });
+        let row = outline_row(&shape, &instance);
+        assert_eq!(row["id"], "pt://budget/1");
+        assert_eq!(row["title"], "Budget");
+        assert_eq!(row["relation:title"], "app://parent");
+        assert_eq!(row["about"], "pt://topic/1");
+        assert!(row.get("relation:about").is_none());
     }
 }
