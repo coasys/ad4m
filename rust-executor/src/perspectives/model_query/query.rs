@@ -749,14 +749,14 @@ pub(super) async fn execute_model_query_inner(
     let scope_needs_phases = anchor_limit.is_some() || walk.is_some();
     // Last activity is read in the store only (it counts the links that point
     // to a row, which hydration does not read), so an `activity` order always
-    // takes the two-phase plan.
+    // takes the two-phase plan. Any key counts, not only the first: `title,
+    // activity` would otherwise sort by title and never read activity.
     let order_by_activity = query_input
         .order
         .as_ref()
-        .and_then(|o| o.first())
-        .is_some_and(|(key, _)| is_activity_key(shape, key));
+        .is_some_and(|order| order.iter().any(|(key, _)| is_activity_key(shape, key)));
     // The activity plan sorts in the store by activity alone and the window is applied
-    // without sorting again, so a later key would be ignored. Refused, as the anchor and
+    // without sorting again, so another key would be ignored. Refused, as the anchor and
     // walk scopes refuse an order they cannot apply.
     if order_by_activity && query_input.order.as_ref().is_some_and(|o| o.len() > 1) {
         return Err(Error::msg(

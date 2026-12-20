@@ -177,6 +177,87 @@ async fn an_activity_order_with_a_second_key_is_refused() {
     assert!(err.to_string().contains("only key"), "{err}");
 }
 
+/// A metadata activity key in any position is the activity plan, which can
+/// apply only that key. `title` then `activity` used to sort by title.
+#[tokio::test]
+async fn activity_as_a_later_key_is_refused() {
+    let store = SparqlStore::new(None).unwrap();
+    seed(&store);
+    for key in ["activity", super::query::ACTIVITY_META_ORDER_KEY] {
+        let q = ModelQueryInput {
+            order: Some(vec![
+                ("title".to_string(), OrderDirection::ASC),
+                (key.to_string(), OrderDirection::DESC),
+            ]),
+            ..Default::default()
+        };
+        let err = execute_model_query_from_json(&store, "Topic", &q, TOPIC_SHAPE_JSON)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only key"),
+            "{key} after title must be refused, got: {err}"
+        );
+    }
+}
+
+/// A declared scalar `activity` is that property, so it may follow another
+/// key. `@activity` is still last-activity metadata and stays the only key.
+#[tokio::test]
+async fn a_declared_activity_property_may_follow_another_key() {
+    const SHAPE: &str = r#"{
+    "className": "Topic",
+    "properties": {
+        "type": {"predicate":"ad4m://type","required":true,"flag":true,"initial":"pt://Topic"},
+        "title": {"predicate":"pt://title"},
+        "activity": {"predicate":"pt://activity"}
+    },
+    "relations": {}
+}"#;
+    let store = SparqlStore::new(None).unwrap();
+    let a = TestSigner::generate();
+    for (id, title, value, second) in [
+        ("pt://topic/1", "literal:string:A", "literal:number:1", 1),
+        ("pt://topic/2", "literal:string:A", "literal:number:9", 2),
+        ("pt://topic/3", "literal:string:B", "literal:number:100", 3),
+    ] {
+        add(&store, &a, id, "ad4m://type", "pt://Topic", second);
+        add(&store, &a, id, "pt://title", title, second);
+        add(&store, &a, id, "pt://activity", value, second);
+    }
+    let q = ModelQueryInput {
+        order: Some(vec![
+            ("title".to_string(), OrderDirection::ASC),
+            ("activity".to_string(), OrderDirection::DESC),
+        ]),
+        ..Default::default()
+    };
+    let got: Vec<String> = execute_model_query_from_json(&store, "Topic", &q, SHAPE)
+        .await
+        .expect("a declared activity property may follow another key")
+        .instances
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    // Title A before B; within A the higher property value first.
+    assert_eq!(got, vec!["pt://topic/2", "pt://topic/1", "pt://topic/3"]);
+
+    let meta = ModelQueryInput {
+        order: Some(vec![
+            ("title".to_string(), OrderDirection::ASC),
+            (
+                super::query::ACTIVITY_META_ORDER_KEY.to_string(),
+                OrderDirection::DESC,
+            ),
+        ]),
+        ..Default::default()
+    };
+    let err = execute_model_query_from_json(&store, "Topic", &meta, SHAPE)
+        .await
+        .expect_err("@activity after another key must be refused");
+    assert!(err.to_string().contains("only key"), "{err}");
+}
+
 /// A shape that declares a scalar property named `activity` keeps ordering by
 /// that property's value, not by last activity.
 #[tokio::test]
