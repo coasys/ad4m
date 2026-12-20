@@ -207,13 +207,12 @@ when `deploy/services/` changes).
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
-The GitHub workflow `.github/workflows/nightly-trigger.yml` starts it every night at
-03:06 UTC (CircleCI's pipeline-run API, `dev`). It needs the secret `CIRCLECI_TOKEN` and the
-variable `CIRCLECI_NIGHTLY_DEFINITION_ID`; without one the run fails and names it. CircleCI's
-Project Triggers are not in the repository and not in the API: they stopped firing on
-29 Nov 2026 with no sign. A second trigger on a night is harmless (serial groups, and the
-skip-if-already-passed checks). Delete any trigger that sets `run-dev-2-hourly`: CircleCI
-refuses a pipeline with a parameter that no longer exists.
+A CircleCI scheduled trigger (Project Settings → Triggers) starts it on `dev` every night
+at 03:00 UTC. The trigger is not in the repository and not in the API. A missed night
+shows as a night with no `llm-e2e` record in the perf history. A second trigger on a
+night is harmless (serial groups, and the skip-if-already-passed checks). Delete any
+trigger that sets `run-dev-2-hourly`: CircleCI refuses a pipeline with a parameter that
+no longer exists.
 Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
 share `nightly-llm`. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
