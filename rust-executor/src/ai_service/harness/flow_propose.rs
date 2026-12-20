@@ -156,14 +156,23 @@ pub struct FlowTransitionProposeProvider<P: ToolProvider + ?Sized> {
     inner: Arc<P>,
     contexts: Vec<FlowContext>,
     buffer: FlowProposalBuffer,
+    /// Flow proposals refused at the call (missing `toState`, unknown instance).
+    /// A pass whose proposals were all refused did not write what it tried to.
+    rejected: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<P: ToolProvider + ?Sized> FlowTransitionProposeProvider<P> {
+    /// How many `{Flow}_propose_transition` calls were refused.
+    pub fn rejected(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.rejected.clone()
+    }
+
     pub fn new(inner: Arc<P>, contexts: Vec<FlowContext>, buffer: FlowProposalBuffer) -> Self {
         Self {
             inner,
             contexts,
             buffer,
+            rejected: Arc::default(),
         }
     }
 }
@@ -198,7 +207,12 @@ where
 
     async fn call(&self, name: &str, args: Value) -> Result<String> {
         if let Some(flow_name) = strip_flow_suffix(name) {
-            return self.handle_propose_transition(flow_name, args);
+            let result = self.handle_propose_transition(flow_name, args);
+            if result.is_err() {
+                self.rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return result;
         }
         self.inner.call(name, args).await
     }
@@ -520,6 +534,37 @@ mod tests {
         );
         // distinct flow names each get their own tool
         assert!(names.contains(&"Deliberation_propose_transition"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_flow_proposal_is_counted_and_a_read_is_not() {
+        let (p, buf) = make_provider(vec![ctx_delivery_scoped()]);
+        p.call("noop", json!({})).await.expect("a read delegates");
+        assert_eq!(p.rejected().load(std::sync::atomic::Ordering::SeqCst), 0);
+        let err = p
+            .call(
+                "Delivery_propose_transition",
+                json!({"instance": "ad4m://flow/instance/abc"}),
+            )
+            .await
+            .expect_err("missing toState is refused");
+        assert!(err.to_string().contains("toState"), "{err}");
+        assert_eq!(p.rejected().load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(buf.len(), 0, "a refusal is not buffered");
+        p.call(
+            "Delivery_propose_transition",
+            json!({
+                "instance": "ad4m://flow/instance/abc",
+                "toState": "Scoped"
+            }),
+        )
+        .await
+        .expect("a valid proposal is accepted");
+        assert_eq!(
+            p.rejected().load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an accepted proposal is not a refusal"
+        );
     }
 
     #[tokio::test]

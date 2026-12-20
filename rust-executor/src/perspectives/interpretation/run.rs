@@ -1642,11 +1642,10 @@ pub(crate) async fn run_harness_pass(
     // One `{Flow}_propose_transition` tool per active flow; calls are
     // validated against the flow's reachable states and buffered.
     let flow_buffer = FlowProposalBuffer::new();
-    let provider: Arc<dyn ToolProvider> = Arc::new(FlowTransitionProposeProvider::new(
-        write_provider,
-        active_flows,
-        flow_buffer.clone(),
-    ));
+    let flows =
+        FlowTransitionProposeProvider::new(write_provider, active_flows, flow_buffer.clone());
+    let flow_rejected = flows.rejected();
+    let provider: Arc<dyn ToolProvider> = Arc::new(flows);
 
     // OpenAI-compat bridge: real CompletionSource that talks to AIService
     // via the tool-grammar constrained-decoding path Josh cherry-picked
@@ -1723,7 +1722,10 @@ pub(crate) async fn run_harness_pass(
         );
     }
     let accepted = buffer.len() + flow_buffer.len();
-    let rejected = rejected.load(std::sync::atomic::Ordering::SeqCst);
+    // Instance-proposal refusals and flow-proposal refusals. A read that
+    // succeeded is in neither counter.
+    let rejected = rejected.load(std::sync::atomic::Ordering::SeqCst)
+        + flow_rejected.load(std::sync::atomic::Ordering::SeqCst);
     if let Some(reason) = fallback_reason(&harness, accepted, rejected) {
         // Nothing was written: the buffers are dropped, and the single-shot
         // pass writes each row one time.
