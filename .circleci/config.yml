@@ -1,7 +1,7 @@
 version: 2.1
 
-# A scheduled pipeline (Project Settings → Triggers) starts the nightly pipeline every night
-# with this set true. A manual run through CircleCI's API can set it too.
+# A pipeline-run API call (CircleCI user marvin.ci@coasys.org, 03:00 UTC) starts the nightly
+# pipeline every night with this set true. A manual run through the same API can set it too.
 # In-config `triggers: schedule` is deprecated and does not show up under
 # "Scheduled Pipelines"; on the GitHub-App project it also never reaches
 # resource class `coasys/marvin` (legacy org `gh/coasys/ad4m` still fires
@@ -2572,7 +2572,7 @@ workflows:
   # llm-e2e, the SFU wind tunnel, the SFU browsers, coasys-spaces,
   # feed-scale, agent-scale, link-scale, unyt-billing and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
-  # this pipeline on a night (a CircleCI trigger, a manual run) on one host.
+  # this pipeline on a night (the nightly API call, a manual run) on one host.
   # Each job has its own serial group, so a second trigger waits instead of
   # sharing ports, DIDs and the GPU with the first. llm-e2e and coasys-spaces
   # share one group (`nightly-llm`) so they do not run at once on that one slot.

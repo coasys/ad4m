@@ -207,8 +207,8 @@ when `deploy/services/` changes).
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
-A CircleCI scheduled trigger (Project Settings → Triggers) starts it on `dev` every night
-at 03:00 UTC. The trigger is not in the repository and not in the API. A missed night
+A pipeline-run API call by the CircleCI user `marvin.ci@coasys.org` starts it on `dev`
+every night at 03:00 UTC (trigger type `api`). The call is not in the repository. A missed night
 shows as a night with no `llm-e2e` record in the perf history. A second trigger on a
 night is harmless (serial groups, and the skip-if-already-passed checks). Delete any
 trigger that sets `run-dev-2-hourly`: CircleCI refuses a pipeline with a parameter that
