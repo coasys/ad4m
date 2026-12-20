@@ -36,6 +36,16 @@
     { "job": "feed-scale", "metric": "seed.links_per_second", "min_delta": 50000, "_metric": "The executor's import rate (links over seed.import_s)." },
     { "job": "feed-scale", "metric": "seed.links", "factor": 1.1, "min_delta": 1, "_factor": "Fixed by the suite (12 links a message): a change is a change in what is seeded, not in the executor." },
 
+    { "job": "feed-scale", "metric": "rpc.*", "factor": 2, "min_delta": 50, "_factor": "The AD4M RPC calls of the browser tabs (scripts/coasys-spaces.sh rpc-report). The counts follow the app's code, not the host, but the tabs poll and retry, so the limit is 2 times the median and 50 calls; a call flood is hundreds. This covers the count of every method too." },
+    { "job": "feed-scale", "metric": "rpc.peak_in_flight", "min_delta": 30 },
+    { "job": "feed-scale", "metric": "rpc.errors", "min_delta": 5 },
+    { "job": "feed-scale", "metric": "rpc.*_ms", "factor": 3, "min_delta": 5000, "_factor": "Times of the calls depend on the host and on the suite's own load: only a gross change (3 times the median and 5 seconds) is a regression." },
+    { "job": "feed-scale", "metric": "rpc.wall_ms", "min_delta": 60000, "_min_delta": "The time from the first call to the last: the suite's length." },
+    { "job": "coasys-spaces", "metric": "rpc.*", "factor": 2, "min_delta": 50, "_factor": "The AD4M RPC calls of the browser tabs (scripts/coasys-spaces.sh rpc-report). The suite's model answers differ from night to night and with them the calls that follow, so the limit is 2 times the median and 50 calls; a call flood is hundreds. This covers the count of every method too." },
+    { "job": "coasys-spaces", "metric": "rpc.peak_in_flight", "min_delta": 30 },
+    { "job": "coasys-spaces", "metric": "rpc.errors", "min_delta": 5 },
+    { "job": "coasys-spaces", "metric": "rpc.*_ms", "factor": 3, "min_delta": 60000, "_factor": "A call that waits for the one model slot takes minutes, so times follow the model queue: only a gross change (3 times the median and a minute) is a regression." },
+
     { "job": "agent-scale", "metric": "agent_scale.*", "min_delta": 5, "_min_delta": "The default for the times of one call, in ms: a median of 0.3 ms to 30 ms moves by a few ms between runs. Every metric has one series per agent count (params agents), so 10 and 100 agents never compare." },
     { "job": "agent-scale", "metric": "agent_scale.*.p95", "min_delta": 50, "_min_delta": "A p95 is one slow call out of 10 to 100 (a scheduler pause, a flush): it jitters by tens of ms." },
     { "job": "agent-scale", "metric": "agent_scale.*.max", "min_delta": 50, "_metric": "The slowest of N concurrent calls: as noisy as a p95." },

@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::unyt_service::JoiningConfig;
+use ad4m_ldk::universe::Universe;
 
 /// The DB setting that holds the joining config and the membrane proof together.
 pub const PROVISION_SETTING: &str = "unyt_joining_provision";
@@ -123,19 +124,96 @@ pub struct StoredProvision {
     pub agent_key: String,
 }
 
-/// The joining-service signers this executor accepts proofs from.
-pub fn trusted_signers() -> Vec<String> {
-    let mut signers = vec![JoiningConfig::mainnet().joining_server_signer];
-    if let Ok(extra) = std::env::var(TRUSTED_SIGNERS_ENV) {
-        signers.extend(
-            extra
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+/// Every environment variable that overrides Unyt trust or network URLs.
+pub const ENV_OVERRIDES: [&str; 7] = [
+    TRUSTED_SIGNERS_ENV,
+    TEST_BOOTSTRAP_URL_ENV,
+    TEST_RELAY_URL_ENV,
+    TEST_AUTH_URL_ENV,
+    MAINNET_BOOTSTRAP_URL_ENV,
+    MAINNET_RELAY_URL_ENV,
+    MAINNET_AUTH_URL_ENV,
+];
+
+/// The Unyt override variables `lookup` sees set (non-blank).
+pub fn set_env_overrides(lookup: &impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    ENV_OVERRIDES
+        .iter()
+        .copied()
+        .filter(|k| nonempty(lookup(k)).is_some())
+        .collect()
+}
+
+/// Whether a build of this universe may take Unyt overrides from the environment. Only a development
+/// build may (with a warning); staging and production refuse to join with any set, so a
+/// released artifact trusts exactly the signers and URLs its seed names.
+pub fn check_env_overrides(universe: Universe, set: &[&str]) -> Result<(), String> {
+    if set.is_empty() {
+        return Ok(());
+    }
+    if universe.accepts_overrides() {
+        log::warn!(
+            "Unyt environment overrides active on a development build: {}",
+            set.join(", ")
         );
+        return Ok(());
+    }
+    Err(format!(
+        "{} set, and this is a {universe} universe: Unyt environment overrides are accepted only \
+         by a development build. Unset them; trust and URLs come from the universe's seed.",
+        set.join(", ")
+    ))
+}
+
+/// The environment as a lookup for this executor's universe: the process environment after
+/// [`check_env_overrides`] passed.
+pub fn checked_env_lookup(universe: Universe) -> Result<impl Fn(&str) -> Option<String>, AnyError> {
+    let lookup = |k: &str| std::env::var(k).ok();
+    check_env_overrides(universe, &set_env_overrides(&lookup)).map_err(|e| anyhow!(e))?;
+    Ok(lookup)
+}
+
+/// A seed entry that is not a real signer: blank, or the development seed's placeholder.
+fn is_placeholder_signer(signer: &str) -> bool {
+    let s = signer.trim();
+    s.is_empty() || s.to_ascii_lowercase().contains("placeholder") || s.starts_with("TODO-")
+}
+
+/// The joining-service signers a build of this universe accepts proofs from: the seed's
+/// `unytTrustedSigners`, replacing the old pinned MainNet signer. Placeholders are dropped, so a
+/// seed naming none (the development seed) trusts no signer and every join fails closed; there
+/// is no fallback to a pinned key. A development build adds [`TRUSTED_SIGNERS_ENV`] signers.
+pub fn trusted_signers_for(
+    universe: Universe,
+    seed_signers: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut signers: Vec<String> = seed_signers
+        .iter()
+        .filter(|s| !is_placeholder_signer(s))
+        .map(|s| s.trim().to_string())
+        .collect();
+    if universe.accepts_overrides() {
+        if let Some(extra) = nonempty(lookup(TRUSTED_SIGNERS_ENV)) {
+            signers.extend(
+                extra
+                    .split(',')
+                    .filter(|s| !is_placeholder_signer(s))
+                    .map(|s| s.trim().to_string()),
+            );
+        }
     }
     signers
+}
+
+/// The joining-service signers this executor accepts proofs from ([`trusted_signers_for`] with
+/// the active seed and the selected universe).
+pub fn trusted_signers() -> Vec<String> {
+    trusted_signers_for(
+        crate::runtime_service::selected_universe(),
+        &crate::runtime_service::active_seed().unyt_trusted_signers,
+        |k| std::env::var(k).ok(),
+    )
 }
 
 /// The decoded parts of a joining-service membrane proof
@@ -563,13 +641,15 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     }
     // One join at a time from the plan to the end of its install and rollback: the install
     // reads the stored provision, so an overlapping join would swap it underneath.
+    let universe = crate::runtime_service::selected_universe();
+    let lookup = checked_env_lookup(universe)?;
     let join_guard = JOIN_LOCK.clone().lock_owned().await;
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
     let provision = authenticate_provision(
         response,
         &agent_key,
         &trusted_signers(),
-        |signer| network_urls_for_signer(signer, |k| std::env::var(k).ok()),
+        |signer| network_urls_for_signer(signer, &lookup),
         |c| async move { crate::unyt_service::alliance_dna_hash(&c).await },
     )
     .await?;
@@ -1306,5 +1386,54 @@ mod tests {
         assert!(testnet_provision(&signing, "", &agent, &agent)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn env_overrides_only_on_development_and_local() {
+        let set = [TRUSTED_SIGNERS_ENV];
+        assert!(check_env_overrides(Universe::Development, &set).is_ok());
+        assert!(check_env_overrides(Universe::Local, &set).is_ok());
+        assert!(check_env_overrides(Universe::Staging, &set).is_err());
+        let err = check_env_overrides(Universe::Production, &set).unwrap_err();
+        assert!(err.contains(TRUSTED_SIGNERS_ENV));
+        for n in Universe::ALL {
+            assert!(check_env_overrides(n, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn set_env_overrides_ignores_blank() {
+        let lookup = |k: &str| match k {
+            MAINNET_RELAY_URL_ENV => Some("https://r".to_string()),
+            TEST_AUTH_URL_ENV => Some("   ".to_string()),
+            _ => None,
+        };
+        assert_eq!(set_env_overrides(&lookup), vec![MAINNET_RELAY_URL_ENV]);
+    }
+
+    #[test]
+    fn trusted_signers_replace_pinned_and_fail_closed() {
+        let env = |k: &str| (k == TRUSTED_SIGNERS_ENV).then(|| "uhCAkExtra, ,".to_string());
+        let pinned = JoiningConfig::mainnet().joining_server_signer;
+        let seed = vec!["uhCAkSeed".to_string()];
+        assert_eq!(
+            trusted_signers_for(Universe::Production, &seed, env),
+            vec!["uhCAkSeed".to_string()]
+        );
+        assert!(!trusted_signers_for(Universe::Production, &seed, env).contains(&pinned));
+        // Development placeholder: trusts nothing, no pinned fallback.
+        let placeholder = vec![
+            "PLACEHOLDER-unyt-signer".to_string(),
+            "TODO-development-unyt-signer".to_string(),
+            "".to_string(),
+        ];
+        assert!(trusted_signers_for(Universe::Staging, &placeholder, |_| None).is_empty());
+        assert!(trusted_signers_for(Universe::Development, &placeholder, |_| None).is_empty());
+        // Only development takes env signers.
+        assert_eq!(
+            trusted_signers_for(Universe::Development, &placeholder, env),
+            vec!["uhCAkExtra".to_string()]
+        );
+        assert!(trusted_signers_for(Universe::Staging, &placeholder, env).is_empty());
     }
 }

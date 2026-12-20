@@ -55,6 +55,7 @@ pub struct SystemLanguageAddresses {
     pub agent_language: Option<String>,
     pub neighbourhood_language: Option<String>,
     pub perspective_language: Option<String>,
+    pub file_storage_language: Option<String>,
 }
 
 /// `LanguageController` without runtimes: it loads nothing and every call is an error.

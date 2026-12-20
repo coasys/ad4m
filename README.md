@@ -268,13 +268,13 @@ ad4m/
 ├── executor/             # JavaScript executor: agent state, perspectives, languages, expressions
 ├── bootstrap-languages/  # Core Languages required for AD4M to function
 ├── link-server/          # Self-hosted link-persistence server (Fastify/SQLite) for bootstrap-languages/server-link-language
+├── bootstrap-store-gateway/ # Each universe's store of language bundles (Cloudflare Worker over R2)
 ├── cli/                 # Command line tools (ad4m on crates.io)
 ├── connect/            # Library for connecting apps to AD4M with capability management
 ├── dapp/              # DApp server for blockchain integration
 ├── ui/               # Tauri-based system tray application (AD4M Launcher)
 ├── docs-src/        # Documentation source (VitePress)
-├── tests/           # Integration tests
-└── test-runner/    # Test automation framework
+└── tests/           # Integration tests
 ```
 
 ## Documentation

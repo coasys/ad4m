@@ -7,7 +7,9 @@
 # leave a lost status.json, a failed status write or an unfinished rollback by
 # hand (killed in its gate, in its restore or before it) to the operator,
 # refuse a rollback by hand over any of these, and start the deployed build
-# again after a deploy killed while it was stopped.
+# again after a deploy killed while it was stopped. AD4M_STAGING_UNIVERSE
+# is the seed the build seals and checks (staging when unset); anything else
+# is refused before the build. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod.
 # Needs bash, git, jq, flock and GNU coreutils. Usage: update.test.sh
 set -euo pipefail
 
@@ -85,8 +87,8 @@ cat >"$T/stubs/curl" <<'EOF'
 EOF
 cat >"$T/stubs/node" <<'EOF'
 #!/usr/bin/env bash
-# network-seed.cjs: recorded, as the build's seal and check.
-if [[ $1 == scripts/network-seed.cjs ]]; then
+# universe-seed.cjs: recorded, as the build's seal and check.
+if [[ $1 == scripts/universe-seed.cjs ]]; then
   echo "node $*" >>"$STUB_DIR/calls"
   exit 0
 fi
@@ -150,13 +152,17 @@ if [[ -f \$STUB_DIR/fail-jq && \$* == *'.["last_failed_sha"] ='* ]]; then
   echo "jq: error: No space left on device" >&2
   exit 2
 fi
-# With \$STUB_DIR/kill-after-pending, update.sh is killed on the status write
-# that follows the combined deployed_sha + link_server_pending commit (the
-# agent field), before release cleanup and link-server sync.
-if [[ -f \$STUB_DIR/kill-after-pending && \$* == *'.["agent"] ='* ]]; then
-  rm "\$STUB_DIR/kill-after-pending"
+# With \$STUB_DIR/kill-after-pending, update.sh is killed on the first jq call
+# after the combined deployed_sha + link_server_pending commit, before the
+# link-server sync.
+if [[ -f \$STUB_DIR/kill-next-jq ]]; then
+  rm "\$STUB_DIR/kill-next-jq"
   kill -9 "\$(cat "\$STUB_DIR/update.pid")"
   exit 1
+fi
+if [[ -f \$STUB_DIR/kill-after-pending && \$* == *'.["deployed_sha"] ='* ]]; then
+  rm "\$STUB_DIR/kill-after-pending"
+  touch "\$STUB_DIR/kill-next-jq"
 fi
 exec $(command -v jq) "\$@"
 EOF
@@ -227,10 +233,10 @@ check "first deploy succeeds" [ "$(status last_result)" = deployed ]
 check "staging builds as CircleCI does, without features" \
   bash -c "grep -qx 'cargo build --release' '$T/calls' && ! grep -q -- '--features' '$T/calls'"
 check "staging seals its seed before the build and checks the binary after it" \
-  bash -c "grep -x -e 'node scripts/network-seed.cjs staging' -e 'cargo build --release' \
-    -e 'node scripts/network-seed.cjs check target/release/ad4m-executor staging' '$T/calls' | head -3 |
-    diff - <(printf '%s\n' 'node scripts/network-seed.cjs staging' 'cargo build --release' \
-      'node scripts/network-seed.cjs check target/release/ad4m-executor staging')"
+  bash -c "grep -x -e 'node scripts/universe-seed.cjs staging' -e 'cargo build --release' \
+    -e 'node scripts/universe-seed.cjs check target/release/ad4m-executor staging' '$T/calls' | head -3 |
+    diff - <(printf '%s\n' 'node scripts/universe-seed.cjs staging' 'cargo build --release' \
+      'node scripts/universe-seed.cjs check target/release/ad4m-executor staging')"
 check "deployed_sha is the staging head" [ "$(status deployed_sha)" = "$first" ]
 check "subject is recorded" [ "$(status subject)" = PR1 ]
 check "first deploy has no previous_sha" [ -z "$(status previous_sha)" ]
@@ -797,7 +803,7 @@ check "and does not rebuild" bash -c "! grep -q cargo '$T/calls'"
 check "and clears link_server_pending after the retry" \
   [ "$(jq -r .link_server_pending "$T/state21/status.json")" = null ]
 
-# 32. A kill after the deployed_sha commit, before cleanup and sync, still
+# 32. A kill after the deployed_sha commit, before the link-server sync, still
 # leaves the pending marker. The next quiet check syncs it.
 export AD4M_STAGING_STATE=$T/state22 AD4M_STAGING_DATA=$T/data22 AD4M_STAGING_SRC=$T/src22
 link22=$(commit "killed after status commit" "AD4M_UNLOCK_PASSPHRASE_FILE")
@@ -808,6 +814,8 @@ check "a kill after the status commit still records deployed_sha" \
   [ "$(jq -r .deployed_sha "$T/state22/status.json")" = "$link22" ]
 check "and leaves link_server_pending set" \
   [ "$(jq -r .link_server_pending "$T/state22/status.json")" = "$link22" ]
+check "and records the unlocked agent with it" \
+  [ "$(jq -r .agent "$T/state22/status.json")" = unlocked ]
 check "and does not reach the link-server stub" \
   bash -c "! grep -q deploy-link-server '$T/calls'"
 run
@@ -827,6 +835,86 @@ check "a deploy calls the stub for staging and prod" \
   bash -c "grep -q 'deploy-link-server staging $link23' '$T/calls' && grep -q 'deploy-link-server prod $link23' '$T/calls'"
 check "and clears pending after both" \
   [ "$(jq -r .link_server_pending "$T/state23/status.json")" = null ]
+
+# 34. AD4M_STAGING_UNIVERSE. Unset seals and checks staging (the first deploy
+# above). development is what the two seed commands receive.
+export AD4M_STAGING_STATE=$T/state27 AD4M_STAGING_DATA=$T/data27 AD4M_STAGING_SRC=$T/src27
+export AD4M_STAGING_UNIVERSE=development
+devnet=$(commit "development universe" "AD4M_UNLOCK_PASSPHRASE_FILE")
+run
+unset AD4M_STAGING_UNIVERSE
+check "AD4M_STAGING_UNIVERSE=development is what the seal and the check receive" \
+  bash -c "grep -x -e 'node scripts/universe-seed.cjs development' -e 'cargo build --release' \
+    -e 'node scripts/universe-seed.cjs check target/release/ad4m-executor development' '$T/calls' | head -3 |
+    diff - <(printf '%s\n' 'node scripts/universe-seed.cjs development' 'cargo build --release' \
+      'node scripts/universe-seed.cjs check target/release/ad4m-executor development')"
+check "that build is deployed" [ "$(jq -r .deployed_sha "$T/state27/status.json")" = "$devnet" ]
+
+# 35. Any other universe is refused before the build.
+export AD4M_STAGING_STATE=$T/state25 AD4M_STAGING_DATA=$T/data25 AD4M_STAGING_SRC=$T/src25
+export AD4M_STAGING_UNIVERSE=no-such-universe
+commit "unknown universe" "AD4M_UNLOCK_PASSPHRASE_FILE" >/dev/null
+run
+unset AD4M_STAGING_UNIVERSE
+check "an unknown universe is refused" \
+  [ "$(jq -r .last_result "$T/state25/status.json")" = "error: AD4M_STAGING_UNIVERSE must be development, staging or production, not no-such-universe" ]
+check "an unknown universe is refused before the build" bash -c "! grep -q cargo '$T/calls'"
+check "and universe-seed is not run" bash -c "! grep -q universe-seed '$T/calls'"
+check "an unknown universe exits non-zero" exited_non_zero
+
+# 36. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod. Unset still does when
+# prod/instance.env exists (case 33).
+mkdir -p "$HOME/link-server/prod"
+echo PORT=1 >"$HOME/link-server/prod/instance.env"
+export AD4M_STAGING_STATE=$T/state26 AD4M_STAGING_DATA=$T/data26 AD4M_STAGING_SRC=$T/src26
+export AD4M_LINK_SERVER_ALSO_PROD=0
+link26=$(commit "skip prod" "AD4M_UNLOCK_PASSPHRASE_FILE")
+run
+rm -rf "$HOME/link-server"
+unset AD4M_LINK_SERVER_ALSO_PROD
+check "AD4M_LINK_SERVER_ALSO_PROD=0 still syncs the branch instance" \
+  grep -q "deploy-link-server staging $link26" "$T/calls"
+check "and does not sync prod" bash -c "! grep -q 'deploy-link-server prod' '$T/calls'"
+
+# 29. An automatic rollback killed while it copies the snapshot back: `current`
+# still names the rejected build and the data dir is half a snapshot. The next
+# run rolls back again; the rejected build's data, moved aside by the first
+# rollback, is the only copy and must survive, and the data dir ends whole.
+export AD4M_STAGING_STATE=$T/state24 AD4M_STAGING_DATA=$T/data24 AD4M_STAGING_SRC=$T/src24
+push_staging "$one"
+run
+push_staging "$two"
+run
+bad24=$(commit "fails the gate, rollback killed in the restore" "AD4M_UNLOCK_PASSPHRASE_FILE")
+touch "$T/bad-$bad24" "$T/kill-restore"
+run
+rm "$T/bad-$bad24"
+flock "$T/state24/update.lock" true
+check "the killed rollback left current at the rejected build" [ "$(readlink "$T/state24/current")" = "releases/$bad24" ]
+check "and the data dir is half a snapshot" [ "$(cat "$T/data24/written-by")" = partial ]
+check "and the rejected build's data is aside" grep -q "$bad24" "$T/data24.failed/written-by"
+echo marker24 >>"$T/data24.failed/written-by"
+run
+check "the next run rolls back to the deployed build" \
+  [ "$(jq -r .last_result "$T/state24/status.json")" = "rolled_back: the deploy of $bad24 was interrupted; $two runs again" ]
+check "and keeps the rejected build's data aside" grep -q marker24 "$T/data24.failed/written-by"
+check "and no partial copy is left" bash -c "! grep -q partial '$T/data24/written-by'"
+check "and the deployed build runs on it" [ "$(cat "$T/running")" = "$two" ]
+check "and the restore is marked done" [ -z "$(jq -r '.restoring // empty' "$T/state24/status.json")" ]
+check "and the failed data is still named" [ "$(jq -r .failed_data "$T/state24/status.json")" = "$bad24" ]
+
+# 30. A stale `restoring` marker (its clear failed) names an earlier build.
+# A later build that fails its gate is not a resume: its data goes aside.
+jq '.restoring = 1' "$T/state24/status.json" >"$T/status24.json" && mv "$T/status24.json" "$T/state24/status.json"
+bad25=$(commit "fails the gate after a stale restore marker" "AD4M_UNLOCK_PASSPHRASE_FILE")
+touch "$T/bad-$bad25"
+run
+rm "$T/bad-$bad25"
+check "a stale marker: the later build is rolled back" [ "$(cat "$T/running")" = "$two" ]
+check "and its data is aside" grep -q "$bad25" "$T/data24.failed/written-by"
+check "and the earlier build's data is replaced" bash -c "! grep -q marker24 '$T/data24.failed/written-by'"
+check "and failed_data names it" [ "$(jq -r .failed_data "$T/state24/status.json")" = "$bad25" ]
+check "and the marker is clear" [ -z "$(jq -r '.restoring // empty' "$T/state24/status.json")" ]
 
 echo "$failures failed"
 ((failures == 0))

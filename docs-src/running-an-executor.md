@@ -55,7 +55,7 @@ ad4m-executor init --data-path /path/to/.ad4m
 ```
 
 Creates:
-- `mainnet_seed.seed` — bootstrap configuration (languages, network settings)
+- `mainnet_seed.seed` — bootstrap configuration (languages, universe settings)
 - `last-seen-version` — version tracking
 
 ### Step 2: Run Executor
