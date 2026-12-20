@@ -88,9 +88,11 @@ pub(crate) struct SeedGraph {
     pub other_rows: HashMap<String, SeedRow>,
     /// Rows of the offered classes in the graph.
     pub rows_total: usize,
-    /// Whether the pass checks new rows for duplicates against all rows
-    /// (dedup on drain). The note tells the model only what is true.
+    /// Whether the pass checks new rows for duplicates against the rows it
+    /// loaded (dedup on drain). The note tells the model only what is true.
     pub unshown_checked: bool,
+    /// The pass named a scope. Dedup then checks unshown rows only inside it.
+    pub scoped: bool,
 }
 
 /// The seed of one pass.
@@ -108,12 +110,20 @@ pub(crate) struct Seed {
 }
 
 /// The note that ends the seed.
-pub(crate) fn seed_note(shown: usize, total: usize, unshown_checked: bool) -> String {
-    let check = if unshown_checked {
-        "Rows that you do not see are still checked for duplicates."
-    } else {
-        "Rows that you do not see are not checked for duplicates: find a row before you \
-         create it."
+///
+/// `scoped` is an explicit pass scope. Dedup then compares new rows with the
+/// rows inside that scope, so the note must not say every unshown row was checked.
+pub(crate) fn seed_note(shown: usize, total: usize, unshown_checked: bool, scoped: bool) -> String {
+    let check = match (unshown_checked, scoped) {
+        (true, true) => {
+            "Rows in this scope that you do not see are still checked for duplicates. \
+             Look for a matching row outside the scope before you create one."
+        }
+        (true, false) => "Rows that you do not see are still checked for duplicates.",
+        (false, _) => {
+            "Rows that you do not see are not checked for duplicates: find a row before you \
+             create it."
+        }
     };
     format!("The seed shows {shown} of {total} rows. Use the tools to find other rows. {check}")
 }
@@ -271,7 +281,7 @@ fn render(
 
     let rows_total = graph.rows_total.max(named.len());
     let json = json!({
-        "note": seed_note(named.len(), rows_total, graph.unshown_checked),
+        "note": seed_note(named.len(), rows_total, graph.unshown_checked, graph.scoped),
         "outline": lines.join("\n"),
         "focus": focus_rows,
     });
@@ -540,6 +550,7 @@ pub(crate) async fn read_seed_graph(
         other_rows,
         rows_total,
         unshown_checked: false,
+        scoped: scope.is_some(),
     }
 }
 
@@ -722,7 +733,18 @@ pub(crate) mod tests {
         let note = |g: &SeedGraph| build_seed(&existing, g, usize::MAX).json["note"].clone();
         assert!(note(&graph).as_str().unwrap().contains("are not checked"));
         graph.unshown_checked = true;
-        assert!(note(&graph).as_str().unwrap().contains("are still checked"));
+        let checked = note(&graph).as_str().unwrap().to_string();
+        assert!(checked.contains("are still checked"), "{checked}");
+        assert!(
+            !checked.contains("outside the scope"),
+            "an unscoped pass checks every unshown row: {checked}"
+        );
+        graph.scoped = true;
+        let scoped = note(&graph).as_str().unwrap().to_string();
+        assert!(
+            scoped.contains("in this scope") && scoped.contains("outside the scope"),
+            "{scoped}"
+        );
     }
 
     #[test]
