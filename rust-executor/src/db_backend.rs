@@ -314,9 +314,17 @@ macro_rules! ad4m_db_methods {
                 recipient: String
             ) -> Result<(), rusqlite::Error>;
             fn get_all_from_outbox(&self) -> Result<Vec<SentMessage>, rusqlite::Error>;
-            fn add_friends(&self, friends: Vec<String>) -> Result<(), rusqlite::Error>;
-            fn remove_friends(&self, friends: Vec<String>) -> Result<(), rusqlite::Error>;
-            fn get_all_friends(&self) -> Result<Vec<String>, rusqlite::Error>;
+            fn add_friends(
+                &self,
+                owner: Option<&str>,
+                friends: Vec<String>
+            ) -> Result<(), rusqlite::Error>;
+            fn remove_friends(
+                &self,
+                owner: Option<&str>,
+                friends: Vec<String>
+            ) -> Result<(), rusqlite::Error>;
+            fn get_all_friends(&self, owner: Option<&str>) -> Result<Vec<String>, rusqlite::Error>;
             fn add_known_link_languages(&self, languages: Vec<String>) -> Result<(), rusqlite::Error>;
             fn remove_known_link_languages(
                 &self,

@@ -293,13 +293,11 @@ async fn verify_signature(params: Value, _ctx: Arc<RequestContext>) -> Result<Va
 }
 
 // ── Friends & Messages ──
-// The friend list and the outbox belong to the main agent; a user session has
-// neither of its own here, so it may not read or change them.
+// Each agent has its own friends: a user session reads and changes the user's. The outbox
+// belongs to the main agent.
 
-async fn list_friends(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let friends = RuntimeService::with_global_instance(|runtime| {
-        Ok::<Vec<String>, WsRpcError>(runtime.get_friends())
-    })?;
+async fn list_friends(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let friends = RuntimeService::get_friends(ctx.user_did());
     Ok(serde_json::to_value(friends)?)
 }
 
@@ -313,25 +311,26 @@ async fn get_friend_status(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     Ok(serde_json::to_value(status)?)
 }
 
-async fn add_friends(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// Adds friends to the caller's own list, then readies each friend's inbox in the background
+/// (`direct_messages::befriend`): a friendship is one-sided, nothing is asked of the friend.
+async fn add_friends(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: FriendsListRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let friends = RuntimeService::with_global_instance(|runtime| {
-        runtime.add_friend(body.dids);
-        Ok::<Vec<String>, WsRpcError>(runtime.get_friends())
-    })?;
+    let owner = ctx.user_did();
+    RuntimeService::add_friend(owner, body.dids.clone());
+    let friends = RuntimeService::get_friends(owner);
+    crate::direct_messages::befriend(ctx.acts_as(), body.dids);
     Ok(serde_json::to_value(friends)?)
 }
 
-async fn remove_friends(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn remove_friends(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: FriendsListRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let friends = RuntimeService::with_global_instance(|runtime| {
-        runtime.remove_friend(body.dids);
-        Ok::<Vec<String>, WsRpcError>(runtime.get_friends())
-    })?;
+    let owner = ctx.user_did();
+    RuntimeService::remove_friend(owner, body.dids);
+    let friends = RuntimeService::get_friends(owner);
     Ok(serde_json::to_value(friends)?)
 }
 
@@ -1098,14 +1097,15 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .read()
     .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
-    // Friends & messages: the friend list and the outbox belong to the main agent.
+    // Friends: each caller's own list (a user's, else the main agent's). The outbox belongs
+    // to the main agent.
     map.method::<NoParams, Vec<String>>("runtime.friends", list_friends)
         .read()
-        .guard(Guard::Executor(RUNTIME_FRIENDS_READ_CAPABILITY.clone()));
+        .guard(Guard::Cap(RUNTIME_FRIENDS_READ_CAPABILITY.clone()));
     map.method::<FriendsListRequest, Vec<String>>("runtime.addFriends", add_friends)
-        .guard(Guard::Executor(RUNTIME_FRIENDS_CREATE_CAPABILITY.clone()));
+        .guard(Guard::Cap(RUNTIME_FRIENDS_CREATE_CAPABILITY.clone()));
     map.method::<FriendsListRequest, Vec<String>>("runtime.removeFriends", remove_friends)
-        .guard(Guard::Executor(RUNTIME_FRIENDS_DELETE_CAPABILITY.clone()));
+        .guard(Guard::Cap(RUNTIME_FRIENDS_DELETE_CAPABILITY.clone()));
     // Read as the caller; the status is the one its author signed.
     map.method::<RuntimeFriendStatusParams, Option<PerspectiveExpression>>(
         "runtime.friendStatus",

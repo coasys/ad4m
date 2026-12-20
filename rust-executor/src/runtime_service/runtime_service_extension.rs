@@ -6,7 +6,7 @@ use deno_core::op2;
 #[op2]
 #[serde]
 pub fn friends() -> Result<Vec<String>, AnyhowWrapperError> {
-    RuntimeService::with_global_instance(|runtime| Ok(runtime.get_friends()))
+    Ok(RuntimeService::get_friends(None))
 }
 
 #[op2]

@@ -22,7 +22,7 @@ The executor keeps all its state under one **app data path** (default `~/.ad4m`;
 | `ad4m/h/c` | Holochain conductor data (its `data_root_path`) | Holochain service |
 | `mainnet_seed.seed` | bootstrap seed (system language addresses); it also stamps the folder's universe, and a build of the other universe, or a folder whose stamp cannot be read, is refused before anything in the folder is changed or opened | `ad4m-executor init` ([init.rs](../../../rust-executor/src/init.rs)) |
 
-Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Trusted agents, friends, known link languages, the outbox and entanglement proofs are executor-wide tables with no agent column ([db.rs](../../../rust-executor/src/db.rs)). They belong to the main agent; managed agents have none of these lists.
+Some files sit under `<app_data>/ad4m/`, others directly under `<app_data>/`. Trusted agents, known link languages, the outbox and entanglement proofs are executor-wide tables with no agent column ([db.rs](../../../rust-executor/src/db.rs)). They belong to the main agent; managed agents have none of these lists. Friends are per agent: each row names its managed agent, or none for the main agent ([db/friends.rs](../../../rust-executor/src/db/friends.rs)), and an export holds only the main agent's.
 
 `ad4m-executor init --reset` empties the folder (`init::reset_data_folder`). The sequence:
 

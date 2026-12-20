@@ -8,7 +8,7 @@ seals and stores messages.
 
 | File | Role |
 |---|---|
-| `mod.rs` | `inbox_language` (template the seed's `directMessageLanguage` on a DID, load it), `own_inbox` (also names it in the profile), `send`, `inbox`, `set_status`, `friend_status`, `received` (signals from an inbox) |
+| `mod.rs` | `inbox_language` (template the seed's `directMessageLanguage` on a DID, load it), `own_inbox` (also names it in the profile), `send`, `inbox`, `set_status`, `friend_status`, `befriend` (ready a new friend's inbox), `received` (signals from an inbox) |
 | `message.rs` | The `ad4m://message` link: build it, read the message back, check its signature, read each message once |
 | `tests.rs` | Message links and the signal route; no language runtime |
 
