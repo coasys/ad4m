@@ -183,6 +183,18 @@ impl Ad4mMcpHandler {
     }
 }
 
+/// The first containment link of each target, in `links` order. A later
+/// link for the same target does not replace it.
+fn first_link_by_target(links: &[Value]) -> std::collections::HashMap<&str, &Value> {
+    let mut index = std::collections::HashMap::with_capacity(links.len());
+    for link in links {
+        if let Some(target) = link["data"]["target"].as_str() {
+            index.entry(target).or_insert(link);
+        }
+    }
+    index
+}
+
 impl Ad4mMcpHandler {
     /// `get_children` with `via: relations` or `all`: the rows whose declared
     /// forward relation points to `parent`, and with `all` also what it holds,
@@ -214,15 +226,15 @@ impl Ad4mMcpHandler {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            // One pass. The first link for a target is the one `find` returned.
+            let first_link = first_link_by_target(&links);
             let held: Vec<Neighbour> = row["children"]
                 .as_array()
                 .map(|c| {
                     c.iter()
                         .filter_map(Value::as_str)
                         .map(|id| {
-                            let link = links
-                                .iter()
-                                .find(|l| l["data"]["target"].as_str() == Some(id));
+                            let link = first_link.get(id).copied();
                             Neighbour {
                                 id: id.to_string(),
                                 class: None,
@@ -259,5 +271,26 @@ impl Ad4mMcpHandler {
             "total_count": total,
             "children": children,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_containment_index_keeps_the_first_link_of_a_target() {
+        let links = vec![
+            json!({"data": {"target": "a"}, "timestamp": "1", "author": "first"}),
+            json!({"data": {"target": "b"}, "timestamp": "2", "author": "b"}),
+            json!({"data": {"target": "a"}, "timestamp": "9", "author": "second"}),
+            json!({"data": {}}),
+        ];
+        let index = first_link_by_target(&links);
+        assert_eq!(index.len(), 2);
+        assert_eq!(index["a"]["author"], "first");
+        assert_eq!(index["a"]["timestamp"], "1");
+        assert_eq!(index["b"]["author"], "b");
+        assert!(index.get("missing").is_none());
     }
 }
