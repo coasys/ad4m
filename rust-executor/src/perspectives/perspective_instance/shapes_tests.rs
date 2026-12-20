@@ -1894,3 +1894,103 @@ async fn register_shapes_unchanged_benchmark() {
     }
     println!("12 concurrent identical registrations: {:?}", t.elapsed());
 }
+
+/// `shapes_with_links` answers the links on the node shape and on each
+/// property shape, own and foreign, and never the class node's links;
+/// `shapes` answers none.
+#[tokio::test]
+async fn shapes_with_links_answers_the_links_on_the_shape_nodes() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    let title = property_node("title");
+    for (source, target) in [
+        ("ns://NoteShape", "literal:string:Notes"),
+        (title.as_str(), "literal:string:Heading"),
+        ("ns://Note", "literal:string:on the class node"),
+    ] {
+        perspective
+            .add_link(
+                Link {
+                    source: source.into(),
+                    predicate: Some("app://label".into()),
+                    target: target.into(),
+                },
+                LinkStatus::Shared,
+                None,
+                &ctx,
+            )
+            .await
+            .unwrap();
+    }
+
+    let plain = perspective.shapes(None).unwrap();
+    assert!(plain.iter().all(|s| s.links.is_none()), "no links unasked");
+    assert!(
+        !serde_json::to_value(&plain[0])
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("links"),
+        "the key is absent from the answer"
+    );
+
+    let with = perspective.shapes_with_links(None).await.unwrap();
+    assert_eq!(with.len(), 1);
+    let links = with[0].links.as_ref().expect("links asked for");
+    let triples: BTreeSet<(String, String)> = links
+        .iter()
+        .map(|l| {
+            (
+                l.data.source.clone(),
+                l.data.predicate.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        triples.contains(&(
+            "ns://NoteShape".to_string(),
+            "http://www.w3.org/ns/shacl#property".to_string()
+        )),
+        "an own link of the node shape"
+    );
+    assert!(
+        triples.contains(&(title.clone(), "http://www.w3.org/ns/shacl#path".to_string())),
+        "an own link of a property shape"
+    );
+    let foreign: Vec<&str> = links
+        .iter()
+        .filter(|l| l.data.predicate.as_deref() == Some("app://label"))
+        .map(|l| l.data.target.as_str())
+        .collect();
+    assert_eq!(
+        foreign.len(),
+        2,
+        "one foreign link per shape node: {foreign:?}"
+    );
+    assert!(foreign.contains(&"literal:string:Notes"));
+    assert!(foreign.contains(&"literal:string:Heading"));
+    assert!(
+        links.iter().all(|l| l.data.source != "ns://Note"),
+        "links of the class node are not shape links"
+    );
+    // The same objects `get_links_shown` answers for the node.
+    let node_links = perspective
+        .get_links_shown(&LinkQuery {
+            source: Some("ns://NoteShape".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for expected in node_links {
+        assert!(links.contains(&expected));
+    }
+
+    let none = perspective
+        .shapes_with_links(Some(vec!["Unknown".into()]))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}

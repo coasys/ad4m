@@ -38,6 +38,8 @@ export interface RegisteredShape {
     shape: SHACLShape;
     /** SHA-256 (hex) of the shape's canonical JSON. */
     hash: string;
+    /** With `shapes(names, { links: true })`: every link on the class's node shape and property shapes. */
+    links?: LinkExpression[];
 }
 
 /** Extract namespace prefix from a URI (everything up to and including the last / or #) */
@@ -942,10 +944,30 @@ export class PerspectiveProxy {
      * The classes registered in this perspective, sorted by name (only those
      * named in `names` when given): each with its shape and the SHA-256 of
      * the shape's canonical JSON, which changes exactly when the shape does.
+     *
+     * With `{ links: true }` each class also has `links`: every link the perspective
+     * shows whose source is the class's node shape or one of its property shapes
+     * (the shape's own links, and links other software put on those nodes), as
+     * `get` answers them. One call lists a space's models with their links.
      */
-    async shapes(names?: string[]): Promise<RegisteredShape[]> {
-        const summaries = await this.#client.shapes(this.#handle.uuid, names);
-        return summaries.map(({ name, shape, hash }) => ({ name, shape: SHACLShape.fromJSON(shape), hash }));
+    async shapes(names?: string[], options?: { links?: boolean }): Promise<RegisteredShape[]> {
+        const summaries = await this.#client.shapes(this.#handle.uuid, names, options?.links);
+        return summaries.map(({ name, shape, hash, links }) => ({
+            name,
+            shape: SHACLShape.fromJSON(shape),
+            hash,
+            ...(links ? { links: links.map(LinkExpression.fromWire) } : {}),
+        }));
+    }
+
+    /**
+     * The Flow definitions in this Perspective (only those added under `names`
+     * when given), sorted by name, in one call. A name no flow was added
+     * under is left out.
+     */
+    async flows(names?: string[]): Promise<{ name: string; flow: SHACLFlow }[]> {
+        const summaries = await this.#client.flows(this.#handle.uuid, names);
+        return summaries.map(({ name, flow }) => ({ name, flow: SHACLFlow.fromJSON(flow) }));
     }
 
     /**
@@ -1038,47 +1060,15 @@ export class PerspectiveProxy {
     }
 
     /**
-     * Retrieve a Flow definition by name from this Perspective
-     * 
+     * Retrieve a Flow definition by name from this Perspective, in one call
+     * (see {@link flows}).
+     *
      * @param name - Flow name to retrieve
      * @returns The SHACLFlow or null if not found
      */
     async getFlow(name: string): Promise<SHACLFlow | null> {
-        const flowNameLiteral = Literal.from(name).toUrl();
-
-        // Find flow URI from name mapping
-        const flowUriLinks = await this.get(new LinkQuery({
-            source: flowNameLiteral,
-            predicate: "ad4m://flow_uri"
-        }));
-
-        if (flowUriLinks.length === 0) {
-            return null;
-        }
-
-        const flowUri = flowUriLinks[0].data.target;
-
-        // Fetch flow-level links (hasState, hasTransition, startAction, inputTypes/outputTypes/…)
-        const flowLevelLinks = await this.get(new LinkQuery({ source: flowUri }));
-
-        // Collect state and transition URIs, then fetch their child links
-        const childUris = flowLevelLinks
-            .filter(l => l.data.predicate === "ad4m://hasState"
-                      || l.data.predicate === "ad4m://hasTransition")
-            .map(l => l.data.target);
-        const childResults = await Promise.all(
-            childUris.map(uri => this.get(new LinkQuery({ source: uri })))
-        );
-
-        // Flatten into the {source, predicate, target} shape fromLinks expects
-        const allExprs = [...flowLevelLinks, ...childResults.flat()];
-        const flowLinks = allExprs.map(l => ({
-            source: l.data.source,
-            predicate: l.data.predicate,
-            target: l.data.target
-        }));
-
-        return SHACLFlow.fromLinks(flowLinks, flowUri);
+        const [found] = await this.flows([name]);
+        return found?.flow ?? null;
     }
 
     /** The key the executor addresses `subjectClass` by: the string itself

@@ -328,6 +328,10 @@ const { written, unchanged } = await perspective.registerShapes([shape]);
 // Retrieve, with a hash of each stored shape
 const [recipe] = await perspective.shapes(['Recipe']);
 
+// List all shapes, each with the links on its shape nodes (the shape's own
+// links and links other apps added to it), in one call
+const withLinks = await perspective.shapes(undefined, { links: true });
+
 // List all shapes
 const allShapes = await perspective.shapes();
 ```
@@ -411,6 +415,8 @@ deliveryFlow.consensusRule = { n: 2 };
 ```
 
 ### Using Flows in Code
+
+`perspective.flows()` reads every flow definition in one call and `perspective.flows(["Delivery"])` only the named ones, each as `{ name, flow }` with a `SHACLFlow`. `perspective.getFlow("Delivery")` is that call for one name; it answers `null` when no flow has the name.
 
 ```typescript
 import { FlowInstance } from "@coasys/ad4m";

@@ -25,6 +25,8 @@ fold(read set) → DerivedState { state, settled, contested }   (every replica, 
 FlowReplicaState (SQLite, per agent)    ── cached state + fired marks, `flow-state-changed` event
 ```
 
+A flow definition is read with `perspective.flows` (params `names?`): it answers `{ name, flow }` for each flow, `name` being the name `addFlow` gave it (`ad4m://flow_uri` mapping) and `flow` the `SHACLFlow` JSON the SDK reads (`SHACLFlow.fromJSON`), built by `load_shacl_flows`; a flow that does not parse is left out. It is not cached. `getFlow(name)` and `FlowInstance.findAll` each read their flows with one such call.
+
 RPC: `perspective.proposeFlowTransition`, `acceptFlowProposal`, `rejectFlowProposal`, `flowStates`, `flowFired`, `flowValidOutputs`, `mintFlowReceipt`, `verifyFlowReceipt`. Minting an instance or a proposal registers the hard-wired `FlowInstance` and `FlowTransitionProposal` classes first (`ensure_flow_model_classes`).
 
 Flow links are **monotonic**: a `Shared` link whose predicate starts with `ad4m://flow/`, or is `ad4m://acceptedBy`, is never removed by a diff. A peer's removal is dropped, and a local removal fails ([Link write path](../../links/write-path.md)). The link ends only by its author's signed tombstone, `<source> ad4m://retracted literal:string:<signature>`, which every executor applies in its own store. Role revocations (`ad4m://flow/role_grant_revoked`) and tombstones never end. The table of predicates is `MONOTONIC_PREDICATES`.

@@ -29,7 +29,7 @@ use crate::perspectives::shacl_parser::{
 };
 use crate::perspectives::sparql_store::canonical_target;
 use crate::perspectives::sparql_store::EvalStop;
-use crate::types::{DecoratedLinkExpression, Link, LinkMutations, LinkStatus};
+use crate::types::{DecoratedLinkExpression, Link, LinkMutations, LinkQuery, LinkStatus};
 
 /// What `register_shapes` did, by target class IRI (two classes may share a
 /// name), each sorted.
@@ -56,6 +56,12 @@ pub struct ShapeSummary {
     pub name: String,
     pub shape: SHACLShape,
     pub hash: String,
+    /// Only when asked for (`shapes_with_links`): every link the perspective
+    /// shows whose source is the class's node shape or one of its property
+    /// shapes, the class's own links and other links alike.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub links: Option<Vec<DecoratedLinkExpression>>,
 }
 
 /// The identity of a stored triple: the target as the store reads it back,
@@ -167,6 +173,7 @@ impl PerspectiveInstance {
                     name: class_name_of(&target_class),
                     hash: shape_hash(&shape),
                     shape,
+                    links: None,
                 });
             }
         }
@@ -220,6 +227,45 @@ impl PerspectiveInstance {
                     .collect()
             }
         })
+    }
+
+    /// [`Self::shapes`], each class with the links on its shape nodes
+    /// (`ShapeSummary::links`): the links of the node shape and of each
+    /// property shape, read as `perspective.queryLinks` reads them, so a
+    /// link whose verdict is `invalid` is not in them.
+    pub async fn shapes_with_links(
+        &self,
+        names: Option<Vec<String>>,
+    ) -> Result<Vec<ShapeSummary>, AnyError> {
+        let mut shapes = self.shapes(names)?;
+        for summary in &mut shapes {
+            let own = self.own_shape_links(&summary.shape.target_class)?;
+            let node_shapes: BTreeSet<&str> = own
+                .iter()
+                .filter(|l| l.data.predicate.as_deref() == Some(SHAPE_PREDICATE))
+                .map(|l| l.data.target.as_str())
+                .collect();
+            let mut sources: BTreeSet<&str> = node_shapes.clone();
+            sources.extend(
+                own.iter()
+                    .filter(|l| {
+                        node_shapes.contains(l.data.source.as_str())
+                            && l.data.predicate.as_deref()
+                                == Some("http://www.w3.org/ns/shacl#property")
+                    })
+                    .map(|l| l.data.target.as_str()),
+            );
+            let mut links = Vec::new();
+            for source in sources {
+                let query = LinkQuery {
+                    source: Some(source.to_string()),
+                    ..Default::default()
+                };
+                links.extend(self.get_links_shown(&query).await?);
+            }
+            summary.links = Some(links);
+        }
+        Ok(shapes)
     }
 
     /// The names of the registered classes, sorted, each once.

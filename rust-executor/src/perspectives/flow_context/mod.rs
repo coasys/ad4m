@@ -31,6 +31,7 @@
 
 mod loader;
 mod render;
+mod summaries;
 mod types;
 
 #[cfg(test)]
@@ -57,6 +58,7 @@ pub use render::{
     render_requires_human_readable, summarize_flow_instance, summarize_next_state, FlowTokens,
     DID_TOKEN, FLOW_BASE_TOKEN, FLOW_INSTANCE_TOKEN, FLOW_URI_TOKEN,
 };
+pub use summaries::FlowSummary;
 #[allow(unused_imports)]
 pub use types::{
     ContentionStatus, FlowContext, FlowInstanceRecord, NextStateSummary, ResolvedFlow,
