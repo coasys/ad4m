@@ -28,7 +28,8 @@
 #   scripts/coasys-spaces.sh perf        hand rpc-report/rpc-metrics.json to the performance history as job
 #                                        coasys-spaces: scripts/perf/record, report, then
 #                                        scripts/perf/check on a passed run. Nothing without a trace
-#   scripts/coasys-spaces.sh record      note this commit pair as passed (for preflight)
+#   scripts/coasys-spaces.sh record      note this commit pair as passed (for preflight); fails
+#                                        unless the suite passed (test.exit 0)
 #   scripts/coasys-spaces.sh all         every step above, preflight forced
 #
 # Environment (all optional):
@@ -566,7 +567,11 @@ cmd_test() {
 }
 
 cmd_record() {
-    local we_sha
+    local we_sha rc
+    # The suite's status (test.exit): CI lets the job go on after a failed suite so its record
+    # reaches the history, and this step fails the job.
+    rc="$(cat "$ARTIFACTS/test.exit" 2>/dev/null || true)"
+    [ "$rc" = 0 ] || die "the suite did not pass (test.exit: ${rc:-none}): not recorded"
     if [ -e "$WORK/unrecorded" ]; then
         log "not recorded: the checkout had changes at preflight ($(wc -l <"$WORK/unrecorded") paths)"
         return 0

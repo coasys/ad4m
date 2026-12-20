@@ -2143,29 +2143,32 @@ jobs:
           name: Build we-web with the Coasys seed
           command: bash scripts/coasys-spaces.sh build-web
           no_output_timeout: 20m
-      # add_ssh_keys takes no `when: always`: loaded before the suite so a failed run still
-      # pushes its record.
-      - perf_history_key
       - run:
           # Model calls share staging's one llama-server slot and may wait a few
           # minutes in the queue, then generate. The suite prints a wait line
           # each minute, so this bound is silence, not the length of a call.
           # The per-call limit is COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS (900),
           # which the harness sets on the endpoint. The executor default is 600s.
+          # The step goes on after a failed suite: the history key (add_ssh_keys takes
+          # no `when: always`) loads only after the suite, so WE's test dependencies
+          # never run beside it, and a failed run still pushes its record. The suite's
+          # status is in test.exit; the record step below fails the job on it.
           name: Run the coasys-spaces suite (WE test:spaces)
-          command: bash scripts/coasys-spaces.sh test
+          command: bash scripts/coasys-spaces.sh test || true
           no_output_timeout: 60m
       - run:
           # The AD4M RPC calls of the suite's tabs: rpc-report/ in the artifacts.
           name: Report the AD4M RPC calls
           when: always
           command: bash scripts/coasys-spaces.sh rpc-report coasys-spaces
+      - perf_history_key
       - run:
           # A failed run is recorded too (as failed), and only a passed one is judged.
           name: Record the RPC numbers in the performance history and check them
           when: always
           command: bash scripts/coasys-spaces.sh perf
       - run:
+          # Fails the job unless the suite passed (test.exit 0).
           name: Record this commit pair as passed
           command: bash scripts/coasys-spaces.sh record
       - store_artifacts:
