@@ -186,6 +186,7 @@ pub(super) async fn split_overflowing_batch(
                         model_override,
                         slice_cursor,
                         &message,
+                        single_shot.mode,
                     )
                     .await
                     {
@@ -237,6 +238,7 @@ async fn record_item_that_does_not_fit(
     model_override: Option<&str>,
     cursor: &InterpretationRunCursor,
     message: &str,
+    mode: &str,
 ) -> anyhow::Result<()> {
     let task = ensure_interpretation_task_for_model(model_override)?;
     let mut meta = InterpretationRunMeta::from_task(
@@ -244,6 +246,7 @@ async fn record_item_that_does_not_fit(
         uuid::Uuid::new_v4().to_string(),
         chrono::Utc::now().timestamp_millis().to_string(),
     );
+    meta.mode = Some(mode.to_string());
     meta.debug_response = Some(message.to_string());
     mint_and_commit_interpretation_run(
         perspective,
@@ -624,6 +627,28 @@ mod tests {
             .join("\n")
     }
 
+    /// Mode stored on the run whose debug response is the singleton overflow note.
+    fn overflow_failure_mode(
+        perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    ) -> Option<String> {
+        let json = perspective
+            .sparql_query(
+                "SELECT ?resp ?mode WHERE { ?run <ad4m://interp/debug_response> ?resp . OPTIONAL { ?run <ad4m://interp/mode> ?mode } }"
+                    .into(),
+            )
+            .ok()?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap_or_default();
+        rows.into_iter().find_map(|row| {
+            let resp = row.get("resp")?.as_str()?;
+            let resp = decode_literal_string(resp).unwrap_or_else(|| resp.to_string());
+            if !resp.contains("will not be retried") {
+                return None;
+            }
+            let mode = row.get("mode")?.as_str()?;
+            Some(decode_literal_string(mode).unwrap_or_else(|| mode.to_string()))
+        })
+    }
+
     /// One source that cannot fit fails once, is recorded, and is not queued
     /// again on the next tick.
     #[tokio::test]
@@ -991,6 +1016,11 @@ mod tests {
         assert!(
             notes.contains("will not be retried"),
             "the singleton overflow must be recorded, got {notes:?}"
+        );
+        assert_eq!(
+            overflow_failure_mode(&batch.perspective).as_deref(),
+            Some(RUN_MODE_SINGLE_SHOT),
+            "the singleton overflow run must record the slice mode"
         );
         let titles = graph_titles_lower(&batch.perspective, &batch.shapes).await;
         assert!(
