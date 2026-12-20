@@ -365,12 +365,22 @@ fn literal_millis(raw: &str) -> i64 {
     timestamp_millis(inner)
 }
 
-fn values_block(ids: &[String]) -> String {
-    ids.iter()
-        .filter(|id| crate::perspectives::model_query::is_safe_iri_target(id))
-        .map(|id| format!("<{id}>"))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Leading `VALUES` when every id can be quoted as an IRI. Otherwise a
+/// `FILTER(STR(?var) IN (...))` that the caller places after a pattern binding
+/// `?var`. A legacy node id such as `literal://string:xyz` passes the seed's
+/// plausibility check and exists in the store, but it is not an IRI SPARQL
+/// will parse inside `<…>`, and emitting it there fails the whole chunk.
+fn id_constraint(var: &str, ids: &[String]) -> Option<(String, String)> {
+    if ids.is_empty() {
+        return None;
+    }
+    let line = crate::perspectives::model_query::utils::values_or_str_filter(var, ids);
+    let emittable = |id: &String| crate::perspectives::model_query::utils::emittable_iri(id);
+    if ids.iter().all(emittable) {
+        Some((line, String::new()))
+    } else {
+        Some((String::new(), line))
+    }
 }
 
 /// The activity of each of `ids` in epoch milliseconds (see the module doc).
@@ -381,20 +391,20 @@ pub(crate) fn activity_of(
 ) -> HashMap<String, i64> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(200) {
-        let values = values_block(chunk);
-        if values.is_empty() {
+        let Some((values, filter)) = id_constraint("s", chunk) else {
             continue;
-        }
+        };
         // Only the links the model query's activity order counts (its default guard),
         // so the seed orders rows as `order: activity` does.
         let out_guard = crate::perspectives::model_query::default_guard_on_reifier("?r");
         let in_guard = crate::perspectives::model_query::default_guard_on_reifier("?r2");
+        // `filter` follows the UNION, where `?s` is already bound.
         let query = format!(
-            "SELECT ?s (MAX(?ts) AS ?a) WHERE {{ VALUES ?s {{ {values} }} \
+            "SELECT ?s (MAX(?ts) AS ?a) WHERE {{ {values} \
              {{ ?s ?p ?o . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s ?p ?o )>> . \
                 ?r <ad4m://ontology/timestamp> ?ts .{out_guard} }} UNION \
              {{ ?x ?q ?s . ?r2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?x ?q ?s )>> . \
-                ?r2 <ad4m://ontology/timestamp> ?ts .{in_guard} }} }} GROUP BY ?s"
+                ?r2 <ad4m://ontology/timestamp> ?ts .{in_guard} }} {filter} }} GROUP BY ?s"
         );
         let rows: Vec<Value> = match perspective
             .sparql_query(query)
@@ -423,15 +433,15 @@ fn containment_parents(
 ) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for chunk in ids.chunks(200) {
-        let values = values_block(chunk);
-        if values.is_empty() {
+        let Some((values, filter)) = id_constraint("c", chunk) else {
             continue;
-        }
+        };
         // A containment link counts only when verified, as in the default model reads.
         let guard = crate::perspectives::model_query::default_guard_on_reifier("?r");
+        // `filter` follows the triple that binds `?c`.
         let query = format!(
-            "SELECT DISTINCT ?p ?c WHERE {{ VALUES ?c {{ {values} }} ?p <{HAS_CHILD}> ?c . \
-             ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?p <{HAS_CHILD}> ?c )>> .{guard} }}"
+            "SELECT DISTINCT ?p ?c WHERE {{ {values} ?p <{HAS_CHILD}> ?c . \
+             ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?p <{HAS_CHILD}> ?c )>> .{guard} {filter} }}"
         );
         let rows: Vec<Value> = match perspective
             .sparql_query(query)
@@ -718,6 +728,26 @@ pub(crate) mod tests {
             ..Default::default()
         };
         (existing_map(rows), graph)
+    }
+
+    #[test]
+    fn a_legacy_node_id_is_a_string_filter_not_a_dropped_values_row() {
+        let legacy = "literal://string:xyz".to_string();
+        let iri = "https://example.test/a".to_string();
+        let (values, filter) = id_constraint("s", &[iri.clone(), legacy.clone()]).unwrap();
+        assert!(values.is_empty(), "{values}");
+        assert!(filter.starts_with("FILTER"), "{filter}");
+        assert!(filter.contains(&legacy), "{filter}");
+        assert!(filter.contains(&iri), "{filter}");
+        let (values, filter) = id_constraint("c", &[iri]).unwrap();
+        assert!(values.starts_with("VALUES"), "{values}");
+        assert!(filter.is_empty(), "{filter}");
+        let (values, filter) = id_constraint("s", &[legacy]).unwrap();
+        assert!(
+            values.is_empty() && filter.starts_with("FILTER"),
+            "{filter}"
+        );
+        assert!(id_constraint("s", &[]).is_none());
     }
 
     fn must_seed(existing: &ExistingInstances, graph: &SeedGraph, budget: usize) -> Seed {
