@@ -6,6 +6,7 @@ use super::*;
 use crate::perspectives::model_query::page_before_resolve_tests::{file_type, FileLanguage};
 use crate::perspectives::model_query::shape::parse_shape_from_json;
 use crate::perspectives::model_query::test_helpers::StaticShapeResolver;
+use crate::perspectives::model_query::OrderDirection;
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
 
@@ -769,4 +770,53 @@ async fn union_orders_by_updated_at_from_the_hydrated_rows() {
         "t1's edit at 50 makes it the most recently updated"
     );
     assert_eq!(result.total_count, Some(3));
+}
+
+/// Last-activity order has no union sort key, so it must be refused rather
+/// than paged by id. A scalar `activity` on every class is that property.
+#[test]
+fn a_union_refuses_metadata_activity_unless_every_class_declares_it() {
+    use crate::perspectives::model_query::test_helpers::{prop, shape};
+    let topic = shape("Topic", vec![prop("title", "pt://title")]);
+    let note = shape("Note", vec![prop("body", "pt://body")]);
+    let activity = vec![("activity".to_string(), OrderDirection::DESC)];
+    let err = super::refuse_union_activity(&query_order(&activity), &[&topic, &note]).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("classNames"), "{message}");
+    assert!(message.contains("last activity"), "{message}");
+
+    let topic_a = shape("Topic", vec![prop("activity", "pt://activity")]);
+    let note_a = shape("Note", vec![prop("activity", "nt://activity")]);
+    assert!(super::refuse_union_activity(&query_order(&activity), &[&topic_a, &note_a]).is_ok());
+    // One class still reads the key as last activity, so the union cannot.
+    assert!(super::refuse_union_activity(&query_order(&activity), &[&topic_a, &note]).is_err());
+
+    let meta = vec![("@activity".to_string(), OrderDirection::DESC)];
+    let err = super::refuse_union_activity(&query_order(&meta), &[&topic_a, &note_a]).unwrap_err();
+    assert!(err.to_string().contains("@activity"), "{err}");
+}
+
+fn query_order(order: &[(String, OrderDirection)]) -> ModelQueryInput {
+    ModelQueryInput {
+        order: Some(order.to_vec()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn union_activity_order_is_refused() {
+    let (store, resolver) = task_and_note();
+    task(&store, "app://t1", Some(1), "open", "10");
+    note(&store, "app://n1", Some(2), "90");
+    let err = execute_union_query(
+        &store,
+        &classes(&["Task", "Note"]),
+        &query(serde_json::json!({ "order": { "activity": "DESC" }, "limit": 1 })),
+        &resolver,
+    )
+    .await
+    .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("classNames"), "{message}");
+    assert!(message.contains("last activity"), "{message}");
 }

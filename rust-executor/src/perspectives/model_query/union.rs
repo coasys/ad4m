@@ -56,7 +56,10 @@
 
 use super::filtering::{compare_values, extract_sort_value};
 use super::projection::resolve_projections;
-use super::query::{execute_model_query_inner, select_ids, walk_order, with_walk};
+use super::query::{
+    execute_model_query_inner, is_activity_key, select_ids, walk_order, with_walk,
+    ACTIVITY_META_ORDER_KEY, ACTIVITY_ORDER_KEY,
+};
 use super::relations::{choose, SUBJECT_CLASSES_KEY, SUBJECT_CLASS_KEY};
 use super::types::{
     ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, ProjectionInput, Scope,
@@ -363,6 +366,29 @@ pub(crate) fn refuse_union_reads(query: &ModelQueryInput) -> Result<(), Error> {
     Ok(())
 }
 
+/// Last-activity order is answered in the store for one class. The union's
+/// id phase has no activity key, so it would sort the nulls by id and page
+/// that. Reject it. A scalar property named `activity` on every class is that
+/// property, not last activity; `@activity` is always last activity.
+fn refuse_union_activity(query: &ModelQueryInput, shapes: &[&ModelShape]) -> Result<(), Error> {
+    let Some(order) = &query.order else {
+        return Ok(());
+    };
+    for (key, _) in order {
+        let metadata = key == ACTIVITY_META_ORDER_KEY
+            || (key == ACTIVITY_ORDER_KEY
+                && shapes.iter().any(|shape| is_activity_key(shape, key)));
+        if metadata {
+            return Err(anyhow!(
+                "classNames / abstract class: order key '{key}' sorts by last activity, \
+                 which is not supported over several classes. Order by a property, a \
+                 timestamp or a `$` projection count, or query one class at a time."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Execute one model query over several classes.
 ///
 /// `classes` are bare class names, each resolved through `resolver`; a missing
@@ -412,6 +438,18 @@ pub async fn execute_union_query_with_views(
         if !requested.contains(c) {
             requested.push(c.clone());
         }
+    }
+    if query.order.as_ref().is_some_and(|order| {
+        order
+            .iter()
+            .any(|(key, _)| key == ACTIVITY_ORDER_KEY || key == ACTIVITY_META_ORDER_KEY)
+    }) {
+        let mut shapes = Vec::with_capacity(requested.len());
+        for class in &requested {
+            shapes.push(shape_of(class)?);
+        }
+        let refs: Vec<&ModelShape> = shapes.iter().map(|shape| shape.as_ref()).collect();
+        refuse_union_activity(query, &refs)?;
     }
 
     let order = effective_order(query);
