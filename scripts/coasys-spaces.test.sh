@@ -280,6 +280,22 @@ test_devtools_step_never_fails_and_builds_once() {
         AD4M_DEVTOOLS_REF=$ref bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed when the fetch failed: $out"
     grep -qF "did not build; the suite runs without a trace" <<<"$out" || fail "the failure is not logged: $out"
     [ ! -e "$marker" ] || fail "an inject is named after a failed build"
+    # The fetch works and the build fails after it wrote the inject: no .built, no partial build
+    # (bash ignores `set -e` in a subshell on the left of `||`).
+    local repo="$TMP/devtools.git" sha bin="$COASYS_SPACES_WORK/pnpm/node_modules/.bin"
+    git init -q "$repo"
+    git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
+    sha="$(git -C "$repo" rev-parse HEAD)"
+    mkdir -p "$COASYS_SPACES_WORK/we" "$bin"
+    echo '{"name":"we","packageManager":"pnpm@1.0.0"}' >"$COASYS_SPACES_WORK/we/package.json"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n--version) echo 1.0.0 ;;\nbuild) mkdir -p packages/extension/dist && : >packages/extension/dist/page-inject.js && exit 1 ;;\nesac\n' >"$bin/pnpm"
+    chmod +x "$bin/pnpm"
+    out="$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$repo.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/coasys/ad4m-devtools.git \
+        AD4M_DEVTOOLS_REF="$sha" bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed when the build failed: $out"
+    grep -qF "did not build; the suite runs without a trace" <<<"$out" || fail "a failed build is not logged: $out"
+    [ ! -e "$marker" ] || fail "an inject is named after a failed build: $out"
+    [ ! -e "$COASYS_SPACES_WORK/ad4m-devtools" ] || fail "a failed build left its checkout: $(ls -A "$COASYS_SPACES_WORK/ad4m-devtools")"
+    rm -rf "$COASYS_SPACES_WORK/we" "$COASYS_SPACES_WORK/pnpm"
     # Built for this commit: no fetch, no build.
     mkdir -p "$COASYS_SPACES_WORK/ad4m-devtools/packages/extension/dist"
     : >"$COASYS_SPACES_WORK/ad4m-devtools/packages/extension/dist/page-inject.js"
@@ -322,7 +338,13 @@ test_rpc_report_and_perf() {
     [ "$(tail -1 <<<"$out")" = "rpc: no trace" ] || fail "no 'no trace' without recorded calls: $out"
     bash "$SCRIPT" perf >/dev/null 2>&1 || fail "perf failed without a trace"
     [ ! -e "$TMP/perf-calls" ] || fail "recorded without a trace: $(cat "$TMP/perf-calls")"
-    echo '[]' >"$art/rpc/dev-1.json"
+    # Recorded calls with no reporter to read them: deleted all the same.
+    mkdir -p "$art/rpc" && echo '[]' >"$art/rpc/dev-1.json"
+    mv "$work/ad4m-devtools/scripts" "$work/ad4m-devtools/scripts.off"
+    out="$(bash "$SCRIPT" rpc-report coasys-spaces 2>&1)" || fail "rpc-report failed with no reporter: $out"
+    [ ! -e "$art/rpc" ] || fail "the recorded calls stayed with no reporter"
+    mv "$work/ad4m-devtools/scripts.off" "$work/ad4m-devtools/scripts"
+    mkdir -p "$art/rpc" && echo '[]' >"$art/rpc/dev-1.json"
     cat >"$work/ad4m-devtools/scripts/rpc-report.mjs" <<'EOF'
 import { writeFileSync, mkdirSync } from 'node:fs';
 const a = process.argv.slice(2);
@@ -340,6 +362,8 @@ writeFileSync(`${out}/rpc-metrics.json`, JSON.stringify({ metrics: [...rec(`${la
 EOF
     out="$(bash "$SCRIPT" rpc-report coasys-spaces 2>&1)" || fail "rpc-report failed: $out"
     [ "$(tail -1 <<<"$out")" = "rpc: 345 calls, peak 106 in flight, p95 2213 ms" ] || fail "totals line: $out"
+    # Every request and answer in full: never uploaded with the artifacts.
+    [ ! -e "$art/rpc" ] || fail "the recorded calls stayed after the report: $(ls -A "$art/rpc")"
     [ "$(cat "$art/rpc-report/args.txt")" = "$art/rpc/dev-1.json --out $art/rpc-report --label coasys-spaces --sourcemaps $work/we/apps/we-web/dist" ] ||
         fail "report called as: $(cat "$art/rpc-report/args.txt")"
     [ "$(bash "$SCRIPT" rpc-summary)" = "rpc: 345 calls, peak 106 in flight, p95 2213 ms" ] || fail "rpc-summary"

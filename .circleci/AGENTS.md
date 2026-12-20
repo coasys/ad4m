@@ -298,13 +298,18 @@ trace. With the build, the suite step sets `AD4M_DEVTOOLS_INJECT` and WE writes
 WE's `apps/we-web/vite.config.ts` must read to build source maps, so that callers show as
 source file and line. The `rpc-report` step runs the DevTools' `rpc-report.mjs` over those files:
 `rpc-report/rpc-report.md` and `rpc-metrics.json` in the artifacts, and a last log line `rpc: N
-calls, peak P in flight, p95 T ms` (`rpc: no trace` with no trace). The numbers go to the
+calls, peak P in flight, p95 T ms` (`rpc: no trace` with no trace). Then it deletes `rpc/`: the
+recorded calls hold every request and answer in full, and the artifacts are uploaded. A failed
+DevTools build leaves no `.built` marker and no partial build. The numbers go to the
 performance history as the `rpc.*` metrics of the job (`rpc.calls`, `rpc.peak_in_flight`,
 `rpc.p95_ms`, `rpc.max_ms`, `rpc.wall_ms`, `rpc.errors`, `rpc.repeated_calls`,
 `rpc.method.<method>.calls`): `coasys-spaces` has a `perf` step for them, `feed-scale`'s `perf`
 step records them with its own. Their limits are in `scripts/perf/thresholds.json`: the counts
-limit at 2 times the median (and 50 calls), the times at 3 times (and 5 s, 60 s for the
-model-bound `coasys-spaces`), as they depend on the host.
+limit at 2 times the median (and 50 calls); the peak in flight at 3 times (and 60 calls), as
+calls pile up on a loaded host; errors at a ceiling of 5, as a clean run has none; the times at
+3 times (and 5 s, 60 s for the model-bound `coasys-spaces`), as they depend on the host, and
+`feed-scale`'s slowest single call (`rpc.max_ms`) at 5 times (and 30 s). `rpc.wall_ms` is the
+longest span of one tab, from its first call to its last.
 
 `feed-scale` measures WE's Feed in a space with a million messages
 (`pnpm --filter @we/app-web test:feed-scale`, WE `apps/we-web/e2e/feed-scale/`).
