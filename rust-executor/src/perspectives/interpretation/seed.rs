@@ -62,6 +62,21 @@ seed showed it. Do not create an item that is already in the graph.
 
 When all items are written, stop. Do not write a summary.";
 
+/// Appended to [`HARNESS_GUIDE`] when even the empty seed exceeds the budget.
+pub(crate) const NO_SEED_GUIDE: &str = "\
+This pass has no seed: the window has no room for one. The user message has \
+no seed object. Find every row with the tools before you create one.";
+
+/// The system message of a harness pass. `has_seed` is false when the empty
+/// seed does not fit, so the guide must not tell the model the message has one.
+pub(crate) fn harness_system_prompt(has_seed: bool) -> String {
+    if has_seed {
+        HARNESS_GUIDE.to_string()
+    } else {
+        format!("{HARNESS_GUIDE}\n\n{NO_SEED_GUIDE}")
+    }
+}
+
 /// The most scope rows the seed shows in full.
 pub(crate) const FOCUS_ROWS: usize = 8;
 
@@ -129,19 +144,25 @@ pub(crate) fn seed_note(shown: usize, total: usize, unshown_checked: bool, scope
 }
 
 /// Pick and render the seed from `graph` within `budget_tokens`. Pure: the
-/// reads are in [`read_seed_graph`].
+/// reads are in [`read_seed_graph`]. `None` when even the empty seed (the note,
+/// an empty outline, and an empty focus) exceeds the budget: the caller omits it.
 pub(crate) fn build_seed(
     existing: &ExistingInstances,
     graph: &SeedGraph,
     budget_tokens: usize,
-) -> Seed {
+) -> Option<Seed> {
     let scope: Vec<&String> = graph.scope.iter().collect();
+    // The empty seed is what a pass with no scope rows still inserts. When it
+    // does not fit, inserting it would exceed the window the budget reserved.
+    if render(existing, graph, &[], 0).tokens > budget_tokens {
+        return None;
+    }
     // Focus entries go first, one at a time: there are at most `FOCUS_ROWS`.
     let mut focus = scope.len().min(FOCUS_ROWS);
     loop {
         let seed = render(existing, graph, &scope, focus);
-        if seed.tokens <= budget_tokens || scope.is_empty() {
-            return seed;
+        if seed.tokens <= budget_tokens {
+            return Some(seed);
         }
         if focus == 0 {
             break;
@@ -151,7 +172,7 @@ pub(crate) fn build_seed(
     // Then the oldest scope rows: the longest newest-first prefix that fits. A seed only
     // grows with its rows, so a binary search finds it in O(log n) renders instead of
     // one render per dropped row. `fits` is the longest prefix known to fit (the empty
-    // one is always returned), `over` the shortest known not to.
+    // one fits, checked above), `over` the shortest known not to.
     let (mut fits, mut over) = (0, scope.len());
     while over - fits > 1 {
         let mid = fits + (over - fits) / 2;
@@ -161,7 +182,7 @@ pub(crate) fn build_seed(
             over = mid;
         }
     }
-    render(existing, graph, &scope[..fits], 0)
+    Some(render(existing, graph, &scope[..fits], 0))
 }
 
 /// The title and class of a row, from `existing` or the ancestors read apart.
@@ -701,10 +722,14 @@ pub(crate) mod tests {
         (existing_map(rows), graph)
     }
 
+    fn must_seed(existing: &ExistingInstances, graph: &SeedGraph, budget: usize) -> Seed {
+        build_seed(existing, graph, budget).expect("the seed fits")
+    }
+
     #[test]
     fn a_seed_that_fits_shows_every_scope_row_and_the_newest_in_full() {
         let (existing, graph) = flat(12);
-        let seed = build_seed(&existing, &graph, usize::MAX);
+        let seed = must_seed(&existing, &graph, usize::MAX);
         assert_eq!(seed.rows_shown, 12);
         assert_eq!(seed.focus, FOCUS_ROWS);
         let focus: Vec<&str> = seed.json["focus"]
@@ -730,7 +755,7 @@ pub(crate) mod tests {
     #[test]
     fn the_note_says_whether_unshown_rows_are_checked() {
         let (existing, mut graph) = flat(1);
-        let note = |g: &SeedGraph| build_seed(&existing, g, usize::MAX).json["note"].clone();
+        let note = |g: &SeedGraph| must_seed(&existing, g, usize::MAX).json["note"].clone();
         assert!(note(&graph).as_str().unwrap().contains("are not checked"));
         graph.unshown_checked = true;
         let checked = note(&graph).as_str().unwrap().to_string();
@@ -750,7 +775,7 @@ pub(crate) mod tests {
     #[test]
     fn a_seed_over_budget_drops_focus_rows_then_the_oldest_scope_rows() {
         let (existing, graph) = flat(40);
-        let all = build_seed(&existing, &graph, usize::MAX);
+        let all = must_seed(&existing, &graph, usize::MAX);
         let no_focus = render(
             &existing,
             &graph,
@@ -760,19 +785,34 @@ pub(crate) mod tests {
         assert!(no_focus.tokens < all.tokens);
 
         // Room for the outline, not for the focus rows.
-        let seed = build_seed(&existing, &graph, no_focus.tokens);
+        let seed = must_seed(&existing, &graph, no_focus.tokens);
         assert!(seed.tokens <= no_focus.tokens);
         assert_eq!(seed.focus, 0, "focus rows go first");
         assert_eq!(seed.rows_shown, 40, "then no scope line has to go");
 
         // Room for about half of the outline.
         let budget = no_focus.tokens / 2;
-        let seed = build_seed(&existing, &graph, budget);
+        let seed = must_seed(&existing, &graph, budget);
         assert!(seed.tokens <= budget, "{} > {budget}", seed.tokens);
         assert!(seed.rows_shown < 40 && seed.rows_shown > 0);
         let outline = seed.json["outline"].as_str().unwrap();
         assert!(outline.contains("(s://0)"), "the newest row stays");
         assert!(!outline.contains("(s://39)"), "the oldest row goes");
+    }
+
+    #[test]
+    fn an_empty_seed_over_budget_is_omitted() {
+        let (existing, graph) = flat(3);
+        let empty = render(&existing, &graph, &[], 0);
+        assert!(empty.tokens > 0, "the note and the empty keys cost tokens");
+        assert!(build_seed(&existing, &graph, empty.tokens - 1).is_none());
+        let seed = must_seed(&existing, &graph, empty.tokens);
+        assert!(seed.tokens <= empty.tokens);
+        assert_eq!(
+            harness_system_prompt(false),
+            format!("{HARNESS_GUIDE}\n\n{NO_SEED_GUIDE}")
+        );
+        assert_eq!(harness_system_prompt(true), HARNESS_GUIDE);
     }
 
     /// The search keeps what dropping one oldest row at a time kept: for every budget,
@@ -788,11 +828,12 @@ pub(crate) mod tests {
             while linear > 0 && render(&existing, &graph, &scope[..linear], 0).tokens > budget {
                 linear -= 1;
             }
-            assert_eq!(
-                seed,
-                render(&existing, &graph, &scope[..linear], 0),
-                "budget {budget}"
-            );
+            let linear_seed = render(&existing, &graph, &scope[..linear], 0);
+            if linear_seed.tokens <= budget {
+                assert_eq!(seed, Some(linear_seed), "budget {budget}");
+            } else {
+                assert!(seed.is_none(), "budget {budget}: {seed:?}");
+            }
         }
     }
 
@@ -809,7 +850,7 @@ pub(crate) mod tests {
                 title: "Budget".to_string(),
             },
         );
-        let seed = build_seed(&existing, &graph, usize::MAX);
+        let seed = must_seed(&existing, &graph, usize::MAX);
         let outline = seed.json["outline"].as_str().unwrap();
         assert_eq!(
             outline,
@@ -829,7 +870,7 @@ pub(crate) mod tests {
         })
         .to_string();
         let (existing, graph) = flat(1);
-        let seed = build_seed(&existing, &graph, usize::MAX);
+        let seed = must_seed(&existing, &graph, usize::MAX);
         let out: Value = serde_json::from_str(&with_seed(&prompt, &seed)).unwrap();
         assert!(out["classes"][0].get("existing").is_none());
         assert!(out.get("existing_shown").is_none());
@@ -911,7 +952,7 @@ pub(crate) mod tests {
         let graph = read_seed_graph(&p, &shapes, &existing, &links, "other://", None).await;
         assert_eq!(graph.scope, vec!["other://n1"]);
         assert_eq!(graph.parents["other://n1"], vec!["run://a"]);
-        let seed = build_seed(&existing, &graph, usize::MAX);
+        let seed = must_seed(&existing, &graph, usize::MAX);
         assert_eq!(
             seed.json["outline"].as_str().unwrap(),
             "- [Topic] Topic A (run://a)\n  - [Note] A note (other://n1)"
@@ -982,7 +1023,7 @@ pub(crate) mod tests {
         let graph = read_seed_graph(&p, &shapes, &existing, &links, "run://", None).await;
         assert_eq!(graph.scope, vec!["run://n", "run://t"]);
         assert!(graph.parents.is_empty());
-        let seed = build_seed(&existing, &graph, usize::MAX);
+        let seed = must_seed(&existing, &graph, usize::MAX);
         assert_eq!(
             seed.json["outline"].as_str().unwrap(),
             "- [Note] A note (run://n)\n- [Topic] A topic (run://t)"

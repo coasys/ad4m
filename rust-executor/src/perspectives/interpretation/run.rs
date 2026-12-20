@@ -1,6 +1,8 @@
 use super::dedup::semantic_embedding_model;
 use super::existing_budget::{existing_for_prompt, Compact};
-use super::seed::{build_seed, log_seed, read_seed_graph, seed_budget, with_seed, HARNESS_GUIDE};
+use super::seed::{
+    build_seed, harness_system_prompt, log_seed, read_seed_graph, seed_budget, with_seed,
+};
 use super::walk_tools::WalkToolsProvider;
 use super::{
     apply_with_overlay, build_interpretation_input_showing, build_speaker_name_map, class_label,
@@ -1589,8 +1591,20 @@ pub(crate) async fn run_harness_pass(
     seed_graph.unshown_checked = dedup_on_drain;
     let (seed_budget_tokens, window) = seed_budget(&task, &without_seed).await;
     let seed = build_seed(&existing_ctx, &seed_graph, seed_budget_tokens);
-    log_seed(&seed, seed_budget_tokens, window);
-    let prompt = with_seed(&without_seed, &seed);
+    let has_seed = seed.is_some();
+    let prompt = match seed {
+        Some(seed) => {
+            log_seed(&seed, seed_budget_tokens, window);
+            with_seed(&without_seed, &seed)
+        }
+        None => {
+            log::info!(
+                "🧠 interpretation seed: the empty seed exceeds the budget ({seed_budget_tokens}); \
+                 this pass has no seed"
+            );
+            without_seed
+        }
+    };
 
     // Build per-class propose shapes from the perspective's SHACL classes,
     // filtered to the class-name set the caller passed as `shapes`. Any
@@ -1705,7 +1719,7 @@ pub(crate) async fn run_harness_pass(
     // OpenAiCompatBridge prepends the tools-system-prompt automatically
     // when tools are advertised.
     let initial_messages = vec![
-        serde_json::json!({ "role": "system", "content": HARNESS_GUIDE }),
+        serde_json::json!({ "role": "system", "content": harness_system_prompt(has_seed) }),
         serde_json::json!({ "role": "user", "content": prompt }),
     ];
 
