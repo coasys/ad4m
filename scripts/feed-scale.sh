@@ -30,8 +30,8 @@
 #                                     With the DevTools built, each tab's AD4M RPC calls go to
 #                                     <artifacts>/rpc/ (AD4M_DEVTOOLS_INJECT)
 #   scripts/feed-scale.sh rpc-report  the call report over those files: <artifacts>/rpc-report/
-#                                     (rpc-report.md, rpc-metrics.json); coasys-
-#                                     spaces.sh's step, labelled feed-scale. No trace: "rpc: no trace"
+#                                     (rpc-report.md, rpc-metrics.json), then deletes <artifacts>/rpc/;
+#                                     coasys-spaces.sh's step, labelled feed-scale. No trace: "rpc: no trace"
 #   scripts/feed-scale.sh cleanup     kill what a stopped run left (the executor, a process with
 #                                     its data under <work>/tmp; both paths matched as literal
 #                                     text) and empty the data dir
