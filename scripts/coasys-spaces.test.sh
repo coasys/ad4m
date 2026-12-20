@@ -34,6 +34,8 @@ setup() {
     export EXECUTOR_PUBLISH_DIR="$TMP/publish"
     export COASYS_SPACES_NO_BUILD=1
     unset COASYS_SPACES_FORCE WE_REF
+    # The CI job that runs these tests has its own build number; a run by hand has none.
+    unset CIRCLE_BUILD_NUM PERF_RUN_ID PERF_ARTIFACTS_DIR
     mkdir -p "$EXECUTOR_PUBLISH_DIR"
 }
 
