@@ -893,6 +893,12 @@ check "a quiet check with a stale marker and no instance exits zero" bash -c "! 
 check "and makes no deploy-link-server call" bash -c "! grep -q deploy-link-server '$T/calls'"
 check "and clears the stale marker" \
   [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
+mark_pending 0000000000000000000000000000000000000000
+unset AD4M_LINK_SERVER_INSTANCE
+run
+export AD4M_LINK_SERVER_INSTANCE=dev
+check "a quiet check clears a marker for another commit (after a rollback)" \
+  [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
 mark_pending "$link26"
 link26b=$(commit "no link instance, stale marker" "AD4M_UNLOCK_PASSPHRASE_FILE")
 unset AD4M_LINK_SERVER_INSTANCE

@@ -412,11 +412,11 @@ if [[ $sha == "$(field deployed_sha)" ]]; then
   set_status staging_sha "$sha"
   # Retry only a link-server deploy this script started and did not finish.
   # A historical mismatch is not a reason to move the link server on a quiet check.
-  # With no instance set, a marker left from an older setup is cleared unsynced.
-  if [[ $(field link_server_pending) == "$sha" ]]; then
-    if [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]]; then
-      sync_link_server "$sha" || exit 1
-    fi
+  # With no instance set, any marker left from an older setup is cleared unsynced.
+  if [[ -z ${AD4M_LINK_SERVER_INSTANCE:-} ]]; then
+    set_status link_server_pending null
+  elif [[ $(field link_server_pending) == "$sha" ]]; then
+    sync_link_server "$sha" || exit 1
     set_status link_server_pending null
   fi
   exit 0
