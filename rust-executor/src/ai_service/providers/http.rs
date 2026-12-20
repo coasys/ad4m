@@ -407,7 +407,6 @@ mod tests {
 
     #[test]
     fn an_upstream_log_line_names_the_status_and_the_body_length() {
-        use anyhow::Context;
         let secret = "transcript-echoed-by-the-server";
         let body = format!("{secret}{}", "x".repeat(100));
         let error = anyhow::anyhow!(UpstreamStatus {
