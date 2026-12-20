@@ -1678,8 +1678,16 @@ pub(crate) async fn run_harness_pass(
         .filter(|c| requested_class_names.contains_key(&c.name))
         .map(|c| c.name.clone())
         .collect();
+    let mut union_classes = Vec::new();
+    for name in &offered_classes {
+        if perspective.is_abstract_class(name).map_err(|e| {
+            anyhow::anyhow!("run_interpretation_harness: abstract class check for {name}: {e:#}")
+        })? {
+            union_classes.push(name.clone());
+        }
+    }
     let ad4m_filtered: Arc<dyn ToolProvider> =
-        Arc::new(WalkToolsProvider::new(ad4m_bound, offered_classes));
+        Arc::new(WalkToolsProvider::new(ad4m_bound, offered_classes).union_classes(union_classes));
 
     // Wrap in ProposeWritesProvider so the LLM also sees the two synthetic
     // per-class writers whose side-effect is "queue an InterpretationOp",

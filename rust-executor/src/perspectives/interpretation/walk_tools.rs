@@ -9,8 +9,9 @@
 //! - `get_children` follows containment and declared relations (`via: all`),
 //!   bound like `perspective_id`.
 //! - Lists return [`DEFAULT_LIMIT`] rows (at most [`MAX_LIMIT`]), as outline
-//!   rows, newest activity first. `fields: full` returns at most
-//!   [`MAX_FULL_ROWS`] rows.
+//!   rows, newest activity first. An abstract class, read as a union, is
+//!   ordered by `createdAt`: the union refuses `@activity`. `fields: full`
+//!   returns at most [`MAX_FULL_ROWS`] rows.
 //! - Each list result ends with a line "N of M shown".
 //!
 //! The MCP defaults do not change: an MCP client gets the tools as they are.
@@ -32,11 +33,16 @@ pub(crate) const MAX_LIMIT: usize = 50;
 /// The most full rows `instance_query` returns (`fields: full`).
 pub(crate) const MAX_FULL_ROWS: usize = 5;
 
+/// Default `order` for a class read as a union. `@activity` is refused there.
+const UNION_DEFAULT_ORDER: &str = "createdAt";
+
 /// The AD4M tools of a pass: [`WALK_TOOLS`] only, with the pass's defaults.
 pub(crate) struct WalkToolsProvider {
     inner: Arc<dyn ToolProvider>,
     /// The classes the pass offers, by the name the tools take.
     classes: BTreeSet<String>,
+    /// Offered classes whose reads are unions (abstract classes).
+    union_classes: BTreeSet<String>,
 }
 
 impl WalkToolsProvider {
@@ -47,7 +53,16 @@ impl WalkToolsProvider {
         Self {
             inner,
             classes: classes.into_iter().collect(),
+            union_classes: BTreeSet::new(),
         }
+    }
+
+    /// `names` are offered classes read as a union. Their default order is
+    /// [`UNION_DEFAULT_ORDER`]; an explicit order is left unchanged, so a
+    /// union still refuses `@activity`.
+    pub(crate) fn union_classes(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.union_classes = names.into_iter().collect();
+        self
     }
 
     /// The schema the model sees: `class_name` as an enum of the offered
@@ -78,7 +93,8 @@ impl WalkToolsProvider {
                      or a row attached to it), even when the class has a property named \
                      activity. `activity`: that property, ascending, when the class declares \
                      it; otherwise the same newest-activity order. `createdAt`: the newest \
-                     first. A property name: ascending."
+                     first. An abstract class defaults to `createdAt`: `@activity` is not \
+                     supported over the classes it reads. A property name: ascending."
                 );
             }
             if let Some(fields) = props.get_mut("fields") {
@@ -129,10 +145,13 @@ impl WalkToolsProvider {
                     .and_then(Value::as_str)
                     .is_none_or(|o| o.trim().is_empty());
                 if order_missing {
-                    map.insert(
-                        "order".into(),
-                        json!(crate::perspectives::model_query::ACTIVITY_META_ORDER_KEY),
-                    );
+                    let class = map.get("class_name").and_then(Value::as_str).unwrap_or("");
+                    let order = if self.union_classes.contains(class) {
+                        UNION_DEFAULT_ORDER
+                    } else {
+                        crate::perspectives::model_query::ACTIVITY_META_ORDER_KEY
+                    };
+                    map.insert("order".into(), json!(order));
                 }
             }
             "get_children" => {
@@ -335,6 +354,32 @@ mod tests {
         assert_eq!(calls[2].1["limit"], json!(MAX_FULL_ROWS));
         assert_eq!(calls[3].1["via"], json!("all"), "via is always all");
         assert_eq!(calls[3].1["limit"], json!(DEFAULT_LIMIT));
+    }
+
+    /// An abstract class is read as a union, which refuses `@activity`. The
+    /// default order is one the union supports. An explicit `@activity` is
+    /// left as sent, and a concrete class still defaults to `@activity`.
+    #[tokio::test]
+    async fn an_abstract_class_defaults_to_an_order_the_union_supports() {
+        let inner = mock();
+        let p = WalkToolsProvider::new(inner.clone(), ["Topic".to_string(), "Text".to_string()])
+            .union_classes(["Text".to_string()]);
+        p.call("instance_query", json!({"class_name": "Text"}))
+            .await
+            .unwrap();
+        p.call("instance_query", json!({"class_name": "Topic"}))
+            .await
+            .unwrap();
+        p.call(
+            "instance_query",
+            json!({"class_name": "Text", "order": "@activity"}),
+        )
+        .await
+        .unwrap();
+        let calls = inner.recorded_calls();
+        assert_eq!(calls[0].1["order"], json!("createdAt"));
+        assert_eq!(calls[1].1["order"], json!("@activity"));
+        assert_eq!(calls[2].1["order"], json!("@activity"));
     }
 
     #[tokio::test]
