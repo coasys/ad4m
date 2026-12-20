@@ -138,6 +138,67 @@ async fn activity_pages_in_the_store_and_counts_all_rows() {
     );
 }
 
+/// A bare `author` filter is matched after hydration. Activity still forces
+/// the two-phase plan, whose store COUNT does not see that filter. The total
+/// is the filtered rows, not every row the store ordered.
+#[tokio::test]
+async fn activity_with_a_bare_author_filter_counts_the_matching_rows() {
+    let store = SparqlStore::new(None).unwrap();
+    let older = TestSigner::generate();
+    let newer = TestSigner::generate();
+    add(
+        &store,
+        &older,
+        "pt://topic/1",
+        "ad4m://type",
+        "pt://Topic",
+        1,
+    );
+    add(
+        &store,
+        &older,
+        "pt://topic/1",
+        "pt://title",
+        "literal:string:Topic%201",
+        1,
+    );
+    add(
+        &store,
+        &newer,
+        "pt://topic/2",
+        "ad4m://type",
+        "pt://Topic",
+        20,
+    );
+    add(
+        &store,
+        &newer,
+        "pt://topic/2",
+        "pt://title",
+        "literal:string:Topic%202",
+        20,
+    );
+    let q = ModelQueryInput {
+        order: Some(vec![("activity".to_string(), OrderDirection::DESC)]),
+        where_clause: Some(
+            serde_json::from_value(serde_json::json!({ "author": older.did })).unwrap(),
+        ),
+        limit: Some(1),
+        count: Some(true),
+        ..Default::default()
+    };
+    let result = execute_model_query_from_json(&store, "Topic", &q, TOPIC_SHAPE_JSON)
+        .await
+        .unwrap();
+    let page: Vec<&str> = result
+        .instances
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(page, vec!["pt://topic/1"]);
+    assert_eq!(result.total_count, Some(1));
+}
+
 /// A `where` the store cannot answer runs after hydration. The activity
 /// order still holds, and the window is applied after the filter.
 #[tokio::test]

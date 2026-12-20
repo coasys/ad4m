@@ -1053,6 +1053,17 @@ pub(super) async fn execute_model_query_inner(
         Some(instances.len())
     } else if let Some(total) = page_total {
         Some(total)
+    } else if sparql_pagination.is_some()
+        && !all_where_pushable(query_input, shape, Some(resolver))
+        && anchor_limit.is_none()
+        && walk.is_none()
+    {
+        // The id phase ordered in the store, but the filter ran after
+        // hydration, so the COUNT query — which does not see that filter —
+        // over-counts. `instances` is filtered and not yet windowed. A
+        // per-anchor slice has already dropped rows, so that path keeps the
+        // store count. A walk counted itself above.
+        Some(instances.len())
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {
             let result_json = store.query(stop, &count_sparql)?;
