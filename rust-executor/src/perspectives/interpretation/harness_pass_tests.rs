@@ -2,8 +2,8 @@
 //! the seed, and the single-shot fallback. No model server.
 
 use super::run::{
-    interpretation_tool_cap, run_harness_pass, DEFAULT_INTERPRETATION_TOOL_CALLS,
-    RUN_MODE_FALLBACK, RUN_MODE_HARNESS,
+    interpretation_tool_cap, processor_tool_cap, run_harness_pass,
+    DEFAULT_INTERPRETATION_TOOL_CALLS, RUN_MODE_FALLBACK, RUN_MODE_HARNESS,
 };
 use super::seed::tests::{FLAT_NOTE_SDNA, NOTE_SDNA, TOPIC_SDNA};
 use super::seed::HARNESS_GUIDE;
@@ -422,6 +422,25 @@ fn an_absent_cap_starts_the_harness_and_zero_starts_single_shot() {
     );
     assert_eq!(interpretation_tool_cap(Some(0)), None);
     assert_eq!(interpretation_tool_cap(Some(7)), Some(7));
+}
+
+// A successful harness drain dedups by normalized title only. A processor
+// that configured semantic dedup and left `maxToolCalls` unset stays on
+// single-shot, which applies the strategy, until the harness supports it.
+// An ordinary processor still takes the harness. An explicit cap still wins.
+#[test]
+fn a_semantic_dedup_processor_without_a_cap_stays_on_single_shot() {
+    let semantic = DedupStrategy::Semantic {
+        model: "embed".into(),
+        threshold: 0.85,
+    };
+    assert_eq!(processor_tool_cap(None, &semantic), None);
+    assert_eq!(
+        processor_tool_cap(None, &DedupStrategy::NormalizedString),
+        Some(DEFAULT_INTERPRETATION_TOOL_CALLS)
+    );
+    assert_eq!(processor_tool_cap(Some(7), &semantic), Some(7));
+    assert_eq!(processor_tool_cap(Some(0), &semantic), None);
 }
 
 // A pass never rewrites a row of another source (#1804): an update of a row

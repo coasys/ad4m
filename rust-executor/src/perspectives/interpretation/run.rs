@@ -752,6 +752,19 @@ pub fn interpretation_tool_cap(max_tool_calls: Option<u32>) -> Option<u32> {
     }
 }
 
+/// The auto-processor's path. Same as [`interpretation_tool_cap`], except a
+/// processor that configured semantic dedup and left `maxToolCalls` unset
+/// stays on single-shot. A successful harness drain dedups by normalized
+/// title only and does not apply that strategy; single-shot does, through
+/// [`resolve_already_present_with_strategy`], until the harness supports it.
+/// An explicit cap still selects the harness.
+pub fn processor_tool_cap(max_tool_calls: Option<u32>, dedup: &DedupStrategy) -> Option<u32> {
+    if max_tool_calls.is_none() && matches!(dedup, DedupStrategy::Semantic { .. }) {
+        return None;
+    }
+    interpretation_tool_cap(max_tool_calls)
+}
+
 /// The run record's `mode` for a single-shot pass.
 pub const RUN_MODE_SINGLE_SHOT: &str = "single-shot";
 /// The run record's `mode` for a harness pass.

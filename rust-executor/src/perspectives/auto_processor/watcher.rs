@@ -1478,8 +1478,10 @@ pub async fn run_one_pass(
     // Fork (#1804): the harness pass by default — `maxToolCalls` absent means
     // the cap `DEFAULT_INTERPRETATION_TOOL_CALLS`, `n > 0` the cap `n` — and
     // the classic single-shot LLM+parse+plan pipeline when `maxToolCalls` is
-    // 0 (`interpretation_tool_cap`). A harness pass that ends without a
-    // usable answer falls back to single-shot itself. The two paths converge on the
+    // 0, or when semantic dedup is configured and the cap is unset
+    // (`processor_tool_cap`): a successful harness drain does not apply that
+    // strategy. A harness pass that ends without a usable answer falls back
+    // to single-shot itself. The two paths converge on the
     // same overlay-writing gate (`apply_with_overlay`), so downstream
     // provenance + processed signalling is identical.
     //
@@ -1501,7 +1503,10 @@ pub async fn run_one_pass(
     );
     #[cfg(not(test))]
     let stubbed: Option<Vec<String>> = None;
-    let tool_cap = crate::perspectives::interpretation::interpretation_tool_cap(cfg.max_tool_calls);
+    // Semantic dedup with no cap stays on single-shot until the harness
+    // drain applies the recorded strategy.
+    let tool_cap =
+        crate::perspectives::interpretation::processor_tool_cap(cfg.max_tool_calls, &dedup);
     let (bases, debug) = match (stubbed, tool_cap) {
         (Some(bases), _) => (bases, None),
         (None, Some(n)) => {
