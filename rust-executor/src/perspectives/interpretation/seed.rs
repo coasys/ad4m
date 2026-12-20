@@ -549,23 +549,35 @@ pub(crate) async fn read_seed_graph(
         .collect();
     let other_rows = name_rows(perspective, shapes, &outside).await;
 
-    let mut rows_total = 0usize;
+    // Distinct bases across the offered classes. A base that conforms to two
+    // of them is one row, which is how the outline counts it. Summing each
+    // class's totalCount would say "1 of 2" for that single base.
+    // `properties: []` keeps `id`. There is no limit, so every member is counted.
+    let mut bases: HashSet<String> = HashSet::new();
     for shape in shapes {
         let class = class_label(&shape.target_class, shapes);
         match perspective
-            .model_query(&class, r#"{"limit":0,"count":true}"#)
+            .model_query(&class, r#"{"properties":[],"deepQuery":false}"#)
             .await
         {
             Ok(raw) => {
-                rows_total += serde_json::from_str::<Value>(&raw)
-                    .ok()
-                    .and_then(|v| v["totalCount"].as_u64())
-                    .unwrap_or(0) as usize;
+                let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                    log::warn!("interpretation seed: count of {class} was not JSON");
+                    continue;
+                };
+                let Some(instances) = value["instances"].as_array() else {
+                    continue;
+                };
+                for instance in instances {
+                    if let Some(id) = instance["id"].as_str() {
+                        bases.insert(id.to_string());
+                    }
+                }
             }
             Err(e) => log::warn!("interpretation seed: count of {class} failed: {e:#}"),
         }
     }
-    let rows_total = rows_total.max(existing.len());
+    let rows_total = bases.len().max(existing.len());
 
     if predicates.is_empty() && parents.is_empty() {
         log::info!(
@@ -1168,5 +1180,39 @@ pub(crate) mod tests {
             "- [Note] A note (run://n)\n- [Topic] A topic (run://t)"
         );
         assert_eq!(seed.rows_total, 2);
+    }
+
+    // One base can conform to both offered classes. The note's total is bases,
+    // not the sum of the two class counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_base_in_two_offered_classes_counts_once() {
+        const ITEM_A: &str = r#"{
+  "target_class":"ns://ItemA",
+  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://item"}],
+  "properties":[
+    {"path":"ns://type","name":"type","has_value":"ns://item","min_count":1,"max_count":1},
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+  ]
+}"#;
+        const ITEM_B: &str = r#"{
+  "target_class":"ns://ItemB",
+  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://item"}],
+  "properties":[
+    {"path":"ns://type","name":"type","has_value":"ns://item","min_count":1,"max_count":1},
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+  ]
+}"#;
+        let (mut p, shapes, ctx) =
+            setup_perspective_no_llm(&[("ItemA", ITEM_A), ("ItemB", ITEM_B)]).await;
+        seed_instance(&mut p, &ctx, &shapes[0], "run://one", "Only").await;
+        let existing = existing_instance_context(&p, &shapes, None).await.unwrap();
+        let graph = read_seed_graph(&p, &shapes, &existing, "run://", None)
+            .await
+            .unwrap();
+        assert_eq!(existing.len(), 1, "the context is keyed by base");
+        assert_eq!(
+            graph.rows_total, 1,
+            "one base that matches both classes is one row"
+        );
     }
 }
