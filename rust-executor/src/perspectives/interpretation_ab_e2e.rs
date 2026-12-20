@@ -214,20 +214,25 @@ async fn add_model() {
         .expect("set_default_model");
 }
 
-/// The fixture graph: 40 old topics with 9 points each.
+/// The fixture graph: 40 old topics with 9 points each. The set is the exact
+/// seeded point ids (`proc://interp/point/{i}-{j}`). A new point is minted
+/// under the same prefix with a UUID, so a prefix check would skip it.
 async fn fixture() -> (
     crate::perspectives::perspective_instance::PerspectiveInstance,
     Vec<crate::perspectives::model_query::types::ModelShape>,
     crate::agent::AgentContext,
+    HashSet<String>,
 ) {
     let (mut p, shapes, ctx) =
         setup_perspective_no_llm(&[("Topic", TOPIC), ("Point", POINT), ("Decision", DECISION)])
             .await;
+    let mut seeded_points = HashSet::new();
     for (i, subject) in SUBJECTS.iter().enumerate() {
         let topic = format!("{PREFIX}topic/{i}");
         seed_instance(&mut p, &ctx, &shapes[0], &topic, subject).await;
         for j in 0..9 {
             let point = format!("{PREFIX}point/{i}-{j}");
+            seeded_points.insert(point.clone());
             let title = format!("{subject}: remark {j} from call {}", 1 + (i + j) % 6);
             seed_instance(&mut p, &ctx, &shapes[1], &point, &title).await;
             p.add_link(
@@ -244,7 +249,7 @@ async fn fixture() -> (
             .unwrap();
         }
     }
-    (p, shapes, ctx)
+    (p, shapes, ctx, seeded_points)
 }
 
 fn topic_of_mark(mark: Mark) -> Option<String> {
@@ -257,7 +262,7 @@ fn topic_of_mark(mark: Mark) -> Option<String> {
 
 /// One pass of one arm, measured and printed.
 async fn one_pass(arm: &str, run: usize) {
-    let (mut p, shapes, ctx) = fixture().await;
+    let (mut p, shapes, ctx, seeded_points) = fixture().await;
     let uuid = p.persisted.lock().await.uuid.clone();
     crate::perspectives::register_perspective(uuid.clone(), p.clone());
     let transcript: Vec<TranscriptTurn> = BATCH
@@ -345,7 +350,7 @@ async fn one_pass(arm: &str, run: usize) {
     for class in ["Point", "Decision"] {
         for inst in model_instances(&p, class, &["title"]).await {
             let id = inst["id"].as_str().unwrap_or_default().to_string();
-            if id.starts_with(&format!("{PREFIX}point/")) {
+            if seeded_points.contains(&id) {
                 continue;
             }
             rows += 1;
@@ -381,6 +386,21 @@ async fn one_pass(arm: &str, run: usize) {
         wrong.len(),
         new_topics.iter().map(|(_, t)| t).collect::<Vec<_>>(),
         wrong,
+    );
+}
+
+#[test]
+fn a_minted_point_uuid_is_not_one_of_the_seeded_ids() {
+    let mut seeded = HashSet::new();
+    for i in 0..SUBJECTS.len() {
+        for j in 0..9 {
+            seeded.insert(format!("{PREFIX}point/{i}-{j}"));
+        }
+    }
+    assert!(seeded.contains("proc://interp/point/0-0"));
+    assert!(
+        !seeded.contains("proc://interp/point/01932f3a-7b1c-7c2a-8f10-6c0e0a1b2c3d"),
+        "a new point under the same prefix must be scored"
     );
 }
 
