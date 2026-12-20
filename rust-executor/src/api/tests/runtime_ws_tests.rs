@@ -97,10 +97,6 @@ async fn operator_only_methods_refuse_an_app_holding_every_capability_and_users(
             json!({ "proof": "cHJvb2Y=" }),
         ),
         (
-            "runtime.grantNotification",
-            json!({ "id": "n1", "granted": true }),
-        ),
-        (
             "runtime.importData",
             json!({ "type": "db", "filePath": "/nonexistent/dump.json" }),
         ),

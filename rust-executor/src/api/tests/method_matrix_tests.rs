@@ -1526,7 +1526,6 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "identity.signHolderFact",
             "identity.unwrapRecordKey",
             "runtime.config",
-            "runtime.grantNotification",
             "runtime.importData",
             "runtime.logFilter",
             "runtime.logTail",

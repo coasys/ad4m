@@ -5018,8 +5018,6 @@ impl PerspectiveInstance {
                     },
                 };
 
-                let message = serde_json::to_string(&payload).unwrap();
-
                 // The trigger matches and the webhook secret are the owner's: only the
                 // notification owner's sessions receive it, not the perspective's co-owners.
                 let owner = Audience::Dids(vec![notification.owner_did.clone()]);
@@ -5029,23 +5027,10 @@ impl PerspectiveInstance {
                     &payload,
                 ));
 
-                if url::Url::parse(&notification.webhook_url).is_ok() {
-                    log::info!(
-                        "Notification webhook - posting to {:?}",
-                        notification.webhook_url
-                    );
-                    let client = reqwest::Client::new();
-                    let res = client
-                        .post(&notification.webhook_url)
-                        // The webhook is the credential's one receiver.
-                        .bearer_auth(notification.webhook_auth.expose())
-                        .header("Content-Type", "application/json")
-                        .body(message.clone())
-                        .send()
-                        .await;
-                    // Response body can be large / contain PII — debug only.
-                    log::debug!("🪝 notification webhook response: {:?}", res);
-                }
+                // The webhook gets ids only; its address is checked again here.
+                let owner_is_main = crate::agent::did_for_context(&AgentContext::main_agent())
+                    .is_ok_and(|main| main == notification.owner_did);
+                super::notification_webhook::post(&notification, &uuid, owner_is_main).await;
             }
         }
     }

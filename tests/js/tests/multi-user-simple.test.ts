@@ -2863,7 +2863,7 @@ describe("Multi-User Simple integration tests", () => {
                 webhookAuth: "user2-auth"
             };
 
-            // Install notifications - managed users get auto-granted
+            // Install notifications: each waits for its user's approval
             const notif1Id = await client1.runtime.requestInstallNotification(user1Notification);
             const notif2Id = await client2.runtime.requestInstallNotification(user2Notification);
 
@@ -2872,24 +2872,23 @@ describe("Multi-User Simple integration tests", () => {
                 return notifs.some(n => n.id === notif1Id);
             }, { timeoutMs: 5000, intervalMs: 100, label: "user1 notification installed" });
 
-            // User 1 retrieves notifications - should only see their own and it should be auto-granted
+            // User 1 retrieves notifications - should only see their own, not yet approved
             const user1Notifications = await client1.runtime.notifications();
             console.log(`User 1 sees ${user1Notifications.length} notification(s)`);
             expect(user1Notifications.length).to.equal(1);
             expect(user1Notifications[0].description).to.equal("User 1's notification");
             expect(user1Notifications[0].id).to.equal(notif1Id);
-            expect(user1Notifications[0].granted).to.be.true;
+            expect(user1Notifications[0].granted).to.be.false;
 
-            // User 2 retrieves notifications - should only see their own and it should be auto-granted
+            // User 2 retrieves notifications - should only see their own, not yet approved
             const user2Notifications = await client2.runtime.notifications();
             console.log(`User 2 sees ${user2Notifications.length} notification(s)`);
             expect(user2Notifications.length).to.equal(1);
             expect(user2Notifications[0].description).to.equal("User 2's notification");
             expect(user2Notifications[0].id).to.equal(notif2Id);
-            expect(user2Notifications[0].granted).to.be.true;
+            expect(user2Notifications[0].granted).to.be.false;
 
             console.log("✅ Notification isolation verified - each user sees only their own notifications");
-            console.log("✅ Managed user notifications are auto-granted");
         });
 
         it("should use correct agent DID for each user's notification queries", async () => {
@@ -2944,7 +2943,7 @@ describe("Multi-User Simple integration tests", () => {
                 webhookAuth: "user2-auth"
             };
 
-            // Install notifications - managed users get auto-granted
+            // Install notifications: each waits for its user's approval
             const notif1Id = await client1.runtime.requestInstallNotification(user1Notification);
             const notif2Id = await client2.runtime.requestInstallNotification(user2Notification);
 
@@ -2955,7 +2954,6 @@ describe("Multi-User Simple integration tests", () => {
             }, { timeoutMs: 5000, intervalMs: 100, label: "both user notifications installed" });
 
             // Verify that both notifications contain the $agentDid variable in their triggers
-            // and are auto-granted for managed users
             const user1Notifs = await client1.runtime.notifications();
             const user2Notifs = await client2.runtime.notifications();
 
@@ -3003,18 +3001,18 @@ describe("Multi-User Simple integration tests", () => {
                 webhookAuth: "secret-auth"
             };
 
-            // Install notification - managed users get auto-granted
+            // Install notification: it waits for the user's approval
             const notificationId = await client1.runtime.requestInstallNotification(notification);
             await pollUntil(async () => {
                 const notifs = await client1.runtime.notifications();
                 return notifs.some(n => n.id === notificationId);
             }, { timeoutMs: 5000, intervalMs: 100, label: "notification installed for user1" });
 
-            // User 1 can see their notification and it should be auto-granted
+            // User 1 can see their notification, not yet approved
             const user1Notifs = await client1.runtime.notifications();
             const user1Notif = user1Notifs.find(n => n.id === notificationId);
             expect(user1Notif).to.not.be.undefined;
-            expect(user1Notif!.granted).to.be.true;
+            expect(user1Notif!.granted).to.be.false;
 
             // User 2 cannot see User 1's notification
             const user2Notifs = await client2.runtime.notifications();
@@ -3023,18 +3021,17 @@ describe("Multi-User Simple integration tests", () => {
             console.log("✅ Notification access control verified");
         });
 
-        it("should prevent managed users from calling grantNotification", async () => {
-            console.log("\n=== Testing that managed users cannot call grantNotification ===");
+        it("lets a managed user approve only their own notification", async () => {
+            console.log("\n=== Testing that a managed user approves their own notification ===");
 
-            // Create a managed user
             await createTestUser("grant-test@example.com", "password1");
+            await createTestUser("grant-other@example.com", "password2");
             const token = await adminAd4mClient!.agent.loginUser("grant-test@example.com", "password1");
-
+            const otherToken = await adminAd4mClient!.agent.loginUser("grant-other@example.com", "password2");
             const managedClient = new Ad4mClient(baseUrl(apiPort), token);
+            const otherClient = new Ad4mClient(baseUrl(apiPort), otherToken);
 
             const perspective = await managedClient.perspective.add("Grant Test");
-
-            // Create a notification (which will be auto-granted)
             const notification: NotificationInput = {
                 description: "Test notification",
                 appName: "Test App",
@@ -3047,27 +3044,23 @@ describe("Multi-User Simple integration tests", () => {
             };
 
             const notificationId = await managedClient.runtime.requestInstallNotification(notification);
-            await pollUntil(async () => {
-                const notifs = await managedClient.runtime.notifications();
-                return notifs.some(n => n.id === notificationId);
-            }, { timeoutMs: 5000, intervalMs: 100, label: "managed user notification installed" });
+            const granted = async () => (await managedClient.runtime.notifications())
+                .find(n => n.id === notificationId)?.granted;
+            expect(await granted()).to.be.false;
 
-            // Verify the notification is auto-granted
-            const notifs = await managedClient.runtime.notifications();
-            const notif = notifs.find(n => n.id === notificationId);
-            expect(notif).to.not.be.undefined;
-            expect(notif!.granted).to.be.true;
-
-            // Managed user should NOT be able to call grantNotification
+            // Another user may not approve it: not theirs, so not found.
             try {
-                await managedClient.runtime.grantNotification(notificationId);
-                expect.fail("Managed user should not be able to call grantNotification");
+                await otherClient.runtime.grantNotification(notificationId);
+                expect.fail("Another user must not approve it");
             } catch (error: any) {
-                // runtime.grantNotification is Guard::Operator: only the admin credential.
-                expect(error.message).to.include("403");
-                expect(error.message).to.include("Admin credential required");
-                console.log("✅ Managed user correctly blocked from calling grantNotification");
+                expect(error.message).to.include("404");
             }
+            expect(await granted()).to.be.false;
+
+            // The user's own login approves it.
+            expect(await managedClient.runtime.grantNotification(notificationId)).to.be.true;
+            expect(await granted()).to.be.true;
+            console.log("✅ A managed user approves only their own notification");
         });
     });
 

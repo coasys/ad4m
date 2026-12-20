@@ -11,6 +11,7 @@ use crate::agent::AgentService;
 use crate::globals::{AD4M_COMMIT, AD4M_VERSION};
 use crate::holochain_service::get_holochain_service;
 use crate::languages::LanguageController;
+use crate::perspectives::notification_webhook::check_webhook_url;
 use crate::runtime_service::notification_access::{
     caller_may_manage, granted_after_update, owner_may_read,
 };
@@ -456,6 +457,8 @@ async fn create_notification(params: Value, ctx: Arc<RequestContext>) -> Result<
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     let dids = notification_dids(&ctx)?;
     check_notification_perspectives(&body.perspective_ids, &dids.caller, &dids, &ctx).await?;
+    check_webhook_url(&body.webhook_url, dids.caller == dids.main_agent)
+        .map_err(WsRpcError::bad_request)?;
 
     let domain_input = crate::types::domain::NotificationInput {
         description: body.description,
@@ -468,8 +471,7 @@ async fn create_notification(params: Value, ctx: Arc<RequestContext>) -> Result<
         webhook_auth: body.webhook_auth,
     };
 
-    let managed_user = dids.caller != dids.main_agent;
-    let id = RuntimeService::request_install_notification(domain_input, dids.caller, managed_user)
+    let id = RuntimeService::request_install_notification(domain_input, dids.caller)
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
@@ -483,11 +485,13 @@ async fn update_notification(params: Value, ctx: Arc<RequestContext>) -> Result<
     let dids = notification_dids(&ctx)?;
     let stored = notification_for_caller(&id, &dids)?;
     check_notification_perspectives(&body.perspective_ids, &stored.owner_did, &dids, &ctx).await?;
+    check_webhook_url(&body.webhook_url, stored.owner_did == dids.main_agent)
+        .map_err(WsRpcError::bad_request)?;
     let webhook_auth = stored
         .webhook_auth_after_update(&body.webhook_url, body.webhook_auth)
         .map_err(|refusal| WsRpcError::bad_request(refusal.to_string()))?;
 
-    let notification = Notification {
+    let mut notification = Notification {
         id: id.clone(),
         description: body.description,
         app_name: body.app_name,
@@ -497,9 +501,11 @@ async fn update_notification(params: Value, ctx: Arc<RequestContext>) -> Result<
         perspective_ids: body.perspective_ids,
         webhook_url: body.webhook_url,
         webhook_auth,
-        granted: granted_after_update(&stored, &dids.caller, &dids.main_agent),
-        owner_did: stored.owner_did,
+        granted: false,
+        owner_did: stored.owner_did.clone(),
     };
+    notification.granted =
+        granted_after_update(&stored, &notification, &dids.caller, &dids.main_agent);
 
     crate::db_backend::db_backend()
         .update_notification(id, &notification)
@@ -508,15 +514,14 @@ async fn update_notification(params: Value, ctx: Arc<RequestContext>) -> Result<
     Ok(Value::Bool(true))
 }
 
-async fn grant_notification(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// Approves or withdraws a notification: the operator any, a user's own login only the user's
+/// own (`caller_may_manage`). Another user's notification, or the main agent's, is 404.
+async fn grant_notification(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let id = params.require_str("id")?;
     let body: NotificationGrantRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
-    let mut updated = crate::db_backend::db_backend()
-        .get_notification(id.clone())
-        .map_err(|e| WsRpcError::internal(e.to_string()))?
-        .ok_or_else(|| WsRpcError::not_found(format!("Notification {} not found", id)))?;
+    let mut updated = notification_for_caller(&id, &notification_dids(&ctx)?)?;
     updated.granted = body.granted;
 
     crate::db_backend::db_backend()
@@ -1140,13 +1145,14 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         update_notification,
     )
     .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
-    // Approving a notification is the operator's: an app must not approve the notification
-    // it created, and a managed user holds no admin credential.
+    // Approving a notification is a person's: the operator's for the main agent's, a user's
+    // own login for the user's. An app must not approve the notification it created, so no
+    // app grant passes, on either agent.
     map.method::<RuntimeGrantNotificationParams, bool>(
         "runtime.grantNotification",
         grant_notification,
     )
-    .guard(Guard::Operator);
+    .guard(Guard::UserLoginOrOperator(AGENT_PERMIT_CAPABILITY.clone()));
     map.method::<RuntimeNotificationIdParams, bool>(
         "runtime.deleteNotification",
         delete_notification,

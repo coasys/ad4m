@@ -200,7 +200,7 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
                 appIconPath: "Test App Icon Path",
                 trigger: "SELECT ?source ?predicate ?target WHERE { ?source ?predicate ?target . FILTER(?predicate = <test://never-matches>) }",
                 perspectiveIds: ["Test Perspective ID"],
-                webhookUrl: "Test Webhook URL",
+                webhookUrl: "https://webhook.test",
                 webhookAuth: "Test Webhook Auth"
             }
 
@@ -262,7 +262,7 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
                 appIconPath: "Test App Icon Path",
                 trigger: "SELECT ?source ?predicate ?target WHERE { ?source ?predicate ?target . FILTER(?predicate = <test://updated>) }",
                 perspectiveIds: ["Test Perspective ID"],
-                webhookUrl: "Test Webhook URL",
+                webhookUrl: "https://webhook.test",
                 webhookAuth: "Test Webhook Auth"
             }
             const updated = await ad4mClient.runtime.updateNotification(notificationId, updatedNotification)
@@ -295,7 +295,7 @@ export default function runtimeTests(testContext: TestContext, options?: { hasHo
                 appIconPath: "Test App Icon Path",
                 trigger: `SELECT ?source ?predicate ?target WHERE { ?source ?predicate ?target . FILTER(?predicate = <${triggerPredicate}>) }`,
                 perspectiveIds: [notificationPerspective.uuid],
-                webhookUrl: "Test Webhook URL",
+                webhookUrl: "https://webhook.test",
                 webhookAuth: "Test Webhook Auth"
             }
 

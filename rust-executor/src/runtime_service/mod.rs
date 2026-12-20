@@ -374,7 +374,7 @@ use serde::{Deserialize, Serialize};
 use crate::events::Event;
 use crate::pubsub::get_global_pubsub;
 use crate::types::{ExceptionInfo, ExceptionType, NotificationInput};
-use crate::{agent::did, types::SentMessage};
+use crate::{agent::did, agent::AgentService, types::SentMessage};
 
 lazy_static! {
     static ref RUNTIME_INSTANCE: Arc<Mutex<Option<RuntimeService>>> = Arc::new(Mutex::new(None));
@@ -560,42 +560,41 @@ impl RuntimeService {
             .map_err(|e| e.to_string());
     }
 
+    /// Stores a notification of `owner_did`, not granted, and asks its owner to approve it
+    /// (`notification_access`): the main agent's sessions that approve apps, or the user's.
     pub async fn request_install_notification(
         notification_input: NotificationInput,
         owner_did: String,
-        managed_user: bool,
     ) -> Result<String, String> {
-        // A managed user's notification is granted now: the caller has refused
-        // every perspective the user does not own (see `notification_access`).
-        // The main agent's notification waits for operator approval.
         let notification_id = crate::db_backend::db_backend()
-            .add_notification(notification_input, &owner_did, managed_user)
+            .add_notification(notification_input, &owner_did, false)
             .map_err(|e| e.to_string())?;
 
-        if !managed_user {
-            // Main agent needs manual approval via ADAM Launcher
-            let notification = crate::db_backend::db_backend()
-                .get_notification(notification_id.clone())
-                .map_err(|e| e.to_string())?
-                .ok_or("Notification with given id not found")?;
+        let notification = crate::db_backend::db_backend()
+            .get_notification(notification_id.clone())
+            .map_err(|e| e.to_string())?
+            .ok_or("Notification with given id not found")?;
 
-            let exception_info = ExceptionInfo {
-                title: "Request to install notifications for the app".to_string(),
-                message: format!(
-                    "{} is waiting for notifications to be authenticated, open the ADAM Launcher for more information.",
-                    notification.app_name
-                ),
-                r#type: ExceptionType::InstallNotificationRequest,
-                // The redacted view: the request goes to every approver's session.
-                addon: Some(serde_json::to_string(&notification.view()).unwrap()),
-            };
+        let exception_info = ExceptionInfo {
+            title: "Request to install notifications for the app".to_string(),
+            message: format!(
+                "{} is waiting for notifications to be authenticated, open the ADAM Launcher for more information.",
+                notification.app_name
+            ),
+            r#type: ExceptionType::InstallNotificationRequest,
+            // The redacted view: the request goes to every approver's session.
+            addon: Some(serde_json::to_string(&notification.view()).unwrap()),
+        };
 
-            // The main agent's sessions that may approve apps answer it.
-            let target = crate::agent::AgentContext::main_agent();
-            get_global_pubsub()
-                .await
-                .publish_event(Event::approval_request(&exception_info, &target));
-        }
+        let main_agent = AgentService::with_global_instance(|agent| agent.did.clone());
+        let target = if main_agent.as_deref() == Some(owner_did.as_str()) {
+            crate::agent::AgentContext::main_agent()
+        } else {
+            crate::agent::AgentContext::managed(owner_did)
+        };
+        get_global_pubsub()
+            .await
+            .publish_event(Event::approval_request(&exception_info, &target));
 
         Ok(notification_id)
     }
