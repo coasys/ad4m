@@ -76,7 +76,10 @@ jobs:
   executor-linux:
     needs: fetch-executor-linux
     if: ${{ always() && !cancelled() && (inputs.publish || needs.fetch-executor-linux.result != 'success' || needs.fetch-executor-linux.outputs.reused != 'true') }}
-    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || 'ubuntu-latest' }}
+    # A release uses the larger GitHub-hosted runner named by the repository variable
+    # RELEASE_RUNNER_LINUX when it is set (coasys/ops, deploy/github-setup.md); the others keep
+    # their runner.
+    runs-on: ${{ !inputs.publish && vars.USE_SELF_HOSTED == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","marvin-gh"]') || (inputs.publish && vars.RELEASE_RUNNER_LINUX) || 'ubuntu-latest' }}
     container:
       image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
     steps:
@@ -96,6 +99,17 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           dest: ${{ runner.temp }}/setup-pnpm
+
+      # The dependencies' target/ and ~/.cargo, without the workspace crates. The key is shared with
+      # bootstrap-publish.yml's executor job, which builds the same way (same image, same
+      # CARGO_PROFILE_RELEASE_STRIP): a release and a seed run reuse each other's entry. After a
+      # Cargo.lock change the entry of the previous lock comes back and cargo rebuilds only what
+      # changed. The persistent self-hosted runner keeps its own build and skips it.
+      - name: Cache Rust dependencies
+        if: ${{ runner.environment != 'self-hosted' }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-executor-${{ job.container.image }}
 
       # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
       - name: Verify Rust toolchain
@@ -160,7 +174,9 @@ jobs:
 
   executor-macos:
     if: ${{ inputs.publish || inputs.macos }}
-    runs-on: macos-15
+    # A release uses the larger runner named by the repository variable RELEASE_RUNNER_MACOS when it
+    # is set (an Apple silicon label, like macos-15).
+    runs-on: ${{ (inputs.publish && vars.RELEASE_RUNNER_MACOS) || 'macos-15' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       # ARM64 B/BL range fix: -ld_classic is set in .cargo/config.toml
@@ -196,14 +212,15 @@ jobs:
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
 
-      # The shared key hashes the manifests: env!("CARGO_PKG_VERSION") is baked in at compile
-      # time and would not update from a stale cache.
+      # The cargo workspace and its target/ are the repository root. The cache holds the
+      # dependencies, not the workspace crates, so the version baked in with
+      # env!("CARGO_PKG_VERSION") is always built fresh; the key must not change with it, or every
+      # release would start cold. After a Cargo.lock change the entry of the previous lock comes back.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-executor
           cache-all-crates: true
-          shared-key: release-v13-${{ hashFiles('rust-executor/Cargo.toml', 'cli/Cargo.toml') }}
+          shared-key: macos-executor-v14
 
       - name: Install GO
         uses: actions/setup-go@v5
