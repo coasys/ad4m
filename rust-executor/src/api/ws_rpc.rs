@@ -100,7 +100,7 @@ pub async fn ws_rpc(
 }
 
 /// The client behind `peer`, as `client_ip` resolves it with the trusted proxies of
-/// `AD4M_TRUSTED_PROXIES`: what `host.join` budgets by on the socket and on `POST /api/v1/rpc`.
+/// `AD4M_TRUSTED_PROXIES`: what `host.join` budgets by on the socket.
 pub(crate) fn resolved_client_ip(
     peer: std::net::SocketAddr,
     headers: &axum::http::HeaderMap,

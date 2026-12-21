@@ -190,7 +190,11 @@ async fn info(_raw: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcErro
         executor_did: crate::agent::did_for_context(&AgentContext::Main)
             .ok()
             .filter(|_| listed),
-        free_access: backend.get_free_hosting_enabled().unwrap_or(true),
+        // A failed read is an error, not a guess: a host that cannot read its setting must not
+        // tell the index or a visitor that access is free.
+        free_access: backend
+            .get_free_hosting_enabled()
+            .map_err(|e| WsRpcError::internal(format!("the free-access setting: {e}")))?,
         version: crate::globals::AD4M_VERSION.clone(),
     })
 }

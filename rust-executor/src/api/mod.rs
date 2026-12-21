@@ -1,7 +1,7 @@
 //! API module — WebSocket RPC + minimal HTTP endpoints.
 //!
 //! All SDK operations go through the WebSocket at `/api/v1/ws`.
-//! The only HTTP routes are health, info, `POST /api/v1/rpc` (the open methods) and the
+//! The only HTTP routes are health, info, `POST /api/v1/rpc` (`host.info` only) and the
 //! binary audio feed.
 
 pub mod auth;

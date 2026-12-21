@@ -310,6 +310,10 @@ pub fn sign_index_statement(
     Ok(SignedIndexStatement { statement, sig })
 }
 
+/// The error code the index service sends with its own 404, `NOT_FOUND` (its `NotFoundError`;
+/// `DELETE /listing` throws it when the executor holds no listing).
+const INDEX_NOT_FOUND: &str = "NOT_FOUND";
+
 /// The index's HTTP API (`/v1/index`) at one base URL.
 pub struct IndexClient {
     http: reqwest::Client,
@@ -318,11 +322,18 @@ pub struct IndexClient {
 
 impl IndexClient {
     /// A client for the index at `url`. Only `https` is accepted, and `http` for a loopback
-    /// host (a local index for development and tests).
+    /// host (a local index for development and tests). A URL with a user name or password is
+    /// refused: the URL is stored, compared and printed in errors.
     pub fn new(url: &str) -> Result<Self, IndexError> {
         let base = canonical_url(url)?;
         let parsed = reqwest::Url::parse(&base)
             .map_err(|e| IndexError::Malformed(format!("the index URL {base:?}: {e}")))?;
+        // The message never repeats the URL: it would print the password.
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(IndexError::Malformed(
+                "the index URL must not carry a user name or password".into(),
+            ));
+        }
         let loopback = parsed.host_str().is_some_and(is_loopback_host);
         if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
             return Err(IndexError::Malformed(format!(
@@ -493,7 +504,9 @@ impl IndexClient {
     }
 
     /// `DELETE /listing`: withdraws the listing; it is hidden at once. Returns whether the index
-    /// held one: `false` is its word that none stands there.
+    /// held one: `false` is its word that none stands there, which is a 404 carrying the index's
+    /// own [`INDEX_NOT_FOUND`] code. A 404 from anywhere else (a wrong path, a proxy, a page that
+    /// is not JSON) says nothing about the listing and is an error.
     pub async fn withdraw(&self, session: &IndexSession) -> Result<bool, IndexError> {
         let sent: Result<Value, _> = self
             .send(
@@ -503,9 +516,9 @@ impl IndexClient {
             )
             .await;
         match sent {
-            // The index holds no listing for this executor (`404`): none stands there, which is
-            // what a withdrawal asks for.
-            Err(IndexError::Refused { status: 404, .. }) => Ok(false),
+            Err(IndexError::Refused {
+                status: 404, code, ..
+            }) if code == INDEX_NOT_FOUND => Ok(false),
             Ok(_) => Ok(true),
             Err(e) => Err(e),
         }

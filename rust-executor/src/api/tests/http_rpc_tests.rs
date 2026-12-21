@@ -117,17 +117,17 @@ async fn a_body_over_the_limit_is_refused() {
     assert_eq!(body["error"]["code"], "too-large", "{body}");
 }
 
-/// No method whose guard is not `Open` runs over the route (the open ones are not called: some
-/// have effects).
+/// The route's allow-list is `host.info` alone, and that method is `Guard::Open`: every other
+/// registered method (open ones included) is refused, so a new `Guard::Open` method is not
+/// exposed to any web page by being added. Refused calls never reach the handler.
 #[tokio::test]
-async fn every_method_that_is_not_open_is_refused() {
+async fn every_method_but_host_info_is_refused() {
     use crate::api::guards::Guard;
     let map = crate::api::ws_handler::shared_handler_map();
-    let mut open = 0;
+    assert!(matches!(map.guard_of("host.info"), Some(Guard::Open)));
     let mut refused = 0;
     for (name, guard) in map.guards() {
-        if matches!(guard, Some(Guard::Open)) {
-            open += 1;
+        if name == "host.info" || guard.is_none() {
             continue;
         }
         let (status, body) = call(json!({ "method": name, "params": {} })).await;
@@ -135,91 +135,39 @@ async fn every_method_that_is_not_open_is_refused() {
         assert_eq!(body["error"]["code"], "forbidden", "{name}: {body}");
         refused += 1;
     }
-    assert!(open > 0 && refused > open);
+    assert!(refused > 10);
 }
 
-/// The exact HTTP surface: the methods `POST /api/v1/rpc` runs for an anonymous caller from
-/// any origin. With `every_method_that_is_not_open_is_refused` this pins the route both ways,
-/// so a new `Guard::Open` method fails here and its HTTP exposure is decided in review.
-#[test]
-fn the_methods_callable_anonymously_over_http_are_exactly_these() {
-    use crate::api::guards::Guard;
-    let map = crate::api::ws_handler::shared_handler_map();
-    let mut over_http: Vec<&str> = map
-        .guards()
-        .into_iter()
-        .filter_map(|(name, guard)| matches!(guard, Some(Guard::Open)).then_some(name))
-        .collect();
-    over_http.sort_unstable();
-    assert_eq!(
-        over_http,
-        vec![
-            "agent.isLocked",
-            "host.info",
-            "host.join",
-            "host.joinStatus",
-            "runtime.freeHostingEnabled",
-            "runtime.info",
-            "runtime.tlsDomain",
-            "user.currentSession",
-            "user.endAllSessions",
-            "user.logout",
-            "user.renewSession",
-            "user.sessionChallenge",
-        ]
-    );
-}
-
-/// `host.join` from `client` through a reverse proxy on this machine.
-async fn join_behind_the_proxy(app: &axum::Router, client: &str) -> Value {
-    let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/api/v1/rpc")
-                .header("content-type", "application/json")
-                .header("x-forwarded-for", client)
-                .extension(axum::extract::ConnectInfo(peer))
-                .body(Body::from(
-                    json!({ "method": "host.join", "params": { "didScid": "did:scid:x", "offer": "o", "inviteSecret": null } })
-                        .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-}
-
-// Behind the shipped reverse proxy every request comes from loopback; the join budget must
-// count each forwarded client, not the proxy.
+/// The open methods with a side effect stay off the route: a web page could call them from
+/// any origin, and `host.join` budgets by a client address that a page could forge.
 #[tokio::test]
-async fn host_join_over_http_budgets_by_the_client_behind_the_proxy() {
+async fn host_join_and_session_challenge_are_refused_whatever_the_forwarding_header_says() {
     crate::test_utils::setup_wallet();
     crate::test_utils::setup_agent();
-    // `router()` opens the database: the setting goes in after it.
     let app = router().await;
     crate::db_backend::db_backend()
         .set_multi_user_enabled(true)
         .unwrap();
-    let n = uuid::Uuid::new_v4().as_bytes()[..2].to_vec();
-    let (a, b) = (
-        format!("10.{}.{}.1", n[0], n[1]),
-        format!("10.{}.{}.2", n[0], n[1]),
-    );
-    let rate_limited = |body: &Value| body.to_string().contains("rate-limited");
-    for _ in 0..crate::hosting::tenants::JOINS_PER_HOUR {
-        let body = join_behind_the_proxy(&app, &a).await;
-        assert!(!rate_limited(&body), "{body}");
+    let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    for method in ["host.join", "user.sessionChallenge"] {
+        // More calls than the join budget, each from another claimed client.
+        for i in 0..=crate::hosting::tenants::JOINS_PER_HOUR {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/rpc")
+                        .header("content-type", "application/json")
+                        .header("x-forwarded-for", format!("10.9.9.{}", i % 250))
+                        .extension(axum::extract::ConnectInfo(peer))
+                        .body(Body::from(
+                            json!({ "method": method, "params": { "didScid": "did:scid:x", "offer": "o", "inviteSecret": null } })
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+        }
     }
-    let body = join_behind_the_proxy(&app, &a).await;
-    assert!(rate_limited(&body), "{body}");
-    let body = join_behind_the_proxy(&app, &b).await;
-    assert!(
-        !rate_limited(&body),
-        "another client has its own budget: {body}"
-    );
 }
