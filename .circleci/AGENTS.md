@@ -160,7 +160,7 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
 The APK is built with the identity store (`identityStore`: URL and keys) of the
 default universe's seed (`seeds/<universe>.json`; `seeds/default-universe.txt` names it; every
 seed is compiled into every executor, each with bootstrap languages of its own: the languages are
-built and published per universe by `.github/workflows/bootstrap-publish.yml`, in the GitHub
+built and published per universe by `.github/workflows/bootstrap-publish.yml` (a push to `dev`, and the first job of `publish_staging.yml` and `publish.yml`, which release nothing when it has to bring in a new seed), in the GitHub
 environments `bootstrap-publish-development`, `-staging` and `-production`). Each job belongs to one
 universe: the committed default is development's (a build nobody sealed), a staging release
 (`publish_staging.yml`) first runs `.github/actions/seal-universe`, which writes `staging`

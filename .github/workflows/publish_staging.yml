@@ -6,6 +6,22 @@ on:
       - staging
 
 jobs:
+  # The binaries and packages below compile in seeds/ as committed in this push, with
+  # seeds/default-universe.txt sealed to staging. A node can install only the languages that seed
+  # pins if they are in the staging bootstrap store, signed by one of its trustedAgents. So the
+  # release starts by building and publishing the staging languages (bootstrap-publish.yml) and
+  # checking that this commit's seed pins exactly them. When it does, `changed` is false and the
+  # release goes ahead on this commit. When it does not, that workflow has put the new seed on
+  # staging (a push by the GitHub App, or the PR bootstrap-seed/staging) and this run releases
+  # nothing: the push that brings the seed in starts this workflow again, on the commit that
+  # holds the right seed. Nothing was tagged or published, so version-check passes then.
+  seed:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/bootstrap-publish.yml
+    secrets: inherit
+
   # A staging merge publishes the version that is in package.json, and that version is set by hand.
   # A version can be published once: npm refuses to overwrite one, and the staging prerelease is
   # tagged `v<version>`. So a merge that did not bump the version would ship binaries
@@ -13,6 +29,8 @@ jobs:
   # that before anything is tagged or published. A re-run of the same commit passes: the tag and
   # the packages' `gitHead` name this commit.
   version-check:
+    needs: seed
+    if: ${{ needs.seed.outputs.changed != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -62,26 +80,8 @@ jobs:
           done
           exit $FAIL
 
-  # The binaries and packages below compile in seeds/ as committed in this push,
-  # with seeds/default-universe.txt sealed to staging. A node can install only
-  # the languages that seed pins if they are in the bootstrap store, signed by
-  # one of its trustedAgents. The bootstrap seed workflow publishes them on dev;
-  # this refuses a release whose seed got ahead of the store.
-  bootstrap-seed:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/check-seed-published
-        with:
-          seed: seeds/staging.json
-
   create-release:
     needs:
-      - bootstrap-seed
       - version-check
     runs-on: ubuntu-latest
     outputs:
@@ -206,7 +206,6 @@ jobs:
   # ============================================================================
   npm-publish:
     needs:
-      - bootstrap-seed
       - version-check
     runs-on: ubuntu-latest
     # Publishing uses npm trusted publishing: `id-token: write` lets npm get an OIDC token from
@@ -317,7 +316,6 @@ jobs:
   # ============================================================================
   crates-publish:
     needs:
-      - bootstrap-seed
       - version-check
     runs-on: ubuntu-latest
     container:

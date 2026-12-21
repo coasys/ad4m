@@ -8,24 +8,23 @@ on:
 jobs:
   # The binaries and packages below compile in seeds/ as committed in this push,
   # with seeds/default-universe.txt sealed to production. A node can install only
-  # the languages that seed pins if they are in the bootstrap store, signed by
-  # one of its trustedAgents. The bootstrap seed workflow publishes them on dev;
-  # this refuses a release whose seed got ahead of the store.
-  bootstrap-seed:
-    runs-on: ubuntu-latest
+  # the languages that seed pins if they are in the production bootstrap store, signed by
+  # one of its trustedAgents. So the release starts by building and publishing the production
+  # languages (bootstrap-publish.yml) and checking that this commit's seed pins exactly them.
+  # When it does, `changed` is false and the release goes ahead on this commit. When it does
+  # not, that workflow has put the new seed on main (a push by the GitHub App, or the PR
+  # bootstrap-seed/main) and this run releases nothing: the push that brings the seed in starts
+  # this workflow again, on the commit that holds the right seed.
+  seed:
     permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/check-seed-published
-        with:
-          seed: seeds/production.json
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/bootstrap-publish.yml
+    secrets: inherit
 
   create-release:
-    needs:
-      - bootstrap-seed
+    needs: seed
+    if: ${{ needs.seed.outputs.changed != 'true' }}
     runs-on: GH-hosted-ubuntu
     outputs:
       upload_url: ${{ steps.create-release.outputs.upload_url }}
@@ -126,8 +125,8 @@ jobs:
         uses: actions/deploy-pages@v5
 
   npm-publish:
-    needs:
-      - bootstrap-seed
+    needs: seed
+    if: ${{ needs.seed.outputs.changed != 'true' }}
     runs-on: ubuntu-latest
     container:
       image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
@@ -213,8 +212,8 @@ jobs:
 
 
   crates-publish:
-   needs:
-     - bootstrap-seed
+   needs: seed
+   if: ${{ needs.seed.outputs.changed != 'true' }}
    runs-on: GH-hosted-ubuntu
    steps:
      - uses: actions/checkout@v2
