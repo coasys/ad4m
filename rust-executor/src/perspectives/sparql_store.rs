@@ -2036,11 +2036,9 @@ pub struct SparqlStore {
     /// import, `Classes` for the classes a shape write's rebuild is recomputing.
     type_epoch: Arc<std::sync::Mutex<TypeEpoch>>,
     /// A rebuild of every derived graph is owed the index: a bulk import's
-    /// links bypassed the incremental maintenance, or a scoped rebuild's
-    /// publish took the chunked fallback, which clears every graph before
-    /// rewriting them. Recorded before the damage; only a committed rebuild
-    /// clears it, so a failed one keeps it for the next install — which must
-    /// not take the scoped branch while the cleared graphs are owed.
+    /// links bypassed the incremental maintenance. Recorded before the damage;
+    /// only a committed full rebuild clears it, so a failed one keeps it for the
+    /// next install — which must not take the scoped branch while it is owed.
     rebuild_all_owed: Arc<std::sync::atomic::AtomicBool>,
     /// The classes and touched abstracts a scoped rebuild did not finish, owed to the
     /// index: merged into the next install's diff so a failed shape write is retried even

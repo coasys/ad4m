@@ -886,9 +886,10 @@ fn derive_partial(
 /// rewritten whole — few, and not per-subject rows — in the first chunk's transaction, so
 /// a rebuild of at most [`REBUILD_CHUNK`] subjects is one transaction.
 ///
-/// A failure between chunk commits leaves the changed classes' rows half-written — partial,
-/// not stale: the caller keeps them dirty and their diff pending, so the next install
-/// retries their rebuild before the index is trusted again.
+/// A failure between chunk commits leaves the changed classes' rows mixed: the subjects of
+/// the committed chunks hold the new rows, the rest still hold the old ones. The caller keeps
+/// those classes dirty and their diff pending, so the next install retries their rebuild
+/// before the index is trusted again.
 pub fn rebuild_classes(
     store: &Store,
     old: &TypeRules,
