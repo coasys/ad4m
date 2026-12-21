@@ -228,6 +228,68 @@ async fn each_result_lands_on_its_own_subscription_and_passes_stay_in_order() {
     }
 }
 
+/// A pass collects ids and query inputs, then admits each eval on the
+/// shared slots: a re-check can still be queued when the client disposes
+/// its subscription and registers the id again. The queued result is the
+/// dead registration's — committing it to the replacement would publish
+/// one query's output as a revision of another's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_queued_over_an_id_since_reused_commits_nothing_to_the_replacement() {
+    const OLD: &str = "SELECT ?s ?o WHERE { ?s <ns://old> ?o }";
+    const NEW: &str = "SELECT ?s ?o WHERE { ?s <ns://new> ?o }";
+    let (p, _, _) = setup_perspective_no_llm(&[]).await;
+    p.subscribe_and_query(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        OLD.into(),
+        "s".into(),
+        "c".into(),
+        None,
+    )
+    .await
+    .expect("subscribe");
+    add_links(&p, "ns://old", 0..1); // the queued re-check's result differs
+
+    let gate = subscriptions::evaluations::Gate::install(&p.uuid);
+    let pass = tokio::spawn({
+        let p = p.clone();
+        async move {
+            p.check_subscribed_queries(ChangedPredicates::CheckAll)
+                .await
+        }
+    });
+    gate.arrivals(1).await; // the re-check collected "s" and is held
+
+    // The client disposes and re-registers the id while the eval waits.
+    assert!(p.dispose_query_subscription("s", "c").await);
+    let replacement_first = p.sparql_query(NEW.into()).expect("query");
+    p.open_subscription(
+        "s".into(),
+        SubscribedQuery::new(NEW.into(), "c".into(), None),
+        {
+            let first = replacement_first.clone();
+            async move { Ok(first) }
+        },
+    )
+    .await
+    .expect("re-register");
+    let mut rx = get_global_pubsub().await.subscribe_events();
+    gate.open();
+    pass.await.unwrap();
+
+    assert_eq!(
+        p.subscription_state("s", "c").await,
+        Some((0, replacement_first)),
+        "the dead re-check wrote its result over the replacement"
+    );
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            event.topic != Topic::PerspectiveQuerySubscription
+                || event.payload["subscriptionId"] != "s",
+            "the dead re-check published on the replacement: {event:?}"
+        );
+    }
+}
+
 /// Pass time and the longest stall of a sibling on the same task, for 1, 10
 /// and 50 subscriptions. Prints a table; run with `--ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
