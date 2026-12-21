@@ -103,7 +103,10 @@ Expect an empty container list header (`CONTAINER ID   IMAGE …`), then the clo
 the env files, the state and the deploy key's `authorized_keys`; nothing else on the host runs as
 it. The deploy runs the scripts of this checkout, never a copy from GitHub Actions. To take a new
 version of the scripts, read the change, then
-`sudo -u coasys-deploy git -C ~coasys-deploy/ad4m-scripts pull --ff-only`.
+`sudo -u coasys-deploy git -C ~coasys-deploy/ad4m-scripts pull --ff-only`. A host whose
+`authorized_keys` lines end with `ssh-command.sh <env>` and no service list (the form before the
+hosting index) must add the list in the same step, as in step 6, or `ssh-command.sh` refuses those
+keys: `ssh-command.sh <env> identity-store,link-server`.
 
 ### 3. The env file of each service on this host
 
@@ -367,7 +370,8 @@ starts the local copy of that exact digest when the pull fails.
 
 The hosting index ("ADAM executor index") is a Node service. Its source and its image build are in
 the private repository `coasys/adam-executor-index`. It runs under the same `deploy.sh`, with the
-same forced command.
+same forced command. These steps set up a new, empty index. They do not move the data of an index
+that runs elsewhere.
 
 | | |
 |---|---|
