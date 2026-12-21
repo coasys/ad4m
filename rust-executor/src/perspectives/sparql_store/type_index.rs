@@ -59,7 +59,7 @@ use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
 use oxigraph::store::{Store, Transaction};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Membership evidence from `Shared` links only.
 pub const SHARED_GRAPH: &str = "ad4m://derived/shared";
@@ -297,6 +297,7 @@ fn derive<R: QuadReader + ?Sized>(
             }
             out.extend(current::value(
                 values_graph,
+                shared_only,
                 subject,
                 &property,
                 &held[&property.predicate],
@@ -427,6 +428,32 @@ fn swap_max_rows() -> usize {
         return bound;
     }
     SWAP_MAX_ROWS
+}
+
+// Fires in `rebuild_committed` after the derived and shadow graphs are
+// cleared, before the first chunk write: a test sees the empty window a
+// reader can cross while the rebuild holds the writer lock.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TYPE_COMMITTED_CLEARED: std::cell::RefCell<Option<Box<dyn Fn(&Store)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// When set, `rebuild_committed` fails right after clearing the graphs: a
+// test of the chunked publish's failure case.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_COMMITTED_REBUILD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+// Counts the current-value rows the publish's scans of [`swap_rows_over`]
+// and [`swap_derived`] iterate: a test proves they stay inside the visited
+// subjects when a changed class's single-valued predicate is another's too.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CURRENT_ROWS_SCANNED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Drop guard for [`rebuild_classes`]: an aborted rebuild's staged shadow
@@ -614,6 +641,16 @@ pub fn rebuild_committed(store: &Store, rules: &TypeRules) -> Result<usize, Erro
         .chain(SHADOW_GRAPHS.iter().map(|(shadow, _)| *shadow))
     {
         store.clear_graph(graph(name))?;
+    }
+    #[cfg(test)]
+    TYPE_COMMITTED_CLEARED.with(|mark| {
+        if let Some(observe) = mark.borrow_mut().take() {
+            observe(store);
+        }
+    });
+    #[cfg(test)]
+    if FAIL_COMMITTED_REBUILD.with(|fail| fail.replace(false)) {
+        return Err(Error::msg("type index: injected committed rebuild failure"));
     }
     let mut held = 0;
     for chunk in candidates(store, rules)?.chunks(REBUILD_CHUNK) {
@@ -860,6 +897,7 @@ fn derive_partial(
             }
             out.extend(current::value(
                 shadow_values,
+                shared_only,
                 subject,
                 property,
                 &held[predicate],
@@ -1015,11 +1053,6 @@ fn swap_derived(
     ctx: &Partial<'_>,
     subjects: &[NamedNode],
 ) -> Result<usize, Error> {
-    let visited: HashSet<&str> = if ctx.affected.is_empty() {
-        HashSet::new()
-    } else {
-        subjects.iter().map(|s| s.as_str()).collect()
-    };
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
     let subclass_of = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
     let mut tx = store.start_transaction()?;
@@ -1036,15 +1069,22 @@ fn swap_derived(
             }
         }
     }
+    // Only the visited subjects' current values of the affected predicates
+    // can move: bind subject and predicate, so a predicate other classes
+    // share does not make the scan its whole row set.
     for predicate in &ctx.affected {
         let p = NamedNodeRef::new_unchecked(predicate.as_str());
-        for name in [current::SHARED_GRAPH, current::ALL_GRAPH] {
-            for quad in store.quads_for_pattern(None, Some(p), None, Some(graph(name))) {
-                let quad = quad?;
-                if let NamedOrBlankNode::NamedNode(subject) = &quad.subject {
-                    if visited.contains(subject.as_str()) {
-                        tx.remove(&quad);
-                    }
+        for subject in subjects {
+            for name in [current::SHARED_GRAPH, current::ALL_GRAPH] {
+                for quad in store.quads_for_pattern(
+                    Some(subject.as_ref().into()),
+                    Some(p),
+                    None,
+                    Some(graph(name)),
+                ) {
+                    #[cfg(test)]
+                    CURRENT_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
+                    tx.remove(&quad?);
                 }
             }
         }
@@ -1109,11 +1149,6 @@ fn swap_rows_over(
     subjects: &[NamedNode],
     bound: usize,
 ) -> Result<bool, Error> {
-    let visited: HashSet<&str> = if ctx.affected.is_empty() {
-        HashSet::new()
-    } else {
-        subjects.iter().map(|s| s.as_str()).collect()
-    };
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
     let subclass_of = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
     let mut rows = 0usize;
@@ -1136,15 +1171,20 @@ fn swap_rows_over(
     }
     for predicate in &ctx.affected {
         let p = NamedNodeRef::new_unchecked(predicate.as_str());
-        for name in [current::SHARED_GRAPH, current::ALL_GRAPH] {
-            for quad in store.quads_for_pattern(None, Some(p), None, Some(graph(name))) {
-                let quad = quad?;
-                if let NamedOrBlankNode::NamedNode(subject) = &quad.subject {
-                    if visited.contains(subject.as_str()) {
-                        rows += 1;
-                        if rows > bound {
-                            return Ok(true);
-                        }
+        for subject in subjects {
+            for name in [current::SHARED_GRAPH, current::ALL_GRAPH] {
+                for quad in store.quads_for_pattern(
+                    Some(subject.as_ref().into()),
+                    Some(p),
+                    None,
+                    Some(graph(name)),
+                ) {
+                    quad?;
+                    #[cfg(test)]
+                    CURRENT_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
+                    rows += 1;
+                    if rows > bound {
+                        return Ok(true);
                     }
                 }
             }
@@ -1717,5 +1757,71 @@ mod tests {
                 0
             );
         }
+    }
+
+    /// A scoped rebuild stages its current-value rows under shadow names, but the
+    /// shared graph's evidence rule is still shared-only: a `local: true`
+    /// property's value is never published into `ad4m://derived/current-shared`.
+    #[test]
+    fn a_scoped_rebuild_keeps_a_local_value_out_of_current_shared() {
+        const NOTE: &str = "t://note";
+        const CARD: &str = "t://Card";
+        let signer = TestSigner::generate();
+        let store = SparqlStore::new(None).unwrap();
+        let card = |required: &[&str]| ClassRule {
+            class: CARD.into(),
+            flags: vec![(FLAG.into(), "t://card".into())],
+            required: required.iter().map(|r| r.to_string()).collect(),
+            single: vec![SingleProperty {
+                predicate: NOTE.into(),
+                local: true,
+            }],
+        };
+        store
+            .set_type_rules(TypeRules {
+                classes: vec![card(&[HAS_TEXT])],
+                ..TypeRules::default()
+            })
+            .unwrap();
+        // s is a Card on shared evidence — flag, text and image are Shared —
+        // while its note is a Local link.
+        for (p, o, status) in [
+            (FLAG, "t://card", LinkStatus::Shared),
+            (HAS_TEXT, "literal:string:x", LinkStatus::Shared),
+            (HAS_IMAGE, "t://i.png", LinkStatus::Shared),
+            (NOTE, "literal:string:secret", LinkStatus::Local),
+        ] {
+            store
+                .add_link(&link(&signer, "t://s", p, o, status))
+                .unwrap();
+        }
+        let held = |name: &str| -> usize {
+            store
+                .store
+                .quads_for_pattern(
+                    Some(NamedNodeRef::new_unchecked("t://s").into()),
+                    Some(NamedNodeRef::new_unchecked(NOTE)),
+                    None,
+                    Some(graph(name)),
+                )
+                .count()
+        };
+        assert_eq!(held(current::SHARED_GRAPH), 0);
+        assert_eq!(held(current::ALL_GRAPH), 1);
+
+        // The shape change rebuilds Card: its current-value rows are derived
+        // into the shadow graphs and swapped in.
+        store
+            .set_type_rules(TypeRules {
+                classes: vec![card(&[HAS_TEXT, HAS_IMAGE])],
+                ..TypeRules::default()
+            })
+            .unwrap();
+        assert_eq!(
+            held(current::SHARED_GRAPH),
+            0,
+            "the local-only value stayed out of the shared graph"
+        );
+        assert_eq!(held(current::ALL_GRAPH), 1);
     }
 }

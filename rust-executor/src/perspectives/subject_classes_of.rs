@@ -46,7 +46,7 @@ use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
 use super::sparql_store::current::SingleProperty;
 use super::sparql_store::type_index::{concrete_types_of, ClassRule, ALL_GRAPH};
-use super::sparql_store::{EvalStop, SparqlStore};
+use super::sparql_store::{DirtSnapshot, EvalStop, SparqlStore};
 
 /// Every subject class registered in this perspective.
 ///
@@ -355,8 +355,10 @@ pub(crate) fn indexed_class_iris_of(
 ) -> HashMap<String, Vec<String>> {
     // The dirt applied below is read before the row reads: a shape write that marks a
     // class between them would leave it answered from rows its rebuild may rewrite.
-    // Recompute while the marked set moves; when it does not settle, every class is
-    // tested on the links.
+    // Recompute while the marked set moves — the snapshot's version moves on every
+    // dirt write, so a rebuild that cleaned up after itself between the two reads
+    // counts as a move too; when it does not settle, every class is tested on the
+    // links.
     for _ in 0..3 {
         let before = store.type_dirt();
         #[cfg(test)]
@@ -370,24 +372,28 @@ pub(crate) fn indexed_class_iris_of(
             return out;
         }
     }
-    classify_indexed(store, graph, resolver, uris, &(true, None))
+    classify_indexed(store, graph, resolver, uris, &DirtSnapshot::ALL_STALE)
 }
 
-/// One pass of [`indexed_class_iris_of`], classifying under `dirt` — `(any, set)` as
+/// One pass of [`indexed_class_iris_of`], classifying under `dirt` as
 /// [`SparqlStore::type_dirt`] reads it.
 fn classify_indexed(
     store: &SparqlStore,
     graph: &str,
     resolver: &dyn ShapeResolver,
     uris: &[String],
-    dirt: &(bool, Option<BTreeSet<String>>),
+    dirt: &DirtSnapshot,
 ) -> HashMap<String, Vec<String>> {
     let guard = LinkGuard {
         status: (graph == super::sparql_store::type_index::SHARED_GRAPH)
             .then_some(&crate::types::LinkStatus::Shared),
         include_unverified: None,
     };
-    let (any_dirty, classes) = dirt;
+    let DirtSnapshot {
+        any: any_dirty,
+        classes,
+        ..
+    } = dirt;
     if *any_dirty && classes.is_none() {
         // Every class's rows can be stale: classify them all from the links.
         return structural_classes(&EvalStop::none(), store, resolver, uris, &[], guard, None)
