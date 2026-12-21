@@ -802,7 +802,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     subscriber(&ctx),
                 )
                 .await;
-            subscribed(&perspective, &ctx, &connection_id, opened).await
+            subscribed(&perspective, &ctx, &connection_id, &gate, opened).await
         }
         (None, Some(sparql)) => {
             // Live queries are SPARQL; Prolog live queries were removed.
@@ -820,7 +820,7 @@ async fn subscribe(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
                     subscriber(&ctx),
                 )
                 .await;
-            subscribed(&perspective, &ctx, &connection_id, opened).await
+            subscribed(&perspective, &ctx, &connection_id, &gate, opened).await
         }
         _ => Err(WsRpcError::bad_request(
             "Pass exactly one of 'model' and 'sparql'",
@@ -863,11 +863,14 @@ fn subscriber(ctx: &RequestContext) -> Option<String> {
 /// cancelled it disposes the id next, and that dispose may have found nothing yet, so the
 /// subscription would stay with nobody holding it. The cancel reached the executor before
 /// the dispose, so a dispose that ran before the subscription was registered left the call
-/// cancelled by now.
+/// cancelled by now. The dispose is scoped to the call's own registration: the client may
+/// have disposed the id and opened it again while this call was out, and the replacement
+/// is not this call's to end.
 async fn subscribed(
     perspective: &PerspectiveInstance,
     ctx: &RequestContext,
     connection_id: &str,
+    gate: &crate::perspectives::sparql_store::EvalGate,
     opened: Result<(String, u64, String), anyhow::Error>,
 ) -> Result<Value, WsRpcError> {
     let (subscription_id, revision, result) = opened.map_err(|e| {
@@ -877,9 +880,11 @@ async fn subscribed(
             query_eval_error_ws(e)
         }
     })?;
+    #[cfg(test)]
+    cancelled_subscribe_gate::at().await;
     if ctx.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
         perspective
-            .dispose_query_subscription(&subscription_id, connection_id)
+            .dispose_opened_subscription(&gate.stop(), &subscription_id, connection_id)
             .await;
         return Err(WsRpcError {
             data: None,
@@ -893,6 +898,35 @@ async fn subscribed(
         result: result_json(&result),
         revision,
     })?)
+}
+
+/// Test hook: a one-shot hold where `subscribed` looks at the cancel token
+/// after an open completed — where a client's cancel, dispose and re-open
+/// of the id can land. `arm` returns (fires when a call reaches the hold,
+/// releases it).
+#[cfg(test)]
+pub(crate) mod cancelled_subscribe_gate {
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    static HOLD: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>> = Mutex::new(None);
+
+    /// Hold the next `subscribed` that reached its cancel check.
+    pub(crate) fn arm() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (at, at_rx) = oneshot::channel();
+        let (go, go_rx) = oneshot::channel();
+        *HOLD.lock().unwrap() = Some((at, go_rx));
+        (at_rx, go)
+    }
+
+    /// Inside `subscribed`: signals an armed hold and waits for its release.
+    pub(super) async fn at() {
+        let Some((at, go)) = HOLD.lock().unwrap().take() else {
+            return;
+        };
+        let _ = at.send(());
+        let _ = go.await;
+    }
 }
 
 /// `perspective.resyncSubscription { uuid, subscriptionId }` →

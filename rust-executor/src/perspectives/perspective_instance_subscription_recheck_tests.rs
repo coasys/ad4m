@@ -228,6 +228,144 @@ async fn each_result_lands_on_its_own_subscription_and_passes_stay_in_order() {
     }
 }
 
+/// A pass collects ids and query inputs, then admits each eval on the
+/// shared slots: a re-check can still be queued when the client disposes
+/// its subscription and registers the id again. The queued result is the
+/// dead registration's — committing it to the replacement would publish
+/// one query's output as a revision of another's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_queued_over_an_id_since_reused_commits_nothing_to_the_replacement() {
+    const OLD: &str = "SELECT ?s ?o WHERE { ?s <ns://old> ?o }";
+    const NEW: &str = "SELECT ?s ?o WHERE { ?s <ns://new> ?o }";
+    let (p, _, _) = setup_perspective_no_llm(&[]).await;
+    p.subscribe_and_query(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        OLD.into(),
+        "s".into(),
+        "c".into(),
+        None,
+    )
+    .await
+    .expect("subscribe");
+    add_links(&p, "ns://old", 0..1); // the queued re-check's result differs
+
+    let gate = subscriptions::evaluations::Gate::install(&p.uuid);
+    let pass = tokio::spawn({
+        let p = p.clone();
+        async move {
+            p.check_subscribed_queries(ChangedPredicates::CheckAll)
+                .await
+        }
+    });
+    gate.arrivals(1).await; // the re-check collected "s" and is held
+
+    // The client disposes and re-registers the id while the eval waits.
+    assert!(p.dispose_query_subscription("s", "c").await);
+    let replacement_first = p.sparql_query(NEW.into()).expect("query");
+    p.open_subscription(
+        "s".into(),
+        SubscribedQuery::new(NEW.into(), "c".into(), None),
+        {
+            let first = replacement_first.clone();
+            async move { Ok(first) }
+        },
+    )
+    .await
+    .expect("re-register");
+    let mut rx = get_global_pubsub().await.subscribe_events();
+    gate.open();
+    pass.await.unwrap();
+
+    assert_eq!(
+        p.subscription_state("s", "c").await,
+        Some((0, replacement_first)),
+        "the dead re-check wrote its result over the replacement"
+    );
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            event.topic != Topic::PerspectiveQuerySubscription
+                || event.payload["subscriptionId"] != "s",
+            "the dead re-check published on the replacement: {event:?}"
+        );
+    }
+}
+
+/// After a pass commits its results the updates deliver — under a fresh
+/// look at the registry: a dispose and re-open of the id in between means
+/// the update was the dead registration's, and publishing it would deliver
+/// the dead query's revision to the replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_update_of_a_since_replaced_registration_is_not_delivered() {
+    const OLD: &str = "SELECT ?s ?p ?o WHERE { ?s <ns://old> ?o }";
+    const NEW: &str = "SELECT ?s ?p ?o WHERE { ?s <ns://new> ?o }";
+    let (p, _, _) = setup_perspective_no_llm(&[]).await;
+    p.subscribe_and_query(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        OLD.into(),
+        "s".into(),
+        "c".into(),
+        None,
+    )
+    .await
+    .expect("subscribe");
+    add_links(&p, "ns://old", 0..1); // the re-check's result differs
+
+    // The pass commits, then holds where it delivers.
+    let gate = subscriptions::evaluations::gate(&p.uuid, "delivery");
+    let pass = tokio::spawn({
+        let p = p.clone();
+        async move {
+            p.check_subscribed_queries(ChangedPredicates::CheckAll)
+                .await
+        }
+    });
+    gate.arrivals(1).await; // "s" committed revision 1 and waits to deliver
+
+    // The client disposes and re-registers the id before delivery.
+    assert!(p.dispose_query_subscription("s", "c").await);
+    let replacement_first = p.sparql_query(NEW.into()).expect("query");
+    p.open_subscription(
+        "s".into(),
+        SubscribedQuery::new(NEW.into(), "c".into(), None),
+        {
+            let first = replacement_first.clone();
+            async move { Ok(first) }
+        },
+    )
+    .await
+    .expect("re-register");
+    let mut rx = get_global_pubsub().await.subscribe_events();
+    gate.open();
+    pass.await.unwrap();
+    assert!(!gate.gave_up(), "the pass waited out the hold");
+
+    // A sentinel on the same channel: a write the replacement re-runs for,
+    // whose row the dead registration's update does not carry.
+    add_links(&p, "ns://new", 1..2);
+    p.check_subscribed_queries(ChangedPredicates::CheckAll)
+        .await;
+    let first_update_for_s = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = match rx.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("pubsub receiver closed: {e}"),
+            };
+            if event.topic == Topic::PerspectiveQuerySubscription
+                && event.payload["subscriptionId"] == "s"
+            {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the replacement's own update never arrived");
+    assert!(
+        first_update_for_s.payload.to_string().contains("v000001"),
+        "the dead registration's update was delivered: {first_update_for_s:?}"
+    );
+}
+
 /// Pass time and the longest stall of a sibling on the same task, for 1, 10
 /// and 50 subscriptions. Prints a table; run with `--ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

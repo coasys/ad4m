@@ -721,6 +721,64 @@ async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
     assert!(update.contains("ad4m://message/1"), "{update}");
 }
 
+/// `refresh_abstract_subscriptions` resolves a stale subscription's classes
+/// outside the registry lock; the entry under the id can change before the
+/// commit — a dispose and re-open is a different registration, and the dead
+/// entry's resolution is not written over the replacement's own classes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_over_a_reused_id_writes_nothing_to_the_replacement() {
+    let (mut p, _shapes, ctx) =
+        setup_perspective_no_llm(&[("TextContent", TEXT_CONTENT_SDNA), ("Chat", CHAT_SDNA)]).await;
+    // "s" reads the abstract TextContent at the current shapes generation.
+    p.model_subscribe_and_query(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        one("TextContent"),
+        ALL.into(),
+        "s".into(),
+        "c".into(),
+        None,
+    )
+    .await
+    .expect("subscribe");
+    // Installing a class bumps the generation: "s" is stale.
+    install(&mut p, &ctx, "Message", MESSAGE_SDNA).await;
+
+    // The refresh resolves "s"'s classes, then holds before it commits.
+    let gate = subscriptions::evaluations::gate(&p.uuid, "refresh");
+    let refresh = tokio::spawn({
+        let p = p.clone();
+        async move { p.refresh_abstract_subscriptions().await }
+    });
+    gate.arrivals(1).await;
+
+    // The client disposes "s" and subscribes it again, concrete Chat now.
+    assert!(p.dispose_query_subscription("s", "c").await);
+    p.model_subscribe_and_query(
+        &crate::perspectives::sparql_store::EvalStop::none(),
+        one("Chat"),
+        ALL.into(),
+        "s".into(),
+        "c".into(),
+        None,
+    )
+    .await
+    .expect("re-register");
+    gate.open();
+    let changed = refresh.await.unwrap();
+    assert!(!gate.gave_up(), "the refresh waited out the hold");
+    assert!(
+        !changed.contains("s"),
+        "the stale resolution is the disposed registration's, not this one's"
+    );
+    let queries = p.subscribed_queries.lock().await;
+    let params = queries["s"].model_query_params.as_ref().unwrap();
+    assert_eq!(params.classes, one("Chat"));
+    assert!(
+        params.abstract_read.is_none(),
+        "Chat is concrete: the stale resolution wrote over the replacement"
+    );
+}
+
 /// The built-in TextContent (#1446) is read by its URI, never from the
 /// store: an app class registered under the name `TextContent`, here with
 /// another property, changes neither what the built-in reads, nor that it
