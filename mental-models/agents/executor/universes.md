@@ -7,3 +7,5 @@ A **universe** (`development`, `staging`, `production`, `local`) is one deployme
 **Parent:** [Executor](README.md)
 
 Details (fields, sealing, hash canonicalization, regeneration, current limits): [Universes and bootstrap seeds](../../../docs-src/pages/developer-guides/universes.mdx).
+
+**Unyt transport URLs per universe.** A seed may carry `unytBootstrapUrl`, `unytRelayUrl` and `unytAuthUrl` for its trusted non-MainNet signer (only `development` does: `bootstrap.ad4m.dev:4433` for bootstrap and relay, no auth). `unytJoin` resolves such a signer's URLs as provision `network_config` → environment (`AD4M_UNYT_*_URL`, development/local only) → seed → refuse. Auth is optional: no auth URL anywhere means no hc-auth material and none in the Unyt space override. The MainNet signer keeps its pinned URLs. `runtime.info.universe` shows the seed's Unyt URLs when set.

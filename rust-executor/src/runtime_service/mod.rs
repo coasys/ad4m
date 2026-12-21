@@ -50,6 +50,47 @@ pub struct BootstrapSeed {
     pub bootstrap_store_gateway: String,
     #[serde(rename = "unytTrustedSigners")]
     pub unyt_trusted_signers: Vec<String>,
+    /// Unyt transport URLs for a trusted signer that is not the MainNet signer (optional; only
+    /// the development seed sets them). A provision's `network_config` comes first, then (in a
+    /// universe that accepts overrides) `AD4M_UNYT_*_URL`, then these
+    /// (`unyt_join::network_urls_for_signer`).
+    #[serde(
+        rename = "unytBootstrapUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unyt_bootstrap_url: Option<String>,
+    #[serde(
+        rename = "unytRelayUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unyt_relay_url: Option<String>,
+    #[serde(
+        rename = "unytAuthUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unyt_auth_url: Option<String>,
+}
+
+impl BootstrapSeed {
+    /// The seed's Unyt transport URLs (bootstrap, relay, auth) when it sets bootstrap and relay.
+    /// The auth URL is optional: an empty one means the network needs no hc-auth material
+    /// (`unyt_service::setup_bootstrap_auth` then makes none).
+    pub fn unyt_network_urls(&self) -> Option<(String, String, String)> {
+        let get = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Some((
+            get(&self.unyt_bootstrap_url)?,
+            get(&self.unyt_relay_url)?,
+            get(&self.unyt_auth_url).unwrap_or_default(),
+        ))
+    }
 }
 
 /// Shared universe names and folder suffixes. The build supplies a default; an explicit
@@ -244,7 +285,10 @@ pub fn universe_info() -> crate::types::UniverseDescriptor {
         }),
         link_server: public_url(&seed.link_server),
         bootstrap_store_gateway: public_url(&seed.bootstrap_store_gateway),
-        unyt_trusted_signers: seed.unyt_trusted_signers,
+        unyt_trusted_signers: seed.unyt_trusted_signers.clone(),
+        unyt_bootstrap_url: seed.unyt_bootstrap_url.as_deref().map(public_url),
+        unyt_relay_url: seed.unyt_relay_url.as_deref().map(public_url),
+        unyt_auth_url: seed.unyt_auth_url.as_deref().map(public_url),
     }
 }
 
