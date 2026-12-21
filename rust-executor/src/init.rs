@@ -29,6 +29,11 @@ pub fn init(
 
     // Nothing is touched before the seed and the data folder are known to be this build's
     // universe: the cleanup below deletes state.
+    let seed_origin = if bootstrap_seed.is_some() {
+        SeedOrigin::Operator
+    } else {
+        SeedOrigin::BuiltIn
+    };
     let seed_file_data = read_seed(bootstrap_seed)?;
     check_seed_universe(&seed_file_data, &app_data_path)?;
 
@@ -64,10 +69,128 @@ pub fn init(
         fs::write(last_seen_file, AD4M_VERSION.to_string())?;
     }
 
-    //Write the mainnet seed to the data directory
+    //Write the mainnet seed to the data directory. The origin goes first: a seed file is never
+    //newer than the record of where it came from.
+    write_seed_origin(&app_data_path, seed_origin)?;
     write_seed_config(&app_data_path, &seed_file_data)?;
 
     Ok(())
+}
+
+/// Where the data folder's seed came from, recorded by `init` in `SEED_ORIGIN_FILE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedOrigin {
+    /// The compiled-in seed of the selected universe: `run` may replace it with a newer one.
+    BuiltIn,
+    /// A seed the operator gave to `init --seed`: `run` never replaces it.
+    Operator,
+}
+
+/// The record of the seed's origin: `built-in` or `operator`.
+const SEED_ORIGIN_FILE: &str = "mainnet_seed.origin";
+
+/// The copy of a seed that `run` replaced in a folder without an origin record.
+const SEED_BACKUP_FILE: &str = "mainnet_seed.seed.bak";
+
+fn write_seed_origin(app_data_path: &Path, origin: SeedOrigin) -> Result<(), Box<dyn Error>> {
+    let text = match origin {
+        SeedOrigin::BuiltIn => "built-in",
+        SeedOrigin::Operator => "operator",
+    };
+    fs::write(app_data_path.join(SEED_ORIGIN_FILE), text)?;
+    Ok(())
+}
+
+/// `None` when the folder has no origin record (`init` of an older build wrote the seed).
+fn read_seed_origin(app_data_path: &Path) -> Option<SeedOrigin> {
+    match fs::read_to_string(app_data_path.join(SEED_ORIGIN_FILE))
+        .ok()?
+        .trim()
+    {
+        "built-in" => Some(SeedOrigin::BuiltIn),
+        "operator" => Some(SeedOrigin::Operator),
+        _ => None,
+    }
+}
+
+/// True when `folder` holds the same system languages and trusted agents as `built_in`: it is a
+/// copy of a built-in seed and differs only in service fields (URLs, signers, identity store).
+fn same_languages(folder: &BootstrapSeed, built_in: &BootstrapSeed) -> bool {
+    folder.trusted_agents == built_in.trusted_agents
+        && folder.known_link_languages == built_in.known_link_languages
+        && folder.direct_message_language == built_in.direct_message_language
+        && folder.agent_language == built_in.agent_language
+        && folder.perspective_language == built_in.perspective_language
+        && folder.neighbourhood_language == built_in.neighbourhood_language
+        && folder.file_storage_language == built_in.file_storage_language
+        && folder.language_language_bundle == built_in.language_language_bundle
+}
+
+/// For `run` without `--seed`: replaces the data folder's seed with the compiled-in seed of the
+/// selected universe when the folder's seed is an older built-in seed of the same universe. `init`
+/// writes the seed once, so without this an upgraded executor keeps running on the seed of the
+/// build that ran `init` (for example without the Unyt URLs a later seed adds).
+///
+/// Never touched: a missing seed, a seed of another universe or one that does not parse (the
+/// checks after this refuse them), a seed equal to the built-in one, and a seed the operator
+/// gave to `init --seed`. A folder that an older `init` wrote has no origin record. In development
+/// and local its seed is refreshed (a copy stays in `mainnet_seed.seed.bak`); in staging and
+/// production only when its languages and trusted agents equal the built-in seed's, which proves
+/// it is an older built-in copy and not an operator's seed.
+///
+/// Returns true when it replaced the seed.
+pub fn refresh_stale_seed(app_data_path: &Path) -> Result<bool, Box<dyn Error>> {
+    use ad4m_ldk::universe::Universe;
+    let seed_path = app_data_path.join(SEED_FILE);
+    let Ok(text) = fs::read_to_string(&seed_path) else {
+        return Ok(false);
+    };
+    let Ok(folder) = serde_json::from_str::<BootstrapSeed>(&text) else {
+        return Ok(false);
+    };
+    let universe = crate::runtime_service::selected_universe();
+    if folder.universe != universe {
+        return Ok(false);
+    }
+    let built_in_text = crate::runtime_service::embedded_seed(universe);
+    let (Ok(folder_hash), Ok(built_in_hash)) = (
+        crate::runtime_service::seed_hash(&text),
+        crate::runtime_service::seed_hash(built_in_text),
+    ) else {
+        return Ok(false);
+    };
+    if folder_hash == built_in_hash {
+        return Ok(false);
+    }
+    let origin = read_seed_origin(app_data_path);
+    let refresh = match origin {
+        Some(SeedOrigin::Operator) => false,
+        Some(SeedOrigin::BuiltIn) => true,
+        None => match universe {
+            Universe::Development | Universe::Local => true,
+            Universe::Staging | Universe::Production => {
+                let built_in: BootstrapSeed = serde_json::from_str(built_in_text)?;
+                same_languages(&folder, &built_in)
+            }
+        },
+    };
+    if !refresh {
+        info!(
+            "Keeping the data folder's {universe} seed ({folder_hash}): it differs from the \
+             built-in seed ({built_in_hash}) but is not a built-in copy"
+        );
+        return Ok(false);
+    }
+    if origin.is_none() {
+        fs::write(app_data_path.join(SEED_BACKUP_FILE), &text)?;
+        write_seed_origin(app_data_path, SeedOrigin::BuiltIn)?;
+    }
+    write_seed_config(app_data_path, built_in_text)?;
+    warn!(
+        "Refreshed the data folder's stale {universe} seed: {folder_hash} -> {built_in_hash} \
+         (the built-in seed of this executor)"
+    );
+    Ok(true)
 }
 
 /// The file that alone proves a folder is an executor's data folder: `run`'s
@@ -700,6 +823,96 @@ mod tests {
         check_data_folder_universe(dir.path()).unwrap();
         fs::write(dir.path().join(SEED_FILE), seed_of(built_for().as_str())).unwrap();
         check_data_folder_universe(dir.path()).unwrap();
+    }
+
+    fn selected_seed() -> &'static str {
+        crate::runtime_service::embedded_seed(crate::runtime_service::selected_universe())
+    }
+
+    /// The built-in seed of the selected universe without its Unyt URLs and with another relay:
+    /// what an older `init` wrote.
+    fn stale_seed() -> String {
+        let mut seed: serde_json::Value = serde_json::from_str(selected_seed()).unwrap();
+        let obj = seed.as_object_mut().unwrap();
+        obj.remove("unytBootstrapUrl");
+        obj.remove("unytRelayUrl");
+        obj.insert("holochainRelay".into(), "https://old-relay.example".into());
+        seed.to_string()
+    }
+
+    #[test]
+    fn a_stale_built_in_seed_is_refreshed() {
+        for origin in [Some("built-in"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SEED_FILE), stale_seed()).unwrap();
+            if let Some(origin) = origin {
+                fs::write(dir.path().join(SEED_ORIGIN_FILE), origin).unwrap();
+            }
+            assert!(refresh_stale_seed(dir.path()).unwrap(), "{origin:?}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                selected_seed()
+            );
+            assert_eq!(read_seed_origin(dir.path()), Some(SeedOrigin::BuiltIn));
+            assert_eq!(
+                dir.path().join(SEED_BACKUP_FILE).exists(),
+                origin.is_none(),
+                "only an unrecorded seed is backed up"
+            );
+            // A second run finds nothing to do.
+            assert!(!refresh_stale_seed(dir.path()).unwrap());
+        }
+    }
+
+    #[test]
+    fn an_operator_seed_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = stale_seed();
+        fs::write(dir.path().join(SEED_FILE), &stale).unwrap();
+        write_seed_origin(dir.path(), SeedOrigin::Operator).unwrap();
+        assert!(!refresh_stale_seed(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            stale
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_seed_with_other_languages_is_kept_outside_development() {
+        use ad4m_ldk::universe::Universe;
+        let mut seed: serde_json::Value = serde_json::from_str(&stale_seed()).unwrap();
+        seed["agentLanguage"] = "QmOperatorAgentLanguage".into();
+        let seed = seed.to_string();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SEED_FILE), &seed).unwrap();
+        let refreshed = refresh_stale_seed(dir.path()).unwrap();
+        let dev = matches!(
+            crate::runtime_service::selected_universe(),
+            Universe::Development | Universe::Local
+        );
+        assert_eq!(refreshed, dev);
+        if !dev {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                seed
+            );
+        }
+    }
+
+    #[test]
+    fn a_seed_of_another_universe_is_not_refreshed_and_still_refused() {
+        for other in other_universes() {
+            let dir = tempfile::tempdir().unwrap();
+            let seed = seed_of(other.as_str());
+            fs::write(dir.path().join(SEED_FILE), &seed).unwrap();
+            fs::write(dir.path().join(SEED_ORIGIN_FILE), "built-in").unwrap();
+            assert!(!refresh_stale_seed(dir.path()).unwrap());
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                seed
+            );
+            assert!(check_data_folder_universe(dir.path()).is_err());
+        }
     }
 
     /// A folder whose seed has no `universe` does not parse: its universe is unknown, so every

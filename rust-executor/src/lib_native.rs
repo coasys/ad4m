@@ -334,6 +334,12 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
     // this folder's active seed rather than a second compiled-in default.
+    // An upgraded executor replaces an older built-in seed of the same universe in the folder.
+    if config.bootstrap_seed.is_none() {
+        if let Err(e) = init::refresh_stale_seed(&config.data_folder()) {
+            log::warn!("Could not refresh the data folder's seed: {e}");
+        }
+    }
     let seed_path = config
         .bootstrap_seed
         .as_ref()
