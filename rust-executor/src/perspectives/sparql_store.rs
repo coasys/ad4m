@@ -2804,6 +2804,15 @@ fn consume_segment(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Arms the next [`SparqlStore::parent_edge_count`] on this thread to fire
+    /// the stop it counts under once the scan is past its first check, so a
+    /// test ends the count mid-scan rather than at entry.
+    pub(crate) static EDGE_COUNT_CANCEL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 impl SparqlStore {
     /// Create a new SparqlStore.
     ///
@@ -3213,20 +3222,32 @@ impl SparqlStore {
     /// at `cap`, so the count is exact below it and `cap` at or past it. It
     /// counts quads in `DefaultGraph` and does not apply the link guard —
     /// an estimate for the parent-scope plan, not a link count. `None` when
-    /// the store fails the read.
+    /// the store fails the read, or the eval's stop fired: the plan treats
+    /// the parent as uncountable then, and the eval the plan builds reports
+    /// the stop.
     pub(crate) fn parent_edge_count(
         &self,
+        stop: &EvalStop,
         parent: &str,
         predicate: Option<&str>,
         cap: usize,
     ) -> Option<usize> {
-        let mut count = 0;
+        let mut count: usize = 0;
         for quad in self.store.quads_for_pattern(
             Some(NamedNodeRef::new_unchecked(parent).into()),
             predicate.map(NamedNodeRef::new_unchecked),
             None,
             Some(GraphNameRef::DefaultGraph),
         ) {
+            if count.is_multiple_of(128) {
+                #[cfg(test)]
+                if count > 0 && EDGE_COUNT_CANCEL.with(|c| c.replace(false)) {
+                    stop.cancel();
+                }
+                if stop.is_stopped() {
+                    return None;
+                }
+            }
             if quad.is_err() {
                 return None;
             }

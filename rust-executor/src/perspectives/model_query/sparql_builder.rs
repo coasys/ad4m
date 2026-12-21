@@ -235,6 +235,13 @@ pub(super) fn instance_link_predicates(shape: &ModelShape) -> Vec<&str> {
     unique.into_iter().collect()
 }
 
+/// The `?predicate` filter hydration reads the shape's links under — a
+/// filter, not `VALUES`: see `predicate_in_filter`. On its own for a page
+/// the scope index gave, whose plan was never built.
+pub(super) fn instance_predicate_filter(shape: &ModelShape) -> String {
+    super::utils::predicate_in_filter(&instance_link_predicates(shape))
+}
+
 /// Cursor mode for the timestamp order: `HAVING` keeps rows strictly after
 /// the cursor's `(first timestamp, id)`, and `?source` breaks timestamp ties
 /// so the order is total and pages neither repeat nor skip rows.
@@ -273,10 +280,7 @@ pub(super) fn build_instance_sparql(
     let guard = LinkGuard::of(query);
     let selection = selection_of(&conformance, &where_extra);
 
-    let needed = instance_link_predicates(shape);
-
-    // A filter, not `VALUES`: see `predicate_in_filter`.
-    let predicate_filter = super::utils::predicate_in_filter(&needed);
+    let predicate_filter = instance_predicate_filter(shape);
 
     let pagination_suffix = if let Some(pg) = sparql_pagination {
         let mut suffix = String::new();
@@ -484,7 +488,7 @@ pub(super) fn created_at_query(
         Some(ids) => super::utils::values_or_str_filter("source", ids),
         None => format!("{conformance}\n{where_extra}"),
     };
-    let predicate_filter = super::utils::predicate_in_filter(&instance_link_predicates(shape));
+    let predicate_filter = instance_predicate_filter(shape);
     let links = hydrated_links(shape, query, &predicate_filter);
     format!(
         r#"SELECT DISTINCT ?source (MIN(?timestamp) AS ?_first_ts) WHERE {{

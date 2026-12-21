@@ -905,6 +905,11 @@ pub(super) fn links_missing_remotely(
 struct PerspectiveShapeResolver<'a> {
     cache: &'a std::sync::RwLock<HashMap<String, Arc<ModelShape>>>,
     store: &'a crate::perspectives::sparql_store::SparqlStore,
+    /// The gate the resolver's store scans (the parent-edge count) check:
+    /// under a cancelled query they answer `None` instead of scanning on
+    /// while the eval holds its slot. `EvalStop::none()` for resolver uses
+    /// outside a query's eval.
+    stop: EvalStop,
 }
 
 impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
@@ -923,7 +928,8 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
     }
 
     fn edge_count(&self, parent: &str, predicate: Option<&str>, cap: usize) -> Option<usize> {
-        self.store.parent_edge_count(parent, predicate, cap)
+        self.store
+            .parent_edge_count(&self.stop, parent, predicate, cap)
     }
 
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
@@ -1120,9 +1126,16 @@ impl PerspectiveInstance {
     /// Borrow a cache-backed `ShapeResolver` for the lifetime of a single
     /// query.  Used by `execute_model_query` for include recursion.
     fn shape_resolver(&self) -> PerspectiveShapeResolver<'_> {
+        self.shape_resolver_stopped(&EvalStop::none())
+    }
+
+    /// [`Self::shape_resolver`] under `stop`, for a resolver used inside a
+    /// query's eval: its store scans end when the eval's gate fires.
+    fn shape_resolver_stopped(&self, stop: &EvalStop) -> PerspectiveShapeResolver<'_> {
         PerspectiveShapeResolver {
             cache: &self.shape_cache,
             store: &self.sparql_store,
+            stop: stop.clone(),
         }
     }
 
@@ -4260,7 +4273,7 @@ impl PerspectiveInstance {
                 None => Ok((class_name.clone(), self.get_shape(class_name)?)),
             })
             .collect::<Result<Vec<_>, AnyError>>()?;
-        let resolver = self.shape_resolver();
+        let resolver = self.shape_resolver_stopped(stop);
 
         if let Some(filter) = produced_by_flow {
             // Inside this run's slot and under its stop: see `runner::InRun`.
@@ -7724,6 +7737,7 @@ mod tests {
         let resolver = PerspectiveShapeResolver {
             cache: &cache,
             store: &store,
+            stop: EvalStop::none(),
         };
         let shape = Arc::new(message_shape());
         let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
@@ -7753,6 +7767,7 @@ mod tests {
         let resolver = PerspectiveShapeResolver {
             cache: &cache,
             store: &store,
+            stop: EvalStop::none(),
         };
         assert_eq!(
             resolver.member_count("Message"),
