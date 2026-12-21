@@ -35,8 +35,12 @@
 //!   changed one tests its links. The chunks write to shadow graphs and one transaction at
 //!   the end swaps them in, so a raw read of the derived graphs sees the old complete set
 //!   until the swap commits. A swap that would write more than [`SWAP_MAX_ROWS`] rows gives
-//!   the atomic publish up instead — it would hold the writer for minutes — and every class
-//!   is marked dirty while [`rebuild_committed`] rewrites the graphs chunk-wise.
+//!   the atomic publish up instead — one transaction's write batch and commit would grow
+//!   faster than the row count — and every class is marked dirty while [`rebuild_committed`]
+//!   rewrites the graphs chunk-wise. The chunked path does not let link writes through
+//!   either: they wait for the whole rebuild under the same lock, as they do on a first
+//!   install — the bound is what keeps a small rebuild's publish short, not what frees
+//!   writers.
 //!   [`rebuild`] — every subject again, in one transaction — stays
 //!   for the callers that write inside their own transaction.
 //! - A bulk import: the store is `types_dirty` from before the load commits until the rebuild
@@ -407,11 +411,14 @@ thread_local! {
 
 /// The most rows [`swap_derived`] may write in its one transaction —
 /// removals, shadow copies and `rdfs:subClassOf` rewrites counted together.
-/// It commits under the caller's writer lock, so a swap of ~1M-member scale
-/// would stall every link write behind it for minutes; past the bound the
-/// publish takes the chunked path instead (see [`rebuild_classes`]).
-/// Measured on a ~1M-member class: 5,000,014 rows in 127.5 s ≈ 39K rows/s —
-/// a bound of forty thousand rows keeps the swap at about a second.
+/// It commits under the caller's writer lock, so the bound is what keeps a
+/// small rebuild's writer hold short: forty thousand rows is about a
+/// second. Past the bound the publish takes the chunked path instead (see
+/// [`rebuild_classes`]) — not to let link writes through: they wait for the
+/// whole chunked rebuild under the same lock, as they do on a first
+/// install. The chunked path exists because one transaction's write batch
+/// and commit grow faster than the row count, not to free the writer.
+/// Measured on a ~1M-member class: 5,000,014 rows in 127.5 s ≈ 39K rows/s.
 const SWAP_MAX_ROWS: usize = 40_000;
 
 // A test lowers `SWAP_MAX_ROWS` so a small rebuild takes the chunked
@@ -922,14 +929,17 @@ fn derive_partial(
 /// swap commits, the same boundary the merge base gave it; a failure before it leaves the
 /// derived graphs whole, and the staged shadow rows are dropped (`ClearShadowsOnAbort`).
 ///
-/// One bound on that swap: it commits under the caller's writer lock, so a rebuild whose
-/// publish would write more than [`SWAP_MAX_ROWS`] rows — a ~1M-member class — would stall
-/// every link write for minutes. Past the bound the publish gives the swap up and takes the
-/// chunked path instead: `mark_all_dirty` (the caller marks every class dirty, so no index
-/// read sees the graphs mid-rewrite) then [`rebuild_committed`] clears all the graphs, the
-/// staged shadows included, and derives everything. The trade-off the bound buys: every
-/// class reads structurally for the rest of that rebuild, not only the changed ones — cheap
-/// insurance, since the fallback only runs where the atomic publish was already expensive.
+/// One bound on that swap: [`SWAP_MAX_ROWS`] keeps a small rebuild's publish — committed
+/// under the caller's writer lock — to about a second. Past the bound the publish gives the
+/// swap up and takes the chunked path instead — a ~1M-member swap's write batch and commit
+/// would grow faster than the row count in one transaction. The chunked path is no release
+/// for writers: link writes wait for the whole rebuild under the same lock, as they do on a
+/// first install. `mark_all_dirty` (the caller marks every class dirty, so no index read
+/// sees the graphs mid-rewrite) then [`rebuild_committed`] clears all the graphs, the
+/// staged shadows included, and derives everything. The trade-off the fallback takes:
+/// every class reads structurally for the rest of that rebuild, not only the changed
+/// ones — cheap insurance, since it runs only where the atomic publish was already
+/// expensive.
 pub fn rebuild_classes(
     store: &Store,
     old: &TypeRules,

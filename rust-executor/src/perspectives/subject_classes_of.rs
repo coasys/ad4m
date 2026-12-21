@@ -363,7 +363,10 @@ pub(crate) fn indexed_class_iris_of(
         let before = store.type_dirt();
         #[cfg(test)]
         DIRT_MID_READ.with(|mark| {
-            if let Some(observe) = mark.borrow_mut().take() {
+            // The borrow ends before `observe` runs: a hook that drives a
+            // write may re-enter this function.
+            let observe = mark.borrow_mut().take();
+            if let Some(observe) = observe {
                 observe(store);
             }
         });

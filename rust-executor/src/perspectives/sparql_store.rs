@@ -10599,14 +10599,16 @@ mod tests {
 
     /// A rebuild that completes between a reader's two dirt observations moves
     /// the snapshot's version although the dirt reads `Clean` both times: the
-    /// row reads that crossed the cleared graphs are not trusted, and the
-    /// retried read keeps the unchanged class in its answer.
+    /// row reads that crossed the cleared graphs are not trusted. The read
+    /// here crosses the chunked rebuild's cleared window — `t://m`'s row is
+    /// absent inside it — so the read retries or answers structurally, and
+    /// the retried read keeps the unchanged class in its answer.
     #[test]
     fn a_rebuild_completing_mid_read_moves_the_dirt_snapshot() {
         use crate::perspectives::model_query::test_helpers::{
             flag, prop, shape, StaticShapeResolver,
         };
-        use crate::perspectives::subject_classes_of::indexed_class_iris_of;
+        use crate::perspectives::subject_classes_of::{indexed_class_iris_of, DIRT_MID_READ};
 
         let signer = TestSigner::generate();
         let svc = new_service();
@@ -10616,6 +10618,19 @@ mod tests {
             required: vec!["t://body".into()],
             single: vec![],
         };
+        // Message is a registered concrete class, so a read whose dirt mark
+        // covers every class can still name it — structurally, from the
+        // links.
+        for (p, o) in [
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://SubjectClass",
+            ),
+            ("ad4m://shape", "t://MessageShape"),
+        ] {
+            svc.add_link(&make_link(&signer, "t://Message", p, o))
+                .unwrap();
+        }
         svc.set_type_rules(TypeRules {
             classes: vec![post_rule(&["t://text"]), message_rule()],
             ..Default::default()
@@ -10630,43 +10645,7 @@ mod tests {
         ] {
             svc.add_link(&make_link(&signer, "t://m", p, o)).unwrap();
         }
-
-        let before = svc.type_dirt();
-        // The window a reader crosses: inside the chunked rebuild, after the
-        // clear, the unchanged class's rows are gone.
-        type_index::TYPE_COMMITTED_CLEARED.with(|m| {
-            *m.borrow_mut() = Some(Box::new(|raw: &Store| {
-                assert_eq!(
-                    raw.quads_for_pattern(
-                        Some(NamedNodeRef::new_unchecked("t://m").into()),
-                        Some(NamedNodeRef::new_unchecked(type_index::RDF_TYPE)),
-                        None,
-                        Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
-                            type_index::ALL_GRAPH
-                        ))),
-                    )
-                    .count(),
-                    0,
-                    "the cleared window holds no row for the unchanged class"
-                );
-            }));
-        });
-        type_index::SWAP_MAX_ROWS_TEST.with(|b| b.set(Some(0)));
-        svc.set_type_rules(TypeRules {
-            classes: vec![post_rule(&["t://text", "t://image"]), message_rule()],
-            ..Default::default()
-        })
-        .unwrap();
-        type_index::SWAP_MAX_ROWS_TEST.with(|b| b.set(None));
-        let after = svc.type_dirt();
-        assert_ne!(
-            before, after,
-            "the snapshot moves although the dirt is Clean before and after"
-        );
-        assert!(!after.any);
-
-        // The retried read answers the unchanged class from the repaired rows.
-        let resolver = StaticShapeResolver::new();
+        let resolver = std::sync::Arc::new(StaticShapeResolver::new());
         resolver.register(
             "Message",
             shape(
@@ -10688,16 +10667,98 @@ mod tests {
                 ],
             ),
         );
+
+        // A read's first dirt snapshot, taken before the write: the index is
+        // clean.
+        let before = svc.type_dirt();
+        assert!(!before.any);
+
+        // What the read's row reads can find mid-rebuild: the chunked
+        // fallback clears the derived graphs before it rewrites them, so
+        // inside the window t://m's index row is absent — the torn set a
+        // clean-snapshot read would trust. A class read inside the window
+        // answers structurally instead: the dirt marks every class.
+        let cleared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let svc = svc.clone();
+            let cleared = cleared.clone();
+            let resolver = resolver.clone();
+            type_index::TYPE_COMMITTED_CLEARED.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |raw: &Store| {
+                    cleared.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(
+                        raw.quads_for_pattern(
+                            Some(NamedNodeRef::new_unchecked("t://m").into()),
+                            Some(NamedNodeRef::new_unchecked(type_index::RDF_TYPE)),
+                            None,
+                            Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+                                type_index::ALL_GRAPH
+                            ))),
+                        )
+                        .count(),
+                        0,
+                        "the cleared window holds no row for the unchanged class"
+                    );
+                    assert_eq!(
+                        type_index::types_of(&svc, type_index::ALL_GRAPH, "t://m"),
+                        Vec::<String>::new(),
+                        "t://m's classes read while its row is absent"
+                    );
+                    assert_eq!(
+                        indexed_class_iris_of(
+                            &svc,
+                            type_index::ALL_GRAPH,
+                            resolver.as_ref(),
+                            &["t://m".to_string()],
+                        )
+                        .get("t://m"),
+                        Some(&vec!["t://Message".to_string()]),
+                        "a read inside the window answers structurally, not from the absent rows"
+                    );
+                }));
+            });
+        }
+
+        // The chunked rebuild — forced by a bound of zero — lands between
+        // the read's dirt snapshot and its row reads: the race a shape write
+        // under the writer lock gives an index read.
+        type_index::SWAP_MAX_ROWS_TEST.with(|b| b.set(Some(0)));
+        DIRT_MID_READ.with(|m| {
+            *m.borrow_mut() = Some(Box::new(move |store: &SparqlStore| {
+                store
+                    .set_type_rules(TypeRules {
+                        classes: vec![post_rule(&["t://text", "t://image"]), message_rule()],
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }));
+        });
         let out = indexed_class_iris_of(
             &svc,
             type_index::ALL_GRAPH,
-            &resolver,
+            resolver.as_ref(),
             &["t://m".to_string()],
         );
+        type_index::SWAP_MAX_ROWS_TEST.with(|b| b.set(None));
+        assert!(
+            cleared.load(std::sync::atomic::Ordering::SeqCst),
+            "the rebuild ran its cleared window while the read was mid-flight"
+        );
+
+        // The read's second dirt snapshot: the dirt is Clean again but the
+        // version moved — the read retries rather than trust the rows it
+        // read across the cleared graphs, and the answer keeps the
+        // unchanged class.
+        let after = svc.type_dirt();
+        assert_ne!(
+            before, after,
+            "the snapshot moves although the dirt is Clean before and after"
+        );
+        assert!(!after.any);
         assert_eq!(
             out.get("t://m"),
             Some(&vec!["t://Message".to_string()]),
-            "the unchanged class stays in the response"
+            "the read retried or answered structurally: the unchanged class stays in the response"
         );
     }
 
