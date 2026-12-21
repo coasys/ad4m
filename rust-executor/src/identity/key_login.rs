@@ -40,8 +40,8 @@ use super::types::{
 };
 use super::verdict::{KeyVerdict, VerdictChange};
 use crate::agent::capabilities::{
-    get_user_default_capabilities, grant_caps_for, AuthInfo, AGENT_AUTH_CAPABILITY,
-    AGENT_UPDATE_CAPABILITY, TOKEN_EXPIRY_LEEWAY_SECONDS,
+    check_auth_info_bounds, get_user_default_capabilities, grant_caps_for, AuthInfo,
+    AGENT_AUTH_CAPABILITY, AGENT_UPDATE_CAPABILITY, TOKEN_EXPIRY_LEEWAY_SECONDS,
 };
 use crate::agent::grants::{self, Grants, KeyBinding, KeyGrant, LiveGrant};
 use crate::agent::session::{Principal, Session};
@@ -123,6 +123,8 @@ pub enum KeyLoginError {
     Code,
     /// Too many challenges are open.
     TooManyChallenges,
+    /// Too many web login codes wait to be redeemed.
+    TooManyCodes,
     /// The session may not do this: the message says what it lacks.
     Forbidden(String),
     /// The call does not fit the session (no key-bound grant, no identity to sign for) or the
@@ -146,6 +148,7 @@ impl KeyLoginError {
             KeyLoginError::Grant => "grant",
             KeyLoginError::Code => "code",
             KeyLoginError::TooManyChallenges => "too-many-challenges",
+            KeyLoginError::TooManyCodes => "too-many-codes",
             KeyLoginError::Forbidden(_) => "forbidden",
             KeyLoginError::BadRequest(_) => "bad-request",
             KeyLoginError::Internal(_) => "internal",
@@ -178,7 +181,9 @@ impl From<KeyLoginError> for WsRpcError {
                 message: code.into(),
                 data: None,
             },
-            KeyLoginError::TooManyChallenges => WsRpcError::too_many_requests(code),
+            KeyLoginError::TooManyChallenges | KeyLoginError::TooManyCodes => {
+                WsRpcError::too_many_requests(code)
+            }
             KeyLoginError::Forbidden(m) => WsRpcError::forbidden(m),
             KeyLoginError::BadRequest(m) => WsRpcError::bad_request(m),
             KeyLoginError::Internal(m) => WsRpcError::internal(m),
@@ -431,6 +436,24 @@ fn check_shape(
         (KeyPurpose::Renew, None) => bad("a renew statement names the grant it renews"),
         _ => Ok(()),
     }
+}
+
+/// An app id is the app's own name for itself: 1 to 64 of `[A-Za-z0-9-_.]`, not starting with
+/// `.`. Nothing looks it up. A refusal echoes at most its first 64 characters.
+fn check_app_id(app_id: &str) -> Result<(), KeyLoginError> {
+    if !app_id.is_empty()
+        && app_id.len() <= 64
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !app_id.starts_with('.')
+    {
+        return Ok(());
+    }
+    let shown: String = app_id.chars().take(64).collect();
+    Err(KeyLoginError::BadRequest(format!(
+        "{shown:?} is not an app id"
+    )))
 }
 
 fn check_identity(statement: &KeyStatement) -> Result<(), KeyLoginError> {
@@ -750,7 +773,7 @@ pub async fn login(
     params: LoginWithKeyParams,
     now: u64,
 ) -> Result<LoginWithKeyResult, KeyLoginError> {
-    let LoginWithKeyParams { proof, app, app_id } = params;
+    let LoginWithKeyParams { proof, mut app } = params;
     let statement = &proof.statement;
     if !service.challenges.consume(&statement.challenge, now) {
         return Err(KeyLoginError::Challenge);
@@ -765,36 +788,44 @@ pub async fn login(
         true,
     )?;
     check_identity(statement)?;
+    // A web login is granted what its signed statement says, nothing the call adds: the
+    // call's own capabilities are refused, the statement's stand in their place.
+    let web_app = match (&statement.client, &statement.app) {
+        (SessionClient::Native, None) => None,
+        (SessionClient::Native, Some(_)) => {
+            return Err(KeyLoginError::BadRequest(
+                "a native statement names no app".into(),
+            ))
+        }
+        (SessionClient::Web { .. }, None) => {
+            return Err(KeyLoginError::BadRequest(
+                "a web login names its app in the statement".into(),
+            ))
+        }
+        (SessionClient::Web { origin }, Some(signed)) => {
+            if app.capabilities.is_some() {
+                return Err(KeyLoginError::BadRequest(
+                    "a web login's capabilities are the statement's".into(),
+                ));
+            }
+            app.capabilities = Some(signed.capabilities.clone());
+            Some((origin, signed.app_id.as_str()))
+        }
+    };
     let mut auth = AuthInfo::try_from(app).map_err(KeyLoginError::BadRequest)?;
+    // The sizes first: nothing below, the signature included, works on more than the bounds.
+    check_auth_info_bounds(&auth).map_err(KeyLoginError::BadRequest)?;
+    if let Some((_, app_id)) = web_app {
+        check_app_id(app_id)?;
+    }
     check_audience(statement, &executor_did()?, &service.audiences, now)?;
     if !signature_holds(&proof) {
         return Err(KeyLoginError::Signature);
     }
-    let web_app = match &statement.client {
-        SessionClient::Native => None,
-        SessionClient::Web { origin } => {
-            let app_id = app_id
-                .as_deref()
-                .ok_or_else(|| KeyLoginError::BadRequest("a web login names its appId".into()))?;
-            // The app's name for itself, kept with the grant; no registry reads it.
-            if app_id.is_empty()
-                || app_id.len() > 64
-                || !app_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                || app_id.starts_with('.')
-            {
-                return Err(KeyLoginError::BadRequest(format!(
-                    "{app_id:?} is not an app id"
-                )));
-            }
-            Some((origin, app_id))
-        }
-    };
     let key = admitted_key(service, statement).await?;
     // A web login never holds the operator role: it gets the grant of the agent that speaks
-    // for the identity, within what it asked for. The grant names the page and the app it was
-    // made for; a renewal holds it to that origin.
+    // for the identity, within what its statement asked for. The grant keeps the signed origin
+    // as `app_url` and the signed app id; a renewal holds it to that origin.
     if let Some((origin, app_id)) = web_app {
         auth.app_url = Some(origin.clone());
         auth.app_id = Some(app_id.to_string());
@@ -950,7 +981,11 @@ pub async fn renew(
         true,
     )?;
     // A web statement renews only a grant made for its origin, and a web grant only a web
-    // statement.
+    // statement. A renewal names no app: it keeps the grant's own app and capabilities and
+    // can add none.
+    if statement.app.is_some() {
+        return Err(KeyLoginError::BadRequest("a renewal names no app".into()));
+    }
     match &statement.client {
         SessionClient::Web { origin } => {
             if grant.auth.app_url.as_deref() != Some(origin.as_str()) {
@@ -1252,6 +1287,7 @@ pub fn sign_statement(unsigned: UnsignedKeyStatement) -> Result<SignedKeyStateme
         client: unsigned.client,
         code_challenge: None,
         grant: unsigned.grant,
+        app: None,
         issued_at: unsigned.issued_at,
     };
     let bytes = signing_bytes(SESSION_DOMAIN, &statement)
@@ -1735,6 +1771,7 @@ mod tests {
     };
     use crate::identity::device::{enc_key_of, multikey_of as device_multikey};
     use crate::identity::resolver::Resolver;
+    use crate::identity::types::StatementApp;
     use crate::types::{AuthInfoInput, CapabilityInput, ResourceInput};
     use ad4m_identity_core::build::{add_unsigned, cosign, revoke, sign_domain, Signer};
     use ad4m_identity_core::{DeviceKey, KeyLife};
@@ -1868,6 +1905,7 @@ mod tests {
                 client: SessionClient::Native,
                 code_challenge: None,
                 grant: None,
+                app: None,
                 issued_at: now(),
             }
         }
@@ -1959,11 +1997,7 @@ mod tests {
     }
 
     fn params(proof: SignedKeyStatement) -> LoginWithKeyParams {
-        LoginWithKeyParams {
-            proof,
-            app: app(),
-            app_id: None,
-        }
+        LoginWithKeyParams { proof, app: app() }
     }
 
     /// A native login: the session it opened.
@@ -2081,6 +2115,14 @@ mod tests {
     /// RFC 7636 appendix B: its S256 is the statement's `codeChallenge`.
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
+    /// The app a web statement names in these tests.
+    fn web_app() -> StatementApp {
+        StatementApp {
+            app_id: "coasys-app".into(),
+            capabilities: app().capabilities.unwrap(),
+        }
+    }
+
     impl World {
         /// A web login statement of `key` for `origin`, bound to `VERIFIER`.
         fn web_statement(&self, key: &SigningKey, origin: &str) -> KeyStatement {
@@ -2089,23 +2131,26 @@ mod tests {
                 origin: origin.into(),
             };
             statement.code_challenge = Some(connect::s256(VERIFIER));
+            statement.app = Some(web_app());
             statement
         }
 
-        /// A web login as `app_id`, for the origin `WEB_ORIGIN`.
+        /// A web login for the origin `WEB_ORIGIN`, whose statement names `app`.
         async fn web_login(
             &self,
-            app_id: Option<&str>,
+            app: Option<StatementApp>,
         ) -> Result<LoginWithKeyResult, KeyLoginError> {
-            let proof = signed(self.web_statement(&self.phone, WEB_ORIGIN), &self.phone);
-            let mut params = params(proof);
-            params.app_id = app_id.map(str::to_string);
+            let mut statement = self.web_statement(&self.phone, WEB_ORIGIN);
+            statement.app = app;
+            let mut params = params(signed(statement, &self.phone));
+            // A web login's capabilities are the statement's.
+            params.app.capabilities = None;
             super::login(&self.service, params, now()).await
         }
 
         /// A web login that must answer a code.
         async fn web_code(&self) -> WebLoginCode {
-            match self.web_login(Some("coasys-app")).await.unwrap() {
+            match self.web_login(Some(web_app())).await.unwrap() {
                 LoginWithKeyResult::Code(code) => code,
                 LoginWithKeyResult::Session(_) => panic!("a web login answered a token"),
             }
@@ -2255,16 +2300,181 @@ mod tests {
     #[tokio::test]
     async fn a_web_login_names_a_well_formed_app_id() {
         let (world, _bound) = main_agent_world(156).await;
-        for app_id in [None, Some("../x"), Some("a/b"), Some("")] {
+        let named = |app_id: &str| {
+            Some(StatementApp {
+                app_id: app_id.into(),
+                capabilities: app().capabilities.unwrap(),
+            })
+        };
+        for app_id in ["../x", "a/b", "", ".hidden", &"a".repeat(65)] {
             assert!(
                 matches!(
-                    world.web_login(app_id).await.err(),
+                    world.web_login(named(app_id)).await.err(),
                     Some(KeyLoginError::BadRequest(_))
                 ),
                 "{app_id:?}"
             );
         }
+        // The statement names the app: a web login without one is refused.
+        assert!(matches!(
+            world.web_login(None).await.err(),
+            Some(KeyLoginError::BadRequest(_))
+        ));
+        // A refusal echoes a bounded part of what it was given.
+        match world.web_login(named(&"x".repeat(100_000))).await.err() {
+            Some(KeyLoginError::BadRequest(m)) => assert!(m.len() < 200, "{}", m.len()),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(live_grants_of(&world.phone), 0, "no refusal leaves a grant");
+        no_operator();
+    }
+
+    #[tokio::test]
+    async fn a_web_grant_holds_exactly_what_its_statement_signed() {
+        let (world, _bound) = main_agent_world(166).await;
+        let narrow = |app_id: &str| StatementApp {
+            app_id: app_id.into(),
+            capabilities: vec![CapabilityInput {
+                with: ResourceInput {
+                    domain: "agent".into(),
+                    pointers: vec!["*".into()],
+                },
+                can: vec!["AUTHENTICATE".into()],
+            }],
+        };
+        let LoginWithKeyResult::Code(code) =
+            world.web_login(Some(narrow("narrow-app"))).await.unwrap()
+        else {
+            panic!("a web login answered a token")
+        };
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        let opened = open(&session.token).unwrap();
+        assert!(opened.may(&AGENT_AUTH_CAPABILITY));
+        assert!(!opened.may(&crate::agent::capabilities::ALL_CAPABILITY));
+        assert!(!opened.may(&AGENT_UPDATE_CAPABILITY));
+        let grant = Grants::global()
+            .get(&crate::agent::session::TokenId(session.grant_id.clone()))
+            .unwrap();
+        assert_eq!(grant.auth.app_id.as_deref(), Some("narrow-app"));
+        assert_eq!(grant.auth.app_url.as_deref(), Some(WEB_ORIGIN));
+
+        // The call cannot add to it: capabilities beside the statement are refused.
+        let mut wide = params(signed(
+            world.web_statement(&world.phone, WEB_ORIGIN),
+            &world.phone,
+        ));
+        wide.app.capabilities = app().capabilities;
+        assert!(matches!(
+            super::login(&world.service, wide, now()).await.err(),
+            Some(KeyLoginError::BadRequest(_))
+        ));
+        // A native statement names no app, and a renewal names none either.
+        let mut native = world.statement(&world.phone);
+        native.app = world.web_statement(&world.phone, WEB_ORIGIN).app;
+        assert!(matches!(
+            super::login(&world.service, params(signed(native, &world.phone)), now())
+                .await
+                .err(),
+            Some(KeyLoginError::BadRequest(_))
+        ));
+        let mut renewal = world.web_statement(&world.phone, WEB_ORIGIN);
+        renewal.purpose = KeyPurpose::Renew;
+        renewal.code_challenge = None;
+        renewal.grant = Some(session.grant_id.clone());
+        assert!(matches!(
+            renew(
+                &world.service,
+                &opened,
+                signed(renewal, &world.phone),
+                now()
+            )
+            .await
+            .unwrap_err(),
+            KeyLoginError::BadRequest(_)
+        ));
+        no_operator();
+    }
+
+    #[tokio::test]
+    async fn an_oversize_request_is_refused_before_the_signature_is_checked() {
+        let (world, _bound) = main_agent_world(167).await;
+        // The signature of every statement here is wrong: only a check that runs first can
+        // refuse with `BadRequest`.
+        let unsigned = |statement: KeyStatement, app: crate::types::AuthInfoInput| {
+            let mut proof = signed(statement, &world.phone);
+            proof.sig = ad4m_hash_chain::encode_proof_value(&[0u8; 64]);
+            LoginWithKeyParams { proof, app }
+        };
+        let bad = |e: Option<KeyLoginError>| matches!(e, Some(KeyLoginError::BadRequest(_)));
+
+        let sane = world.statement(&world.phone);
+        assert_eq!(
+            super::login(&world.service, unsigned(sane, app()), now())
+                .await
+                .err(),
+            Some(KeyLoginError::Signature),
+            "the control: a sane request reaches the signature"
+        );
+        let mut long_name = app();
+        long_name.app_name = "n".repeat(1025);
+        assert!(bad(super::login(
+            &world.service,
+            unsigned(world.statement(&world.phone), long_name),
+            now()
+        )
+        .await
+        .err()));
+        let mut big = world.web_statement(&world.phone, WEB_ORIGIN);
+        let cap = CapabilityInput {
+            with: ResourceInput {
+                domain: "d".repeat(500),
+                pointers: vec!["p".repeat(500)],
+            },
+            can: vec!["c".repeat(500)],
+        };
+        big.app.as_mut().unwrap().capabilities = vec![cap; 100];
+        let mut web = app();
+        web.capabilities = None;
+        assert!(bad(super::login(&world.service, unsigned(big, web), now())
+            .await
+            .err()));
+        assert_eq!(live_grants_of(&world.phone), 0);
+        no_operator();
+    }
+
+    #[tokio::test]
+    async fn the_open_codes_are_capped_and_expired_ones_are_swept_by_the_next_login() {
+        let (world, _bound) = main_agent_world(168).await;
+        let mut codes = Vec::new();
+        for _ in 0..connect::MAX_OPEN_CODES {
+            codes.push(world.web_code().await.code);
+        }
+        assert_eq!(live_grants_of(&world.phone), connect::MAX_OPEN_CODES);
+        let full = world.web_login(Some(web_app())).await.err();
+        assert_eq!(full, Some(KeyLoginError::TooManyCodes));
+        assert_eq!(
+            live_grants_of(&world.phone),
+            connect::MAX_OPEN_CODES,
+            "the refused login left no grant"
+        );
+
+        // Past their expiry the codes make room: the next login sweeps them and ends their grants.
+        let later = now() + connect::CODE_TTL + 5;
+        let c = challenge(&world.service, &ChallengeSource::peer(None), later).unwrap();
+        let mut statement = world.web_statement(&world.phone, WEB_ORIGIN);
+        statement.challenge = c.challenge;
+        statement.issued_at = later;
+        let mut login_params = params(signed(statement, &world.phone));
+        login_params.app.capabilities = None;
+        assert!(matches!(
+            super::login(&world.service, login_params, later).await,
+            Ok(LoginWithKeyResult::Code(_))
+        ));
+        assert_eq!(live_grants_of(&world.phone), 1);
+        assert_eq!(
+            redeem(&world, &codes[0], VERIFIER, later).unwrap_err(),
+            KeyLoginError::Code
+        );
         no_operator();
     }
 
@@ -2274,8 +2484,11 @@ mod tests {
         let refused = |statement: KeyStatement| {
             let world = &world;
             async move {
+                let web = matches!(statement.client, SessionClient::Web { .. });
                 let mut params = params(signed(statement, &world.phone));
-                params.app_id = Some("coasys-app".into());
+                if web {
+                    params.app.capabilities = None;
+                }
                 super::login(&world.service, params, now()).await.err()
             }
         };
@@ -2316,7 +2529,10 @@ mod tests {
         let world = super::tests::world(162).await;
         world.operate();
         assert_eq!(
-            world.web_login(Some("coasys-app")).await.err(),
+            world
+                .web_login(world.web_statement(&world.phone, WEB_ORIGIN).app)
+                .await
+                .err(),
             Some(KeyLoginError::NotKnown)
         );
         assert_eq!(live_grants_of(&world.phone), 0);

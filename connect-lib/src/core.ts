@@ -9,7 +9,7 @@ import {
   originOf,
 } from './messages';
 import { challengeOf, newState, newVerifier } from './pkce';
-import { getLocal, removeLegacyTokens, setLocal } from './utils';
+import { removeLegacyTokens } from './utils';
 
 export type AuthStates = 'authenticated' | 'unauthenticated';
 
@@ -48,17 +48,74 @@ type Frame = {
   close(): void;
 };
 
+/** The host of a visible frame: the whole viewport, above everything, never transparent or moved. */
+const COVER: [string, string][] = [
+  ['all', 'initial'],
+  ['display', 'block'],
+  ['position', 'fixed'],
+  ['inset', '0'],
+  ['width', '100%'],
+  ['height', '100%'],
+  ['margin', '0'],
+  ['padding', '0'],
+  ['border', '0'],
+  ['z-index', '2147483647'],
+  ['opacity', '1'],
+  ['visibility', 'visible'],
+  ['transform', 'none'],
+  ['filter', 'none'],
+  ['clip-path', 'none'],
+  ['mask', 'none'],
+  ['pointer-events', 'auto'],
+  ['color-scheme', 'normal'],
+];
+/** The host of a hidden frame, which only signs. */
+const HIDDEN: [string, string][] = [['all', 'initial'], ['display', 'none']];
+
+/**
+ * Keeps `styles` on `host` as inline `!important` declarations (they beat the page's own rules,
+ * `!important` ones included), and puts them back when the page changes the host's attributes.
+ * The returned function sets the styles to enforce from then on.
+ */
+function enforce(host: HTMLElement, initial: [string, string][]): (styles: [string, string][]) => void {
+  let styles = initial;
+  const apply = () => {
+    host.removeAttribute('class');
+    host.removeAttribute('hidden');
+    for (const [name, value] of styles) {
+      if (host.style.getPropertyValue(name) !== value || host.style.getPropertyPriority(name) !== 'important') {
+        host.style.setProperty(name, value, 'important');
+      }
+    }
+  };
+  apply();
+  new MutationObserver(apply).observe(host, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+  return (next) => {
+    styles = next;
+    host.removeAttribute('style');
+    apply();
+  };
+}
+
 function openFrame(url: string, origin: string, visible: boolean): Frame {
+  // The iframe sits in a closed shadow root: the embedding page cannot query it, restyle it or
+  // reach into it. It is not sandboxed: the frame needs its own origin's storage and WebCrypto.
+  // The host element is the page's to touch, so its style is enforced and its removal ends the frame.
+  const host = document.createElement('div');
+  const root = host.attachShadow({ mode: 'closed' });
   const element = document.createElement('iframe');
   element.src = url;
   element.title = 'Coasys Connect';
-  // The frame draws its own backdrop and dialog; a hidden one only signs.
-  Object.assign(element.style, visible
-    ? { position: 'fixed', inset: '0', width: '100%', height: '100%', border: '0', zIndex: '2147483647', colorScheme: 'normal' }
-    : { display: 'none' });
-  document.body.appendChild(element);
+  // The frame draws its own backdrop and dialog.
+  Object.assign(element.style, { display: 'block', width: '100%', height: '100%', border: '0', colorScheme: 'normal' });
+  const style = enforce(host, visible ? COVER : HIDDEN);
+  document.body.appendChild(host);
+  root.appendChild(element);
   const frameWindow = element.contentWindow;
-  if (!frameWindow) throw new Error('The Connect frame did not open');
+  if (!frameWindow) {
+    host.remove();
+    throw new Error('The Connect frame did not open');
+  }
   const ready = new Promise<void>((resolve, reject) => {
     const onMessage = (event: MessageEvent) => {
       if (isFrameMessage(event, origin, frameWindow) && event.data.type === 'ready') {
@@ -79,10 +136,8 @@ function openFrame(url: string, origin: string, visible: boolean): Frame {
     window: frameWindow,
     ready,
     closed: () => !element.isConnected,
-    hide: () => {
-      element.style.display = 'none';
-    },
-    close: () => element.remove(),
+    hide: () => style(HIDDEN),
+    close: () => host.remove(),
   };
 }
 
@@ -202,33 +257,21 @@ export default class Ad4mConnect extends EventTarget {
   }
 
   /**
-   * Connects to a hosted multi-user node as a guest, with no frame: a random account made on the
-   * first visit (its credentials kept in `localStorage`, scoped to the host) and logged in again
-   * on the next. The token stays in memory.
+   * Connects to a hosted multi-user node as a guest, with no frame: a new random account on every
+   * call. Its credentials and its token stay in memory, so a reload makes a new guest; a caller
+   * that wants the same guest back keeps the credentials itself.
    */
   async connectAsGuest(hostUrl: string): Promise<Ad4mClient> {
     const base = executorBase(hostUrl);
-    const host = base.toLowerCase();
-    const emailKey = `ad4m-guest-email-${host}`;
-    const passKey = `ad4m-guest-pass-${host}`;
-    const storedEmail = getLocal(emailKey);
-    const storedPassword = getLocal(passKey);
-    const email = storedEmail ?? `guest-${crypto.randomUUID()}@flux.demo`;
-    const password = storedPassword ?? crypto.randomUUID();
+    const email = `guest-${crypto.randomUUID()}@flux.demo`;
+    const password = crypto.randomUUID();
 
     const anonymous = new Ad4mClient(base);
     let token: string;
     try {
-      if (storedEmail && storedPassword) {
-        token = await anonymous.agent.loginUser(email, password);
-      } else {
-        const created = await anonymous.agent.createUser(email, password);
-        if (!created.success) throw new Error(created.error || 'Failed to create guest account');
-        token = await anonymous.agent.loginUser(email, password);
-        // Kept only once both steps worked, so a failed first visit starts clean.
-        setLocal(emailKey, email);
-        setLocal(passKey, password);
-      }
+      const created = await anonymous.agent.createUser(email, password);
+      if (!created.success) throw new Error(created.error || 'Failed to create guest account');
+      token = await anonymous.agent.loginUser(email, password);
     } finally {
       anonymous.close();
     }

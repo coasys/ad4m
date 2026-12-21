@@ -6,15 +6,16 @@
 //! holds a PKCE `codeVerifier` the frame never saw, and `user.redeemCode` gives the token for
 //! the code only with the verifier whose SHA-256 is the statement's `codeChallenge`.
 //!
-//! - [`Codes`]: the open codes, 60 s, single use. A code that is used (right or wrong),
-//!   expires or is dropped ends its grant: the token it held was never released.
+//! - [`Codes`]: the open codes, 60 s, single use, at most [`MAX_OPEN_CODES`]. A code that is
+//!   used (right or wrong) or dropped ends its grant: the token it held was never released. An
+//!   expired code is swept by the next login (no timer runs per code); its token was never
+//!   released, so it opens nothing meanwhile.
 //!
 //! A web login never holds the operator role. No app registry is read: the origin is the one
 //! in the signed statement, and the code is redeemed only from that origin.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use base64::Engine;
 use rand::RngCore;
@@ -22,9 +23,14 @@ use sha2::{Digest, Sha256};
 
 use super::key_login::{normalise_origin, EndUnlessAnswered, KeyLoginError};
 use super::types::KeySessionResult;
+use crate::utils::constant_time_eq;
 
 /// How long a code stays open.
 pub const CODE_TTL: u64 = 60;
+
+/// How many codes wait at once. A login is refused (`too-many-codes`) while this many are open
+/// and none has expired; an expired code is swept, and its grant ended, by the next login.
+pub const MAX_OPEN_CODES: usize = 256;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -90,6 +96,12 @@ impl Codes {
             .map(|(code, _)| code.clone())
             .collect();
         let dropped: Vec<Pending> = expired.iter().filter_map(|c| open.remove(c)).collect();
+        if open.len() >= MAX_OPEN_CODES {
+            drop(open);
+            drop(dropped);
+            // The refused login's grant ends as `grant` drops with this return.
+            return Err(KeyLoginError::TooManyCodes);
+        }
         open.insert(
             code.clone(),
             Pending {
@@ -102,15 +114,6 @@ impl Codes {
         );
         drop(open);
         drop(dropped);
-        // A code nobody redeems ends its grant at its expiry, not at the next call.
-        let codes = self.clone();
-        let sweep = code.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(CODE_TTL + 1)).await;
-            // The grant of a code nobody redeemed ends as it drops, after the lock is released.
-            let unredeemed = codes.lock().ok().and_then(|mut open| open.remove(&sweep));
-            drop(unredeemed);
-        });
         Ok((code, expires))
     }
 
@@ -132,7 +135,7 @@ impl Codes {
         if other_origin
             || now > pending.expires
             || !is_verifier(verifier)
-            || s256(verifier) != pending.code_challenge
+            || !constant_time_eq(&s256(verifier), &pending.code_challenge)
         {
             return Err(KeyLoginError::Code);
         }

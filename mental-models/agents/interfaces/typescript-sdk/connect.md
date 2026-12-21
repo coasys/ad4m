@@ -12,7 +12,7 @@
 2. It opens the Connect frame at `<authDomain>/connect`, an iframe (the browser key is per app site, so the frame that signs a renewal must be the one that holds the key: [connect-lib/AGENTS.md](../../../../connect-lib/AGENTS.md)), and posts the connect request to the auth origin. `isFrameMessage` keeps a message from another origin or window. A message for another `state` is ignored. `denied` rejects.
 3. It calls `user.redeemCode` with the code and the verifier on an anonymous client at the executor the frame named, then holds the `Ad4mClient` for that token.
 4. Before the session ends it renews through the frame. `disconnect()` calls `agent.logout` and posts a sign-out to the frame.
-5. `connectAsGuest(hostUrl)` is the path with no frame: a guest account for that host. The credentials stay in `localStorage`. The token stays in memory.
+5. `connectAsGuest(hostUrl)` is the path with no frame: a new guest account on that host for each call. The credentials and the token stay in memory; a reload makes a new guest.
 
 </details>
 

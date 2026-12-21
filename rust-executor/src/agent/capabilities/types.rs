@@ -21,8 +21,10 @@ pub struct AuthInfo {
     /// The user a multi-user token is minted for: the login name of a managed agent's
     /// account. The token's `sub` carries the agent's DID; this stays as the account's name.
     pub user_email: Option<String>,
-    /// The app's id in the platform registry, set by a web key login (never by the client's
-    /// input): a renewal reads the registry under it again.
+    /// The app's own name for itself, set by a web key login from the app id the person's key
+    /// signed (never by an `AuthInfoInput`). Only its shape is checked; no registry lists it.
+    /// A renewal holds a web grant to its origin (`app_url`) and refuses a native statement
+    /// for a grant that has one.
     #[serde(default)]
     pub app_id: Option<String>,
 }

@@ -8,7 +8,7 @@
  */
 import type { CapabilityInput, SessionChallenge, SignedKeyStatement } from '@coasys/ad4m';
 
-/** What the frame shows of the app. The frame checks the app's origin against the registry itself. */
+/** What the frame shows of the app. The frame signs the page's origin; the executor keeps that origin with the grant. */
 export type ConnectApp = {
   appId: string;
   name: string;

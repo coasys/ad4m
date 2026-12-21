@@ -300,7 +300,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
         let n = 0
         return () => ({ challenge: `challenge-${++n}`.padEnd(43, 'x'), executor: 'did:key:z6MkExecutor', expiresAt: 1060 })
     })(),
-    'user.loginWithKey': (p: Record<string, unknown>) => p.appId
+    'user.loginWithKey': (p: Record<string, unknown>) => (p.proof as any)?.statement?.client?.kind === 'web'
         ? { code: 'one-time-code', expiresAt: 1060 }
         : { token: 'key-jwt', expiresAt: 4600, grantId: 'grant-1', role: 'operator', did: 'did:key:z6MkMain', scid: 'did:scid:coasys:1:QmS' },
     'user.redeemCode': { token: 'web-jwt', expiresAt: 4600, grantId: 'grant-2', role: 'app', did: 'did:key:z6MkMain', scid: 'did:scid:coasys:1:QmS' },
@@ -1738,10 +1738,11 @@ describe('User and Auth', () => {
     });
 
     test('a web login answers a code, redeemed with the PKCE verifier', async () => {
-        const proof = { statement: { v: 1, purpose: 'login' as const, client: { kind: 'web' as const, origin: 'https://coasys.app' } }, sig: 'zSig' } as any;
-        const app = { appName: 'we', appDesc: '', appDomain: 'coasys.app', capabilities: [] };
-        const answer = await ad4m.agent.loginWithKeyForWeb(proof, app, 'coasys-app');
-        expect(lastRpcCall).toEqual({ type: 'user.loginWithKey', params: { proof, app, appId: 'coasys-app' } });
+        const proof = { statement: { v: 1, purpose: 'login' as const, client: { kind: 'web' as const, origin: 'https://coasys.app' }, app: { appId: 'coasys-app', capabilities: [] } }, sig: 'zSig' } as any;
+        const app = { appName: 'we', appDesc: '', appDomain: 'coasys.app' };
+        const answer = await ad4m.agent.loginWithKeyForWeb(proof, app);
+        // the app id and the capabilities are the signed statement's, not parameters
+        expect(lastRpcCall).toEqual({ type: 'user.loginWithKey', params: { proof, app } });
         expect(answer.code).toBe('one-time-code');
         expect('token' in answer).toBe(false);
 

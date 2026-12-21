@@ -222,7 +222,7 @@ pub struct AuthInfoInput {
     pub user_did: Option<String>,
 }
 
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+#[derive(Default, Debug, Deserialize, Serialize, Clone, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CapabilityInput {
@@ -809,7 +809,7 @@ pub struct Resource {
     pub pointers: Vec<String>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone, TS)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ResourceInput {
