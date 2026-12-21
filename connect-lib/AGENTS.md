@@ -18,7 +18,9 @@ host browser, no token in storage.
    (http, https, ws, wss only). Build the `Ad4mClient` with the token.
 5. Renew `RENEW_LEAD_S` before expiry: `agent.sessionChallenge`, `ConnectRenew` to the frame,
    `ConnectRenewed` back, `agent.renewSession`, `client.setToken`. `disconnect()` calls
-   `agent.logout` and posts `ConnectSignOut`.
+   `agent.logout` (a guest's too) and posts `ConnectSignOut` when there is a web session. A
+   `disconnect()` during a sign-in cancels it: the frame closes, and a code redeemed late is
+   logged out, not adopted.
 
 ## Rules
 

@@ -175,6 +175,8 @@ export default class Ad4mConnect extends EventTarget {
   private frame?: Frame;
   private renewal?: ReturnType<typeof setTimeout>;
   private connecting?: Promise<Ad4mClient>;
+  /** The sign-in in flight; `disconnect` cancels it. */
+  private attempt?: { cancelled: boolean; frame?: Frame };
 
   constructor(options: Ad4mConnectOptions) {
     super();
@@ -202,8 +204,15 @@ export default class Ad4mConnect extends EventTarget {
 
   /** Ends the session: the executor revokes the token, the frame forgets this page. */
   async disconnect(): Promise<void> {
+    // A sign-in still waiting for the frame or the code is not this page's yet: end it.
+    if (this.attempt) {
+      this.attempt.cancelled = true;
+      this.attempt.frame?.close();
+      this.attempt = undefined;
+    }
     const { session, ad4mClient: client } = this;
-    if (client && session) await client.agent.logout().catch(() => {});
+    // Every authenticated client revokes its grant, a guest's too; only the frame knows web sessions.
+    if (client) await client.agent.logout().catch(() => {});
     if (session) {
       try {
         const frame = await this.sessionFrame();
@@ -216,43 +225,60 @@ export default class Ad4mConnect extends EventTarget {
   }
 
   private async signIn(): Promise<Ad4mClient> {
-    const state = newState();
-    const verifier = newVerifier();
-    const codeChallenge = await challengeOf(verifier);
-    const frame = openFrame(this.authUrl, this.authOrigin, true);
+    const attempt: { cancelled: boolean; frame?: Frame } = { cancelled: false };
+    this.attempt = attempt;
+    const cancelled = () => new Error('Sign-in was cancelled by a disconnect');
     try {
-      const answer = await this.exchange<ConnectAnswer>(
-        frame,
-        {
-          type: 'connect',
-          app: this.app(),
-          origin: window.location.origin,
-          capabilities: this.options.capabilities,
-          state,
-          codeChallenge,
-        },
-        'connected',
-      );
-      if (![answer.executor, answer.code].every((v) => typeof v === 'string' && v)) {
-        throw new Error('The Connect frame answered without an executor or a code');
-      }
-      const base = executorBase(answer.executor);
-      const anonymous = new Ad4mClient(base);
-      const session = await anonymous.agent.redeemCode(answer.code, verifier).finally(() => anonymous.close());
+      const state = newState();
+      const verifier = newVerifier();
+      const codeChallenge = await challengeOf(verifier);
+      if (attempt.cancelled) throw cancelled();
+      const frame = openFrame(this.authUrl, this.authOrigin, true);
+      attempt.frame = frame;
+      try {
+        const answer = await this.exchange<ConnectAnswer>(
+          frame,
+          {
+            type: 'connect',
+            app: this.app(),
+            origin: window.location.origin,
+            capabilities: this.options.capabilities,
+            state,
+            codeChallenge,
+          },
+          'connected',
+        );
+        if (attempt.cancelled) throw cancelled();
+        if (![answer.executor, answer.code].every((v) => typeof v === 'string' && v)) {
+          throw new Error('The Connect frame answered without an executor or a code');
+        }
+        const base = executorBase(answer.executor);
+        const anonymous = new Ad4mClient(base);
+        const session = await anonymous.agent.redeemCode(answer.code, verifier).finally(() => anonymous.close());
+        if (attempt.cancelled) {
+          // The grant was issued after the page signed out: revoke it, do not adopt it.
+          const late = new Ad4mClient(base, session.token);
+          await late.agent.logout().catch(() => {});
+          late.close();
+          throw cancelled();
+        }
 
-      this.endSession(false);
-      this.session = { state, grantId: session.grantId, expiresAt: session.expiresAt };
-      this.baseUrl = base;
-      this.token = session.token;
-      this.adopt(new Ad4mClient(base, session.token));
-      frame.hide();
-      this.frame = frame;
-      this.scheduleRenewal();
-      this.setAuth('authenticated');
-      return this.ad4mClient!;
-    } catch (e) {
-      frame.close();
-      throw e;
+        this.endSession(false);
+        this.session = { state, grantId: session.grantId, expiresAt: session.expiresAt };
+        this.baseUrl = base;
+        this.token = session.token;
+        this.adopt(new Ad4mClient(base, session.token));
+        frame.hide();
+        this.frame = frame;
+        this.scheduleRenewal();
+        this.setAuth('authenticated');
+        return this.ad4mClient!;
+      } catch (e) {
+        frame.close();
+        throw e;
+      }
+    } finally {
+      if (this.attempt === attempt) this.attempt = undefined;
     }
   }
 

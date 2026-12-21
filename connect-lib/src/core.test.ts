@@ -345,4 +345,63 @@ describe('Ad4mConnect.connectAsGuest', () => {
     expect(connect.authState).toBe('authenticated');
     expect(localStorage.length).toBe(0);
   });
+
+  it('revokes the guest grant on disconnect', async () => {
+    const connect = new Ad4mConnect(options());
+    await connect.connectAsGuest('https://host.example');
+    const client = connect.ad4mClient as unknown as FakeClient;
+    await connect.disconnect();
+    expect(client.logouts).toBe(1);
+    expect(connect.token).toBe('');
+    expect(connect.authState).toBe('unauthenticated');
+  });
+});
+
+describe('a disconnect while the sign-in is pending', () => {
+  it('does not adopt a code redeemed after it, and logs the late token out', async () => {
+    answerConnect();
+    let release!: (session: unknown) => void;
+    let redeeming!: () => void;
+    const started = new Promise<void>((resolve) => (redeeming = resolve));
+    redeem = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        redeeming();
+      });
+    const connect = new Ad4mConnect(options());
+    const events: string[] = [];
+    connect.addEventListener('authstatechange', (e) => events.push((e as CustomEvent).detail));
+    const promise = connect.connect();
+    const failed = expect(promise).rejects.toThrow('cancelled');
+    await pump(started);
+
+    await connect.disconnect();
+    release({ token: 'late', grantId: 'g9', expiresAt: Date.now() / 1000 + 3600, did: 'd', scid: 's' });
+    await pump(failed);
+
+    expect(events).toEqual([]);
+    expect(connect.authState).toBe('unauthenticated');
+    expect(connect.token).toBe('');
+    expect(connect.ad4mClient).toBeUndefined();
+    expect(document.body.children).toHaveLength(0);
+    const late = clients.find((c) => c.token === 'late')!;
+    expect(late.logouts).toBe(1);
+    expect(late.closed).toBe(true);
+    // No renewal is scheduled for it.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('closes the frame while the person has not answered', async () => {
+    const connect = new Ad4mConnect(options());
+    const promise = connect.connect();
+    const failed = expect(promise).rejects.toThrow();
+    for (let i = 0; i < 500 && !document.body.firstElementChild; i++) {
+      await vi.advanceTimersByTimeAsync(1);
+      await new Promise((r) => setImmediate(r));
+    }
+    await connect.disconnect();
+    await pump(failed);
+    expect(document.body.children).toHaveLength(0);
+    expect(connect.authState).toBe('unauthenticated');
+  });
 });
