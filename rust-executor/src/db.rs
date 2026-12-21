@@ -28,6 +28,7 @@ mod commit_batches;
 mod endpoints;
 pub(crate) mod grants;
 mod identity;
+mod instance_embedding;
 mod model_migration;
 mod payment_intents;
 mod rekey;
@@ -41,6 +42,7 @@ pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
 pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
+pub use instance_embedding::InstanceEmbeddingRow;
 pub use unyt_settlements::UnytSettlement;
 
 #[derive(Serialize, Deserialize)]
@@ -662,6 +664,7 @@ impl Ad4mDb {
         )?;
 
         ai_sessions::create_ai_session_tables(&conn)?;
+        instance_embedding::create_instance_embedding_table(&conn)?;
 
         let db = Self { conn };
         db.migrate_models_to_endpoints()?;
@@ -1554,6 +1557,7 @@ impl Ad4mDb {
         )?;
 
         self.remove_flow_replica_rows(uuid)?;
+        self.remove_instance_embeddings(uuid)?;
 
         Ok(())
     }

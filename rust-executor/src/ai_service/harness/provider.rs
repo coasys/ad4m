@@ -375,6 +375,11 @@ impl<T> HintBuffer<T> {
         self.lock().len()
     }
 
+    /// The first `f` answer over the items, oldest first.
+    pub fn find_map<R>(&self, f: impl FnMut(&T) -> Option<R>) -> Option<R> {
+        self.lock().iter().find_map(f)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()
     }
