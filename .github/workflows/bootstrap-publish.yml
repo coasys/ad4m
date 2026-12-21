@@ -360,9 +360,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Called runs build in parallel, but only one at a time writes the branch or
-    # its seed PR: two writers from one head would make the second push fail. A
-    # waiting commit that a newer one replaces is cancelled: the newer carries the
-    # newer pins.
+    # its seed PR: two writers from one head would make the second push fail.
+    # GitHub keeps one waiting job per group, the one queued last, and cancels the
+    # older. If that one was built from an older head, the next release finds the
+    # pins changed and opens a new seed PR before it releases.
     concurrency:
       group: bootstrap-seed-commit-${{ github.ref_name }}
       cancel-in-progress: false
