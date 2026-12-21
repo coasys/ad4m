@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use super::{PerspectiveInstance, SubscribedQuery};
 use crate::agent::{did_for_context, AgentContext};
 use crate::events::{Audience, Event, Topic};
+#[cfg(test)]
 use crate::pubsub::get_global_pubsub;
 
 /// A subscribe call named an id that a subscription on the perspective already has.
@@ -73,6 +74,11 @@ fn remove_registration(
         .get(id)
         .is_some_and(|q| q.registration.is(registration))
     {
+        // The registration ends: a first eval still queued for a run slot
+        // ends with it, instead of taking a permit for a query nobody holds.
+        if let Some(stop) = queries.get_mut(id).and_then(|q| q.open_stop.take()) {
+            stop.cancel();
+        }
         queries.remove(id);
     }
 }
@@ -169,7 +175,7 @@ impl PerspectiveInstance {
         })
     }
 
-    /// Publish one `query-subscription-update` event:
+    /// One `query-subscription-update` event:
     /// `{ perspectiveUuid, uuid, subscriptionId, revision, ... }`
     /// (`QuerySubscriptionUpdate`) plus the change (see [`result_delta`]).
     ///
@@ -181,14 +187,19 @@ impl PerspectiveInstance {
     /// ([`super::super::event_recipients`], read here): the query ran as the
     /// subscriber, so a co-owner does not get its results, and an agent that
     /// lost the perspective gets nothing more.
-    pub(crate) async fn send_delta_update(
+    ///
+    /// Sync — the broadcast's `send` needs no runtime, so
+    /// `check_subscribed_queries` builds and publishes it inside the
+    /// registry lock (a dispose in between would otherwise see the update
+    /// delivered to the id's new registration).
+    pub(super) fn delta_update_event(
         &self,
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
         revision: u64,
         mut payload: Map<String, Value>,
-    ) {
+    ) -> Event {
         payload.insert("perspectiveUuid".into(), json!(self.uuid));
         payload.insert("uuid".into(), json!(self.uuid));
         payload.insert("subscriptionId".into(), json!(subscription_id));
@@ -199,13 +210,35 @@ impl PerspectiveInstance {
             .into_iter()
             .filter(|owner| Some(owner) == subscriber.as_ref())
             .collect();
-        let event = Event::new(
+        Event::new(
             Topic::PerspectiveQuerySubscription,
             Audience::Dids(audience),
             Value::Object(payload),
         )
-        .for_connection(connection_id);
-        get_global_pubsub().await.publish_event(event);
+        .for_connection(connection_id)
+    }
+
+    /// Publish [`Self::delta_update_event`] — the event tests drive
+    /// directly (the production publish is inside the registry lock, so the
+    /// registration is checked once more at delivery).
+    #[cfg(test)]
+    pub(crate) async fn send_delta_update(
+        &self,
+        subscription_id: String,
+        connection_id: String,
+        subscriber: Option<String>,
+        revision: u64,
+        payload: Map<String, Value>,
+    ) {
+        get_global_pubsub()
+            .await
+            .publish_event(self.delta_update_event(
+                subscription_id,
+                connection_id,
+                subscriber,
+                revision,
+                payload,
+            ));
     }
 
     /// The subscriber of each live subscription (a managed agent's DID; `None` for the main
@@ -237,11 +270,42 @@ impl PerspectiveInstance {
             .await
     }
 
+    /// End the subscription the call that ran under `stop` opened — its own
+    /// registration only. A subscribe call cancelled as its open completed
+    /// disposes here (`perspectives_ws::subscribed`): its id may have been
+    /// disposed and registered again meanwhile, and the replacement is not
+    /// the dead call's to remove.
+    pub async fn dispose_opened_subscription(
+        &self,
+        stop: &crate::perspectives::sparql_store::EvalStop,
+        subscription_id: &str,
+        connection_id: &str,
+    ) -> bool {
+        self.dispose_where(|id, q| {
+            id == subscription_id
+                && q.connection == connection_id
+                && q.open_stop.as_ref().is_some_and(|s| s.is(stop))
+        })
+        .await
+            > 0
+    }
+
     async fn dispose_where(&self, matches: impl Fn(&str, &SubscribedQuery) -> bool) -> usize {
         let removed = {
             let mut queries = self.subscribed_queries.lock().await;
             let before = queries.len();
-            queries.retain(|id, q| !matches(id, q));
+            queries.retain(|id, q| {
+                let keep = !matches(id, q);
+                if !keep {
+                    // The registration ends: a first eval still queued for a
+                    // run slot ends with it, instead of taking a permit for a
+                    // query nobody holds.
+                    if let Some(stop) = q.open_stop.take() {
+                        stop.cancel();
+                    }
+                }
+                keep
+            });
             before - queries.len()
         };
         if removed > 0 {
@@ -493,6 +557,18 @@ pub(super) mod evaluations {
         if let Some(gate) = gate {
             gate.hold();
         }
+    }
+
+    /// A gate for a hold point that is not an eval — a pass's delivery
+    /// phase, `refresh_abstract_subscriptions`'s commit — keyed
+    /// `uuid:what`, beside the perspective's eval gate.
+    pub(in crate::perspectives) fn gate(perspective_uuid: &str, what: &str) -> Arc<Gate> {
+        Gate::install(&format!("{perspective_uuid}:{what}"))
+    }
+
+    /// `note` for a non-eval hold point (see [`gate`]).
+    pub(in crate::perspectives) fn note_at(perspective_uuid: &str, what: &str) {
+        note(&format!("{perspective_uuid}:{what}"))
     }
 
     pub(in crate::perspectives) fn count(perspective_uuid: &str) -> usize {
@@ -1476,5 +1552,55 @@ mod tests {
             p.subscribed_queries.lock().await.is_empty(),
             "a stopped open leaves no subscription registered"
         );
+    }
+
+    /// A dispose ends an open still queued for its share: the registration
+    /// keeps the open's stop (`SubscribedQuery::open_stop`) and the dispose
+    /// fires it, so the first eval ends with the registration instead of
+    /// taking a run slot for a subscription that is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dispose_ends_an_open_queued_for_its_share() {
+        let (p, _, _) = setup_perspective_no_llm(&[]).await;
+        // The share is full: the open's first eval queues on it.
+        let held = super::SUB_RUN_SLOTS
+            .clone()
+            .acquire_many_owned(super::SUB_RUN_SLOTS.available_permits() as u32)
+            .await
+            .unwrap();
+        let gate =
+            crate::perspectives::sparql_store::EvalGate::request(Duration::from_secs(60), None);
+        let opening = tokio::spawn({
+            let p = p.clone();
+            let stop = gate.stop();
+            async move {
+                p.subscribe_and_query(
+                    &stop,
+                    "SELECT ?s WHERE { ?s ?p ?o }".to_string(),
+                    "s".into(),
+                    "c".into(),
+                    None,
+                )
+                .await
+            }
+        });
+        // Registered, then queued on the share.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !p.subscribed_queries.lock().await.contains_key("s") {
+            assert!(tokio::time::Instant::now() < deadline, "never registered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(p.dispose_query_subscription("s", "c").await);
+        let err = tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .expect("the queued open still waits for a slot — the dispose did not end it")
+            .unwrap()
+            .expect_err("the queued open ends with the dispose");
+        assert!(
+            crate::perspectives::sparql_store::is_stop_error(&err),
+            "the open's stop fired: {err}"
+        );
+        drop(held);
+        drop(gate);
+        assert!(p.subscribed_queries.lock().await.is_empty());
     }
 }

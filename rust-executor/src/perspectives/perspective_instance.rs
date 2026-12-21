@@ -572,6 +572,13 @@ struct SubscribedQuery {
     /// resolves the entry again after a wait (`open_subscription`, a
     /// re-check's commit) compares this token, never the id alone.
     registration: subscriptions::Registration,
+    /// The stop the open's first eval runs under, kept (detached: the
+    /// cancel channel alone — `EvalStop::stored`) for the registration's
+    /// life. A dispose fires it, so an eval still queued for a run slot
+    /// ends with the registration instead of taking a permit for a query
+    /// nobody holds; `dispose_opened_subscription` also matches on it, to
+    /// end only the call's own registration.
+    open_stop: Option<EvalStop>,
 }
 
 impl SubscribedQuery {
@@ -588,6 +595,7 @@ impl SubscribedQuery {
             connection,
             subscriber,
             registration: subscriptions::Registration::new(),
+            open_stop: None,
         }
     }
 }
@@ -6736,7 +6744,11 @@ impl PerspectiveInstance {
         if !is_sparql_query(&query) {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
-        let subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
+        let mut subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
+        // The registration keeps the open's stop: a dispose fires it, so a
+        // queued first eval ends with the registration rather than taking a
+        // slot for a subscription that is gone.
+        subscribed_query.open_stop = Some(stop.stored());
         // The first eval runs like a re-check: a synchronous store read on a
         // blocking thread holding a slot of the subscription share and one
         // of the run pool — the two permits a subscription model run holds —
@@ -6819,6 +6831,7 @@ impl PerspectiveInstance {
             connection: connection_id,
             subscriber,
             registration: subscriptions::Registration::new(),
+            open_stop: Some(stop.stored()),
         };
         let first_result = self.run_model_query(
             stop,
@@ -7083,6 +7096,7 @@ impl PerspectiveInstance {
                             stored_query.subscriber.clone(),
                             stored_query.revision,
                             delta,
+                            registration,
                         ));
                     } else {
                         log::trace!(
@@ -7095,10 +7109,32 @@ impl PerspectiveInstance {
             }
         }
 
-        // Send updates outside the lock
-        for (id, connection, subscriber, revision, delta) in delta_updates {
-            self.send_delta_update(id, connection, subscriber, revision, delta)
-                .await;
+        // Deliver the updates. A dispose can have freed an id and a
+        // same-connection re-open can have registered it again since the
+        // commit above: the update then belongs to a dead registration, and
+        // publishing it would deliver the dead query's revision to the
+        // replacement. Check the registration at delivery, and publish under
+        // the same lock so nothing slips between check and publish
+        // (`send` on the broadcast needs no runtime).
+        #[cfg(test)]
+        subscriptions::evaluations::note_at(&self.uuid, "delivery");
+        {
+            let queries = self.subscribed_queries.lock().await;
+            for (id, connection, subscriber, revision, delta, registration) in delta_updates {
+                if !queries
+                    .get(&id)
+                    .is_some_and(|q| q.registration.is(&registration))
+                {
+                    log::debug!(
+                        "⏭️ 🔗 subscription {} was disposed and re-registered before its update was delivered — dropping it",
+                        id
+                    );
+                    continue;
+                }
+                crate::pubsub::get_global_pubsub_sync().publish_event(
+                    self.delta_update_event(id, connection, subscriber, revision, delta),
+                );
+            }
         }
     }
 

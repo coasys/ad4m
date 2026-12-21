@@ -1062,6 +1062,8 @@ impl PerspectiveInstance {
             }
             // No resolution: no longer abstract (re-registered as a concrete
             // class). The re-run reads it as named; watch it as named.
+            #[cfg(test)]
+            super::subscriptions::evaluations::note_at(&self.uuid, "refresh");
             let mut queries = self.subscribed_queries.lock().await;
             let Some(query) = queries.get_mut(&id) else {
                 continue;

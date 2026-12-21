@@ -283,6 +283,54 @@ async fn a_subscribe_cancelled_while_it_opens_leaves_nothing() {
     }
 }
 
+/// A call cancelled as its open completed disposes its own registration
+/// only: by the time it looks at the cancel token the client may have
+/// disposed the id and opened it again, and the replacement stays.
+#[tokio::test]
+async fn a_cancelled_subscribe_disposes_only_its_own_registration() {
+    let p = registered_perspective(&[("Todo", TODO_SDNA)]).await;
+    for (method, params) in opens(&p.0, "s") {
+        let (reached, go) = crate::api::perspectives_ws::cancelled_subscribe_gate::arm();
+        let mut ctx = (*admin_conn_ctx("c")).clone();
+        let token = tokio_util::sync::CancellationToken::new();
+        ctx.cancel_token = Some(token.clone());
+        let mut opening = std::pin::pin!(call(method, params.clone(), Arc::new(ctx)));
+        tokio::select! {
+            result = &mut opening => panic!("{method} ended before its cancel check: {result:?}"),
+            reached = reached => reached.expect("the armed gate went without firing"),
+        }
+        // Cancelled while it opened: the client disposes the id and opens it
+        // again — a new registration under the same id on this connection.
+        token.cancel();
+        call(
+            "perspective.disposeQuery",
+            json!({ "uuid": p.0, "subscriptionId": "s" }),
+            admin_conn_ctx("c"),
+        )
+        .await
+        .unwrap();
+        call(method, params, admin_conn_ctx("c")).await.unwrap();
+        go.send(()).unwrap();
+        let err = opening.await.expect_err("the call was cancelled");
+        assert_eq!(err.code, 499, "{method}: {}", err.message);
+        let resync = call(
+            "perspective.resyncSubscription",
+            json!({ "uuid": p.0, "subscriptionId": "s" }),
+            admin_conn_ctx("c"),
+        )
+        .await
+        .expect("the re-opened subscription is not the dead call's to end");
+        assert_eq!(resync["revision"], json!(0), "{method}");
+        call(
+            "perspective.disposeQuery",
+            json!({ "uuid": p.0, "subscriptionId": "s" }),
+            admin_conn_ctx("c"),
+        )
+        .await
+        .unwrap();
+    }
+}
+
 #[test]
 fn the_live_query_opens_are_the_methods_marked_opens() {
     let map = build_handler_map();
