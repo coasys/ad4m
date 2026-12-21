@@ -22,7 +22,8 @@
 #                                        to <artifacts>/test.exit
 #   scripts/coasys-spaces.sh rpc-report LABEL   the DevTools' rpc-report.mjs over <artifacts>/rpc/*.json:
 #                                        <artifacts>/rpc-report/rpc-report.md and rpc-metrics.json (the
-#                                        metrics for scripts/perf/record, as `rpc.*`).
+#                                        metrics for scripts/perf/record, as `rpc.*`), then deletes
+#                                        <artifacts>/rpc/ (full requests and answers stay off the upload).
 #                                        Prints the totals line; with no trace it prints "rpc: no trace"
 #   scripts/coasys-spaces.sh rpc-summary         print that totals line (calls, peak in flight, p95)
 #   scripts/coasys-spaces.sh perf        hand rpc-report/rpc-metrics.json to the performance history as job
@@ -427,6 +428,10 @@ cmd_devtools() {
     if [ "$(cat "$DEVTOOLS_DIR/.built" 2>/dev/null || true)" = "$DEVTOOLS_REF" ] && [ -f "$DEVTOOLS_INJECT" ]; then
         log "ad4m-devtools $DEVTOOLS_REF already built"
     else
+        # Not on the left of `||` or in an `if`: there bash ignores `set -e` inside the subshell,
+        # and a failed install or build would still write .built.
+        local rc=0
+        set +e
         (
             set -e
             mkdir -p "$WORK"
@@ -445,10 +450,14 @@ cmd_devtools() {
             pnpm build
             [ -f "$DEVTOOLS_INJECT" ]
             printf '%s\n' "$DEVTOOLS_REF" >.built
-        ) || {
+        )
+        rc=$?
+        set -e
+        if [ "$rc" != 0 ]; then
+            rm -rf "$DEVTOOLS_DIR"
             log "ad4m-devtools $DEVTOOLS_REF did not build; the suite runs without a trace"
             return 0
-        }
+        fi
     fi
     echo "$DEVTOOLS_INJECT" >"$WORK/devtools-inject"
     log "the suite records RPC calls with $DEVTOOLS_INJECT"
@@ -467,6 +476,12 @@ cmd_rpc_report() {
     local label="${1:?rpc-report needs a label}" maps="$WE_DIR/apps/we-web/dist" out="$ARTIFACTS/rpc-report"
     local script="$DEVTOOLS_DIR/scripts/rpc-report.mjs" files=() map_args=()
     [ ! -d "$maps" ] || map_args=(--sourcemaps "$maps")
+    # The recorded calls hold every request and answer in full, and the job uploads its artifacts:
+    # they go when this step ends, however it ends. The step runs as its own process (a subshell in
+    # `all`), so EXIT is the step's end; the TERM and INT traps make a stopped step exit through it.
+    trap 'rm -rf "$ARTIFACTS/rpc"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
     rm -rf "$out"
     shopt -s nullglob
     files=("$ARTIFACTS"/rpc/*.json)
