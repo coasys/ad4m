@@ -32,15 +32,9 @@
 //!   the changed classes' `rdf:type` rows, the abstracts that read them, and the current
 //!   values of the single-valued properties they declare. While it runs, only those classes
 //!   are `types_dirty`, so a reader of another class keeps the index path and a reader of a
-//!   changed one tests its links. The chunks write to shadow graphs and one transaction at
-//!   the end swaps them in, so a raw read of the derived graphs sees the old complete set
-//!   until the swap commits. A swap that would write more than [`SWAP_MAX_ROWS`] rows gives
-//!   the atomic publish up instead — one transaction's write batch and commit would grow
-//!   faster than the row count — and every class is marked dirty while [`rebuild_committed`]
-//!   rewrites the graphs chunk-wise. The chunked path does not let link writes through
-//!   either: they wait for the whole rebuild under the same lock, as they do on a first
-//!   install — the bound is what keeps a small rebuild's publish short, not what frees
-//!   writers.
+//!   changed one tests its links. Its chunks write straight into the derived graphs — one
+//!   transaction per chunk of subjects — so a raw read of them can cross a partial set of
+//!   the changed classes' rows, the same window the import rebuild gives.
 //!   [`rebuild`] — every subject again, in one transaction — stays
 //!   for the callers that write inside their own transaction.
 //! - A bulk import: the store is `types_dirty` from before the load commits until the rebuild
@@ -373,121 +367,43 @@ pub const DERIVED_GRAPHS: [&str; 4] = [
     current::ALL_GRAPH,
 ];
 
-/// The shadow graphs [`rebuild_classes`] writes into before its swap: the rows
-/// a rebuild wants, under the shadow of the graph they are published to.
-/// Nothing reads them: [`DERIVED_GRAPHS`] keeps the complete old state until
-/// one transaction moves the shadow rows in.
-const SHADOW_SHARED_GRAPH: &str = "ad4m://derived-shadow/shared";
-const SHADOW_ALL_GRAPH: &str = "ad4m://derived-shadow/all";
-const SHADOW_CURRENT_SHARED_GRAPH: &str = "ad4m://derived-shadow/current-shared";
-const SHADOW_CURRENT_ALL_GRAPH: &str = "ad4m://derived-shadow/current";
-
-/// The four shadow graphs, paired with the derived graph each one stands in for.
-pub(crate) const SHADOW_GRAPHS: [(&str, &str); 4] = [
-    (SHADOW_SHARED_GRAPH, SHARED_GRAPH),
-    (SHADOW_ALL_GRAPH, ALL_GRAPH),
-    (SHADOW_CURRENT_SHARED_GRAPH, current::SHARED_GRAPH),
-    (SHADOW_CURRENT_ALL_GRAPH, current::ALL_GRAPH),
-];
-
 /// How many subjects a rebuild derives before it hands their quads on.
 const REBUILD_CHUNK: usize = 16384;
 
-// Fires in `rebuild_classes` after the last chunk's shadow write and before the
-// swap, so a test sees the derived graphs as a raw reader would mid-rebuild.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static TYPE_BEFORE_SWAP: std::cell::RefCell<Option<Box<dyn Fn(&Store)>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-// When set, `rebuild_classes` fails after its chunk writes, before the swap:
-// for tests of the pending-diff carry in `SparqlStore::install_rules_locked`.
+// When set, `rebuild_classes` fails after its chunk writes: for tests of the
+// pending-diff carry in `SparqlStore::install_rules_locked`.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_TYPE_REBUILD: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
-/// The most rows [`swap_derived`] may write in its one transaction —
-/// removals, shadow copies and `rdfs:subClassOf` rewrites counted together.
-/// It commits under the caller's writer lock, so the bound is what keeps a
-/// small rebuild's writer hold short: forty thousand rows is about a
-/// second. Past the bound the publish takes the chunked path instead (see
-/// [`rebuild_classes`]) — not to let link writes through: they wait for the
-/// whole chunked rebuild under the same lock, as they do on a first
-/// install. The chunked path exists because one transaction's write batch
-/// and commit grow faster than the row count, not to free the writer.
-/// Measured on a ~1M-member class: 5,000,014 rows in 127.5 s ≈ 39K rows/s.
-const SWAP_MAX_ROWS: usize = 40_000;
-
-// A test lowers `SWAP_MAX_ROWS` so a small rebuild takes the chunked
-// publish path.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static SWAP_MAX_ROWS_TEST: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
-}
-
-fn swap_max_rows() -> usize {
-    #[cfg(test)]
-    if let Some(bound) = SWAP_MAX_ROWS_TEST.with(|b| b.get()) {
-        return bound;
-    }
-    SWAP_MAX_ROWS
-}
-
-// Fires in `rebuild_committed` after the derived and shadow graphs are
+// Fires in `rebuild_committed` after the derived graphs are
 // cleared, before the first chunk write: a test sees the empty window a
 // reader can cross while the rebuild holds the writer lock.
 #[cfg(test)]
+type StoreMark = Option<Box<dyn Fn(&Store)>>;
+#[cfg(test)]
 thread_local! {
-    pub(crate) static TYPE_COMMITTED_CLEARED: std::cell::RefCell<Option<Box<dyn Fn(&Store)>>> =
+    pub(crate) static TYPE_COMMITTED_CLEARED: std::cell::RefCell<StoreMark> =
         const { std::cell::RefCell::new(None) };
 }
 
 // When set, `rebuild_committed` fails right after clearing the graphs: a
-// test of the chunked publish's failure case.
+// test of the chunked rebuild's failure case.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_COMMITTED_REBUILD: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
-// Counts the current-value rows the publish's scans of [`swap_rows_over`]
-// and [`swap_derived`] iterate: a test proves they stay inside the visited
-// subjects when a changed class's single-valued predicate is another's too.
+// Counts the current-value rows [`derive_partial`]'s stored-value scans
+// iterate: a test proves they stay inside the visited subjects when a changed
+// class's single-valued predicate is another's too. An atomic, not a cell: the
+// scans run on the chunk's derive threads.
 #[cfg(test)]
-thread_local! {
-    pub(crate) static CURRENT_ROWS_SCANNED: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-}
-
-/// Drop guard for [`rebuild_classes`]: an aborted rebuild's staged shadow
-/// rows are cleared — as the start of every rebuild already does — so a
-/// failure leaves nothing a later swap could publish and nothing for a raw
-/// reader of the store to find.
-struct ClearShadowsOnAbort<'a> {
-    store: &'a Store,
-    armed: bool,
-}
-
-impl ClearShadowsOnAbort<'_> {
-    /// The publish took the rows: nothing left to clear.
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ClearShadowsOnAbort<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            for (shadow, _) in SHADOW_GRAPHS {
-                let _ = self.store.clear_graph(graph(shadow));
-            }
-        }
-    }
-}
+pub(crate) static CURRENT_ROWS_SCANNED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The link a member of `rule` carries, chosen to list its candidates: the first flag's
 /// `(predicate, target)` pair — a member carries every flag, so the first alone selects a
@@ -609,11 +525,7 @@ fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
 /// statements of the abstract classes are written in both graphs. Returns how many `rdf:type`
 /// triples the shared-or-local graph holds.
 pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Error> {
-    for name in DERIVED_GRAPHS
-        .iter()
-        .copied()
-        .chain(SHADOW_GRAPHS.iter().map(|(shadow, _)| *shadow))
-    {
+    for name in DERIVED_GRAPHS {
         let old: Vec<Quad> = tx
             .quads_for_pattern(None, None, None, Some(graph(name)))
             .collect::<Result<_, _>>()?;
@@ -642,11 +554,7 @@ pub fn rebuild(tx: &mut Transaction<'_>, rules: &TypeRules) -> Result<usize, Err
 /// last chunk commits**: the caller holds the writer lock and has the store `types_dirty`
 /// (after a bulk import), which sends readers to the structural membership meanwhile.
 pub fn rebuild_committed(store: &Store, rules: &TypeRules) -> Result<usize, Error> {
-    for name in DERIVED_GRAPHS
-        .iter()
-        .copied()
-        .chain(SHADOW_GRAPHS.iter().map(|(shadow, _)| *shadow))
-    {
+    for name in DERIVED_GRAPHS {
         store.clear_graph(graph(name))?;
     }
     #[cfg(test)]
@@ -817,8 +725,7 @@ fn partial_candidates(
     Ok(subjects.into_iter().collect())
 }
 
-/// The rows `subject` holds under `rules` among the ones the diff can move — the ones
-/// [`swap_derived`] deletes from the derived graphs — written into their shadow graphs.
+/// The rows `subject` loses and gains under `rules`, limited to what `ctx` says can change.
 /// Rows no diff could move — an unchanged class, an untouched abstract, a current value of
 /// an unaffected predicate — are neither read nor written; the stored `rdf:type` rows of
 /// kept classes are trusted as the index last computed them.
@@ -826,7 +733,8 @@ fn derive_partial(
     store: &Store,
     ctx: &Partial<'_>,
     subject: &NamedNode,
-    out: &mut Vec<Quad>,
+    removes: &mut Vec<Quad>,
+    inserts: &mut Vec<Quad>,
 ) -> Result<(), Error> {
     let mut held: EvidenceOf = EvidenceOf::new();
     for predicate in &ctx.predicates {
@@ -835,14 +743,9 @@ fn derive_partial(
             held.insert(predicate.clone(), found);
         }
     }
-    for (types_graph, shadow_types, shadow_values, shared_only) in [
-        (ALL_GRAPH, SHADOW_ALL_GRAPH, SHADOW_CURRENT_ALL_GRAPH, false),
-        (
-            SHARED_GRAPH,
-            SHADOW_SHARED_GRAPH,
-            SHADOW_CURRENT_SHARED_GRAPH,
-            true,
-        ),
+    for (types_graph, values_graph, shared_only) in [
+        (ALL_GRAPH, current::ALL_GRAPH, false),
+        (SHARED_GRAPH, current::SHARED_GRAPH, true),
     ] {
         // The stored types name the subject's classes as the index last computed them:
         // classes the diff does not name are trusted as they are, the changed ones are
@@ -882,17 +785,48 @@ fn derive_partial(
             .cloned()
             .collect();
         wanted.extend(concrete.intersection(ctx.changed).cloned());
+        for class in &stored {
+            if (ctx.changed.contains(class) || ctx.abstracts.contains(class))
+                && !wanted.contains(class)
+            {
+                removes.push(Quad::new(
+                    subject.clone(),
+                    NamedNode::new_unchecked(RDF_TYPE),
+                    NamedNode::new_unchecked(class),
+                    NamedNode::new_unchecked(types_graph),
+                ));
+            }
+        }
         for class in &wanted {
-            out.push(Quad::new(
-                subject.clone(),
-                NamedNode::new_unchecked(RDF_TYPE),
-                NamedNode::new_unchecked(class),
-                NamedNode::new_unchecked(shadow_types),
-            ));
+            if !stored.contains(class) {
+                inserts.push(Quad::new(
+                    subject.clone(),
+                    NamedNode::new_unchecked(RDF_TYPE),
+                    NamedNode::new_unchecked(class),
+                    NamedNode::new_unchecked(types_graph),
+                ));
+            }
         }
         // Current values: only the predicates a changed class declares on either side can
-        // move, and only when a still-held type declares them. The swap deletes the stored
-        // rows of the visited subjects it does not shadow.
+        // move, and only when a still-held type declares them.
+        let held_values: Vec<Quad> = store
+            .quads_for_pattern(
+                Some(subject.as_ref().into()),
+                None,
+                None,
+                Some(graph(values_graph)),
+            )
+            .inspect(|_| {
+                #[cfg(test)]
+                CURRENT_ROWS_SCANNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .collect::<Result<_, _>>()?;
+        for quad in held_values
+            .into_iter()
+            .filter(|quad| ctx.affected.contains(quad.predicate.as_str()))
+        {
+            removes.push(quad);
+        }
         let singles = ctx.rules.singles(&concrete);
         for predicate in &ctx.affected {
             let Some(property) = singles.iter().find(|p| &p.predicate == predicate) else {
@@ -902,8 +836,8 @@ fn derive_partial(
                 let found = evidence(store, ctx.rules, subject, predicate)?;
                 held.insert(predicate.clone(), found);
             }
-            out.extend(current::value(
-                shadow_values,
+            inserts.extend(current::value(
+                values_graph,
                 shared_only,
                 subject,
                 property,
@@ -922,41 +856,26 @@ fn derive_partial(
 /// diff's classes dirty, so a query on an unchanged class keeps the index path while the
 /// changed ones' reads test the links.
 ///
-/// Chunked like `rebuild_committed`: candidate subjects are derived in parallel, one small
-/// transaction per chunk — but the chunks write to the shadow graphs, and
-/// [`swap_derived`] publishes them in one transaction at the end. A raw reader of the
-/// derived graphs — a `querySparql` that names them — sees the old complete set until the
-/// swap commits, the same boundary the merge base gave it; a failure before it leaves the
-/// derived graphs whole, and the staged shadow rows are dropped (`ClearShadowsOnAbort`).
+/// Chunked like `rebuild_committed`: candidate subjects are derived in parallel and written
+/// in one small transaction per chunk. A raw read of the derived graphs — a `querySparql`
+/// that names them — can cross a partial set of the changed classes' rows, the same window
+/// the import rebuild gives; the dirt keeps a model query or `subjectClassesOf` on those
+/// classes on the links meanwhile. The changed abstracts' `rdfs:subClassOf` rows are
+/// rewritten whole — few, and not per-subject rows — in the first chunk's transaction, so
+/// a rebuild of at most [`REBUILD_CHUNK`] subjects is one transaction.
 ///
-/// One bound on that swap: [`SWAP_MAX_ROWS`] keeps a small rebuild's publish — committed
-/// under the caller's writer lock — to about a second. Past the bound the publish gives the
-/// swap up and takes the chunked path instead — a ~1M-member swap's write batch and commit
-/// would grow faster than the row count in one transaction. The chunked path is no release
-/// for writers: link writes wait for the whole rebuild under the same lock, as they do on a
-/// first install. `mark_all_dirty` (the caller marks every class dirty, so no index read
-/// sees the graphs mid-rewrite) then [`rebuild_committed`] clears all the graphs, the
-/// staged shadows included, and derives everything. The trade-off the fallback takes:
-/// every class reads structurally for the rest of that rebuild, not only the changed
-/// ones — cheap insurance, since it runs only where the atomic publish was already
-/// expensive.
+/// A failure between chunk commits leaves the changed classes' rows half-written — partial,
+/// not stale: the caller keeps them dirty and their diff pending, so the next install
+/// retries their rebuild before the index is trusted again.
 pub fn rebuild_classes(
     store: &Store,
     old: &TypeRules,
     rules: &TypeRules,
     diff: &RulesDiff,
-    mark_all_dirty: impl FnOnce(),
 ) -> Result<usize, Error> {
     // The abstracts the diff reaches: the ones it names, and every abstract reading a
     // changed class — their `?s rdf:type` rows may follow their members'.
     let abstracts: BTreeSet<String> = diff.touched_abstracts(old, rules);
-
-    // Shadow rows an aborted run left must not join this one's swap — and
-    // this run's own staged rows outlive no failure of it either.
-    for (shadow, _) in SHADOW_GRAPHS {
-        store.clear_graph(graph(shadow))?;
-    }
-    let mut abort = ClearShadowsOnAbort { store, armed: true };
 
     let mut kept: BTreeSet<String> = old
         .classes
@@ -985,6 +904,8 @@ pub fn rebuild_classes(
         predicates,
     };
     let subjects = partial_candidates(store, old, rules, diff, &ctx.abstracts)?;
+    let mut held = 0;
+    let mut first = true;
     for chunk in subjects.chunks(REBUILD_CHUNK) {
         #[cfg(not(target_arch = "wasm32"))]
         let parts: Vec<_> = {
@@ -995,11 +916,11 @@ pub fn rebuild_classes(
                     .chunks(chunk.len().div_ceil(cores))
                     .map(|share| {
                         scope.spawn(move || {
-                            let mut quads = Vec::new();
+                            let (mut removes, mut inserts) = (Vec::new(), Vec::new());
                             for subject in share {
-                                derive_partial(store, ctx, subject, &mut quads)?;
+                                derive_partial(store, ctx, subject, &mut removes, &mut inserts)?;
                             }
-                            Ok::<_, Error>(quads)
+                            Ok::<_, Error>((removes, inserts))
                         })
                     })
                     .collect();
@@ -1011,106 +932,72 @@ pub fn rebuild_classes(
         };
         #[cfg(target_arch = "wasm32")]
         let parts = vec![{
-            let mut quads = Vec::new();
+            let (mut removes, mut inserts) = (Vec::new(), Vec::new());
             for subject in chunk {
-                derive_partial(store, &ctx, subject, &mut quads)?;
+                derive_partial(store, &ctx, subject, &mut removes, &mut inserts)?;
             }
-            Ok::<_, Error>(quads)
+            Ok::<_, Error>((removes, inserts))
         }];
         let mut tx = store.start_transaction()?;
+        if first {
+            first = false;
+            rewrite_abstract_rows(&mut tx, rules, diff)?;
+        }
         for part in parts {
-            for quad in &part? {
+            let (removes, inserts) = part?;
+            for quad in &removes {
+                tx.remove(quad);
+            }
+            for quad in &inserts {
                 tx.insert(quad);
             }
+            held += inserts
+                .iter()
+                .filter(|q| {
+                    q.predicate.as_str() == RDF_TYPE
+                        && q.graph_name == GraphName::NamedNode(NamedNode::new_unchecked(ALL_GRAPH))
+                })
+                .count();
         }
         tx.commit()?;
     }
-    #[cfg(test)]
-    TYPE_BEFORE_SWAP.with(|mark| {
-        if let Some(observe) = mark.borrow_mut().take() {
-            observe(store);
-        }
-    });
+    if first && !diff.abstracts.is_empty() {
+        // No subject to visit: the rewrite still runs, in a transaction of its own.
+        let mut tx = store.start_transaction()?;
+        rewrite_abstract_rows(&mut tx, rules, diff)?;
+        tx.commit()?;
+    }
     #[cfg(test)]
     if FAIL_TYPE_REBUILD.with(|fail| fail.replace(false)) {
         return Err(Error::msg("type index: injected scoped rebuild failure"));
     }
-    if swap_rows_over(store, rules, diff, &ctx, &subjects, swap_max_rows())? {
-        // The publish is too big for one transaction under the writer: every
-        // class is marked dirty before the chunked rebuild starts clearing
-        // and rewriting the graphs — it clears the staged shadows first.
-        mark_all_dirty();
-        let held = rebuild_committed(store, rules)?;
-        abort.disarm();
-        return Ok(held);
-    }
-    let held = swap_derived(store, rules, diff, &ctx, &subjects)?;
-    abort.disarm();
     Ok(held)
 }
 
-/// Publish a scoped rebuild: remove every row `diff` could have moved — the changed
-/// classes' and touched abstracts' `rdf:type` rows, the changed abstracts'
-/// `rdfs:subClassOf` rows, and the visited subjects' current values of the affected
-/// predicates — then copy each shadow graph over its derived one. One transaction: a raw
-/// reader of the derived graphs sees the whole state before it or after it, and a failed
-/// swap leaves it all before. Returns how many `rdf:type` triples the swap wrote to the
-/// all graph.
-fn swap_derived(
-    store: &Store,
+/// The `rdfs:subClassOf` rows of the abstracts the diff names, removed and written again
+/// from `rules`: the resolutions the diff keeps no longer hold. Runs inside the first
+/// chunk's transaction.
+fn rewrite_abstract_rows(
+    tx: &mut Transaction<'_>,
     rules: &TypeRules,
     diff: &RulesDiff,
-    ctx: &Partial<'_>,
-    subjects: &[NamedNode],
-) -> Result<usize, Error> {
-    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
+) -> Result<(), Error> {
     let subclass_of = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
-    let mut tx = store.start_transaction()?;
-    for class in diff.classes.iter().chain(ctx.abstracts.iter()) {
-        let object = Term::from(NamedNode::new_unchecked(class.clone()));
-        for name in [SHARED_GRAPH, ALL_GRAPH] {
-            for quad in store.quads_for_pattern(
-                None,
-                Some(rdf_type),
-                Some(object.as_ref()),
-                Some(graph(name)),
-            ) {
-                tx.remove(&quad?);
-            }
-        }
-    }
-    // Only the visited subjects' current values of the affected predicates
-    // can move: bind subject and predicate, so a predicate other classes
-    // share does not make the scan its whole row set.
-    for predicate in &ctx.affected {
-        let p = NamedNodeRef::new_unchecked(predicate.as_str());
-        for subject in subjects {
-            for name in [current::SHARED_GRAPH, current::ALL_GRAPH] {
-                for quad in store.quads_for_pattern(
-                    Some(subject.as_ref().into()),
-                    Some(p),
-                    None,
-                    Some(graph(name)),
-                ) {
-                    #[cfg(test)]
-                    CURRENT_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
-                    tx.remove(&quad?);
-                }
-            }
-        }
-    }
     for abstract_class in &diff.abstracts {
         let Some(object) = NamedNode::new(abstract_class).ok() else {
             continue;
         };
         for name in [SHARED_GRAPH, ALL_GRAPH] {
-            for quad in store.quads_for_pattern(
-                None,
-                Some(subclass_of),
-                Some(object.as_ref().into()),
-                Some(graph(name)),
-            ) {
-                tx.remove(&quad?);
+            let stale: Vec<Quad> = tx
+                .quads_for_pattern(
+                    None,
+                    Some(subclass_of),
+                    Some(object.as_ref().into()),
+                    Some(graph(name)),
+                )
+                .collect::<Result<_, _>>()?;
+            for quad in &stale {
+                tx.remove(quad);
             }
             let Some(concrete) = rules.resolution(abstract_class) else {
                 continue;
@@ -1128,113 +1015,7 @@ fn swap_derived(
             }
         }
     }
-    let mut held = 0;
-    for (shadow, real) in SHADOW_GRAPHS {
-        for quad in store.quads_for_pattern(None, None, None, Some(graph(shadow))) {
-            let quad = quad?;
-            held += (real == ALL_GRAPH && quad.predicate.as_str() == RDF_TYPE) as usize;
-            tx.insert(&Quad::new(
-                quad.subject,
-                quad.predicate,
-                quad.object,
-                NamedNode::new_unchecked(real),
-            ));
-        }
-        tx.clear_graph(graph(shadow))?;
-    }
-    tx.commit()?;
-    Ok(held)
-}
-
-/// Whether [`swap_derived`] would write more than `bound` rows, counted with
-/// the same scans and stopped at the bound: the removals it would queue, the
-/// `rdfs:subClassOf` rows it would rewrite, and every shadow row it would
-/// copy. Runs before the swap so a rebuild whose publish is too large takes
-/// the chunked path instead.
-fn swap_rows_over(
-    store: &Store,
-    rules: &TypeRules,
-    diff: &RulesDiff,
-    ctx: &Partial<'_>,
-    subjects: &[NamedNode],
-    bound: usize,
-) -> Result<bool, Error> {
-    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    let subclass_of = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
-    let mut rows = 0usize;
-    for class in diff.classes.iter().chain(ctx.abstracts.iter()) {
-        let object = Term::from(NamedNode::new_unchecked(class.clone()));
-        for name in [SHARED_GRAPH, ALL_GRAPH] {
-            for quad in store.quads_for_pattern(
-                None,
-                Some(rdf_type),
-                Some(object.as_ref()),
-                Some(graph(name)),
-            ) {
-                quad?;
-                rows += 1;
-                if rows > bound {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    for predicate in &ctx.affected {
-        let p = NamedNodeRef::new_unchecked(predicate.as_str());
-        for subject in subjects {
-            for name in [current::SHARED_GRAPH, current::ALL_GRAPH] {
-                for quad in store.quads_for_pattern(
-                    Some(subject.as_ref().into()),
-                    Some(p),
-                    None,
-                    Some(graph(name)),
-                ) {
-                    quad?;
-                    #[cfg(test)]
-                    CURRENT_ROWS_SCANNED.with(|c| c.set(c.get() + 1));
-                    rows += 1;
-                    if rows > bound {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-    }
-    for abstract_class in &diff.abstracts {
-        let Some(object) = NamedNode::new(abstract_class).ok() else {
-            continue;
-        };
-        for name in [SHARED_GRAPH, ALL_GRAPH] {
-            for quad in store.quads_for_pattern(
-                None,
-                Some(subclass_of),
-                Some(object.as_ref().into()),
-                Some(graph(name)),
-            ) {
-                quad?;
-                rows += 1;
-                if rows > bound {
-                    return Ok(true);
-                }
-            }
-            rows += rules
-                .resolution(abstract_class)
-                .map_or(0, |concrete| concrete.len());
-            if rows > bound {
-                return Ok(true);
-            }
-        }
-    }
-    for (shadow, _) in SHADOW_GRAPHS {
-        for quad in store.quads_for_pattern(None, None, None, Some(graph(shadow))) {
-            quad?;
-            rows += 1;
-            if rows > bound {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    Ok(())
 }
 
 pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
@@ -1704,74 +1485,9 @@ mod tests {
         );
     }
 
-    /// A scoped rebuild writes its rows to the shadow graphs and swaps them in one
-    /// transaction: a raw read of the derived graphs sees the old complete set until
-    /// the swap commits, never a half-rewritten one.
-    #[test]
-    fn a_scoped_rebuild_publishes_its_rows_in_one_swap() {
-        let (store, signer) = store_with_rules();
-        // s0 carries text only: a Post member now, not once Post also needs an
-        // image. s1 carries both: a member on either side.
-        store
-            .add_link(&link(
-                &signer,
-                "t://s0",
-                HAS_TEXT,
-                "literal:string:x",
-                LinkStatus::Shared,
-            ))
-            .unwrap();
-        for (p, o) in [(HAS_TEXT, "literal:string:x"), (HAS_IMAGE, "t://i.png")] {
-            store
-                .add_link(&link(&signer, "t://s1", p, o, LinkStatus::Shared))
-                .unwrap();
-        }
-        let before = derived_quads(&store);
-        TYPE_BEFORE_SWAP.with(|m| {
-            *m.borrow_mut() = Some(Box::new(move |raw: &Store| {
-                // A raw reader mid-rebuild still sees the old complete set.
-                let mut now: Vec<String> = DERIVED_GRAPHS
-                    .iter()
-                    .flat_map(|name| {
-                        raw.quads_for_pattern(None, None, None, Some(graph(name)))
-                            .map(|q| q.unwrap().to_string())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-                now.sort();
-                assert_eq!(now, before, "the swap has not run yet");
-                // and the shadow graphs already hold the swap candidates.
-                let staged = raw
-                    .quads_for_pattern(
-                        Some(NamedNodeRef::new_unchecked("t://s1").into()),
-                        Some(NamedNodeRef::new_unchecked(RDF_TYPE)),
-                        Some(NamedNodeRef::new_unchecked(POST).into()),
-                        Some(graph(SHADOW_ALL_GRAPH)),
-                    )
-                    .count();
-                assert_eq!(staged, 1, "s1's new Post row waits in the shadow");
-            }));
-        });
-        let mut changed = rules();
-        changed.classes[1].required.push(HAS_IMAGE.into());
-        store.set_type_rules(changed).unwrap();
-        assert_eq!(all(&store, "t://s0"), Vec::<String>::new());
-        assert_eq!(all(&store, "t://s1"), vec![TEXT_CONTENT, IMAGE_POST, POST]);
-        // The swap cleared the shadow graphs behind it.
-        for (shadow, _) in SHADOW_GRAPHS {
-            assert_eq!(
-                store
-                    .store
-                    .quads_for_pattern(None, None, None, Some(graph(shadow)))
-                    .count(),
-                0
-            );
-        }
-    }
-
-    /// A scoped rebuild stages its current-value rows under shadow names, but the
-    /// shared graph's evidence rule is still shared-only: a `local: true`
-    /// property's value is never published into `ad4m://derived/current-shared`.
+    /// A scoped rebuild writes its current-value rows straight into the derived
+    /// graphs, and the shared graph's evidence rule is shared-only: a `local: true`
+    /// property's value is never written into `ad4m://derived/current-shared`.
     #[test]
     fn a_scoped_rebuild_keeps_a_local_value_out_of_current_shared() {
         const NOTE: &str = "t://note";
@@ -1820,7 +1536,7 @@ mod tests {
         assert_eq!(held(current::ALL_GRAPH), 1);
 
         // The shape change rebuilds Card: its current-value rows are derived
-        // into the shadow graphs and swapped in.
+        // again and written straight in.
         store
             .set_type_rules(TypeRules {
                 classes: vec![card(&[HAS_TEXT, HAS_IMAGE])],

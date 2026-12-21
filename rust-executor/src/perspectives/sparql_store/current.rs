@@ -72,8 +72,8 @@ fn winner<'a>(evidence: impl Iterator<Item = &'a Evidence>) -> Option<&'a Term> 
 
 /// The current value of one property of `subject` in the graph `name`, from the counting
 /// reifiers of the property: the quad to write, or none when no link gives a value there.
-/// `shared_only` selects [`SHARED_GRAPH`]'s evidence rule — it comes from the caller, not
-/// from `name`: a rebuild that stages its rows under shadow names still selects it.
+/// `shared_only` selects [`SHARED_GRAPH`]'s evidence rule — it comes from the caller, so
+/// the two cannot drift apart.
 pub(super) fn value(
     name: &str,
     shared_only: bool,

@@ -32,7 +32,7 @@ Match the triple to read the data. Match the reifier to read who wrote it and wh
 | `GRAPH <ad4m://derived/current>` | the current value of each single-valued property |
 | `GRAPH <ad4m://derived/current-shared>` | the same, from shared links only |
 
-The derived graphs count only links whose signature is valid. The default graph also holds links that are not valid. To read valid links only, filter on the reifier:
+The derived graphs count only links whose signature is valid. The default graph also holds links that are not valid. During a rebuild — after a bulk import, or while a shape change rewrites the classes it names — the derived graphs can hold a partial set of rows; model queries and `perspective.subjectClassesOf()` are not affected. To read valid links only, filter on the reifier:
 
 ```sparql
 SELECT ?s ?o WHERE {

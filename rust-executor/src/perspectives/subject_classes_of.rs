@@ -46,6 +46,8 @@ use super::model_query::utils::looks_like_absolute_iri;
 use super::shacl_parser::{class_name_of, ABSTRACT_PREDICATE};
 use super::sparql_store::current::SingleProperty;
 use super::sparql_store::type_index::{concrete_types_of, ClassRule, ALL_GRAPH};
+#[cfg(test)]
+use super::sparql_store::TypeDirtMark;
 use super::sparql_store::{DirtSnapshot, EvalStop, SparqlStore};
 
 /// Every subject class registered in this perspective.
@@ -340,7 +342,7 @@ fn class_names(by_iri: HashMap<String, Vec<String>>) -> HashMap<String, Vec<Stri
 // reads, so a test lands a shape write's mark exactly there.
 #[cfg(test)]
 thread_local! {
-    pub(crate) static DIRT_MID_READ: std::cell::RefCell<Option<Box<dyn Fn(&SparqlStore)>>> =
+    pub(crate) static DIRT_MID_READ: std::cell::RefCell<TypeDirtMark> =
         const { std::cell::RefCell::new(None) };
 }
 
