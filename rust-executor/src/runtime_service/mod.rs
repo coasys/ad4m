@@ -994,7 +994,7 @@ mod tests {
     }
 
     /// The seed this build writes at `init` names its universe's identity store
-    /// (`https://store.ad4m.dev`) with a key the executor can match against a signed head.
+    /// (`https://store-dev.coasys.app`) with a key the executor can match against a signed head.
     #[test]
     fn the_embedded_seed_names_the_universes_identity_store() {
         let seed: BootstrapSeed =

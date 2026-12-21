@@ -40,7 +40,7 @@ const DEFAULT_MARKER = 'ad4m-default-universe:'
 const UNIVERSES = ['development', 'staging', 'production']
 const UNIVERSES_TEXT = 'development, staging or production'
 /** The staging identity store, which a production seed must never name. */
-const STAGING_STORE_URL = 'https://store.ad4m.dev'
+const STAGING_STORE_URL = 'https://store-staging.coasys.app'
 const STAGING_STORE_ORIGIN = new URL(STAGING_STORE_URL).origin
 const PRODUCTION_VARIABLES = 'PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS'
 
