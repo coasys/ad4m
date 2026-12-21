@@ -7,6 +7,19 @@ use crate::hosting::export::{ExportFile, FORMAT, VERSION};
 
 const T0: u64 = 5_000_000;
 
+impl Transfers {
+    /// An export kept within the host's real budget, with no read admitted before it.
+    fn prepare(
+        &mut self,
+        person: &str,
+        bytes: Vec<u8>,
+        perspectives: Vec<String>,
+        now: u64,
+    ) -> Result<Prepared, TransferError> {
+        self.prepare_within(person, bytes, perspectives, now, MAX_HOST_EXPORT_BYTES)
+    }
+}
+
 fn file() -> ExportFile {
     ExportFile {
         format: FORMAT.into(),
@@ -248,16 +261,41 @@ fn a_file_goes_through_gzip_and_back_and_a_bomb_stops_at_the_limit() {
 }
 
 #[test]
-fn a_file_over_the_export_limit_is_refused_before_it_is_gzipped() {
+fn a_file_over_the_export_limit_is_refused_while_its_json_streams() {
     let json_len = serde_json::to_vec(&file()).unwrap().len() as u64;
-    assert!(encode(&file(), json_len).is_ok());
+    let gz = encode(&file(), json_len).unwrap();
+    assert_eq!(decode(&gz, json_len).unwrap().executor_did, "did:key:zA");
+    // The stream stops at the first write past the limit; `bytes` is the size it would reach.
+    match encode(&file(), json_len - 1) {
+        Err(TransferError::TooLarge { bytes, max }) => {
+            assert_eq!(max, json_len - 1);
+            assert!(bytes > max && bytes <= json_len, "bytes {bytes}");
+        }
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_capped_writer_refuses_the_write_past_its_limit_and_keeps_nothing_of_it() {
+    // `encode` caps the JSON stream and the gzip output with it, so neither grows past `max`.
+    let mut out = Capped {
+        inner: Vec::new(),
+        count: 0,
+        max: 8,
+    };
+    out.write_all(&[1; 6]).unwrap();
+    let err = out.write(&[1; 3]).unwrap_err();
     assert_eq!(
-        encode(&file(), json_len - 1),
-        Err(TransferError::TooLarge {
-            bytes: json_len,
-            max: json_len - 1
-        })
+        err.get_ref()
+            .unwrap()
+            .downcast_ref::<OverLimit>()
+            .unwrap()
+            .0,
+        9
     );
+    assert_eq!((out.count, out.inner.len()), (6, 6));
+    out.write_all(&[1; 2]).unwrap();
+    assert_eq!(out.inner.len(), 8);
 }
 
 #[test]
@@ -294,6 +332,98 @@ fn an_export_holds_its_share_of_the_host_budget_from_before_its_read() {
     );
     t.release("p-a");
     t.reserve_within("p-b", T0, 60, 100).unwrap();
-    t.release("p-b");
-    t.prepare_within("p-b", big(60), vec![], T0, 100).unwrap();
+    t.hand_over_within("p-b", big(60), vec![], T0, 100).unwrap();
+}
+
+#[test]
+fn the_handoff_keeps_the_slot_and_an_error_releases_it() {
+    let mut t = Transfers::default();
+    t.reserve_within("p-a", T0, 60, 100).unwrap();
+    // The finished file is smaller than its working set: 30 held after the handoff.
+    let p = t
+        .hand_over_within("p-a", big(30), vec!["u".into()], T0, 100)
+        .unwrap();
+    assert!(t.reading.is_empty());
+    assert_eq!(t.held(), 30);
+    // A competitor that fits only in the gap (70 free) is admitted now and the stored export
+    // is intact; one that needs more than the gap is refused.
+    assert_eq!(
+        t.reserve_within("p-b", T0, 71, 100),
+        Err(TransferError::Busy)
+    );
+    t.reserve_within("p-b", T0, 70, 100).unwrap();
+    assert!(t.exports.contains_key(&p.export_id));
+    // A refused handoff (the file is over the host budget) leaves no hold behind.
+    assert_eq!(
+        t.hand_over_within("p-b", big(71), vec![], T0, 100),
+        Err(TransferError::Busy)
+    );
+    assert!(t.reading.is_empty());
+    // And a rate-limited one too.
+    t.reserve_within("p-c", T0, 10, 100).unwrap();
+    for n in 0..EXPORTS_PER_HOUR as u64 {
+        t.prepared.entry("p-c".into()).or_default().push(T0 + n);
+    }
+    assert!(matches!(
+        t.hand_over_within("p-c", big(1), vec![], T0 + 10, 100),
+        Err(TransferError::RateLimited { .. })
+    ));
+    assert!(t.reading.is_empty());
+}
+
+#[test]
+fn the_public_handoff_stores_the_export_and_drops_no_hold_twice() {
+    let person = "p-public-handoff";
+    let reservation = reserve_export(person, T0).unwrap();
+    assert!(transfers().reading.contains_key(person));
+    let p = prepare(reservation, big(10), vec![], T0).unwrap();
+    {
+        let t = transfers();
+        assert!(!t.reading.contains_key(person));
+        assert!(t.exports.contains_key(&p.export_id));
+    }
+    // A second export of the person is Busy for its stored export, not for a stale hold.
+    assert_eq!(reserve_export(person, T0).err(), Some(TransferError::Busy));
+    // A reservation dropped without a file releases its hold.
+    let other = "p-public-dropped";
+    drop(reserve_export(other, T0).unwrap());
+    assert!(!transfers().reading.contains_key(other));
+}
+
+#[test]
+fn two_incompressible_exports_fit_only_as_working_sets_and_a_third_is_busy() {
+    // Scaled down: MAX_EXPORT = 10, working = 2 * 10, host = 2 * working = 40.
+    let (max, working, host) = (10u64, 20u64, 40u64);
+    let mut t = Transfers::default();
+    t.reserve_within("p-a", T0, working, host).unwrap();
+    t.reserve_within("p-b", T0, working, host).unwrap();
+    assert_eq!(
+        t.reserve_within("p-c", T0, working, host),
+        Err(TransferError::Busy)
+    );
+    // Incompressible near-max files: each stores at its size (`max`), and both stay in budget.
+    t.hand_over_within("p-a", big(max as usize), vec![], T0, host)
+        .unwrap();
+    t.hand_over_within("p-b", big(max as usize), vec![], T0, host)
+        .unwrap();
+    assert_eq!(t.held(), 2 * max);
+    // With two stored files, a third working set (20) still fits: 20 + 20 = 40.
+    t.reserve_within("p-c", T0, working, host).unwrap();
+    assert_eq!(
+        t.reserve_within("p-d", T0, working, host),
+        Err(TransferError::Busy)
+    );
+    // A budget below two working sets admits one export at a time.
+    let mut small = Transfers::default();
+    small
+        .reserve_within("p-a", T0, working, working + 5)
+        .unwrap();
+    assert_eq!(
+        small.reserve_within("p-b", T0, working, working + 5),
+        Err(TransferError::Busy)
+    );
+    const {
+        assert!(EXPORT_WORKING_BYTES == 2 * MAX_EXPORT_BYTES);
+        assert!(MAX_HOST_EXPORT_BYTES >= 2 * EXPORT_WORKING_BYTES);
+    }
 }
