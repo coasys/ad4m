@@ -1237,7 +1237,14 @@ pub fn space_override_snapshot(dna_hash: &str) -> Option<(JoiningConfig, Option<
         return None;
     }
     let config = joining_config();
-    let material = if config.auth_server_url.trim().is_empty() {
+    let no_auth = config.auth_server_url.trim().is_empty();
+    // An auth-free Unyt network is a development/local state; elsewhere there is no
+    // override at all (fail closed, like reinstall_reason), so the cell cannot reach a
+    // bootstrap that authenticates nothing.
+    if no_auth && !crate::runtime_service::selected_universe().accepts_unyt_no_auth() {
+        return None;
+    }
+    let material = if no_auth {
         None
     } else {
         bound_auth_material_for(dna_hash, &config.auth_server_url)
@@ -1358,6 +1365,14 @@ async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) -> Result
     // universe's bootstrap.ad4m.dev): no material; the space override leaves
     // `base64_auth_material` out. The restart below still applies the override's URLs.
     let no_auth = config.auth_server_url.trim().is_empty();
+    // authenticate_provision stores no empty auth URL outside development/local; refuse
+    // to consume one here too, so staging and production never join auth-free.
+    if no_auth && !crate::runtime_service::selected_universe().accepts_unyt_no_auth() {
+        return Err(anyhow!(
+            "the stored provision has no Unyt auth server URL, and the {} universe joins only authenticated Unyt networks",
+            crate::runtime_service::selected_universe()
+        ));
+    }
     let material = match bound_auth_material_for(&dna_hash, &config.auth_server_url) {
         _ if no_auth => String::new(),
         Some(material) => material,

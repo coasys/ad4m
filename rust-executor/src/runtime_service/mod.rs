@@ -75,21 +75,24 @@ pub struct BootstrapSeed {
 }
 
 impl BootstrapSeed {
-    /// The seed's Unyt transport URLs (bootstrap, relay, auth) when it sets bootstrap and relay.
-    /// The auth URL is optional: an empty one means the network needs no hc-auth material
-    /// (`unyt_service::setup_bootstrap_auth` then makes none).
-    pub fn unyt_network_urls(&self) -> Option<(String, String, String)> {
+    /// The seed's Unyt transport URLs, per field: each one fills only the field a
+    /// provision's `network_config` leaves out, so a seed may set only `unytAuthUrl`.
+    /// Bootstrap and relay stay required for a join (`unyt_join::authenticate_provision`
+    /// refuses without both); no auth URL resolves to an empty one, a network that needs
+    /// no hc-auth material (`unyt_service::setup_bootstrap_auth` then makes none) — which
+    /// only a development or local universe joins.
+    pub fn unyt_network_urls(&self) -> crate::unyt_join::NetworkUrls {
         let get = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
-        Some((
-            get(&self.unyt_bootstrap_url)?,
-            get(&self.unyt_relay_url)?,
-            get(&self.unyt_auth_url).unwrap_or_default(),
-        ))
+        crate::unyt_join::NetworkUrls {
+            bootstrap: get(&self.unyt_bootstrap_url),
+            relay: get(&self.unyt_relay_url),
+            auth: get(&self.unyt_auth_url),
+        }
     }
 }
 

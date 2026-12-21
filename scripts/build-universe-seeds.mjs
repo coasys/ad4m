@@ -105,6 +105,9 @@ export function checkProfile(universe, profile) {
   }
   for (const field of OPTIONAL_PROFILE_FIELDS) {
     if (profile[field] === undefined) continue
+    if (typeof profile[field] !== 'string') {
+      throw new Error(`universes.json: ${universe}.${field} is not a string: ${JSON.stringify(profile[field])}`)
+    }
     let url
     try {
       url = new URL(profile[field])
