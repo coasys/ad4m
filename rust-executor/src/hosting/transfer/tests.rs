@@ -12,11 +12,11 @@ impl Transfers {
     fn prepare(
         &mut self,
         person: &str,
-        bytes: Vec<u8>,
+        gzip: Gzip,
         perspectives: Vec<String>,
         now: u64,
     ) -> Result<Prepared, TransferError> {
-        self.prepare_within(person, bytes, perspectives, now, MAX_HOST_EXPORT_BYTES)
+        self.prepare_within(person, gzip, perspectives, now, MAX_HOST_EXPORT_BYTES)
     }
 }
 
@@ -32,8 +32,13 @@ fn file() -> ExportFile {
     }
 }
 
-fn big(len: usize) -> Vec<u8> {
+fn bytes(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// A kept file of `len` bytes, in chunk-sized pieces as [`encode`] makes them.
+fn big(len: usize) -> Gzip {
+    Gzip(bytes(len).chunks(CHUNK_BYTES).map(<[u8]>::to_vec).collect())
 }
 
 fn read_all(t: &mut Transfers, person: &str, p: &Prepared, now: u64) -> Vec<u8> {
@@ -51,8 +56,9 @@ fn read_all(t: &mut Transfers, person: &str, p: &Prepared, now: u64) -> Vec<u8> 
 #[test]
 fn an_export_is_read_in_one_mib_chunks_that_join_to_the_hashed_file() {
     let mut t = Transfers::default();
-    let bytes = big(CHUNK_BYTES * 2 + 17);
-    let p = t.prepare("p-chunks", bytes.clone(), vec![], T0).unwrap();
+    let gzip = big(CHUNK_BYTES * 2 + 17);
+    let bytes = gzip.0.concat();
+    let p = t.prepare("p-chunks", gzip, vec![], T0).unwrap();
     assert_eq!(p.chunks, 3);
     assert_eq!(p.size, bytes.len() as u64);
     assert_eq!(p.sha256, hex::encode(Sha256::digest(&bytes)));
@@ -180,7 +186,7 @@ fn an_import_over_the_limit_is_refused_at_begin() {
 #[test]
 fn an_import_commits_only_the_bytes_it_declared_in_order() {
     let mut t = Transfers::default();
-    let bytes = big(CHUNK_BYTES + 5);
+    let bytes = bytes(CHUNK_BYTES + 5);
     let sha = hex::encode(Sha256::digest(&bytes));
     let id = t
         .begin_import("p-imp", bytes.len() as u64, &sha, MAX_IMPORT_BYTES, T0)
@@ -240,7 +246,7 @@ fn an_import_with_the_wrong_hash_or_too_many_bytes_is_refused() {
 
 #[test]
 fn a_file_goes_through_gzip_and_back_and_a_bomb_stops_at_the_limit() {
-    let bytes = encode(&file(), MAX_IMPORT_BYTES).unwrap();
+    let bytes = encode(&file(), MAX_IMPORT_BYTES).unwrap().0.concat();
     assert_eq!(&bytes[..2], &[0x1f, 0x8b], "gzip");
     assert_eq!(decode(&bytes, MAX_IMPORT_BYTES).unwrap(), file());
     assert!(matches!(
@@ -253,7 +259,7 @@ fn a_file_goes_through_gzip_and_back_and_a_bomb_stops_at_the_limit() {
     ));
     let mut other = file();
     other.version = 2;
-    let other = encode(&other, MAX_IMPORT_BYTES).unwrap();
+    let other = encode(&other, MAX_IMPORT_BYTES).unwrap().0.concat();
     assert!(matches!(
         decode(&other, MAX_IMPORT_BYTES),
         Err(TransferError::Invalid(_))
@@ -263,7 +269,7 @@ fn a_file_goes_through_gzip_and_back_and_a_bomb_stops_at_the_limit() {
 #[test]
 fn a_file_over_the_export_limit_is_refused_while_its_json_streams() {
     let json_len = serde_json::to_vec(&file()).unwrap().len() as u64;
-    let gz = encode(&file(), json_len).unwrap();
+    let gz = encode(&file(), json_len).unwrap().0.concat();
     assert_eq!(decode(&gz, json_len).unwrap().executor_did, "did:key:zA");
     // The stream stops at the first write past the limit; `bytes` is the size it would reach.
     match encode(&file(), json_len - 1) {
@@ -392,7 +398,8 @@ fn the_public_handoff_stores_the_export_and_drops_no_hold_twice() {
 
 #[test]
 fn two_incompressible_exports_fit_only_as_working_sets_and_a_third_is_busy() {
-    // Scaled down: MAX_EXPORT = 10, working = 2 * 10, host = 2 * working = 40.
+    // Scaled down: MAX_EXPORT = 10, working = 2 * 10 (the two chunks of slack left out),
+    // host = 2 * working = 40.
     let (max, working, host) = (10u64, 20u64, 40u64);
     let mut t = Transfers::default();
     t.reserve_within("p-a", T0, working, host).unwrap();
@@ -423,7 +430,41 @@ fn two_incompressible_exports_fit_only_as_working_sets_and_a_third_is_busy() {
         Err(TransferError::Busy)
     );
     const {
-        assert!(EXPORT_WORKING_BYTES == 2 * MAX_EXPORT_BYTES);
+        assert!(EXPORT_WORKING_BYTES == 2 * MAX_EXPORT_BYTES + 2 * CHUNK_BYTES as u64);
         assert!(MAX_HOST_EXPORT_BYTES >= 2 * EXPORT_WORKING_BYTES);
     }
+}
+
+#[test]
+fn a_kept_file_counts_at_the_memory_it_holds_not_at_its_length() {
+    // A piece of 16 bytes in a buffer of 32 holds 32: with a budget of 40, a read of 20 for
+    // another person no longer fits (16 + 20 would).
+    let mut piece = Vec::with_capacity(32);
+    piece.extend_from_slice(&[1u8; 16]);
+    let gzip = Gzip(vec![piece]);
+    assert_eq!(gzip.held(), gzip.0[0].capacity() as u64);
+    assert!(gzip.held() >= 32);
+    let mut t = Transfers::default();
+    t.reserve_within("p-a", T0, 20, 40).unwrap();
+    let p = t.hand_over_within("p-a", gzip, vec![], T0, 40).unwrap();
+    assert_eq!(p.size, 16, "the wire size stays the length");
+    assert_eq!(
+        t.reserve_within("p-b", T0, 20, 40),
+        Err(TransferError::Busy)
+    );
+}
+
+#[test]
+fn encode_writes_chunk_sized_pieces_and_fits_the_last_to_its_length() {
+    // Incompressible text, so the gzip output passes one chunk.
+    let mut f = file();
+    f.executor_did = (0..3 * CHUNK_BYTES / 2)
+        .map(|i| char::from(b'!' + (Sha256::digest(i.to_le_bytes())[0] % 90)))
+        .collect();
+    let gzip = encode(&f, MAX_EXPORT_BYTES).unwrap();
+    let (last, full) = gzip.0.split_last().unwrap();
+    assert!(!full.is_empty());
+    assert!(full.iter().all(|piece| piece.len() == CHUNK_BYTES));
+    assert_eq!(last.capacity(), last.len());
+    assert_eq!(decode(&gzip.0.concat(), MAX_EXPORT_BYTES).unwrap(), f);
 }

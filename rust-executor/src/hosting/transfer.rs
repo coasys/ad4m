@@ -7,12 +7,13 @@
 //!
 //! Limits: one export and one import at a time per person, 4 exports per hour per person,
 //! chunks of 1 MiB, an import file over [`MAX_IMPORT_BYTES`] refused at `begin`, an export of
-//! more than [`MAX_EXPORT_BYTES`] of JSON refused (`too-large`) while it is read, and at most
-//! [`MAX_HOST_EXPORT_BYTES`] of export memory and [`MAX_HOST_IMPORT_BYTES`] of imports open on
-//! the host. An export is admitted ([`reserve_export`]) before its file is read and holds
+//! more than [`MAX_EXPORT_BYTES`] of records refused (`too-large`) while it is read, and at
+//! most [`MAX_HOST_EXPORT_BYTES`] of export memory and [`MAX_HOST_IMPORT_BYTES`] of imports open
+//! on the host. An export is admitted ([`reserve_export`]) before its file is read and holds
 //! [`EXPORT_WORKING_BYTES`] of the host's budget while it is read and encoded: the records and
 //! the gzip output are alive together, and [`encode`] streams, so no third buffer exists.
-//! [`prepare`] swaps that hold for the stored export (at its gzip size) under one lock.
+//! [`prepare`] swaps that hold for the stored export ([`Gzip::held`]) under one lock.
+//! `tests/export_memory.rs` measures the working set of the real build and encode path.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -34,16 +35,18 @@ pub const MAX_IMPORT_BYTES: u64 = 1 << 30;
 /// count: a chunk buffer grows toward its declared size; a taken import counts until its commit
 /// has applied it).
 pub const MAX_HOST_IMPORT_BYTES: u64 = 4 * MAX_IMPORT_BYTES;
-/// The most JSON bytes an export holds: the largest file an import accepts, so a file the
-/// host exports is a file the host imports.
+/// The most an export's records may cost while it is read ([`super::export::ExportBuild`]
+/// charges each record its JSON size and more), and so the most JSON its file holds: the
+/// largest file an import accepts, so a file the host exports is a file the host imports.
 pub const MAX_EXPORT_BYTES: u64 = MAX_IMPORT_BYTES;
-/// The memory an export holds while it is read and encoded. At the peak the records (about
-/// the size of their JSON, at most [`MAX_EXPORT_BYTES`]) and the gzip output (at most
-/// [`MAX_EXPORT_BYTES`]) are alive together. [`encode`] streams, so no whole JSON buffer adds to
-/// that.
-pub const EXPORT_WORKING_BYTES: u64 = 2 * MAX_EXPORT_BYTES;
+/// The memory an export holds while it is read and encoded. At the peak the records (charged,
+/// at most [`MAX_EXPORT_BYTES`]) and the gzip output (at most [`MAX_EXPORT_BYTES`], plus the
+/// unfilled rest of its last piece) are alive together. The second chunk covers the gzip
+/// encoder's own state and the one link being read. [`encode`] streams, so no whole JSON buffer
+/// adds to that.
+pub const EXPORT_WORKING_BYTES: u64 = 2 * MAX_EXPORT_BYTES + 2 * CHUNK_BYTES as u64;
 /// The most export memory the host holds at once, all people together: the working sets of the
-/// exports being read and the gzip size of the exports kept. It is two working sets, so at
+/// exports being read and the memory of the exports kept ([`Gzip::held`]). It is two working sets, so at
 /// least two exports of the largest size run at once.
 pub const MAX_HOST_EXPORT_BYTES: u64 = 2 * EXPORT_WORKING_BYTES;
 /// Exports one person may prepare per hour.
@@ -113,7 +116,7 @@ pub struct Prepared {
 
 struct Export {
     person: String,
-    bytes: Vec<u8>,
+    gzip: Gzip,
     /// The perspectives the file holds: only a caller that may read all of them reads it.
     perspectives: Vec<String>,
     expires_at: u64,
@@ -187,43 +190,48 @@ impl Transfers {
 
     /// The export bytes the host holds: the open exports and the reads' reservations.
     fn held(&self) -> u64 {
-        let open: u64 = self.exports.values().map(|e| e.bytes.len() as u64).sum();
+        let open: u64 = self.exports.values().map(|e| e.gzip.held()).sum();
         open.saturating_add(self.reading.values().sum::<u64>())
     }
 
-    /// Ends `person`'s read and keeps `bytes` as its export, in one step: the lock is not
+    /// Ends `person`'s read and keeps `gzip` as its export, in one step: the lock is not
     /// released between the two, so no other caller can take the slot in between. The read's
     /// hold ends whether the export is kept or refused.
     fn hand_over_within(
         &mut self,
         person: &str,
-        bytes: Vec<u8>,
+        gzip: Gzip,
         perspectives: Vec<String>,
         now: u64,
         host_max: u64,
     ) -> Result<Prepared, TransferError> {
         self.release(person);
-        self.prepare_within(person, bytes, perspectives, now, host_max)
+        self.prepare_within(person, gzip, perspectives, now, host_max)
     }
 
-    /// [`Self::prepare`] with the host's open exports held to `host_max` bytes.
+    /// Keeps `gzip` as `person`'s export, with the host's open exports held to `host_max` bytes
+    /// of memory ([`Gzip::held`]).
     fn prepare_within(
         &mut self,
         person: &str,
-        bytes: Vec<u8>,
+        gzip: Gzip,
         perspectives: Vec<String>,
         now: u64,
         host_max: u64,
     ) -> Result<Prepared, TransferError> {
         self.may_prepare(person, now)?;
-        if self.held().saturating_add(bytes.len() as u64) > host_max {
+        if self.held().saturating_add(gzip.held()) > host_max {
             return Err(TransferError::Busy);
+        }
+        let mut sha = Sha256::new();
+        for piece in &gzip.0 {
+            sha.update(piece);
         }
         let prepared = Prepared {
             export_id: new_id(),
-            size: bytes.len() as u64,
-            sha256: hex::encode(Sha256::digest(&bytes)),
-            chunks: bytes.len().div_ceil(CHUNK_BYTES) as u32,
+            size: gzip.0.iter().map(|piece| piece.len() as u64).sum(),
+            sha256: hex::encode(sha.finalize()),
+            chunks: gzip.0.len() as u32,
             expires_at: now + EXPIRY_SECS,
         };
         self.prepared
@@ -234,7 +242,7 @@ impl Transfers {
             prepared.export_id.clone(),
             Export {
                 person: person.to_string(),
-                bytes,
+                gzip,
                 perspectives,
                 expires_at: prepared.expires_at,
             },
@@ -259,14 +267,14 @@ impl Transfers {
                 readable.is_none_or(|scope| e.perspectives.iter().all(|p| scope.contains(p)))
             })
             .ok_or(TransferError::NotFound)?;
-        let start = (index as usize)
-            .checked_mul(CHUNK_BYTES)
-            .filter(|start| *start < export.bytes.len())
+        let piece = export
+            .gzip
+            .0
+            .get(index as usize)
             .ok_or_else(|| TransferError::Invalid(format!("no chunk {index}")))?;
-        let end = (start + CHUNK_BYTES).min(export.bytes.len());
-        let data = STANDARD.encode(&export.bytes[start..end]);
+        let data = STANDARD.encode(piece);
         export.expires_at = now + EXPIRY_SECS;
-        if end == export.bytes.len() {
+        if index as usize + 1 == export.gzip.0.len() {
             self.exports.remove(export_id);
         }
         Ok(data)
@@ -436,14 +444,44 @@ impl<W: Write> Write for Capped<W> {
     }
 }
 
+/// An export file as the host keeps it: gzip bytes in pieces of [`CHUNK_BYTES`] (only the last
+/// may be shorter), so piece `n` is chunk `n` on the wire. Each piece is allocated once at its
+/// full size, so the file never grows by copying, and [`encode`] fits the last piece to its
+/// length.
+#[derive(Debug, Default)]
+pub struct Gzip(Vec<Vec<u8>>);
+
+impl Gzip {
+    /// The heap the pieces hold: what a kept export counts against the host's budget.
+    pub fn held(&self) -> u64 {
+        self.0.iter().map(|piece| piece.capacity() as u64).sum()
+    }
+}
+
+impl Write for Gzip {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.last().is_none_or(|piece| piece.len() == CHUNK_BYTES) {
+            self.0.push(Vec::with_capacity(CHUNK_BYTES));
+        }
+        let piece = self.0.last_mut().expect("a piece with room");
+        let n = buf.len().min(CHUNK_BYTES - piece.len());
+        piece.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The gzip JSON a person saves. The JSON streams through the gzip encoder, so no whole JSON
 /// buffer exists: at most the gzip output (itself held to `max`) is built. A file of more than
 /// `max` bytes of JSON is `TooLarge` as soon as the stream passes `max` (`bytes` is then the
 /// size at that point, not the whole size). Gzip output over `max` is `TooLarge` too.
-pub fn encode(file: &ExportFile, max: u64) -> Result<Vec<u8>, TransferError> {
+pub fn encode(file: &ExportFile, max: u64) -> Result<Gzip, TransferError> {
     let gz = flate2::write::GzEncoder::new(
         Capped {
-            inner: Vec::new(),
+            inner: Gzip::default(),
             count: 0,
             max,
         },
@@ -458,7 +496,13 @@ pub fn encode(file: &ExportFile, max: u64) -> Result<Vec<u8>, TransferError> {
         .map_err(std::io::Error::from)
         .and_then(|_| json.inner.finish());
     match streamed {
-        Ok(gzip) => Ok(gzip.inner),
+        Ok(gzip) => {
+            let mut gzip = gzip.inner;
+            if let Some(last) = gzip.0.last_mut() {
+                last.shrink_to_fit();
+            }
+            Ok(gzip)
+        }
         Err(e) => Err(
             match e
                 .get_ref()
@@ -507,18 +551,18 @@ pub fn reserve_export(person: &str, now: u64) -> Result<ExportReservation, Trans
     Ok(ExportReservation(Some(person.to_string())))
 }
 
-/// Keeps `bytes`, the export of `perspectives`, for the reserving person to read in chunks.
+/// Keeps `gzip`, the export of `perspectives`, for the reserving person to read in chunks.
 /// The reservation becomes the stored export under one lock: the person never leaves the
-/// budget between the two, and the hold ends on an error too. The file counts at its own (gzip)
-/// size. Counts against the hourly limit.
+/// budget between the two, and the hold ends on an error too. The file counts at the memory it
+/// holds ([`Gzip::held`]). Counts against the hourly limit.
 pub fn prepare(
     mut reservation: ExportReservation,
-    bytes: Vec<u8>,
+    gzip: Gzip,
     perspectives: Vec<String>,
     now: u64,
 ) -> Result<Prepared, TransferError> {
     let person = reservation.0.take().unwrap_or_default();
-    transfers().hand_over_within(&person, bytes, perspectives, now, MAX_HOST_EXPORT_BYTES)
+    transfers().hand_over_within(&person, gzip, perspectives, now, MAX_HOST_EXPORT_BYTES)
 }
 
 /// Chunk `index` of `person`'s export, base64, for a caller that may read the perspectives
