@@ -918,6 +918,14 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
                 .any(|r| r.class == class)
     }
 
+    fn member_count(&self, class: &str) -> Option<usize> {
+        self.store.scope_member_count(class)
+    }
+
+    fn edge_count(&self, parent: &str, predicate: Option<&str>, cap: usize) -> Option<usize> {
+        self.store.parent_edge_count(parent, predicate, cap)
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
         // The read guard is taken and released before the match: a scrutinee
         // temporary lives for the whole match, and the `None` arm takes the
@@ -7729,6 +7737,45 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// `member_count` is the scope index's count of a ready class: `None`
+    /// while the index cannot answer (no rule, or the build is running), the
+    /// exact number once it can.
+    #[test]
+    fn member_count_is_the_ready_scope_indexs_class_count() {
+        use crate::perspectives::scope_index::test_support::{flag_link, message_shape, T0};
+        use crate::perspectives::scope_index::Readiness;
+        use crate::perspectives::sparql_store::SparqlStore;
+
+        let store = SparqlStore::new(None).unwrap();
+        let cache = std::sync::RwLock::new(std::collections::HashMap::new());
+        let resolver = PerspectiveShapeResolver {
+            cache: &cache,
+            store: &store,
+        };
+        assert_eq!(
+            resolver.member_count("Message"),
+            None,
+            "a class with no rule has no count to give"
+        );
+
+        let shape = Arc::new(message_shape());
+        let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
+        assert_eq!(
+            resolver.member_count("Message"),
+            None,
+            "a class still building has no count to give"
+        );
+
+        let signer = TestSigner::generate();
+        let links: Vec<_> = (0..5u64)
+            .map(|i| flag_link(&signer, &format!("si://msg/{i}"), T0 + i))
+            .collect();
+        store.apply_diff(&[], &links, false).unwrap();
+        store.scope_index_build_now(&rule).unwrap();
+        assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
+        assert_eq!(resolver.member_count("Message"), Some(5));
     }
 
     /// `online_agents` reports co-located managed users with the same

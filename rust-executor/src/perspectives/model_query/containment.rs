@@ -152,7 +152,9 @@ fn holder_check(edge: &ContainmentEdge, holder: &str, guard: LinkGuard) -> Strin
     };
     format!(
         " {}",
-        member_pattern(&h.shape, guard, holder, false, false).trim()
+        member_pattern(&h.shape, guard, holder, false, false)
+            .text
+            .trim()
     )
 }
 

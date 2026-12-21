@@ -439,7 +439,7 @@ use super::scope_index::build::{self, BuildMark, BuildProgress, BuildState};
 use super::scope_index::import::{index_import, link_candidates, Candidates};
 use super::scope_index::writer::{ClassRule, QuadReader, ScopeDelta, VerifiedDiff};
 use super::scope_index::ClassId;
-use super::scope_index::{Readiness, ScopeIndex, ScopeReader};
+use super::scope_index::{Readiness, Scope, ScopeIndex, ScopeReader};
 
 /// Scope membership and link changes from a single committed diff.
 pub struct DiffResult {
@@ -3190,6 +3190,52 @@ impl SparqlStore {
             .rules()
             .get(super::scope_index::ClassId::of(class))
             .cloned()
+    }
+
+    /// The number of `class`'s members in the scope index, when the index
+    /// knows them (a ready rule for the class): `None` when there is no
+    /// ready index to ask — no rule, or the build is still running.
+    pub(crate) fn scope_member_count(&self, class: &str) -> Option<usize> {
+        let rule = self.scope_index_rule(class)?;
+        if self.scope_index_readiness(&rule) != Readiness::Ready {
+            return None;
+        }
+        self.scope_reader()
+            .count(&Scope::Class {
+                class: class.to_string(),
+            })
+            .ok()
+            .map(|n| n.max(0) as usize)
+    }
+
+    /// How many link triples `parent` holds on `predicate` (all its link
+    /// triples when `predicate` is `None`), capped at `cap`: the scan stops
+    /// at `cap`, so the count is exact below it and `cap` at or past it. It
+    /// counts quads in `DefaultGraph` and does not apply the link guard —
+    /// an estimate for the parent-scope plan, not a link count. `None` when
+    /// the store fails the read.
+    pub(crate) fn parent_edge_count(
+        &self,
+        parent: &str,
+        predicate: Option<&str>,
+        cap: usize,
+    ) -> Option<usize> {
+        let mut count = 0;
+        for quad in self.store.quads_for_pattern(
+            Some(NamedNodeRef::new_unchecked(parent).into()),
+            predicate.map(NamedNodeRef::new_unchecked),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            if quad.is_err() {
+                return None;
+            }
+            count += 1;
+            if count >= cap {
+                break;
+            }
+        }
+        Some(count)
     }
 
     /// The scope index's rule epoch: raised each time a rule is installed.
