@@ -3379,17 +3379,6 @@ impl SparqlStore {
         state.version += 1;
     }
 
-    /// Widen the dirt to every class: the rebuild in flight clears and rewrites the derived
-    /// graphs wholesale, as after an import or a rules change no class diff can express —
-    /// a reader of any class tests the links until the install cleans the dirt. Unlike
-    /// [`Self::invalidate_types`] the epoch stays: an install is already in flight under
-    /// the caller's generation.
-    fn mark_all_dirty(&self) {
-        let mut state = self.type_epoch.lock().unwrap();
-        state.dirt = TypeDirt::All;
-        state.version += 1;
-    }
-
     /// Whether the index is owed work no write is scheduled to run: a failed scoped
     /// rebuild's pending set, an owed rebuild of every derived graph, or dirt still
     /// marked — what an unchanged `register_shapes` retries rather than leave it
@@ -3483,38 +3472,28 @@ impl SparqlStore {
             diff.classes.extend(pending.classes.iter().cloned());
             diff.abstracts.extend(pending.abstracts.iter().cloned());
             let touched = diff.touched_abstracts(&old, &rules);
-            if diff.classes.is_empty() && touched.is_empty() {
-                // The rules changed where a diff cannot reach — a field outside the
-                // class rules, as the test helpers' fixture evidence flag is — so any
-                // subject's rows can differ: a full rebuild, and every class reads
-                // structurally while the graphs are cleared and rewritten.
-                self.mark_all_dirty();
-                type_index::rebuild_committed(&self.store, &rules)?
-            } else {
-                let mut dirty = touched.clone();
-                dirty.extend(diff.classes.iter().cloned());
-                // Owed until the rebuild commits: on failure the next install gets
-                // the attempt back as `pending`.
-                *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
-                    type_index::RulesDiff {
-                        classes: diff.classes.clone(),
-                        abstracts: touched,
-                    };
-                // The scoped rebuild's own writer hold is not a link write in flight:
-                // the marker covers the mark and the rebuild both.
-                let _active = SetWhileHeld::new(&self.type_rebuild_active);
-                self.mark_classes_dirty(dirty);
-                #[cfg(test)]
-                TYPE_DIRT_MARK.with(|mark| {
-                    if let Some(observe) = mark.borrow().as_ref() {
-                        observe(self);
-                    }
-                });
-                let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff)?;
-                *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
-                    type_index::RulesDiff::default();
-                held
-            }
+            let mut dirty = touched.clone();
+            dirty.extend(diff.classes.iter().cloned());
+            // Owed until the rebuild commits: on failure the next install gets
+            // the attempt back as `pending`.
+            *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) = type_index::RulesDiff {
+                classes: diff.classes.clone(),
+                abstracts: touched,
+            };
+            // The scoped rebuild's own writer hold is not a link write in flight:
+            // the marker covers the mark and the rebuild both.
+            let _active = SetWhileHeld::new(&self.type_rebuild_active);
+            self.mark_classes_dirty(dirty);
+            #[cfg(test)]
+            TYPE_DIRT_MARK.with(|mark| {
+                if let Some(observe) = mark.borrow().as_ref() {
+                    observe(self);
+                }
+            });
+            let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff)?;
+            *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                type_index::RulesDiff::default();
+            held
         };
         self.rebuild_all_owed
             .store(false, std::sync::atomic::Ordering::Relaxed);

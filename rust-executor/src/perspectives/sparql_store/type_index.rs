@@ -657,7 +657,14 @@ pub fn rules_diff(old: &TypeRules, rules: &TypeRules) -> RulesDiff {
         .iter()
         .chain(rules.classes.iter())
         .map(|rule| rule.class.clone())
-        .filter(|class| old.rule(class) != rules.rule(class))
+        .filter(|class| {
+            // The test fixture's evidence flag decides membership for every class.
+            #[cfg(test)]
+            if old.fixture != rules.fixture {
+                return true;
+            }
+            old.rule(class) != rules.rule(class)
+        })
         .collect();
     let abstracts = old
         .abstracts
