@@ -20,27 +20,53 @@ fn link(author: &str, target: &str, sig: &str, anchor: Option<u64>) -> LinkExpre
 }
 
 fn file_of(links: Vec<LinkExpression>) -> ExportFile {
-    let decorated: Vec<DecoratedLinkExpression> = links
-        .iter()
-        .map(|l| DecoratedLinkExpression::from((l.clone(), LinkStatus::Shared)))
-        .collect();
-    ExportFile {
-        format: FORMAT.into(),
-        version: VERSION,
-        created_at: "2026-01-02T00:00:00Z".into(),
-        executor_did: "did:key:zExecutorA".into(),
-        person_did_scid: Some("did:scid:coasys:1:Qm".into()),
-        device_did: "did:key:zTenant".into(),
-        perspectives: vec![
-            exported_perspective("p1", Some("notes".into()), None, &decorated),
-            exported_perspective(
-                "p2",
-                Some("club".into()),
-                Some("neighbourhood://QmClub".into()),
-                &decorated,
-            ),
-        ],
+    let mut build = ExportBuild::new(u64::MAX);
+    build.perspective("p1", Some("notes".into()), None).unwrap();
+    for l in &links {
+        build
+            .link(&DecoratedLinkExpression::from((
+                l.clone(),
+                LinkStatus::Shared,
+            )))
+            .unwrap();
     }
+    build
+        .perspective(
+            "p2",
+            Some("club".into()),
+            Some("neighbourhood://QmClub".into()),
+        )
+        .unwrap();
+    build.finish(
+        "did:key:zExecutorA",
+        Some("did:scid:coasys:1:Qm".into()),
+        "did:key:zTenant",
+        "2026-01-02T00:00:00Z".into(),
+    )
+}
+
+#[test]
+fn the_build_charges_each_record_and_stops_past_its_limit() {
+    let one =
+        DecoratedLinkExpression::from((link("did:key:zA", "a", "s", None), LinkStatus::Shared));
+    let json = serde_json::to_vec(&signed_link(&one)).unwrap().len() as u64 + 1;
+    let slots = 3 * std::mem::size_of::<LinkExpression>() as u64;
+    let mut build = ExportBuild::new(u64::MAX);
+    build.perspective("p", None, None).unwrap();
+    let entry = build.charged;
+    build.link(&one).unwrap();
+    assert_eq!(build.charged - entry, json + slots);
+    // Room for exactly one link: the second stops the build.
+    let mut tight = ExportBuild::new(entry + json + slots);
+    tight.perspective("p", None, None).unwrap();
+    tight.link(&one).unwrap();
+    assert_eq!(
+        tight.link(&one),
+        Err(ExportError::TooLarge {
+            bytes: entry + 2 * (json + slots),
+            max: entry + json + slots
+        })
+    );
 }
 
 /// Executor B: records what it is asked to write, and judges the signature `bad` invalid.

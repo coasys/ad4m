@@ -57,24 +57,102 @@ pub fn signed_link(link: &DecoratedLinkExpression) -> LinkExpression {
     }
 }
 
-/// Builds one entry from a perspective's links. A space carries its URL and no links.
-pub fn exported_perspective(
-    uuid: &str,
-    name: Option<String>,
-    neighbourhood_url: Option<String>,
-    links: &[DecoratedLinkExpression],
-) -> ExportedPerspective {
-    let space = neighbourhood_url.is_some();
-    ExportedPerspective {
-        uuid: uuid.to_string(),
-        name,
-        kind: if space { "space" } else { "private" }.into(),
-        neighbourhood_url,
-        links: if space {
-            Vec::new()
-        } else {
-            links.iter().map(signed_link).collect()
-        },
+/// The export while it is read: its entries, and what they cost so far against `max`. Each
+/// entry and each link is charged its JSON size (no shorter than the strings the record holds)
+/// plus three times its inline size (a growing vector holds its old buffer beside one twice as
+/// large while it moves). The charge bounds the memory the records hold, and the JSON of the
+/// file. `tests/export_memory.rs` measures it.
+pub struct ExportBuild {
+    perspectives: Vec<ExportedPerspective>,
+    charged: u64,
+    max: u64,
+}
+
+impl ExportBuild {
+    pub fn new(max: u64) -> Self {
+        Self {
+            perspectives: Vec::new(),
+            charged: 0,
+            max,
+        }
+    }
+
+    fn charge<T: Serialize>(&mut self, record: &T) -> Result<(), ExportError> {
+        let json = serde_json::to_vec(record)
+            .map(|json| json.len() as u64 + 1)
+            .unwrap_or(u64::MAX);
+        self.charged = self
+            .charged
+            .saturating_add(json)
+            .saturating_add(3 * std::mem::size_of::<T>() as u64);
+        if self.charged > self.max {
+            return Err(ExportError::TooLarge {
+                bytes: self.charged,
+                max: self.max,
+            });
+        }
+        Ok(())
+    }
+
+    /// Starts the entry of a perspective. A space carries its URL, and its links are not read.
+    pub fn perspective(
+        &mut self,
+        uuid: &str,
+        name: Option<String>,
+        neighbourhood_url: Option<String>,
+    ) -> Result<(), ExportError> {
+        let entry = ExportedPerspective {
+            uuid: uuid.to_string(),
+            name,
+            kind: if neighbourhood_url.is_some() {
+                "space"
+            } else {
+                "private"
+            }
+            .into(),
+            neighbourhood_url,
+            links: Vec::new(),
+        };
+        self.charge(&entry)?;
+        self.perspectives.push(entry);
+        Ok(())
+    }
+
+    /// Adds `link`, as stored, to the entry started last.
+    pub fn link(&mut self, link: &DecoratedLinkExpression) -> Result<(), ExportError> {
+        let record = signed_link(link);
+        self.charge(&record)?;
+        if let Some(entry) = self.perspectives.last_mut() {
+            entry.links.push(record);
+        }
+        Ok(())
+    }
+
+    /// The file, each entry's links in time order. The sort works in place, so it adds no
+    /// buffer.
+    pub fn finish(
+        mut self,
+        executor_did: &str,
+        person_did_scid: Option<String>,
+        device_did: &str,
+        now_iso: String,
+    ) -> ExportFile {
+        for entry in &mut self.perspectives {
+            entry.links.sort_unstable_by(|a, b| {
+                let at = chrono::DateTime::parse_from_rfc3339(&a.timestamp).unwrap_or_default();
+                let bt = chrono::DateTime::parse_from_rfc3339(&b.timestamp).unwrap_or_default();
+                at.cmp(&bt)
+            });
+        }
+        ExportFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            created_at: now_iso,
+            executor_did: executor_did.to_string(),
+            person_did_scid,
+            device_did: device_did.to_string(),
+            perspectives: self.perspectives,
+        }
     }
 }
 
@@ -215,9 +293,9 @@ impl LinkSink for LivePerspectives {
 /// (`None`: all); a perspective outside it is as good as not owned. `only` narrows the export
 /// to those uuids; naming one that `owner` does not own, or the caller may not read, is
 /// `Err(uuid)`, so an export never holds another's perspective or one the token cannot read.
-/// The links are read one by one and counted at their JSON size: the read stops with
-/// [`ExportError::TooLarge`] as soon as the count passes `max_bytes`, so an oversized export is
-/// never held whole in memory.
+/// The links are read one by one into an [`ExportBuild`], which charges each record: the read
+/// stops with [`ExportError::TooLarge`] as soon as the charge passes `max_bytes`, so an
+/// oversized export is never held whole in memory.
 #[allow(clippy::too_many_arguments)]
 pub async fn export_owned(
     owner: Option<&str>,
@@ -249,13 +327,12 @@ pub async fn export_owned(
         }
         mine.retain(|(_, h)| only.contains(&h.uuid));
     }
-    let mut perspectives = Vec::new();
-    let mut total: u64 = 0;
+    let mut build = ExportBuild::new(max_bytes);
     for (instance, handle) in mine {
-        let mut links = Vec::new();
+        build.perspective(&handle.uuid, handle.name.clone(), handle.shared_url.clone())?;
         // A space carries its URL and no links: its links are not read.
         if handle.shared_url.is_none() {
-            let mut over = false;
+            let mut over = None;
             instance
                 .sparql_store
                 .for_each_matched_link(
@@ -265,48 +342,21 @@ pub async fn export_owned(
                     None,
                     None,
                     None,
-                    |link| {
-                        let size = serde_json::to_vec(&signed_link(&link))
-                            .map(|json| json.len() as u64 + 1)
-                            .unwrap_or(u64::MAX);
-                        total = total.saturating_add(size);
-                        if total > max_bytes {
-                            over = true;
-                            return std::ops::ControlFlow::Break(());
+                    |link| match build.link(&link) {
+                        Ok(()) => std::ops::ControlFlow::Continue(()),
+                        Err(e) => {
+                            over = Some(e);
+                            std::ops::ControlFlow::Break(())
                         }
-                        links.push(link);
-                        std::ops::ControlFlow::Continue(())
                     },
                 )
                 .map_err(|e| ExportError::Failed(e.to_string()))?;
-            if over {
-                return Err(ExportError::TooLarge {
-                    bytes: total,
-                    max: max_bytes,
-                });
+            if let Some(e) = over {
+                return Err(e);
             }
-            links.sort_by(|a, b| {
-                let at = chrono::DateTime::parse_from_rfc3339(&a.timestamp).unwrap_or_default();
-                let bt = chrono::DateTime::parse_from_rfc3339(&b.timestamp).unwrap_or_default();
-                at.cmp(&bt)
-            });
         }
-        perspectives.push(exported_perspective(
-            &handle.uuid,
-            handle.name.clone(),
-            handle.shared_url.clone(),
-            &links,
-        ));
     }
-    Ok(ExportFile {
-        format: FORMAT.into(),
-        version: VERSION,
-        created_at: now_iso,
-        executor_did: executor_did.to_string(),
-        person_did_scid,
-        device_did: device_did.to_string(),
-        perspectives,
-    })
+    Ok(build.finish(executor_did, person_did_scid, device_did, now_iso))
 }
 
 /// Why an export is refused.
