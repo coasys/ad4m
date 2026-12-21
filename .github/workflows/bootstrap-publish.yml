@@ -39,6 +39,12 @@
 #   without the App or when the branch refuses the push, opens or updates one
 #   "bootstrap seed" PR into that branch (bootstrap-seed/<branch>).
 #
+# The release path relies on reproducible language builds: a rebuild of the same
+# source must give the same addresses, so the release run on a seed commit finds
+# nothing to change. Without the GitHub App every new seed waits for a human merge;
+# with the App, a build that is not reproducible would loop without one. So before
+# the App is configured, check that a second run on the same commit writes nothing.
+#
 # The seed files are not in the path filter, so on dev the seed commit does not start
 # another run. On staging and main the seed commit starts the release workflow, which
 # calls this one again: the languages are published, so nothing changes and the release
