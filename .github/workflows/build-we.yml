@@ -1,7 +1,7 @@
 # A pull request that moves WE or changes how the Coasys app is built checks Linux, Android and
 # web, unsigned and unpublished, on the development universe. macOS is opt-in via build:macos
 # or workflow_dispatch. Linux reuses CircleCI's executor
-# for the exact PR head when available; release workflows still build their own sealed executors.
+# for the exact PR head when available; the release workflow still builds their own sealed executors.
 name: Build WE
 
 on:
@@ -27,8 +27,7 @@ on:
       - .github/actions/upload-release-file/**
       - .github/workflows/build-apps.yml
       - .github/workflows/build-we.yml
-      - .github/workflows/publish.yml
-      - .github/workflows/publish_staging.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: read

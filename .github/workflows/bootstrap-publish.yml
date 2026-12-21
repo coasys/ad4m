@@ -3,7 +3,7 @@
 # universe-of): dev builds for development, staging for staging, main for production.
 # It starts two ways:
 #   - a push to dev that touches cli/seed_proto.json or a language it references;
-#   - a call (`uses:`) from the release workflows, publish_staging.yml and publish.yml,
+#   - a call (`uses:`) from the release workflow, release.yml (on staging and main),
 #     as the first job of every release, so a release ships the languages its seed
 #     names. The caller passes `secrets: inherit` and the permissions of `commit`;
 #     `changed` tells it whether the seed on the branch is behind: when it is, this
@@ -16,7 +16,7 @@
 # environment, bootstrap-publish-<universe> (`ad4m-executor dev --universe <universe>
 # generate-bootstrap`, which writes seeds/<universe>.json); and commits that one
 # seed to the same branch. The other universes' seeds are not touched: each holds
-# its own language hashes. The release workflows refuse a seed whose languages
+# its own language hashes. The release workflow refuses a seed whose languages
 # are not in its gateway (.github/actions/check-seed-published, run here on the
 # seed this workflow wrote, which is the committed seed when `changed` is false).
 # The production seal (scripts/universe-seed.cjs production) is unchanged: the committed
@@ -237,7 +237,7 @@ jobs:
       - run: pnpm install --no-frozen-lockfile
 
       - name: Build the executor
-        # The release workflows' build.
+        # The release workflow's build.
         env:
           RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
         run: pnpm build-libs
@@ -319,10 +319,20 @@ jobs:
         with:
           seed: seeds/${{ steps.universe.outputs.universe }}.json
 
+      # Changed means the language pins differ, nothing else: the same merge the commit job
+      # makes (only the language fields of the published seed, onto the committed one). A
+      # field generate-bootstrap writes differently from the committed seed would otherwise
+      # stop a release with no new seed to bring in.
       - name: Did the seed change?
         id: diff
+        env:
+          UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          published="$RUNNER_TEMP/published-$UNIVERSE.json"
+          cp "seeds/$UNIVERSE.json" "$published"
+          git checkout -- seeds/
+          node scripts/build-universe-seeds.mjs "$UNIVERSE" --languages "$published"
           if git diff --quiet -- seeds/; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "The seed did not change: $GITHUB_REF_NAME already pins these languages." >> "$GITHUB_STEP_SUMMARY"
@@ -385,7 +395,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$BRANCH" != dev ]; then
-            echo "::notice::Nothing is released from this commit: its seed did not pin these languages. The push that brings the new seed to $BRANCH runs the release."
+            note="Nothing is released from this commit: its seed did not pin these languages. The push that brings the new seed to $BRANCH runs the release."
+            echo "::notice::$note"
+            echo "### $note" >> "$GITHUB_STEP_SUMMARY"
           fi
           files=("$UNIVERSE.json")
           git config user.name "github-actions[bot]"
