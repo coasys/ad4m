@@ -219,10 +219,17 @@ jobs:
 
   executor:
     if: ${{ contains(fromJSON('["refs/heads/dev","refs/heads/staging","refs/heads/main"]'), github.ref) }}
-    runs-on: ubuntu-latest
+    # The release branches use the larger runner named by the repository variable RELEASE_RUNNER_LINUX
+    # when it is set; dev keeps the standard one.
+    runs-on: ${{ (github.ref_name != 'dev' && vars.RELEASE_RUNNER_LINUX) || 'ubuntu-latest' }}
     timeout-minutes: 180
     container:
       image: *ci-image
+    # The build of build-apps.yml's executor-linux (same env, so cargo's profile and the cache key
+    # match), which shares this job's cache entry.
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
         with:
@@ -235,10 +242,12 @@ jobs:
       # target/ without the workspace crates, and ~/.cargo. The key also holds
       # the rustc version, Cargo.lock and the manifests; after a lock change
       # the entry of the previous lock comes back and cargo rebuilds only
-      # what changed.
+      # what changed. build-apps.yml's executor-linux job uses the same key. Only a push to dev
+      # saves it, so staging and main restore dev's entry and keep one Linux entry in the cache.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ env.CI_IMAGE }}
+          shared-key: linux-executor-${{ env.CI_IMAGE }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - run: pnpm install --no-frozen-lockfile
 
