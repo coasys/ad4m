@@ -42,4 +42,16 @@ bootstrapStoreGateway: string,
 /**
  * The Unyt signers this universe's `unytJoin` accepts.
  */
-unytTrustedSigners: Array<string>, };
+unytTrustedSigners: Array<string>, 
+/**
+ * The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.
+ */
+unytBootstrapUrl?: string | null, 
+/**
+ * The seed's Unyt relay URL for a non-MainNet signer, when the universe sets one.
+ */
+unytRelayUrl?: string | null, 
+/**
+ * The seed's Unyt auth server URL for a non-MainNet signer, when the universe sets one.
+ */
+unytAuthUrl?: string | null, };

@@ -55,6 +55,12 @@ export const PROFILE_FIELDS = [
   'unytTrustedSigners',
   'webApp',
 ]
+/**
+ * Optional fields a seed takes from universes.json when the universe sets them (written after
+ * PROFILE_FIELDS): the Unyt transport URLs for a trusted signer that is not the MainNet signer
+ * (that one keeps its URLs pinned in the executor). A provision's own network_config still wins.
+ */
+export const OPTIONAL_PROFILE_FIELDS = ['unytBootstrapUrl', 'unytRelayUrl', 'unytAuthUrl']
 const URL_FIELDS = ['holochainBootstrap', 'holochainRelay', 'hostingIndex', 'linkServer', 'bootstrapStoreGateway', 'webApp']
 /** The languages whose address no two universes may share. */
 const ADDRESS_FIELDS = ['agentLanguage', 'perspectiveLanguage', 'neighbourhoodLanguage', 'fileStorageLanguage', 'directMessageLanguage']
@@ -97,6 +103,20 @@ export function checkProfile(universe, profile) {
     const httpAllowed = field === 'holochainBootstrap' || field === 'holochainRelay'
     if (!httpAllowed && url.protocol !== 'https:') throw new Error(`universes.json: ${universe}.${field} is not https: ${value}`)
   }
+  for (const field of OPTIONAL_PROFILE_FIELDS) {
+    if (profile[field] === undefined) continue
+    if (typeof profile[field] !== 'string') {
+      throw new Error(`universes.json: ${universe}.${field} is not a string: ${JSON.stringify(profile[field])}`)
+    }
+    let url
+    try {
+      url = new URL(profile[field])
+    } catch {
+      throw new Error(`universes.json: ${universe}.${field} is not a URL: ${JSON.stringify(profile[field])}`)
+    }
+    if (universe === 'local' && !LOOPBACK.has(url.hostname)) throw new Error(`universes.json: local.${field} is not a loopback URL: ${profile[field]}`)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error(`universes.json: ${universe}.${field} is not http(s): ${profile[field]}`)
+  }
   if (!Array.isArray(profile.identityStore.keys)) throw new Error(`universes.json: ${universe}.identityStore.keys is not a list`)
   if (!Array.isArray(profile.unytTrustedSigners) || profile.unytTrustedSigners.length === 0) {
     throw new Error(`universes.json: ${universe}.unytTrustedSigners is not a non-empty list`)
@@ -114,6 +134,7 @@ export function buildSeed(universe, profile, languages) {
   }
   seed.network = universe
   for (const field of PROFILE_FIELDS) seed[field] = profile[field]
+  for (const field of OPTIONAL_PROFILE_FIELDS) if (profile[field] !== undefined) seed[field] = profile[field]
   return seed
 }
 
