@@ -165,7 +165,9 @@ async fn a_recheck_pass_leaves_its_task_free_while_the_store_works() {
 /// the same time, or the gate never fills.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_rechecks_run_side_by_side() {
-    let width = subscriptions::recheck_concurrency().min(4);
+    // Re-checks run on the subscription share (`SUB_RUN_SLOTS`), half the
+    // pool: more than that cannot be in progress at once.
+    let width = (subscriptions::recheck_concurrency() / 2).clamp(1, 4);
     let (p, _, _) = setup_perspective_no_llm(&[]).await;
     add_links(&p, "ns://title", 0..1);
     let mut ids = Vec::new();
