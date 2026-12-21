@@ -249,8 +249,8 @@ use the store of the executor's universe: the `identityStore` of the seed
 `ad4m-executor init` writes into the data folder. A build belongs to
 one universe, fixed when it is built: a production release carries the seed with
 `"network": "production"` and `https://store.coasys.id`; a staging release carries
-`"network": "staging"` and `https://store.ad4m.dev`; every other build, source
-builds included, is a development build: `"network": "development"` and the staging store.
+`"network": "staging"` and `https://store-staging.coasys.app`; every other build, source
+builds included, is a development build: `"network": "development"` and `https://store-dev.coasys.app`.
 A production build refuses `identity.storeUrl`, `identity.storeKeys`, and every build a
 `--bootstrap-seed` or data folder of another universe, and exits naming the setting; a
 staging or development build accepts the store settings (tests, a local store), as does the `local` universe (`--universe local`, see [Universes](/developer-guides/universes)). The
