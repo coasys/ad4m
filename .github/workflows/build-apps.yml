@@ -31,6 +31,9 @@ on:
         default: ''
 
 env:
+  # The image of executor-linux (below) and of bootstrap-publish.yml's executor job; the key of their
+  # shared Rust cache holds it. Keep the three equal.
+  CI_IMAGE: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   # Strip symbols from the binaries that ship: the executor drops from ~368 MB to ~293 MB. Local
   # release builds keep theirs, so a developer's panic backtrace still names functions.
@@ -109,7 +112,7 @@ jobs:
         if: ${{ runner.environment != 'self-hosted' }}
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-executor-${{ job.container.image }}
+          shared-key: linux-executor-${{ env.CI_IMAGE }}
 
       # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
       - name: Verify Rust toolchain
