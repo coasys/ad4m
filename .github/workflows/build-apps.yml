@@ -1,5 +1,5 @@
-# Every release artefact, built and, when `publish` is set, released. publish_staging.yml and
-# publish.yml call it with a release to upload to; build-we.yml calls it without, for a pull
+# Every release artefact, built and, when `publish` is set, released. release.yml
+# calls it with a release to upload to; build-we.yml calls it without, for a pull
 # request: unsigned, unpublished builds. PRs reuse CircleCI's Linux executor when available.
 # The executor and the custody
 # binary are built once per platform and handed to the desktop app's job as a run artefact.

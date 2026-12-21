@@ -2478,7 +2478,7 @@ jobs:
     #    outside a temp dir.
     #
     # 3. scripts/release-checksum.test.sh checks the SHA-256 line that the
-    #    release workflows publish beside each executor binary.
+    #    release workflow publishes beside each executor binary.
     machine: true
     resource_class: coasys/marvin-light
     steps:
@@ -2519,7 +2519,7 @@ jobs:
           name: http-ok.sh test
           command: deploy/services/test/http-ok.test.sh
       - run:
-          # The `.sha256` line the release workflows publish beside each executor binary
+          # The `.sha256` line the release workflow publishes beside each executor binary
           # checks a download with `sha256sum -c` and refuses an altered one. No network.
           name: release-checksum.sh test
           command: bash scripts/release-checksum.test.sh

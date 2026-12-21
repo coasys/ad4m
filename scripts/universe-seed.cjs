@@ -9,7 +9,7 @@
 //   node scripts/universe-seed.cjs staging
 //
 // before it builds anything, which writes `staging` into seeds/default-universe.txt of that job's
-// checkout. A production release (publish.yml) runs
+// checkout. A production release (release.yml on main) runs
 //
 //   node scripts/universe-seed.cjs production
 //

@@ -48,7 +48,7 @@ Every service is a global singleton (`lazy_static`, `OnceLock` or `OnceCell`): t
 - [rust-executor/src/config.rs](../../../rust-executor/src/config.rs): `Ad4mConfig`.
 - [cli/src/ad4m_executor.rs](../../../cli/src/ad4m_executor.rs): the `ad4m-executor` binary.
 - [ui/src-tauri/src/lib.rs](../../../ui/src-tauri/src/lib.rs): the launcher, which embeds the executor, holds the admin credential and shows the operator's UI.
-- [.github/workflows/build-apps.yml](../../../.github/workflows/build-apps.yml) and [scripts/build-we.sh](../../../scripts/build-we.sh): what a release builds, called by `publish.yml` (production) and `publish_staging.yml` (staging).
+- [.github/workflows/build-apps.yml](../../../.github/workflows/build-apps.yml) and [scripts/build-we.sh](../../../scripts/build-we.sh): what a release builds, called by `release.yml` (production on `main`, staging on `staging`).
 - [scripts/fmt.sh](../../../scripts/fmt.sh): formats the workspace, then runs rustfmt on `lib_native.rs` and `lib_wasm.rs`. `cargo fmt` does not follow the `include!` in [lib.rs](../../../rust-executor/src/lib.rs).
 
 </details>

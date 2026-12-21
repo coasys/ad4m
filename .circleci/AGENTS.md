@@ -144,8 +144,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
 
 ### Release artefacts
 
-CircleCI does not build them; GitHub workflows do. `publish.yml` (push to `main`, a draft
-release) and `publish_staging.yml` (push to `staging`, a published prerelease) call
+CircleCI does not build them; GitHub workflows do. `release.yml` (push to `main`: a draft
+release; push to `staging`: a published prerelease) calls
 `.github/workflows/build-apps.yml`, which builds:
 
 - the headless executor and the CLI client for Linux x86_64 and macOS arm64, each started
@@ -160,21 +160,21 @@ release) and `publish_staging.yml` (push to `staging`, a published prerelease) c
 The APK is built with the identity store (`identityStore`: URL and keys) of the
 default universe's seed (`seeds/<universe>.json`; `seeds/default-universe.txt` names it; every
 seed is compiled into every executor, each with bootstrap languages of its own: the languages are
-built and published per universe by `.github/workflows/bootstrap-publish.yml`, in the GitHub
+built and published per universe by `.github/workflows/bootstrap-publish.yml` (a push to `dev`, and the first job of `release.yml`, which releases nothing when it has to bring in a new seed), in the GitHub
 environments `bootstrap-publish-development`, `-staging` and `-production`). Each job belongs to one
 universe: the committed default is development's (a build nobody sealed), a staging release
-(`publish_staging.yml`) first runs `.github/actions/seal-universe`, which writes `staging`
-into `seeds/default-universe.txt`, and a production release (`publish.yml`) writes `production`
+(`release.yml` on `staging`) first runs `.github/actions/seal-universe`, which writes `staging`
+into `seeds/default-universe.txt`, and a production release (`release.yml` on `main`) writes `production`
 and the production store into `seeds/production.json`
 from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
 `PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
 executor jobs run `scripts/universe-seed.cjs check` on the built binary. `build-we.sh` fails on an
 empty store, and when the built app does not hold it.
 
-The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same two
-workflows with `.github/actions/build-docs` and attached to the release as
-`ad4m-docs-<version>.tar.gz`. `publish.yml` deploys it to GitHub Pages (docs.ad4m.dev);
-`publish_staging.yml` deploys it with the Netlify CLI to docs-staging.ad4m.dev. `docs.yml`
+The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same
+workflow with `.github/actions/build-docs` and attached to the release as
+`ad4m-docs-<version>.tar.gz`. `release.yml` deploys it to GitHub Pages (docs.ad4m.dev) on `main`
+and with the Netlify CLI to docs-staging.ad4m.dev on `staging`. `docs.yml`
 builds it on a PR that touches it, and uploads nothing; a manual run of `docs.yml` deploys it
 to GitHub Pages without a release. A repository admin sets up once:
 
