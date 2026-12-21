@@ -15,7 +15,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::subscriptions::blocking_check;
-use super::subscriptions::RECHECK_SLOTS;
+use super::subscriptions::{RECHECK_SLOTS, SUB_RUN_SLOTS};
 use super::PerspectiveInstance;
 use crate::perspectives::flow_evaluator::RequiresQueryable;
 use crate::perspectives::model_query::QueryClasses;
@@ -50,6 +50,19 @@ pub(super) struct RunKey {
 
 /// A settled run's answer; the error is its message.
 type Reply = Result<Arc<str>, Arc<str>>;
+
+/// Who a run waits for on [`RECHECK_SLOTS`]: an interactive call
+/// (`perspective.modelQuery` and the executor's internal reads) takes a
+/// slot alone, while subscription work — a model subscription's first run
+/// and its re-checks — takes one of [`SUB_RUN_SLOTS`] first, so it can fill
+/// at most that share of the pool and never starve the calls a client is
+/// waiting on. A run's lane is its creator's: a caller that joins a run
+/// someone else started rides that run's lane.
+#[derive(Clone, Copy)]
+pub(super) enum RunLane {
+    Interactive,
+    Subscription,
+}
 
 struct Run {
     id: u64,
@@ -93,19 +106,21 @@ impl Drop for Waiter<'_> {
 
 impl PerspectiveInstance {
     /// Run a model query through the runner and return its serialized result.
-    /// `stop` ends this caller's wait, not a run others wait for.
+    /// `stop` ends this caller's wait, not a run others wait for; `lane` is
+    /// who the run competes for a slot as (see [`RunLane`]).
     pub(super) async fn run_model_query(
         &self,
         stop: &EvalStop,
         classes: &QueryClasses,
         query_json: &str,
         shape_wait: Duration,
+        lane: RunLane,
     ) -> Result<String, AnyError> {
         if let Some(err) = stop.stopped_err("query") {
             return Err(err);
         }
         let key = self.run_key(classes, query_json, shape_wait);
-        let (reply, _waiter) = self.join_run(key, classes, query_json);
+        let (reply, _waiter) = self.join_run(key, classes, query_json, lane);
         let reply = tokio::select! {
             reply = reply => reply,
             err = stopped(stop) => return Err(err),
@@ -132,6 +147,7 @@ impl PerspectiveInstance {
         key: RunKey,
         classes: &QueryClasses,
         query_json: &str,
+        lane: RunLane,
     ) -> (Shared<BoxFuture<'static, Reply>>, Waiter<'_>) {
         let mut state = self.runs.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = state.runs.get_mut(&key) {
@@ -155,7 +171,7 @@ impl PerspectiveInstance {
             let key = key.clone();
             async move {
                 let reply = perspective
-                    .execute_run(classes, query_json, shape_wait, cancel)
+                    .execute_run(classes, query_json, shape_wait, lane, cancel)
                     .await;
                 // Settled: later calls start their own run.
                 let mut state = perspective.runs.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -191,15 +207,27 @@ impl PerspectiveInstance {
     }
 
     /// The run itself, on a blocking slot and under its own deadline gate. A
-    /// run nobody waits for any more leaves the slot queue without running.
+    /// run nobody waits for any more leaves the slot queue without running. A
+    /// [`RunLane::Subscription`] run holds a [`SUB_RUN_SLOTS`] permit before
+    /// its slot, so subscription work can fill at most that share of the pool.
     async fn execute_run(
         &self,
         classes: QueryClasses,
         query_json: String,
         shape_wait: Duration,
+        lane: RunLane,
         cancel: CancellationToken,
     ) -> Reply {
         const CANCELLED: &str = "model query run cancelled";
+        let _sub_permit = match lane {
+            RunLane::Subscription => Some(tokio::select! {
+                permit = SUB_RUN_SLOTS.clone().acquire_owned() => {
+                    permit.expect("the subscription run semaphore is never closed")
+                }
+                _ = cancel.cancelled() => return Err(CANCELLED.into()),
+            }),
+            RunLane::Interactive => None,
+        };
         let permit = tokio::select! {
             permit = RECHECK_SLOTS.clone().acquire_owned() => {
                 permit.expect("the re-check semaphore is never closed")
@@ -389,10 +417,10 @@ mod tests {
         let p = perspective().await;
         let slots = hold_slots();
         let key = p.run_key(&todos(), QUERY, Duration::ZERO);
-        let (_, old) = p.join_run(key.clone(), &todos(), QUERY);
+        let (_, old) = p.join_run(key.clone(), &todos(), QUERY, RunLane::Interactive);
         // The old run settled and left the map, then a new run took its key.
         p.runs.0.lock().unwrap().runs.remove(&key);
-        let (_, new) = p.join_run(key.clone(), &todos(), QUERY);
+        let (_, new) = p.join_run(key.clone(), &todos(), QUERY, RunLane::Interactive);
         assert_ne!(old.id, new.id);
         drop(old);
         assert_eq!(in_flight(&p), 1, "the old waiter left the new run alone");
@@ -513,6 +541,43 @@ mod tests {
         assert!(a.contains("test://t1") && !a.contains("test://t2"), "{a}");
         assert!(b.contains("test://t2") && !b.contains("test://t1"), "{b}");
         assert_eq!(evaluations::count(&p.uuid) - before, 2);
+    }
+
+    /// Every subscription-lane slot held: a subscription run queues for its
+    /// share of the pool even while the pool's slots are all free, and an
+    /// interactive read is answered on them meanwhile.
+    #[tokio::test]
+    async fn subscription_runs_queue_on_their_share_not_the_pools() {
+        let p = perspective().await;
+        write_todo(&p, 1);
+        let share = SUB_RUN_SLOTS
+            .clone()
+            .acquire_many_owned(SUB_RUN_SLOTS.available_permits() as u32)
+            .await
+            .unwrap();
+        let queued = tokio::spawn({
+            let p = p.clone();
+            async move {
+                p.run_model_query(
+                    &EvalStop::none(),
+                    &todos(),
+                    QUERY,
+                    Duration::ZERO,
+                    RunLane::Subscription,
+                )
+                .await
+            }
+        });
+        settle().await;
+        let rows = p.model_query("Todo", QUERY).await.unwrap();
+        assert!(rows.contains("test://t1"), "{rows}");
+        assert!(
+            !queued.is_finished(),
+            "the subscription run queued for its share"
+        );
+        drop(share);
+        let rows = queued.await.unwrap().unwrap();
+        assert!(rows.contains("test://t1"), "{rows}");
     }
 
     #[tokio::test]

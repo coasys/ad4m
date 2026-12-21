@@ -4122,8 +4122,14 @@ impl PerspectiveInstance {
         classes: &super::model_query::QueryClasses,
         query_json: &str,
     ) -> Result<String, anyhow::Error> {
-        self.run_model_query(stop, classes, query_json, MODEL_QUERY_SHAPE_WAIT)
-            .await
+        self.run_model_query(
+            stop,
+            classes,
+            query_json,
+            MODEL_QUERY_SHAPE_WAIT,
+            runner::RunLane::Interactive,
+        )
+        .await
     }
 
     /// [`Self::model_query`] with the shape-wait budget as a parameter, so
@@ -4136,8 +4142,14 @@ impl PerspectiveInstance {
         shape_wait: Duration,
     ) -> Result<String, anyhow::Error> {
         let classes = super::model_query::QueryClasses::One(class_name.to_string());
-        self.run_model_query(&EvalStop::none(), &classes, query_json, shape_wait)
-            .await
+        self.run_model_query(
+            &EvalStop::none(),
+            &classes,
+            query_json,
+            shape_wait,
+            runner::RunLane::Interactive,
+        )
+        .await
     }
 
     /// [`Self::model_query_within`] over one class or a union of classes
@@ -6710,7 +6722,25 @@ impl PerspectiveInstance {
             return Err(anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
         let subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
-        let first_result = async { self.sparql_query_stopped(stop, &query) };
+        // The first eval runs like a re-check: a synchronous store read on a
+        // blocking thread holding a slot of the subscription share, not on
+        // the caller's worker and not on a connection slot.
+        let first_result = {
+            let perspective = self.clone();
+            let stop = stop.clone();
+            let query = query.clone();
+            async move {
+                subscriptions::run_rechecks(
+                    vec![Box::pin(async move {
+                        perspective.sparql_query_stopped(&stop, &query)
+                    })],
+                    &subscriptions::SUB_RUN_SLOTS,
+                )
+                .await
+                .pop()
+                .unwrap_or_else(|| Err(anyhow!("subscription first run never ran")))
+            }
+        };
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6766,8 +6796,13 @@ impl PerspectiveInstance {
             connection: connection_id,
             subscriber,
         };
-        let first_result =
-            self.run_model_query(stop, &classes, &query_json, MODEL_QUERY_SHAPE_WAIT);
+        let first_result = self.run_model_query(
+            stop,
+            &classes,
+            &query_json,
+            MODEL_QUERY_SHAPE_WAIT,
+            runner::RunLane::Subscription,
+        );
         self.open_subscription(subscription_id, subscribed_query, first_result)
             .await
     }
@@ -6776,8 +6811,9 @@ impl PerspectiveInstance {
         // First, so the queries collected below carry the new class lists.
         let reresolved = self.refresh_abstract_subscriptions().await;
 
-        // SPARQL subscriptions' re-checks, run on the re-check slots here, and
-        // the model subscriptions', whose runs take a slot themselves.
+        // SPARQL subscriptions' re-checks, run on the subscription share of
+        // the re-check slots here, and the model subscriptions', whose runs
+        // take that share through the runner too (see `RunLane`).
         type RecheckOutcome = Option<(Vec<String>, String)>;
         let mut query_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
         let mut model_futures: Vec<future::BoxFuture<'static, RecheckOutcome>> = Vec::new();
@@ -6885,6 +6921,7 @@ impl PerspectiveInstance {
                             &params.classes,
                             &params.query_json,
                             Duration::ZERO,
+                            runner::RunLane::Subscription,
                         )
                         .await
                     {
@@ -6944,18 +6981,18 @@ impl PerspectiveInstance {
             }));
         }
 
-        // Run the re-checks off the async workers, a bounded number at once
-        // across the executor (the store reads are blocking). No lock is
-        // held meanwhile. Each subscription runs at most once per pass and
-        // passes run one after another, so the results compared below are
-        // the newest.
+        // Run the re-checks off the async workers, the subscription share of
+        // the slots bounded at once across the executor (the store reads are
+        // blocking). No lock is held meanwhile. Each subscription runs at
+        // most once per pass and passes run one after another, so the
+        // results compared below are the newest.
         // Every re-check of the pass, the model ones run by the runner too.
         self.metrics.subscription_rechecks.fetch_add(
             (query_futures.len() + model_futures.len()) as u64,
             Ordering::Relaxed,
         );
         let (results, model_results) = future::join(
-            subscriptions::run_rechecks(query_futures, &subscriptions::RECHECK_SLOTS),
+            subscriptions::run_rechecks(query_futures, &subscriptions::SUB_RUN_SLOTS),
             future::join_all(model_futures),
         )
         .await;

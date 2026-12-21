@@ -696,11 +696,14 @@ pub(crate) struct Connection {
     /// threads on staging (#1595).
     opening: Arc<tokio::sync::Semaphore>,
     /// Bounds how many query-running calls one connection evaluates at once (#1736):
-    /// `perspective.querySparql`, `perspective.getLinks`, `perspective.modelQuery`,
-    /// `perspective.evaluateGetters` and `perspective.subscribe`. A call acquires one slot in
+    /// `perspective.querySparql`, `perspective.getLinks`, `perspective.modelQuery` and
+    /// `perspective.evaluateGetters`. A call acquires one slot in
     /// `sparql_store::query_gate`, which hangs the permit on the eval's stop:
     /// the slot frees only when the blocking evaluation has actually ended,
-    /// not when the call's future ends.
+    /// not when the call's future ends. `perspective.subscribe` is not one:
+    /// its first run is bounded by the executor's subscription share of the
+    /// run slots (`sparql_store::subscribe_gate`), and `opening` bounds how
+    /// many opens one connection runs at once.
     queries: Arc<tokio::sync::Semaphore>,
     /// What the connection's log lines count (`[call-diag]`).
     pub(crate) stats: Arc<ConnStats>,

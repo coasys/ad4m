@@ -457,6 +457,15 @@ pub(super) fn recheck_concurrency() -> usize {
 pub(super) static RECHECK_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(recheck_concurrency())));
 
+/// The share of [`RECHECK_SLOTS`] subscription-driven model query runs — a
+/// subscription's first run and every re-check — may hold at once: half of
+/// them, at least one. Interactive `modelQuery` calls wait on `RECHECK_SLOTS`
+/// alone, so a burst of subscription opens or a re-check pass can fill at
+/// most this many of the pool: the reads a client is waiting on always have
+/// the other half instead of queueing behind live queries.
+pub(super) static SUB_RUN_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new((recheck_concurrency() / 2).max(1))));
+
 /// Run one pass's subscription re-checks off the async workers, each
 /// holding a permit of `slots` while it runs, and return their outputs in
 /// the order they finish.

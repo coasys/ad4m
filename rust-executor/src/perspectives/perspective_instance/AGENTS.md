@@ -7,7 +7,7 @@ that module, files here can use the instance's private fields.
 | File | Role |
 |---|---|
 | `subscriptions.rs` | Live query subscriptions: delta updates, resync state (`perspective.resyncSubscription`), disposal per subscription or per connection |
-| `runner.rs` | `run_model_query`: the one path of every model query (call, subscription's first run, re-check); identical in-flight runs share one store run on a `RECHECK_SLOTS` slot. See `../AGENTS.md` |
+| `runner.rs` | `run_model_query`: the one path of every model query (call, subscription's first run, re-check); identical in-flight runs share one store run on a `RECHECK_SLOTS` slot, and a run a subscription drives first holds one of `SUB_RUN_SLOTS`, half the pool (`RunLane`). See `../AGENTS.md` |
 | `status.rs` | `perspective.status` and `perspective.languageLog`: the in-memory records of the sync loop (`record_sync`), the commit path (`commit_to_language`, which every commit to the link language goes through) and the inbound path (`record_inbound_diff`); `status` reads them with the queue, the store (`SparqlStore::link_counts`, one scan per write) and the language (storage bytes kept for `STORAGE_SIZE_MAX_AGE`, under the read's stop). Tests in `status_tests.rs`; queue counts in `../perspective_instance_pending_diffs_tests.rs` |
 | `commit_pending_row.rs` | One queued pending-diff row, a batch of at most `MAX_COMMIT_BYTES` at a time: `send_pending_row` (to the link language) and `checkpoint_pending_row` (the row keeps only what is not sent yet). The queue loop (`commit_pending_diffs`) stays in the parent |
 | `local_agents.rs` | Registering this executor's owners with the link language (`peersSetLocal`), one registration at a time |

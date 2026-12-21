@@ -966,16 +966,25 @@ pub(super) fn build_query_patterns(
         }
     }
 
+    // A single-edge parent scope is a per-`?source` test: "`subj` reaches
+    // `?source` over `pred` through a link the guard admits". Whether it runs
+    // as a join (which binds `?source` to the parent's children) or a
+    // `FILTER EXISTS` probe per row the class side already produced is decided
+    // below, once `class_member` has said whether it binds `?source` at all —
+    // see the comment there. (subject, predicate term, STR-filters).
+    let mut parent_edges: Vec<(String, String, Vec<String>)> = Vec::new();
+
     // Parent filter
     if let Some(ref parent) = query.parent {
         match parent {
             Scope::Raw { id, predicate } => {
                 if let (Ok(safe_id), Ok(safe_pred)) = (validate_iri(id), validate_iri(predicate)) {
                     let (subj, filter) = parent_subject(safe_id);
-                    let pred = format!("<{safe_pred}>");
-                    let guarded = guard.join("?_sr", &subj, &pred, "?source");
-                    conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
-                    conformance_patterns.extend(filter);
+                    parent_edges.push((
+                        subj,
+                        format!("<{safe_pred}>"),
+                        filter.into_iter().map(|f| f.trim().to_string()).collect(),
+                    ));
                 } else {
                     log::warn!(
                         "Parent scope matches nothing: invalid IRI in id='{}' or predicate='{}'",
@@ -996,10 +1005,11 @@ pub(super) fn build_query_patterns(
                 if let Some(ref f) = field {
                     if let Ok(safe_f) = validate_iri(f) {
                         let (subj, filter) = parent_subject(safe_id);
-                        let pred = format!("<{safe_f}>");
-                        let guarded = guard.join("?_sr", &subj, &pred, "?source");
-                        conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
-                        conformance_patterns.extend(filter);
+                        parent_edges.push((
+                            subj,
+                            format!("<{safe_f}>"),
+                            filter.into_iter().map(|f| f.trim().to_string()).collect(),
+                        ));
                     } else {
                         log::warn!("Parent scope matches nothing: invalid IRI in field='{}'", f);
                         return matches_nothing();
@@ -1008,13 +1018,12 @@ pub(super) fn build_query_patterns(
                     let safe_model = escape_sparql_string(model);
                     let hash_model = format!("#{safe_model}");
                     let (subj, filter) = parent_subject(safe_id);
-                    let guarded = guard.join("?_sr", &subj, "?_parentPred", "?source");
-                    conformance_patterns
-                        .push(format!("    {subj} ?_parentPred ?source .{guarded}"));
-                    conformance_patterns.extend(filter);
-                    conformance_patterns.push(format!(
-                        "    FILTER(STRENDS(STR(?_parentPred), \"/{safe_model}\") || STRENDS(STR(?_parentPred), \"{hash_model}\"))",
+                    let mut filters: Vec<String> =
+                        filter.into_iter().map(|f| f.trim().to_string()).collect();
+                    filters.push(format!(
+                        "FILTER(STRENDS(STR(?_parentPred), \"/{safe_model}\") || STRENDS(STR(?_parentPred), \"{hash_model}\"))",
                     ));
+                    parent_edges.push((subj, "?_parentPred".to_string(), filters));
                 }
             }
             Scope::Traverse {
@@ -1171,14 +1180,42 @@ pub(super) fn build_query_patterns(
 
     // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
-    let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(
-        shape,
-        guard,
-        "?source",
-        !scoped_by_parent,
-        resolver,
-    ));
+    let scoped_by_parent = !conformance_patterns.is_empty() || !parent_edges.is_empty();
+    let member = class_member(shape, guard, "?source", !scoped_by_parent, resolver);
+
+    // `class_member` answers "" when nothing restricts the read (a Container,
+    // or a class with no marker and no property worth scanning) — then the
+    // parent edge join is what binds `?source` to the parent's children and it
+    // must stay a join. When the class side binds `?source` the join's role is
+    // only a test, and a `FILTER EXISTS` probe per member row wins while the
+    // member rows are far fewer than the parent's edges: the join enumerates
+    // every edge the parent holds through `pred` (~4 µs each; a root with a
+    // million children scans a million rows to select the few that are also
+    // members — measured ~4 s against 6 ms for the probe form there), the
+    // probe costs ~40 µs per member row. The two cross where members approach
+    // a tenth of the parent's edges; both keep every consumer's `?source`
+    // dedupe sound either way.
+    let member_binds_source = !member.trim().is_empty();
+    conformance_patterns.push(member);
+    if !member_binds_source {
+        for (subj, pred, filters) in parent_edges {
+            let guarded = guard.join("?_sr", &subj, &pred, "?source");
+            conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
+            conformance_patterns.extend(filters.into_iter().map(|f| format!("    {f}")));
+        }
+    } else {
+        for (subj, pred, filters) in parent_edges {
+            let exists = guard.exists(&subj, &pred, "?source");
+            let mut test = format!("{subj} {pred} ?source .");
+            if !exists.is_empty() {
+                test.push_str(&exists);
+            }
+            for f in filters {
+                test.push_str(&format!(" {f}"));
+            }
+            conformance_patterns.push(format!("    FILTER EXISTS {{ {test} }}"));
+        }
+    }
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query
@@ -3739,5 +3776,107 @@ mod traverse_scope_tests {
         }))
         .expect("model scope");
         assert!(matches!(model, Scope::Model { .. }), "got {model:?}");
+    }
+}
+
+/// A single-edge parent scope (`Scope::Raw`, `Scope::Model`) tests whether the
+/// parent reaches `?source`. When the class side binds `?source`, that test is
+/// a `FILTER EXISTS` probe per member rather than a join enumerating the
+/// parent's whole child list — the read a class with few or no members under a
+/// million-child parent pays for. When nothing binds `?source` (a classless
+/// read) the edge join stays, since it is what binds `?source` to the
+/// children.
+#[cfg(test)]
+mod parent_scope_tests {
+    use super::*;
+    use crate::perspectives::model_query::test_helpers::{flag, prop, shape};
+
+    fn scoped_query() -> ModelQueryInput {
+        ModelQueryInput {
+            parent: Some(Scope::Raw {
+                id: "test://parent".to_string(),
+                predicate: "test://holds".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The scope edge plus its reifier checks, inside one `FILTER EXISTS`, for
+    /// each row the class side produced.
+    #[test]
+    fn a_membered_class_probes_scope_membership_per_row() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let (conformance, _) = build_query_patterns(&s, &scoped_query(), None);
+
+        let probe = conformance
+            .lines()
+            .find(|l| l.contains("FILTER EXISTS { <test://parent> <test://holds> ?source ."))
+            .unwrap_or_else(|| {
+                panic!("the scope should probe membership per member:\n{conformance}")
+            });
+        assert!(
+            probe.contains(
+                "?_pv <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <test://parent> <test://holds> ?source )>>"
+            ),
+            "the scope link's reifier check belongs inside the probe: {probe}"
+        );
+        assert!(
+            !conformance.lines().any(|l| l
+                .trim_start()
+                .starts_with("<test://parent> <test://holds> ?source .")),
+            "the child-list join line must be gone:\n{conformance}"
+        );
+    }
+
+    /// `Scope::Model` is the same single edge once the field resolves.
+    #[test]
+    fn a_model_scope_probes_the_same_way() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let query = ModelQueryInput {
+            parent: Some(Scope::Model {
+                id: "test://parent".to_string(),
+                field: Some("test://holds".to_string()),
+                model: "Task".to_string(),
+            }),
+            ..Default::default()
+        };
+        let (conformance, _) = build_query_patterns(&s, &query, None);
+        assert!(
+            conformance.contains("FILTER EXISTS { <test://parent> <test://holds> ?source ."),
+            "{conformance}"
+        );
+    }
+
+    /// A read nothing restricts but the parent (no flag, no marker, no scan
+    /// allowed) keeps the join: the edge is what binds `?source` there.
+    #[test]
+    fn a_classless_read_keeps_the_scope_join() {
+        let s = shape("Note", vec![prop("text", "test://text")]);
+        let (conformance, _) = build_query_patterns(&s, &scoped_query(), None);
+
+        assert!(
+            conformance.lines().any(|l| l
+                .trim_start()
+                .starts_with("<test://parent> <test://holds> ?source .")),
+            "without a member side the join is what binds ?source:\n{conformance}"
+        );
+        assert!(
+            !conformance.contains("FILTER EXISTS { <test://parent>"),
+            "a probe that binds nothing would answer nothing:\n{conformance}"
+        );
+    }
+
+    /// With `include_unverified` the guard is open and the probe is the bare
+    /// edge — no reifier check is asked for.
+    #[test]
+    fn an_open_guard_leaves_a_bare_edge_probe() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let mut query = scoped_query();
+        query.include_unverified = Some(true);
+        let (conformance, _) = build_query_patterns(&s, &query, None);
+        assert!(
+            conformance.contains("FILTER EXISTS { <test://parent> <test://holds> ?source . }"),
+            "the open guard should leave the bare edge inside the probe:\n{conformance}"
+        );
     }
 }
