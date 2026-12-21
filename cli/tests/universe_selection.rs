@@ -38,7 +38,7 @@ fn init_selects_each_embedded_seed_and_keeps_default_folders_separate() {
     let home = tempfile::tempdir().unwrap();
     for (universe, suffix, index) in [
         ("development", "-dev", "https://hosting-dev.coasys.app"),
-        ("staging", "-staging", "https://hosting.ad4m.dev"),
+        ("staging", "-staging", "https://hosting-staging.coasys.app"),
         ("production", "", "https://hosting.coasys.app"),
     ] {
         let output = executor(home.path(), &["init", "--universe", universe], false);

@@ -27,7 +27,7 @@ source holds the placeholder `@ad4m-universe:linkServer@`
 The build replaces it with the `linkServer` of the universe it builds for
 ([`universe-build.ts`](../../bootstrap-languages/universe-build.ts)). The
 `development` universe uses `https://link-dev.coasys.app`
-([`universes.json`](../../universes.json)). Staging uses `https://link.ad4m.dev`
+([`universes.json`](../../universes.json)). Staging uses `https://link-staging.coasys.app`
 and production uses `https://link.coasys.app`. The executor health check does not
 prove which endpoint a neighbourhood uses, or that two agents pair end to end.
 

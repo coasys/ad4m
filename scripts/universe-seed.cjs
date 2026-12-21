@@ -40,8 +40,14 @@ const DEFAULT_MARKER = 'ad4m-default-universe:'
 const UNIVERSES = ['development', 'staging', 'production']
 const UNIVERSES_TEXT = 'development, staging or production'
 /** The staging identity store, which a production seed must never name. */
-const STAGING_STORE_URL = 'https://store.ad4m.dev'
-const STAGING_STORE_ORIGIN = new URL(STAGING_STORE_URL).origin
+const STAGING_STORE_URL = 'https://store-staging.coasys.app'
+/**
+ * The staging store before the move to `store-staging`, and its key. It still serves staging spaces
+ * made before the move, so a production seed must not name or trust it either.
+ */
+const OLD_STAGING_STORE_URL = 'https://store.ad4m.dev'
+const OLD_STAGING_STORE_KEYS = ['z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj']
+const STAGING_STORE_ORIGINS = [STAGING_STORE_URL, OLD_STAGING_STORE_URL].map((url) => new URL(url).origin)
 const PRODUCTION_VARIABLES = 'PRODUCTION_IDENTITY_STORE_URL and PRODUCTION_IDENTITY_STORE_KEYS'
 
 /** The universe a seed belongs to: its required `network` key (the key the seed has always had in every data folder). */
@@ -53,10 +59,10 @@ function universeOf(seed) {
   return universe
 }
 
-/** Whether `url` names the staging store, in any spelling of its scheme, host case or default port. */
+/** Whether `url` names a staging store, in any spelling of its scheme, host case or default port. */
 function isStagingStore(url) {
   try {
-    return new URL(url).origin === STAGING_STORE_ORIGIN
+    return STAGING_STORE_ORIGINS.includes(new URL(url).origin)
   } catch {
     return false
   }
@@ -88,7 +94,7 @@ function productionStore(env, stagingKeys) {
   if (isStagingStore(url)) {
     throw new Error('the production identity store URL is the staging store: a production build cannot use it')
   }
-  const shared = keys.filter((key) => stagingKeys.includes(key))
+  const shared = keys.filter((key) => stagingKeys.includes(key) || OLD_STAGING_STORE_KEYS.includes(key))
   if (shared.length > 0) {
     throw new Error(`the production identity store keys include a staging key (${shared[0]}): a production build cannot trust it`)
   }
