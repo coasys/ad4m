@@ -19,14 +19,16 @@ set -euo pipefail
 
 ENVIRONMENT=${1:-}
 [[ $ENVIRONMENT =~ ^(staging|production)$ ]] || { echo "ssh-command: authorized_keys names no environment" >&2; exit 2; }
+SERVICES='^(identity-store|link-server|hosting-index)$'
 ONLY=${2:-}
+[[ -z $ONLY || $ONLY =~ $SERVICES ]] || { echo "ssh-command: authorized_keys names an unknown service '$ONLY'" >&2; exit 2; }
 DEPLOY=${COASYS_DEPLOY_SCRIPT:-$(dirname "$(readlink -f "$0")")/deploy.sh}
 
 read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}"
 refuse() { echo "ssh-command: refused '${SSH_ORIGINAL_COMMAND:-}': $1" >&2; exit 2; }
 
 ((${#words[@]} >= 2)) || refuse "expected deploy <service> <image>, rollback <service> or status <service>"
-[[ ${words[1]} =~ ^(identity-store|link-server|hosting-index)$ ]] || refuse "unknown service"
+[[ ${words[1]} =~ $SERVICES ]] || refuse "unknown service"
 # A second word in authorized_keys limits the key to that one service (a key held by another
 # repository, such as the hosting index's).
 [[ -z $ONLY || ${words[1]} == "$ONLY" ]] || refuse "this key may only touch $ONLY"
