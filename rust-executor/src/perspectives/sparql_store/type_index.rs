@@ -378,6 +378,21 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's smaller [`REBUILD_CHUNK`], so a chunk boundary lands inside a
+    /// handful of subjects. `None` keeps the real size.
+    pub(crate) static REBUILD_CHUNK_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Fires in [`rebuild_classes`] after each chunk's transaction commits —
+    /// between two chunks of a rebuild in flight. `Err` aborts the rebuild
+    /// there: the committed chunks stay, and the caller keeps its dirt and
+    /// pending diff.
+    pub(crate) static BETWEEN_CHUNKS: std::cell::RefCell<
+        Option<Box<dyn FnMut(&Store) -> Result<(), Error>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 // Fires in `rebuild_committed` after the derived graphs are
 // cleared, before the first chunk write: a test sees the empty window a
 // reader can cross while the rebuild holds the writer lock.
@@ -904,9 +919,15 @@ pub fn rebuild_classes(
         predicates,
     };
     let subjects = partial_candidates(store, old, rules, diff, &ctx.abstracts)?;
+    #[cfg(test)]
+    let chunk_size = REBUILD_CHUNK_OVERRIDE
+        .with(|o| o.get())
+        .unwrap_or(REBUILD_CHUNK);
+    #[cfg(not(test))]
+    let chunk_size = REBUILD_CHUNK;
     let mut held = 0;
     let mut first = true;
-    for chunk in subjects.chunks(REBUILD_CHUNK) {
+    for chunk in subjects.chunks(chunk_size) {
         #[cfg(not(target_arch = "wasm32"))]
         let parts: Vec<_> = {
             let ctx = &ctx;
@@ -960,6 +981,11 @@ pub fn rebuild_classes(
                 .count();
         }
         tx.commit()?;
+        #[cfg(test)]
+        BETWEEN_CHUNKS.with(|hook| match hook.borrow_mut().as_mut() {
+            Some(hook) => hook(store),
+            None => Ok(()),
+        })?;
     }
     if first && !diff.abstracts.is_empty() {
         // No subject to visit: the rewrite still runs, in a transaction of its own.

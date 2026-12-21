@@ -8,7 +8,7 @@
 
 use super::sparql_builder::ids_query;
 use super::test_helpers::{flag, prop, shape, signed_link, StaticShapeResolver};
-use super::types::{ModelQueryInput, ModelShape};
+use super::types::{ModelQueryInput, ModelShape, ShapeResolver};
 use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::perspectives::subject_classes_of::{class_rules, required_triples};
@@ -274,5 +274,115 @@ fn a_flag_value_that_is_not_an_iri_selects_through_the_index() {
     assert_eq!(
         read(&store, &todo, None),
         BTreeSet::from(["ns://s/yes".to_string()])
+    );
+}
+
+/// `has_type_rule` as `PerspectiveShapeResolver` answers it: the rule and the
+/// dirt — a class the rebuild has marked tests structurally, a clean one
+/// reads its index rows.
+struct DirtAwareResolver<'a> {
+    inner: &'a StaticShapeResolver,
+    store: &'a SparqlStore,
+}
+
+impl ShapeResolver for DirtAwareResolver<'_> {
+    fn has_type_rule(&self, class: &str) -> bool {
+        !self.store.class_dirty(class)
+            && self
+                .store
+                .type_rules()
+                .classes
+                .iter()
+                .any(|rule| rule.class == class)
+    }
+
+    fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error> {
+        self.inner.get_shape(class_name)
+    }
+}
+
+/// A model query that plans while the index is clean and reads between two
+/// chunks of a scoped rebuild of its class must not answer the partial set
+/// the derived graphs then hold. The dirt snapshot taken over the run moves
+/// on the rebuild's mark, so the run repeats — `has_type_rule` now reads the
+/// marked class dirty and its membership tests the links — and answers the
+/// whole set. Without the check the first run keeps its plan and answers the
+/// first chunk's members only.
+#[tokio::test]
+async fn a_model_query_rereads_when_a_scoped_rebuild_lands_after_its_plan() {
+    let store = SparqlStore::new(None).unwrap();
+    let rules = |required: &[&str]| TypeRules {
+        classes: vec![ClassRule {
+            class: class("Post"),
+            flags: vec![(FLAG.into(), "ns://node".into())],
+            required: required.iter().map(|r| r.to_string()).collect(),
+            single: vec![],
+        }],
+        ..TypeRules::default()
+    };
+    // a* satisfy `flag + text + image`, b* only `flag + text`: the image
+    // requirement dropping out of the rule is the diff the scoped rebuild
+    // owes — it adds b0 and b1.
+    let mut tick = 0;
+    let mut add = |subject: &str, predicate: &str, target: &str| {
+        tick += 1;
+        store
+            .add_link(&signed_link(subject, predicate, target, &tick.to_string()))
+            .unwrap();
+    };
+    for subject in ["ns://a0", "ns://a1"] {
+        add(subject, FLAG, "ns://node");
+        add(subject, TEXT, "literal:string:x");
+        add(subject, IMAGE, "ns://i");
+    }
+    for subject in ["ns://b0", "ns://b1"] {
+        add(subject, FLAG, "ns://node");
+        add(subject, TEXT, "literal:string:x");
+    }
+    store.set_type_rules(rules(&[TEXT, IMAGE])).unwrap();
+
+    let post = shape(
+        &class("Post"),
+        vec![flag("kind", FLAG, "ns://node"), required("text", TEXT)],
+    );
+    let inner = StaticShapeResolver::new();
+    inner.register(&class("Post"), post.clone());
+    let resolver = DirtAwareResolver {
+        inner: &inner,
+        store: &store,
+    };
+
+    // The rebuild aborts after its first chunk: two of the four candidates
+    // are visited and committed, the dirt mark stays on the class, and the
+    // derived graphs hold a partial member set — a rebuild in flight for the
+    // reader.
+    crate::perspectives::sparql_store::type_index::REBUILD_CHUNK_OVERRIDE.with(|c| c.set(Some(2)));
+    crate::perspectives::sparql_store::type_index::BETWEEN_CHUNKS.with(|h| {
+        *h.borrow_mut() = Some(Box::new(|_| {
+            Err(anyhow::anyhow!("test: stopped after chunk one"))
+        }));
+    });
+    super::query::AFTER_PLAN.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |store: &SparqlStore| {
+            // The shape write lands after the plan: it marks the class dirty
+            // and runs the scoped rebuild — as far as the armed abort lets it.
+            let _ = store.set_type_rules(rules(&[TEXT]));
+        }));
+    });
+
+    let out =
+        super::query::execute_model_query(&store, &post, &ModelQueryInput::default(), &resolver)
+            .await
+            .unwrap();
+    let mut ids: Vec<String> = out
+        .instances
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        ["ns://a0", "ns://a1", "ns://b0", "ns://b1"],
+        "the query answers the whole class, not the first chunk's part of it"
     );
 }

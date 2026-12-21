@@ -566,6 +566,41 @@ pub(super) async fn select_ids(
     resolver: &dyn ShapeResolver,
     property: Option<&str>,
 ) -> Result<Option<Vec<Value>>, Error> {
+    // The plan embeds the class's index row or its structural test as
+    // `has_type_rule` reads the dirt; a rebuild marked between the plan and
+    // the reads would hand them a partial set of the changed class's rows.
+    // As `indexed_class_iris_of` does for its row reads: snapshot the dirt
+    // and run again when the mark moved — the retry finds the changed class
+    // dirty and tests the links — and when it will not settle, plan every
+    // class structurally.
+    for _ in 0..3 {
+        let before = store.type_dirt();
+        let out = select_ids_once(stop, store, shape, query_input, resolver, property).await?;
+        if store.type_dirt() == before {
+            return Ok(out);
+        }
+    }
+    select_ids_once(
+        stop,
+        store,
+        shape,
+        query_input,
+        &NoTypeRules(resolver),
+        property,
+    )
+    .await
+}
+
+/// One attempt of [`select_ids`]: the walk, the plan and its reads, with no
+/// dirt check around them.
+async fn select_ids_once(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    shape: &ModelShape,
+    query_input: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    property: Option<&str>,
+) -> Result<Option<Vec<Value>>, Error> {
     refuse_unanswerable_scope(query_input)?;
     let walked_input = with_walk(stop, store, query_input)?;
     let query_input = walked_input.as_ref().unwrap_or(query_input);
@@ -647,6 +682,67 @@ pub(super) async fn execute_model_query_inner(
         });
     }
 
+    // The plan embeds each class's index row or its structural test as
+    // `has_type_rule` reads the dirt; a scoped rebuild marked between the
+    // plan and the reads — its chunks write straight into the derived
+    // graphs — would hand them a partial set of the changed class's rows.
+    // As `indexed_class_iris_of` does for its row reads: snapshot the dirt
+    // across the run and run it again when the mark moved — the retry finds
+    // the changed classes dirty and tests the links — and when it will not
+    // settle, plan every class structurally.
+    for _ in 0..3 {
+        let before = store.type_dirt();
+        let out =
+            execute_model_query_once(stop, store, shape, query_input, resolver, depth).await?;
+        if store.type_dirt() == before {
+            return Ok(out);
+        }
+    }
+    execute_model_query_once(
+        stop,
+        store,
+        shape,
+        query_input,
+        &NoTypeRules(resolver),
+        depth,
+    )
+    .await
+}
+
+/// `resolver` reporting no usable type rule on any class: the last attempt of
+/// a dirt-crossed query plans every class's membership structurally — the
+/// `DirtSnapshot::ALL_STALE` of `indexed_class_iris_of`.
+struct NoTypeRules<'a>(&'a dyn ShapeResolver);
+impl ShapeResolver for NoTypeRules<'_> {
+    fn has_type_rule(&self, _class: &str) -> bool {
+        false
+    }
+    fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, Error> {
+        self.0.get_shape(class_name)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fires in `execute_model_query_once` after its plan is built and before
+    /// its first store read, so a test lands a scoped rebuild's mark and
+    /// first chunks exactly between the two — the race a shape write gives a
+    /// query that planned the index path.
+    pub(super) static AFTER_PLAN: std::cell::RefCell<
+        Option<Box<dyn FnOnce(&SparqlStore)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// One attempt of [`execute_model_query_inner`]: refusals, the plan and
+/// every read, with no dirt check around them.
+async fn execute_model_query_once(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    shape: &ModelShape,
+    query_input: &ModelQueryInput,
+    resolver: &dyn ShapeResolver,
+    depth: u8,
+) -> Result<ModelQueryResult, Error> {
     refuse_unanswerable_scope(query_input)?;
 
     // A transitive scope over containment, bounded by `maxDepth`, or under a
@@ -915,6 +1011,12 @@ pub(super) async fn execute_model_query_inner(
         sparql_pagination.as_ref(),
         Some(resolver),
     );
+    #[cfg(test)]
+    AFTER_PLAN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook(store);
+        }
+    });
 
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
