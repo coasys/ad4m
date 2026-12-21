@@ -3,8 +3,8 @@
 How the identity store, the link server and the hosting index are deployed. The first two deploy from a GitHub Actions run, by image
 digest, on every push to the `staging` branch (staging) and the `main` branch (production). A GitHub-hosted job connects to the host over SSH with
 the environment's deploy key. On the host, that key can run only [`ssh-command.sh`](ssh-command.sh),
-which allows `deploy`, `rollback` and `status` of the three services in that one environment and
-calls the host's own copy of [`deploy.sh`](deploy.sh). It reads the host's own env file.
+which allows `deploy`, `rollback` and `status` in that one environment, of only the services the
+key's `authorized_keys` line names, and calls the host's own copy of [`deploy.sh`](deploy.sh). It reads the host's own env file.
 
 | | Staging | Production |
 |---|---|---|
@@ -251,14 +251,15 @@ scp deploy-<env>.pub <you>@<host>:/tmp/deploy-<env>.pub
 ```
 
 On the host, add it with a forced command, so the key can run nothing else (no shell, no port
-forwarding, no agent). This creates `.ssh` (700) and `authorized_keys` (600) when they are missing
+forwarding, no agent). The command names the environment and, comma-separated, the services the
+key may touch: this key deploys the identity store and the link server, not the hosting index. This creates `.ssh` (700) and `authorized_keys` (600) when they are missing
 and appends to an existing file:
 
 ```bash
 sudo -u coasys-deploy install -d -m 700 ~coasys-deploy/.ssh
 sudo -u coasys-deploy touch ~coasys-deploy/.ssh/authorized_keys
 sudo -u coasys-deploy chmod 600 ~coasys-deploy/.ssh/authorized_keys
-echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env>\" $(cat /tmp/deploy-<env>.pub)" \
+echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env> identity-store,link-server\" $(cat /tmp/deploy-<env>.pub)" \
   | sudo -u coasys-deploy tee -a ~coasys-deploy/.ssh/authorized_keys >/dev/null
 rm /tmp/deploy-<env>.pub
 ```
@@ -270,7 +271,9 @@ ssh -i deploy-<env> coasys-deploy@<host> status identity-store
 ```
 
 Expect `deploy: no deploy recorded for identity-store <env> yet` before the first deploy. Then
-`ssh -i deploy-<env> coasys-deploy@<host> id` prints `ssh-command: refused 'id': …`. The host's SSH
+`ssh -i deploy-<env> coasys-deploy@<host> id` prints `ssh-command: refused 'id': …`, and
+`ssh -i deploy-<env> coasys-deploy@<host> status hosting-index` prints
+`ssh-command: refused 'status hosting-index': this key may only touch identity-store,link-server`. The host's SSH
 port must accept connections from GitHub-hosted runners. A host that serves both environments has
 two lines, one per key, each with its own `<env>`.
 
@@ -410,8 +413,8 @@ Back up the volume as in step 8.
 The index repository's own workflow (`.github/workflows/image.yml`) builds the image on each push
 to `main` and deploys it through the same forced command: staging at once, production after a
 reviewer approves. It has its own key per environment, made as in step 6 but named
-`index-<env>`, whose `authorized_keys` line names the service after the environment, so the key
-can touch only the index:
+`index-<env>`, whose `authorized_keys` line names only `hosting-index`, so the key can touch only
+the index:
 
 ```bash
 echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env> hosting-index\" $(cat /tmp/index-<env>.pub)" \
@@ -428,7 +431,7 @@ deploy by hand as above.
 | File | What |
 |---|---|
 | `deploy.sh` | the deploy, `rollback`, `status` and `keygen`; the per-service table is at its top |
-| `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the three services through, for the environment `authorized_keys` names, and only of the one service it names after the environment |
+| `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the three services through, for the environment and of the services (comma-separated) that `authorized_keys` names |
 | `http-ok.sh` | the health check of `deploy.sh`'s gate and of the workflow's public check: a full 2xx answer, no redirect followed, no cut-off body |
 | `test/deploy.test.sh` | the script against real Docker: the two service images of this repository (and the hosting index's, when `DEPLOY_TEST_INDEX_IMAGE` names a built one; else a stand-in with its contract), a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
 | `test/ssh-command.test.sh` | the forced command against a stub `deploy.sh`: the allowed commands, the environment, refusals; no Docker |

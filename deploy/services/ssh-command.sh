@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # The forced command of an environment's deploy key: the only program that key can run on the
-# host. authorized_keys of the deploy user fixes the environment (deploy/services/README.md, step 6):
+# host. authorized_keys of the deploy user fixes the environment and the services the key may touch,
+# comma-separated (deploy/services/README.md, step 6):
 #
-#   restrict,command="<checkout>/deploy/services/ssh-command.sh production" ssh-ed25519 AAAA… deploy-production
-#
-# A key for one service only names it after the environment:
-#
+#   restrict,command="<checkout>/deploy/services/ssh-command.sh production identity-store,link-server" ssh-ed25519 AAAA… deploy-production
 #   restrict,command="<checkout>/deploy/services/ssh-command.sh production hosting-index" ssh-ed25519 AAAA… index-production
 #
 # The client's command (SSH_ORIGINAL_COMMAND) may only be one of:
@@ -20,18 +18,20 @@ set -euo pipefail
 ENVIRONMENT=${1:-}
 [[ $ENVIRONMENT =~ ^(staging|production)$ ]] || { echo "ssh-command: authorized_keys names no environment" >&2; exit 2; }
 SERVICES='^(identity-store|link-server|hosting-index)$'
-ONLY=${2:-}
-[[ -z $ONLY || $ONLY =~ $SERVICES ]] || { echo "ssh-command: authorized_keys names an unknown service '$ONLY'" >&2; exit 2; }
+IFS=, read -r -a allowed <<<"${2:-}"
+((${#allowed[@]})) || { echo "ssh-command: authorized_keys names no service" >&2; exit 2; }
+for s in "${allowed[@]}"; do
+  [[ $s =~ $SERVICES ]] || { echo "ssh-command: authorized_keys names an unknown service '$s'" >&2; exit 2; }
+done
 DEPLOY=${COASYS_DEPLOY_SCRIPT:-$(dirname "$(readlink -f "$0")")/deploy.sh}
 
 read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}"
 refuse() { echo "ssh-command: refused '${SSH_ORIGINAL_COMMAND:-}': $1" >&2; exit 2; }
 
 ((${#words[@]} >= 2)) || refuse "expected deploy <service> <image>, rollback <service> or status <service>"
-[[ ${words[1]} =~ $SERVICES ]] || refuse "unknown service"
-# A second word in authorized_keys limits the key to that one service (a key held by another
-# repository, such as the hosting index's).
-[[ -z $ONLY || ${words[1]} == "$ONLY" ]] || refuse "this key may only touch $ONLY"
+touch=no
+for s in "${allowed[@]}"; do [[ ${words[1]} == "$s" ]] && touch=yes; done
+[[ $touch == yes ]] || refuse "this key may only touch ${2}"
 case "${words[0]} ${#words[@]}" in
   'deploy 3') exec "$DEPLOY" "${words[1]}" "$ENVIRONMENT" "${words[2]}" ;;
   'rollback 2' | 'status 2') exec "$DEPLOY" "${words[0]}" "${words[1]}" "$ENVIRONMENT" ;;
