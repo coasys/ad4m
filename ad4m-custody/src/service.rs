@@ -212,12 +212,22 @@ pub enum Screen {
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
-    /// The host asks for an invite. `error`: why the last one did not work.
-    CloudInvite { host: String, error: Option<String> },
+    /// The host asks for an invite. `error`: why the last one did not work. On this screen and
+    /// the two after it, `host` is the name the host gives itself and `address` the URL the
+    /// person opened: the name is the host's claim, the address is what they chose.
+    CloudInvite {
+        host: String,
+        address: String,
+        error: Option<String>,
+    },
     /// Nothing to ask: the window sends `WaitClaim`, and the host is asked to claim the offer.
-    CloudJoining { host: String },
+    CloudJoining { host: String, address: String },
     /// The host claimed the offer. Both show this code; the person confirms when they match.
-    CloudMatch { code: String, host: String },
+    CloudMatch {
+        code: String,
+        host: String,
+        address: String,
+    },
     /// The key log lists the host's key. `active`: the host serves the person now; false while it
     /// is still setting up, which the Devices page shows too. `note`: the device list could not
     /// be written, so the host is in the key log but not yet in the list.
@@ -2541,6 +2551,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
     let mut needs_invite = cloud.needs_invite;
     let ask_invite = |error: Option<&str>| Screen::CloudInvite {
         host: host.clone(),
+        address: cloud.target.url.clone(),
         error: error.map(str::to_string),
     };
     answer(
@@ -2548,7 +2559,10 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
         Ok(if needs_invite {
             ask_invite(None)
         } else {
-            Screen::CloudJoining { host: host.clone() }
+            Screen::CloudJoining {
+                host: host.clone(),
+                address: cloud.target.url.clone(),
+            }
         }),
     );
     let mut claimed: Option<(Claimed, String)> = None;
@@ -2561,7 +2575,13 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 match cloud::invite_secret(&code) {
                     Some(secret) => {
                         invite = Some(secret);
-                        answer(reply, Ok(Screen::CloudJoining { host: host.clone() }));
+                        answer(
+                            reply,
+                            Ok(Screen::CloudJoining {
+                                host: host.clone(),
+                                address: cloud.target.url.clone(),
+                            }),
+                        );
                     }
                     None => answer(
                         reply,
@@ -2574,14 +2594,19 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
             StepInput::WaitClaim if claimed.is_none() && (invite.is_some() || !needs_invite) => {
                 // A cancel ends the wait for the host. A join the host completed meanwhile is
                 // left as a cancel after the answer leaves it: pending, it expires on its own
-                // and a retry of the same person takes it over.
+                // (the host's pending time), and a retry takes it over at once only with its
+                // handle: the host replaces a pending join of a person for the call that holds
+                // the handle, and answers "already a tenant" to any other until it expires. So
+                // the handle of the first call is kept and sent with the next call to this host.
                 let offer = flow.offer_string();
+                let earlier = cloud::pending_join(did, &cloud.target.url);
                 let asked = tokio::select! {
                     joined = cloud::join(
                         &cloud.target.rpc,
                         did,
                         &offer,
                         invite.as_deref(),
+                        earlier.as_deref(),
                     ) => Some(joined),
                     () = wait_cancel(vault, address, rx) => None,
                 };
@@ -2607,6 +2632,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                         }
                     },
                 };
+                cloud::keep_join(did, &cloud.target.url, &joined.join_handle);
                 // A host that kept this person's data serves them again at once and claims no
                 // offer: there is no device to confirm.
                 // Only a join the host confirms pending waits for the claim: a status that
@@ -2619,6 +2645,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                 match state {
                     Ok(cloud::JoinState::Pending) => {}
                     Ok(cloud::JoinState::Active) => {
+                        cloud::forget_join(did, &cloud.target.url);
                         return answer(
                             reply,
                             Ok(Screen::CloudAdded {
@@ -2630,6 +2657,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                     }
                     Ok(cloud::JoinState::Ended(why)) => {
                         log::warn!("custody: the host ended the join: {why}");
+                        cloud::forget_join(did, &cloud.target.url);
                         return answer(
                             reply,
                             Ok(Screen::Failed {
@@ -2656,6 +2684,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                         let screen = Screen::CloudMatch {
                             code: claim.match_code.clone(),
                             host: host.clone(),
+                            address: cloud.target.url.clone(),
                         };
                         claimed = Some((claim, joined.join_handle));
                         answer(reply, Ok(screen));
@@ -2689,6 +2718,9 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                     Err(e) => return answer(reply, Ok(failed(&e))),
                 };
                 let note = host_listed_note(&linked.record);
+                // The add stands: the host serves the person once it sees it, and a join of
+                // this person later is a new one.
+                cloud::forget_join(did, &cloud.target.url);
                 // The pending pushes run beside the wait for the host, not before it: the
                 // window's reply and its cancel do not wait on an unlock or an executor call.
                 return finish_cloud_add(
@@ -13231,22 +13263,30 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Screen::CloudInvite {
                 host: "Coasys cloud".into(),
+                address: "https://cloud.coasys.app".into(),
                 error: None
             })
             .unwrap(),
-            json!({ "screen": "cloud-invite", "host": "Coasys cloud", "error": null })
+            json!({ "screen": "cloud-invite", "host": "Coasys cloud",
+                    "address": "https://cloud.coasys.app", "error": null })
         );
         assert_eq!(
-            serde_json::to_value(Screen::CloudJoining { host: "H".into() }).unwrap(),
-            json!({ "screen": "cloud-joining", "host": "H" })
+            serde_json::to_value(Screen::CloudJoining {
+                host: "H".into(),
+                address: "https://h.example".into()
+            })
+            .unwrap(),
+            json!({ "screen": "cloud-joining", "host": "H", "address": "https://h.example" })
         );
         assert_eq!(
             serde_json::to_value(Screen::CloudMatch {
                 code: "R7K Q2M".into(),
-                host: "H".into()
+                host: "H".into(),
+                address: "https://h.example".into()
             })
             .unwrap(),
-            json!({ "screen": "cloud-match", "code": "R7K Q2M", "host": "H" })
+            json!({ "screen": "cloud-match", "code": "R7K Q2M", "host": "H",
+                    "address": "https://h.example" })
         );
         let added = Screen::CloudAdded {
             host: "H".into(),
@@ -13270,12 +13310,17 @@ mod tests {
         for open in [
             Screen::CloudInvite {
                 host: "H".into(),
+                address: "https://h.example".into(),
                 error: None,
             },
-            Screen::CloudJoining { host: "H".into() },
+            Screen::CloudJoining {
+                host: "H".into(),
+                address: "https://h.example".into(),
+            },
             Screen::CloudMatch {
                 code: "c".into(),
                 host: "H".into(),
+                address: "https://h.example".into(),
             },
         ] {
             assert_eq!(open.outcome(), None, "{open:?}");
@@ -13391,7 +13436,8 @@ mod tests {
             }
         );
         assert!(
-            matches!(&screens[0], Screen::CloudInvite { host, error: None } if host == "Garden host"),
+            matches!(&screens[0], Screen::CloudInvite { host, address, error: None }
+                if host == "Garden host" && address == "https://garden.example"),
             "{screens:?}"
         );
         assert!(
@@ -13579,6 +13625,108 @@ mod tests {
         );
         assert_eq!(step, Err(CustodyError::NoStep));
         assert_eq!(cancelled, None);
+    }
+
+    /// A join the window cancelled after the host took it stays pending at the host, which
+    /// replaces it only for the call that holds its handle: the retry sends the handle the first
+    /// call got, and the cloud screens carry the address the person opened.
+    #[tokio::test]
+    async fn a_retry_of_a_cancelled_join_sends_the_handle_of_the_first_and_screens_show_the_address(
+    ) {
+        let (executor, vault) = holder_with_head();
+        let (mut target, host) = host_with("anyone", false);
+        target.url = "https://retry.example".into();
+        host.answer(
+            "host.join",
+            json!({ "joinHandle": "h-cancel", "tenantId": "t1", "deviceDid": "did:key:zD", "rejoin": false }),
+        );
+        host.answer(
+            "host.joinStatus",
+            json!({ "state": "pending", "reason": null }),
+        );
+        // No claim comes: the wait for one holds, and does not spin the thread the test runs on.
+        executor
+            .rpc()
+            .rpc()
+            .hold_offers
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (address, mut rx, mut reply, window, first) = opened();
+        let (cancel, cancelled) = oneshot::channel();
+        let ((), (shown, step, cancelled)) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                let shown = first.await.unwrap().unwrap();
+                let (step_tx, step_rx) = oneshot::channel();
+                window
+                    .tx
+                    .send(Request::Step(StepInput::WaitClaim, step_tx))
+                    .unwrap();
+                // The join is made and followed once; the claim never comes, and the cancel ends
+                // the wait.
+                while host.called("host.joinStatus").is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                window.tx.send(Request::Cancel(cancel)).unwrap();
+                let out = (shown, step_rx.await.unwrap(), cancelled.await.unwrap());
+                // The service waits for its window: closing it ends the flow.
+                drop(window);
+                out
+            }
+        );
+        assert!(
+            matches!(&shown, Screen::CloudJoining { address, .. } if address == "https://retry.example"),
+            "{shown:?}"
+        );
+        assert_eq!(step, Err(CustodyError::NoStep));
+        assert_eq!(cancelled, None);
+        assert_eq!(host.called("host.join")[0]["joinHandle"], Value::Null);
+
+        // The retry, in a window of its own, to the same host.
+        let (mut target, _) = host_with("anyone", false);
+        target.url = "https://retry.example".into();
+        target.rpc = SharedHost(host.clone());
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), _) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                first.await.unwrap().unwrap();
+                let (step_tx, step_rx) = oneshot::channel();
+                let (cancel, cancelled) = oneshot::channel();
+                window
+                    .tx
+                    .send(Request::Step(StepInput::WaitClaim, step_tx))
+                    .unwrap();
+                while host.called("host.join").len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                window.tx.send(Request::Cancel(cancel)).unwrap();
+                let _ = (step_rx.await, cancelled.await);
+                drop(window);
+            }
+        );
+        assert_eq!(host.called("host.join")[1]["joinHandle"], "h-cancel");
+        crate::cloud::forget_join(
+            host.called("host.join")[1]["didScid"].as_str().unwrap(),
+            "https://retry.example",
+        );
     }
 
     /// The first look at a join that fails is asked again: a host that reactivated a held tenant
@@ -13976,7 +14124,8 @@ mod tests {
             }
         );
         assert!(
-            matches!(&first_screen, Screen::CloudJoining { host } if host == "Garden host"),
+            matches!(&first_screen, Screen::CloudJoining { host, address }
+                if host == "Garden host" && address == "https://garden.example"),
             "{first_screen:?}"
         );
         assert!(matches!(last, Screen::Failed { .. }), "{last:?}");

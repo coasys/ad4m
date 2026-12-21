@@ -91,3 +91,57 @@ async fn an_app_with_read_on_one_perspective_exports_only_that_one() {
     let everything = read_export(&executor, &wide, &operator).await;
     assert!(everything.contains(&a.uuid) && everything.contains(&b.uuid));
 }
+
+#[tokio::test]
+async fn an_export_stops_reading_links_once_it_is_over_the_size_limit() {
+    use crate::hosting::export::{export_owned, ExportError};
+    use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
+
+    let p = RegisteredPerspective::private(None);
+    let instance = crate::perspectives::get_perspective(&p.uuid).expect("registered");
+    let mut one = 0u64;
+    for n in 0..10 {
+        let link = LinkExpression {
+            author: "did:key:zAuthor".into(),
+            timestamp: format!("2026-01-02T03:04:{:02}.000Z", n),
+            data: Link {
+                source: "ad4m://self".into(),
+                predicate: Some("sioc://likes".into()),
+                target: format!("literal://string:{n:04}"),
+            },
+            proof: ExpressionProof {
+                key: "did:key:zAuthor#key".into(),
+                signature: "sig".into(),
+                anchor: None,
+            },
+            status: Some(LinkStatus::Local),
+        };
+        one = serde_json::to_vec(&link).unwrap().len() as u64 + 1;
+        instance.sparql_store.add_link(&link).expect("stored");
+    }
+    let only = vec![p.uuid.clone()];
+    let export = |max| {
+        export_owned(
+            None,
+            Some(&only),
+            None,
+            "did:key:zE",
+            None,
+            "did:key:zD",
+            "2026-01-02T00:00:00Z".into(),
+            max,
+        )
+    };
+
+    let whole = export(one * 10 + 100).await.expect("under the limit");
+    assert_eq!(whole.perspectives[0].links.len(), 10);
+
+    // Room for two links: the read breaks at the third, not after all ten.
+    match export(one * 2 + 10).await {
+        Err(ExportError::TooLarge { bytes, max }) => {
+            assert_eq!(max, one * 2 + 10);
+            assert!(bytes > max && bytes <= one * 4, "stopped early: {bytes}");
+        }
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+}

@@ -207,23 +207,59 @@ pub fn join_refused(e: &RpcError) -> JoinRefused {
 }
 
 /// `host.join` for the person's `did`, with the offer string the holder opened and the invite's
-/// secret when the host asks for one.
+/// secret when the host asks for one. `join_handle` is the handle of this person's earlier join
+/// that did not end: the host replaces its pending record only for the call that holds it.
 pub async fn join<H: ExecutorRpc>(
     rpc: &H,
     did_scid: &str,
     offer: &str,
     invite: Option<&str>,
+    join_handle: Option<&str>,
 ) -> Result<Joined, RpcError> {
     let answer = rpc
         .call(
             "host.join",
-            json!({ "didScid": did_scid, "offer": offer, "inviteSecret": invite }),
+            json!({ "didScid": did_scid, "offer": offer, "inviteSecret": invite,
+                    "joinHandle": join_handle }),
         )
         .await?;
     serde_json::from_value(answer).map_err(|e| RpcError {
         code: 500,
         message: format!("internal: host.join answered in a shape this build does not know: {e}"),
     })
+}
+
+/// The join handles of joins a host has not finished, by the person and the host's address. A
+/// host replaces a pending join of a person only for the call that holds its handle (or once it
+/// expired), so a retry of a join that was cancelled, or whose window closed, sends the handle
+/// the first call got. The handle is no credential: it names the pending attempt and reveals
+/// only its state.
+static PENDING_JOINS: std::sync::Mutex<Vec<(String, String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The handle of the pending join of `did_scid` at the host at `url`, when this process made one.
+pub fn pending_join(did_scid: &str, url: &str) -> Option<String> {
+    PENDING_JOINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(d, u, _)| d == did_scid && u == url)
+        .map(|(_, _, handle)| handle.clone())
+}
+
+/// Keeps `handle` as the pending join of `did_scid` at `url`, in place of an earlier one.
+pub fn keep_join(did_scid: &str, url: &str, handle: &str) {
+    let mut pending = PENDING_JOINS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|(d, u, _)| !(d == did_scid && u == url));
+    pending.push((did_scid.into(), url.into(), handle.into()));
+}
+
+/// Drops the handle of `did_scid` at `url`: the join ended, so there is nothing to take over.
+pub fn forget_join(did_scid: &str, url: &str) {
+    PENDING_JOINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(d, u, _)| !(d == did_scid && u == url));
 }
 
 /// How a join stands (`host.joinStatus`).
@@ -546,9 +582,15 @@ mod tests {
                        "rejoin": false }),
             ),
         )]);
-        let joined = join(&host, "did:scid:abc", "coasys:offer:1:x", Some("secret"))
-            .await
-            .unwrap();
+        let joined = join(
+            &host,
+            "did:scid:abc",
+            "coasys:offer:1:x",
+            Some("secret"),
+            Some("h0"),
+        )
+        .await
+        .unwrap();
         assert_eq!(joined.join_handle, "h1");
         assert_eq!(joined.device_did, "did:key:zD");
         assert!(!joined.rejoin);
@@ -557,15 +599,35 @@ mod tests {
             (
                 "host.join".to_string(),
                 json!({ "didScid": "did:scid:abc", "offer": "coasys:offer:1:x",
-                        "inviteSecret": "secret" })
+                        "inviteSecret": "secret", "joinHandle": "h0" })
             )
         );
         let none = FakeHost::new(vec![(
             "host.join",
             Ok(json!({ "joinHandle": "h", "tenantId": "t", "deviceDid": "d", "rejoin": true })),
         )]);
-        join(&none, "did:scid:abc", "o", None).await.unwrap();
+        join(&none, "did:scid:abc", "o", None, None).await.unwrap();
         assert_eq!(none.asked.borrow()[0].1["inviteSecret"], Value::Null);
+        assert_eq!(none.asked.borrow()[0].1["joinHandle"], Value::Null);
+    }
+
+    #[test]
+    fn a_pending_join_is_kept_per_person_and_host_until_it_ends() {
+        let (did, url) = ("did:scid:kept", "https://kept.example");
+        assert_eq!(pending_join(did, url), None);
+        keep_join(did, url, "h1");
+        keep_join(did, "https://other.example", "h-other");
+        assert_eq!(pending_join(did, url).as_deref(), Some("h1"));
+        // A later attempt replaces the handle.
+        keep_join(did, url, "h2");
+        assert_eq!(pending_join(did, url).as_deref(), Some("h2"));
+        forget_join(did, url);
+        assert_eq!(pending_join(did, url), None);
+        assert_eq!(
+            pending_join(did, "https://other.example").as_deref(),
+            Some("h-other")
+        );
+        forget_join(did, "https://other.example");
     }
 
     #[tokio::test(start_paused = true)]
