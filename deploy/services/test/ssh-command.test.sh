@@ -69,7 +69,8 @@ passes "production hosting-index" "status hosting-index" "args: status hosting-i
 refused "staging hosting-index" "deploy identity-store $IMG"
 refused "production hosting-index" "rollback link-server"
 refused "production hosting-idx" "status hosting-index"
-if SSH_ORIGINAL_COMMAND="status hosting-index" "$CMD" production hosting-idx 2>&1 | grep -q "names an unknown service 'hosting-idx'"; then
+out=$(SSH_ORIGINAL_COMMAND="status hosting-index" "$CMD" production hosting-idx 2>&1) || true
+if [[ $out == *"names an unknown service 'hosting-idx'"* ]]; then
   echo "ok - an unknown service in authorized_keys is named in the refusal"
 else
   echo "not ok - an unknown service in authorized_keys is not named in the refusal"; fails=$((fails + 1))
