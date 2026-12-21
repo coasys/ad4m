@@ -8,8 +8,8 @@ key's `authorized_keys` line names, and calls the host's own copy of [`deploy.sh
 
 | | Staging | Production |
 |---|---|---|
-| Identity store | `https://store.ad4m.dev` | `https://store.coasys.id` |
-| Link server | `https://link.ad4m.dev` | repository variable `PRODUCTION_LINK_SERVER_URL` |
+| Identity store | `https://store-staging.coasys.app` | `https://store.coasys.id` |
+| Link server | `https://link-staging.coasys.app` | repository variable `PRODUCTION_LINK_SERVER_URL` |
 | GitHub environment | `staging`, branch `staging` only | `production`, branch `main` only, required reviewers |
 | Deploy key | secret `DEPLOY_SSH_KEY` of `staging` | secret `DEPLOY_SSH_KEY` of `production` |
 | Started by | a push to the `staging` branch, at once | a push to the `main` branch, once a reviewer approves |
@@ -309,8 +309,8 @@ shred -u deploy-<env>
 
 Check the `DEPLOY_SSH_KNOWN_HOSTS` line against the host's own `/etc/ssh/ssh_host_ed25519_key.pub`
 before you set it. Repository variables (Settings → Variables), all optional but the last:
-`STAGING_IDENTITY_STORE_URL` (default `https://store.ad4m.dev`), `PRODUCTION_IDENTITY_STORE_URL`
-(default `https://store.coasys.id`), `STAGING_LINK_SERVER_URL` (default `https://link.ad4m.dev`),
+`STAGING_IDENTITY_STORE_URL` (default `https://store-staging.coasys.app`), `PRODUCTION_IDENTITY_STORE_URL`
+(default `https://store.coasys.id`), `STAGING_LINK_SERVER_URL` (default `https://link-staging.coasys.app`),
 `PRODUCTION_LINK_SERVER_URL` (no default; the production link-server deploy fails until it is set).
 
 The host pulls the images with no login, so the packages `ghcr.io/coasys/identity-store` and
