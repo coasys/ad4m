@@ -8,7 +8,9 @@
 //! Limits: one export and one import at a time per person, 4 exports per hour per person,
 //! chunks of 1 MiB, an import file over [`MAX_IMPORT_BYTES`] refused at `begin`, an export of
 //! more than [`MAX_EXPORT_BYTES`] of JSON refused (`too-large`) while it is read, and at most
-//! [`MAX_HOST_EXPORT_BYTES`] of exports and of imports open on the host each.
+//! [`MAX_HOST_EXPORT_BYTES`] of exports and of imports open on the host each. An export is
+//! admitted ([`reserve_export`]) before its file is read and holds [`MAX_EXPORT_BYTES`] of the
+//! host's budget while it is read and encoded.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -126,6 +128,10 @@ struct Transfers {
     /// The declared sizes of imports taken for a commit that has not ended: they still count
     /// toward `MAX_HOST_IMPORT_BYTES` while the commit decodes and applies them.
     applying: u64,
+    /// The people whose export is being read and encoded, with the bytes each holds of the
+    /// host's export budget meanwhile: a read is admitted before it starts, so concurrent
+    /// reads never pass `MAX_HOST_EXPORT_BYTES` together.
+    reading: HashMap<String, u64>,
 }
 
 impl Transfers {
@@ -136,7 +142,7 @@ impl Transfers {
 
     fn may_prepare(&mut self, person: &str, now: u64) -> Result<(), TransferError> {
         self.purge(now);
-        if self.exports.values().any(|e| e.person == person) {
+        if self.reading.contains_key(person) || self.exports.values().any(|e| e.person == person) {
             return Err(TransferError::Busy);
         }
         let recent = self.recent(person, now);
@@ -147,6 +153,33 @@ impl Transfers {
             });
         }
         Ok(())
+    }
+
+    /// Admits `person`'s export read: [`Self::may_prepare`], and `reserve` bytes of the host's
+    /// `host_max` held until [`Self::release`], next to the open exports and the other reads.
+    fn reserve_within(
+        &mut self,
+        person: &str,
+        now: u64,
+        reserve: u64,
+        host_max: u64,
+    ) -> Result<(), TransferError> {
+        self.may_prepare(person, now)?;
+        if self.held().saturating_add(reserve) > host_max {
+            return Err(TransferError::Busy);
+        }
+        self.reading.insert(person.to_string(), reserve);
+        Ok(())
+    }
+
+    fn release(&mut self, person: &str) {
+        self.reading.remove(person);
+    }
+
+    /// The export bytes the host holds: the open exports and the reads' reservations.
+    fn held(&self) -> u64 {
+        let open: u64 = self.exports.values().map(|e| e.bytes.len() as u64).sum();
+        open.saturating_add(self.reading.values().sum::<u64>())
     }
 
     fn prepare(
@@ -169,8 +202,7 @@ impl Transfers {
         host_max: u64,
     ) -> Result<Prepared, TransferError> {
         self.may_prepare(person, now)?;
-        let open: u64 = self.exports.values().map(|e| e.bytes.len() as u64).sum();
-        if open.saturating_add(bytes.len() as u64) > host_max {
+        if self.held().saturating_add(bytes.len() as u64) > host_max {
             return Err(TransferError::Busy);
         }
         let prepared = Prepared {
@@ -384,21 +416,37 @@ pub fn decode(bytes: &[u8], max: u64) -> Result<ExportFile, TransferError> {
     Ok(file)
 }
 
-/// Whether `person` may start an export now: none open, fewer than [`EXPORTS_PER_HOUR`] in the
-/// last hour. Asked before the file is built, because building it costs.
-pub fn may_prepare(person: &str, now: u64) -> Result<(), TransferError> {
-    transfers().may_prepare(person, now)
+/// An admitted export read of one person: while it lives, the person has an export in hand and
+/// [`MAX_EXPORT_BYTES`] of the host's export budget is held for it. Dropping it, or handing it
+/// to [`prepare`], ends the hold.
+pub struct ExportReservation(String);
+
+impl Drop for ExportReservation {
+    fn drop(&mut self) {
+        transfers().release(&self.0);
+    }
 }
 
-/// Keeps `bytes`, the export of `perspectives`, for `person` to read in chunks. Counts against
-/// the hourly limit.
+/// Admits an export by `person` before its file is read, because reading and encoding it
+/// cost: none open or being read, fewer than [`EXPORTS_PER_HOUR`] in the last hour, and room in
+/// the host's [`MAX_HOST_EXPORT_BYTES`] for one more export of [`MAX_EXPORT_BYTES`].
+pub fn reserve_export(person: &str, now: u64) -> Result<ExportReservation, TransferError> {
+    transfers().reserve_within(person, now, MAX_EXPORT_BYTES, MAX_HOST_EXPORT_BYTES)?;
+    Ok(ExportReservation(person.to_string()))
+}
+
+/// Keeps `bytes`, the export of `perspectives`, for the reserving person to read in chunks.
+/// The reservation's hold ends first; the file then counts at its own size. Counts against the
+/// hourly limit.
 pub fn prepare(
-    person: &str,
+    reservation: ExportReservation,
     bytes: Vec<u8>,
     perspectives: Vec<String>,
     now: u64,
 ) -> Result<Prepared, TransferError> {
-    transfers().prepare(person, bytes, perspectives, now)
+    let person = reservation.0.clone();
+    drop(reservation);
+    transfers().prepare(&person, bytes, perspectives, now)
 }
 
 /// Chunk `index` of `person`'s export, base64, for a caller that may read the perspectives
