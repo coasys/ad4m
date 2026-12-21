@@ -17,6 +17,8 @@
       "linkServer": "https://link-dev.coasys.app",
       "bootstrapStoreGateway": "https://bootstrap-dev.coasys.app",
       "unytTrustedSigners": ["uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"],
+      "unytBootstrapUrl": "http://bootstrap.ad4m.dev:4433",
+      "unytRelayUrl": "http://bootstrap.ad4m.dev:4433",
       "webApp": "https://dev.coasys.app"
     },
     "staging": {

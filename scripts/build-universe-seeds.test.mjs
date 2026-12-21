@@ -99,6 +99,9 @@ test('a profile that lacks a field, or names a plain-http service, is refused', 
   assert.throws(() => buildSeed('development', lacking, languages), /has no hostingIndex/)
   assert.throws(() => buildSeed('development', { ...dev, linkServer: 'http://link.example' }, languages), /not https/)
   assert.throws(() => buildSeed('development', { ...dev, unytTrustedSigners: [] }, languages), /unytTrustedSigners/)
+  // An optional Unyt URL that is not a string is refused, not coerced into the seed.
+  assert.throws(() => buildSeed('development', { ...dev, unytAuthUrl: ['https://auth.example'] }, languages), /unytAuthUrl is not a string/)
+  assert.throws(() => buildSeed('development', { ...dev, unytBootstrapUrl: 443 }, languages), /unytBootstrapUrl is not a string/)
   assert.throws(() => buildSeed('testnet', dev, languages), /development, staging, production, local/)
   // The Holochain rendezvous is the reviewed plain-http exception.
   assert.strictEqual(buildSeed('development', dev, languages).holochainBootstrap, dev.holochainBootstrap)

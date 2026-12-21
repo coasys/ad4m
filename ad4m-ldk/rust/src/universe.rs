@@ -42,6 +42,13 @@ impl Universe {
         matches!(self, Universe::Development | Universe::Local)
     }
 
+    /// Whether a `unytJoin` may resolve to no auth server URL (a Unyt network with no
+    /// hc-auth, like the development universe's `bootstrap.ad4m.dev`). The same
+    /// universes that accept overrides: staging and production always authenticate.
+    pub fn accepts_unyt_no_auth(&self) -> bool {
+        self.accepts_overrides()
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Universe::Development => "development",
@@ -116,6 +123,15 @@ mod tests {
             assert_eq!(universe.to_string(), universe.as_str());
         }
         assert_eq!(Universe::default(), Universe::Staging);
+    }
+
+    #[test]
+    fn only_a_developers_universe_accepts_env_overrides_and_unyt_no_auth() {
+        for universe in Universe::ALL {
+            let own = matches!(universe, Universe::Development | Universe::Local);
+            assert_eq!(universe.accepts_overrides(), own, "{universe}");
+            assert_eq!(universe.accepts_unyt_no_auth(), own, "{universe}");
+        }
     }
 
     #[test]
