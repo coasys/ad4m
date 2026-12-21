@@ -187,6 +187,23 @@ test_dirty_checkout_is_not_recorded() {
     grep -qF "will not be recorded" <<<"$out" || fail "an untracked file does not count as a change: $out"
 }
 
+# A step stopped mid-report (a cancel or a timeout sends SIGTERM to its process group) still
+# deletes the recorded calls, so they never reach the upload.
+test_rpc_report_stopped_leaves_no_calls() {
+    local work="$COASYS_SPACES_WORK" art="$COASYS_SPACES_ARTIFACTS" pid
+    mkdir -p "$work/ad4m-devtools/scripts" "$art/rpc"
+    echo '[]' >"$art/rpc/dev-1.json"
+    printf 'import { writeFileSync } from "node:fs";\nwriteFileSync(%s, "");\nsetTimeout(() => {}, 60000);\n' \
+        "'$TMP/report-started'" >"$work/ad4m-devtools/scripts/rpc-report.mjs"
+    setsid bash "$SCRIPT" rpc-report coasys-spaces >/dev/null 2>&1 &
+    pid=$!
+    for _ in $(seq 100); do [ -e "$TMP/report-started" ] && break; sleep 0.1; done
+    [ -e "$TMP/report-started" ] || fail "the report never started"
+    kill -TERM -- "-$pid"
+    wait "$pid" 2>/dev/null || true
+    [ ! -e "$art/rpc" ] || fail "a stopped report left the recorded calls: $(ls -A "$art/rpc")"
+}
+
 suite_passed() {
     mkdir -p "$COASYS_SPACES_ARTIFACTS" && echo 0 >"$COASYS_SPACES_ARTIFACTS/test.exit"
 }
@@ -280,6 +297,22 @@ test_devtools_step_never_fails_and_builds_once() {
         AD4M_DEVTOOLS_REF=$ref bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed when the fetch failed: $out"
     grep -qF "did not build; the suite runs without a trace" <<<"$out" || fail "the failure is not logged: $out"
     [ ! -e "$marker" ] || fail "an inject is named after a failed build"
+    # The fetch works and the build fails after it wrote the inject: no .built, no partial build
+    # (bash ignores `set -e` in a subshell on the left of `||`).
+    local repo="$TMP/devtools.git" sha bin="$COASYS_SPACES_WORK/pnpm/node_modules/.bin"
+    git init -q "$repo"
+    git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
+    sha="$(git -C "$repo" rev-parse HEAD)"
+    mkdir -p "$COASYS_SPACES_WORK/we" "$bin"
+    echo '{"name":"we","packageManager":"pnpm@1.0.0"}' >"$COASYS_SPACES_WORK/we/package.json"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n--version) echo 1.0.0 ;;\nbuild) mkdir -p packages/extension/dist && : >packages/extension/dist/page-inject.js && exit 1 ;;\nesac\n' >"$bin/pnpm"
+    chmod +x "$bin/pnpm"
+    out="$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$repo.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/coasys/ad4m-devtools.git \
+        AD4M_DEVTOOLS_REF="$sha" bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed when the build failed: $out"
+    grep -qF "did not build; the suite runs without a trace" <<<"$out" || fail "a failed build is not logged: $out"
+    [ ! -e "$marker" ] || fail "an inject is named after a failed build: $out"
+    [ ! -e "$COASYS_SPACES_WORK/ad4m-devtools" ] || fail "a failed build left its checkout: $(ls -A "$COASYS_SPACES_WORK/ad4m-devtools")"
+    rm -rf "$COASYS_SPACES_WORK/we" "$COASYS_SPACES_WORK/pnpm"
     # Built for this commit: no fetch, no build.
     mkdir -p "$COASYS_SPACES_WORK/ad4m-devtools/packages/extension/dist"
     : >"$COASYS_SPACES_WORK/ad4m-devtools/packages/extension/dist/page-inject.js"
@@ -322,7 +355,13 @@ test_rpc_report_and_perf() {
     [ "$(tail -1 <<<"$out")" = "rpc: no trace" ] || fail "no 'no trace' without recorded calls: $out"
     bash "$SCRIPT" perf >/dev/null 2>&1 || fail "perf failed without a trace"
     [ ! -e "$TMP/perf-calls" ] || fail "recorded without a trace: $(cat "$TMP/perf-calls")"
-    echo '[]' >"$art/rpc/dev-1.json"
+    # Recorded calls with no reporter to read them: deleted all the same.
+    mkdir -p "$art/rpc" && echo '[]' >"$art/rpc/dev-1.json"
+    mv "$work/ad4m-devtools/scripts" "$work/ad4m-devtools/scripts.off"
+    out="$(bash "$SCRIPT" rpc-report coasys-spaces 2>&1)" || fail "rpc-report failed with no reporter: $out"
+    [ ! -e "$art/rpc" ] || fail "the recorded calls stayed with no reporter"
+    mv "$work/ad4m-devtools/scripts.off" "$work/ad4m-devtools/scripts"
+    mkdir -p "$art/rpc" && echo '[]' >"$art/rpc/dev-1.json"
     cat >"$work/ad4m-devtools/scripts/rpc-report.mjs" <<'EOF'
 import { writeFileSync, mkdirSync } from 'node:fs';
 const a = process.argv.slice(2);
@@ -340,6 +379,8 @@ writeFileSync(`${out}/rpc-metrics.json`, JSON.stringify({ metrics: [...rec(`${la
 EOF
     out="$(bash "$SCRIPT" rpc-report coasys-spaces 2>&1)" || fail "rpc-report failed: $out"
     [ "$(tail -1 <<<"$out")" = "rpc: 345 calls, peak 106 in flight, p95 2213 ms" ] || fail "totals line: $out"
+    # Every request and answer in full: never uploaded with the artifacts.
+    [ ! -e "$art/rpc" ] || fail "the recorded calls stayed after the report: $(ls -A "$art/rpc")"
     [ "$(cat "$art/rpc-report/args.txt")" = "$art/rpc/dev-1.json --out $art/rpc-report --label coasys-spaces --sourcemaps $work/we/apps/we-web/dist" ] ||
         fail "report called as: $(cat "$art/rpc-report/args.txt")"
     [ "$(bash "$SCRIPT" rpc-summary)" = "rpc: 345 calls, peak 106 in flight, p95 2213 ms" ] || fail "rpc-summary"
@@ -455,7 +496,7 @@ test_llm_context_window() {
 
 for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_executor_checksum_mismatch test_executor_other_commit test_executor_size_mismatch \
-    test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_record_needs_a_passed_suite test_we_ref_must_be_a_name \
+    test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_record_needs_a_passed_suite test_rpc_report_stopped_leaves_no_calls test_we_ref_must_be_a_name \
     test_sdk_needs_the_checkout_at_ad4m_sha test_chromium_package test_test_records_llm_registration \
     test_test_needs_the_suite test_check_override_missing_package test_llm_check \
     test_llm_context_window test_devtools_step_never_fails_and_builds_once \
