@@ -242,10 +242,12 @@ jobs:
       # target/ without the workspace crates, and ~/.cargo. The key also holds
       # the rustc version, Cargo.lock and the manifests; after a lock change
       # the entry of the previous lock comes back and cargo rebuilds only
-      # what changed. build-apps.yml's executor-linux job uses the same key.
+      # what changed. build-apps.yml's executor-linux job uses the same key. Only a push to dev
+      # saves it, so staging and main restore dev's entry and keep one Linux entry in the cache.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-executor-${{ env.CI_IMAGE }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - run: pnpm install --no-frozen-lockfile
 

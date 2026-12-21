@@ -105,14 +105,17 @@ jobs:
 
       # The dependencies' target/ and ~/.cargo, without the workspace crates. The key is shared with
       # bootstrap-publish.yml's executor job, which builds the same way (same image, same
-      # CARGO_PROFILE_RELEASE_STRIP): a release and a seed run reuse each other's entry. After a
-      # Cargo.lock change the entry of the previous lock comes back and cargo rebuilds only what
-      # changed. The persistent self-hosted runner keeps its own build and skips it.
+      # CARGO_PROFILE_RELEASE_STRIP). Only a push to dev saves the entry (one of 7.3 GB): a cache is
+      # readable by its own branch and by the default branch, so a release on staging or main
+      # restores dev's entry (by prefix after a Cargo.lock change) and saves nothing of its own,
+      # which also keeps the save out of the release's critical path. The persistent self-hosted
+      # runner keeps its own build and skips it.
       - name: Cache Rust dependencies
         if: ${{ runner.environment != 'self-hosted' }}
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-executor-${{ env.CI_IMAGE }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
       - name: Verify Rust toolchain
