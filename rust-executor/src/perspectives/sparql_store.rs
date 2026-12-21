@@ -3456,7 +3456,7 @@ impl SparqlStore {
         if !rebuild_owed && pending.is_empty() && *old == rules {
             return Ok(0);
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let full = rebuild_owed || *old == TypeRules::default();
         // One line per rebuild, either path: which ran, its reach, how long, how it ended.
         let mut scope = format!("{} classes", rules.classes.len());
