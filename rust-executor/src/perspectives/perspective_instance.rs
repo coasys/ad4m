@@ -929,6 +929,10 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
         self.store.scope_member_count(class)
     }
 
+    fn edge_count(&self, parent: &str, predicate: Option<&str>, cap: usize) -> Option<usize> {
+        self.store.parent_edge_count(parent, predicate, cap)
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
         // The read guard is taken and released before the match: a scrutinee
         // temporary lives for the whole match, and the `None` arm takes the

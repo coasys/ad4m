@@ -1091,6 +1091,14 @@ pub trait ShapeResolver: Send + Sync {
         None
     }
 
+    /// How many link triples `parent` holds on `predicate` (all of them when
+    /// `None`), counted only up to `cap`: `cap` answers "at least `cap`",
+    /// since a plan bound needs no bigger number. `None` when the store
+    /// cannot say cheaply.
+    fn edge_count(&self, _parent: &str, _predicate: Option<&str>, _cap: usize) -> Option<usize> {
+        None
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 

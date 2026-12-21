@@ -24,11 +24,41 @@ const PARENT: &str = "m://parent";
 const ITEM: &str = "m://item/";
 
 /// A resolver that reports no type rule: the member side is the refused
-/// class's direct-triple test, which the plan probes.
+/// class's direct-triple test. It reports no edge count either, so the
+/// probe stands.
 struct Refused;
 impl ShapeResolver for Refused {
     fn has_type_rule(&self, _: &str) -> bool {
         false
+    }
+    fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+        Err(anyhow::anyhow!("no shape for {class}"))
+    }
+}
+
+/// A resolver that reports the class indexed (the default `has_type_rule`,
+/// so its member side is the `GRAPH` pattern) and the member count it
+/// holds: `0` picks the probe, `usize::MAX` the join.
+struct Counted(usize);
+impl ShapeResolver for Counted {
+    fn member_count(&self, _: &str) -> Option<usize> {
+        Some(self.0)
+    }
+    fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+        Err(anyhow::anyhow!("no shape for {class}"))
+    }
+}
+
+/// A refused class whose resolver also reports the parent's edge count: an
+/// edge count within the probe's bound keeps the join over the same
+/// direct-triple member side.
+struct RefusedEdges(usize);
+impl ShapeResolver for RefusedEdges {
+    fn has_type_rule(&self, _: &str) -> bool {
+        false
+    }
+    fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {
+        Some(self.0)
     }
     fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
         Err(anyhow::anyhow!("no shape for {class}"))
@@ -50,9 +80,10 @@ fn rows(store: &SparqlStore, sparql: &str) -> Vec<String> {
 }
 
 /// On a store where `m://parent` holds members 0..4, a non-member child, and
-/// a second parent holds member 5 — with two reifiers over member 2's flag
-/// link and member 3's scope link — the probe plan and the join plan select
-/// the same members (0,1,2,3), count the same, and page the same.
+/// `m://parent2` holds member 5 — member 2 is a child of both parents, two
+/// reifiers hold member 2's flag link and member 3's scope link — every
+/// plan a member side and a count can reach selects the same members (0..4),
+/// counts the same, and pages the same.
 #[test]
 fn the_probe_and_the_join_select_the_same_members() {
     let store = SparqlStore::new(None).unwrap();
@@ -86,13 +117,20 @@ fn the_probe_and_the_join_select_the_same_members() {
     links.push(signed(&me, PARENT, HOLDS, "m://item/9", T0 + 210));
     // Member 3's scope link has a second reifier.
     links.push(signed(&other, PARENT, HOLDS, &format!("{ITEM}3"), T0 + 211));
-    // Member 5 belongs to a second parent, not this one.
+    // Member 5 belongs to the second parent only, member 2 to both.
     links.push(signed(
         &me,
         "m://parent2",
         HOLDS,
         &format!("{ITEM}5"),
         T0 + 212,
+    ));
+    links.push(signed(
+        &me,
+        "m://parent2",
+        HOLDS,
+        &format!("{ITEM}2"),
+        T0 + 213,
     ));
     store.apply_diff(&[], &links, false).unwrap();
 
@@ -106,13 +144,12 @@ fn the_probe_and_the_join_select_the_same_members() {
 
     let probe = ids_query(&shape, &query, Some(&Refused)).unwrap();
     assert!(
-        probe.contains("FILTER EXISTS"),
-        "the refused class should plan a probe:\n{probe}"
+        probe.contains("FILTER EXISTS") && !probe.contains("GRAPH"),
+        "the refused class should plan a probe over its direct triples:\n{probe}"
     );
 
-    // The join plan: an indexed member of an uncounted class. Its `GRAPH`
-    // member pattern needs the type index, so give the store the class's
-    // rule — on the same links the probe ran over.
+    // The indexed plans read membership from the type index, so give the
+    // store the class's rule — on the same links the probe ran over.
     let resolver = StaticShapeResolver::new();
     resolver.register(POST, post_shape());
     store
@@ -121,30 +158,62 @@ fn the_probe_and_the_join_select_the_same_members() {
             ..TypeRules::default()
         })
         .unwrap();
+
+    // A class the scope index counts under the probe's limit probes with
+    // the `GRAPH` member pattern; counted past it, or not counted at all
+    // (`resolver` reports no count), it keeps the join.
+    let counted_probe = ids_query(&shape, &query, Some(&Counted(0))).unwrap();
+    assert!(
+        counted_probe.contains("FILTER EXISTS") && counted_probe.contains("GRAPH"),
+        "a class counted under the limit probes its index members:\n{counted_probe}"
+    );
     let join = ids_query(&shape, &query, Some(&resolver)).unwrap();
     assert!(
         !join.contains("FILTER EXISTS"),
         "an indexed class of unknown count keeps the join:\n{join}"
     );
+    let counted_join = ids_query(&shape, &query, Some(&Counted(usize::MAX))).unwrap();
+    assert!(
+        !counted_join.contains("FILTER EXISTS") && counted_join.contains("GRAPH"),
+        "a class counted past the limit joins its index members:\n{counted_join}"
+    );
+
+    // The refused member side keeps the join too, under a parent counted
+    // within the probe's edge bound — a fifth plan, the same answer.
+    let refused_join = ids_query(&shape, &query, Some(&RefusedEdges(0))).unwrap();
+    assert!(
+        !refused_join.contains("FILTER EXISTS") && !refused_join.contains("GRAPH"),
+        "a refused class under a bounded parent joins its direct triples:\n{refused_join}"
+    );
 
     let expected: Vec<String> = (0..4)
         .map(|i| format!("{{\"source\":\"{ITEM}{i}\"}}"))
         .collect();
-    assert_eq!(rows(&store, &probe), expected, "probe rows:\n{probe}");
-    assert_eq!(rows(&store, &join), expected, "join rows:\n{join}");
+    for (name, sparql) in [
+        ("probe", &probe),
+        ("counted probe", &counted_probe),
+        ("join", &join),
+        ("counted join", &counted_join),
+        ("refused join", &refused_join),
+    ] {
+        assert_eq!(rows(&store, sparql), expected, "{name} rows:\n{sparql}");
+    }
 
     // COUNT agrees over each plan's selection.
-    for (name, sparql) in [
-        ("probe", build_count_sparql(&shape, &query, Some(&Refused))),
-        ("join", build_count_sparql(&shape, &query, Some(&resolver))),
+    for (name, resolver) in [
+        ("probe", &Refused as &dyn ShapeResolver),
+        ("counted probe", &Counted(0)),
+        ("join", &resolver),
+        ("counted join", &Counted(usize::MAX)),
+        ("refused join", &RefusedEdges(0)),
     ] {
-        let sparql = sparql.unwrap();
-        let rows = rows(&store, &sparql);
-        assert_eq!(rows.len(), 1, "{name} count rows:\n{sparql}");
+        let sparql = build_count_sparql(&shape, &query, Some(resolver)).unwrap();
+        let count = rows(&store, &sparql);
+        assert_eq!(count.len(), 1, "{name} count rows:\n{sparql}");
         assert!(
-            rows[0].contains("\"4\""),
+            count[0].contains("\"4\""),
             "{name} count should be 4, got {}:\n{sparql}",
-            rows[0]
+            count[0]
         );
     }
 
@@ -158,20 +227,17 @@ fn the_probe_and_the_join_select_the_same_members() {
         keyset: None,
     };
     let mut pages = Vec::new();
-    for (name, plan) in [
-        (
-            "probe",
-            build_instance_sparql(&shape, &query, Some(&page), Some(&Refused)),
-        ),
-        (
-            "join",
-            build_instance_sparql(&shape, &query, Some(&page), Some(&resolver)),
-        ),
+    for (name, resolver) in [
+        ("probe", &Refused as &dyn ShapeResolver),
+        ("counted probe", &Counted(0)),
+        ("join", &resolver),
+        ("counted join", &Counted(usize::MAX)),
+        ("refused join", &RefusedEdges(0)),
     ] {
         let super::types::InstanceQueryPlan::TwoPhase {
             pagination_subquery,
             ..
-        } = plan
+        } = build_instance_sparql(&shape, &query, Some(&page), Some(resolver))
         else {
             panic!("{name}: a paged read plans two phases");
         };
@@ -183,8 +249,62 @@ fn the_probe_and_the_join_select_the_same_members() {
         );
         pages.push((name, page_rows));
     }
-    assert_eq!(
-        pages[0].1, pages[1].1,
-        "the plans page different members: {pages:?}"
-    );
+    for (name, page_rows) in &pages[1..] {
+        assert_eq!(
+            page_rows, &pages[0].1,
+            "{name} pages differently: {pages:?}"
+        );
+    }
+
+    // A parent that holds no child selects nothing on either plan.
+    let empty = ModelQueryInput {
+        parent: Some(Scope::Raw {
+            id: "m://empty".to_string(),
+            predicate: HOLDS.to_string(),
+        }),
+        ..Default::default()
+    };
+    for (name, resolver) in [
+        ("probe", &Refused as &dyn ShapeResolver),
+        ("counted probe", &Counted(0)),
+        ("join", &resolver),
+        ("counted join", &Counted(usize::MAX)),
+        ("refused join", &RefusedEdges(0)),
+    ] {
+        let sparql = ids_query(&shape, &empty, Some(resolver)).unwrap();
+        assert!(
+            rows(&store, &sparql).is_empty(),
+            "{name} under an empty parent:\n{sparql}"
+        );
+    }
+}
+
+/// The edge count the bound reads: a parent's link triples on the scope's
+/// predicate — a second reifier is still one edge — exact below the cap and
+/// capped at it.
+#[test]
+fn the_parent_edge_count_is_exact_below_the_cap() {
+    let store = SparqlStore::new(None).unwrap();
+    let (me, other) = (TestSigner::generate(), TestSigner::generate());
+    let mut links: Vec<_> = (0..5u64)
+        .map(|i| signed(&me, PARENT, HOLDS, &format!("{ITEM}{i}"), T0 + i))
+        .collect();
+    links.push(signed(&me, PARENT, "m://knows", "m://item/0", T0 + 9));
+    links.push(signed(&other, PARENT, HOLDS, &format!("{ITEM}2"), T0 + 10));
+    links.push(signed(
+        &me,
+        "m://parent2",
+        HOLDS,
+        &format!("{ITEM}0"),
+        T0 + 11,
+    ));
+    store.apply_diff(&[], &links, false).unwrap();
+
+    let count = |p: &str, r: Option<&str>, cap| store.parent_edge_count(p, r, cap);
+    assert_eq!(count(PARENT, Some(HOLDS), 10), Some(5));
+    assert_eq!(count(PARENT, Some(HOLDS), 3), Some(3), "capped");
+    assert_eq!(count(PARENT, None, 10), Some(6), "no predicate counts all");
+    assert_eq!(count(PARENT, Some("m://other"), 10), Some(0));
+    assert_eq!(count("m://empty", Some(HOLDS), 10), Some(0));
+    assert_eq!(count("m://parent2", Some(HOLDS), 10), Some(1));
 }

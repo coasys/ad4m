@@ -3229,6 +3229,35 @@ impl SparqlStore {
             .map(|n| n.max(0) as usize)
     }
 
+    /// The number of `parent`'s link triples on `predicate` (all its link
+    /// triples when `predicate` is `None`), capped at `cap`: the scan stops
+    /// at `cap`, so the count is exact below it and `cap` at or past it. The
+    /// parent-scope plan asks it for a bound, not a number — `None` when
+    /// the store fails the read.
+    pub(crate) fn parent_edge_count(
+        &self,
+        parent: &str,
+        predicate: Option<&str>,
+        cap: usize,
+    ) -> Option<usize> {
+        let mut count = 0;
+        for quad in self.store.quads_for_pattern(
+            Some(NamedNodeRef::new_unchecked(parent).into()),
+            predicate.map(NamedNodeRef::new_unchecked),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            if quad.is_err() {
+                return None;
+            }
+            count += 1;
+            if count >= cap {
+                break;
+            }
+        }
+        Some(count)
+    }
+
     /// The scope index's rule epoch: raised each time a rule is installed.
     pub(crate) fn scope_index_epoch(&self) -> Option<u64> {
         self.scope_index.epoch()

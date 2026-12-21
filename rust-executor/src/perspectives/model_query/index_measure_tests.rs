@@ -356,3 +356,96 @@ async fn parent_scope_plan_times() {
         expected.len()
     );
 }
+
+/// The case the member count cannot cover: a class the type index refuses,
+/// so its member side is the direct-triple test and `member_count` is
+/// `None`. The plan bounds it by the parent's edge count — and a parent it
+/// cannot count (`Refused` reports none) keeps the probe it had. Here that
+/// class has many members under a small parent, so the probe runs once per
+/// member where the join enumerates the parent's few edges: the regression
+/// the edge bound is for. The join form is forced with a count over the
+/// limit on the same refused member test.
+///
+/// Run with `cargo test --release --lib -- --ignored --nocapture
+/// refused_parent_scope_plan_times`.
+#[tokio::test]
+#[ignore]
+async fn refused_parent_scope_plan_times() {
+    const MEMBERS: usize = 20_000;
+    const EDGES: usize = 60;
+    let start = Instant::now();
+    let (store, _me) = seeded(MEMBERS);
+    eprintln!("SEED [{MEMBERS}]: {:?}", start.elapsed());
+
+    let signer = TestSigner::generate();
+    let edges: Vec<LinkExpression> = (0..EDGES)
+        .step_by(2)
+        .map(|i| {
+            link(
+                &signer,
+                "m://parent",
+                "m://holds",
+                &format!("m://item/{i:06}"),
+                1_800_000_000_000 + i as i64,
+            )
+        })
+        .collect();
+    store.apply_diff(&[], &edges, false).unwrap();
+
+    /// No type rule and no member count: the probe plan a refused and
+    /// uncounted class takes with no size check.
+    struct Refused;
+    impl ShapeResolver for Refused {
+        fn has_type_rule(&self, _: &str) -> bool {
+            false
+        }
+        fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+            Err(anyhow::anyhow!("no shape for {class}"))
+        }
+    }
+
+    /// No type rule, but a member count past the limit: the join over the
+    /// same direct-triple member test the probe form runs.
+    struct RefusedCounted(usize);
+    impl ShapeResolver for RefusedCounted {
+        fn has_type_rule(&self, _: &str) -> bool {
+            false
+        }
+        fn member_count(&self, _: &str) -> Option<usize> {
+            Some(self.0)
+        }
+        fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+            Err(anyhow::anyhow!("no shape for {class}"))
+        }
+    }
+
+    let post = shape_of(POST, "m://post");
+    let query: ModelQueryInput = serde_json::from_value(json!({
+        "parent": { "id": "m://parent", "predicate": "m://holds" }
+    }))
+    .unwrap();
+    let probed = ids_query(&post, &query, Some(&Refused)).unwrap();
+    let joined = ids_query(&post, &query, Some(&RefusedCounted(usize::MAX))).unwrap();
+    assert!(
+        probed.contains("FILTER EXISTS"),
+        "a refused and uncounted class probes:\n{probed}"
+    );
+    assert!(
+        !joined.contains("FILTER EXISTS"),
+        "the same member test counted past the limit joins:\n{joined}"
+    );
+
+    let expected = rows(&store, &joined);
+    assert_eq!(
+        rows(&store, &probed),
+        expected,
+        "probe and join disagree:\n{probed}"
+    );
+    let [probe_t, join_t] = time_in_turns(&store, 9, [&probed, &joined]);
+    eprintln!(
+        "PARENT SCOPE refused [{} Post members, {} edges, {} rows]: probe {probe_t:?}, join {join_t:?}",
+        MEMBERS / 2,
+        EDGES / 2,
+        expected.len()
+    );
+}
