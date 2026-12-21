@@ -21,7 +21,7 @@ read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}"
 refuse() { echo "ssh-command: refused '${SSH_ORIGINAL_COMMAND:-}': $1" >&2; exit 2; }
 
 ((${#words[@]} >= 2)) || refuse "expected deploy <service> <image>, rollback <service> or status <service>"
-[[ ${words[1]} =~ ^(identity-store|link-server)$ ]] || refuse "unknown service"
+[[ ${words[1]} =~ ^(identity-store|link-server|hosting-index)$ ]] || refuse "unknown service"
 case "${words[0]} ${#words[@]}" in
   'deploy 3') exec "$DEPLOY" "${words[1]}" "$ENVIRONMENT" "${words[2]}" ;;
   'rollback 2' | 'status 2') exec "$DEPLOY" "${words[0]}" "${words[1]}" "$ENVIRONMENT" ;;

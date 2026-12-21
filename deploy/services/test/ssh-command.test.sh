@@ -14,6 +14,7 @@ export COASYS_DEPLOY_SCRIPT=$STUB
 
 fails=0
 IMG=ghcr.io/coasys/identity-store@sha256:$(printf 'a%.0s' {1..64})
+INDEX_IMG=ghcr.io/coasys/hosting-index@sha256:$(printf 'b%.0s' {1..64})
 
 # passes <environment> <client command> <expected stub output>
 passes() {
@@ -40,6 +41,9 @@ passes production "deploy identity-store $IMG" "args: identity-store production 
 passes staging "deploy link-server $IMG" "args: link-server staging $IMG"
 passes production "rollback identity-store" "args: rollback identity-store production"
 passes staging "status link-server" "args: status link-server staging"
+passes staging "deploy hosting-index $INDEX_IMG" "args: hosting-index staging $INDEX_IMG"
+passes production "rollback hosting-index" "args: rollback hosting-index production"
+passes production "status hosting-index" "args: status hosting-index production"
 
 refused production ""
 refused production "deploy identity-store"
@@ -48,6 +52,10 @@ refused production "deploy keygen $IMG"
 refused production "keygen production $IMG"
 refused production "deploy identity-store staging $IMG"
 refused production "status other-service"
+refused production "status hosting-index2"
+refused production "deploy hosting-index"
+refused production "deploy hosting-index staging $INDEX_IMG"
+refused production "deploy hosting-index $INDEX_IMG extra"
 refused production "sh -c id"
 refused production "status identity-store;id"
 refused "" "status identity-store"
