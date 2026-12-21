@@ -332,6 +332,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         );
     }
 
+    // One executor per data folder, before anything in it is opened or written — the seed
+    // refresh below writes — and before the log rotation: a refused start must not rename
+    // the running executor's log. It reports to stdout.
+    if let Err(e) = exit::hold_data_folder(&config.data_folder()) {
+        crate::logging::init_cli_logging(config.log_config.as_ref());
+        return refused_start(e);
+    }
+
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
     // this folder's active seed rather than a second compiled-in default.
     // An upgraded executor replaces an older built-in seed of the same universe in the folder.
@@ -426,14 +434,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             std::process::exit(reason.code());
         }
     });
-
-    // One executor per data folder, before anything in it is opened, and before the log
-    // rotation: a refused start must not rename the running executor's log. It reports to
-    // stdout.
-    if let Err(e) = exit::hold_data_folder(&config.data_folder()) {
-        crate::logging::init_cli_logging(config.log_config.as_ref());
-        return refused_start(e);
-    }
 
     // Logging: to rotated files in `log_dir` when set, else to stdout. Respects RUST_LOG.
     match config.log_dir.as_deref() {
@@ -1260,5 +1260,49 @@ mod start_tests {
             .expect("the handle does not panic")
             .unwrap_err();
         assert_eq!(reason.to_string(), "Could not load the grants: no database");
+    }
+
+    /// A second start on a held folder is refused (79) before the seed refresh
+    /// writes: seed and origin record keep their bytes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_busy_data_folder_is_refused_before_the_seed_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stale seed whose record proves it built-in: a start that got the
+        // lock would refresh it.
+        let mut stale: serde_json::Value = serde_json::from_str(
+            crate::runtime_service::embedded_seed(crate::runtime_service::selected_universe()),
+        )
+        .unwrap();
+        stale["holochainRelay"] = "https://old-relay.example".into();
+        let stale = stale.to_string();
+        std::fs::write(dir.path().join("mainnet_seed.seed"), &stale).unwrap();
+        crate::init::write_seed_origin(
+            dir.path(),
+            crate::init::SeedOrigin::BuiltIn,
+            &crate::runtime_service::seed_hash(&stale).unwrap(),
+        )
+        .unwrap();
+        let origin = std::fs::read_to_string(dir.path().join("mainnet_seed.origin")).unwrap();
+
+        let _held = crate::exit::DataFolderLock::take(dir.path()).unwrap();
+        let mut config = crate::Ad4mConfig::unprepared();
+        config.app_data_path = Some(dir.path().to_string_lossy().into_owned());
+        let handle = super::run(config).await;
+        let error = handle
+            .join()
+            .expect("the refused start's thread does not panic")
+            .unwrap_err();
+        assert_eq!(
+            super::exit::exit_code_of(&error),
+            super::exit::ExitReason::DataFolderBusy.code()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mainnet_seed.seed")).unwrap(),
+            stale
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mainnet_seed.origin")).unwrap(),
+            origin
+        );
     }
 }
