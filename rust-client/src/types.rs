@@ -160,6 +160,12 @@ pub struct UniverseDescriptor {
     pub link_server: String,
     pub bootstrap_store_gateway: String,
     pub unyt_trusted_signers: Vec<String>,
+    #[serde(default)]
+    pub unyt_bootstrap_url: Option<String>,
+    #[serde(default)]
+    pub unyt_relay_url: Option<String>,
+    #[serde(default)]
+    pub unyt_auth_url: Option<String>,
 }
 
 /// An identity store the universe descriptor reports: the store's base URL and the keys its
