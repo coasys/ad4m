@@ -2469,7 +2469,10 @@ jobs:
     #    build that fails its check, keep a failed commit out, recover from a
     #    failed step after the stop, ignore a tag named like the branch, start
     #    nothing when a restore fails, clean up after a deploy or rollback
-    #    killed half-way, and refuse a rollback by hand over any of these.
+    #    killed half-way, refuse a rollback by hand over any of these, and
+    #    deploy a release's downloaded executor (`deploy-release <tag>`): a good
+    #    one, a checksum mismatch, another universe's binary, the same tag twice, a
+    #    failed gate.
     #    This is worth running in CI because update.sh only ever runs on the
     #    staging host, started by its timer: without the test, its failure
     #    and rollback paths would only be exercised by a real failed deploy,

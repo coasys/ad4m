@@ -393,7 +393,8 @@ limits (10 MB, 50 MB for audio transcriptions); at a smaller limit the
 proxy refuses larger bodies itself with a 413 that carries no CORS headers,
 which a browser reports only as `Failed to fetch`. If the executor is not meant
 to be indexed, send `X-Robots-Tag: noindex`. An example vhost for nginx is
-`deploy/staging/nginx.conf.example`.
+`deploy/staging/nginx.conf.example`; one for Caddy is
+`deploy/staging/Caddyfile.example`.
 
 ## Moving an executor off the launcher
 

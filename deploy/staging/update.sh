@@ -50,17 +50,40 @@
 #   AD4M_STAGING_GATE_SECONDS   time the new build has to become healthy [180]
 #   AD4M_STAGING_RETRY=1        build the last failed SHA again
 #   AD4M_STAGING_KEEP_DATA=1    rollback: go back without a snapshot, on the current data
+#   AD4M_STAGING_REMOTE        git remote that names release tags [https://github.com/coasys/ad4m.git]
+#   AD4M_STAGING_RELEASE_BASE   where release assets are downloaded from [https://github.com/coasys/ad4m/releases/download]
 #
-# Usage: update.sh [deploy]   deploy the staging branch if it moved (the timer runs this)
-#        update.sh rollback   go back to the previous build and its data snapshot
+# Usage: update.sh [deploy]        build the staging branch from source and deploy it if it moved (the timer runs this)
+#        update.sh deploy-release <tag>  deploy the executor of the staging prerelease <tag> (v<version>-staging.<n>)
+#                                 without a build (release source, below)
+#        update.sh rollback        go back to the previous build and its data snapshot
+#
+# Release source: the same swap, gate and rollback as a source build, but the
+# build is the release's `ad4m-cli-executor-linux-<version>-x64`, a plain binary.
+# The commit is the one the tag names (git ls-remote; the API's target_commitish
+# can be a branch name). The binary must match its .sha256 and carry the
+# default-universe marker of $AD4M_STAGING_UNIVERSE and no other. The seeds'
+# store keys are not checked here: the release job that built the binary ran
+# `universe-seed.cjs check` on it before it uploaded it. A tag that is already
+# deployed and answers /health is a no-op. A download or checksum failure is
+# recorded in last_result but not in last_failed_sha: no build ran, so the same
+# tag may be tried again. ssh-command.sh runs this for the Staging workflow.
 set -euo pipefail
 umask 022
 
 COMMAND=${1:-deploy}
+TAG=
 case $COMMAND in
   deploy | rollback) ;;
-  *) echo "usage: update.sh [deploy|rollback]" >&2; exit 2 ;;
+  deploy-release)
+    TAG=${2:-}
+    # Only a staging prerelease tag: the tag becomes part of a URL and a file name.
+    [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-staging\.[0-9]+$ ]] || { echo "update: deploy-release needs a tag like v0.13.1-staging.32, not '$TAG'" >&2; exit 2; }
+    (($# == 2)) || { echo "usage: update.sh deploy-release <tag>" >&2; exit 2; }
+    ;;
+  *) echo "usage: update.sh [deploy|deploy-release <tag>|rollback]" >&2; exit 2 ;;
 esac
+[[ $COMMAND == deploy-release || $# -le 1 ]] || { echo "usage: update.sh [deploy|deploy-release <tag>|rollback]" >&2; exit 2; }
 
 REPO=${AD4M_STAGING_REPO:-$HOME/nico/ad4m}
 SRC=${AD4M_STAGING_SRC:-$HOME/ad4m-staging-src}
@@ -76,6 +99,8 @@ BUILD_TIMEOUT=${AD4M_STAGING_BUILD_TIMEOUT:-3h}
 GATE_SECONDS=${AD4M_STAGING_GATE_SECONDS:-180}
 RETRY=${AD4M_STAGING_RETRY:-0}
 KEEP_DATA=${AD4M_STAGING_KEEP_DATA:-0}
+REMOTE=${AD4M_STAGING_REMOTE:-https://github.com/coasys/ad4m.git}
+RELEASE_BASE=${AD4M_STAGING_RELEASE_BASE:-https://github.com/coasys/ad4m/releases/download}
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STATUS=$STATE/status.json
@@ -331,7 +356,7 @@ if [[ $COMMAND == rollback ]]; then
   ((rc == 0)) || fail "rolled_back by hand: $current; $previous failed the gate too (agent: ${agent_state:-no answer})"
   rm -f "$STATE/previous"
   set_status deployed_sha "$previous" subject "$(git -C "$SRC" log -1 --format=%s "$previous" 2>/dev/null || true)" \
-    deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" previous_sha null in_flight null \
+    deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" previous_sha null in_flight null release_tag null \
     last_result "rolled_back by hand: $current; $previous runs again"
   log "$previous runs again"
   exit 0
@@ -397,80 +422,157 @@ if [[ -n $live && $(field in_flight) == deploy ]]; then
   set_status in_flight null last_result "error: the deploy of ${interrupted:-a build} was interrupted while $deployed was stopped; $deployed runs again" || true
 fi
 
-# --- Fetch
-fetch() { git -C "$1" fetch --no-tags --quiet origin "+refs/heads/$BRANCH:$REF"; }
-if [[ ! -e $SRC/.git ]]; then
-  fetch "$REPO" || fail "error: git fetch of $BRANCH failed"
-  git -C "$REPO" worktree add --quiet --detach "$SRC" "$(git -C "$REPO" rev-parse --verify "$REF^{commit}")"
-fi
-fetch "$SRC" || fail "error: git fetch of $BRANCH failed"
-sha=$(git -C "$SRC" rev-parse --verify "$REF^{commit}")
-subject=$(git -C "$SRC" log -1 --format=%s "$sha")
-
-if [[ $sha == "$(field deployed_sha)" ]]; then
-  log "$BRANCH is $sha, already deployed"
-  set_status staging_sha "$sha"
-  # Retry only a link-server deploy this script started and did not finish.
-  # A historical mismatch is not a reason to move the link server on a quiet check.
-  # With no instance set, any marker left from an older setup is cleared unsynced.
-  if [[ -z ${AD4M_LINK_SERVER_INSTANCE:-} ]]; then
-    set_status link_server_pending null
-  elif [[ $(field link_server_pending) == "$sha" ]]; then
-    sync_link_server "$sha" || exit 1
-    set_status link_server_pending null
-  fi
-  exit 0
-fi
-if [[ $sha == "$(field last_failed_sha)" && $RETRY != 1 ]]; then
-  log "$BRANCH is $sha, which failed before; AD4M_STAGING_RETRY=1 builds it again"
-  set_status staging_sha "$sha"
-  exit 0
-fi
-
-# The unit needs `run --config`, AD4M_*_FILE secrets and the unlock at
-# startup, all added by coasys/ad4m#1215 PR1. An older staging cannot run it.
-if ! git -C "$SRC" grep -q AD4M_UNLOCK_PASSPHRASE_FILE "$sha" -- cli/src; then
-  log "$BRANCH ($sha) predates #1215 PR1; nothing deployed"
-  set_status staging_sha "$sha" last_result "waiting: origin/$BRANCH lacks #1215 PR1 (--config)"
-  exit 0
-fi
-
-# --- Build
+# --- Source: sets $sha and $subject and leaves the build in releases/$sha.
+# Both sources end in the same swap below. They exit when there is nothing to do.
 case $UNIVERSE in
   development | staging | production) ;;
   *) fail "error: AD4M_STAGING_UNIVERSE must be development, staging or production, not $UNIVERSE" ;;
 esac
-log "building $sha: $subject"
-set_status staging_sha "$sha" last_result "building $sha"
-build_log=$STATE/logs/build-$sha.log
-# The same steps as the CircleCI build job, in the source worktree ($1) at $2.
-# The executor runs no models in-process: its AI goes to the model servers that
-# the config's ai_endpoints name. UNIVERSE is the seed universe (staging when unset).
-# shellcheck disable=SC2016 # expanded by the inner bash
-if ! UNIVERSE="$UNIVERSE" timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
-  cd "$1"
-  git checkout --quiet --force --detach "$2"
-  [[ $(git rev-parse HEAD) == "$2" ]]
-  export CARGO_TARGET_DIR=$1/target
-  pnpm install --no-frozen-lockfile
-  pnpm build-dapp
-  (cd core && pnpm install --no-frozen-lockfile)
-  # The checkout persists between deploys: make the snapshot from source, never from a stamp.
-  FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
-  # The committed seed is a development seed: seal it as UNIVERSE, or the executor refuses
-  # the data folder of another universe. The forced checkout above restores both seed files on the next build.
-  node scripts/universe-seed.cjs "$UNIVERSE"
-  (cd cli && cargo build --release)
-  node scripts/universe-seed.cjs check target/release/ad4m-executor "$UNIVERSE"
-' build "$SRC" "$sha" >"$build_log" 2>&1; then
-  set_status last_failed_sha "$sha"
-  fail "build failed for $sha (logs/build-$sha.log in the state directory)"
-fi
-# Keep the logs of the last five builds.
-find "$STATE/logs" -name 'build-*.log' -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -f
 
-mkdir -p "$STATE/releases/$sha"
-install -m 0755 "$SRC/target/release/ad4m-executor" "$SRC/target/release/ad4m" "$STATE/releases/$sha/"
+# The timer's source: fetch the branch head, build it in the source worktree.
+build_from_source() {
+  fetch() { git -C "$1" fetch --no-tags --quiet origin "+refs/heads/$BRANCH:$REF"; }
+  if [[ ! -e $SRC/.git ]]; then
+    fetch "$REPO" || fail "error: git fetch of $BRANCH failed"
+    git -C "$REPO" worktree add --quiet --detach "$SRC" "$(git -C "$REPO" rev-parse --verify "$REF^{commit}")"
+  fi
+  fetch "$SRC" || fail "error: git fetch of $BRANCH failed"
+  sha=$(git -C "$SRC" rev-parse --verify "$REF^{commit}")
+  subject=$(git -C "$SRC" log -1 --format=%s "$sha")
+
+  if [[ $sha == "$(field deployed_sha)" ]]; then
+    log "$BRANCH is $sha, already deployed"
+    set_status staging_sha "$sha"
+    # Retry only a link-server deploy this script started and did not finish.
+    # A historical mismatch is not a reason to move the link server on a quiet check.
+    # With no instance set, any marker left from an older setup is cleared unsynced.
+    if [[ -z ${AD4M_LINK_SERVER_INSTANCE:-} ]]; then
+      set_status link_server_pending null
+    elif [[ $(field link_server_pending) == "$sha" ]]; then
+      sync_link_server "$sha" || exit 1
+      set_status link_server_pending null
+    fi
+    exit 0
+  fi
+  if [[ $sha == "$(field last_failed_sha)" && $RETRY != 1 ]]; then
+    log "$BRANCH is $sha, which failed before; AD4M_STAGING_RETRY=1 builds it again"
+    set_status staging_sha "$sha"
+    exit 0
+  fi
+
+  # The unit needs `run --config`, AD4M_*_FILE secrets and the unlock at
+  # startup, all added by coasys/ad4m#1215 PR1. An older staging cannot run it.
+  if ! git -C "$SRC" grep -q AD4M_UNLOCK_PASSPHRASE_FILE "$sha" -- cli/src; then
+    log "$BRANCH ($sha) predates #1215 PR1; nothing deployed"
+    set_status staging_sha "$sha" last_result "waiting: origin/$BRANCH lacks #1215 PR1 (--config)"
+    exit 0
+  fi
+
+  log "building $sha: $subject"
+  set_status staging_sha "$sha" last_result "building $sha"
+  build_log=$STATE/logs/build-$sha.log
+  # The same steps as the CircleCI build job, in the source worktree ($1) at $2.
+  # The executor runs no models in-process: its AI goes to the model servers that
+  # the config's ai_endpoints name. UNIVERSE is the seed universe (staging when unset).
+  # shellcheck disable=SC2016 # expanded by the inner bash
+  if ! UNIVERSE="$UNIVERSE" timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
+    cd "$1"
+    git checkout --quiet --force --detach "$2"
+    [[ $(git rev-parse HEAD) == "$2" ]]
+    export CARGO_TARGET_DIR=$1/target
+    pnpm install --no-frozen-lockfile
+    pnpm build-dapp
+    (cd core && pnpm install --no-frozen-lockfile)
+    # The checkout persists between deploys: make the snapshot from source, never from a stamp.
+    FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
+    # The committed seed is a development seed: seal it as UNIVERSE, or the executor refuses
+    # the data folder of another universe. The forced checkout above restores both seed files on the next build.
+    node scripts/universe-seed.cjs "$UNIVERSE"
+    (cd cli && cargo build --release)
+    node scripts/universe-seed.cjs check target/release/ad4m-executor "$UNIVERSE"
+  ' build "$SRC" "$sha" >"$build_log" 2>&1; then
+    set_status last_failed_sha "$sha"
+    fail "build failed for $sha (logs/build-$sha.log in the state directory)"
+  fi
+  # Keep the logs of the last five builds.
+  find "$STATE/logs" -name 'build-*.log' -printf '%T@ %p\n' | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -f
+
+  mkdir -p "$STATE/releases/$sha"
+  install -m 0755 "$SRC/target/release/ad4m-executor" "$SRC/target/release/ad4m" "$STATE/releases/$sha/"
+}
+
+# The release's source: the executor binary that the staging release job
+# built and sealed. The release has no CLI client asset; nothing on the host
+# runs one.
+fetch_release() {
+  local line peeled='' plain='' ref version asset dl want name have markers
+  version=${TAG#v}
+  asset=ad4m-cli-executor-linux-$version-x64
+  line=$(git ls-remote --tags "$REMOTE" "refs/tags/$TAG" "refs/tags/$TAG^{}") ||
+    fail "error: could not read the tags of the release remote"
+  while read -r sha ref; do
+    case $ref in
+      "refs/tags/$TAG^{}") peeled=$sha ;;
+      "refs/tags/$TAG") plain=$sha ;;
+    esac
+  done <<<"$line"
+  sha=${peeled:-$plain}
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "error: the release remote has no tag $TAG"
+  subject="release $TAG"
+
+  if [[ $sha == "$(field deployed_sha)" ]]; then
+    if curl -fsS --max-time 5 "$URL/health" >/dev/null 2>&1; then
+      log "$TAG is $sha, already deployed and healthy"
+      set_status staging_sha "$sha"
+      exit 0
+    fi
+    fail "error: $TAG ($sha) is deployed, but $URL/health does not answer; update.sh rollback or an operator comes next"
+  fi
+  if [[ $sha == "$(field last_failed_sha)" && $RETRY != 1 ]]; then
+    log "$TAG is $sha, which failed before; AD4M_STAGING_RETRY=1 deploys it again"
+    set_status staging_sha "$sha"
+    exit 1
+  fi
+
+  log "downloading $TAG ($sha)"
+  set_status staging_sha "$sha" last_result "downloading $TAG"
+  # In the state directory, not /tmp: the binary is about 300 MB.
+  dl=$STATE/download
+  rm -rf "${dl:?}"
+  mkdir -p "$dl"
+  for name in "$asset" "$asset.sha256"; do
+    curl -fsSL --proto-redir =https --connect-timeout 20 --max-time 900 -o "$dl/$name" "$RELEASE_BASE/$TAG/$name" ||
+      { rm -rf "${dl:?}"; fail "error: download of $name from the release $TAG failed"; }
+  done
+  # `<hash>  <asset>`, as scripts/release-checksum.sh writes it.
+  read -r want name <"$dl/$asset.sha256" || true
+  have=$(sha256sum "$dl/$asset" | cut -d' ' -f1)
+  if [[ ! $want =~ ^[0-9a-f]{64}$ || $name != "$asset" || $want != "$have" ]]; then
+    rm -rf "${dl:?}"
+    fail "error: the checksum of $asset does not match its .sha256; nothing deployed"
+  fi
+  # The seed's universe: the compiled-in default marker. universe-seed.cjs check
+  # looks for the same marker, and for the seed keys, which the release job has
+  # already checked on this binary.
+  markers=$(LC_ALL=C grep -aoE 'ad4m-default-universe:[a-z]+' "$dl/$asset" | sort -u || true)
+  if [[ $markers != "ad4m-default-universe:$UNIVERSE" ]]; then
+    rm -rf "${dl:?}"
+    fail "error: $asset is not a $UNIVERSE build (its default universe: ${markers:-none}); nothing deployed"
+  fi
+  mkdir -p "$STATE/releases/$sha"
+  if ! { install -m 0755 "$dl/$asset" "$STATE/releases/$sha/ad4m-executor.new" &&
+    mv -T "$STATE/releases/$sha/ad4m-executor.new" "$STATE/releases/$sha/ad4m-executor"; }; then
+    rm -rf "${dl:?}"
+    fail "error: could not install $asset"
+  fi
+  rm -rf "${dl:?}"
+}
+
+if [[ $COMMAND == deploy-release ]]; then
+  fetch_release
+else
+  build_from_source
+fi
 
 # --- Swap: stop, snapshot, point current at the new build
 deployed=$(field deployed_sha)
@@ -535,7 +637,7 @@ if start_and_gate; then
   link_pending=(link_server_pending null)
   [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]] && link_pending=(link_server_pending "$sha")
   set_status deployed_sha "$sha" subject "$subject" deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    previous_sha "${deployed:-null}" in_flight null last_result "deployed$note" \
+    previous_sha "${deployed:-null}" in_flight null last_result "deployed$note" release_tag "${TAG:-null}" \
     "${link_pending[@]}" "${agent_record[@]}"
   # Keep what a rollback by hand to $deployed needs: its build and its data.
   prune_snapshots "${deployed:-none}"

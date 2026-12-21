@@ -12,6 +12,13 @@ script, its status values and the ways to recover from a failed deploy.
 The dev executor on this machine reuses this script through environment
 variables ([`deploy/dev/README.md`](../dev/README.md)).
 
+A second host, the staging VPS, does not build. GitHub deploys the released
+executor binary to it after every push to `staging`; see
+[Deploy from a release](#deploy-from-a-release-the-ovh-staging-host). That host
+has no update timer and no source checkout of the executor, and runs as
+`coasys-deploy`, not `marvin`. The rest of this file describes the marvin
+host, except where a section says otherwise.
+
 Every step is one command with the output to expect. Run them as `marvin`,
 from a checkout of this repository. **Never print a secret.** Secrets are
 generated straight into their files; the executor and `agent.mjs` read them
@@ -78,6 +85,11 @@ and refuses the staging data folder. The executor runs no models in-process. Its
 that run as their own services on the host (Ollama for chat and embeddings, an
 OpenAI-shaped transcription server such as speaches); the `ai_endpoints`,
 `ai_models` and `ai_defaults` keys of `executor-config.json` point at them.
+
+`update.sh deploy-release <tag>` runs the same steps from the stop on, but
+with no build: it takes the commit the release tag names, downloads the
+release's executor, checks it and installs it as `releases/<sha>/ad4m-executor`
+("Deploy from a release", below).
 
 Anyone who can merge to `staging` can run code on this box as `marvin`.
 `staging` is protected (one approving review) for that reason. As of this
@@ -241,6 +253,218 @@ service user without root.
     unlocks the agent from the passphrase file.
 
 14. **Check** with the health commands below.
+
+## Deploy from a release (the OVH staging host)
+
+This host is a VPS (4 vCPU, 8 GB RAM, Ubuntu LTS, public IPv4, no NAT). It is too
+small to build the executor. A push to `staging` makes a prerelease
+(`.github/workflows/publish_staging.yml`); its `deploy-executor` job then runs
+`deploy executor v<version>-staging.<n>` over SSH on this host. The key can run only
+[`ssh-command.sh`](../services/ssh-command.sh) (one forced command for the
+whole environment, [`deploy/services/README.md`](../services/README.md)),
+which runs `update.sh deploy-release <tag>` from this host's checkout.
+
+```text
+push to staging -> prerelease v<version>-staging.<n> -> build uploads
+  ad4m-cli-executor-linux-<version>-x64 (+ .sha256)
+  -> deploy-executor: ssh deploy executor <tag>
+  -> host: tag -> commit (git ls-remote) -- already deployed and healthy? -- yes --> exit 0
+  -> download both files, check the checksum and the universe marker
+  -> stop -- snapshot -- swap -- init -- start -- gate -- status.json   (as above)
+  -> job: https://staging.ad4m.dev/status.json names the commit
+```
+
+What the host checks before it swaps:
+
+- The tag is `v<major>.<minor>.<patch>-staging.<n>`, nothing else.
+- The commit is the one the tag names on `https://github.com/coasys/ad4m`,
+  read with `git ls-remote` (the release API's `target_commitish` can be a
+  branch name). The repository is public; no token is used.
+- The binary matches its `.sha256` file. The file comes from the same release, so
+  this catches a damaged or cut-off download, not a replaced release.
+- The binary holds the default-universe marker of `AD4M_STAGING_UNIVERSE`
+  (`staging`) and no other. The seed keys are not checked here:
+  `universe-seed.cjs check` needs the `seeds/` of the build, and this host's
+  checkout may be older than the release. The release job runs that check on the
+  same binary before it uploads it (`build-apps.yml`, "Check the headless
+  executor").
+
+A download or checksum failure is written to `last_result` and leaves everything
+as it was; the same tag may be tried again. A binary that fails the gate is rolled
+back like a source build and goes into `last_failed_sha`; the same tag is then
+refused until `AD4M_STAGING_RETRY=1` is set. `status.json` has the field
+`release_tag` (the tag deployed; `null` after a source build or a rollback by hand).
+The release has no `ad4m` CLI client file for this host: nothing here runs one.
+
+### Host setup
+
+Once. Steps marked (root) need `sudo`; the others run as `coasys-deploy` in a
+login session of that user (`sudo machinectl shell coasys-deploy@`), so that
+`systemctl --user` works. The secrets steps are the ones of "First-time setup".
+
+1. **DNS.** `staging.ad4m.dev` is an A record, DNS only, to the VPS's public IPv4:
+
+   ```bash
+   dig +short staging.ad4m.dev
+   ```
+
+   Expected: the VPS's public IPv4.
+
+2. **Packages (root).** `jq`, `git`, `curl`, Node.js 22 or later (for `agent.mjs`)
+   and Caddy from [Caddy's apt repository](https://caddyserver.com/docs/install#debian-ubuntu-raspbian):
+
+   ```bash
+   sudo apt-get install -y jq git curl nodejs caddy && node --version && caddy version
+   ```
+
+   Expected: a Node version from 22 on, and a Caddy version (2.6 or later; guess: the
+   `request_body` block of the example needs it).
+
+3. **The service user, with linger (root):**
+
+   ```bash
+   sudo adduser --disabled-password --gecos '' coasys-deploy && sudo loginctl enable-linger coasys-deploy && loginctl show-user coasys-deploy -p Linger
+   ```
+
+   Expected: `Linger=yes`.
+
+4. **The checkout of the scripts.** The deploy key runs the scripts of this clone;
+   GitHub never pushes code to the host. Update it by hand when `update.sh`,
+   `agent.mjs` or `ssh-command.sh` changes:
+
+   ```bash
+   git clone --branch staging https://github.com/coasys/ad4m ~/ad4m-scripts && ls ~/ad4m-scripts/deploy/staging/update.sh
+   ```
+
+   Expected: the path of `update.sh`. (Later: `git -C ~/ad4m-scripts pull --ff-only`.)
+   The scripts run from here; "First-time setup" step 5 (copy to `bin/`) is not used.
+
+5. **Config and secrets directories, the admin credential, the unlock passphrase**:
+   "First-time setup" steps 4, 7 and 8, unchanged.
+
+6. **Executor config.** The SFU address is the VPS's public IPv4 (there is no NAT;
+   "SFU", step 1, shows how to check):
+
+   ```bash
+   sed -e "s|/home/marvin|$HOME|" -e "s|MARVIN_LAN_IP|<public IPv4>|" ~/ad4m-scripts/deploy/staging/executor-config.json > ~/.config/ad4m-staging/executor-config.json && jq '{app_data_path, sfu_bind_addr, sfu_udp_port}' ~/.config/ad4m-staging/executor-config.json
+   ```
+
+   Expected: `app_data_path` is `/home/coasys-deploy/.ad4m-staging`, `sfu_bind_addr` the
+   public IPv4, `sfu_udp_port` 40000.
+
+7. **The updater's settings.** The forced command runs with sshd's default `PATH`
+   (`/usr/bin:/bin`). The `nodejs` package of step 2 installs `/usr/bin/node`, so the
+   gate finds it. `update.sh` runs with the defaults at the top of the script, which
+   match the paths of this section. Run `command -v node`.
+
+   Expected: `/usr/bin/node`.
+
+8. **The executor unit, no timer.** Only `ad4m-staging.service` is installed. It uses
+   `%h`, so it runs as any user. The timer and `ad4m-staging-update.service` are for
+   hosts that build from source; do not install them here:
+
+   ```bash
+   install -m 0644 -t ~/.config/systemd/user ~/ad4m-scripts/deploy/staging/ad4m-staging.service && systemctl --user daemon-reload && systemctl --user enable ad4m-staging.service
+   ```
+
+   Expected: one `Created symlink …` line. The unit does not start before the
+   first deploy (`ConditionPathExists`).
+
+9. **Caddy (root).** The public status file's directory belongs to the service user,
+   who writes `status.json` there:
+
+   ```bash
+   sudo install -d -o coasys-deploy -g coasys-deploy /var/www/ad4m-staging && sudo install -m 0644 ~coasys-deploy/ad4m-scripts/deploy/staging/Caddyfile.example /etc/caddy/Caddyfile && sudo systemctl reload caddy && sleep 20 && curl -sS -o /dev/null -w '%{http_code}\n' https://staging.ad4m.dev/status.json
+   ```
+
+   Expected: `404` until the first deploy (no `status.json` yet), then `200`. Caddy
+   gets its certificate on its own; the DNS record must already point here. Check
+   `curl -sS -o /dev/null -w '%{http_code}\n' https://staging.ad4m.dev/internal/x`: `404`.
+
+10. **Firewall (root).** SSH, HTTP and HTTPS for Caddy, and UDP 40000 for the SFU:
+
+    ```bash
+    sudo ufw allow 22/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 40000/udp comment 'ad4m staging SFU' && sudo ufw status | grep -c ALLOW
+    ```
+
+    Expected: `Rule added` lines and a count of at least 4. Do not open 12400 to
+    12403: Caddy is the only way in. If `ufw` is off, `sudo ufw enable` comes
+    after the rules.
+
+11. **The deploy key.** Create it and add it to `authorized_keys` as
+    [`deploy/services/README.md`](../services/README.md) steps 5 and 6 say, with the
+    environment `staging`:
+
+    ```text
+    restrict,command="/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh staging" ssh-ed25519 AAAA… deploy-staging
+    ```
+
+    Check from the machine that holds the key:
+
+    ```bash
+    ssh -i deploy-staging coasys-deploy@<host> status executor
+    ```
+
+    Expected: `ssh-command: no status.json yet` before the first deploy, then the JSON
+    of `status.json`. `ssh -i deploy-staging coasys-deploy@<host> id` prints
+    `ssh-command: refused 'id': …`.
+
+12. **The GitHub environment `staging`**: the secret `DEPLOY_SSH_KEY` (the private
+    key), the variables `DEPLOY_SSH_TARGET` (`coasys-deploy@<host>`) and
+    `DEPLOY_SSH_KNOWN_HOSTS` (`ssh-keyscan <host>` output, checked against the host's
+    key by another route), as in `deploy/services/README.md` step 7. These are the
+    same names the `Services` workflow reads, so the environment can name one host:
+    this one must also be the staging services host, or the services need another
+    arrangement. The optional repository variable `STAGING_EXECUTOR_URL` is the public
+    URL (default `https://staging.ad4m.dev`).
+
+13. **First deploy.** Push to `staging`, or run what the job runs, on the host or
+    through the key. The tag is the one of the latest staging prerelease:
+
+    ```bash
+    ssh -i deploy-staging coasys-deploy@<host> deploy executor v0.13.1-staging.32
+    ```
+
+    Expected: log lines ending in `update: deployed <sha> (no agent yet)`, exit
+    status 0. Then `ssh -i deploy-staging coasys-deploy@<host> status executor`
+    shows `last_result` `deployed (no agent yet)`, `deployed_sha` the release's
+    commit and `release_tag` its tag.
+
+14. **Create the agent** (first deploy only): "First-time setup" step 13, with
+    `node ~/ad4m-scripts/deploy/staging/agent.mjs generate`. Then the
+    [health check](#health-check) below.
+
+### The GitHub side
+
+- `deploy-executor` runs after `build` of the same run, in the environment `staging`
+  (branch `staging` only). A failed `build` (any app) means no executor deploy.
+- It skips when `staging` has moved past the run's commit: a newer run deploys.
+  Runs of this job queue in the group `deploy-executor-staging` and a running
+  deploy is never cancelled.
+- Its last step reads `https://staging.ad4m.dev/status.json` for up to a minute and
+  fails unless `deployed_sha` is the release's commit.
+- The job has `continue-on-error`. A failed deploy shows as a red job and an error
+  annotation, but the run, the release and the npm publish do not fail.
+  The host has rolled back on its own when the gate failed: check
+  `status executor` (`last_result`).
+- To deploy a tag again after a failed deploy, run on the host (a re-run of the job
+  is refused with `failed before`):
+
+  ```bash
+  SSH_ORIGINAL_COMMAND='deploy executor <tag>' AD4M_STAGING_RETRY=1 ~/ad4m-scripts/deploy/services/ssh-command.sh staging
+  ```
+
+### Roll back
+
+The deploy key can go one build back:
+
+```bash
+ssh -i deploy-staging coasys-deploy@<host> rollback executor
+```
+
+Expected: `update: <sha> runs again`. It is `update.sh rollback`: the previous
+build with its data snapshot; the cases and the recovery by hand are in "Roll back"
+below. The next push to `staging` deploys again.
 
 ## Health check
 

@@ -1,0 +1,37 @@
+# The site of /etc/caddy/Caddyfile on the staging host that deploys from a release
+# (deploy/staging/README.md, "Deploy from a release"). Installing it needs root.
+# It does what nginx.conf.example does: caddy gets and renews the certificate itself
+# (DNS of staging.ad4m.dev must point at this host first), redirects http to https,
+# proxies to the executor on 127.0.0.1:12400 (WebSocket upgrades pass through), serves
+# /status.json from the public copy that deploy/staging/update.sh writes, and answers
+# 404 for /internal/*. MCP (12403) is not exposed.
+# Caddy sends X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host by itself, so
+# the executor sees every proxied request as a network caller (coasys/ad4m#1179).
+staging.ad4m.dev {
+	header X-Robots-Tag "noindex, nofollow"
+
+	# The executor enforces its own body limits: 10 MB default, 50 MB for audio
+	# transcriptions (rust-executor/src/api/mod.rs DefaultBodyLimit). Caddy has no
+	# limit unless one is set; this one is the larger of the two.
+	request_body {
+		max_size 50MB
+	}
+
+	# The executor's platform-internal routes are not for the internet.
+	handle /internal/* {
+		respond 404
+	}
+
+	# The deployed commit, written by update.sh to /var/www/ad4m-staging.
+	handle /status.json {
+		root * /var/www/ad4m-staging
+		header Cache-Control "no-cache"
+		header Access-Control-Allow-Origin "*"
+		file_server
+	}
+
+	handle {
+		# WebSocket connections have no idle timeout in Caddy, so none is set.
+		reverse_proxy 127.0.0.1:12400
+	}
+}

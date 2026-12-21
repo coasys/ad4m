@@ -1,7 +1,9 @@
 # AD4M staging executor: the build of origin/staging that update.sh deployed
 # last. Every listener is on 127.0.0.1 (RPC 12400, Holochain 12401/12402,
-# MCP 12403); nginx publishes 12400 as https://staging.ad4m.dev.
-# Setup, update and rollback: deploy/staging/README.md. The general guide
+# MCP 12403); nginx (marvin) or Caddy (the release-deploy host,
+# Caddyfile.example) publishes 12400 as https://staging.ad4m.dev.
+# On the host that deploys from a release, the build is the downloaded release
+# binary, not one built here. Setup, update and rollback: deploy/staging/README.md. The general guide
 # for a headless executor is docs-src/headless-executor.md.
 [Unit]
 Description=AD4M staging executor (origin/staging, 127.0.0.1:12400)

@@ -202,6 +202,88 @@ jobs:
           npx --yes netlify-cli@27.25.0 deploy --prod --no-build --dir=out --site "$NETLIFY_DOCS_STAGING_SITE_ID"
 
   # ============================================================================
+  # The staging executor host (staging.ad4m.dev) runs the executor this release shipped. The job
+  # needs the whole `build` (the Linux executor asset is uploaded inside it, and a reusable
+  # workflow's jobs cannot be waited for one by one). It runs `deploy executor <tag>` over SSH
+  # with the key of the environment `staging`; the host's forced command (deploy/services/
+  # ssh-command.sh) downloads the asset, checks it and swaps it in with the same snapshot, gate
+  # and rollback as the timer's source build (deploy/staging/README.md, "Deploy from a release").
+  # The release is already published when this runs: a failed deploy shows as a red job and a
+  # step annotation, and `continue-on-error` keeps it from failing the run or touching the release.
+  # One deploy at a time, and a running one is never cancelled. Production has no hosted executor.
+  # ============================================================================
+  deploy-executor:
+    needs:
+      - create-release
+      - build
+    runs-on: ubuntu-latest
+    environment: staging
+    continue-on-error: true
+    concurrency:
+      group: deploy-executor-staging
+      cancel-in-progress: false
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/actions/deploy-service
+            deploy/services
+            package.json
+          persist-credentials: false
+
+      # Runs finish in any order: an older run that is behind a newer one must not put its older
+      # executor on the host after the newer run has deployed.
+      - name: Plan
+        id: plan
+        env:
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          tag="v$(node -p "require('./package.json').version")"
+          head=$(git ls-remote "https://github.com/$REPO" "refs/heads/$BRANCH" | cut -f1)
+          if [ -z "$head" ]; then
+            echo "::error::could not read the head of $BRANCH"
+            exit 1
+          fi
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::notice::$BRANCH moved to $head; that run deploys the executor, not $GITHUB_SHA"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/deploy-service
+        if: steps.plan.outputs.skip != 'true'
+        with:
+          service: executor
+          image: ${{ steps.plan.outputs.tag }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          ssh-target: ${{ vars.DEPLOY_SSH_TARGET }}
+          known-hosts: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
+          health-url: ${{ vars.STAGING_EXECUTOR_URL || 'https://staging.ad4m.dev' }}/status.json
+
+      # The host publishes status.json after the gate: it must name this commit.
+      - name: Public status names this commit
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          URL: ${{ vars.STAGING_EXECUTOR_URL || 'https://staging.ad4m.dev' }}/status.json
+        run: |
+          for attempt in $(seq 1 12); do
+            deployed=$(curl -fsS --max-time 10 "$URL" | jq -r '.deployed_sha // empty') || deployed=
+            if [ "$deployed" = "$GITHUB_SHA" ]; then
+              echo "$URL reports $deployed"
+              exit 0
+            fi
+            echo "attempt $attempt: $URL reports '${deployed:-nothing}', expected $GITHUB_SHA"
+            sleep 5
+          done
+          echo "::error::$URL does not report $GITHUB_SHA as deployed; deploy/staging/README.md, \"Deploy from a release\""
+          exit 1
+
+  # ============================================================================
   # NPM Publish - Plain ubuntu runner (no Docker needed, just TS build + publish)
   # ============================================================================
   npm-publish:

@@ -198,6 +198,9 @@ downloads it). `services.yml` runs on a push to `staging` or `main`: it tests an
 and `link-server` images as `:<commit sha>`, then deploys their digests over SSH with a per-environment
 deploy key (`staging` branch to staging, `main` branch to production, after its reviewers approve;
 `deploy/services/README.md`). A pull request runs the tests and image builds only.
+`publish_staging.yml` also deploys the staging executor: its `deploy-executor` job (after `build`, environment `staging`,
+`continue-on-error`) runs `deploy executor <tag>` over the same key; the host downloads the release's executor and
+swaps it in (`deploy/staging/README.md`, "Deploy from a release"; the forced command is in `deploy/services/README.md`).
 The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
 `deploy/services/test/http-ok.test.sh`,
 and shellchecks `deploy/services/`; it does not run

@@ -10,6 +10,9 @@
 # again after a deploy killed while it was stopped. AD4M_STAGING_UNIVERSE
 # is the seed the build seals and checks (staging when unset); anything else
 # is refused before the build. AD4M_LINK_SERVER_INSTANCE unset deploys no link server.
+# `deploy-release <tag>` is tested at the end: git tags and file:// release assets
+# stand for GitHub; a good release, a checksum mismatch, another universe's binary,
+# the same tag twice, a failed gate, a bad tag.
 # Needs bash, git, jq, flock and GNU coreutils. Usage: update.test.sh
 set -euo pipefail
 
@@ -83,6 +86,10 @@ esac
 EOF
 cat >"$T/stubs/curl" <<'EOF'
 #!/usr/bin/env bash
+# A release download (file://) is real curl; everything else is the health probe.
+for arg in "$@"; do
+  [[ $arg == file://* ]] && exec /usr/bin/curl "$@"
+done
 [[ -f $STUB_DIR/running ]]
 EOF
 cat >"$T/stubs/node" <<'EOF'
@@ -948,6 +955,102 @@ check "and its data is aside" grep -q "$bad25" "$T/data24.failed/written-by"
 check "and the earlier build's data is replaced" bash -c "! grep -q marker24 '$T/data24.failed/written-by'"
 check "and failed_data names it" [ "$(jq -r .failed_data "$T/state24/status.json")" = "$bad25" ]
 check "and the marker is clear" [ -z "$(jq -r '.restoring // empty' "$T/state24/status.json")" ]
+
+# --- Release source: `update.sh deploy-release <tag>` deploys the executor binary
+# of a staging prerelease, downloaded from a file:// release folder, without a build.
+export AD4M_STAGING_STATE=$T/state40 AD4M_STAGING_DATA=$T/data40 AD4M_STAGING_SRC=$T/src40
+export AD4M_STAGING_REMOTE=$T/remote.git AD4M_STAGING_RELEASE_BASE=file://$T/rel
+unset AD4M_LINK_SERVER_INSTANCE
+status() { jq -r ".$1 // empty" "$T/state40/status.json"; }
+
+# release <tag> <sha> <universe> [bad-sum]: tags <sha> and writes the release's two assets.
+# The executor answers `init` like the build stub, and carries the default-universe marker.
+release() {
+  local tag=$1 sha=$2 asset dir
+  asset=ad4m-cli-executor-linux-${1#v}-x64
+  dir=$T/rel/$tag
+  mkdir -p "$dir"
+  # shellcheck disable=SC2016 # the executor stub expands $* and $STUB_DIR itself
+  printf '#!/usr/bin/env bash\n# ad4m-default-universe:%s\necho "init %s $*" >>"$STUB_DIR/calls"\n' "$3" "$sha" >"$dir/$asset"
+  (cd "$dir" && sha256sum "$asset" >"$asset.sha256")
+  [[ ${4:-} != bad-sum ]] || printf '%064d  %s\n' 0 "$asset" >"$dir/$asset.sha256"
+  git -C "$T/work" tag -a -f -m "$tag" "$tag" "$sha"
+  git -C "$T/work" push -q -f origin "refs/tags/$tag"
+}
+
+r1=$(commit "release one" "AD4M_UNLOCK_PASSPHRASE_FILE")
+release v0.1.0-staging.1 "$r1" staging
+run deploy-release v0.1.0-staging.1
+check "a good release deploys" [ "$(status deployed_sha)/$(status last_result)" = "$r1/deployed" ]
+check "the release's executor runs, installed as releases/<sha>/ad4m-executor" \
+  bash -c "[ \"\$(cat '$T/running')\" = $r1 ] && [ -x '$T/state40/releases/$r1/ad4m-executor' ] && grep -q 'init $r1 init --data-path' '$T/calls'"
+check "the release's tag is recorded" [ "$(status release_tag)" = v0.1.0-staging.1 ]
+check "the subject names the release" [ "$(status subject)" = "release v0.1.0-staging.1" ]
+check "no build runs" bash -c "! grep -qE 'cargo|pnpm|universe-seed' '$T/calls'"
+check "the download is cleaned up" [ ! -e "$T/state40/download" ]
+check "the public status shows the deployed commit" bash -c "[ \"\$(jq -r .deployed_sha '$T/www/status.json')\" = $r1 ]"
+check "no source worktree is made" [ ! -e "$T/src40" ]
+
+run deploy-release v0.1.0-staging.1
+check "the same tag again is a no-op" bash -c "! grep -qE 'systemctl|init' '$T/calls' && ! grep -q '^exit' '$T/out'"
+check "and the deployed commit is unchanged" [ "$(status deployed_sha)" = "$r1" ]
+
+r2=$(commit "release two, bad checksum" "AD4M_UNLOCK_PASSPHRASE_FILE")
+release v0.1.0-staging.2 "$r2" staging bad-sum
+run deploy-release v0.1.0-staging.2
+check "a checksum mismatch is refused" exited_non_zero
+check "and recorded" bash -c "[[ \"\$(jq -r .last_result '$T/state40/status.json')\" == 'error: the checksum of ad4m-cli-executor-linux-0.1.0-staging.2-x64 does not match'* ]]"
+check "and nothing stops, swaps or installs" \
+  bash -c "! grep -q systemctl '$T/calls' && [ ! -e '$T/state40/releases/$r2' ] && [ \"\$(readlink '$T/state40/current')\" = releases/$r1 ] && [ ! -e '$T/state40/download' ]"
+check "and the old build keeps running and stays deployed" [ "$(status deployed_sha)/$(cat "$T/running")" = "$r1/$r1" ]
+check "and the tag may be tried again (not a failed build)" [ -z "$(status last_failed_sha)" ]
+
+release v0.1.0-staging.2 "$r2" staging
+run deploy-release v0.1.0-staging.2
+check "the same tag with a good asset then deploys" [ "$(status deployed_sha)/$(status previous_sha)" = "$r2/$r1" ]
+
+r3=$(commit "release three, development build" "AD4M_UNLOCK_PASSPHRASE_FILE")
+release v0.1.0-staging.3 "$r3" development
+run deploy-release v0.1.0-staging.3
+check "a binary of another universe is refused" exited_non_zero
+check "and recorded" bash -c "[[ \"\$(jq -r .last_result '$T/state40/status.json')\" == *'is not a staging build (its default universe: ad4m-default-universe:development)'* ]]"
+check "and the deployed build is untouched" [ "$(status deployed_sha)/$(cat "$T/running")" = "$r2/$r2" ]
+
+r4=$(commit "release four, fails the gate" "AD4M_UNLOCK_PASSPHRASE_FILE")
+release v0.1.0-staging.4 "$r4" staging
+touch "$T/bad-$r4"
+run deploy-release v0.1.0-staging.4
+rm "$T/bad-$r4"
+check "a release that fails the gate is rolled back" \
+  [ "$(status deployed_sha)/$(cat "$T/running")/$(status last_failed_sha)" = "$r2/$r2/$r4" ]
+check "and the result says so" [ "$(status last_result)" = "rolled_back: $r4 failed the gate; $r2 runs again" ]
+check "and the deploy exits non-zero" exited_non_zero
+run deploy-release v0.1.0-staging.4
+check "the failed tag is not deployed again without a retry" bash -c "! grep -q systemctl '$T/calls' && grep -q '^exit 1' '$T/out' && grep -q 'failed before' '$T/out'"
+AD4M_STAGING_RETRY=1 run deploy-release v0.1.0-staging.4
+check "AD4M_STAGING_RETRY=1 deploys it again" [ "$(status deployed_sha)/$(status release_tag)" = "$r4/v0.1.0-staging.4" ]
+
+run rollback
+check "rollback by hand goes back and clears the tag" [ "$(status deployed_sha)/$(status release_tag)" = "$r2/" ]
+
+run deploy-release v0.1.0-staging.9
+check "a tag the remote does not have is refused" bash -c "grep -q '^exit 1' '$T/out' && [[ \"\$(jq -r .last_result '$T/state40/status.json')\" == 'error: the release remote has no tag v0.1.0-staging.9' ]]"
+for bad in main v1.0.0 'v0.1.0-staging.1;id' '../v0.1.0-staging.1' ''; do
+  run deploy-release "$bad"
+  check "the tag '$bad' is refused" bash -c "grep -q '^exit 2' '$T/out' && ! grep -q . '$T/calls'"
+done
+run deploy-release v0.1.0-staging.1 extra
+check "an extra argument is refused" bash -c "grep -q '^exit 2' '$T/out'"
+run deploy extra
+check "an extra argument to deploy is refused" bash -c "grep -q '^exit 2' '$T/out'"
+
+# The timer's source build still runs on a host that has deployed releases.
+export AD4M_LINK_SERVER_INSTANCE=dev
+head=$(commit "timer deploy after releases" "AD4M_UNLOCK_PASSPHRASE_FILE")
+run
+check "the timer builds the branch head from source" [ "$(status deployed_sha)/$(status last_result)" = "$head/deployed" ]
+check "and runs the cargo build" called "cargo build --release"
+check "and the source deploy has no release tag" [ -z "$(status release_tag)" ]
 
 echo "$failures failed"
 ((failures == 0))

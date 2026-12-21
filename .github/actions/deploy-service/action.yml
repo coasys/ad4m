@@ -3,14 +3,17 @@
 # deploy.sh there; the host's health gate and rollback run before this step sees the result.
 
 name: Deploy a service over SSH
-description: Runs `deploy <service> <image>` on the environment's host with its deploy key, then polls the public health URL.
+description: >-
+  Runs `deploy <service> <image>` on the environment's host with its deploy key, then polls the
+  public health URL. The service `executor` (staging only) takes a release tag where the others take
+  an image.
 
 inputs:
   service:
-    description: identity-store or link-server.
+    description: identity-store, link-server or executor.
     required: true
   image:
-    description: The image by digest, ghcr.io/coasys/<service>@sha256:...
+    description: The image by digest, ghcr.io/coasys/<service>@sha256:...; for the executor, the release tag v<version>-staging.<n>.
     required: true
   ssh-key:
     description: The environment's deploy key (private, OpenSSH format).
