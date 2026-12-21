@@ -189,8 +189,9 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     let p: DataExportPrepareParams = params(raw)?;
     let who = person(&ctx);
     let now = now_secs();
-    // Admitted before the read: the read and the encoding hold their share of the host's
-    // export budget, so concurrent exports stay within it at their peak.
+    // Admitted before the read: the records and the gzip output hold their share of the
+    // host's export budget (the working set), so concurrent exports stay within it at their
+    // peak. `prepare` swaps the hold for the stored file under one lock.
     let reservation = transfer::reserve_export(&who, now)?;
     let did_scid = match ctx.user_did() {
         Some(did) => tenants::live_tenant_of_device(did)?.map(|t| t.row.did_scid),
@@ -212,12 +213,11 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
         ExportError::TooLarge { bytes, max } => TransferError::TooLarge { bytes, max }.into(),
         ExportError::Failed(why) => WsRpcError::internal(why),
     })?;
-    let prepared = transfer::prepare(
-        reservation,
-        transfer::encode(&file, transfer::MAX_EXPORT_BYTES)?,
-        file.perspectives.iter().map(|p| p.uuid.clone()).collect(),
-        now,
-    )?;
+    let bytes = transfer::encode(&file, transfer::MAX_EXPORT_BYTES)?;
+    let uuids = file.perspectives.iter().map(|p| p.uuid.clone()).collect();
+    // The records go before the file is stored: the hold then covers only what is alive.
+    drop(file);
+    let prepared = transfer::prepare(reservation, bytes, uuids, now)?;
     value(DataExportPrepared {
         export_id: prepared.export_id,
         size: prepared.size,
