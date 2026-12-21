@@ -179,7 +179,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   which `init` writes from the seed compiled in, `seeds/<universe>.json`, or from
   `--bootstrap-seed`); the seed's `identityStore` (`{ url, keys }`,
   `runtime_service::IdentityStoreSeed`, required) names its store. The committed seeds name
-  development's `https://store-dev.coasys.app` and staging's `https://store.ad4m.dev`; a
+  development's `https://store-dev.coasys.app` and staging's `https://store-staging.coasys.app`; a
   staging release seals `seeds/default-universe.txt` to `staging`, and a production release
   seals it to `production` and fills `seeds/production.json` with
   `https://store.coasys.id` before the build (`scripts/universe-seed.cjs`). A build belongs to

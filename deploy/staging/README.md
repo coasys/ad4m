@@ -9,6 +9,9 @@ rollback) is [`docs-src/headless-executor.md`](../../docs-src/headless-executor.
 this file is what is specific to staging: its hosts, paths, the update
 script, its status values and the ways to recover from a failed deploy.
 
+The dev executor on this machine reuses this script through environment
+variables ([`deploy/dev/README.md`](../dev/README.md)).
+
 Every step is one command with the output to expect. Run them as `marvin`,
 from a checkout of this repository. **Never print a secret.** Secrets are
 generated straight into their files; the executor and `agent.mjs` read them
