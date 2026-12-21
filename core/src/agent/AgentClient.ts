@@ -425,15 +425,17 @@ export class AgentClient {
   }
 
   /**
-   * The web form of `loginWithKey`: the statement names `client: {kind: 'web', origin}` and the
-   * PKCE `codeChallenge` of a verifier the app's page holds, and `appId` is the app's id in the
-   * platform registry. The executor reads the registry itself and refuses (`origin`) an origin
-   * the app does not list. It answers a one-time code (60 s), never a token: the app's page
-   * turns it into the session with `redeemCode` and the verifier. Used by the auth domain's
-   * frame; an app goes through `@coasys/connect`.
+   * The web form of `loginWithKey`: the statement names `client: {kind: 'web', origin}`, the
+   * PKCE `codeChallenge` of a verifier the app's page holds, and `app: {appId, capabilities}`.
+   * The executor reads no registry: it grants exactly the signed capabilities (so `app` here
+   * has none, and a call that adds some is refused), keeps the signed origin with the grant
+   * (`app_url`) and the signed `appId`, the app's own name for itself, checked for shape only.
+   * It answers a one-time code (60 s), never a token: the app's page turns it into the session
+   * with `redeemCode` and the verifier. Used by the auth domain's frame; an app goes through
+   * `@coasys/connect`.
    */
-  async loginWithKeyForWeb(proof: SignedKeyStatement, app: AuthInfoWire, appId: string): Promise<WebLoginCode> {
-    const answer = await this.#apiClient.call('user.loginWithKey', { proof, app, appId });
+  async loginWithKeyForWeb(proof: SignedKeyStatement, app: Omit<AuthInfoWire, 'capabilities'>): Promise<WebLoginCode> {
+    const answer = await this.#apiClient.call('user.loginWithKey', { proof, app });
     if ('token' in answer) {
       throw new Error('loginWithKeyForWeb: the executor answered a session; the statement was not a web one');
     }

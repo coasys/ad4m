@@ -59,19 +59,23 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   origin, and this executor refuses that. The executor-DID check stays as well. The
   challenge is spent before any of these checks, so a refused statement cannot be retried.
 - **A web login answers a code, not a token** (`connect.rs`, `key_login::login` and
-  `redeem_code`). A statement with `client: {kind: web, origin}` (and the request's `appId`)
-  is the same key login as a native one, with more checks: the S256 `codeChallenge`
-  (43 base64url characters, a SHA-256), the `origin` normalised, and a well-formed `appId`
-  (kept with the grant as the app's name for itself; nothing checks it against a registry).
-  No app registry is read (it moved to a draft PR, on hold). The grant is minted, but its
-  token waits in `Codes` for 60 s: `user.redeemCode {code, codeVerifier}` gives it once, when
+  `redeem_code`). A statement with `client: {kind: web, origin}` and `app: {appId,
+  capabilities}` is the same key login as a native one, with more checks: the S256
+  `codeChallenge` (43 base64url characters, a SHA-256), the `origin` normalised, and a
+  well-formed `appId` (kept with the grant as the app's name for itself; nothing checks it
+  against a registry). The capabilities and the `appId` are the signed statement's, never the
+  call's: `app.capabilities` beside a web statement is refused, a native statement and a renewal
+  name no `app`. The sizes of the request (`check_auth_info_bounds`) are checked before the
+  signature. No app registry is read. The grant is minted, but its
+  token waits in `Codes` (at most `MAX_OPEN_CODES`; `too-many-codes` when full; the next login
+  sweeps the expired ones, no timer per code) for 60 s: `user.redeemCode {code, codeVerifier}` gives it once, when
   `S256(verifier)` is the statement's challenge and the request's `Origin` header, if it has
   one, is the statement's origin (a native caller can send any header, so PKCE stays the
   proof). A code that is used wrong, expires or is dropped ends its grant (`EndUnlessAnswered`
   lives in the pending entry); a wrong try spends the code. **A web login never holds the
   operator role**, also on the operator record's identity: it gets the grant of the agent that
   speaks for the identity, within the capabilities it asked for (`not-known` when none does).
-  The web grant keeps `auth.app_id` and `auth.app_url` (the origin). A web renewal statement
+  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. The executor cannot tell a browser key from a device key (`KeyRecord` has no such mark), so a browser key's signing only web statements is the Connect frame's rule: a native statement from it would get the operator role on the operator identity. A web renewal statement
   must name that origin (`grant`; a native statement never renews a web grant).
   A login for a key the cached log does not list reads the store once more, at most once per
   identity per `UNLISTED_READ_FLOOR` (`Resolver::unlisted_read_due`). `agent.signSessionStatement`

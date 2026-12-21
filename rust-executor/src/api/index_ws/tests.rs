@@ -425,6 +425,77 @@ async fn a_withdrawal_goes_to_the_index_the_listing_was_published_to() {
     configure("", false).await;
 }
 
+/// The record stays `withdrawing` until the read-back (`/me`) confirms: a 404 that is not the
+/// index's own, and a read-back that fails, leave it so; a later withdraw completes it.
+#[tokio::test]
+async fn a_withdrawal_stays_withdrawing_until_the_read_back_confirms() {
+    init_db();
+    let (a, fa) = start().await;
+    *fa.listing.lock().unwrap() = Some(serde_json::to_value(own_listing("listed", None)).unwrap());
+    configure(a.url(), true).await;
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        ..stored_listing("listed")
+    })
+    .unwrap();
+    *SESSION.lock().await = Some(session_at(&a).await);
+    let withdraw = || {
+        call(
+            "index.withdraw",
+            json!({}),
+            RequestContext::operator_for_test(),
+        )
+    };
+
+    // A 404 from a wrong path or proxy: an error, the record is not withdrawn.
+    *fa.foreign_delete_404.lock().unwrap() = Some(json!("<html>404</html>"));
+    withdraw().await.unwrap_err();
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawing");
+    *fa.foreign_delete_404.lock().unwrap() = None;
+
+    // The index withdrew, but the read-back fails: still withdrawing, and a move is blocked.
+    *fa.fail_me.lock().unwrap() = true;
+    withdraw().await.unwrap_err();
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawing");
+    assert!(load_local().unwrap().unwrap().may_be_listed());
+
+    // The read-back shows the withdrawn listing: complete.
+    *fa.fail_me.lock().unwrap() = false;
+    withdraw().await.unwrap();
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawn");
+    assert!(!load_local().unwrap().unwrap().may_be_listed());
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
+/// The index holds no listing and the read-back shows none: the unconfirmed record (no listing
+/// id) is dropped, so it blocks no move.
+#[tokio::test]
+async fn a_withdrawal_with_no_listing_at_the_index_drops_the_unconfirmed_record() {
+    init_db();
+    let (a, fa) = start().await;
+    configure(a.url(), true).await;
+    store_local(&LocalListing {
+        index_url: a.url().into(),
+        listing_id: String::new(),
+        state: "publishing".into(),
+        ..stored_listing("listed")
+    })
+    .unwrap();
+    *SESSION.lock().await = Some(session_at(&a).await);
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    assert!(load_local().unwrap().is_none());
+    assert!(fa.listing.lock().unwrap().is_none());
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
 /// A listed record, an index that answers `delisted`, and a session for it.
 async fn delisting_index() -> IndexClient {
     init_db();
@@ -975,7 +1046,7 @@ async fn an_hourly_read_that_waited_for_a_withdrawal_or_a_configure_is_skipped()
 }
 
 #[tokio::test]
-async fn a_withdrawal_the_index_answers_with_no_listing_clears_an_unconfirmed_record_without_a_read(
+async fn a_withdrawal_the_index_answers_with_no_listing_clears_an_unconfirmed_record_only_after_a_read(
 ) {
     init_db();
     let (a, fa) = start().await;
@@ -983,19 +1054,25 @@ async fn a_withdrawal_the_index_answers_with_no_listing_clears_an_unconfirmed_re
     store_local(&LocalListing {
         index_url: a.url().into(),
         listing_id: String::new(),
-        ..stored_listing("withdrawn")
+        ..stored_listing("publishing")
     })
     .unwrap();
     configure(a.url(), true).await;
     *SESSION.lock().await = Some(session_at(&a).await);
     *fa.fail_me.lock().unwrap() = true;
-    call(
-        "index.withdraw",
-        json!({}),
-        RequestContext::operator_for_test(),
-    )
-    .await
-    .unwrap();
+    let withdraw = || {
+        call(
+            "index.withdraw",
+            json!({}),
+            RequestContext::operator_for_test(),
+        )
+    };
+    // The index's `404 NOT_FOUND` alone confirms nothing: the record stays, withdrawing.
+    withdraw().await.unwrap_err();
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawing");
+    // The read-back shows no listing: the record goes.
+    *fa.fail_me.lock().unwrap() = false;
+    withdraw().await.unwrap();
     assert_eq!(load_local().unwrap(), None);
     *SESSION.lock().await = None;
     configure("", false).await;

@@ -62,6 +62,8 @@ struct FakeEnv {
     pend_move: Mutex<bool>,
     /// What `bind_device` does first, once: a change another call made while the bind was out.
     on_bind: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What `undo_first_join` does first, once: what the abandon of a first join runs under.
+    on_undo: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 const T0: u64 = 1_000_000;
@@ -101,6 +103,7 @@ impl FakeEnv {
             fail_move_back: Mutex::new(false),
             pend_move: Mutex::new(false),
             on_bind: Mutex::new(None),
+            on_undo: Mutex::new(None),
         }
     }
 
@@ -250,6 +253,9 @@ impl HostEnv for FakeEnv {
         tenant_id: &str,
         device: Option<(&str, &str)>,
     ) -> Result<(), String> {
+        if let Some(change) = self.on_undo.lock().unwrap().take() {
+            change();
+        }
         if self.fail_undo.lock().unwrap().as_deref() == Some(tenant_id) {
             return Err("store busy".into());
         }
@@ -1925,9 +1931,13 @@ fn sign_up(
         .block_on(sign_up_email_tenant(
             env,
             operator,
-            |record| {
-                // The time a password hash takes: every sign-up has passed the check by now.
+            || {
+                // The key and the password hash: made before the admission lock is taken.
                 std::thread::sleep(std::time::Duration::from_millis(30));
+                Ok((did.to_string(), ()))
+            },
+            |(), record| {
+                assert!(ADMISSION.try_lock().is_err(), "written without the lock");
                 write_login(did, record(did)?)?;
                 logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok((did.to_string(), ()))
@@ -2498,7 +2508,8 @@ fn an_email_sign_up_and_a_join_that_race_for_the_last_slot_leave_exactly_one_win
                 .block_on(sign_up_email_tenant(
                     &env,
                     false,
-                    |record| {
+                    || Ok(("did:key:email-racer".to_string(), ())),
+                    |(), record| {
                         write_login("did:key:email-racer", record("did:key:email-racer")?)?;
                         Ok(("did:key:email-racer".to_string(), ()))
                     },
@@ -2845,7 +2856,8 @@ fn a_login_write_that_fails_rolls_back_the_record_written_with_it() {
         .block_on(sign_up_email_tenant(
             &env,
             false,
-            |record| {
+            || Ok(("did:key:email-atomic".to_string(), ())),
+            |(), record| {
                 write_login("did:key:email-atomic", record("did:key:email-atomic")?)?;
                 Ok(("did:key:email-atomic".to_string(), ()))
             },
@@ -2876,7 +2888,8 @@ fn a_failed_sign_up_on_a_wallet_that_names_keys_by_email_removes_nothing() {
         .block_on(sign_up_email_tenant(
             &env,
             false,
-            |record| {
+            || Ok((taken.to_string(), ())),
+            |(), record| {
                 record(taken)?;
                 db_backend()
                     .add_user_prehashed(taken, Some("taken@example.org"), Some("hash"))
@@ -2910,7 +2923,8 @@ fn a_sign_up_whose_login_write_fails_gives_its_cap_slot_back() {
         .block_on(sign_up_email_tenant(
             &env,
             false,
-            |record| {
+            || Ok(("did:key:email-nologin".to_string(), ())),
+            |(), record| {
                 let row = record("did:key:email-nologin")?;
                 // The record is written with the login, not before it: a stop between the two
                 // leaves nothing that holds a slot.
@@ -3005,4 +3019,220 @@ async fn a_guest_whose_bind_fails_is_not_held_and_one_who_binds_is_held_when_the
         ClaimAdmission::HeldOnly { .. }
     ));
     assert_eq!(row_of("did:key:guest-1").state, TenantState::Held);
+}
+
+// ---- Review fixes ---------------------------------------------------------------------------
+
+/// A join that replaces its pending record removes the old one and writes the new one under the
+/// admission lock: the slot the removal frees is not there for another join to take in between.
+#[tokio::test]
+async fn the_replaced_pending_record_is_removed_under_the_admission_lock() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    env.knows(&did("b"));
+    let first = join_as(&env, "a", None).await.unwrap();
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = held.clone();
+    *env.on_undo.lock().unwrap() = Some(Box::new(move || {
+        seen.store(
+            ADMISSION.try_lock().is_err(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }));
+    let second = join_again(&env, "a", None, &first.join_handle)
+        .await
+        .unwrap();
+    assert!(
+        held.load(std::sync::atomic::Ordering::SeqCst),
+        "the old record went with the lock free: another join could take its slot"
+    );
+    assert_ne!(second.tenant_id, first.tenant_id);
+    // The competitor that waited for the lock finds the host full.
+    assert_eq!(
+        join_as(&env, "b", None).await.unwrap_err(),
+        HostRefusal::HostFull
+    );
+}
+
+/// A first join by invite writes its record and spends the invite in one write: an invite that
+/// is spent meanwhile leaves no record and makes no key, person or abandon.
+#[tokio::test]
+async fn a_first_join_by_invite_inserts_and_spends_in_one_write() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let (invite_id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let lock = ADMISSION.lock().await;
+    let waiting = join_as(&env, "a", Some(&secret));
+    let revoke = async {
+        // The join is past the gate, waiting for the lock: the invite goes now.
+        assert!(revoke_invite(&invite_id).unwrap());
+        drop(lock);
+    };
+    let (joined, ()) = tokio::join!(waiting, revoke);
+    assert_eq!(joined.unwrap_err(), HostRefusal::InviteInvalid);
+    assert!(live_tenant_of(&did("a")).unwrap().is_none(), "no record");
+    let calls = env.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("make ") || c.starts_with("undo ")),
+        "{calls:?}"
+    );
+}
+
+/// The record of a first join by invite names its invite from the first write.
+#[tokio::test]
+async fn a_pending_record_of_an_invite_join_names_its_invite_at_once() {
+    fresh();
+    open(SignupPolicy::ByInvite);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    let (invite_id, secret, _) = create_invite(&env, "operator", None, None).unwrap();
+    let joined = join_as(&env, "a", Some(&secret)).await.unwrap();
+    assert_eq!(
+        JoinRoute::of(&row_of(&joined.tenant_id).row).unwrap(),
+        JoinRoute::Invite { invite_id }
+    );
+}
+
+/// A leave whose record is no longer in the state it runs in says nothing: no `TenantLeft`.
+#[tokio::test]
+async fn a_leave_whose_record_changed_is_a_failure_and_says_nothing() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let joined = active(&env, "a").await;
+    let row = row_of(&joined.tenant_id).row;
+    // The record is `active`, neither `leaving_keep` nor `leaving_delete`.
+    assert!(complete_leave(&env, &row, true, "test").await.is_err());
+    assert!(complete_leave(&env, &row, false, "test").await.is_err());
+    assert!(
+        !env.events()
+            .iter()
+            .any(|e| matches!(e, HostEvent::TenantLeft { .. })),
+        "{:?}",
+        env.events()
+    );
+    assert_eq!(row_of(&joined.tenant_id).state, TenantState::Active);
+}
+
+/// A rejoin whose tenant mark is held by another step after the offer is claimed is not told it
+/// is a tenant; the record keeps its move mark, and the abandon at its expiry puts it back.
+#[tokio::test]
+async fn a_rejoin_that_finds_the_mark_taken_is_retryable_and_undone_at_expiry() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let first = active(&env, "a").await;
+    *env.standing.lock().unwrap() = KeyStanding::Gone;
+    sweep(&env).await.unwrap();
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+    let mark = begin_leaving(&first.tenant_id).expect("the mark is free");
+    let refused = join_as(&env, "a", None).await.unwrap_err();
+    assert!(matches!(refused, HostRefusal::Internal(_)), "{refused:?}");
+    drop(mark);
+    let pending = row_of(&first.tenant_id);
+    assert_eq!(pending.state, TenantState::Pending);
+    assert!(pending.row.moving_to.is_some(), "the move stays marked");
+    env.advance(PENDING_SECS + 1);
+    *env.standing.lock().unwrap() = KeyStanding::Unknown;
+    assert_eq!(
+        sweep_pending(&env).await.unwrap().expired,
+        vec![first.tenant_id.clone()]
+    );
+    assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+}
+
+/// An email sign-up makes its key and hash before the admission lock and writes under it; a
+/// sign-up the host is full for makes no key.
+#[tokio::test]
+async fn an_email_sign_up_prepares_outside_the_admission_lock() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    let did = "did:key:email-outside";
+    let signed = sign_up_email_tenant(
+        &env,
+        false,
+        || {
+            assert!(ADMISSION.try_lock().is_ok(), "prepared under the lock");
+            Ok((did.to_string(), ()))
+        },
+        |(), record| {
+            assert!(ADMISSION.try_lock().is_err(), "written without the lock");
+            write_login(did, record(did)?)?;
+            Ok((did.to_string(), ()))
+        },
+        |_, ()| {},
+    )
+    .await;
+    assert_eq!(signed.unwrap(), did);
+    // Full now: refused before any key is made.
+    let refused = sign_up_email_tenant(
+        &env,
+        false,
+        || -> Result<(String, ()), String> { panic!("a refused sign-up makes no key") },
+        |(), _| Err("unreachable".to_string()),
+        |_, ()| {},
+    )
+    .await;
+    assert_eq!(refused.unwrap_err(), HostRefusal::HostFull);
+}
+
+/// A sign-up that took the last slot between the first check and the lock removes its key.
+#[tokio::test]
+async fn an_email_sign_up_that_loses_the_slot_after_preparing_removes_its_key() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    policy::set(HostPolicyPatch {
+        max_tenants: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let env = FakeEnv::new();
+    let refused = sign_up_email_tenant(
+        &env,
+        false,
+        || {
+            // Another sign-up takes the slot while this one makes its key.
+            db_backend()
+                .insert_tenant(&TenantRow {
+                    id: "t-other".into(),
+                    did_scid: "did:key:other".into(),
+                    device_key_name: None,
+                    device_did: None,
+                    state: TenantState::Active.as_str().into(),
+                    joined_via: JoinRoute::Email.json(),
+                    created_at: T0,
+                    activated_at: Some(T0),
+                    detached_at: None,
+                    pending_expires_at: None,
+                    moving_to: None,
+                })
+                .unwrap();
+            Ok(("did:key:email-late".to_string(), ()))
+        },
+        |(), _| Err("unreachable".to_string()),
+        |_, ()| {},
+    )
+    .await;
+    assert_eq!(refused.unwrap_err(), HostRefusal::HostFull);
+    assert!(env
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("undo did:key:email-late")));
 }

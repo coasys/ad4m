@@ -3971,7 +3971,7 @@ impl SparqlStore {
     /// [`Self::query_links_top_n_by_timestamp`] so the (gnarly) RocksDB
     /// reifier walk lives in exactly one place.
     #[allow(clippy::too_many_arguments)]
-    fn for_each_matched_link<F>(
+    pub(crate) fn for_each_matched_link<F>(
         &self,
         stop: &EvalStop,
         source: Option<&str>,

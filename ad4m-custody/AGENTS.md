@@ -603,7 +603,10 @@ identity, and the same identity then signs in to it as a tenant. The step is
 `{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
 `{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. The
 identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
-up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`).
+up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`). The first three carry
+`address`, the URL the person opened, and the window shows it next to the host's own name. The
+service keeps the `joinHandle` of a join that did not end, per person and host, and a retry sends it,
+so the host replaces its own pending record.
 The master key stays on the person's own devices: the host gets a device key only.
 
 `host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each

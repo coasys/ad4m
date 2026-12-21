@@ -1108,8 +1108,9 @@ pub enum SessionClient {
     /// A native app that signed with its own device key (a desktop or phone shell).
     Native,
     /// A web page that signed through the auth domain with its browser key. The login answers
-    /// a one-time code ([`WebLoginCode`]), never a token. `origin` is the page's origin; it
-    /// must be one of the origins the registry lists for the login's `appId`.
+    /// a one-time code ([`WebLoginCode`]), never a token. `origin` is the page's origin: the
+    /// executor reads no registry, it keeps this origin with the grant (`app_url`), and a
+    /// renewal must name the same one.
     Web { origin: String },
 }
 
@@ -1150,9 +1151,26 @@ pub struct KeyStatement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub grant: Option<String>,
+    /// The app a web login is for, signed with the rest: a web login carries it, a native
+    /// statement and a renewal carry none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub app: Option<StatementApp>,
     /// Unix seconds; within 120 s of the executor's clock.
     #[ts(type = "number")]
     pub issued_at: u64,
+}
+
+/// What a web login asks for, in the statement the browser key signs: the executor grants
+/// exactly this, whatever else the call carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StatementApp {
+    /// The app's own name for itself, kept with the grant: 1 to 64 of `[A-Za-z0-9-_.]`, not
+    /// starting with `.`. Only its shape is checked; no registry lists it.
+    pub app_id: String,
+    /// The capabilities the grant holds (the main agent's grant may narrow them, never widen).
+    pub capabilities: Vec<crate::types::CapabilityInput>,
 }
 
 /// A key statement with its signature (multibase base58btc, as a proof value).
@@ -1182,12 +1200,10 @@ pub struct SessionChallenge {
 pub struct LoginWithKeyParams {
     pub proof: SignedKeyStatement,
     /// The app the session is for: its name and the capabilities it asks for. The operator
-    /// role holds every capability whatever it asks.
+    /// role holds every capability whatever it asks. For a web statement the capabilities
+    /// and the app id are the signed statement's (`app`); this one carries the name,
+    /// description and icon only, and no capabilities.
     pub app: crate::types::AuthInfoInput,
-    /// The app's id in the platform's registry; a web statement needs it, a native one has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub app_id: Option<String>,
 }
 
 /// `user.loginWithKey` for a web statement: the code that `user.redeemCode` turns into the

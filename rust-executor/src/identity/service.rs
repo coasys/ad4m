@@ -220,7 +220,7 @@ pub struct IdentityService {
     /// executor's own loopback origins — and none on a network listener without
     /// `public_origins` (`Audiences::None`).
     pub audiences: super::key_login::Audiences,
-    /// Web login: the open codes and the app registry.
+    /// Web login: the open codes.
     pub connect: super::connect::Connect,
     /// The identity the last `agent-status-changed` of the main agent carried (`None`: none
     /// published yet; `Some(None)`: published with no identity). Held while a status is

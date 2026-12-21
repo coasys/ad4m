@@ -160,7 +160,7 @@ describe('Ad4mConnect.connect', () => {
     expect(connect.authState).toBe('authenticated');
     expect(connect.token).toBe('t1');
     expect(connect.baseUrl).toBe(EXECUTOR);
-    expect(opened[0].style.display).toBe('none');
+    expect((document.body.firstElementChild as HTMLElement).style.display).toBe('none');
   });
 
   it('keeps the token in memory and in no storage', async () => {
@@ -210,7 +210,7 @@ describe('Ad4mConnect.connect', () => {
     await pump(failed);
     expect(connect.authState).toBe('unauthenticated');
     expect(connect.token).toBe('');
-    expect(document.querySelector('iframe')).toBeNull();
+    expect(document.body.children).toHaveLength(0);
   });
 
   it('refuses an executor URL that is not http(s) or ws(s)', async () => {
@@ -292,14 +292,116 @@ describe('Ad4mConnect session', () => {
   });
 });
 
+describe('the Connect frame in the page', () => {
+  const shown = async () => {
+    // The frame answers `connect` only after the test has looked at the open dialog.
+    const connect = new Ad4mConnect(options());
+    const promise = connect.connect();
+    promise.catch(() => {});
+    // The key and the verifier come from WebCrypto, which finishes on real time.
+    for (let i = 0; i < 500 && !document.body.firstElementChild; i++) {
+      await vi.advanceTimersByTimeAsync(1);
+      await new Promise((r) => setImmediate(r));
+    }
+    return { connect, promise, host: document.body.firstElementChild as HTMLElement };
+  };
+
+  it('puts the iframe in a closed shadow root the page cannot query', async () => {
+    const { host } = await shown();
+    expect(host.shadowRoot).toBeNull();
+    expect(document.querySelector('iframe')).toBeNull();
+    expect(opened[0].isConnected).toBe(true);
+  });
+
+  it('keeps the dialog over the whole page when the page restyles it', async () => {
+    const { host } = await shown();
+    const cover = () => [
+      host.style.getPropertyValue('position'),
+      host.style.getPropertyValue('z-index'),
+      host.style.getPropertyValue('display'),
+      host.style.getPropertyValue('opacity'),
+      host.style.getPropertyPriority('display'),
+    ];
+    const expected = ['fixed', '2147483647', 'block', '1', 'important'];
+    expect(cover()).toEqual(expected);
+    host.style.setProperty('display', 'none', 'important');
+    host.style.setProperty('opacity', '0');
+    host.style.setProperty('z-index', '1');
+    host.style.removeProperty('position');
+    host.setAttribute('hidden', '');
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    expect(cover()).toEqual(expected);
+    expect(host.hasAttribute('hidden')).toBe(false);
+  });
+});
+
 describe('Ad4mConnect.connectAsGuest', () => {
-  it('connects with a stored guest account and keeps the token out of storage', async () => {
+  it('connects with a new guest account and writes nothing to storage', async () => {
+    localStorage.clear();
     const connect = new Ad4mConnect(options());
     await connect.connectAsGuest('https://host.example');
     expect(connect.token).toBe('guest-token');
     expect(connect.authState).toBe('authenticated');
-    const keys = Object.keys(localStorage);
-    expect(keys.some((k) => k.endsWith('ad4m-token'))).toBe(false);
-    expect(keys.some((k) => k.includes('ad4m-guest-email-https://host.example'))).toBe(true);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('revokes the guest grant on disconnect', async () => {
+    const connect = new Ad4mConnect(options());
+    await connect.connectAsGuest('https://host.example');
+    const client = connect.ad4mClient as unknown as FakeClient;
+    await connect.disconnect();
+    expect(client.logouts).toBe(1);
+    expect(connect.token).toBe('');
+    expect(connect.authState).toBe('unauthenticated');
+  });
+});
+
+describe('a disconnect while the sign-in is pending', () => {
+  it('does not adopt a code redeemed after it, and logs the late token out', async () => {
+    answerConnect();
+    let release!: (session: unknown) => void;
+    let redeeming!: () => void;
+    const started = new Promise<void>((resolve) => (redeeming = resolve));
+    redeem = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        redeeming();
+      });
+    const connect = new Ad4mConnect(options());
+    const events: string[] = [];
+    connect.addEventListener('authstatechange', (e) => events.push((e as CustomEvent).detail));
+    const promise = connect.connect();
+    const failed = expect(promise).rejects.toThrow('cancelled');
+    await pump(started);
+
+    await connect.disconnect();
+    release({ token: 'late', grantId: 'g9', expiresAt: Date.now() / 1000 + 3600, did: 'd', scid: 's' });
+    await pump(failed);
+
+    expect(events).toEqual([]);
+    expect(connect.authState).toBe('unauthenticated');
+    expect(connect.token).toBe('');
+    expect(connect.ad4mClient).toBeUndefined();
+    expect(document.body.children).toHaveLength(0);
+    const late = clients.find((c) => c.token === 'late')!;
+    expect(late.logouts).toBe(1);
+    expect(late.closed).toBe(true);
+    // No renewal is scheduled for it.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('closes the frame while the person has not answered', async () => {
+    const connect = new Ad4mConnect(options());
+    const promise = connect.connect();
+    const failed = expect(promise).rejects.toThrow();
+    for (let i = 0; i < 500 && !document.body.firstElementChild; i++) {
+      await vi.advanceTimersByTimeAsync(1);
+      await new Promise((r) => setImmediate(r));
+    }
+    await connect.disconnect();
+    await pump(failed);
+    expect(document.body.children).toHaveLength(0);
+    expect(connect.authState).toBe('unauthenticated');
   });
 });

@@ -610,29 +610,34 @@ async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
             ..known
         })?;
     }
-    let held = with_session(&client, |s| {
+    with_session(&client, |s| {
         let client = &client;
         async move { client.withdraw(&s).await }
     })
     .await?;
-    // The index holds no listing for this executor and never answered for this record (a
-    // publish whose answer was lost, never taken): nothing stands there, so no record is kept
-    // that would block a move to another index. DELETE's own word is enough; no read-back.
-    if !held && load_local()?.is_some_and(|k| k.listing_id.is_empty()) {
-        drop_local()?;
-        return Ok(Value::Bool(true));
+    // The record stays `withdrawing` until the index's own view (`/me`) confirms: a read-back
+    // that fails, or that still shows a listing which is not withdrawn, leaves it so (nothing
+    // renews it, a move to another index waits) and a later withdraw or status completes it.
+    let back = refresh_listing(&client, true).await?;
+    if back.as_ref().is_some_and(|l| l.state != "withdrawn") {
+        return Err(WsRpcError::internal(
+            "the index still shows the listing after the withdrawal; it stays withdrawing",
+        ));
     }
-    // The record says withdrawn whatever the next call answers; the operator hears of it from
-    // the index's own view of the listing when it can be read.
-    if let Some(known) = load_local()? {
-        store_local(&LocalListing {
-            state: "withdrawn".into(),
-            reason: None,
-            ..known
-        })?;
-    }
-    if let Err(e) = refresh_listing(&client, true).await {
-        log::warn!("index.withdraw: the listing could not be read back: {e}");
+    // No listing stands at the index. A record that never had an id from it (a publish whose
+    // answer was lost, never taken) is dropped, so none is kept that would block a move to
+    // another index; any other record says withdrawn. A listing the index shows as withdrawn
+    // was stored by the read-back.
+    if back.is_none() {
+        match load_local()? {
+            Some(k) if k.listing_id.is_empty() => drop_local()?,
+            Some(k) => store_local(&LocalListing {
+                state: "withdrawn".into(),
+                reason: None,
+                ..k
+            })?,
+            None => {}
+        }
     }
     Ok(Value::Bool(true))
 }

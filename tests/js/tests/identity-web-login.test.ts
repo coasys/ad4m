@@ -34,8 +34,9 @@ const APP = {
     appName: "web login test",
     appDesc: "a page signed in with its browser key",
     appDomain: "app.example",
-    capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 };
+/** What the page asks for: signed inside the statement, the grant is exactly this. */
+const CAPABILITIES = [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }];
 
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -122,7 +123,7 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
     async function statement(
         purpose: "login" | "renew",
         origin: string,
-        extra: { codeChallenge?: string; grant?: string },
+        extra: { codeChallenge?: string; grant?: string; app?: { appId: string; capabilities: unknown[] } },
     ) {
         const challenge = await node.client.agent.sessionChallenge();
         const body = {
@@ -143,8 +144,11 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
     /** A web login for a page at `origin` of the app `appId`: the code and the verifier. */
     async function login(origin = APP_ORIGIN, appId = APP_ID) {
         const { verifier, challenge } = pkce();
-        const proof = await statement("login", origin, { codeChallenge: challenge });
-        const answer = await node.client.agent.loginWithKeyForWeb(proof, APP, appId);
+        const proof = await statement("login", origin, {
+            codeChallenge: challenge,
+            app: { appId, capabilities: CAPABILITIES },
+        });
+        const answer = await node.client.agent.loginWithKeyForWeb(proof, APP);
         return { ...answer, verifier };
     }
 
@@ -250,6 +254,19 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         expect(await refusal(() => node.client.agent.redeemCode(code, verifier))).to.contain("code");
     });
 
+    it("refuses capabilities beside a web statement, and a web statement that names no app", async () => {
+        const { challenge } = pkce();
+        const signed = await statement("login", APP_ORIGIN, {
+            codeChallenge: challenge,
+            app: { appId: APP_ID, capabilities: CAPABILITIES },
+        });
+        // The capabilities are the statement's: a second list beside it is refused, not merged.
+        const beside = { ...APP, capabilities: CAPABILITIES };
+        expect(await refusal(() => (node.client.agent as any).loginWithKeyForWeb(signed, beside))).to.not.be.null;
+        const unnamed = await statement("login", APP_ORIGIN, { codeChallenge: challenge });
+        expect(await refusal(() => node.client.agent.loginWithKeyForWeb(unnamed, APP))).to.not.be.null;
+    });
+
     it("refuses a wrong verifier, and the refusal spends the code", async () => {
         const { code, verifier } = await login();
         expect(await refusal(() => node.client.agent.redeemCode(code, pkce().verifier))).to.contain("code");
@@ -337,9 +354,12 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
             expect(await refusal(() => lateWeb.perspective.all()), "a token of a code issued before the revoke").to.not.be.null;
             lateWeb.close();
         }
-        const late = await statement("login", APP_ORIGIN, { codeChallenge: pkce().challenge });
+        const late = await statement("login", APP_ORIGIN, {
+            codeChallenge: pkce().challenge,
+            app: { appId: APP_ID, capabilities: CAPABILITIES },
+        });
         expect(
-            await refusal(() => node.client.agent.loginWithKeyForWeb(late, APP, APP_ID)),
+            await refusal(() => node.client.agent.loginWithKeyForWeb(late, APP)),
             "a new login of the revoked key",
         ).to.not.be.null;
         // The executor's own key (d1) is not affected: it still speaks for the identity.

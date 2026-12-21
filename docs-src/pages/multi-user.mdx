@@ -312,8 +312,8 @@ const core = new Ad4mConnect({
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 });
 
-// Makes a random account on the first visit, logs in with it afterwards.
-// The credentials stay in localStorage, scoped to the host. The token stays in memory.
+// Makes a new random account on each call. The credentials and the token stay in
+// memory, so a reload makes a new guest.
 const client = await core.connectAsGuest("https://ad4m-hosting.example.com:12001");
 ```
 
