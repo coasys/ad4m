@@ -76,23 +76,28 @@ const HIDDEN: [string, string][] = [['all', 'initial'], ['display', 'none']];
  * Keeps `styles` on `host` as inline `!important` declarations (they beat the page's own rules,
  * `!important` ones included), and puts them back when the page changes the host's attributes.
  * The returned function sets the styles to enforce from then on.
+ *
+ * The declarations are compared as the browser serialises them, never one property at a time:
+ * `all` reads back as `''` once any longhand differs from `initial`, so a per-property check would
+ * rewrite on every pass, and each write wakes the observer again, a loop that freezes the page.
  */
 function enforce(host: HTMLElement, initial: [string, string][]): (styles: [string, string][]) => void {
-  let styles = initial;
+  let expected = '';
+  const declare = (styles: [string, string][]) => {
+    const probe = document.createElement('div');
+    for (const [name, value] of styles) probe.style.setProperty(name, value, 'important');
+    expected = probe.style.cssText;
+  };
   const apply = () => {
     host.removeAttribute('class');
     host.removeAttribute('hidden');
-    for (const [name, value] of styles) {
-      if (host.style.getPropertyValue(name) !== value || host.style.getPropertyPriority(name) !== 'important') {
-        host.style.setProperty(name, value, 'important');
-      }
-    }
+    if (host.style.cssText !== expected) host.style.cssText = expected;
   };
+  declare(initial);
   apply();
   new MutationObserver(apply).observe(host, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
   return (next) => {
-    styles = next;
-    host.removeAttribute('style');
+    declare(next);
     apply();
   };
 }
