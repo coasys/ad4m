@@ -62,7 +62,8 @@ make_we_remote() {
 
 # What the we and executor steps leave: an executor, WE's pnpm (a fake that runs the script with
 # node, as `pnpm --filter <pkg> <script>` would), and a WE whose test:feed-scale is a small Node
-# program. FAKE_SUITE says what it does: pass, fail (results written, exit 1), or crash (no results).
+# program. FAKE_SUITE says what it does: pass, fail (results written, exit 1), crash (no results), or
+# late-fail (passed results written, exit 2).
 make_installed_we() {
     local work="$FEED_SCALE_WORK"
     mkdir -p "$work/we/apps/we-web" "$work/pnpm/node_modules/.bin"
@@ -79,7 +80,7 @@ EOF
     chmod +x "$work/pnpm/node_modules/.bin/pnpm"
     echo '{"name": "@we/app-web", "scripts": {"test:feed-scale": "node suite.mjs"}}' >"$work/we/apps/we-web/package.json"
     cat >"$work/we/apps/we-web/suite.mjs" <<'EOF'
-import { writeFileSync, mkdtempSync, readdirSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -89,8 +90,14 @@ mkdtempSync(join(tmpdir(), 'we-live-web-'));
 writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'env.json'), JSON.stringify({
   TMPDIR: process.env.TMPDIR, AD4M_EXECUTOR: process.env.AD4M_EXECUTOR,
   FEED_SCALE_MESSAGES: process.env.FEED_SCALE_MESSAGES, FEED_SCALE_RUNS: process.env.FEED_SCALE_RUNS,
+  AD4M_DEVTOOLS_INJECT: process.env.AD4M_DEVTOOLS_INJECT ?? null,
   data: readdirSync(process.env.TMPDIR),
 }));
+// What WE's harness does with the inject: one export per tab under rpc/.
+if (process.env.AD4M_DEVTOOLS_INJECT) {
+  mkdirSync(join(process.env.FEED_SCALE_ARTIFACTS, 'rpc'), { recursive: true });
+  writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'rpc', 'reader-1.json'), '[]');
+}
 if (mode === 'crash') process.exit(3);
 if (mode === 'orphan') {
   // The launcher returns, a child of its group keeps running.
@@ -107,7 +114,8 @@ if (mode === 'hang') {
   writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'suite-up'), '');
   await new Promise(() => {});
 }
-const status = mode === 'pass' ? 'passed' : 'failed';
+// late-fail: results say passed, then the process fails (a teardown that throws).
+const status = mode === 'pass' || mode === 'late-fail' ? 'passed' : 'failed';
 const metrics = [{ metric: 'feed.newest_page.median', value: 1, unit: 'ms', better: 'lower', params: {} }];
 writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'results.json'), JSON.stringify({
   job: 'feed-scale', status, summary: `feed-scale ${status}: messages=${process.env.FEED_SCALE_MESSAGES}`,
@@ -117,7 +125,7 @@ if (mode !== 'no-metrics') writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 
 console.log(`suite ${status}`);
 // The test is over, a handle stays open and keeps printing.
 if (mode === 'linger') setInterval(() => console.log('WebSocket error'), 500);
-else process.exit(status === 'passed' ? 0 : 1);
+else process.exit(mode === 'late-fail' ? 2 : status === 'passed' ? 0 : 1);
 EOF
 }
 
@@ -158,6 +166,24 @@ test_record_needs_a_passed_run() {
     FAKE_SUITE=fail bash "$SCRIPT" test >/dev/null 2>&1
     out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed on a failed run: $out"
     [ ! -e "$FEED_SCALE_STATE/last-success" ] || fail "a failed run was recorded as measured"
+    # CI goes on after a failed suite (the history key loads after it), so record is the job's
+    # verdict: the suite's exit status counts, not only what its results say.
+    FAKE_SUITE=late-fail bash "$SCRIPT" test >/dev/null 2>&1
+    out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed after the suite exited 2: $out"
+    grep -qF "test.exit: 2" <<<"$out" || fail "record does not name the suite's status: $out"
+    [ ! -e "$FEED_SCALE_STATE/last-success" ] || fail "a failed suite was recorded as measured"
+}
+
+# A dirty checkout records nothing, but a failed suite still fails the job there.
+test_dirty_checkout_still_fails_a_failed_suite() {
+    make_we_remote
+    make_installed_we
+    echo '# an edit' >>"$SCRIPT"
+    preflight_exits 0
+    [ -e "$FEED_SCALE_WORK/unrecorded" ] || fail "preflight did not mark the run as not recorded"
+    FAKE_SUITE=fail bash "$SCRIPT" test >/dev/null 2>&1
+    out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed a failed suite in a dirty checkout: $out"
+    [ ! -e "$FEED_SCALE_STATE/last-success" ] || fail "a dirty checkout was recorded as measured"
 }
 
 test_dirty_checkout_is_not_recorded() {
@@ -501,10 +527,88 @@ test_perf_needs_the_history_tool() {
 
 test_summary_is_the_suite_line() {
     make_installed_we
-    [ "$(bash "$SCRIPT" summary)" = "feed-scale failed: no results ($FEED_SCALE_ARTIFACTS/results.json); the log of the step that stopped says why" ] ||
+    [ "$(bash "$SCRIPT" summary)" = "feed-scale failed: no results ($FEED_SCALE_ARTIFACTS/results.json); the log of the step that stopped says why
+rpc: no trace" ] ||
         fail "summary without results: $(bash "$SCRIPT" summary)"
     FEED_SCALE_MESSAGES=500 bash "$SCRIPT" test >/dev/null 2>&1
-    [ "$(bash "$SCRIPT" summary)" = "feed-scale passed: messages=500" ] || fail "summary: $(bash "$SCRIPT" summary)"
+    [ "$(bash "$SCRIPT" summary)" = "feed-scale passed: messages=500
+rpc: no trace" ] || fail "summary: $(bash "$SCRIPT" summary)"
+}
+
+# What the devtools step leaves: the inject file, noted in devtools-inject, and a stand-in for the
+# DevTools' rpc-report.mjs that logs its arguments and writes a report and metrics for them.
+make_devtools() {
+    local work="$FEED_SCALE_WORK"
+    mkdir -p "$work/ad4m-devtools/scripts"
+    : >"$work/inject.js"
+    echo "$work/inject.js" >"$work/devtools-inject"
+    cat >"$work/ad4m-devtools/scripts/rpc-report.mjs" <<'EOF'
+import { writeFileSync, mkdirSync, appendFileSync } from 'node:fs';
+const a = process.argv.slice(2);
+const out = a[a.indexOf('--out') + 1];
+const label = a[a.indexOf('--label') + 1];
+appendFileSync(`${out}.args`, `${a.join(' ')}\n`);
+mkdirSync(out, { recursive: true });
+writeFileSync(`${out}/rpc-report.md`, '# report\n');
+// One export: its records are the totals.
+const m = (metric, value, unit) => ({ metric, value, unit, better: 'lower', params: { export: label } });
+writeFileSync(`${out}/rpc-metrics.json`, JSON.stringify({ metrics: [
+  m('rpc.calls', 3, 'count'), m('rpc.peak_in_flight', 2, 'count'), m('rpc.p95_ms', 40, 'ms'),
+  m('rpc.method.events.watch.calls', 2, 'count'),
+] }));
+EOF
+}
+
+test_the_suite_gets_the_devtools_inject_when_it_was_built() {
+    make_installed_we
+    bash "$SCRIPT" test >/dev/null 2>&1
+    [ "$(node -p 'require(process.argv[1]).AD4M_DEVTOOLS_INJECT' "$FEED_SCALE_ARTIFACTS/env.json")" = null ] ||
+        fail "the suite got an inject that was not built"
+    [ ! -d "$FEED_SCALE_ARTIFACTS/rpc" ] || fail "a trace without an inject"
+    make_devtools
+    bash "$SCRIPT" test >/dev/null 2>&1
+    [ "$(node -p 'require(process.argv[1]).AD4M_DEVTOOLS_INJECT' "$FEED_SCALE_ARTIFACTS/env.json")" = "$FEED_SCALE_WORK/inject.js" ] ||
+        fail "the suite did not get the inject: $(cat "$FEED_SCALE_ARTIFACTS/env.json")"
+    [ -f "$FEED_SCALE_ARTIFACTS/rpc/reader-1.json" ] || fail "the suite wrote no trace"
+}
+
+test_rpc_report_goes_to_the_perf_history_and_the_summary() {
+    make_installed_we
+    make_devtools
+    bash "$SCRIPT" test >/dev/null 2>&1
+    mkdir -p "$FEED_SCALE_WORK/we/apps/we-web/dist"
+    out="$(bash "$SCRIPT" rpc-report 2>&1)" || fail "rpc-report failed: $out"
+    [ "$(tail -1 <<<"$out")" = "rpc: 3 calls, peak 2 in flight, p95 40 ms" ] || fail "the totals line is not the last: $out"
+    [ -f "$FEED_SCALE_ARTIFACTS/rpc-report/rpc-report.md" ] || fail "no report in the artifacts"
+    grep -qxF "$FEED_SCALE_ARTIFACTS/rpc/reader-1.json --out $FEED_SCALE_ARTIFACTS/rpc-report --label feed-scale --sourcemaps $FEED_SCALE_WORK/we/apps/we-web/dist" \
+        "$FEED_SCALE_ARTIFACTS/rpc-report.args" || fail "report called as: $(cat "$FEED_SCALE_ARTIFACTS/rpc-report.args")"
+    # The report's rpc-metrics.json is the history's input as it is.
+    [ "$(node -p 'require(process.argv[1]).metrics.map((m) => m.metric + "=" + m.value + m.unit).join()' "$FEED_SCALE_ARTIFACTS/rpc-report/rpc-metrics.json")" = \
+        "rpc.calls=3count,rpc.peak_in_flight=2count,rpc.p95_ms=40ms,rpc.method.events.watch.calls=2count" ] ||
+        fail "metrics: $(cat "$FEED_SCALE_ARTIFACTS/rpc-report/rpc-metrics.json")"
+    bash "$SCRIPT" perf >/dev/null 2>&1 || fail "perf failed"
+    grep -qE "^record --job feed-scale .* $FEED_SCALE_ARTIFACTS/metrics.json $FEED_SCALE_ARTIFACTS/rpc-report/rpc-metrics.json$" "$TMP/perf-calls" ||
+        fail "record did not get the rpc metrics: $(cat "$TMP/perf-calls")"
+    [ "$(bash "$SCRIPT" summary | tail -1)" = "rpc: 3 calls, peak 2 in flight, p95 40 ms" ] || fail "summary: $(bash "$SCRIPT" summary)"
+}
+
+test_rpc_report_without_a_trace_says_so_and_never_fails() {
+    make_installed_we
+    bash "$SCRIPT" test >/dev/null 2>&1
+    out="$(bash "$SCRIPT" rpc-report 2>&1)" || fail "rpc-report failed without a trace: $out"
+    [ "$(tail -1 <<<"$out")" = "rpc: no trace" ] || fail "no 'no trace': $out"
+    [ ! -e "$FEED_SCALE_ARTIFACTS/rpc-report/rpc-metrics.json" ] || fail "metrics without a trace"
+}
+
+test_a_new_attempt_clears_the_old_trace() {
+    make_installed_we
+    make_devtools
+    bash "$SCRIPT" test >/dev/null 2>&1
+    bash "$SCRIPT" rpc-report >/dev/null 2>&1
+    rm "$FEED_SCALE_WORK/devtools-inject"
+    bash "$SCRIPT" test >/dev/null 2>&1
+    [ ! -e "$FEED_SCALE_ARTIFACTS/rpc" ] && [ ! -e "$FEED_SCALE_ARTIFACTS/rpc-report" ] ||
+        fail "the last attempt's trace is still there: $(ls "$FEED_SCALE_ARTIFACTS")"
 }
 
 # The executor step is coasys-spaces.sh's, run in this job's work dir.

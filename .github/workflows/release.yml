@@ -1,18 +1,61 @@
-name: Publish Staging AD4M
+name: Release AD4M
 
+# One release workflow for both universes: a push to `staging` releases the staging universe (a
+# prerelease, docs on Netlify), a push to `main` releases production (a draft release, docs on
+# GitHub Pages). Every job is shared; the channel below is the only thing that differs, and only
+# the release flags, the name suffix and the docs deploy read it.
+#
+# npm trusted publishing is configured per workflow file name on npmjs.com: each published package
+# names `release.yml` as its trusted publisher.
 on:
   push:
     branches:
       - staging
+      - main
 
 jobs:
-  # A staging merge publishes the version that is in package.json, and that version is set by hand.
-  # A version can be published once: npm refuses to overwrite one, and the staging prerelease is
+  # The universe of the pushed branch: staging for `staging`, production for `main`.
+  channel:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      channel: ${{ steps.channel.outputs.channel }}
+    steps:
+      - id: channel
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          case "$BRANCH" in
+            main) echo "channel=production" >> "$GITHUB_OUTPUT" ;;
+            staging) echo "channel=staging" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::$BRANCH is not a release branch"; exit 1 ;;
+          esac
+
+  # The binaries and packages below compile in seeds/ as committed in this push, with
+  # seeds/default-universe.txt sealed to the branch's universe. A node can install only the
+  # languages that seed pins if they are in that universe's bootstrap store, signed by one of its
+  # trustedAgents. So the release starts by building and publishing the universe's languages
+  # (bootstrap-publish.yml) and checking that this commit's seed pins exactly them. When it does,
+  # `changed` is false and the release goes ahead on this commit. When it does not, that workflow
+  # has put the new seed on the branch (a push by the GitHub App, or the PR bootstrap-seed/<branch>) and this run releases
+  # nothing: the push that brings the seed in starts this workflow again, on the commit that
+  # holds the right seed. Nothing was tagged or published, so version-check passes then.
+  seed:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/bootstrap-publish.yml
+    secrets: inherit
+
+  # A merge to a release branch publishes the version that is in package.json, and that version is
+  # set by hand. A version can be published once: npm refuses to overwrite one, and the release is
   # tagged `v<version>`. So a merge that did not bump the version would ship binaries
   # under a tag that already names other code, while npm kept the old packages. This job refuses
   # that before anything is tagged or published. A re-run of the same commit passes: the tag and
   # the packages' `gitHead` name this commit.
   version-check:
+    needs: seed
+    if: ${{ needs.seed.outputs.changed != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -26,6 +69,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           VERSION="$(node -p "require('./package.json').version")"
           UI_VERSION="$(node -p "require('./ui/package.json').version")"
@@ -45,7 +89,7 @@ jobs:
               TAGGED="$(gh api "repos/$REPO/git/tags/$TAGGED" --jq .object.sha)"
             fi
             if [ "$TAGGED" != "$COMMIT" ]; then
-              echo "::error::Tag v$VERSION already names commit $TAGGED, not this one ($COMMIT). Bump the version before merging to staging."
+              echo "::error::Tag v$VERSION already names commit $TAGGED, not this one ($COMMIT). Bump the version before merging to $BRANCH."
               FAIL=1
             fi
           fi
@@ -55,33 +99,17 @@ jobs:
             if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
               PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"
               if [ "$PUBLISHED_FROM" != "$COMMIT" ]; then
-                echo "::error::$NAME@$VERSION is already on npm, published from ${PUBLISHED_FROM:-an unrecorded commit}, not this one ($COMMIT). Bump the version before merging to staging."
+                echo "::error::$NAME@$VERSION is already on npm, published from ${PUBLISHED_FROM:-an unrecorded commit}, not this one ($COMMIT). Bump the version before merging to $BRANCH."
                 FAIL=1
               fi
             fi
           done
           exit $FAIL
 
-  # The binaries and packages below compile in seeds/ as committed in this push,
-  # with seeds/default-universe.txt sealed to staging. A node can install only
-  # the languages that seed pins if they are in the bootstrap store, signed by
-  # one of its trustedAgents. The bootstrap seed workflow publishes them on dev;
-  # this refuses a release whose seed got ahead of the store.
-  bootstrap-seed:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/check-seed-published
-        with:
-          seed: seeds/staging.json
-
+  # A prerelease on staging; on production a draft, which a person publishes.
   create-release:
     needs:
-      - bootstrap-seed
+      - channel
       - version-check
     runs-on: ubuntu-latest
     outputs:
@@ -124,7 +152,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # This token is provided by Actions, you do not need to create your own token
         with:
           tag_name: ${{ steps.create_tag.outputs.version }}
-          release_name: ADAM ${{ steps.create_tag.outputs.version }} Prerelease
+          release_name: ADAM ${{ steps.create_tag.outputs.version }}${{ needs.channel.outputs.channel == 'staging' && ' Prerelease' || '' }}
           body: |
             See the assets to download this version and install: the Coasys app for Linux (`.AppImage`), macOS (`.dmg`) and Android (`.apk`), the headless executor and the CLI client. Each file has a `.sha256` beside it.
 
@@ -136,29 +164,33 @@ jobs:
             ```
 
             Both print `OK` for an intact download. See `docs-src/headless-executor.md` for running it.
-          draft: false
-          prerelease: true
+          draft: ${{ needs.channel.outputs.channel == 'production' }}
+          prerelease: ${{ needs.channel.outputs.channel == 'staging' }}
 
   # ============================================================================
   # The executor, the CLI client, the Coasys app (desktop, Android) and the Coasys web app, all from
-  # this commit. The release workflows share the jobs: .github/workflows/build-apps.yml.
+  # this commit. The jobs are shared with the PR check: .github/workflows/build-apps.yml.
   # ============================================================================
   build:
     needs:
+      - channel
       - create-release
     uses: ./.github/workflows/build-apps.yml
     with:
       publish: true
-      channel: staging
+      channel: ${{ needs.channel.outputs.channel }}
       upload_url: ${{ needs.create-release.outputs.upload_url }}
     secrets: inherit
 
   # ============================================================================
-  # The docs site, built from this commit: attached to the prerelease and deployed to Netlify
-  # (docs-staging.ad4m.dev). A repository has one Pages site, and production has it.
+  # The docs site, built from this commit and attached to the release. Staging deploys it to
+  # Netlify (docs-staging.ad4m.dev); production deploys it to GitHub Pages (docs.ad4m.dev), whose
+  # source in the repository settings has to be "GitHub Actions". A repository has one Pages
+  # site, and production has it.
   # ============================================================================
   docs:
     needs:
+      - channel
       - create-release
     runs-on: ubuntu-latest
     permissions:
@@ -167,6 +199,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Require the Netlify secrets
+        if: ${{ needs.channel.outputs.channel == 'staging' }}
         uses: ./.github/actions/require-secrets
         env:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
@@ -192,6 +225,7 @@ jobs:
       # Deployed from a folder of its own: inside the workspace the Netlify CLI asks which
       # package is meant.
       - name: Deploy to Netlify
+        if: ${{ needs.channel.outputs.channel == 'staging' }}
         env:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
           NETLIFY_DOCS_STAGING_SITE_ID: ${{ secrets.NETLIFY_DOCS_STAGING_SITE_ID }}
@@ -201,12 +235,34 @@ jobs:
           cd "$deploy"
           npx --yes netlify-cli@27.25.0 deploy --prod --no-build --dir=out --site "$NETLIFY_DOCS_STAGING_SITE_ID"
 
+      - name: Upload the site for GitHub Pages
+        if: ${{ needs.channel.outputs.channel == 'production' }}
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs-src/out
+
+  docs-deploy:
+    needs:
+      - channel
+      - docs
+    if: ${{ needs.channel.outputs.channel == 'production' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
   # ============================================================================
   # NPM Publish - Plain ubuntu runner (no Docker needed, just TS build + publish)
   # ============================================================================
   npm-publish:
     needs:
-      - bootstrap-seed
       - version-check
     runs-on: ubuntu-latest
     # Publishing uses npm trusted publishing: `id-token: write` lets npm get an OIDC token from
@@ -298,7 +354,7 @@ jobs:
 
       # `pnpm publish` replaces the `workspace:` specifiers with the exact version being published.
       # `npm publish` copies them into the manifest, and npm cannot install a package that depends
-      # on one (#1217). `--no-git-checks` because the job publishes from `staging`, not main, and
+      # on one (#1217). `--no-git-checks` because the job publishes from a release branch, not dev, and
       # the install and the steps above change tracked files.
       #
       # Dependencies before dependents. A version already on npm from this commit is skipped, so a
@@ -329,7 +385,6 @@ jobs:
   # ============================================================================
   crates-publish:
     needs:
-      - bootstrap-seed
       - version-check
     runs-on: ubuntu-latest
     container:
