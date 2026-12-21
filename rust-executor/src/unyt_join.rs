@@ -372,6 +372,7 @@ fn outside_domain_warning(key: &str, shown: &str) -> String {
 /// index). A URL whose host is not under [`UNYT_DOMAIN`] is used too, with a loud warning.
 /// `urls_for_signer` (see [`network_urls_for_signer`]) fills a URL the provision leaves out.
 pub async fn authenticate_provision<F, Fut, U>(
+    universe: Universe,
     response: &JsonValue,
     agent_key: &str,
     trusted: &[String],
@@ -429,6 +430,15 @@ where
                 .then_some(&no_auth),
         );
     let auth = pick("auth_server_url", auth_fallback)?;
+    // No auth (no hc-auth material) only in a development/local universe, whichever signer
+    // or seed supplied the empty value. A custom staging seed trusting a non-MainNet signer
+    // must not join without auth.
+    if auth.is_empty() && !universe.accepts_overrides() {
+        return Err(anyhow!(
+            "the provision has no network_config.auth_server_url and no auth URL is configured for signer {}; joining without auth is allowed only in a development universe, and this is a {universe} universe",
+            config.joining_server_signer
+        ));
+    }
     config.bootstrap_url = bootstrap;
     config.relay_url = relay;
     config.auth_server_url = auth;
@@ -664,6 +674,7 @@ pub async fn join(response: &JsonValue, replace: bool) -> Result<UnytJoinResult,
     let join_guard = JOIN_LOCK.clone().lock_owned().await;
     let agent_key = crate::unyt_service::get_or_create_agent_key().await?;
     let provision = authenticate_provision(
+        universe,
         response,
         &agent_key,
         &trusted_signers(),
@@ -943,6 +954,7 @@ mod tests {
     ) -> Result<StoredProvision, AnyError> {
         let dna = f.dna.to_string();
         authenticate_provision(
+            Universe::Development,
             resp,
             &f.agent.to_string(),
             trusted,
@@ -1135,6 +1147,7 @@ mod tests {
         let dna = f.dna.to_string();
         let urls = seed.unyt_network_urls();
         let p = authenticate_provision(
+            Universe::Development,
             &resp,
             &f.agent.to_string(),
             std::slice::from_ref(&f.signer),
@@ -1153,6 +1166,7 @@ mod tests {
         let dna = f.dna.to_string();
         let urls = seed.unyt_network_urls();
         let p = authenticate_provision(
+            Universe::Development,
             &with_auth,
             &f.agent.to_string(),
             std::slice::from_ref(&f.signer),
@@ -1167,6 +1181,7 @@ mod tests {
         // Without seed URLs and env (staging/production for a test signer): refused.
         let dna = f.dna.to_string();
         let err = authenticate_provision(
+            Universe::Development,
             &resp,
             &f.agent.to_string(),
             std::slice::from_ref(&f.signer),
@@ -1176,6 +1191,75 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("no bootstrap_url"), "{err}");
+    }
+
+    /// Review #2321 (Lal): a custom staging/production seed that trusts a non-MainNet signer
+    /// must not join without auth. Empty auth is refused there for both URL sources: the
+    /// provision's network_config and the seed's URLs. Development and local still accept it.
+    #[tokio::test]
+    async fn no_auth_is_refused_outside_development() {
+        let f = fixture();
+        let proof = make_proof(&f.signing, &f.agent, &f.dna);
+        let seed_no_auth = || {
+            Some((
+                "https://bs.test".to_string(),
+                "https://relay.test".to_string(),
+                String::new(),
+            ))
+        };
+        // Source 1: seed URLs, provision without network_config.
+        let mut from_seed = index_response(&f, &proof, &f.signer);
+        from_seed.as_object_mut().unwrap().remove("network_config");
+        // Source 2: provision network_config with bootstrap/relay, no auth, no seed URLs.
+        let mut from_provision = index_response(&f, &proof, &f.signer);
+        from_provision["network_config"] =
+            json!({ "bootstrap_url": "https://bs.test", "relay_url": "https://relay.test" });
+        for (resp, seeded) in [(&from_seed, true), (&from_provision, false)] {
+            for universe in [Universe::Staging, Universe::Production] {
+                let dna = f.dna.to_string();
+                let err = authenticate_provision(
+                    universe,
+                    resp,
+                    &f.agent.to_string(),
+                    std::slice::from_ref(&f.signer),
+                    |signer| {
+                        network_urls_for_signer(
+                            signer,
+                            |_| None,
+                            seeded.then(seed_no_auth).flatten(),
+                        )
+                    },
+                    |_c| async move { Ok(dna) },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("joining without auth is allowed only"),
+                    "{universe} seeded={seeded}: {err}"
+                );
+            }
+            for universe in [Universe::Development, Universe::Local] {
+                let dna = f.dna.to_string();
+                let p = authenticate_provision(
+                    universe,
+                    resp,
+                    &f.agent.to_string(),
+                    std::slice::from_ref(&f.signer),
+                    |signer| {
+                        network_urls_for_signer(
+                            signer,
+                            |_| None,
+                            seeded.then(seed_no_auth).flatten(),
+                        )
+                    },
+                    |_c| async move { Ok(dna) },
+                )
+                .await
+                .unwrap();
+                assert_eq!(p.config.auth_server_url, "", "{universe} seeded={seeded}");
+            }
+        }
     }
 
     /// Each MainNet URL can be replaced. A blank value keeps the pinned one.
@@ -1470,6 +1554,7 @@ mod tests {
             .await
             .unwrap();
         let stored = authenticate_provision(
+            Universe::Development,
             &provision,
             &agent,
             std::slice::from_ref(&signer),
@@ -1499,6 +1584,7 @@ mod tests {
             .await
             .unwrap();
         let err = authenticate_provision(
+            Universe::Development,
             &for_other,
             &agent,
             std::slice::from_ref(&signer),
