@@ -337,9 +337,9 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           published="$RUNNER_TEMP/published-$UNIVERSE.json"
           cp "seeds/$UNIVERSE.json" "$published"
-          git checkout -- seeds/
+          git checkout -- "seeds/$UNIVERSE.json"
           node scripts/build-universe-seeds.mjs "$UNIVERSE" --languages "$published"
-          if git diff --quiet -- seeds/; then
+          if git diff --quiet -- "seeds/$UNIVERSE.json"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "The seed did not change: $GITHUB_REF_NAME already pins these languages." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -359,6 +359,13 @@ jobs:
     if: ${{ needs.publish.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Called runs build in parallel, but only one at a time writes the branch or
+    # its seed PR: two writers from one head would make the second push fail. A
+    # waiting commit that a newer one replaces is cancelled: the newer carries the
+    # newer pins.
+    concurrency:
+      group: bootstrap-seed-commit-${{ github.ref_name }}
+      cancel-in-progress: false
     # Holds AD4M_SEED_APP_ID and AD4M_SEED_APP_PRIVATE_KEY: the GitHub App on
     # the bypass list of dev, staging and main.
     environment: bootstrap-publish
