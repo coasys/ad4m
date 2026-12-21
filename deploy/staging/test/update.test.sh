@@ -9,7 +9,7 @@
 # refuse a rollback by hand over any of these, and start the deployed build
 # again after a deploy killed while it was stopped. AD4M_STAGING_UNIVERSE
 # is the seed the build seals and checks (staging when unset); anything else
-# is refused before the build. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod.
+# is refused before the build. AD4M_LINK_SERVER_INSTANCE unset deploys no link server.
 # Needs bash, git, jq, flock and GNU coreutils. Usage: update.test.sh
 set -euo pipefail
 
@@ -194,7 +194,7 @@ echo '{}' >"$T/config/executor-config.json"
 
 # The updater's default helper is $HOME/bin/deploy-link-server.sh, an absolute
 # path. PATH stubs cannot intercept it, and this operator account has that
-# helper plus a prod instance.env. A temp HOME and an explicit stub keep the
+# helper plus link-server instances. A temp HOME and an explicit stub keep the
 # suite off the real link-servers.
 mkdir -p "$T/home"
 cat >"$T/deploy-link-server" <<'EOF'
@@ -206,6 +206,8 @@ EOF
 chmod +x "$T/deploy-link-server"
 export STUB_DIR=$T PATH=$T/stubs:$PATH HOME=$T/home
 export AD4M_LINK_SERVER_DEPLOY=$T/deploy-link-server
+# The dev entry point sets the instance; the staging unit does not (case 36).
+export AD4M_LINK_SERVER_INSTANCE=dev
 export AD4M_STAGING_REPO=$T/repo AD4M_STAGING_SRC=$T/src AD4M_STAGING_STATE=$T/state
 export AD4M_STAGING_CONFIG=$T/config AD4M_STAGING_DATA=$T/data
 export AD4M_STAGING_PUBLIC_STATUS=$T/www/status.json AD4M_STAGING_GATE_SECONDS=1
@@ -243,9 +245,8 @@ check "first deploy has no previous_sha" [ -z "$(status previous_sha)" ]
 check "current points at the release" [ "$(readlink "$T/state/current")" = "releases/$first" ]
 check "init ran with the new build" called "init $first init --data-path $T/data"
 check "public status shows the deployed SHA" [ "$(jq -r .deployed_sha "$T/www/status.json")" = "$first" ]
-check "first deploy syncs the staging link-server through the stub" \
-  grep -q "deploy-link-server staging $first" "$T/calls"
-check "and does not call prod" bash -c "! grep -q 'deploy-link-server prod' '$T/calls'"
+check "first deploy syncs the link-server instance through the stub" \
+  grep -q "deploy-link-server dev $first" "$T/calls"
 check "and clears link_server_pending" [ "$(status link_server_pending)" = "" ]
 
 # 3. Nothing new: no build, no restart, no link-server deploy.
@@ -779,17 +780,15 @@ check "and the kept snapshot is whole" \
 export AD4M_STAGING_STATE=$T/state21 AD4M_STAGING_DATA=$T/data21 AD4M_STAGING_SRC=$T/src21
 link21=$(commit "link-server sync" "AD4M_UNLOCK_PASSPHRASE_FILE")
 run
-check "a deploy calls the link-server stub for staging" \
-  grep -q "deploy-link-server staging $link21" "$T/calls"
-check "and does not call prod when that instance is absent" \
-  bash -c "! grep -q 'deploy-link-server prod' '$T/calls'"
+check "a deploy calls the link-server stub for the instance" \
+  grep -q "deploy-link-server dev $link21" "$T/calls"
 check "a successful sync clears link_server_pending" \
   [ "$(jq -r .link_server_pending "$T/state21/status.json")" = null ]
 touch "$T/fail-link"
 link21b=$(commit "link-server sync fails" "AD4M_UNLOCK_PASSPHRASE_FILE")
 run
 check "a failing link-server stub is called" \
-  grep -q "deploy-link-server staging $link21b" "$T/calls"
+  grep -q "deploy-link-server dev $link21b" "$T/calls"
 check "and the deploy exits non-zero" exited_non_zero
 check "and leaves link_server_pending set" \
   [ "$(jq -r .link_server_pending "$T/state21/status.json")" = "$link21b" ]
@@ -798,7 +797,7 @@ check "and still records the executor as deployed" \
 rm "$T/fail-link"
 run
 check "the next quiet check retries the link-server" \
-  grep -q "deploy-link-server staging $link21b" "$T/calls"
+  grep -q "deploy-link-server dev $link21b" "$T/calls"
 check "and does not rebuild" bash -c "! grep -q cargo '$T/calls'"
 check "and clears link_server_pending after the retry" \
   [ "$(jq -r .link_server_pending "$T/state21/status.json")" = null ]
@@ -820,20 +819,23 @@ check "and does not reach the link-server stub" \
   bash -c "! grep -q deploy-link-server '$T/calls'"
 run
 check "the next quiet check syncs the link-server" \
-  grep -q "deploy-link-server staging $link22" "$T/calls"
+  grep -q "deploy-link-server dev $link22" "$T/calls"
 check "and clears the pending marker" \
   [ "$(jq -r .link_server_pending "$T/state22/status.json")" = null ]
 
-# 33. prod is called only when that instance exists under the fixture HOME.
+# 33. A prod instance under the fixture HOME is not deployed: only the one
+# AD4M_LINK_SERVER_INSTANCE is.
 mkdir -p "$HOME/link-server/prod"
 echo PORT=1 >"$HOME/link-server/prod/instance.env"
 export AD4M_STAGING_STATE=$T/state23 AD4M_STAGING_DATA=$T/data23 AD4M_STAGING_SRC=$T/src23
 link23=$(commit "prod instance present" "AD4M_UNLOCK_PASSPHRASE_FILE")
 run
 rm -rf "$HOME/link-server"
-check "a deploy calls the stub for staging and prod" \
-  bash -c "grep -q 'deploy-link-server staging $link23' '$T/calls' && grep -q 'deploy-link-server prod $link23' '$T/calls'"
-check "and clears pending after both" \
+check "a deploy calls the stub for the one instance" \
+  grep -q "deploy-link-server dev $link23" "$T/calls"
+check "and does not call prod although prod/instance.env exists" \
+  bash -c "! grep -q 'deploy-link-server prod' '$T/calls'"
+check "and clears pending" \
   [ "$(jq -r .link_server_pending "$T/state23/status.json")" = null ]
 
 # 34. AD4M_STAGING_UNIVERSE. Unset seals and checks staging (the first deploy
@@ -862,19 +864,50 @@ check "an unknown universe is refused before the build" bash -c "! grep -q cargo
 check "and universe-seed is not run" bash -c "! grep -q universe-seed '$T/calls'"
 check "an unknown universe exits non-zero" exited_non_zero
 
-# 36. AD4M_LINK_SERVER_ALSO_PROD=0 does not sync prod. Unset still does when
-# prod/instance.env exists (case 33).
-mkdir -p "$HOME/link-server/prod"
-echo PORT=1 >"$HOME/link-server/prod/instance.env"
+# 36. The staging unit leaves AD4M_LINK_SERVER_INSTANCE unset: the Services
+# workflow deploys the link servers. A deploy makes no link-server call and
+# sets no pending marker.
 export AD4M_STAGING_STATE=$T/state26 AD4M_STAGING_DATA=$T/data26 AD4M_STAGING_SRC=$T/src26
-export AD4M_LINK_SERVER_ALSO_PROD=0
-link26=$(commit "skip prod" "AD4M_UNLOCK_PASSPHRASE_FILE")
+link26=$(commit "no link instance" "AD4M_UNLOCK_PASSPHRASE_FILE")
+unset AD4M_LINK_SERVER_INSTANCE
 run
-rm -rf "$HOME/link-server"
-unset AD4M_LINK_SERVER_ALSO_PROD
-check "AD4M_LINK_SERVER_ALSO_PROD=0 still syncs the branch instance" \
-  grep -q "deploy-link-server staging $link26" "$T/calls"
-check "and does not sync prod" bash -c "! grep -q 'deploy-link-server prod' '$T/calls'"
+export AD4M_LINK_SERVER_INSTANCE=dev
+check "with no link-server instance the build is deployed" \
+  [ "$(jq -r .deployed_sha "$T/state26/status.json")" = "$link26" ]
+check "and no deploy-link-server call is made" \
+  bash -c "! grep -q deploy-link-server '$T/calls'"
+check "and link_server_pending stays null" \
+  [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
+
+# 37. A marker left from a setup that had an instance, then the instance is
+# removed. A quiet check clears it without a call; a new deploy writes null.
+mark_pending() {
+  jq --arg s "$1" '.link_server_pending = $s' "$T/state26/status.json" >"$T/status26.json"
+  mv "$T/status26.json" "$T/state26/status.json"
+}
+mark_pending "$link26"
+unset AD4M_LINK_SERVER_INSTANCE
+run
+export AD4M_LINK_SERVER_INSTANCE=dev
+check "a quiet check with a stale marker and no instance exits zero" bash -c "! grep -q '^exit [1-9]' '$T/out'"
+check "and makes no deploy-link-server call" bash -c "! grep -q deploy-link-server '$T/calls'"
+check "and clears the stale marker" \
+  [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
+mark_pending 0000000000000000000000000000000000000000
+unset AD4M_LINK_SERVER_INSTANCE
+run
+export AD4M_LINK_SERVER_INSTANCE=dev
+check "a quiet check clears a marker for another commit (after a rollback)" \
+  [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
+mark_pending "$link26"
+link26b=$(commit "no link instance, stale marker" "AD4M_UNLOCK_PASSPHRASE_FILE")
+unset AD4M_LINK_SERVER_INSTANCE
+run
+export AD4M_LINK_SERVER_INSTANCE=dev
+check "a new deploy with no instance is deployed" \
+  [ "$(jq -r .deployed_sha "$T/state26/status.json")" = "$link26b" ]
+check "and clears the stale marker" \
+  [ "$(jq -r .link_server_pending "$T/state26/status.json")" = null ]
 
 # 29. An automatic rollback killed while it copies the snapshot back: `current`
 # still names the rejected build and the data dir is half a snapshot. The next

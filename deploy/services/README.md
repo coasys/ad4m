@@ -29,10 +29,10 @@ The two universes share no database, head key, secret or host. A staging deploy 
 production file: each environment has its own env file, state dir, container and data volume,
 named `coasys-<service>-<environment>`.
 
-The staging executor's updater (`deploy/staging/update.sh`, `sync_link_servers`) also deploys the
-link server, from source, on every staging executor update. On a host where that updater runs, the
-two deploys replace each other's link server. Turn off one of them before the first link-server
-deploy through this workflow on that host. The identity store has no other deploy.
+Only this workflow deploys the staging and production link servers. The staging executor's updater
+(`deploy/staging/update.sh`) deploys no link server: its unit leaves `AD4M_LINK_SERVER_INSTANCE`
+unset. The dev host's updater (`deploy/dev/update.sh`) sets it to `dev` and deploys only the dev
+link server, from source. The identity store has no other deploy.
 
 Moving a link-server endpoint to this deploy does not move its data: the container keeps
 `data.sqlite` (room history, admission state) in the new volume
