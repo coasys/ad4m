@@ -337,6 +337,7 @@ impl PerspectiveInstance {
             });
             if all_unchanged {
                 self.refuse_held_shape_uris(&shape_uris)?;
+                self.refresh_owed_type_index();
                 return Ok(RegisterResult {
                     unchanged: expected.keys().cloned().collect(),
                     written: Vec::new(),
@@ -387,6 +388,8 @@ impl PerspectiveInstance {
             // cache is keyed by what readers ask for, a class's IRI and its
             // name, and a new class of a name can change which class the name
             // reads (the least IRI).
+        } else {
+            self.refresh_owed_type_index();
         }
         self.shape_registry()?;
         for target_class in &written {
@@ -400,6 +403,16 @@ impl PerspectiveInstance {
             written,
             generation: self.shapes_generation(),
         })
+    }
+
+    /// An unchanged registration writes nothing, so no shape-own-link write
+    /// ever cleared the cache and ran `refresh_type_index`: a rebuild an
+    /// earlier install still owes — a failed scoped rebuild's pending set,
+    /// or dirt left marked — must not wait for the next real change.
+    fn refresh_owed_type_index(&self) {
+        if self.sparql_store.type_index_owed() {
+            self.refresh_type_index();
+        }
     }
 
     /// [`Self::register_shapes`] for one shape given as JSON.

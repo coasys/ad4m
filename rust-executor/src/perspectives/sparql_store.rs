@@ -1016,6 +1016,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+// Runs inside `install_rules_locked` when a staged swap proved too large and the publish
+// switched to the chunked rebuild, right after every class was marked dirty: a test sees
+// the widened dirt before the rebuild starts clearing the graphs.
+#[cfg(test)]
+thread_local! {
+    static TYPE_ALL_DIRT_MARK: std::cell::RefCell<TypeDirtMark> =
+        const { std::cell::RefCell::new(None) };
+}
+
 // Runs inside `commit_indexed` before its transaction commits, while the caller holds the
 // writer lock: a test observes the store mid-write — `settled_write_generation`, say.
 #[cfg(test)]
@@ -3330,6 +3339,26 @@ impl SparqlStore {
         };
     }
 
+    /// Widen the dirt to every class: the rebuild in flight clears and rewrites the derived
+    /// graphs wholesale, as after an import — a reader of any class tests the links until
+    /// the install cleans the dirt. Unlike [`Self::invalidate_types`] the epoch stays: an
+    /// install is already in flight under the caller's generation.
+    fn mark_all_dirty(&self) {
+        self.type_epoch.lock().unwrap().1 = TypeDirt::All;
+    }
+
+    /// Whether the index is owed work no write is scheduled to run: a failed scoped
+    /// rebuild's pending set, or dirt still marked — what an unchanged `register_shapes`
+    /// retries rather than leave it waiting for the next real change.
+    pub(crate) fn type_index_owed(&self) -> bool {
+        !self
+            .type_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            || self.type_epoch.lock().unwrap().1 != TypeDirt::Clean
+    }
+
     pub(crate) fn publish_types(
         &self,
         generation: u64,
@@ -3361,7 +3390,8 @@ impl SparqlStore {
     /// Give the type index new rules (a shape was added or changed) and recompute the classes
     /// of the subjects the change touches. Returns how many `rdf:type` triples the rebuild
     /// wrote: every one for a first install or the rebuild after a bulk import, only the
-    /// diff's new rows for a shape change.
+    /// diff's new rows for a shape change — and every one again when a shape change's
+    /// publish was too large for one transaction and took the chunked path.
     pub fn set_type_rules(&self, rules: TypeRules) -> Result<usize, Error> {
         let _writer = self
             .writer
@@ -3421,7 +3451,20 @@ impl SparqlStore {
                     observe(self);
                 }
             });
-            let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff)?;
+            let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff, || {
+                // The staged swap proved too large for one transaction under
+                // the writer: the publish falls back to the chunked rebuild,
+                // which clears and rewrites the graphs — every class's rows
+                // are stale until it finishes, so all of them go dirty before
+                // the first graph is cleared.
+                self.mark_all_dirty();
+                #[cfg(test)]
+                TYPE_ALL_DIRT_MARK.with(|mark| {
+                    if let Some(observe) = mark.borrow().as_ref() {
+                        observe(self);
+                    }
+                });
+            })?;
             *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
                 type_index::RulesDiff::default();
             held
@@ -10221,6 +10264,203 @@ mod tests {
             type_index::types_of(&svc, type_index::ALL_GRAPH, "t://m"),
             vec!["t://Message"]
         );
+    }
+
+    /// A publish whose swap would write more rows than the bound does not
+    /// commit it in one transaction under the writer: every class is marked
+    /// dirty before the chunked rebuild starts clearing the graphs — the
+    /// staged shadow rows with them — and the final rows are the ones the
+    /// swap would have written.
+    #[test]
+    fn an_oversized_swap_publishes_through_the_chunked_rebuild() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        svc.set_type_rules(TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        })
+        .unwrap();
+        for (p, o) in [("t://flag", "t://post"), ("t://text", "literal:string:x")] {
+            svc.add_link(&make_link(&signer, "t://s0", p, o)).unwrap();
+        }
+        for (p, o) in [
+            ("t://entry_type", "t://message"),
+            ("t://body", "literal:string:hi"),
+        ] {
+            svc.add_link(&make_link(&signer, "t://m", p, o)).unwrap();
+        }
+
+        // A bound of zero sends even this small publish down the chunked
+        // path: the mark observes the widened dirt while the derived graphs
+        // still hold the old rows and the staged ones are not yet cleared.
+        type_index::SWAP_MAX_ROWS_TEST.with(|b| b.set(Some(0)));
+        let dirt_was_all = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let staged = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let dirt_was_all = dirt_was_all.clone();
+            let staged = staged.clone();
+            TYPE_ALL_DIRT_MARK.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |store: &SparqlStore| {
+                    dirt_was_all.store(
+                        store.type_dirt() == (true, None),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    staged.store(
+                        type_index::SHADOW_GRAPHS
+                            .iter()
+                            .map(|(shadow, _)| {
+                                store
+                                    .raw_store()
+                                    .quads_for_pattern(
+                                        None,
+                                        None,
+                                        None,
+                                        Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+                                            shadow,
+                                        ))),
+                                    )
+                                    .count()
+                            })
+                            .sum(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }));
+            });
+        }
+        let held = svc
+            .set_type_rules(TypeRules {
+                classes: vec![
+                    post_rule(&["t://text"]),
+                    type_index::ClassRule {
+                        class: "t://Message".into(),
+                        flags: vec![("t://entry_type".into(), "t://message".into())],
+                        required: vec!["t://body".into()],
+                        single: vec![],
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        TYPE_ALL_DIRT_MARK.with(|m| m.borrow_mut().take());
+        type_index::SWAP_MAX_ROWS_TEST.with(|b| b.set(None));
+        assert!(
+            dirt_was_all.load(std::sync::atomic::Ordering::SeqCst),
+            "the chunked publish marked every class dirty"
+        );
+        assert!(
+            staged.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the shadow rows were staged before the publish switched"
+        );
+        assert_eq!(
+            held, 2,
+            "the chunked rebuild rewrote every member's row, not the diff's"
+        );
+        assert!(!svc.types_dirty());
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s0"),
+            vec!["t://Post"]
+        );
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://m"),
+            vec!["t://Message"]
+        );
+        for (shadow, _) in type_index::SHADOW_GRAPHS {
+            assert_eq!(
+                svc.raw_store()
+                    .quads_for_pattern(
+                        None,
+                        None,
+                        None,
+                        Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(shadow)))
+                    )
+                    .count(),
+                0,
+                "{shadow} is cleared behind the chunked publish"
+            );
+        }
+    }
+
+    /// A scoped rebuild that fails drops the shadow rows it staged: alongside
+    /// the clear at the start of every rebuild, none is left for a later
+    /// swap to publish, and the derived graphs stay the whole old set.
+    #[test]
+    fn a_failed_scoped_rebuild_leaves_no_shadow_rows() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        svc.set_type_rules(TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        })
+        .unwrap();
+        for (p, o) in [("t://flag", "t://post"), ("t://text", "literal:string:x")] {
+            svc.add_link(&make_link(&signer, "t://s0", p, o)).unwrap();
+        }
+        // s1 also carries the image the new rule will ask for, so the staged
+        // swap has a row to publish.
+        for (p, o) in [
+            ("t://flag", "t://post"),
+            ("t://text", "literal:string:x"),
+            ("t://image", "t://i.png"),
+        ] {
+            svc.add_link(&make_link(&signer, "t://s1", p, o)).unwrap();
+        }
+        let staged = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let staged = staged.clone();
+            type_index::TYPE_BEFORE_SWAP.with(|m| {
+                *m.borrow_mut() = Some(Box::new(move |raw: &Store| {
+                    staged.store(
+                        type_index::SHADOW_GRAPHS
+                            .iter()
+                            .map(|(shadow, _)| {
+                                raw.quads_for_pattern(
+                                    None,
+                                    None,
+                                    None,
+                                    Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(
+                                        shadow,
+                                    ))),
+                                )
+                                .count()
+                            })
+                            .sum(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }));
+            });
+        }
+        type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+        assert!(svc
+            .set_type_rules(TypeRules {
+                classes: vec![post_rule(&["t://text", "t://image"])],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(
+            staged.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the rebuild had staged rows before it failed"
+        );
+        for (shadow, _) in type_index::SHADOW_GRAPHS {
+            assert_eq!(
+                svc.raw_store()
+                    .quads_for_pattern(
+                        None,
+                        None,
+                        None,
+                        Some(GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(shadow)))
+                    )
+                    .count(),
+                0,
+                "{shadow} holds no staged rows after the failure"
+            );
+        }
+        // The derived graphs keep the whole old set; the diff's rebuild is
+        // still owed.
+        assert_eq!(
+            type_index::types_of(&svc, type_index::ALL_GRAPH, "t://s0"),
+            vec!["t://Post"]
+        );
+        assert!(svc.class_dirty("t://Post"));
     }
 
     /// Leftover `Classes` dirt of a failed rebuild is not a rebuild in flight:

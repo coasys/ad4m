@@ -34,7 +34,10 @@
 //!   are `types_dirty`, so a reader of another class keeps the index path and a reader of a
 //!   changed one tests its links. The chunks write to shadow graphs and one transaction at
 //!   the end swaps them in, so a raw read of the derived graphs sees the old complete set
-//!   until the swap commits. [`rebuild`] — every subject again, in one transaction — stays
+//!   until the swap commits. A swap that would write more than [`SWAP_MAX_ROWS`] rows gives
+//!   the atomic publish up instead — it would hold the writer for minutes — and every class
+//!   is marked dirty while [`rebuild_committed`] rewrites the graphs chunk-wise.
+//!   [`rebuild`] — every subject again, in one transaction — stays
 //!   for the callers that write inside their own transaction.
 //! - A bulk import: the store is `types_dirty` from before the load commits until the rebuild
 //!   that follows it succeeds, so readers use structural membership. That rebuild is
@@ -399,6 +402,57 @@ thread_local! {
 thread_local! {
     pub(crate) static FAIL_TYPE_REBUILD: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// The most rows [`swap_derived`] may write in its one transaction —
+/// removals, shadow copies and `rdfs:subClassOf` rewrites counted together.
+/// It commits under the caller's writer lock, so a swap of ~1M-member scale
+/// would stall every link write behind it for minutes; past the bound the
+/// publish takes the chunked path instead (see [`rebuild_classes`]).
+/// Measured on a ~1M-member class: 5,000,014 rows in 127.5 s ≈ 39K rows/s —
+/// a bound of forty thousand rows keeps the swap at about a second.
+const SWAP_MAX_ROWS: usize = 40_000;
+
+// A test lowers `SWAP_MAX_ROWS` so a small rebuild takes the chunked
+// publish path.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SWAP_MAX_ROWS_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn swap_max_rows() -> usize {
+    #[cfg(test)]
+    if let Some(bound) = SWAP_MAX_ROWS_TEST.with(|b| b.get()) {
+        return bound;
+    }
+    SWAP_MAX_ROWS
+}
+
+/// Drop guard for [`rebuild_classes`]: an aborted rebuild's staged shadow
+/// rows are cleared — as the start of every rebuild already does — so a
+/// failure leaves nothing a later swap could publish and nothing for a raw
+/// reader of the store to find.
+struct ClearShadowsOnAbort<'a> {
+    store: &'a Store,
+    armed: bool,
+}
+
+impl ClearShadowsOnAbort<'_> {
+    /// The publish took the rows: nothing left to clear.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClearShadowsOnAbort<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            for (shadow, _) in SHADOW_GRAPHS {
+                let _ = self.store.clear_graph(graph(shadow));
+            }
+        }
+    }
 }
 
 /// The link a member of `rule` carries, chosen to list its candidates: the first flag's
@@ -828,21 +882,33 @@ fn derive_partial(
 /// [`swap_derived`] publishes them in one transaction at the end. A raw reader of the
 /// derived graphs — a `querySparql` that names them — sees the old complete set until the
 /// swap commits, the same boundary the merge base gave it; a failure before it leaves the
-/// derived graphs whole.
+/// derived graphs whole, and the staged shadow rows are dropped (`ClearShadowsOnAbort`).
+///
+/// One bound on that swap: it commits under the caller's writer lock, so a rebuild whose
+/// publish would write more than [`SWAP_MAX_ROWS`] rows — a ~1M-member class — would stall
+/// every link write for minutes. Past the bound the publish gives the swap up and takes the
+/// chunked path instead: `mark_all_dirty` (the caller marks every class dirty, so no index
+/// read sees the graphs mid-rewrite) then [`rebuild_committed`] clears all the graphs, the
+/// staged shadows included, and derives everything. The trade-off the bound buys: every
+/// class reads structurally for the rest of that rebuild, not only the changed ones — cheap
+/// insurance, since the fallback only runs where the atomic publish was already expensive.
 pub fn rebuild_classes(
     store: &Store,
     old: &TypeRules,
     rules: &TypeRules,
     diff: &RulesDiff,
+    mark_all_dirty: impl FnOnce(),
 ) -> Result<usize, Error> {
     // The abstracts the diff reaches: the ones it names, and every abstract reading a
     // changed class — their `?s rdf:type` rows may follow their members'.
     let abstracts: BTreeSet<String> = diff.touched_abstracts(old, rules);
 
-    // Shadow rows an aborted run left must not join this one's swap.
+    // Shadow rows an aborted run left must not join this one's swap — and
+    // this run's own staged rows outlive no failure of it either.
     for (shadow, _) in SHADOW_GRAPHS {
         store.clear_graph(graph(shadow))?;
     }
+    let mut abort = ClearShadowsOnAbort { store, armed: true };
 
     let mut kept: BTreeSet<String> = old
         .classes
@@ -921,7 +987,18 @@ pub fn rebuild_classes(
     if FAIL_TYPE_REBUILD.with(|fail| fail.replace(false)) {
         return Err(Error::msg("type index: injected scoped rebuild failure"));
     }
-    swap_derived(store, rules, diff, &ctx, &subjects)
+    if swap_rows_over(store, rules, diff, &ctx, &subjects, swap_max_rows())? {
+        // The publish is too big for one transaction under the writer: every
+        // class is marked dirty before the chunked rebuild starts clearing
+        // and rewriting the graphs — it clears the staged shadows first.
+        mark_all_dirty();
+        let held = rebuild_committed(store, rules)?;
+        abort.disarm();
+        return Ok(held);
+    }
+    let held = swap_derived(store, rules, diff, &ctx, &subjects)?;
+    abort.disarm();
+    Ok(held)
 }
 
 /// Publish a scoped rebuild: remove every row `diff` could have moved — the changed
@@ -938,7 +1015,11 @@ fn swap_derived(
     ctx: &Partial<'_>,
     subjects: &[NamedNode],
 ) -> Result<usize, Error> {
-    let visited: HashSet<&str> = subjects.iter().map(|s| s.as_str()).collect();
+    let visited: HashSet<&str> = if ctx.affected.is_empty() {
+        HashSet::new()
+    } else {
+        subjects.iter().map(|s| s.as_str()).collect()
+    };
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
     let subclass_of = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
     let mut tx = store.start_transaction()?;
@@ -1014,6 +1095,98 @@ fn swap_derived(
     tx.commit()?;
     Ok(held)
 }
+
+/// Whether [`swap_derived`] would write more than `bound` rows, counted with
+/// the same scans and stopped at the bound: the removals it would queue, the
+/// `rdfs:subClassOf` rows it would rewrite, and every shadow row it would
+/// copy. Runs before the swap so a rebuild whose publish is too large takes
+/// the chunked path instead.
+fn swap_rows_over(
+    store: &Store,
+    rules: &TypeRules,
+    diff: &RulesDiff,
+    ctx: &Partial<'_>,
+    subjects: &[NamedNode],
+    bound: usize,
+) -> Result<bool, Error> {
+    let visited: HashSet<&str> = if ctx.affected.is_empty() {
+        HashSet::new()
+    } else {
+        subjects.iter().map(|s| s.as_str()).collect()
+    };
+    let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
+    let subclass_of = NamedNodeRef::new_unchecked(RDFS_SUBCLASS_OF);
+    let mut rows = 0usize;
+    for class in diff.classes.iter().chain(ctx.abstracts.iter()) {
+        let object = Term::from(NamedNode::new_unchecked(class.clone()));
+        for name in [SHARED_GRAPH, ALL_GRAPH] {
+            for quad in store.quads_for_pattern(
+                None,
+                Some(rdf_type),
+                Some(object.as_ref()),
+                Some(graph(name)),
+            ) {
+                quad?;
+                rows += 1;
+                if rows > bound {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    for predicate in &ctx.affected {
+        let p = NamedNodeRef::new_unchecked(predicate.as_str());
+        for name in [current::SHARED_GRAPH, current::ALL_GRAPH] {
+            for quad in store.quads_for_pattern(None, Some(p), None, Some(graph(name))) {
+                let quad = quad?;
+                if let NamedOrBlankNode::NamedNode(subject) = &quad.subject {
+                    if visited.contains(subject.as_str()) {
+                        rows += 1;
+                        if rows > bound {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for abstract_class in &diff.abstracts {
+        let Some(object) = NamedNode::new(abstract_class).ok() else {
+            continue;
+        };
+        for name in [SHARED_GRAPH, ALL_GRAPH] {
+            for quad in store.quads_for_pattern(
+                None,
+                Some(subclass_of),
+                Some(object.as_ref().into()),
+                Some(graph(name)),
+            ) {
+                quad?;
+                rows += 1;
+                if rows > bound {
+                    return Ok(true);
+                }
+            }
+            rows += rules
+                .resolution(abstract_class)
+                .map_or(0, |concrete| concrete.len());
+            if rows > bound {
+                return Ok(true);
+            }
+        }
+    }
+    for (shadow, _) in SHADOW_GRAPHS {
+        for quad in store.quads_for_pattern(None, None, None, Some(graph(shadow))) {
+            quad?;
+            rows += 1;
+            if rows > bound {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn types_of(store: &super::SparqlStore, graph_name: &str, subject: &str) -> Vec<String> {
     let mut out: Vec<String> = store
         .store

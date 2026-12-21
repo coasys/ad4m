@@ -87,7 +87,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   The registry caches each class's own-link triple set beside its `ShapeSummary`
   (`abstract_cache.own_links`, same generation, lifetime and clearing): an
   all-unchanged call answers from those sets before `sdna_change_mutex`, with only the
-  shape-URI holder check left to run, so registering on every start is cheap. The
+  shape-URI holder check and a retry of owed type-index work (`type_index_owed`) left to
+  run, so registering on every start is cheap. The
   comparison is of the stored triples, never a shape hash — a stale `ad4m://shape` link
   changes the set where `shape_from_links` still parses the least URI to the same shape.
   The answer can come from the state just before a concurrent write commits, as a
