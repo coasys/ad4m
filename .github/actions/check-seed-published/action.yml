@@ -6,6 +6,8 @@
 # language-language bundle missing, or a language-language bundle built for another
 # universe) fails before any request.
 #
+# Used by the bootstrap-publish workflow, on the seed it has just written.
+#
 # It needs no key and computes no address: it reads what the store answers for
 # the addresses the seed names. It reads the meta's author; the signature is
 # checked by the node at install time (rust-executor/src/languages/mod.rs,

@@ -287,54 +287,60 @@ pub fn public_url(url: &str) -> String {
 
 pub use crate::config::refuse_credential_url;
 
-/// Why `seed` may not run on this build: it belongs to another universe. A seed file in a data
-/// folder that another universe's build wrote is such a seed.
+/// Why `seed` may not run on this build: it belongs to another universe, or it is labelled
+/// production but differs from the compiled-in production seed.
 pub fn check_seed(seed: &BootstrapSeed, source: &str) -> Result<(), String> {
-    let built_for = selected_universe();
-    if seed.universe == built_for {
-        if seed.universe == Universe::Production {
-            let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(Universe::Production))
-                .expect("embedded seed parses");
-            // A seed labelled production cannot redirect the production profile: its service
-            // URLs and Unyt signers are the compiled-in production seed's, exactly.
-            for (name, loaded, pinned) in [
-                (
-                    "holochainBootstrap",
-                    &seed.holochain_bootstrap,
-                    &embedded.holochain_bootstrap,
-                ),
-                (
-                    "holochainRelay",
-                    &seed.holochain_relay,
-                    &embedded.holochain_relay,
-                ),
-                ("hostingIndex", &seed.hosting_index, &embedded.hosting_index),
-                ("linkServer", &seed.link_server, &embedded.link_server),
-                (
-                    "bootstrapStoreGateway",
-                    &seed.bootstrap_store_gateway,
-                    &embedded.bootstrap_store_gateway,
-                ),
-            ] {
-                if loaded != pinned {
-                    return Err(format!(
-                        "{source}: production {name} differs from its compiled seed"
-                    ));
-                }
-            }
-            if seed.unyt_trusted_signers != embedded.unyt_trusted_signers {
+    check_universe_stamp(seed.universe, source)?;
+    if seed.universe == Universe::Production {
+        let embedded: BootstrapSeed = serde_json::from_str(embedded_seed(Universe::Production))
+            .expect("embedded seed parses");
+        // A seed labelled production cannot redirect the production profile: its service
+        // URLs and Unyt signers are the compiled-in production seed's, exactly.
+        for (name, loaded, pinned) in [
+            (
+                "holochainBootstrap",
+                &seed.holochain_bootstrap,
+                &embedded.holochain_bootstrap,
+            ),
+            (
+                "holochainRelay",
+                &seed.holochain_relay,
+                &embedded.holochain_relay,
+            ),
+            ("hostingIndex", &seed.hosting_index, &embedded.hosting_index),
+            ("linkServer", &seed.link_server, &embedded.link_server),
+            (
+                "bootstrapStoreGateway",
+                &seed.bootstrap_store_gateway,
+                &embedded.bootstrap_store_gateway,
+            ),
+        ] {
+            if loaded != pinned {
                 return Err(format!(
-                    "{source}: production unytTrustedSigners differ from its compiled seed"
+                    "{source}: production {name} differs from its compiled seed"
                 ));
             }
         }
+        if seed.unyt_trusted_signers != embedded.unyt_trusted_signers {
+            return Err(format!(
+                "{source}: production unytTrustedSigners differ from its compiled seed"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Why a seed or data folder stamped `universe` may not run on this build: it belongs to another
+/// universe. A seed file in a data folder that another universe's build wrote is such a seed.
+pub fn check_universe_stamp(universe: Universe, source: &str) -> Result<(), String> {
+    let built_for = selected_universe();
+    if universe == built_for {
         return Ok(());
     }
     Err(format!(
-        "{source} is a {} universe seed, but this executor selected {}. Refusing to mix universe \
-         data. Explicitly pass --universe {} to both init and run, or choose this universe's \
-         own data folder.",
-        seed.universe, built_for, seed.universe,
+        "{source} is a {universe} universe seed, but this executor selected {built_for}. Refusing \
+         to mix universe data. Explicitly pass --universe {universe} to both init and run, or \
+         choose this universe's own data folder.",
     ))
 }
 
@@ -988,7 +994,7 @@ mod tests {
     }
 
     /// The seed this build writes at `init` names its universe's identity store
-    /// (`https://store.ad4m.dev`) with a key the executor can match against a signed head.
+    /// (`https://store-dev.coasys.app`) with a key the executor can match against a signed head.
     #[test]
     fn the_embedded_seed_names_the_universes_identity_store() {
         let seed: BootstrapSeed =

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints the SHA-256 line of a release asset, as `sha256sum` writes it, under the name the asset
-# is published with (not the path it was built at). The release workflows upload the line as
+# is published with (not the path it was built at). The release workflow uploads the line as
 # `<asset>.sha256` beside the asset, so a download checks with
 #
 #   sha256sum -c <asset>.sha256          # Linux
