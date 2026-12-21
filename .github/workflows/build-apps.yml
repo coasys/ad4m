@@ -575,14 +575,17 @@ jobs:
           production_store_url: ${{ vars.PRODUCTION_IDENTITY_STORE_URL }}
           production_store_keys: ${{ vars.PRODUCTION_IDENTITY_STORE_KEYS }}
 
+      # Each universe has its own Netlify site, so each can carry its own custom domain:
+      # NETLIFY_STAGING_SITE_ID (staging.coasys.app) and NETLIFY_SITE_ID (production).
       - name: Require the Netlify secrets
         if: inputs.publish
         uses: ./.github/actions/require-secrets
         env:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
           NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          NETLIFY_STAGING_SITE_ID: ${{ secrets.NETLIFY_STAGING_SITE_ID }}
         with:
-          names: NETLIFY_AUTH_TOKEN NETLIFY_SITE_ID
+          names: NETLIFY_AUTH_TOKEN ${{ inputs.channel == 'production' && 'NETLIFY_SITE_ID' || 'NETLIFY_STAGING_SITE_ID' }}
 
       - uses: ./.github/actions/setup-build-we
 
@@ -599,17 +602,18 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel }}
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          # Safe only because the require step above demands the channel's own secret: an
+          # empty production id would otherwise fall through to the staging site.
+          NETLIFY_SITE_ID: ${{ inputs.channel == 'production' && secrets.NETLIFY_SITE_ID || secrets.NETLIFY_STAGING_SITE_ID }}
         run: |
           case "$CHANNEL" in
-            production) where=--prod ;;
-            staging) where=--alias=staging ;;
+            production | staging) ;;
             *) echo "::error::unknown channel '$CHANNEL'"; exit 1 ;;
           esac
           deploy="$(mktemp -d)"
           cp -R we/apps/we-web/dist "$deploy/dist"
           cd "$deploy"
-          npx --yes netlify-cli@27.25.0 deploy --dir=dist --no-build "$where"
+          npx --yes netlify-cli@27.25.0 deploy --dir=dist --no-build --prod
 
       - name: Clean persistent checkout
         if: ${{ always() && runner.environment == 'self-hosted' }}
