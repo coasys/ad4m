@@ -4,6 +4,10 @@
 #
 #   restrict,command="<checkout>/deploy/services/ssh-command.sh production" ssh-ed25519 AAAA… deploy-production
 #
+# A key for one service only names it after the environment:
+#
+#   restrict,command="<checkout>/deploy/services/ssh-command.sh production hosting-index" ssh-ed25519 AAAA… index-production
+#
 # The client's command (SSH_ORIGINAL_COMMAND) may only be one of:
 #
 #   deploy <service> <image@sha256:digest>
@@ -15,6 +19,7 @@ set -euo pipefail
 
 ENVIRONMENT=${1:-}
 [[ $ENVIRONMENT =~ ^(staging|production)$ ]] || { echo "ssh-command: authorized_keys names no environment" >&2; exit 2; }
+ONLY=${2:-}
 DEPLOY=${COASYS_DEPLOY_SCRIPT:-$(dirname "$(readlink -f "$0")")/deploy.sh}
 
 read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}"
@@ -22,6 +27,9 @@ refuse() { echo "ssh-command: refused '${SSH_ORIGINAL_COMMAND:-}': $1" >&2; exit
 
 ((${#words[@]} >= 2)) || refuse "expected deploy <service> <image>, rollback <service> or status <service>"
 [[ ${words[1]} =~ ^(identity-store|link-server|hosting-index)$ ]] || refuse "unknown service"
+# A second word in authorized_keys limits the key to that one service (a key held by another
+# repository, such as the hosting index's).
+[[ -z $ONLY || ${words[1]} == "$ONLY" ]] || refuse "this key may only touch $ONLY"
 case "${words[0]} ${#words[@]}" in
   'deploy 3') exec "$DEPLOY" "${words[1]}" "$ENVIRONMENT" "${words[2]}" ;;
   'rollback 2' | 'status 2') exec "$DEPLOY" "${words[0]}" "${words[1]}" "$ENVIRONMENT" ;;

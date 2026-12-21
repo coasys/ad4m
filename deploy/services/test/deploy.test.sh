@@ -7,9 +7,9 @@
 # fails (nothing runs), the rollback subcommand, and the refusals (a tag, a foreign
 # repository, an env file everyone can read).
 #
-# The hosting index's image is built from another repository (coasys/adam-executor-index): its
-# cases run only when DEPLOY_TEST_INDEX_IMAGE names a built image, and are skipped (with a
-# message) when it is unset.
+# The hosting index's image is built from another repository (coasys/adam-executor-index). Its
+# cases use that image when DEPLOY_TEST_INDEX_IMAGE names a built one, and otherwise a stand-in
+# with the same contract (port 3000, /hosts, data in /data, uid 1000).
 #
 # Needs docker, curl, jq, flock. Builds the two images from this checkout unless
 # DEPLOY_TEST_STORE_IMAGE / DEPLOY_TEST_LINK_IMAGE name built ones. Every container, volume
@@ -247,23 +247,27 @@ check "deploying the running image again succeeds" deploy $S production "$STORE_
 check "and records it" eq "$(status $S production deployed_image)" "$STORE_V1"
 check "keeping the recorded one to go back to" eq "$(status $S production previous_image)" "$STORE_V2"
 
-# --- The hosting index: the same script, its own table (only with a built image).
+# --- The hosting index: the same script, its own table (port 3000, /hosts, /data).
+X=hosting-index
 if [[ -n ${DEPLOY_TEST_INDEX_IMAGE:-} ]]; then
-  X=hosting-index
-  INDEX_V1=$(derive "$DEPLOY_TEST_INDEX_IMAGE" hosting-index 'LABEL test.version=1')
-  # A throwaway secret for the test only.
-  env_file $X staging $((PORT_BASE + 3)) "JWT_SECRET=$(openssl rand -hex 32)"
-  check "the hosting index deploys" deploy $X staging "$INDEX_V1"
-  check "its /hosts answers" healthy $((PORT_BASE + 3)) /hosts
-  check "it runs its digest" eq "$(running_image $X staging)" "$INDEX_V1"
-  check "the port is bound to localhost only" bash -c "docker port $(container $X staging) 3000/tcp | grep -q '^127.0.0.1:'"
-  check "its database is in the data volume" bash -c "docker run --rm -v $P-$X-staging-data:/data --entrypoint ls $INDEX_V1 /data | grep -q '^index.db'"
-  check "it runs as uid 1000" eq "$(docker exec "$(container $X staging)" id -u)" 1000
-  check "DEPLOY_* settings stay out of the container" bash -c "! docker exec $(container $X staging) env | grep -q '^DEPLOY_'"
-  check "status records it" eq "$(status $X staging last_result)" deployed
+  INDEX_BASE=$DEPLOY_TEST_INDEX_IMAGE
 else
-  echo "skipped - the hosting index cases: DEPLOY_TEST_INDEX_IMAGE is not set"
+  # A stand-in with the index's contract: it listens on $PORT, answers only /hosts, and writes
+  # index.db in /data, as uid 1000.
+  INDEX_BASE=$(derive "$LINK_BASE" index-standin 'HEALTHCHECK NONE' 'WORKDIR /' \
+    "CMD [\"node\", \"-e\", \"require('fs').writeFileSync('/data/index.db', ''), require('http').createServer((q, s) => { s.statusCode = q.url === '/hosts' ? 200 : 404, s.end() }).listen(process.env.PORT)\"]")
 fi
+INDEX_V1=$(derive "$INDEX_BASE" hosting-index 'LABEL test.version=1')
+# A throwaway secret for the test only.
+env_file $X staging $((PORT_BASE + 3)) "JWT_SECRET=$(openssl rand -hex 32)"
+check "the hosting index deploys" deploy $X staging "$INDEX_V1"
+check "its /hosts answers" healthy $((PORT_BASE + 3)) /hosts
+check "it runs its digest" eq "$(running_image $X staging)" "$INDEX_V1"
+check "the port is bound to localhost only" bash -c "docker port $(container $X staging) 3000/tcp | grep -q '^127.0.0.1:'"
+check "its database is in the data volume" bash -c "docker run --rm -v $P-$X-staging-data:/data --entrypoint ls $INDEX_V1 /data | grep -q '^index.db'"
+check "it runs as uid 1000" eq "$(docker exec "$(container $X staging)" id -u)" 1000
+check "DEPLOY_* settings stay out of the container" bash -c "out=\$(docker exec $(container $X staging) env) && ! grep -q '^DEPLOY_' <<<\"\$out\""
+check "status records it" eq "$(status $X staging last_result)" deployed
 
 # --- The registry is down: a digest already on the host still deploys.
 docker stop "$P-registry" >/dev/null

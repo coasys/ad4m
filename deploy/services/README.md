@@ -409,8 +409,16 @@ Back up the volume as in step 8.
 
 The index repository's own workflow (`.github/workflows/image.yml`) builds the image on each push
 to `main` and deploys it through the same forced command: staging at once, production after a
-reviewer approves. It uses the keys of step 6 (one host key line serves both repositories) in
-the environments `staging` and `production` of that repository, with the same names
+reviewer approves. It has its own key per environment, made as in step 6 but named
+`index-<env>`, whose `authorized_keys` line names the service after the environment, so the key
+can touch only the index:
+
+```bash
+echo "restrict,command=\"/home/coasys-deploy/ad4m-scripts/deploy/services/ssh-command.sh <env> hosting-index\" $(cat /tmp/index-<env>.pub)" \
+  | sudo -u coasys-deploy tee -a ~coasys-deploy/.ssh/authorized_keys >/dev/null
+```
+
+The environments `staging` and `production` of that repository hold it with the same names
 (`DEPLOY_SSH_KEY`, `DEPLOY_SSH_TARGET`, `DEPLOY_SSH_KNOWN_HOSTS`) and the variable
 `HOSTING_INDEX_URL`. Environments in a private repository need the GitHub Team plan. Until then,
 deploy by hand as above.
@@ -420,9 +428,9 @@ deploy by hand as above.
 | File | What |
 |---|---|
 | `deploy.sh` | the deploy, `rollback`, `status` and `keygen`; the per-service table is at its top |
-| `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the three services through, for the environment `authorized_keys` names |
+| `ssh-command.sh` | the deploy key's forced command: lets only `deploy`, `rollback` and `status` of the three services through, for the environment `authorized_keys` names, and only of the one service it names after the environment |
 | `http-ok.sh` | the health check of `deploy.sh`'s gate and of the workflow's public check: a full 2xx answer, no redirect followed, no cut-off body |
-| `test/deploy.test.sh` | the script against real Docker: the two service images of this repository (and the hosting index's, when `DEPLOY_TEST_INDEX_IMAGE` names a built one; else those cases are skipped), a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
+| `test/deploy.test.sh` | the script against real Docker: the two service images of this repository (and the hosting index's, when `DEPLOY_TEST_INDEX_IMAGE` names a built one; else a stand-in with its contract), a local registry, health, no-op, rollback of an image that exits, never answers or cannot be pulled, the first failed deploy |
 | `test/ssh-command.test.sh` | the forced command against a stub `deploy.sh`: the allowed commands, the environment, refusals; no Docker |
 | `test/http-ok.test.sh` | `http-ok.sh` against a local server: a full 200 passes; a redirect, a 500, a cut-off 200 and a stalled 200 fail; no Docker |
 | `../../.github/workflows/services.yml` | the workflow |
@@ -437,5 +445,5 @@ deploy/services/test/deploy.test.sh        # builds identity-store and link-serv
 Expect `all checks passed`; containers and volumes it makes are named `coasys-deploytest-*` and removed
 on exit. `DEPLOY_TEST_STORE_IMAGE` and `DEPLOY_TEST_LINK_IMAGE` name images already built.
 `DEPLOY_TEST_INDEX_IMAGE` names a built hosting-index image (`docker build` in `coasys/adam-executor-index`);
-without it the test skips the index cases and says so. CI's
+without it the index cases use a stand-in image with the same port, health path, data folder and user. CI's
 `deploy-scripts` job runs shellcheck on these scripts, `ssh-command.test.sh` and `http-ok.test.sh`, not the Docker test.

@@ -16,19 +16,21 @@ fails=0
 IMG=ghcr.io/coasys/identity-store@sha256:$(printf 'a%.0s' {1..64})
 INDEX_IMG=ghcr.io/coasys/hosting-index@sha256:$(printf 'b%.0s' {1..64})
 
-# passes <environment> <client command> <expected stub output>
+# passes <authorized_keys words> <client command> <expected stub output>
 passes() {
-  local out
-  if out=$(SSH_ORIGINAL_COMMAND=$2 "$CMD" "$1" 2>&1) && [[ $out == "$3" ]]; then
+  local out key
+  read -r -a key <<<"$1"
+  if out=$(SSH_ORIGINAL_COMMAND=$2 "$CMD" "${key[@]}" 2>&1) && [[ $out == "$3" ]]; then
     echo "ok - $1: '$2'"
   else
     echo "not ok - $1: '$2' gave '$out', expected '$3'"; fails=$((fails + 1))
   fi
 }
-# refused <environment> <client command>
+# refused <authorized_keys words> <client command>
 refused() {
-  local out
-  if out=$(SSH_ORIGINAL_COMMAND=$2 "$CMD" "$1" 2>&1); then
+  local out key
+  read -r -a key <<<"$1"
+  if out=$(SSH_ORIGINAL_COMMAND=$2 "$CMD" "${key[@]}" 2>&1); then
     echo "not ok - $1: '$2' was let through: '$out'"; fails=$((fails + 1))
   elif [[ $out == args:* ]]; then
     echo "not ok - $1: '$2' reached deploy.sh"; fails=$((fails + 1))
@@ -60,6 +62,13 @@ refused production "sh -c id"
 refused production "status identity-store;id"
 refused "" "status identity-store"
 refused development "status identity-store"
+
+# A key limited to one service reaches only that service.
+passes "staging hosting-index" "deploy hosting-index $INDEX_IMG" "args: hosting-index staging $INDEX_IMG"
+passes "production hosting-index" "status hosting-index" "args: status hosting-index production"
+refused "staging hosting-index" "deploy identity-store $IMG"
+refused "production hosting-index" "rollback link-server"
+refused "production hosting-idx" "status hosting-index"
 
 # A word with shell syntax reaches deploy.sh as one plain argument (which refuses it as an
 # image), never a shell.
