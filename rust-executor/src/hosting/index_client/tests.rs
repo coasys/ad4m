@@ -70,6 +70,9 @@ pub(crate) struct Fake {
     pub(crate) lose_publish_answer: Mutex<bool>,
     /// Answer 500 to `GET /me`.
     pub(crate) fail_me: Mutex<bool>,
+    /// Answer `DELETE /listing` with a 404 and this body (a wrong path, a proxy: not the index's
+    /// own not-found answer), touching nothing.
+    pub(crate) foreign_delete_404: Mutex<Option<Value>>,
 }
 
 pub(crate) type Shared = Arc<Fake>;
@@ -195,6 +198,9 @@ async fn delete_listing(
     h: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     authorise(&f, &h)?;
+    if let Some(body) = f.foreign_delete_404.lock().unwrap().clone() {
+        return Err((StatusCode::NOT_FOUND, Json(body)));
+    }
     let mut listing = f.listing.lock().unwrap();
     // As the index does: a withdrawal with no listing is a 404.
     let Some(l) = listing.as_mut() else {
@@ -294,6 +300,46 @@ async fn a_withdrawal_with_no_listing_at_the_index_succeeds() {
         .unwrap();
     assert!(!client.withdraw(&session).await.unwrap());
     assert!(client.me(&session).await.unwrap().listing.is_none());
+}
+
+/// A 404 is "no listing" only with the index's own `NOT_FOUND` code: from a wrong path or a proxy
+/// (a JSON body with another code, or none) it says nothing about the listing.
+#[tokio::test]
+async fn a_foreign_404_to_a_withdrawal_is_an_error_not_no_listing() {
+    let (client, fake) = start().await;
+    let session = client
+        .sign_in(&signer(), SCID, 1_760_500_000)
+        .await
+        .unwrap();
+    for body in [
+        json!({ "error": { "code": "proxy", "message": "no route" } }),
+        Value::Null,
+        json!("<html>404</html>"),
+    ] {
+        *fake.foreign_delete_404.lock().unwrap() = Some(body.clone());
+        match client.withdraw(&session).await {
+            Err(IndexError::Refused { status: 404, .. }) => {}
+            other => panic!("{body}: expected a refusal, got {other:?}"),
+        }
+    }
+}
+
+/// A URL with a user name or password is two indexes in one spelling, and its password would
+/// be stored and printed: it is refused, without the message repeating it.
+#[test]
+fn an_index_url_with_credentials_is_refused() {
+    for url in [
+        "https://user:s3cret@index.example/v1/index",
+        "https://user@index.example/v1/index",
+        "https://:s3cret@index.example/v1/index",
+        "http://user:s3cret@127.0.0.1:1/v1/index",
+    ] {
+        let err = IndexClient::new(url)
+            .err()
+            .unwrap_or_else(|| panic!("{url}"));
+        assert!(matches!(err, IndexError::Malformed(_)), "{url}: {err:?}");
+        assert!(!err.to_string().contains("s3cret"), "{url}: {err}");
+    }
 }
 
 /// One index has one URL, whichever way it is spelled; a record stored with another spelling is

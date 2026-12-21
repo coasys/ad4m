@@ -1,16 +1,21 @@
-//! `POST /api/v1/rpc`: the executor's open methods over plain HTTP.
+//! `POST /api/v1/rpc`: `host.info` over plain HTTP.
 //!
 //! The executor's RPC is a WebSocket, which a server-side fetch (the hosting index's health
 //! check reading `host.info`) cannot use. This route takes `{"method": "...", "params": {...}}`
 //! and runs the method through the same handler map the socket uses, so no method has code
-//! of its own here. Only a method whose guard is [`Guard::Open`] runs: those check nothing of
-//! the caller, so what they answer is what an anonymous socket gets. Every other method
-//! answers 403 `forbidden`, an unknown one 404 `not-found`.
+//! of its own here. Only the methods of [`ALLOWED`] run, and each must also be
+//! [`Guard::Open`]. Every other known method answers 403 `forbidden`, an unknown one 404
+//! `not-found`.
+//!
+//! The allow-list is `host.info` alone, because the global CORS layer covers the route (any
+//! origin, Private Network Access) and so any web page in the user's browser can call it. A
+//! read-only method answers a page what any anonymous caller can already read. A method with a
+//! side effect (`host.join` spends a budget and starts a join, `user.sessionChallenge` takes
+//! a slot of a pool) stays on the WebSocket. The route does not read `X-Forwarded-For`: a page
+//! can set it on each fetch.
 //!
 //! No token and no session are read: the caller is anonymous, on any listener, including a
-//! loopback one (the "no token on loopback is the operator" rule does not apply here). The
-//! global CORS layer covers the route (any origin, no credentials are read, so a page that
-//! calls it learns only what any anonymous caller can already fetch or read over the socket).
+//! loopback one (the "no token on loopback is the operator" rule does not apply here).
 //!
 //! Success is `200 {"result": ...}`. A failure is `{"error": {"code": "...", "message": "..."}}`
 //! with the method's own code when it names one (`error.data.code`, e.g. `not-a-host`), else the
@@ -33,6 +38,11 @@ use crate::types::RequestContext;
 
 use super::guards::Guard;
 use super::ws_handler::{HandlerMap, WsRpcError};
+
+/// The methods the route runs: the one the hosting index's health check reads. A method added
+/// here is callable by any web page, so it must read only, and tell an anonymous caller only
+/// what that caller may already learn.
+const ALLOWED: &[&str] = &["host.info"];
 
 /// The largest request body: a method name and its params, never data.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -72,12 +82,11 @@ fn failure(e: &WsRpcError) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
 }
 
-/// Runs the open method the body names; see the module comment.
+/// Runs the allowed method the body names; see the module comment.
 pub async fn http_rpc(
     Extension(handler_map): Extension<Arc<HandlerMap>>,
     reach: ListenerReach,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: axum::http::HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let body = match body {
@@ -115,18 +124,16 @@ pub async fn http_rpc(
         None => {
             return failure(&WsRpcError::not_found(format!("Unknown type: {method}")));
         }
-        Some(Guard::Open) => {}
+        Some(Guard::Open) if ALLOWED.contains(&method) => {}
         Some(_) => {
             return failure(&WsRpcError::forbidden(format!(
-                "{method} is not open to callers without a token; use the WebSocket"
+                "{method} is not served over HTTP; use the WebSocket"
             )));
         }
     }
-    let peer = connect_info.map(|info| info.0 .0);
-    let mut ctx = RequestContext::anonymous(reach, peer.map(|p| p.ip()));
-    // `host.join` budgets by the client behind a trusted proxy, as on the socket.
-    ctx.client_ip = peer.map(|p| super::ws_rpc::resolved_client_ip(p, &headers));
-    let ctx = Arc::new(ctx);
+    // The socket's own peer; no forwarding header is read.
+    let peer = connect_info.map(|info| info.0 .0.ip());
+    let ctx = Arc::new(RequestContext::anonymous(reach, peer));
     match handler_map.dispatch(method, params, ctx).await {
         Ok(result) => Json(json!({ "result": result })).into_response(),
         Err(e) => failure(&e),

@@ -26,7 +26,9 @@ const originalWebSocket = (global as any).WebSocket;
  * The only real HTTP endpoints on the server are:
  *   GET  /           — server info
  *   GET  /health     — health check
+ *   POST /api/v1/rpc — `host.info` only, for the hosting index's health check
  *   POST /api/v1/ai/transcription/feed — binary PCM audio (not JSON)
+ *   plus the OpenAI-compatible routes under /v1 and /api/v1/openai/v1
  */
 
 // ===================== WS RPC MOCK RESPONSES =====================
