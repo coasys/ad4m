@@ -189,7 +189,9 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     let p: DataExportPrepareParams = params(raw)?;
     let who = person(&ctx);
     let now = now_secs();
-    transfer::may_prepare(&who, now)?;
+    // Admitted before the read: the read and the encoding hold their share of the host's
+    // export budget, so concurrent exports stay within it at their peak.
+    let reservation = transfer::reserve_export(&who, now)?;
     let did_scid = match ctx.user_did() {
         Some(did) => tenants::live_tenant_of_device(did)?.map(|t| t.row.did_scid),
         None => None,
@@ -211,7 +213,7 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
         ExportError::Failed(why) => WsRpcError::internal(why),
     })?;
     let prepared = transfer::prepare(
-        &who,
+        reservation,
         transfer::encode(&file, transfer::MAX_EXPORT_BYTES)?,
         file.perspectives.iter().map(|p| p.uuid.clone()).collect(),
         now,

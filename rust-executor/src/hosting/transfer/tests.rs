@@ -272,3 +272,28 @@ fn the_host_holds_a_bounded_total_of_open_exports() {
     assert!(t.prepared.get("p-two").is_none_or(|times| times.is_empty()));
     t.prepare_within("p-two", big(40), vec![], T0, 100).unwrap();
 }
+
+#[test]
+fn an_export_holds_its_share_of_the_host_budget_from_before_its_read() {
+    let mut t = Transfers::default();
+    t.reserve_within("p-a", T0, 60, 100).unwrap();
+    // A second read would pass 100 with the first one's hold: refused before it reads anything.
+    assert_eq!(
+        t.reserve_within("p-b", T0, 60, 100),
+        Err(TransferError::Busy)
+    );
+    // One export per person, while it is still being read too.
+    assert_eq!(
+        t.reserve_within("p-a", T0, 10, 100),
+        Err(TransferError::Busy)
+    );
+    // A finished file counts beside the holds of the reads.
+    assert_eq!(
+        t.prepare_within("p-c", big(50), vec![], T0, 100),
+        Err(TransferError::Busy)
+    );
+    t.release("p-a");
+    t.reserve_within("p-b", T0, 60, 100).unwrap();
+    t.release("p-b");
+    t.prepare_within("p-b", big(60), vec![], T0, 100).unwrap();
+}
