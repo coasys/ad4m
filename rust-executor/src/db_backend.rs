@@ -465,6 +465,11 @@ macro_rules! ad4m_db_methods {
 
             // Hosting: tenants, invites, AI-run counts (`db/hosting.rs`)
             fn insert_tenant(&self, tenant: &TenantRow) -> Ad4mDbResult<TenantInsert>;
+            fn insert_tenant_spending(
+                &self,
+                tenant: &TenantRow,
+                spend: Option<(&str, u64)>
+            ) -> Ad4mDbResult<Promotion>;
             fn tenant(&self, id: &str) -> Ad4mDbResult<Option<TenantRow>>;
             fn live_tenant_of(&self, did_scid: &str) -> Ad4mDbResult<Option<TenantRow>>;
             fn live_tenant_of_device(&self, device_did: &str) -> Ad4mDbResult<Option<TenantRow>>;

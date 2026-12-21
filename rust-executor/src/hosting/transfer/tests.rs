@@ -227,7 +227,7 @@ fn an_import_with_the_wrong_hash_or_too_many_bytes_is_refused() {
 
 #[test]
 fn a_file_goes_through_gzip_and_back_and_a_bomb_stops_at_the_limit() {
-    let bytes = encode(&file()).unwrap();
+    let bytes = encode(&file(), MAX_IMPORT_BYTES).unwrap();
     assert_eq!(&bytes[..2], &[0x1f, 0x8b], "gzip");
     assert_eq!(decode(&bytes, MAX_IMPORT_BYTES).unwrap(), file());
     assert!(matches!(
@@ -240,9 +240,35 @@ fn a_file_goes_through_gzip_and_back_and_a_bomb_stops_at_the_limit() {
     ));
     let mut other = file();
     other.version = 2;
-    let other = encode(&other).unwrap();
+    let other = encode(&other, MAX_IMPORT_BYTES).unwrap();
     assert!(matches!(
         decode(&other, MAX_IMPORT_BYTES),
         Err(TransferError::Invalid(_))
     ));
+}
+
+#[test]
+fn a_file_over_the_export_limit_is_refused_before_it_is_gzipped() {
+    let json_len = serde_json::to_vec(&file()).unwrap().len() as u64;
+    assert!(encode(&file(), json_len).is_ok());
+    assert_eq!(
+        encode(&file(), json_len - 1),
+        Err(TransferError::TooLarge {
+            bytes: json_len,
+            max: json_len - 1
+        })
+    );
+}
+
+#[test]
+fn the_host_holds_a_bounded_total_of_open_exports() {
+    let mut t = Transfers::default();
+    t.prepare_within("p-one", big(60), vec![], T0, 100).unwrap();
+    // 60 held + 50 would pass 100: refused, and it does not count against the hourly limit.
+    assert_eq!(
+        t.prepare_within("p-two", big(50), vec![], T0, 100),
+        Err(TransferError::Busy)
+    );
+    assert!(t.prepared.get("p-two").is_none_or(|times| times.is_empty()));
+    t.prepare_within("p-two", big(40), vec![], T0, 100).unwrap();
 }

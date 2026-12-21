@@ -101,7 +101,8 @@ pub async fn send_verification_email(
 /// Create a new user: create its managed agent's key, save the wallet, add the user to the DB.
 /// Returns the agent's DID.
 pub fn create_user(email: &str, password: &str) -> Result<String, String> {
-    let (did, shared) = create_local_user(email, password, &mut |_| Ok(None))?;
+    let (_, prepared) = prepare_local_user(email, password)?;
+    let (did, shared) = create_local_user(prepared, &mut |_| Ok(None))?;
     publish_user(email, &did, shared);
     Ok(did)
 }
@@ -111,17 +112,18 @@ pub struct NewUserRecord {
     password_hash: String,
 }
 
-/// [`create_user`] without its records in the shared database: the agent's key, the saved
-/// wallet and the local user row. `record` runs with the agent's DID after the key is made and
-/// before the user row, the login, is written: a `record` that fails leaves no account anyone can
-/// sign in to. A tenant record it answers is written in the same transaction as the login, so a
-/// stop between the two leaves neither. The caller publishes the shared records (`publish_user`)
-/// once whatever else must be written with the user is.
-pub fn create_local_user(
-    email: &str,
-    password: &str,
-    record: &mut dyn FnMut(&str) -> Result<Option<crate::db::TenantRow>, String>,
-) -> Result<(String, NewUserRecord), String> {
+/// What [`prepare_local_user`] made for [`create_local_user`]: the agent's key, named by its DID,
+/// and the password hash.
+pub struct PreparedUser {
+    email: String,
+    did: String,
+    password_hash: String,
+}
+
+/// The slow part of a sign-up, which needs no slot: the checks that the email is free, the
+/// agent's key, the saved wallet and the password hash. Answers the agent's DID and what
+/// [`create_local_user`] writes.
+pub fn prepare_local_user(email: &str, password: &str) -> Result<(String, PreparedUser), String> {
     check_executor_unlocked()?;
 
     // Check if user already exists (local DB or shared DB) before creating a key: a key made
@@ -166,13 +168,38 @@ pub fn create_local_user(
     let password_hash =
         Ad4mDb::hash_password(password).map_err(|e| format!("Failed to hash password: {}", e))?;
 
+    Ok((
+        did.clone(),
+        PreparedUser {
+            email: email.to_string(),
+            did,
+            password_hash,
+        },
+    ))
+}
+
+/// [`create_user`] after [`prepare_local_user`], without its records in the shared database: the
+/// local user row. `record` runs with the agent's DID before the user row, the login, is
+/// written: a `record` that fails leaves no account anyone can
+/// sign in to. A tenant record it answers is written in the same transaction as the login, so a
+/// stop between the two leaves neither. The caller publishes the shared records (`publish_user`)
+/// once whatever else must be written with the user is.
+pub fn create_local_user(
+    prepared: PreparedUser,
+    record: &mut dyn FnMut(&str) -> Result<Option<crate::db::TenantRow>, String>,
+) -> Result<(String, NewUserRecord), String> {
+    let PreparedUser {
+        email,
+        did,
+        password_hash,
+    } = prepared;
     let tenant = record(&did)?;
 
     // Add user to local DB: the login, written last
     let db = crate::db_backend::db_backend();
     match tenant {
         Some(tenant) => db
-            .add_user_with_tenant(&tenant, &did, email, &password_hash)
+            .add_user_with_tenant(&tenant, &did, &email, &password_hash)
             .map_err(|e| e.to_string())
             .and_then(|written| match written {
                 crate::db::TenantInsert::Inserted => Ok(()),
@@ -181,7 +208,7 @@ pub fn create_local_user(
                 }
             }),
         None => db
-            .add_user_prehashed(&did, Some(email), Some(&password_hash))
+            .add_user_prehashed(&did, Some(&email), Some(&password_hash))
             .map_err(|e| e.to_string()),
     }
     .map_err(|e| format!("Failed to add user: {}", e))?;
@@ -673,7 +700,8 @@ mod tests {
         crate::test_utils::setup_agent();
         let email = "record-fails@example.org";
         let mut seen = None;
-        let result = create_local_user(email, "a-password", &mut |did| {
+        let (_, prepared) = prepare_local_user(email, "a-password").expect("prepared");
+        let result = create_local_user(prepared, &mut |did| {
             seen = Some(did.to_string());
             Err("the tenant record failed".into())
         });
