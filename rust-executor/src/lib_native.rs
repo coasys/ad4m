@@ -325,11 +325,45 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             std::env::var(key).ok()
         })
     {
-        // This precedes logger initialization; stderr makes a CLI refusal actionable too.
-        eprintln!("Universe configuration refused: {e}");
+        // `exit_when_api_fails` prints the reason on stderr: this precedes the logger.
         return refused_start(
-            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+            exit::StartRefused::new(
+                exit::ExitReason::ConfigRefused,
+                format!("Universe configuration refused: {e}"),
+            )
+            .into(),
         );
+    }
+
+    // The folder's own seed, written by an older build of this universe, is replaced with this
+    // build's before it is loaded (`init::refresh_outdated_seed`): otherwise every folder made
+    // before a seed field became required refuses to start. The folder's lock is taken first, so
+    // a seed is never rewritten under an executor running on it; the lock taken below keeps it.
+    if config.bootstrap_seed.is_none() {
+        let folder = config.data_folder();
+        if folder.join("mainnet_seed.seed").exists() {
+            if let Err(e) = exit::hold_data_folder(&folder) {
+                return refused_start(e);
+            }
+            match init::refresh_outdated_seed(&folder) {
+                Ok(Some(reason)) => {
+                    let note = format!(
+                        "Replaced the data folder's seed, written by an older build ({reason}), \
+                         with this build's {} seed. The old one is mainnet_seed.seed.outdated.",
+                        runtime_service::selected_universe()
+                    );
+                    eprintln!("{note}");
+                    warn!("{note}");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return refused_start(
+                        exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string())
+                            .into(),
+                    )
+                }
+            }
+        }
     }
 
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
@@ -1222,6 +1256,9 @@ pub fn exit_when_api_fails(api_thread: JoinHandle<Result<(), AnyError>>) {
             Err(_) => (String::from("the REST API thread panicked"), 1),
         };
         error!("REST API server failed, exiting with {code}: {reason}");
+        // Also on stderr: most refusals come before the logger is installed, and without this
+        // line the process exits with nothing said. A launcher shows its child's last stderr lines.
+        eprintln!("ad4m-executor did not start (exit {code}): {reason}");
         std::process::exit(code);
     });
 }
