@@ -221,10 +221,17 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `SparqlStore::write_generation` and `shapes_generation` (a shape change alters a result without a link write; a peer diff and a
   local commit both advance the write generation through `note_write`). The run is spawned under
   its own deadline gate and takes one of `RECHECK_SLOTS`, so store reads never block async
-  workers; the entry leaves the map when the run settles. A waiter's own gate (deadline, cancel,
-  closed socket) ends its wait only; the last waiter to leave stops the run, and a run still
-  queued for a slot leaves the queue without running (the permit is acquired against the run's
-  cancel token, and the shape wait observes the run's stop). The connection's
+  workers; a run a subscription drives (`RunLane::Subscription` — a model live query's first run
+  and its re-checks) first takes one of `SUB_RUN_SLOTS` — half of `RECHECK_SLOTS`, at least one,
+  so on a one-core executor the whole pool — then its pool slot, and holds both while it runs,
+  so subscription work fills at most the share. A SPARQL live query's first eval and re-checks
+  hold the same share and pool permits through `run_rechecks` (`subscriptions.rs`). A caller that
+  joins a run rides that run's lane: an interactive call sharing a subscription's run queues on
+  the share with it, not on the pool alone. The entry leaves the map when the run settles. A
+  waiter's own gate (deadline, cancel, closed socket) ends its wait only; the last waiter to
+  leave stops the run, and a run still queued for a slot leaves the queue without running (the
+  permit is acquired against the run's cancel token, and the shape wait observes the run's
+  stop). The connection's
   running-query slot is held by the waiter, not the run. The agent is not in the key: a model
   query's result does not depend on who asks (nothing under `model_query/` reads `AgentContext`),
   so two agents' identical queries share one run. A re-check pass groups its subscriptions by

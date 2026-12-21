@@ -1083,6 +1083,14 @@ pub trait ShapeResolver: Send + Sync {
         true
     }
 
+    /// How many members `class` has, when the store answers exactly and
+    /// cheaply (a ready scope index's count). `None` when unknown — the
+    /// class has no ready index — so a plan choice that needs the member
+    /// side's size must not guess.
+    fn member_count(&self, _class: &str) -> Option<usize> {
+        None
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 

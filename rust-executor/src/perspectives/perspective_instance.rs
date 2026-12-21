@@ -918,6 +918,10 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
                 .any(|r| r.class == class)
     }
 
+    fn member_count(&self, class: &str) -> Option<usize> {
+        self.store.scope_member_count(class)
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
         // The read guard is taken and released before the match: a scrutinee
         // temporary lives for the whole match, and the `None` arm takes the
@@ -6723,22 +6727,30 @@ impl PerspectiveInstance {
         }
         let subscribed_query = SubscribedQuery::new(query.clone(), connection_id, subscriber);
         // The first eval runs like a re-check: a synchronous store read on a
-        // blocking thread holding a slot of the subscription share, not on
-        // the caller's worker and not on a connection slot.
+        // blocking thread holding a slot of the subscription share and one
+        // of the run pool — the two permits a subscription model run holds —
+        // not on the caller's worker and not on a connection slot. The
+        // subscribe's deadline covers the wait for both slots too, so an
+        // open whose deadline ends while it is queued ends with the stop,
+        // its registration already torn down.
         let first_result = {
             let perspective = self.clone();
             let stop = stop.clone();
             let query = query.clone();
             async move {
-                subscriptions::run_rechecks(
-                    vec![Box::pin(async move {
-                        perspective.sparql_query_stopped(&stop, &query)
+                let eval = subscriptions::run_rechecks(
+                    vec![Box::pin({
+                        let perspective = perspective.clone();
+                        let stop = stop.clone();
+                        async move { perspective.sparql_query_stopped(&stop, &query) }
                     })],
                     &subscriptions::SUB_RUN_SLOTS,
-                )
-                .await
-                .pop()
-                .unwrap_or_else(|| Err(anyhow!("subscription first run never ran")))
+                    &subscriptions::RECHECK_SLOTS,
+                );
+                stop.race("query", eval)
+                    .await?
+                    .pop()
+                    .unwrap_or_else(|| Err(anyhow!("subscription first run never ran")))
             }
         };
         self.open_subscription(subscription_id, subscribed_query, first_result)
@@ -6982,17 +6994,23 @@ impl PerspectiveInstance {
         }
 
         // Run the re-checks off the async workers, the subscription share of
-        // the slots bounded at once across the executor (the store reads are
-        // blocking). No lock is held meanwhile. Each subscription runs at
-        // most once per pass and passes run one after another, so the
-        // results compared below are the newest.
+        // the slots bounded at once across the executor and a run slot each
+        // — the two permits a subscription model run holds — so they cannot
+        // run beside a full interactive pool (the store reads are blocking).
+        // No lock is held meanwhile. Each subscription runs at most once
+        // per pass and passes run one after another, so the results compared
+        // below are the newest.
         // Every re-check of the pass, the model ones run by the runner too.
         self.metrics.subscription_rechecks.fetch_add(
             (query_futures.len() + model_futures.len()) as u64,
             Ordering::Relaxed,
         );
         let (results, model_results) = future::join(
-            subscriptions::run_rechecks(query_futures, &subscriptions::SUB_RUN_SLOTS),
+            subscriptions::run_rechecks(
+                query_futures,
+                &subscriptions::SUB_RUN_SLOTS,
+                &subscriptions::RECHECK_SLOTS,
+            ),
             future::join_all(model_futures),
         )
         .await;
@@ -7766,6 +7784,45 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// `member_count` is the scope index's count of a ready class: `None`
+    /// while the index cannot answer (no rule, or the build is running), the
+    /// exact number once it can.
+    #[test]
+    fn member_count_is_the_ready_scope_indexs_class_count() {
+        use crate::perspectives::scope_index::test_support::{flag_link, message_shape, T0};
+        use crate::perspectives::scope_index::Readiness;
+        use crate::perspectives::sparql_store::SparqlStore;
+
+        let store = SparqlStore::new(None).unwrap();
+        let cache = std::sync::RwLock::new(std::collections::HashMap::new());
+        let resolver = PerspectiveShapeResolver {
+            cache: &cache,
+            store: &store,
+        };
+        assert_eq!(
+            resolver.member_count("Message"),
+            None,
+            "a class with no rule has no count to give"
+        );
+
+        let shape = Arc::new(message_shape());
+        let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
+        assert_eq!(
+            resolver.member_count("Message"),
+            None,
+            "a class still building has no count to give"
+        );
+
+        let signer = TestSigner::generate();
+        let links: Vec<_> = (0..5u64)
+            .map(|i| flag_link(&signer, &format!("si://msg/{i}"), T0 + i))
+            .collect();
+        store.apply_diff(&[], &links, false).unwrap();
+        store.scope_index_build_now(&rule).unwrap();
+        assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
+        assert_eq!(resolver.member_count("Message"), Some(5));
     }
 
     /// `online_agents` reports co-located managed users with the same

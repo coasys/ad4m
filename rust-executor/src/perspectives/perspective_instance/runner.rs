@@ -54,10 +54,14 @@ type Reply = Result<Arc<str>, Arc<str>>;
 /// Who a run waits for on [`RECHECK_SLOTS`]: an interactive call
 /// (`perspective.modelQuery` and the executor's internal reads) takes a
 /// slot alone, while subscription work — a model subscription's first run
-/// and its re-checks — takes one of [`SUB_RUN_SLOTS`] first, so it can fill
-/// at most that share of the pool and never starve the calls a client is
-/// waiting on. A run's lane is its creator's: a caller that joins a run
-/// someone else started rides that run's lane.
+/// and its re-checks — takes one of [`SUB_RUN_SLOTS`] first and keeps both
+/// while it runs, so it can fill at most that share of the pool and never
+/// starve the calls a client is waiting on. The share is half the pool but
+/// at least one, so on a one-core executor subscription work *can* hold the
+/// whole pool — there is no general slot left to reserve. A run's lane is
+/// its creator's: a caller that joins a run someone else started rides that
+/// run's lane, so an interactive call that joins a subscription run queues
+/// on the subscription's share with it, not on the pool alone.
 #[derive(Clone, Copy)]
 pub(super) enum RunLane {
     Interactive,
@@ -256,7 +260,7 @@ impl PerspectiveInstance {
         #[cfg(not(target_arch = "wasm32"))]
         let joined = {
             let runtime = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(blocking_check(runtime, permit, run.boxed())).await
+            tokio::task::spawn_blocking(blocking_check(runtime, vec![permit], run.boxed())).await
         };
         #[cfg(target_arch = "wasm32")]
         let joined = {

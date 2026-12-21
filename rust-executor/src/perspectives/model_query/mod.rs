@@ -125,6 +125,8 @@ mod links;
 #[cfg(test)]
 mod page_before_resolve_tests;
 #[cfg(test)]
+mod parent_scope_plan_tests;
+#[cfg(test)]
 mod polymorphic_default_tests;
 mod projection;
 #[cfg(test)]

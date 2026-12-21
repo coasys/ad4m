@@ -320,7 +320,9 @@ pub(crate) fn query_deadline() -> Duration {
 /// executor's subscription share of the run slots, so a live query opening
 /// needs no per-connection bound; a page that opens its live queries first
 /// would otherwise hold every slot of its own connection behind them and
-/// queue the reads it is waiting on.
+/// queue the reads it is waiting on. The deadline covers the wait for a
+/// share slot too — an open that is still queued when it ends answers with
+/// the stop instead of taking a slot past its deadline.
 pub(crate) fn subscribe_gate(
     ctx: &crate::types::domain::RequestContext,
     perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
@@ -458,7 +460,7 @@ use super::scope_index::build::{self, BuildMark, BuildProgress, BuildState};
 use super::scope_index::import::{index_import, link_candidates, Candidates};
 use super::scope_index::writer::{ClassRule, QuadReader, ScopeDelta, VerifiedDiff};
 use super::scope_index::ClassId;
-use super::scope_index::{Readiness, ScopeIndex, ScopeReader};
+use super::scope_index::{Readiness, Scope, ScopeIndex, ScopeReader};
 
 /// Scope membership and link changes from a single committed diff.
 pub struct DiffResult {
@@ -3209,6 +3211,22 @@ impl SparqlStore {
             .rules()
             .get(super::scope_index::ClassId::of(class))
             .cloned()
+    }
+
+    /// The number of `class`'s members in the scope index, when the index
+    /// knows them (a ready rule for the class): `None` when there is no
+    /// ready index to ask — no rule, or the build is still running.
+    pub(crate) fn scope_member_count(&self, class: &str) -> Option<usize> {
+        let rule = self.scope_index_rule(class)?;
+        if self.scope_index_readiness(&rule) != Readiness::Ready {
+            return None;
+        }
+        self.scope_reader()
+            .count(&Scope::Class {
+                class: class.to_string(),
+            })
+            .ok()
+            .map(|n| n.max(0) as usize)
     }
 
     /// The scope index's rule epoch: raised each time a rule is installed.
