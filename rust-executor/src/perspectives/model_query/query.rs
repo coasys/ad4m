@@ -29,6 +29,7 @@ use super::types::{
     ScopeDirection, ShapeResolver, SortKey, SparqlPagination, WhereCondition,
 };
 use super::utils::{validate_iri, values_or_str_filter, MAX_INCLUDE_DEPTH};
+use crate::perspectives::sparql_store::TYPE_DIRT_RETRIES;
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use anyhow::Error;
 use serde_json::Value;
@@ -573,21 +574,11 @@ pub(super) async fn select_ids(
     // and run again when the mark moved — the retry finds the changed class
     // dirty and tests the links — and when it will not settle, plan every
     // class structurally.
-    for _ in 0..3 {
-        let before = store.type_dirt();
-        let out = select_ids_once(stop, store, shape, query_input, resolver, property).await?;
-        if store.type_dirt() == before {
-            return Ok(out);
-        }
-    }
-    select_ids_once(
-        stop,
-        store,
-        shape,
-        query_input,
-        &NoTypeRules(resolver),
-        property,
-    )
+    retry_on_dirt(store, |structural: bool| async move {
+        let no_rules = NoTypeRules(resolver);
+        let resolver: &dyn ShapeResolver = if structural { &no_rules } else { resolver };
+        select_ids_once(stop, store, shape, query_input, resolver, property).await
+    })
     .await
 }
 
@@ -690,23 +681,29 @@ pub(super) async fn execute_model_query_inner(
     // across the run and run it again when the mark moved — the retry finds
     // the changed classes dirty and tests the links — and when it will not
     // settle, plan every class structurally.
-    for _ in 0..3 {
+    retry_on_dirt(store, |structural: bool| async move {
+        let no_rules = NoTypeRules(resolver);
+        let resolver: &dyn ShapeResolver = if structural { &no_rules } else { resolver };
+        execute_model_query_once(stop, store, shape, query_input, resolver, depth).await
+    })
+    .await
+}
+
+/// Runs `run(false)` until the type dirt is the same before and after it, at most
+/// [`TYPE_DIRT_RETRIES`] times; then `run(true)`, which plans every class
+/// structurally ([`NoTypeRules`]) so no rebuild can cross it.
+async fn retry_on_dirt<T, F: std::future::Future<Output = Result<T, Error>>>(
+    store: &SparqlStore,
+    run: impl Fn(bool) -> F,
+) -> Result<T, Error> {
+    for _ in 0..TYPE_DIRT_RETRIES {
         let before = store.type_dirt();
-        let out =
-            execute_model_query_once(stop, store, shape, query_input, resolver, depth).await?;
+        let out = run(false).await?;
         if store.type_dirt() == before {
             return Ok(out);
         }
     }
-    execute_model_query_once(
-        stop,
-        store,
-        shape,
-        query_input,
-        &NoTypeRules(resolver),
-        depth,
-    )
-    .await
+    run(true).await
 }
 
 /// `resolver` reporting no usable type rule on any class: the last attempt of

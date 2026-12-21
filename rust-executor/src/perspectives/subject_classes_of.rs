@@ -361,7 +361,7 @@ pub(crate) fn indexed_class_iris_of(
     // dirt write, so a rebuild that cleaned up after itself between the two reads
     // counts as a move too; when it does not settle, every class is tested on the
     // links.
-    for _ in 0..3 {
+    for _ in 0..crate::perspectives::sparql_store::TYPE_DIRT_RETRIES {
         let before = store.type_dirt();
         #[cfg(test)]
         DIRT_MID_READ.with(|mark| {

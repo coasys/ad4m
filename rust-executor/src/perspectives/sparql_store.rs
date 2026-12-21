@@ -1987,6 +1987,10 @@ impl Drop for SetWhileHeld<'_> {
     }
 }
 
+/// How often a reader that crossed a type-dirt change runs again before it
+/// plans every class structurally.
+pub(crate) const TYPE_DIRT_RETRIES: usize = 3;
+
 /// Oxigraph-backed SPARQL store for AD4M link data.
 /// Uses RDF 1.2 reifiers: direct triples in default graph with metadata
 /// attached via `rdf:reifies` triple terms.
