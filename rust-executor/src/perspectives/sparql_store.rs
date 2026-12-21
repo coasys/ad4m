@@ -3458,46 +3458,72 @@ impl SparqlStore {
         if !rebuild_owed && pending.is_empty() && *old == rules {
             return Ok(0);
         }
-        let held = if rebuild_owed || *old == TypeRules::default() {
-            // Every derived graph owes a full rebuild: the import marked the index dirty
-            // before its load committed, and the mark and `rebuild_all_owed` stay until
-            // this rebuild succeeds. So readers already test the links, and the graphs
-            // may be cleared and written chunk by chunk: one transaction would slow every
-            // read of the rebuild, and its commit, faster than linearly. The first
-            // install of a stored store is the same shape again: every class's rows are
-            // stale or absent, and the whole rebuild cleans the graphs — the pending set
-            // `pending` was taken is covered by it.
-            type_index::rebuild_committed(&self.store, &rules)?
-        } else {
-            // A shape change: only the types the diff reaches are rebuilt, in chunks, and
-            // only they are marked dirty while it runs — a reader of any other class keeps
-            // the index path. The pending classes join the diff: their rebuild is owed.
-            let mut diff = type_index::rules_diff(&old, &rules);
-            diff.classes.extend(pending.classes.iter().cloned());
-            diff.abstracts.extend(pending.abstracts.iter().cloned());
-            let touched = diff.touched_abstracts(&old, &rules);
-            let mut dirty = touched.clone();
-            dirty.extend(diff.classes.iter().cloned());
-            // Owed until the rebuild commits: on failure the next install gets
-            // the attempt back as `pending`.
-            *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) = type_index::RulesDiff {
-                classes: diff.classes.clone(),
-                abstracts: touched,
-            };
-            // The scoped rebuild's own writer hold is not a link write in flight:
-            // the marker covers the mark and the rebuild both.
-            let _active = SetWhileHeld::new(&self.type_rebuild_active);
-            self.mark_classes_dirty(dirty);
-            #[cfg(test)]
-            TYPE_DIRT_MARK.with(|mark| {
-                if let Some(observe) = mark.borrow().as_ref() {
-                    observe(self);
-                }
-            });
-            let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff)?;
-            *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
-                type_index::RulesDiff::default();
-            held
+        let started = std::time::Instant::now();
+        let full = rebuild_owed || *old == TypeRules::default();
+        // One line per rebuild, either path: which ran, its reach, how long, how it ended.
+        let mut scope = format!("{} classes", rules.classes.len());
+        let result = (|| -> Result<usize, Error> {
+            Ok(if full {
+                // Every derived graph owes a full rebuild: the import marked the index dirty
+                // before its load committed, and the mark and `rebuild_all_owed` stay until
+                // this rebuild succeeds. So readers already test the links, and the graphs
+                // may be cleared and written chunk by chunk: one transaction would slow every
+                // read of the rebuild, and its commit, faster than linearly. The first
+                // install of a stored store is the same shape again: every class's rows are
+                // stale or absent, and the whole rebuild cleans the graphs — the pending set
+                // `pending` was taken is covered by it.
+                type_index::rebuild_committed(&self.store, &rules)?
+            } else {
+                // A shape change: only the types the diff reaches are rebuilt, in chunks, and
+                // only they are marked dirty while it runs — a reader of any other class keeps
+                // the index path. The pending classes join the diff: their rebuild is owed.
+                let mut diff = type_index::rules_diff(&old, &rules);
+                diff.classes.extend(pending.classes.iter().cloned());
+                diff.abstracts.extend(pending.abstracts.iter().cloned());
+                let touched = diff.touched_abstracts(&old, &rules);
+                scope = format!(
+                    "{} classes, {} abstracts",
+                    diff.classes.len(),
+                    touched.len()
+                );
+                let mut dirty = touched.clone();
+                dirty.extend(diff.classes.iter().cloned());
+                // Owed until the rebuild commits: on failure the next install gets
+                // the attempt back as `pending`.
+                *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                    type_index::RulesDiff {
+                        classes: diff.classes.clone(),
+                        abstracts: touched,
+                    };
+                // The scoped rebuild's own writer hold is not a link write in flight:
+                // the marker covers the mark and the rebuild both.
+                let _active = SetWhileHeld::new(&self.type_rebuild_active);
+                self.mark_classes_dirty(dirty);
+                #[cfg(test)]
+                TYPE_DIRT_MARK.with(|mark| {
+                    if let Some(observe) = mark.borrow().as_ref() {
+                        observe(self);
+                    }
+                });
+                let held = type_index::rebuild_classes(&self.store, &old, &rules, &diff)?;
+                *self.type_pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                    type_index::RulesDiff::default();
+                held
+            })
+        })();
+        let path = if full { "full" } else { "scoped" };
+        let ms = started.elapsed().as_millis();
+        let held = match result {
+            Ok(held) => {
+                log::info!(
+                    "Type index: {path} rebuild of {scope} done in {ms} ms, {held} memberships"
+                );
+                held
+            }
+            Err(e) => {
+                log::warn!("Type index: {path} rebuild of {scope} failed after {ms} ms: {e}");
+                return Err(e);
+            }
         };
         self.rebuild_all_owed
             .store(false, std::sync::atomic::Ordering::Relaxed);
