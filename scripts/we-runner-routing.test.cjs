@@ -34,3 +34,21 @@ for (const job of ['executor-linux', 'electron-linux', 'android', 'web']) {
     }
   })
 }
+
+test('web: a release deploys --prod to the Netlify site of its own channel', () => {
+  const required = source.match(/- name: Require the Netlify secrets[\s\S]*?names: NETLIFY_AUTH_TOKEN \$\{\{ (.*?) \}\}/)?.[1]
+  const deploy = source.match(/- name: Deploy to Netlify[\s\S]*?NETLIFY_SITE_ID: \$\{\{ (.*?) \}\}[\s\S]*?netlify-cli@[\d.]+ deploy ([^\n]*)/)
+  assert.ok(required, 'the require step must name the site secret by channel')
+  assert.ok(deploy, 'the deploy step must pick the site id by channel')
+  const requiredName = new Function('inputs', `return (${required})`)
+  const siteId = new Function('inputs', 'secrets', `return (${deploy[1]})`)
+  const secrets = { NETLIFY_SITE_ID: 'production-site', NETLIFY_STAGING_SITE_ID: 'staging-site' }
+  // The require step demands the channel's own secret, so an empty production id fails there
+  // instead of falling through to the staging site in the deploy step's `&& ||`.
+  assert.equal(requiredName({ channel: 'production' }), 'NETLIFY_SITE_ID')
+  assert.equal(requiredName({ channel: 'staging' }), 'NETLIFY_STAGING_SITE_ID')
+  assert.equal(siteId({ channel: 'production' }, secrets), 'production-site')
+  assert.equal(siteId({ channel: 'staging' }, secrets), 'staging-site')
+  assert.match(deploy[2], /--prod/)
+  assert.doesNotMatch(deploy[2], /--alias/)
+})

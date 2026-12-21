@@ -579,6 +579,8 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel }}
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          # Safe only because the require step above demands the channel's own secret: an
+          # empty production id would otherwise fall through to the staging site.
           NETLIFY_SITE_ID: ${{ inputs.channel == 'production' && secrets.NETLIFY_SITE_ID || secrets.NETLIFY_STAGING_SITE_ID }}
         run: |
           case "$CHANNEL" in
