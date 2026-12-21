@@ -116,7 +116,10 @@ async fn an_export_stops_reading_links_once_it_is_over_the_size_limit() {
             },
             status: Some(LinkStatus::Local),
         };
-        one = serde_json::to_vec(&link).unwrap().len() as u64 + 1;
+        // A link's charge: its JSON line and three record slots (`ExportBuild`).
+        one = serde_json::to_vec(&link).unwrap().len() as u64
+            + 1
+            + 3 * std::mem::size_of::<LinkExpression>() as u64;
         instance.sparql_store.add_link(&link).expect("stored");
     }
     let only = vec![p.uuid.clone()];
@@ -133,14 +136,19 @@ async fn an_export_stops_reading_links_once_it_is_over_the_size_limit() {
         )
     };
 
-    let whole = export(one * 10 + 100).await.expect("under the limit");
+    // A limit of 0 refuses the perspective's entry, and names what the entry costs.
+    let entry = match export(0).await {
+        Err(ExportError::TooLarge { bytes, .. }) => bytes,
+        other => panic!("expected TooLarge, got {other:?}"),
+    };
+    let whole = export(entry + one * 10).await.expect("at the limit");
     assert_eq!(whole.perspectives[0].links.len(), 10);
 
     // Room for two links: the read breaks at the third, not after all ten.
-    match export(one * 2 + 10).await {
+    match export(entry + one * 2 + 10).await {
         Err(ExportError::TooLarge { bytes, max }) => {
-            assert_eq!(max, one * 2 + 10);
-            assert!(bytes > max && bytes <= one * 4, "stopped early: {bytes}");
+            assert_eq!(max, entry + one * 2 + 10);
+            assert_eq!(bytes, entry + one * 3, "stopped at the third link");
         }
         other => panic!("expected TooLarge, got {other:?}"),
     }
