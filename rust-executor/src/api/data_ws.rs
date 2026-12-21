@@ -213,11 +213,11 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
         ExportError::TooLarge { bytes, max } => TransferError::TooLarge { bytes, max }.into(),
         ExportError::Failed(why) => WsRpcError::internal(why),
     })?;
-    let bytes = transfer::encode(&file, transfer::MAX_EXPORT_BYTES)?;
+    let gzip = transfer::encode(&file, transfer::MAX_EXPORT_BYTES)?;
     let uuids = file.perspectives.iter().map(|p| p.uuid.clone()).collect();
     // The records go before the file is stored: the hold then covers only what is alive.
     drop(file);
-    let prepared = transfer::prepare(reservation, bytes, uuids, now)?;
+    let prepared = transfer::prepare(reservation, gzip, uuids, now)?;
     value(DataExportPrepared {
         export_id: prepared.export_id,
         size: prepared.size,
