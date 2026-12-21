@@ -419,15 +419,25 @@ fn capacity_gate(max_tenants: Option<u32>, freed: u32) -> Result<(), HostRefusal
 }
 
 /// Held while the capacity is checked and the write that takes the slot is made: two joins that
-/// both passed check 7 earlier cannot both take the last slot.
-static ADMISSION: Mutex<()> = Mutex::new(());
+/// both passed check 7 earlier cannot both take the last slot. A join holds it from the removal
+/// of the pending record it replaces to the write of the new one, so the slot it frees is not
+/// taken in between.
+static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Check 7 again and `write` (the insert or the transition that makes a record serve) as one step.
+/// The proof that [`ADMISSION`] is held.
+type Admission = tokio::sync::MutexGuard<'static, ()>;
+
+async fn admission() -> Admission {
+    ADMISSION.lock().await
+}
+
+/// Check 7 again and `write` (the insert or the transition that makes a record serve) as one
+/// step, under the admission lock `_held` proves.
 fn take_slot<R>(
+    _held: &Admission,
     max_tenants: Option<u32>,
     write: impl FnOnce() -> Result<R, HostRefusal>,
 ) -> Result<R, HostRefusal> {
-    let _one_at_a_time = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     capacity_gate(max_tenants, 0)?;
     write()
 }
@@ -781,7 +791,8 @@ pub async fn join(
             KeyStanding::Valid => {
                 // The invite is spent in the write that activates the record, so a join that
                 // does not happen leaves it unspent.
-                let promoted = take_slot(policy.max_tenants, || {
+                let slot = admission().await;
+                let promoted = take_slot(&slot, policy.max_tenants, || {
                     activate_and_bind(
                         env,
                         &held.row,
@@ -790,6 +801,7 @@ pub async fn join(
                         invite.as_ref().map(|i| i.id.as_str()),
                     )
                 })?;
+                drop(slot);
                 match promoted {
                     Promotion::Done => {}
                     Promotion::InviteUnavailable => return Err(HostRefusal::InviteInvalid),
@@ -806,7 +818,10 @@ pub async fn join(
         }
     }
 
-    // A pending record is replaced: its key, person and invite go first.
+    // A pending record is replaced: its key, person and invite go first. The admission lock is
+    // taken before, and held until the new record is written: the slot the removal frees is the
+    // one that record takes, and no other join can take it in between.
+    let slot = admission().await;
     if let Some(pending) = existing
         .as_ref()
         .filter(|t| t.state == TenantState::Pending)
@@ -815,20 +830,26 @@ pub async fn join(
     }
     let existing = live_tenant_of(&request.did_scid)?;
 
-    // The record, the invite spent with it.
+    // The record, the invite spent with it in the same transaction: a record that names an
+    // invite it did not spend would give back one an earlier admission spent, and an invite
+    // spent for a record that was not written would be lost.
+    let spend = invite.as_ref().map(|i| (i.id.as_str(), now));
     let (row, rejoin) = match existing {
         Some(detached) if detached.state == TenantState::Detached => {
             let route = JoinRoute::Rejoin {
                 previous_device_did: detached.row.device_did.clone().unwrap_or_default(),
-                invite_id: None,
+                invite_id: invite.as_ref().map(|i| i.id.clone()),
             };
             let next = pending_row(&detached.row, None, &route, now);
-            if !take_slot(policy.max_tenants, || {
+            let promoted = take_slot(&slot, policy.max_tenants, || {
                 db_backend()
-                    .transition_tenant(&detached.row.id, &["detached"], &next)
+                    .promote_tenant(&detached.row.id, &["detached"], &detached.row, &next, spend)
                     .map_err(db_err)
-            })? {
-                return Err(HostRefusal::AlreadyATenant);
+            })?;
+            match promoted {
+                Promotion::Done => {}
+                Promotion::InviteUnavailable => return Err(HostRefusal::InviteInvalid),
+                Promotion::RowChanged => return Err(HostRefusal::AlreadyATenant),
             }
             (next, true)
         }
@@ -841,62 +862,27 @@ pub async fn join(
                 device_key_name: None,
                 device_did: None,
                 state: TenantState::Pending.as_str().into(),
-                joined_via: JoinRoute::Anyone.json(),
+                joined_via: route.json(),
                 created_at: now,
                 activated_at: None,
                 detached_at: None,
                 pending_expires_at: Some(now + PENDING_SECS),
                 moving_to: None,
             };
-            let inserted = take_slot(policy.max_tenants, || {
-                db_backend().insert_tenant(&next).map_err(db_err)
+            let inserted = take_slot(&slot, policy.max_tenants, || {
+                db_backend()
+                    .insert_tenant_spending(&next, spend)
+                    .map_err(db_err)
             })?;
-            if inserted == TenantInsert::LiveExists {
-                return Err(HostRefusal::AlreadyATenant);
+            match inserted {
+                Promotion::Done => {}
+                Promotion::InviteUnavailable => return Err(HostRefusal::InviteInvalid),
+                Promotion::RowChanged => return Err(HostRefusal::AlreadyATenant),
             }
             (next, false)
         }
     };
-    // The invite is spent and named by the record in one transaction: a record that names an
-    // invite it did not spend would give back one an earlier admission spent.
-    let row = match &invite {
-        Some(invite) => {
-            let named = match JoinRoute::of(&row)? {
-                JoinRoute::Rejoin {
-                    previous_device_did,
-                    ..
-                } => JoinRoute::Rejoin {
-                    previous_device_did,
-                    invite_id: Some(invite.id.clone()),
-                },
-                _ => JoinRoute::Invite {
-                    invite_id: invite.id.clone(),
-                },
-            };
-            let reserved = TenantRow {
-                joined_via: named.json(),
-                ..row.clone()
-            };
-            match db_backend()
-                .promote_tenant(
-                    &row.id,
-                    &["pending"],
-                    &row,
-                    &reserved,
-                    Some((invite.id.as_str(), env.now())),
-                )
-                .map_err(db_err)?
-            {
-                Promotion::Done => reserved,
-                Promotion::InviteUnavailable => {
-                    abandon(env, &row).await?;
-                    return Err(HostRefusal::InviteInvalid);
-                }
-                Promotion::RowChanged => return Err(HostRefusal::AlreadyATenant),
-            }
-        }
-        None => row,
-    };
+    drop(slot);
 
     // The device key, which the record names before anything else is made for it; then, for a
     // first join, the person; then the claim.
@@ -974,7 +960,13 @@ pub async fn join(
         // sweep does not move it back under this move; it is let go before any abandon, which
         // takes it itself.
         let Some(running) = begin_leaving(&row.id) else {
-            return Err(HostRefusal::AlreadyATenant);
+            // Another step holds the tenant. The record keeps its mark: it cannot turn `Active`
+            // with the kept data still under the old key, and the abandon at its expiry puts
+            // the data back and lets the person join again. The person is no tenant yet, so
+            // this is not `AlreadyATenant`.
+            return Err(HostRefusal::internal(
+                "the tenant is changing: the join did not finish, and is undone when it expires",
+            ));
         };
         if let Err(e) = env.move_kept_account(previous, &key.1).await {
             drop(running);
@@ -1259,9 +1251,16 @@ async fn complete_leave(
             detached_at: Some(now),
             ..row.clone()
         };
-        db_backend()
+        // A record that is no longer `leaving_keep` was changed by something else: the leave
+        // did not finish, and no `TenantLeft` is said for it.
+        if !db_backend()
             .transition_tenant(&row.id, &["leaving_keep"], &detached)
-            .map_err(db_err)?;
+            .map_err(db_err)?
+        {
+            return Err(HostRefusal::internal(
+                "the record is not leaving: its leave did not finish",
+            ));
+        }
     } else {
         tombstone(row, now)?;
     }
@@ -1276,9 +1275,14 @@ async fn complete_leave(
 
 fn tombstone(row: &TenantRow, now: u64) -> Result<(), HostRefusal> {
     db_backend().delete_ai_runs(&row.id).map_err(db_err)?;
-    db_backend()
+    if !db_backend()
         .tombstone_tenant(&row.id, &did_hash(&row.did_scid), now)
-        .map_err(db_err)?;
+        .map_err(db_err)?
+    {
+        return Err(HostRefusal::internal(
+            "the record is not being deleted: its leave did not finish",
+        ));
+    }
     Ok(())
 }
 
@@ -1370,24 +1374,33 @@ fn email_tenant_row(env: &dyn HostEnv, agent_did: &str) -> Result<TenantRow, Hos
 /// sign-up whose record is refused leaves no account anyone can sign in to, even when taking its
 /// key back out fails too, and a stop between the two writes leaves neither. `publish` (the
 /// account's shared records) runs only when every write is done.
-pub async fn sign_up_email_tenant<T>(
+pub async fn sign_up_email_tenant<P, T>(
     env: &dyn HostEnv,
     operator: bool,
+    prepare: impl FnOnce() -> Result<(String, P), String>,
     create: impl FnOnce(
+        P,
         &mut dyn FnMut(&str) -> Result<Option<TenantRow>, String>,
     ) -> Result<(String, T), String>,
     publish: impl FnOnce(&str, T),
 ) -> Result<String, HostRefusal> {
-    // The lock is held in this synchronous step only: nothing is awaited under it.
+    // A sign-up the setting refuses or the host is full for makes no key; the check is made
+    // again under the lock, which is the one that counts.
+    if !operator {
+        admit_email_signup()?;
+    }
+    // The account's key and its password hash take time and need no slot: they are made before
+    // the lock, which is held only around the cap check and the write.
+    let (prepared_did, prepared) = prepare().map_err(HostRefusal::internal)?;
+    let one_at_a_time = admission().await;
     let admitted = || -> Result<(String, T), (Option<String>, HostRefusal)> {
-        let _one_at_a_time = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
         if !operator {
-            admit_email_signup().map_err(|e| (None, e))?;
+            admit_email_signup().map_err(|e| (Some(prepared_did.clone()), e))?;
         }
         // What `record` saw: the account's DID, or why it refused.
         let mut account = None;
         let mut refused = None;
-        let made = create(&mut |did| {
+        let made = create(prepared, &mut |did| {
             account = Some(did.to_string());
             match email_tenant_row(env, did) {
                 Ok(row) => Ok(Some(row)),
@@ -1400,7 +1413,9 @@ pub async fn sign_up_email_tenant<T>(
         });
         made.map_err(|e| (account, refused.unwrap_or_else(|| HostRefusal::internal(e))))
     };
-    match admitted() {
+    let admitted = admitted();
+    drop(one_at_a_time);
+    match admitted {
         Ok((did, made)) => {
             publish(&did, made);
             Ok(did)
@@ -1455,7 +1470,7 @@ pub async fn admit_claimed_guest(
     // The capacity is checked and the record inserted as one step: a guest that finds the host
     // full is held, and no two guests take the last slot.
     let (row, held_reason) = {
-        let _one_at_a_time = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = admission().await;
         let held_reason = if policy.signup != SignupPolicy::Anyone {
             Some(HostRefusal::SignupsClosed)
         } else {

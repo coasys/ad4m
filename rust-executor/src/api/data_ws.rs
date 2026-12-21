@@ -202,15 +202,17 @@ async fn export_prepare(raw: Value, ctx: Arc<RequestContext>) -> Result<Value, W
         did_scid,
         &who,
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        transfer::MAX_EXPORT_BYTES,
     )
     .await
     .map_err(|e| match e {
         ExportError::NotYours(uuid) => TransferError::NotYours(uuid).into(),
+        ExportError::TooLarge { bytes, max } => TransferError::TooLarge { bytes, max }.into(),
         ExportError::Failed(why) => WsRpcError::internal(why),
     })?;
     let prepared = transfer::prepare(
         &who,
-        transfer::encode(&file)?,
+        transfer::encode(&file, transfer::MAX_EXPORT_BYTES)?,
         file.perspectives.iter().map(|p| p.uuid.clone()).collect(),
         now,
     )?;

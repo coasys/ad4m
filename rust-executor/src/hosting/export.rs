@@ -215,6 +215,10 @@ impl LinkSink for LivePerspectives {
 /// (`None`: all); a perspective outside it is as good as not owned. `only` narrows the export
 /// to those uuids; naming one that `owner` does not own, or the caller may not read, is
 /// `Err(uuid)`, so an export never holds another's perspective or one the token cannot read.
+/// The links are read one by one and counted at their JSON size: the read stops with
+/// [`ExportError::TooLarge`] as soon as the count passes `max_bytes`, so an oversized export is
+/// never held whole in memory.
+#[allow(clippy::too_many_arguments)]
 pub async fn export_owned(
     owner: Option<&str>,
     only: Option<&[String]>,
@@ -223,6 +227,7 @@ pub async fn export_owned(
     person_did_scid: Option<String>,
     device_did: &str,
     now_iso: String,
+    max_bytes: u64,
 ) -> Result<ExportFile, ExportError> {
     let mut mine = Vec::new();
     for instance in crate::perspectives::all_perspectives() {
@@ -245,19 +250,47 @@ pub async fn export_owned(
         mine.retain(|(_, h)| only.contains(&h.uuid));
     }
     let mut perspectives = Vec::new();
+    let mut total: u64 = 0;
     for (instance, handle) in mine {
-        let links = instance
-            .get_links(&crate::types::LinkQuery {
-                source: None,
-                target: None,
-                predicate: None,
-                from_date: None,
-                until_date: None,
-                limit: None,
-                include_unverified: Some(true),
-            })
-            .await
-            .map_err(|e| ExportError::Failed(e.to_string()))?;
+        let mut links = Vec::new();
+        // A space carries its URL and no links: its links are not read.
+        if handle.shared_url.is_none() {
+            let mut over = false;
+            instance
+                .sparql_store
+                .for_each_matched_link(
+                    &crate::perspectives::sparql_store::EvalStop::none(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    |link| {
+                        let size = serde_json::to_vec(&signed_link(&link))
+                            .map(|json| json.len() as u64 + 1)
+                            .unwrap_or(u64::MAX);
+                        total = total.saturating_add(size);
+                        if total > max_bytes {
+                            over = true;
+                            return std::ops::ControlFlow::Break(());
+                        }
+                        links.push(link);
+                        std::ops::ControlFlow::Continue(())
+                    },
+                )
+                .map_err(|e| ExportError::Failed(e.to_string()))?;
+            if over {
+                return Err(ExportError::TooLarge {
+                    bytes: total,
+                    max: max_bytes,
+                });
+            }
+            links.sort_by(|a, b| {
+                let at = chrono::DateTime::parse_from_rfc3339(&a.timestamp).unwrap_or_default();
+                let bt = chrono::DateTime::parse_from_rfc3339(&b.timestamp).unwrap_or_default();
+                at.cmp(&bt)
+            });
+        }
         perspectives.push(exported_perspective(
             &handle.uuid,
             handle.name.clone(),
@@ -282,6 +315,11 @@ pub enum ExportError {
     /// The caller named a perspective it does not own (or that does not exist).
     NotYours(String),
     Failed(String),
+    /// The links are over the size limit: the read stopped at `bytes`.
+    TooLarge {
+        bytes: u64,
+        max: u64,
+    },
 }
 
 #[cfg(test)]

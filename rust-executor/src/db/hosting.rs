@@ -257,6 +257,29 @@ impl Ad4mDb {
         insert_tenant_on(&self.conn, tenant)
     }
 
+    /// [`insert_tenant`](Self::insert_tenant) and, with it in one transaction, spending invite
+    /// `spend` (its id and the time) for the record, when given: a record that names an invite
+    /// exists only with that invite spent, and an invite that cannot be spent writes no record
+    /// ([`Promotion::InviteUnavailable`]); a live record of the identity is
+    /// [`Promotion::RowChanged`].
+    pub fn insert_tenant_spending(
+        &self,
+        tenant: &TenantRow,
+        spend: Option<(&str, u64)>,
+    ) -> Ad4mDbResult<Promotion> {
+        let tx = self.conn.unchecked_transaction()?;
+        if insert_tenant_on(&tx, tenant)? == TenantInsert::LiveExists {
+            return Ok(Promotion::RowChanged);
+        }
+        if let Some((invite_id, now)) = spend {
+            if !self::spend(&tx, invite_id, &tenant.id, now)? {
+                return Ok(Promotion::InviteUnavailable);
+            }
+        }
+        tx.commit()?;
+        Ok(Promotion::Done)
+    }
+
     /// [`insert_tenant`](Self::insert_tenant) and, with it in one transaction, the login of the
     /// account `did` (`users`, as `add_user_prehashed` writes it): both rows are written or
     /// neither, so a stop between them leaves no record holding a slot for an account nobody
@@ -582,7 +605,9 @@ impl Ad4mDb {
 
     /// Deletes what the agent `did` owns outside perspectives: its tasks, its notifications and
     /// its AI sessions with their transcripts. A leaving tenant's data goes with it. Billing rows
-    /// (`compute_log`, `payment_requests`) stay. Answers how many rows went.
+    /// (`compute_log`, `payment_requests`) stay under the device DID: the host's accounts and a
+    /// pending Unyt settlement need it, and it names no person once the `users` row is gone.
+    /// Answers how many rows went.
     pub fn delete_agent_rows(&self, did: &str) -> Ad4mDbResult<usize> {
         let tx = self.conn.unchecked_transaction()?;
         let mut gone = tx.execute(
@@ -682,7 +707,27 @@ mod tests {
                 ))
                 .unwrap();
         }
+        db.conn
+            .execute_batch(
+                "INSERT INTO compute_log (agent_did, operation, cost, credits_after)
+                     VALUES ('did:key:gone', 'ai', 1.5, 8.5);
+                 INSERT INTO payment_requests (agent_did, amount_hot, proposal_action_hash)
+                     VALUES ('did:key:gone', '2', 'hosting-intent:x');",
+            )
+            .unwrap();
         assert_eq!(db.delete_agent_rows("did:key:gone").unwrap(), 4);
+        // The billing rows stay under the device DID, which names no person once its `users`
+        // row is gone: Unyt settlement matches a pending request by that DID and amount.
+        assert_eq!(db.compute_charged("did:key:gone").unwrap(), 1.5);
+        let requests: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM payment_requests WHERE agent_did = 'did:key:gone'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(requests, 1);
         let ids = |table: &str| -> Vec<String> {
             let mut stmt = db
                 .conn
@@ -834,6 +879,37 @@ mod tests {
             Promotion::InviteUnavailable
         );
         assert_eq!(db.tenant("t-1").unwrap().unwrap().state, "held");
+    }
+
+    #[test]
+    fn an_insert_with_a_spent_invite_writes_no_record_and_one_with_an_open_invite_both() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.insert_invite(&invite_row("i1")).unwrap();
+        let first = row("t-1", "did:scid:coasys:1:a", "pending");
+        assert_eq!(
+            db.insert_tenant_spending(&first, Some(("i1", 50))).unwrap(),
+            Promotion::Done
+        );
+        assert_eq!(
+            db.invite("i1").unwrap().unwrap().used_by.as_deref(),
+            Some("t-1")
+        );
+        // The invite is spent: the next record is not written, not even for a moment.
+        let second = row("t-2", "did:scid:coasys:1:b", "pending");
+        assert_eq!(
+            db.insert_tenant_spending(&second, Some(("i1", 60)))
+                .unwrap(),
+            Promotion::InviteUnavailable
+        );
+        assert!(db.tenant("t-2").unwrap().is_none());
+        // A live record of the identity: nothing is spent.
+        db.insert_invite(&invite_row("i2")).unwrap();
+        let again = row("t-3", "did:scid:coasys:1:a", "pending");
+        assert_eq!(
+            db.insert_tenant_spending(&again, Some(("i2", 70))).unwrap(),
+            Promotion::RowChanged
+        );
+        assert_eq!(db.invite("i2").unwrap().unwrap().used_by, None);
     }
 
     #[test]

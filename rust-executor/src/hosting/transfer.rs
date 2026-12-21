@@ -6,7 +6,9 @@
 //! the main agent) and expire 15 minutes after their last chunk.
 //!
 //! Limits: one export and one import at a time per person, 4 exports per hour per person,
-//! chunks of 1 MiB, an import file over [`MAX_IMPORT_BYTES`] refused at `begin`.
+//! chunks of 1 MiB, an import file over [`MAX_IMPORT_BYTES`] refused at `begin`, an export of
+//! more than [`MAX_EXPORT_BYTES`] of JSON refused (`too-large`) while it is read, and at most
+//! [`MAX_HOST_EXPORT_BYTES`] of exports and of imports open on the host each.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -28,6 +30,11 @@ pub const MAX_IMPORT_BYTES: u64 = 1 << 30;
 /// count: a chunk buffer grows toward its declared size; a taken import counts until its commit
 /// has applied it).
 pub const MAX_HOST_IMPORT_BYTES: u64 = 4 * MAX_IMPORT_BYTES;
+/// The most JSON bytes an export holds: the largest file an import accepts, so a file the
+/// host exports is a file the host imports.
+pub const MAX_EXPORT_BYTES: u64 = MAX_IMPORT_BYTES;
+/// The most export bytes (gzip) the host holds open at once, all people together.
+pub const MAX_HOST_EXPORT_BYTES: u64 = 4 * MAX_EXPORT_BYTES;
 /// Exports one person may prepare per hour.
 pub const EXPORTS_PER_HOUR: usize = 4;
 const HOUR_SECS: u64 = 3600;
@@ -58,7 +65,7 @@ impl std::fmt::Display for TransferError {
             TransferError::NotFound => write!(f, "not-found: no such export or import"),
             TransferError::Busy => write!(
                 f,
-                "busy: an export or import is open already, or the host holds its limit of imports"
+                "busy: an export or import is open already, or the host holds its limit of exports or imports"
             ),
             TransferError::RateLimited { retry_after_secs } => {
                 write!(f, "rate-limited: retry in {retry_after_secs} s")
@@ -149,7 +156,23 @@ impl Transfers {
         perspectives: Vec<String>,
         now: u64,
     ) -> Result<Prepared, TransferError> {
+        self.prepare_within(person, bytes, perspectives, now, MAX_HOST_EXPORT_BYTES)
+    }
+
+    /// [`Self::prepare`] with the host's open exports held to `host_max` bytes.
+    fn prepare_within(
+        &mut self,
+        person: &str,
+        bytes: Vec<u8>,
+        perspectives: Vec<String>,
+        now: u64,
+        host_max: u64,
+    ) -> Result<Prepared, TransferError> {
         self.may_prepare(person, now)?;
+        let open: u64 = self.exports.values().map(|e| e.bytes.len() as u64).sum();
+        if open.saturating_add(bytes.len() as u64) > host_max {
+            return Err(TransferError::Busy);
+        }
         let prepared = Prepared {
             export_id: new_id(),
             size: bytes.len() as u64,
@@ -331,9 +354,15 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The gzip JSON a person saves.
-pub fn encode(file: &ExportFile) -> Result<Vec<u8>, TransferError> {
+/// The gzip JSON a person saves; a file of more than `max` bytes of JSON is `TooLarge`.
+pub fn encode(file: &ExportFile, max: u64) -> Result<Vec<u8>, TransferError> {
     let json = serde_json::to_vec(file).map_err(|e| TransferError::Invalid(e.to_string()))?;
+    if json.len() as u64 > max {
+        return Err(TransferError::TooLarge {
+            bytes: json.len() as u64,
+            max,
+        });
+    }
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&json)
         .and_then(|_| gz.finish())

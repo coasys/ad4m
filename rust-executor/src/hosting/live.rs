@@ -257,28 +257,13 @@ impl HostEnv for LiveEnv {
         let Ok(service) = crate::identity::service() else {
             return KeyStanding::Unknown;
         };
-        let _ = service
-            .cache
-            .refresh(service.backend.as_ref(), did_scid)
-            .await;
-        let key = match crate::identity::device::multikey_of(device_did) {
-            Ok(key) => key,
-            Err(_) => return KeyStanding::Gone,
-        };
-        match service.cache.trusted(scid_from(did_scid)).await {
-            Ok(Some((chain, head))) => {
-                let state = chain.state();
-                let Some(id) = state.device_key_id_of(&key).cloned() else {
-                    return KeyStanding::Gone;
-                };
-                if !state.is_bot(&id) && state.key_valid_at(&id, head) {
-                    KeyStanding::Valid
-                } else {
-                    KeyStanding::Gone
-                }
-            }
-            _ => KeyStanding::Unknown,
-        }
+        key_standing_on(
+            &service.cache,
+            service.backend.as_ref(),
+            did_scid,
+            device_did,
+        )
+        .await
     }
 
     fn bind_device(&self, device_did: &str, did_scid: &str, now: u64) -> Result<(), String> {
@@ -369,6 +354,42 @@ impl HostEnv for LiveEnv {
     }
 }
 
+/// Whether the identity's log, read now, lists `device_did` as a key in good standing. A log
+/// the store could not be read for is `Unknown`, whatever the cache holds: the cached log is
+/// older than the read that failed, and the key it lists may have been revoked since (held
+/// promotion refuses on `Unknown`; the revocation sweep leaves the tenant as it is). The
+/// store's `NotFound` is no outage: with no log cached either, `trusted` finds nothing and the
+/// answer is `Unknown` as well.
+async fn key_standing_on(
+    cache: &crate::identity::cache::KelCache,
+    backend: &dyn crate::identity::backend::IdentityBackend,
+    did_scid: &str,
+    device_did: &str,
+) -> KeyStanding {
+    match cache.refresh(backend, did_scid).await {
+        Ok(_) | Err(CacheError::NotFound) => {}
+        Err(_) => return KeyStanding::Unknown,
+    }
+    let key = match crate::identity::device::multikey_of(device_did) {
+        Ok(key) => key,
+        Err(_) => return KeyStanding::Gone,
+    };
+    match cache.trusted(scid_from(did_scid)).await {
+        Ok(Some((chain, head))) => {
+            let state = chain.state();
+            let Some(id) = state.device_key_id_of(&key).cloned() else {
+                return KeyStanding::Gone;
+            };
+            if !state.is_bot(&id) && state.key_valid_at(&id, head) {
+                KeyStanding::Valid
+            } else {
+                KeyStanding::Gone
+            }
+        }
+        _ => KeyStanding::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +412,46 @@ mod tests {
             .into_iter()
             .find(|h| h.uuid == uuid)
             .map(|h| h.owners.unwrap_or_default())
+    }
+
+    /// The real standing check: a key the store has revoked is `Gone` while the store answers,
+    /// and while it is down a cached log that still lists the key is no verdict (`Unknown`),
+    /// not `Valid`.
+    #[tokio::test]
+    async fn a_store_outage_gives_no_standing_from_the_cached_log() {
+        use crate::identity::cache::tests::{accept_signed, in_memory, FakeStore, TestLog};
+        use std::sync::atomic::Ordering;
+
+        let mut log = TestLog::new(81);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        accept_signed(&cache, &log.events).await;
+        let scid = log.scid();
+        let device_did = format!(
+            "did:key:{}",
+            ad4m_identity_core::build::Signer::key(&log.device)
+        );
+
+        assert_eq!(
+            key_standing_on(&cache, &store, &scid, &device_did).await,
+            KeyStanding::Valid
+        );
+
+        // The key is revoked on the store; the store then goes down before the next read.
+        log.revoke_d1();
+        *store.events.lock().unwrap() = log.events.clone();
+        store.store_down.store(true, Ordering::SeqCst);
+        assert_eq!(
+            key_standing_on(&cache, &store, &scid, &device_did).await,
+            KeyStanding::Unknown,
+            "the cached log still lists the revoked key: no verdict, not Valid"
+        );
+
+        store.store_down.store(false, Ordering::SeqCst);
+        assert_eq!(
+            key_standing_on(&cache, &store, &scid, &device_did).await,
+            KeyStanding::Gone
+        );
     }
 
     #[tokio::test]
