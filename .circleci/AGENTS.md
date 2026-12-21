@@ -182,9 +182,10 @@ to GitHub Pages without a release. A repository admin sets up once:
   allowing `main` and the branch that runs `docs.yml` by hand. With the source on a branch
   folder, the deploy fails and the site has no `docs/` to serve. Until the next push to `main`
   deploys, run `docs.yml` by hand once after the switch;
-- the Coasys app's Netlify site (the one coasys.app is served from, not WE's `coasys-we`), its
-  id as the secret `NETLIFY_SITE_ID`, which `build-apps.yml` deploys the Coasys web app to, with
-  `NETLIFY_AUTH_TOKEN`;
+- one Netlify site of the Coasys app per universe (not WE's `coasys-we`): production's id as the
+  secret `NETLIFY_SITE_ID`, staging's as `NETLIFY_STAGING_SITE_ID`. `build-apps.yml` deploys the
+  web app of a release to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`. Each site
+  carries its universe's custom domain (staging: staging.coasys.app) and a DNS `CNAME` record to it;
 - a Netlify site for staging, its id as the secret `NETLIFY_DOCS_STAGING_SITE_ID`
   (`NETLIFY_AUTH_TOKEN` is the one the Coasys web app uses), the custom domain docs-staging.ad4m.dev on
   that site, and a DNS `CNAME` record for docs-staging.ad4m.dev to it.
