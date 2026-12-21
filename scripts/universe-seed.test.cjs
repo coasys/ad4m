@@ -63,6 +63,15 @@ test('a production universe seed is sealed only to the store universes.json name
     () => sealUniverseSeed(universeSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: `${STAGING_STORE_URL}/` }, stagingKeys),
     /is the staging store/,
   )
+  // The staging store before the move still serves old staging spaces: production neither names nor trusts it.
+  assert.throws(
+    () => sealUniverseSeed(universeSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'https://STORE.ad4m.dev:443' }, stagingKeys),
+    /is the staging store/,
+  )
+  assert.throws(
+    () => sealUniverseSeed(universeSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_KEYS: 'zProdKey,z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj' }, stagingKeys),
+    /staging key \(z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj\)/,
+  )
   assert.throws(
     () => sealUniverseSeed(universeSeed('production'), 'production', { ...production, PRODUCTION_IDENTITY_STORE_URL: 'http://store.coasys.id' }, stagingKeys),
     /not an https URL/,

@@ -62,7 +62,7 @@ const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
 export const seedPath = (universe, dir = SEEDS_DIR) => path.join(dir, `${universe}.json`)
 
-/** The branch whose pushes rebuild and publish each universe's languages (bootstrap-publish workflow). */
+/** The branch whose workflow runs (a dev push, a staging or main release) rebuild and publish each universe's languages (bootstrap-publish workflow). */
 export const UNIVERSE_BRANCHES = { dev: 'development', staging: 'staging', main: 'production' }
 
 /** The universe a push to `branch` publishes for; throws for any other branch. */

@@ -1607,7 +1607,8 @@ pub const SPARQL_STORE_TABLE_CACHE_CEILING: u32 = 4106;
 /// [`table_cache_allowance`]. The cap limits how many SST files RocksDB may
 /// keep open. It does not reserve them: a store holds one descriptor per SST
 /// it keeps open, plus its fixed files. The number is chosen at open and
-/// stays for that open.
+/// stays for that open, unless a bulk import widens it
+/// (`HeldStore::widen_table_cache`).
 pub fn table_cache_files(sst_count: u64) -> u32 {
     let scaled = sst_count
         .saturating_mul(3)
@@ -1731,6 +1732,29 @@ impl TableCacheGrant {
     fn allowance(&self) -> u32 {
         SPARQL_STORE_MAX_OPEN_FILES.saturating_add(u32::try_from(self.extra).unwrap_or(0))
     }
+
+    /// Raise this grant toward `derived`, as a claim would if this grant's own extra were
+    /// back in the pool. Returns whether the extra grew.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn widen(&mut self, derived: u32, soft_limit: Option<u64>) -> bool {
+        loop {
+            let held = self.pool.extras.load(Ordering::Acquire);
+            let others = held.saturating_sub(self.extra);
+            let (_, extra) = table_cache_allowance(derived, soft_limit, others);
+            if extra <= self.extra {
+                return false;
+            }
+            if self
+                .pool
+                .extras
+                .compare_exchange(held, others + extra, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.extra = extra;
+                return true;
+            }
+        }
+    }
 }
 
 impl Drop for TableCacheGrant {
@@ -1758,18 +1782,43 @@ impl Drop for TableCacheGrant {
 /// build, a compaction) keeps the grant for the whole time the files are
 /// open. A same-path re-open that claims while this value is still closing
 /// sees a pool that still counts it and may get less than its derived value.
-/// That allowance stays until the next open.
+/// That allowance stays until the next open, or until a bulk load widens it
+/// ([`HeldStore::widen_table_cache`]).
 struct HeldStore<S = Store> {
     store: S,
-    _grant: TableCacheGrant,
+    grant: Mutex<TableCacheGrant>,
 }
 
 impl<S> HeldStore<S> {
     fn new(store: S, grant: TableCacheGrant) -> Self {
         Self {
             store,
-            _grant: grant,
+            grant: Mutex::new(grant),
         }
+    }
+}
+
+impl HeldStore<Store> {
+    /// Give the open database the table cache an open would give it now, if that is larger:
+    /// a store opened small (a new perspective) and then bulk loaded holds far more SST
+    /// files than its cache, and reopens a file on almost every read. Returns the
+    /// `max_open_files` in force.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn widen_table_cache(
+        &self,
+        store_dir: &std::path::Path,
+        soft_limit: Option<u64>,
+    ) -> Result<u32, Error> {
+        let derived = table_cache_files(sst_file_count(store_dir)?);
+        let mut grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
+        // Widen the grant first: RocksDB resizes the cache before it writes the OPTIONS
+        // file, so a failed write can leave the wider cache in force. Keeping the wider
+        // grant then counts at most the extra a successful call would hold.
+        if !grant.widen(derived, soft_limit) {
+            return Ok(grant.allowance());
+        }
+        self.store.set_max_open_files(grant.allowance())?;
+        Ok(grant.allowance())
     }
 }
 
@@ -1897,6 +1946,8 @@ pub struct SparqlStore {
     type_epoch: Arc<std::sync::Mutex<(u64, bool)>>,
     /// Bulk loads bypass incremental maintenance. Only a committed rebuild resets this.
     rebuild_after_import: Arc<std::sync::atomic::AtomicBool>,
+    /// The RocksDB directory; `None` for an in-memory store.
+    store_dir: Option<Arc<std::path::Path>>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
@@ -2759,7 +2810,7 @@ impl SparqlStore {
     /// If `data_path` is `Some`, opens a persistent RocksDB-backed store at that path.
     /// If `data_path` is `None`, creates an in-memory store (useful for tests).
     pub fn new(data_path: Option<&str>) -> Result<Self, Error> {
-        let held = match data_path {
+        let (held, store_dir) = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
@@ -2847,7 +2898,7 @@ impl SparqlStore {
                     sst_count,
                     allowance
                 );
-                HeldStore::new(store, grant)
+                (HeldStore::new(store, grant), Some(Arc::from(store_path)))
             }
             #[cfg(target_arch = "wasm32")]
             Some(path) => {
@@ -2856,7 +2907,7 @@ impl SparqlStore {
                     path
                 ))
             }
-            None => HeldStore::new(Store::new()?, TableCacheGrant::none()),
+            None => (HeldStore::new(Store::new()?, TableCacheGrant::none()), None),
         };
         let scope_index = Arc::new(ScopeIndex::open(&held)?);
         let this = SparqlStore {
@@ -2865,6 +2916,7 @@ impl SparqlStore {
             scope_index,
             type_epoch: Default::default(),
             rebuild_after_import: Default::default(),
+            store_dir,
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -5012,6 +5064,16 @@ impl SparqlStore {
             loader.commit()?;
             Ok((stats, candidates))
         })?;
+        // Each segment's load wrote its own SST files, so a store opened small (a new
+        // perspective) can now hold far more than its table cache. Size the cache from them
+        // before the index step and the type rebuild read every imported subject.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = self.store_dir.as_deref().filter(|_| stats.imported > 0) {
+            match self.store.widen_table_cache(dir, soft_nofile_limit()) {
+                Ok(n) => log::info!("Perspective import: table cache at max_open_files {n}"),
+                Err(e) => log::warn!("Perspective import: table cache not widened: {e}"),
+            }
+        }
         // The load is committed: its links stand whether or not the index step
         // works. A failure leaves the marks building, and the builds that
         // `import_links_file` starts bring the index level.
@@ -10673,8 +10735,14 @@ mod tests {
             let dir = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
             let svc = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
             svc.set_type_rules(rules.clone()).unwrap();
+            let t = Instant::now();
             svc.import_links_file(file.path(), &ImportSigners::default())
                 .unwrap();
+            let ssts = sst_file_count(&dir.path().join("sparql_store")).unwrap();
+            eprintln!(
+                "import: {n} subjects in {:?}, {ssts} SST files",
+                t.elapsed()
+            );
             assert!(svc.types_dirty());
             // The rebuild in one transaction, as the republish did before it read the
             // committed store: the reference the bulk path is measured against.
@@ -10876,6 +10944,164 @@ mod table_cache_files_tests {
             after.allowance(),
             SPARQL_STORE_TABLE_CACHE_CEILING,
             "after the drop the full share is back"
+        );
+    }
+
+    /// A grant that already holds an extra widens against the pool with its own extra
+    /// counted as free, as an open would: a pool of exactly one ceiling funds the full
+    /// ceiling for a store that holds part of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grant_widens_with_its_own_extra_counted_as_free() {
+        let ceiling_extra =
+            u64::from(SPARQL_STORE_TABLE_CACHE_CEILING - SPARQL_STORE_MAX_OPEN_FILES);
+        let limit = Some(super::TABLE_CACHE_NON_STORE_RESERVE + ceiling_extra);
+        assert_eq!(table_cache_extra_pool(limit), ceiling_extra);
+        let pool = TableCachePool::new();
+        let mut grant = pool.claim(1000, limit);
+        assert_eq!(grant.allowance(), 1000);
+
+        assert!(grant.widen(SPARQL_STORE_TABLE_CACHE_CEILING, limit));
+        assert_eq!(grant.allowance(), SPARQL_STORE_TABLE_CACHE_CEILING);
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            ceiling_extra
+        );
+        assert!(!grant.widen(SPARQL_STORE_TABLE_CACHE_CEILING, limit));
+        drop(grant);
+        assert_eq!(pool.extras.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// A store opened at the floor, whose directory then holds more SST files than the
+    /// floor covers, gets the table cache that an open would give it now. The swap
+    /// returns the old grant, so the pool holds only the new extra. A second call with
+    /// no new files changes nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn new_sst_files_widen_the_table_cache_of_the_open_store() {
+        use oxigraph::model::{GraphName, NamedNode, Quad};
+        use oxigraph::store::{Store, StoreOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = TableCachePool::new();
+        let limit = Some(65_536);
+        let grant = pool.claim(super::table_cache_files(0), limit);
+        assert_eq!(grant.allowance(), SPARQL_STORE_MAX_OPEN_FILES);
+        let store = Store::open_with_options(
+            dir.path(),
+            StoreOptions::default().with_max_open_files(grant.allowance()),
+        )
+        .unwrap();
+        let held = super::HeldStore::new(store, grant);
+        let subjects: Vec<NamedNode> = (0..64)
+            .map(|i| NamedNode::new(format!("urn:s:{i}")).unwrap())
+            .collect();
+        let mut loader = held.bulk_loader();
+        loader
+            .load_quads(subjects.iter().map(|s| {
+                Quad::new(
+                    s.clone(),
+                    NamedNode::new("urn:p").unwrap(),
+                    NamedNode::new("urn:o").unwrap(),
+                    GraphName::DefaultGraph,
+                )
+            }))
+            .unwrap();
+        loader.commit().unwrap();
+        // RocksDB compacts small loads, so a test cannot cheaply reach 200 real SSTs.
+        // Names RocksDB does not parse as its own table files (`000123.sst`): the
+        // counter still sees the `.sst` suffix, as in `sparql_store_fd_tests`.
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("extra-{i}.sst")), b"").unwrap();
+        }
+
+        let derived = table_cache_files(super::sst_file_count(dir.path()).unwrap());
+        assert!(derived > SPARQL_STORE_MAX_OPEN_FILES);
+        assert_eq!(held.widen_table_cache(dir.path(), limit).unwrap(), derived);
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            u64::from(derived - SPARQL_STORE_MAX_OPEN_FILES)
+        );
+        let options = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                name.starts_with("OPTIONS-")
+                    .then(|| std::fs::read_to_string(path).unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            options
+                .iter()
+                .any(|o| o.contains(&format!("max_open_files={derived}"))),
+            "RocksDB holds the wider limit"
+        );
+
+        assert_eq!(held.widen_table_cache(dir.path(), limit).unwrap(), derived);
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            u64::from(derived - SPARQL_STORE_MAX_OPEN_FILES)
+        );
+        for subject in &subjects {
+            assert!(held
+                .quads_for_pattern(Some(subject.as_ref().into()), None, None, None)
+                .next()
+                .is_some());
+        }
+    }
+
+    /// RocksDB resizes the table cache before it writes the OPTIONS file. A read-only
+    /// store directory makes that write fail after the resize, so the call errors with
+    /// the wider cache in force: the pool must still count the wider grant.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_options_write_keeps_the_wider_grant() {
+        use oxigraph::store::{Store, StoreOptions};
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions.
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "run this test as a non-root user: root writes a read-only directory"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pool = TableCachePool::new();
+        let limit = Some(65_536);
+        let grant = pool.claim(super::table_cache_files(0), limit);
+        let store = Store::open_with_options(
+            dir.path(),
+            StoreOptions::default().with_max_open_files(grant.allowance()),
+        )
+        .unwrap();
+        let held = super::HeldStore::new(store, grant);
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("extra-{i}.sst")), b"").unwrap();
+        }
+        let derived = table_cache_files(super::sst_file_count(dir.path()).unwrap());
+        assert!(derived > SPARQL_STORE_MAX_OPEN_FILES);
+
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o555);
+        let result = held.widen_table_cache(dir.path(), limit);
+        set_mode(0o755);
+
+        assert!(
+            result.is_err(),
+            "the OPTIONS write fails in a read-only directory"
+        );
+        assert_eq!(
+            held.grant.lock().unwrap().allowance(),
+            derived,
+            "the store keeps the wider grant"
+        );
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            u64::from(derived - SPARQL_STORE_MAX_OPEN_FILES),
+            "the pool counts the wider grant"
         );
     }
 }

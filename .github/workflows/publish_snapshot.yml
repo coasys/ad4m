@@ -6,8 +6,7 @@ name: Publish snapshot packages
 #   pnpm add https://pkg.pr.new/@coasys/ad4m@<commit>
 #
 # A snapshot is not an npm release. Nothing reaches the npm registry, no version or tag moves, and
-# `npm install @coasys/ad4m` is unchanged. Releases stay with `publish_staging.yml` and
-# `publish.yml`. Snapshots let an app test and adopt a change to these packages minutes after it
+# `npm install @coasys/ad4m` is unchanged. Releases stay with `release.yml`. Snapshots let an app test and adopt a change to these packages minutes after it
 # merges, without waiting for the next staging release, and without building ad4m from source.
 #
 # Needs the pkg.pr.new GitHub App installed on this repository. Until it is, the publish step fails.
@@ -62,7 +61,7 @@ jobs:
       - name: Install deps
         run: pnpm install --no-frozen-lockfile
 
-      # The same build as the npm release in `publish_staging.yml`: core, then connect.
+      # The same build as the npm release in `release.yml`: core, then connect.
       - name: Build modules
         run: pnpm run build-npm-packages
 
