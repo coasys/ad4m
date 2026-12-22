@@ -82,7 +82,11 @@
 //! **Back-dating cannot manufacture a quorum.** Quorum is a count of distinct
 //! eligible DIDs, determined by deduplication in [`settle_edge`]. Timestamps
 //! affect `settled_at` only; the question "did n distinct eligible voters
-//! sign?" is timestamp-independent.
+//! sign?" is timestamp-independent. **A `ratio` rule is the exception on the
+//! first edge.** Its threshold is the size of the role at a proposer-claimed
+//! time, so an early holder can date a first-edge proposal back to when the
+//! role was smaller and need fewer votes. Later edges measure the role no
+//! earlier than the walk's arrival (`after`). A fixed `n` is not affected.
 //!
 //! **An irreversible race is refused, not won.** Back-dating cannot *undercut*
 //! the floor — `max` forbids `settled_at < after` — but it can *meet* it, and
@@ -426,11 +430,12 @@ fn settle_edge(
 /// floored by `after`.
 ///
 /// A `ratio` rule's threshold is a fraction of the `fromRole` population
-/// ([`role_size_at`]), measured as of the proposal the n-th voter was cast
-/// on — each atom's `proposed_at`, so a member the role gained or lost
-/// since the proposal was written does not move the bar its votes are
-/// counted against. `population` is that electorate's resolved grants: an
-/// edge whose population was not carried cannot reach a ratio threshold.
+/// ([`role_size_at`]) as of the proposal, so a member the role gained or lost
+/// since then does not move the threshold. Two rules keep a back-dated
+/// `proposed_at` from lowering it: the role is measured no earlier than
+/// `after`, and over several proposals the largest size counts, so a
+/// back-dated twin cannot reuse the votes on an honest one. `population` is
+/// the resolved grants of the role; without it no ratio threshold is reached.
 fn settle_pool(
     from: &str,
     to: &str,
@@ -479,6 +484,7 @@ fn settle_pool(
     let mut voters: Vec<String> = Vec::new();
     let mut atom_uris: Vec<String> = Vec::new();
     let mut nth = None;
+    let mut size: Option<usize> = None;
     for (instant, vote, uri) in pooled {
         if voters.iter().any(|v| v == vote.voter()) {
             continue;
@@ -487,10 +493,12 @@ fn settle_pool(
         if !atom_uris.iter().any(|u| u == uri) {
             atom_uris.push(uri.to_string());
         }
-        // `proposed_at` is one of the atom's proposer-signed fields, so an
-        // electorate cannot be anchored to it: `role_size_at` reads an
-        // unparseable time as "cannot be determined" — no window opens at it.
-        let size = role_size_at(rule, population, proposed_at[uri]);
+        let proposed = proposed_at[uri];
+        let measured_at = match (parse_link_timestamp(after), parse_link_timestamp(proposed)) {
+            (Some(floor), Some(at)) if floor > at => after,
+            _ => proposed,
+        };
+        size = size.max(role_size_at(rule, population, measured_at));
         if quorum(rule, voters.len(), size) {
             nth = Some((instant, vote.at.clone()));
             break;

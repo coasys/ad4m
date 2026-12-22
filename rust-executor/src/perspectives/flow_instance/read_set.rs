@@ -97,8 +97,9 @@ pub struct ReadSet {
     /// partitioned per member DID into the same shape as [`Self::role_grants`].
     /// A ratio threshold divides by the population's size, so an electorate a
     /// minter could shorten would lower the bar its votes must reach: the
-    /// population is carried whole, resolved by [`fold_read_set`] the same way,
-    /// and completeness is the same caveat [`ReadSet`] names.
+    /// population is carried whole. A reader cannot check that it is whole: a
+    /// minter that leaves out holders lowers the threshold of its own receipt
+    /// (the completeness residue [`ReadSet`] names, here with more effect).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub role_populations: Vec<RoleGrantEvidence>,
 }
@@ -487,8 +488,8 @@ fn role_grant_views(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Role
     // The electorate behind a ratio rule's threshold: every member's grant,
     // resolved under the same authority rule. Only a `ratio` rule reads a
     // population — under a fixed `n` the evidence is meaningless and is
-    // dropped, the way an ungated edge's candidate evidence is — and the
-    // same grants serve the members' own votes.
+    // dropped, the way an ungated edge's candidate evidence is. It sets the
+    // threshold only: who may vote is decided by `role_grants` alone.
     for evidence in &read_set.role_populations {
         let is_ratio = matches!(rule_for(flow, &evidence.to_state), ResolvedRule::Rule(rule) if rule.ratio.is_some());
         if is_ratio {
@@ -496,8 +497,7 @@ fn role_grant_views(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Role
                 populations
                     .entry(evidence.to_state.clone())
                     .or_default()
-                    .push(view.clone());
-                grants.push(view);
+                    .push(view);
             }
         }
     }

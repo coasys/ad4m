@@ -78,8 +78,7 @@ pub fn rule_for(flow: &SHACLFlow, to_state: &str) -> ResolvedRule {
 /// Whether enough distinct eligible voters signed. `{n: 0}` is a
 /// misconfigured rule and never satisfies quorum: "nobody set a threshold"
 /// must not read as "everybody passes". A `ratio` rule asks for a fraction
-/// of `role_size` — the `fromRole` population [`role_size_at`] measured as
-/// of the proposal's time — so a size of 0, or one the evidence could not
+/// of `role_size` — the `fromRole` population from [`role_size_at`] — so a size of 0, or one the evidence could not
 /// determine, never satisfies quorum either. A malformed rule (both of `n`
 /// and `ratio` set, or neither) has no threshold and never passes.
 pub fn quorum(rule: &ConsensusRule, distinct_voters: usize, role_size: Option<usize>) -> bool {
@@ -93,8 +92,8 @@ pub fn quorum(rule: &ConsensusRule, distinct_voters: usize, role_size: Option<us
 }
 
 /// The electorate a `ratio` rule measures its threshold against: the
-/// distinct DIDs whose grants on the rule's `fromRole` were open at the
-/// proposal's time, under the same dating and revocation rules as
+/// distinct DIDs whose grants on the rule's `fromRole` were open at `at`,
+/// the time [`super::settle_pool`] chose from the proposal, under the same dating and revocation rules as
 /// [`super::super::roles::resolve_role_grants`] — a member revoked before
 /// the proposal, or granted after it, is not counted. `None` for a fixed
 /// `n` rule, which consults no population, and for a `ratio` whose
@@ -103,7 +102,7 @@ pub fn quorum(rule: &ConsensusRule, distinct_voters: usize, role_size: Option<us
 pub fn role_size_at(
     rule: &ConsensusRule,
     population: Option<&[RoleGrant]>,
-    proposed_at: &str,
+    at: &str,
 ) -> Option<usize> {
     if !matches!(rule.threshold(), Some(ConsensusThreshold::Ratio(_))) {
         return None;
@@ -112,7 +111,7 @@ pub fn role_size_at(
     Some(
         population?
             .iter()
-            .filter(|g| g.eligible_at(proposed_at, count))
+            .filter(|g| g.eligible_at(at, count))
             .count(),
     )
 }
@@ -492,6 +491,60 @@ mod tests {
             "population is 2 (Bob revoked), so 2 votes is a strict majority; \
              counting Bob would make it 3 of 3+ and refuse"
         );
+    }
+
+    /// A twin proposal dated back to when the role was smaller must not
+    /// lower the threshold for a vote cast on an honest proposal.
+    #[test]
+    fn a_back_dated_twin_does_not_lower_the_threshold_for_honest_votes() {
+        let flow = ratio_flow(1, 2, true);
+        let population = electorate(vec![
+            member(ALICE, T1, None),
+            member(BOB, T1, None),
+            member(CAROL, T2, None),
+            member(DAVE, T2, None),
+        ]);
+        // Alice votes on a proposal from T3 (4 holders). Bob dates his twin
+        // back to T1 (2 holders) and his vote to T3.
+        let mut twin = vouched("p2", "review", "approved", &[(BOB, T3)]);
+        twin.atom.proposed_at = T1.to_string();
+        let honest = vouched("p1", "review", "approved", &[(ALICE, T3)]);
+        let derived = fold("review", &flow, &[honest, twin], &population);
+        assert_eq!(derived.state, "review", "2 of 4 is not a majority");
+    }
+
+    /// A later edge measures the role no earlier than the walk's arrival.
+    #[test]
+    fn a_later_edge_measures_the_role_from_the_walks_arrival() {
+        let edge = |after: &str| {
+            let rule = ConsensusRule {
+                n: None,
+                ratio: Some(ConsensusRatio {
+                    num: 1,
+                    den: 2,
+                    strict: true,
+                }),
+                from_role: Some(reviewer_role()),
+            };
+            let atom = vouched("p1", "review", "approved", &[(ALICE, T1)]);
+            let population = [
+                member(ALICE, T1, None),
+                member(BOB, T2, None),
+                member(CAROL, T2, None),
+            ];
+            super::super::settle_pool(
+                "review",
+                "approved",
+                after,
+                &rule,
+                &[&atom],
+                Some(&population),
+            )
+        };
+        assert!(edge(T2).is_none(), "3 holders on arrival: 1 vote is short");
+        // KNOWN RESIDUAL, pinned: nothing bounds the first edge, so a lone
+        // early holder passes a back-dated first-edge proposal.
+        assert!(edge("").is_some());
     }
 
     /// Symmetric with revocation: a holder granted after the proposal's

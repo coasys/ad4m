@@ -1076,6 +1076,12 @@ fn consensus_ratio_ok(
             ratio.num, ratio.den
         ));
     }
+    if ratio.strict && ratio.num == ratio.den {
+        return Err(
+            "a strict `ratio` of the whole role asks for more voters than it has, so it could never pass"
+                .to_string(),
+        );
+    }
     let Some(role) = from_role else {
         return Err(
             "a `ratio` threshold is a fraction of the `fromRole` population, so it needs `fromRole`"
@@ -1091,7 +1097,8 @@ fn consensus_ratio_ok(
     }
     if !role_names_member_field(role) {
         return Err(
-            "a `ratio` threshold needs `fromRole` to name its member field (`didProperty`)"
+            "a `ratio` threshold needs `fromRole` to name one member field: a top-level \
+             `didProperty` that no `or` arm replaces"
                 .to_string(),
         );
     }
@@ -1109,12 +1116,23 @@ pub(crate) fn role_names_did_token(role: &ModelQuery) -> bool {
         .unwrap_or(false)
 }
 
-/// `true` when the role names the field carrying each member's DID —
-/// `didProperty` at this level or in any `or` arm — which is what makes its
-/// member set enumerable for [`super::flow_instance::roles::resolve_role_population`].
+/// `true` when one field carries every member's DID: a top-level `didProperty`
+/// that no `or` arm replaces. That is what makes the member set enumerable for [`super::flow_instance::roles::resolve_role_population`].
 /// `didProperty: "author"` counts: the member is the instance's author.
+///
+/// An arm with a field of its own is refused. An instance does not say which
+/// arm it matched, so the DIDs in the other arm's field would be counted as
+/// members. A role with the field only in some arms is refused too: the
+/// members of the other arms would be missing, and the threshold too low.
 pub(crate) fn role_names_member_field(role: &ModelQuery) -> bool {
-    role.did_property.is_some() || role.or.iter().flatten().any(role_names_member_field)
+    fn arms_keep(q: &ModelQuery, field: &str) -> bool {
+        q.or.iter().flatten().all(|arm| {
+            arm.did_property.as_deref().is_none_or(|p| p == field) && arms_keep(arm, field)
+        })
+    }
+    role.did_property
+        .as_deref()
+        .is_some_and(|field| arms_keep(role, field))
 }
 
 /// The predicate a flow definition's `consensusRule` is written on, at the
@@ -4252,7 +4270,6 @@ mod tests {
     /// also the forms `addFlow` rejects before storing.
     #[test]
     fn consensus_rule_ratio_forms_decode_or_refuse() {
-        let role = r#"{"className":"Reviewer","didProperty":"agent"}"#;
         let cases: &[(&str, bool)] = &[
             // Well-formed.
             (r#"{"n":2}"#, true),
@@ -4291,6 +4308,25 @@ mod tests {
                 r#"{"ratio":{"num":3,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
                 false,
             ),
+            // Strictly more than all of them: no vote count reaches it.
+            (
+                r#"{"ratio":{"num":2,"den":2,"strict":true},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                false,
+            ),
+            // One member field for the whole role: arms may repeat or
+            // inherit it, not replace it, and it must be at the top level.
+            (
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","or":[{"className":"Reviewer","where":{"kind":"a"}},{"className":"Reviewer","didProperty":"agent"}]}}"#,
+                true,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","or":[{"className":"Reviewer","didProperty":"lead"}]}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","or":[{"className":"Reviewer","didProperty":"agent"},{"className":"Reviewer","where":{"kind":"a"}}]}}"#,
+                false,
+            ),
             // A ratio is a fraction of a population: `fromRole` required,
             // enumerable (`didProperty`), not per-candidate (`$did`).
             (r#"{"ratio":{"num":1,"den":2}}"#, false),
@@ -4307,7 +4343,6 @@ mod tests {
             let target = format!("literal:string:{}", urlencoding::encode(json));
             assert_eq!(decode_consensus_rule(&target).is_ok(), *ok, "rule `{json}`");
         }
-        let _ = role; // shape documented inline in each case
     }
 
     /// The malformed-ratio refusal reaches the parsed flow the same way the

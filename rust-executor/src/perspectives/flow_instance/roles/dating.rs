@@ -178,10 +178,7 @@ fn did_fields(where_clause: &Map<String, Value>, did: &str, out: &mut Vec<String
 /// own grant. `didProperty: "author"` says the same thing (the translator
 /// writes it as `author: <did>`); a `where.author` beside it is a field, not
 /// an author condition.
-pub(crate) fn authored_by_grantee(
-    query: &ModelQuery,
-    inherited_did_property: Option<&str>,
-) -> bool {
+fn authored_by_grantee(query: &ModelQuery, inherited_did_property: Option<&str>) -> bool {
     let did_property = query.did_property.as_deref().or(inherited_did_property);
     let own = query.did_property.as_deref() == Some("author")
         || (did_property != Some("author")

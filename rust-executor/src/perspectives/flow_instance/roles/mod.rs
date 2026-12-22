@@ -177,7 +177,7 @@ use crate::perspectives::flow_evaluator::{
     population_query_input, requires_query_input, run_query, RequiresQueryable, RoleGrantLinks,
 };
 use crate::perspectives::model_query::links_rows;
-use crate::perspectives::shacl_parser::{ConsensusRule, ModelQuery};
+use crate::perspectives::shacl_parser::{role_names_member_field, ConsensusRule, ModelQuery};
 use crate::types::LinkExpression;
 use dating::GrantDating;
 pub use evidence::{RoleGrantEvidence, RoleInstanceHistory};
@@ -292,29 +292,6 @@ pub async fn resolve_role_grants<Q: RequiresQueryable + ?Sized>(
     Ok(evidence)
 }
 
-/// The `didProperty` names a role query's member fields, at the top level
-/// and in every `or` arm — the fields whose link targets name the role's
-/// members. `"author"` is not one: it names the member through the
-/// instance's own author, which is read off the instance, not off a link.
-/// An arm that inherits the enclosing level's `didProperty` adds no name —
-/// the ancestor that declared it already emitted it.
-fn did_property_names(role: &ModelQuery) -> Vec<String> {
-    let mut names = Vec::new();
-    fn collect(q: &ModelQuery, out: &mut Vec<String>) {
-        if let Some(p) = q.did_property.as_deref() {
-            if p != "author" && !out.iter().any(|n| n == p) {
-                out.push(p.to_string());
-            }
-        }
-        for alt in q.or.iter().flatten() {
-            collect(alt, out);
-        }
-    }
-    collect(role, &mut names);
-    names.sort();
-    names
-}
-
 /// The DID a grant link's target names, in either spelling the SDNA writes —
 /// the bare `did:…` or the `literal:string:`-encoded one. `None` for a
 /// target that names no DID: it cannot make anyone a member.
@@ -345,7 +322,7 @@ fn did_named_by_target(target: &str) -> Option<String> {
 /// name, plus the instance's own author under `didProperty: "author"`.
 ///
 /// Fail-closed like its sibling: a role whose member set cannot be
-/// enumerated (`$did`, or no `didProperty` — the shapes
+/// enumerated (`$did`, or not one `didProperty` — the shapes
 /// `consensus_ratio_ok` already refuses) is an `Err`, and every store error
 /// propagates.
 pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
@@ -354,9 +331,10 @@ pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
     role: &ModelQuery,
     record: &FlowInstanceRecord,
 ) -> anyhow::Result<Vec<RoleGrantEvidence>> {
-    let fields = did_property_names(role);
-    let by_author = dating::authored_by_grantee(role, None);
-    if fields.is_empty() && !by_author {
+    let by_author = role.did_property.as_deref() == Some("author");
+    // One field for the whole role (`role_names_member_field`).
+    let field = role.did_property.as_deref().filter(|p| *p != "author");
+    if !role_names_member_field(role) {
         anyhow::bail!(
             "resolve_role_population: fromRole on `{}` names no enumerable member field — it cannot be counted, so its population is undeterminable; refusing (fail-closed)",
             role.class_name
@@ -381,8 +359,8 @@ pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
     };
 
     let mut input = population_query_input(role, record)?;
-    let mut link_keys = fields.clone();
-    link_keys.extend(own_link_keys.iter().cloned());
+    let mut link_keys = own_link_keys.clone();
+    link_keys.extend(field.map(str::to_string));
     link_keys.push(super::atom::ROLE_GRANT_REVOKED_PREDICATE.to_string());
     input["links"] = Value::from(link_keys);
     let matched = run_query(perspective, &role.class_name, &input).await?;
@@ -395,7 +373,7 @@ pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
     for item in &matched {
         let content: Value = serde_json::from_str(&item.content)?;
         let mut candidates: std::collections::BTreeSet<String> = Default::default();
-        for field in &fields {
+        if let Some(field) = field {
             for link in links_rows::<LinkExpression>(&content, field)? {
                 if let Some(did) = did_named_by_target(&link.data.target) {
                     candidates.insert(did);

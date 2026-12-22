@@ -386,14 +386,19 @@ function isModelQueryShape(v: unknown): v is ModelQuery {
 }
 
 /**
- * `true` when the role query names the field carrying each member's DID —
- * `didProperty` at this level or in any `or` arm — the check the
- * executor's `role_names_member_field` makes: it is what makes the
+ * `true` when one field carries every member's DID: a top-level
+ * `didProperty` that no `or` arm replaces. The executor's
+ * `role_names_member_field` makes the same check: it is what makes the
  * member set enumerable for a `ratio` rule.
  */
 function roleNamesMemberField(q: ModelQuery): boolean {
-  if (q.didProperty !== undefined) return true;
-  return (q.or ?? []).some(roleNamesMemberField);
+  const field = q.didProperty;
+  if (field === undefined) return false;
+  const armsKeep = (level: ModelQuery): boolean =>
+    (level.or ?? []).every(
+      arm => (arm.didProperty === undefined || arm.didProperty === field) && armsKeep(arm),
+    );
+  return armsKeep(q);
 }
 
 /**
@@ -431,6 +436,8 @@ function isConsensusRuleShape(v: unknown): v is ConsensusRule {
     }
     if ((num as number) > (den as number)) return false;
     if (strict !== undefined && typeof strict !== "boolean") return false;
+    // Strictly more than the whole role: no vote count reaches it.
+    if (strict === true && num === den) return false;
     return true;
   })();
   // Exactly one of `n` and `ratio`.
