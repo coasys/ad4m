@@ -347,7 +347,7 @@ pub struct ConsensusRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
     /// Threshold relative to the `fromRole` population: `num`/`den` of its
-    /// members must sign, measured as of the proposal's time, or the walk's arrival if later (`every` =
+    /// members must sign, measured as of the latest proposal voted on, or the walk's arrival if later (`every` =
     /// `1/1`, a strict majority = `{ num: 1, den: 2, strict: true }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratio: Option<ConsensusRatio>,
