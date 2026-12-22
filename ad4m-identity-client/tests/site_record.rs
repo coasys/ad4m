@@ -519,7 +519,7 @@ async fn a_new_computer_lists_the_hosts_the_phone_page_wrote() {
     let (host_id, host) = phone.join_host(12).await;
     let listed = phone.list().await.unwrap().unwrap();
     assert!(listed.stale, "the host is a reader the version lacks");
-    assert_eq!(listed.unlisted, [host_id.clone()]);
+    assert_eq!(listed.unlisted, std::slice::from_ref(&host_id));
     let change = host_change(&host_id, "HoloFuel host", "https://Host.example/");
     assert_eq!(phone.save(&[change]).await, 2);
 
@@ -678,7 +678,7 @@ async fn two_writers_at_once_both_land() {
     // The host's app writes between the page's read and its write.
     let vault = MemoryVault::new();
     let did = did_of(&phone.browser.scid);
-    let late = phone.build(&[one.clone()]).await.unwrap();
+    let late = phone.build(std::slice::from_ref(&one)).await.unwrap();
     let rename = Change::Rename {
         key_id: second.clone(),
         name: "Renamed".into(),
@@ -726,7 +726,7 @@ async fn an_identity_without_a_record_gets_one() {
     assert!(phone.list().await.unwrap().is_none());
     assert_eq!(phone.save(&[]).await, 1);
     let listed = phone.list().await.unwrap().unwrap();
-    assert_eq!(listed.unlisted, [host_id.clone()]);
+    assert_eq!(listed.unlisted, std::slice::from_ref(&host_id));
     assert!(!listed.recoverable && !listed.stale);
     phone
         .save(&[host_change(&host_id, "Host", "https://host.example")])
