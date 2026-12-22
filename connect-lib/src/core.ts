@@ -166,6 +166,9 @@ export default class Ad4mConnect extends EventTarget {
     const email = `guest-${crypto.randomUUID()}@flux.demo`;
     const password = crypto.randomUUID();
 
+    // A disconnect() while the account is made cancels this sign-in, as it cancels `signIn`.
+    const attempt = { cancelled: false, abort: new AbortController() };
+    this.attempt = attempt;
     const anonymous = new Ad4mClient(base);
     let token: string;
     try {
@@ -174,6 +177,14 @@ export default class Ad4mConnect extends EventTarget {
       token = await anonymous.agent.loginUser(email, password);
     } finally {
       anonymous.close();
+      if (this.attempt === attempt) this.attempt = undefined;
+    }
+    if (attempt.cancelled) {
+      // The token was issued after the page signed out: revoke it, do not adopt it.
+      const late = new Ad4mClient(base, token);
+      await late.agent.logout().catch(() => {});
+      late.close();
+      throw new Error('Guest sign-in was cancelled by a disconnect');
     }
     this.endSession(false);
     this.baseUrl = base;

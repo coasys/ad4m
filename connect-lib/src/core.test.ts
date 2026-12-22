@@ -6,6 +6,7 @@ const EXECUTOR = 'https://executor.example:12000';
 const clients: FakeClient[] = [];
 // When set, every logout waits for it: the executor is slow to end a grant.
 let logoutGate: Promise<void> | undefined;
+let guestLogin: () => Promise<string>;
 let redeem: (code: string, verifier: string) => Promise<unknown>;
 let renewSession: (proof: unknown) => Promise<unknown>;
 
@@ -27,7 +28,7 @@ class FakeClient {
       return true;
     },
     createUser: async () => ({ success: true }),
-    loginUser: async () => 'guest-token',
+    loginUser: () => guestLogin(),
   };
   setToken(token: string) {
     this.token = token;
@@ -104,6 +105,7 @@ beforeEach(() => {
   localStorage.clear();
   clients.length = 0;
   logoutGate = undefined;
+  guestLogin = async () => 'guest-token';
   signer = new FakeSigner();
   redeem = async () => session();
   renewSession = async () => ({ token: 't2', expiresAt: Date.now() / 1000 + 3600 });
@@ -450,6 +452,33 @@ describe('a disconnect while the sign-in is pending', () => {
     await pump(connect.connect());
     expect(signer.connects).toHaveLength(2);
     expect(connect.token).toBe('t1');
+  });
+});
+
+describe('a disconnect while a guest sign-in is pending', () => {
+  it('does not adopt the guest token that arrives after it, and logs it out', async () => {
+    let release!: (token: string) => void;
+    let loggingIn!: () => void;
+    const started = new Promise<void>((resolve) => (loggingIn = resolve));
+    guestLogin = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        loggingIn();
+      });
+    const connect = new Ad4mConnect(options());
+    const failed = expect(connect.connectAsGuest(EXECUTOR)).rejects.toThrow('cancelled');
+    await pump(started);
+
+    await connect.disconnect();
+    release('late-guest');
+    await pump(failed);
+
+    expect(connect.authState).toBe('unauthenticated');
+    expect(connect.token).toBe('');
+    expect(connect.ad4mClient).toBeUndefined();
+    const late = clients.find((c) => c.token === 'late-guest')!;
+    expect(late.logouts).toBe(1);
+    expect(late.closed).toBe(true);
   });
 });
 

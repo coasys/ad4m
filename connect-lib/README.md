@@ -46,8 +46,9 @@ verifier, so the one-time code the signer returns is useless to it. The signer b
 statements with [`@coasys/identity-wasm`](../identity-wasm).
 
 `core.disconnect()` ends the session: it logs the token out at the executor, calls `signer.signOut`
-and aborts a sign-in still pending (`request.signal`). `core.connectAsGuest(hostUrl)` connects to a
-hosted multi-user node as a guest, with no signer.
+and aborts a sign-in still pending (`request.signal`), a guest's too. A `connect()` after it
+starts a new sign-in. `core.connectAsGuest(hostUrl)` connects to a hosted multi-user node as a
+guest, with no signer.
 
 The types `ConnectSigner`, `ConnectRequest`, `ConnectGrant`, `RenewRequest`, `RenewProof` and
 `ConnectApp` are exported.

@@ -18,8 +18,10 @@ app passes in; this library has no frame and no postMessage.
 4. Renew `RENEW_LEAD_S` before expiry: `agent.sessionChallenge`, `signer.renew` answers the signed
    statement (`RenewProof`), `agent.renewSession`, `client.setToken`. `disconnect()` calls
    `agent.logout` (a guest's too) and `signer.signOut` when there is a web session. A
-   `disconnect()` during a sign-in cancels it: `signal` aborts, and a code redeemed late is
-   logged out, not adopted.
+   `disconnect()` during a sign-in (a guest's too) cancels it: `signal` aborts, and a code or
+   guest token that arrives late is logged out, not adopted. `disconnect()` forgets the old
+   session before it tells the executor and the signer, so a `connect()` after it starts a new
+   sign-in, and a sign-in that completes meanwhile keeps its session.
 
 ## Rules
 
