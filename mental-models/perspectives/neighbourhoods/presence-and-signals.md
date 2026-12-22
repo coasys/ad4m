@@ -22,7 +22,7 @@ Payloads: with `signed: true` (default) the caller sends link expressions and th
 
 `hosted_status` is a process-wide map in memory. After a restart, it is empty until each agent sets a status again.
 
-Inbound: the link language calls `handle_telepresence_signal_from_link_language`, which marks each signature valid or invalid (`verify_signatures`) and publishes a `signal` event to the recipient, or one copy to each owner when there is none (`publish_telepresence_signal`). A recipient that is not an owner gets nothing. A cached language → perspective mapping keeps this path fast.
+Inbound: the link language calls `handle_telepresence_signal_from_link_language`, which marks each signature valid or invalid (`verify_signatures`; a signal whose signature holds but whose signer's key log this executor has not read yet, a person on another executor, is judged again after that log is read; that sender's signals wait in one queue and publish in arrival order, with a limit on the queue and on the wait for the log, `signal_queue`) and publishes a `signal` event to the recipient, or one copy to each owner when there is none (`publish_telepresence_signal`). A recipient that is not an owner gets nothing. A cached language → perspective mapping keeps this path fast.
 
 </details>
 
@@ -31,7 +31,7 @@ Inbound: the link language calls `handle_telepresence_signal_from_link_language`
 - [perspectives/perspective_instance.rs](../../../rust-executor/src/perspectives/perspective_instance.rs): `set_online_status`, `online_agents`, `online_status_of`, `others`, `has_telepresence_adapter`, `send_signal`, `send_broadcast`, `telepresence_signal_from_link_language`, `ONLINE_AGENTS_LANGUAGE_TIMEOUT`; [perspective_instance/language_broadcasts.rs](../../../rust-executor/src/perspectives/perspective_instance/language_broadcasts.rs): `broadcast_remotely`, `MAX_PENDING_BROADCASTS`.
 - [presence.rs](../../../rust-executor/src/presence.rs): `is_online`, `MANAGED_USER_ONLINE_WINDOW_S`, `LAST_SEEN_WRITE_THROTTLE_S`.
 - [perspectives/hosted_status.rs](../../../rust-executor/src/perspectives/hosted_status.rs): per-agent statuses, `to_publish` (bundle), `unpack`.
-- [perspectives/mod.rs](../../../rust-executor/src/perspectives/mod.rs): `handle_telepresence_signal_from_link_language`, `publish_telepresence_signal`.
+- [perspectives/mod.rs](../../../rust-executor/src/perspectives/mod.rs): `handle_telepresence_signal_from_link_language`, `publish_telepresence_signal`; [perspectives/signal_queue.rs](../../../rust-executor/src/perspectives/signal_queue.rs): `SignalQueues`, `MAX_QUEUED_PER_SENDER`, `MAX_WAITING_SENDERS`, `LOG_READ_TIMEOUT`.
 - [api/neighbourhoods_ws.rs](../../../rust-executor/src/api/neighbourhoods_ws.rs): handlers, `build_signed_perspective`.
 - SDK: telepresence section of [core/src/neighbourhood/NeighbourhoodProxy.ts](../../../core/src/neighbourhood/NeighbourhoodProxy.ts).
 

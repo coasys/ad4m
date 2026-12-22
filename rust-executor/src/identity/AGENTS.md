@@ -396,7 +396,17 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   bytes the proof names, then `verdict::judge` on what the key map holds. The check does no
   I/O, so it runs the same in the store, in flows and in every recompute.
   `identity::prepare_link_signers` fills the key map first (`persist_link_diff`, the
-  re-check).
+  re-check). A telepresence signal is judged the same way: `handle_telepresence_signal_from_link_language`
+  verifies on the key map at once, and a signal whose signature holds but is not `valid`
+  (`PerspectiveExpression::awaits_signer_logs`) is judged again after
+  `identity::prepare_signers` read its signers' logs. That happens in
+  `perspectives/signal_queue.rs`: per sender (link language + author DID) one queue and one
+  drain task, so signals of a sender with one waiting queue behind it and publish in arrival
+  order, and the signers' logs are read once per drain, not per signal
+  (`Resolver::prepare` does not coalesce concurrent reads of one key). At most 64 signals
+  wait per sender and 256 senders at once (the newest signal over a limit is dropped); a read
+  that takes over 3 s ends the drain's reads and the signals still waiting publish in order
+  as the key map judges them (unverified).
 - **The rules** (`judge`). A bad signature: `invalid`. No anchor and no log that lists the
   key: `valid`, as before key logs. No anchor and a log lists the key: judged as anchored at
   the seq that added the key. With an anchor: no log lists the key, `invalid`; nothing known
