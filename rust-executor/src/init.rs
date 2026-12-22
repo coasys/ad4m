@@ -120,10 +120,11 @@ pub(crate) enum SeedOrigin {
 }
 
 /// The record of the seed's origin: `<origin> <seed hash>` — one line, bound to the seed it
-/// was written for. The binding makes the pair's writes recoverable: `init` commits the seed
-/// (a temporary file, then one rename) before the record, so a stop between them leaves a
-/// record that names an older seed — which proves nothing for the newer one, and the newer
-/// seed is kept.
+/// was written for. `init` removes the old record, commits the seed (a temporary file, then one
+/// rename) and writes the new record, so a stop in between leaves no record. The refresh of `run`
+/// writes the seed and then the record: a stop there, or in an `init` of an older executor, leaves
+/// a record that names an older seed. Neither proves anything for the seed in the folder, which
+/// is kept.
 const SEED_ORIGIN_FILE: &str = "mainnet_seed.origin";
 
 pub(crate) fn write_seed_origin(
@@ -979,11 +980,14 @@ mod tests {
         }
     }
 
-    /// The refresh waits for an `init` that is writing, then sees what it wrote.
+    /// The refresh's write waits for an `init` that is writing, then sees what it wrote. It holds
+    /// however the threads are scheduled: a write that starts late finds the operator's record.
     #[test]
     fn a_refresh_waits_for_a_seed_writer() {
+        use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         let stale = stale_seed();
+        let hash = |seed: &str| crate::runtime_service::seed_hash(seed).unwrap();
         fs::write(dir.path().join(SEED_FILE), &stale).unwrap();
         fs::write(
             dir.path().join(SEED_ORIGIN_FILE),
@@ -991,19 +995,27 @@ mod tests {
         )
         .unwrap();
         let writing = lock_seed_writes(dir.path()).unwrap();
-        let folder = dir.path().to_path_buf();
-        let refresh =
-            std::thread::spawn(move || refresh_stale_seed(&folder).map_err(|e| e.to_string()));
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!refresh.is_finished());
-        write_seed_origin(
-            dir.path(),
-            SeedOrigin::Operator,
-            &crate::runtime_service::seed_hash(&stale).unwrap(),
-        )
-        .unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (folder, judged, new_hash) = (
+            dir.path().to_path_buf(),
+            stale.clone(),
+            hash(selected_seed()),
+        );
+        std::thread::spawn(move || {
+            let replaced = replace_seed_if_unchanged(&folder, &judged, selected_seed(), &new_hash);
+            let _ = answer.send(replaced.map_err(|e| e.to_string()));
+        });
+        assert!(
+            answered.recv_timeout(Duration::from_millis(300)).is_err(),
+            "nothing is written while another writer holds the lock"
+        );
+        write_seed_origin(dir.path(), SeedOrigin::Operator, &hash(&stale)).unwrap();
         drop(writing);
-        assert_eq!(refresh.join().unwrap(), Ok(SeedRefresh::Unchanged));
+        // Bounded: a lock that is never released fails the test instead of hanging it.
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(30)),
+            Ok(Ok(false))
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             stale
@@ -1054,11 +1066,9 @@ mod tests {
         }
     }
 
-    /// The pair's writes are recoverable: a stop between the seed's rename and
-    /// the record's leaves the record of the seed it replaced — bound to that
-    /// seed's hash, it proves nothing for the new one. Here: an interrupted
-    /// `init --bootstrap-seed` left the operator's seed beside the record of
-    /// the built-in seed it replaced; the operator's seed is kept.
+    /// A record bound to another seed proves nothing for the one in the folder. An older
+    /// executor's `init --bootstrap-seed`, stopped between its two writes, left the operator's
+    /// seed beside the record of the built-in seed it replaced; the operator's seed is kept.
     #[test]
     fn a_record_written_for_another_seed_proves_nothing() {
         let dir = tempfile::tempdir().unwrap();
