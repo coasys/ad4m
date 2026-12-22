@@ -683,8 +683,13 @@ mod tests {
         let agent = AgentService::global_instance();
         let agent_lock = agent.lock().unwrap_or_else(|e| e.into_inner());
         let main_did = agent_lock.as_ref().and_then(|a| a.did.clone());
-        let reader = std::thread::spawn(RuntimeService::trusted_agents);
-        // Time for the reader to reach the agent lock, which this test holds.
+        let (running, started) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            running.send(()).unwrap();
+            RuntimeService::trusted_agents()
+        });
+        // The reader runs; then time for the few steps to the agent lock, which this test holds.
+        started.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let waiting = !reader.is_finished();
         let runtime_is_free = RUNTIME_INSTANCE.try_lock().is_ok();

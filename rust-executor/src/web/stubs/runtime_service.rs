@@ -11,7 +11,7 @@
 #[path = "../../runtime_service/notification_access.rs"]
 pub(crate) mod notification_access;
 
-use crate::agent::did;
+use crate::agent::{did_for_context, AgentContext};
 
 /// The web executor has no seed and no data folder to name: staging, the universe of a
 /// seed without the field.
@@ -50,12 +50,13 @@ impl RuntimeService {
         String::new()
     }
 
-    /// As the native one: not a method on the instance, so it is called without its lock.
+    /// As the native one: not a method on the instance, so it is called without its lock, and
+    /// the main agent is left out while there is none.
     pub fn trusted_agents() -> Vec<String> {
         let mut trusted_agents = crate::db_backend::db_backend()
             .get_all_trusted_agents()
             .unwrap_or_default();
-        trusted_agents.push(did());
+        trusted_agents.extend(did_for_context(&AgentContext::main_agent()).ok());
         trusted_agents.sort();
         trusted_agents.dedup();
         trusted_agents
