@@ -288,10 +288,12 @@ async fn a_subscribe_cancelled_while_it_opens_leaves_nothing() {
 /// disposed the id and opened it again, and the replacement stays.
 #[tokio::test]
 async fn a_cancelled_subscribe_disposes_only_its_own_registration() {
+    // No other test subscribes on this connection, so none can take the hold.
+    const CONNECTION: &str = "cancelled-subscribe-hold";
     let p = registered_perspective(&[("Todo", TODO_SDNA)]).await;
     for (method, params) in opens(&p.0, "s") {
-        let (reached, go) = crate::api::perspectives_ws::cancelled_subscribe_gate::arm();
-        let mut ctx = (*admin_conn_ctx("c")).clone();
+        let (reached, go) = crate::api::perspectives_ws::cancelled_subscribe_gate::arm(CONNECTION);
+        let mut ctx = (*admin_conn_ctx(CONNECTION)).clone();
         let token = tokio_util::sync::CancellationToken::new();
         ctx.cancel_token = Some(token.clone());
         let mut opening = std::pin::pin!(call(method, params.clone(), Arc::new(ctx)));
@@ -305,18 +307,20 @@ async fn a_cancelled_subscribe_disposes_only_its_own_registration() {
         call(
             "perspective.disposeQuery",
             json!({ "uuid": p.0, "subscriptionId": "s" }),
-            admin_conn_ctx("c"),
+            admin_conn_ctx(CONNECTION),
         )
         .await
         .unwrap();
-        call(method, params, admin_conn_ctx("c")).await.unwrap();
+        call(method, params, admin_conn_ctx(CONNECTION))
+            .await
+            .unwrap();
         go.send(()).unwrap();
         let err = opening.await.expect_err("the call was cancelled");
         assert_eq!(err.code, 499, "{method}: {}", err.message);
         let resync = call(
             "perspective.resyncSubscription",
             json!({ "uuid": p.0, "subscriptionId": "s" }),
-            admin_conn_ctx("c"),
+            admin_conn_ctx(CONNECTION),
         )
         .await
         .expect("the re-opened subscription is not the dead call's to end");
@@ -324,7 +328,7 @@ async fn a_cancelled_subscribe_disposes_only_its_own_registration() {
         call(
             "perspective.disposeQuery",
             json!({ "uuid": p.0, "subscriptionId": "s" }),
-            admin_conn_ctx("c"),
+            admin_conn_ctx(CONNECTION),
         )
         .await
         .unwrap();

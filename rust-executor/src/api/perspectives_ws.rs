@@ -881,7 +881,7 @@ async fn subscribed(
         }
     })?;
     #[cfg(test)]
-    cancelled_subscribe_gate::at().await;
+    cancelled_subscribe_gate::at(connection_id).await;
     if ctx.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
         perspective
             .dispose_opened_subscription(&gate.stop(), &subscription_id, connection_id)
@@ -902,30 +902,45 @@ async fn subscribed(
 
 /// Test hook: a one-shot hold where `subscribed` looks at the cancel token
 /// after an open completed — where a client's cancel, dispose and re-open
-/// of the id can land. `arm` returns (fires when a call reaches the hold,
-/// releases it).
+/// of the id can land. The hold is for one connection, so a subscribe test
+/// that runs in parallel on another connection cannot take it. `arm` returns
+/// (fires when a call reaches the hold, releases it).
 #[cfg(test)]
 pub(crate) mod cancelled_subscribe_gate {
     use std::sync::Mutex;
     use tokio::sync::oneshot;
 
-    static HOLD: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>> = Mutex::new(None);
+    struct Hold {
+        connection_id: String,
+        reached: oneshot::Sender<()>,
+        go: oneshot::Receiver<()>,
+    }
 
-    /// Hold the next `subscribed` that reached its cancel check.
-    pub(crate) fn arm() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
+
+    /// Hold the next `subscribed` of `connection_id` that reaches its cancel check.
+    pub(crate) fn arm(connection_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (at, at_rx) = oneshot::channel();
         let (go, go_rx) = oneshot::channel();
-        *HOLD.lock().unwrap() = Some((at, go_rx));
+        *HOLD.lock().unwrap() = Some(Hold {
+            connection_id: connection_id.to_string(),
+            reached: at,
+            go: go_rx,
+        });
         (at_rx, go)
     }
 
     /// Inside `subscribed`: signals an armed hold and waits for its release.
-    pub(super) async fn at() {
-        let Some((at, go)) = HOLD.lock().unwrap().take() else {
+    pub(super) async fn at(connection_id: &str) {
+        let hold = HOLD
+            .lock()
+            .unwrap()
+            .take_if(|hold| hold.connection_id == connection_id);
+        let Some(hold) = hold else {
             return;
         };
-        let _ = at.send(());
-        let _ = go.await;
+        let _ = hold.reached.send(());
+        let _ = hold.go.await;
     }
 }
 

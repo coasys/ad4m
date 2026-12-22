@@ -36,8 +36,8 @@ impl std::error::Error for SubscriptionIdTaken {}
 /// The identity of one registration in `subscribed_queries`, fresh for
 /// each `SubscribedQuery`. The id is the client's, and a dispose frees it
 /// for re-use while a previous open or a re-check that collected the
-/// entry is still in flight — a SPARQL open can wait on a run slot after
-/// registering. A path that resolves the entry again after such a wait —
+/// entry is still in flight — a model open can wait on a run slot
+/// (`RECHECK_SLOTS`) after registering. A path that resolves the entry again after such a wait —
 /// an open's completion or cancellation cleanup (`open_subscription`), a
 /// re-check's commit (`check_subscribed_queries`) — compares this token,
 /// never the id alone.
@@ -110,7 +110,7 @@ impl PerspectiveInstance {
     /// this perspective, by any connection, fails with [`SubscriptionIdTaken`]
     /// and registers nothing.
     ///
-    /// The first result can be a wait (a SPARQL open queues for a run slot),
+    /// The first result can be a wait (a model open queues for a run slot),
     /// and the client may dispose the id and register it again meanwhile.
     /// Completion and cancellation cleanup then act on this registration —
     /// never on whatever entry the id holds by then.
@@ -1132,7 +1132,7 @@ mod tests {
         assert!(p.subscribed_queries.lock().await.is_empty());
     }
 
-    /// An open still waiting on its first result (a SPARQL open queues for
+    /// An open still waiting on its first result (a model open queues for
     /// a run slot after registering) can see its id disposed and registered
     /// again before it completes. Its completion then acts on the
     /// registration, not the id: the replacement's stored result and
