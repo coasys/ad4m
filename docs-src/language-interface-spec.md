@@ -426,7 +426,8 @@ The agent language's identity interface: the calls the executor makes
 to read, append and resolve `did:scid:coasys:1` key logs, to pass offers and claims, and to
 carry the device inbox, the private details record and the request box. The
 closed beta's `centralized-agent-language` maps each call to one route of the shared identity
-store (`identity-store`); a later Holochain or Holograph agent language serves the same calls.
+store (`identity-store`), and so does the `local` universe's `local/agent-language.js` (plain JS, by
+`httpFetch`); a later Holochain or Holograph agent language serves the same calls.
 
 Each call is its own capability (`identity-log`, `identity-head`, …), detected from its flat
 export. **The executor calls them only on the language at `system_addresses.agent_language`**
