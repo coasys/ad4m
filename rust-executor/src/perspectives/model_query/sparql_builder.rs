@@ -3923,7 +3923,9 @@ mod traverse_scope_tests {
 /// million-child parent pays for. A class whose member side is not the
 /// smaller enumeration keeps the join, since the probe there is the
 /// per-member cost the join was avoiding, and a classless read keeps it
-/// because the edge is what binds `?source` to the children.
+/// because the edge is what binds `?source` to the children. A parent whose
+/// edge count cannot be read keeps the probe, for a counted class of any size
+/// and for a refused class.
 #[cfg(test)]
 mod parent_scope_tests {
     use super::*;
