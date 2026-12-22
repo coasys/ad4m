@@ -142,16 +142,47 @@ pub struct SerializedPerspective {
 static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
+/// The uuids of the perspectives the start-up (`initialize_from_db`) could not open. They stay in
+/// the database; nothing that deletes a perspective's files may count them as handled.
+pub static FAILED_TO_OPEN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Records that perspective `uuid` did not open (or, with `opened`, that it does now).
+pub(crate) fn note_open(uuid: &str, opened: bool) {
+    let mut failed = FAILED_TO_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if opened {
+        failed.remove(uuid);
+    } else {
+        failed.insert(uuid.to_string());
+    }
+}
+
+/// Whether the start-up could not open perspective `uuid`.
+pub fn failed_to_open(uuid: &str) -> bool {
+    FAILED_TO_OPEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(uuid)
+}
+
 /// Opens every perspective in the database at start-up and marks them opened once all the
-/// tasks have ended, whether each opened or not (see [`opened`]).
+/// tasks have ended, whether each opened or not (see [`opened`]). A perspective that did not
+/// open is listed by [`failed_to_open`].
 pub fn open_at_start() {
     let tasks = initialize_from_db();
     crate::rt::spawn(async move {
         for task in tasks {
             let _ = task.await;
         }
-        OPENED.send_replace(true);
+        set_opened(true);
     });
+}
+
+/// Sets whether the start-up has opened the perspectives (`opened` waits for it). A test that
+/// has no start-up sets it by hand.
+pub(crate) fn set_opened(opened: bool) {
+    OPENED.send_replace(opened);
 }
 
 /// Waits until the start-up has opened the perspectives in the database (`open_at_start`).
@@ -185,6 +216,9 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
 
         // Spawn async task to initialize perspective
         tasks.push(crate::rt::spawn(async move {
+            // Failed until inserted: a panic below ends the task before any later mark, and
+            // `open_at_start` opens the barrier whatever the tasks did.
+            note_open(&handle_clone.uuid, false);
             let p = PerspectiveInstance::new(handle_clone.clone(), None);
 
             // Run literal:// → literal: URI migration (idempotent)
@@ -221,6 +255,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                         handle_clone.uuid,
                         e
                     );
+                    note_open(&handle_clone.uuid, false);
                     return;
                 }
             }
@@ -267,9 +302,12 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
                         "Perspective {} was initialized by another task, discarding duplicate",
                         handle_clone.uuid
                     );
+                    // The other task opened it.
+                    note_open(&handle_clone.uuid, true);
                     false
                 } else {
                     perspectives.insert(handle_clone.uuid.clone(), RwLock::new(p.clone()));
+                    note_open(&handle_clone.uuid, true);
                     true
                 }
             };
@@ -552,10 +590,7 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             .await;
 
         // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
-        if let Some(data_path) = get_app_data_path() {
-            let db_path = std::path::Path::new(&data_path)
-                .join("perspectives")
-                .join(uuid);
+        if let Some(db_path) = perspective_dir(uuid) {
             if db_path.exists() {
                 if let Err(e) = std::fs::remove_dir_all(&db_path) {
                     log::warn!(
@@ -581,6 +616,16 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     }
 
     removed_instance
+}
+
+/// The folder of perspective `uuid`'s files (its SPARQL store) under the data folder, when a
+/// data folder is set.
+pub(crate) fn perspective_dir(uuid: &str) -> Option<std::path::PathBuf> {
+    get_app_data_path().map(|data_path| {
+        std::path::Path::new(&data_path)
+            .join("perspectives")
+            .join(uuid)
+    })
 }
 
 pub fn handle_perspective_diff_from_link_language(diff: PerspectiveDiff, language_address: String) {

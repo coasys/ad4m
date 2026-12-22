@@ -13,6 +13,7 @@ The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`
 - [Executor config](config.md): `Ad4mConfig` and where it comes from: config file, environment, flags, secrets, defaults.
 - [Executor data](data.md): the files under the app data path, and the shared backends of hosted mode.
 - [Managed agents](managed-agents.md): multi-user mode: user accounts, sign-up and login, how a managed agent acts.
+- [Tenants](tenants.md): a multi-user executor serves a person's identity as a device: join gate, states, leave, usage, export and import.
 - [Executor services](services/README.md): the Rust modules that are not languages: AI, SFU, Holochain, billing, email, runtime service.
 - [Universes](universes.md): development, staging, production, local; the compiled seeds, universe selection and the seed hash.
 - [Executor runtime](runtime.md): `crate::rt`, the tasks, clocks and timers. Native uses tokio. The web executor uses the JS event loop.
