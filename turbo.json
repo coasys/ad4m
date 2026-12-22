@@ -11,6 +11,7 @@
     "build-npm-packages": {
       "dependsOn": [
         "@coasys/ad4m#build",
+        "@coasys/ad4m-connect#build",
         "@coasys/connect#build"
       ]
     },
@@ -19,6 +20,7 @@
         "@coasys/ad4m-ldk#build",
         "@coasys/dapp#build",
         "@coasys/ad4m#build",
+        "@coasys/ad4m-connect#build",
         "@coasys/connect#build",
         "@coasys/rust-ad4m-executor#build",
         "@coasys/ad4m-cli#build",

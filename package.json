@@ -4,6 +4,7 @@
     "core",
     "docs-src",
     "ui",
+    "connect",
     "connect-lib",
     "identity-wasm",
     "bootstrap-languages/*",

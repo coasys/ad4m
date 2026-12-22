@@ -15,7 +15,8 @@ signing iframe: browsers partition a frame's storage by the top-level site.
 2. `signer.begin()` first, synchronously (the popup opens inside the click), then
    `signer.connect({app, origin, capabilities, state, codeChallenge, signal})` (types in
    `src/signer.ts`). The default signer is `PopupSigner(authDomain)`: it opens
-   `{authDomain}/connect`, waits for `ready`, posts the request to the auth origin only and takes
+   `{authDomain}/connect`, waits for `ready`, posts the request to the auth origin only (again on
+   each later `ready`, so a reload of the window does not strand the sign-in) and takes
    the answer only from that origin and that window (`event.origin`, `event.source`). It answers a
    `ConnectGrant`: the executor URL, the one-time code and the person's DID. A blocked popup is
    `PopupBlocked`: the core stores `{state, verifier}` in `sessionStorage`, goes top level to
@@ -36,8 +37,9 @@ signing iframe: browsers partition a frame's storage by the top-level site.
 
 ## Rules
 
-- The token lives in the object's memory. Never write it to storage. `removeLegacyTokens`
-  (`src/utils.ts`) removes the `<version>/ad4m-token` keys the old package left, at start.
+- The token lives in the object's memory. Never write it to storage. Leave the keys of the
+  deprecated `@coasys/ad4m-connect` (`<version>/ad4m-token`) alone: both packages can run on one
+  origin.
 - The verifier goes to no signer call: a signer cannot redeem a code it was given.
 - The signer is the app's code, but trust nothing in its answer beyond its shape: the executor URL
   is checked for its scheme, and the executor checks the code, the statement and the origin.

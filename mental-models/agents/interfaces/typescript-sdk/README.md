@@ -8,6 +8,7 @@
 
 ## Parts
 - [Connect](connect.md): the app's side of Coasys Connect on the web. It asks the app's signer to sign in and gives the app a connected `Ad4mClient`.
+- [ad4m-connect](ad4m-connect.md): deprecated; the older library that finds an executor, runs a login flow and gives an app a connected `Ad4mClient`.
 - [Model classes](model-classes.md): `Ad4mModel` and its decorators: how an app class becomes a subject class, and how its queries and live updates map to RPC calls.
 - [Client data mirror](client-mirror.md): the values and live queries a client reads once and keeps fresh from executor events.
 

@@ -4,7 +4,6 @@ import { ANSWER_KEY } from './messages';
 import type { ConnectAnswer, ConnectDenied } from './messages';
 import { challengeOf, newState, newVerifier } from './pkce';
 import { PopupBlocked, PopupSigner } from './popup';
-import { removeLegacyTokens } from './utils';
 
 export type AuthStates = 'authenticated' | 'unauthenticated';
 
@@ -74,8 +73,6 @@ export default class Ad4mConnect extends EventTarget {
     super();
     this.options = options;
     this.signer = options.signer ?? (options.authDomain ? new PopupSigner(options.authDomain, options.appId) : undefined);
-    // A token an older version left in storage outlives the tab, and any script reads it.
-    removeLegacyTokens();
   }
 
   /** The executor's port (0 before a connection). */

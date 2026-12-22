@@ -189,12 +189,6 @@ describe('Ad4mConnect.connect', () => {
     expect(JSON.stringify(sessionStorage)).not.toContain('t1');
   });
 
-  it('removes the tokens an old version left, on start', () => {
-    localStorage.setItem('0.13.0/ad4m-token', 'old');
-    new Ad4mConnect(options());
-    expect(localStorage.getItem('0.13.0/ad4m-token')).toBeNull();
-  });
-
   it('announces authenticated once', async () => {
     const connect = new Ad4mConnect(options());
     const events: string[] = [];

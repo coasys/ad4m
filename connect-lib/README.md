@@ -19,7 +19,8 @@ const { core, client } = getAd4mConnect({
 
 The popup talks by `postMessage`, to and from the exact origin of `authDomain` and that window only
 (`event.origin` and `event.source` are checked). Messages (`src/messages.ts`): the site posts
-`{type:'ready'}`; the app answers `{type:'connect', app, origin, capabilities, state, codeChallenge}`;
+`{type:'ready'}`; the app answers `{type:'connect', app, origin, capabilities, state, codeChallenge}`,
+and posts it again on each later `ready` of that window until the answer comes (a reload of the window);
 the site replies `{type:'connected', state, executor, code, did}` or `{type:'denied', state, reason}`.
 A renewal is `{type:'renew', state, executor, challenge, grantId}` and
 `{type:'renewed', state, proof}`. The site runs top level, never in a frame: browsers partition a
@@ -86,5 +87,4 @@ The types `ConnectSigner`, `SignInRequest`, `ConnectGrant`, `RenewRequest`, `Ren
 `ConnectApp` and the message types (`ConnectRequest`, `ConnectAnswer`, `ConnectDenied`, `ConnectReady`,
 `ConnectRenew`, `ConnectRenewed`), `originOf`, `PopupSigner` and `PopupBlocked` are exported.
 
-This package replaces `@coasys/ad4m-connect`. When it starts it removes the `ad4m-token` keys that
-package left in `localStorage`.
+This package replaces `@coasys/ad4m-connect`, which is deprecated. Both can run on one origin.
