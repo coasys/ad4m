@@ -418,6 +418,63 @@ describe("check", () => {
     assert.equal(check(h, null, ["--accept", "nope"]).code, 2);
   });
 
+  test("--accept RUN --metric PREFIX resets only the series starting with PREFIX", () => {
+    const h = history();
+    const rec = (id, day, a, b) => {
+      const f = writeResults(tmp(), "r.json", [
+        { metric: "sfu.t6.bytes", value: a, unit: "B", better: "higher" },
+        { metric: "sfu.t7.bytes", value: b, unit: "ms", better: "lower" },
+      ]);
+      const r = perf(["record", "--job", "j", "--ad4m-sha", SHA, "--run-id", id, "--run-at", `2026-11-${String(day).padStart(2, "0")}T02:00:00Z`, f], h.env);
+      assert.equal(r.code, 0, r.err);
+    };
+    for (let d = 1; d <= 7; d++) rec(`old-${d}`, d, 1000, 100);
+    rec("step-8", 8, 500, 100);
+    assert.equal(check(h, "step-8").code, 1, "t6 stepped down 2x: a regression (below the median / factor)");
+    assert.equal(check(h, null, ["--accept", "step-8", "--metric", "nope."]).code, 2, "a prefix the run lacks is refused");
+    assert.equal(check(h, null, ["--metric", "sfu.t6."]).code, 2, "--metric needs --accept");
+    const r = check(h, null, ["--accept", "step-8", "--metric", "sfu.t6."]);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(h.checks().at(-1).metric, "sfu.t6.");
+    assert.equal(verdicts(h.checks()).get("step-8"), "regressed", "the run itself is not accepted as a whole");
+    rec("r9", 9, 500, 100);
+    assert.equal(check(h, "r9").code, 0, "t6 compares with step-8 only (report-only), t7 is unchanged");
+    rec("r10", 10, 500, 300);
+    assert.equal(check(h, "r10").code, 1, "t7 keeps its old baseline and still regresses");
+  });
+
+  test("a prefix-accepted measurement of a regressed run joins the baseline of its series; own and later acceptances do not move a recheck", () => {
+    const h = history();
+    const rec = (id, day, v) => {
+      const f = writeResults(tmp(), "r.json", [{ metric: "sfu.t6.bytes", value: v, unit: "ms", better: "lower" }, { metric: "sfu.t7.bytes", value: 100, unit: "ms", better: "lower" }]);
+      const r = perf(["record", "--job", "j", "--ad4m-sha", SHA, "--run-id", id, "--run-at", `2026-11-${String(day).padStart(2, "0")}T02:00:00Z`, f], h.env);
+      assert.equal(r.code, 0, r.err);
+    };
+    for (let d = 1; d <= 3; d++) rec(`old-${d}`, d, 100);
+    rec("r8", 8, 300);
+    assert.equal(check(h, "r8").code, 1);
+    assert.equal(check(h, null, ["--accept", "r8", "--metric", "sfu.t6."]).code, 0);
+    rec("r9", 9, 300);
+    rec("r10", 10, 300);
+    const ev = (id) => evaluateRun(h.records(), h.checks(), id, []).results.find((x) => x.record.metric === "sfu.t6.bytes");
+    assert.equal(ev("r10").median, 300);
+    rec("r11", 11, 600);
+    const r11 = ev("r11");
+    assert.deepEqual([r11.reportOnly, r11.regressed, r11.median], [false, true, 300], "three 300s, including the accepted r8");
+    // Rechecks: r8 (own acceptance) and r9 (a later run, r10 accepted later) keep the original baseline.
+    const r8 = ev("r8");
+    assert.deepEqual([r8.reportOnly, r8.regressed, r8.median], [false, true, 100]);
+    assert.equal(check(h, "r8").code, 1);
+    assert.equal(check(h, null, ["--accept", "r10", "--metric", "sfu.t6."]).code, 0);
+    assert.equal(ev("r8").median, 100, "a later acceptance does not touch an older run");
+    assert.equal(ev("r8").regressed, true);
+    // Idempotent: accepting again changes nothing.
+    assert.equal(check(h, null, ["--accept", "r8", "--metric", "sfu.t6."]).code, 0);
+    assert.equal(ev("r11").median, 300);
+    // The unrelated series of the regressed run was never admitted.
+    assert.equal(evaluateRun(h.records(), h.checks(), "r11", []).results.find((x) => x.record.metric === "sfu.t7.bytes").median, 100);
+  });
+
   test("--accept resets the baseline (default window 7, min 3 runs): after a step change the next run is report-only, not a regression, then compares with the new level", () => {
     const h = history();
     for (let d = 1; d <= 7; d++) recordValue(h, `old-${d}`, d, 100);
@@ -477,6 +534,26 @@ describe("report", () => {
     // r4's accept resets the baselines after it; r4 itself was judged by r1..r3.
     assert.equal(s.baseline, 100);
     assert.equal(evaluateRun(records, checks, "r4", []).results[0].median, s.baseline);
+  });
+
+  test("a prefix accept resets the drawn baseline as it resets check's", () => {
+    const rec = (d, value, metric = "sfu.t6.m") => ({ job: "j", metric, value, unit: "ms", better: "lower", params: {}, run_id: `r${d}`, run_at: `2026-11-${String(d).padStart(2, "0")}T00:00:00Z`, status: "passed", ad4m_sha: SHA });
+    const records = [1, 2, 3, 4, 5, 6, 7].map((d) => rec(d, 100)).concat([rec(8, 300), rec(9, 300), rec(10, 300)]);
+    const checks = [{ run_id: "r8", verdict: "regressed", regressions: [{ metric: "sfu.t6.m", params: {} }] }, { run_id: "r8", verdict: "accepted", metric: "sfu.t6.", regressions: [] }];
+    const [s] = seriesOf(records, checks, 90);
+    assert.equal(s.baseline, evaluateRun(records, checks, "r10", []).results[0].median);
+    assert.equal(s.baseline, 300);
+  });
+
+  test("a prefix accept keeps the run's other regressions red", () => {
+    const rec = (metric, value) => ({ job: "j", metric, value, unit: "ms", better: "lower", params: {}, run_id: "r1", run_at: "2026-11-01T00:00:00Z", status: "passed", ad4m_sha: SHA });
+    const records = [rec("sfu.t6.m", 300), rec("sfu.t7.m", 300)];
+    const checks = [
+      { run_id: "r1", verdict: "regressed", regressions: [{ metric: "sfu.t6.m", params: {} }, { metric: "sfu.t7.m", params: {} }] },
+      { run_id: "r1", verdict: "accepted", metric: "sfu.t6.", regressions: [] },
+    ];
+    const cls = Object.fromEntries(seriesOf(records, checks, 90).map((x) => [x.metric, x.points[0].cls]));
+    assert.equal(cls["sfu.t7.m"], "regressed");
   });
 
   test("draws one chart per series with commit links", () => {

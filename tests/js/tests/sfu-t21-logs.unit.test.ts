@@ -87,6 +87,12 @@ describe("T21 executor logs", () => {
     const t21 = readFileSync(join(root, "helpers/sfu/scenarios/t21-colocated-call.ts"), "utf8");
     const utils = readFileSync(join(root, "utils/utils.ts"), "utf8");
     assert.match(t21, /startEnvironment\(\s*diffSyncHash,\s*ctx\.tmpDirBase\s*\)/);
+    assert.match(t21, /rust_executor::sfu=debug/);
+    assert.match(t21, /language_broadcasts=debug/);
+    assert.match(t21, /process\.env\.RUST_LOG \?\?/, "an explicit RUST_LOG overrides the t21 default");
+    const rs = readFileSync(join(root, "../../rust-executor/src/perspectives/perspective_instance/language_broadcasts.rs"), "utf8");
+    assert.match(rs, /log::warn!\(\s*"The link-language broadcast queue is full/, "the refusal site logs the line t21 expects");
+    assert.match(t21, /T21_EXECUTOR_ENV,\s*\/\/ env/);
     assert.match(t21, /t21ExecutorLogPath\(\s*runDir,\s*n\s*\)/);
     const openAt = utils.indexOf("openExecutorLog(logPath)");
     const spawnAt = utils.indexOf("spawn(executorBinary()");

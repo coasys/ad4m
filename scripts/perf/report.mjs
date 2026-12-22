@@ -1,7 +1,7 @@
 // The trend page of scripts/perf/report: static HTML, one SVG chart per job + metric + params,
 // nothing loaded from elsewhere. See the header of scripts/perf/perf.mjs.
 
-import { fmt, formatParams, median, paramsKey, passingRuns, seriesKey, verdicts } from "./lib.mjs";
+import { evaluateRun, fmt, formatParams, paramsKey, seriesKey, verdicts } from "./lib.mjs";
 
 const AD4M_COMMIT = "https://github.com/coasys/ad4m/commit/";
 
@@ -10,20 +10,20 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 /** One job's series (metric + params) over its last `runs` runs, points oldest first. */
 export function seriesOf(records, checks, runs) {
   const verdictOf = verdicts(checks);
-  // The series each run's last check found regressed.
-  const regressedIn = new Map(checks.filter((c) => c.run_id).map((c) => [c.run_id, new Set((c.regressions ?? []).map(seriesKey))]));
+  // The series each run's last check found regressed. A `--accept RUN --metric P` line (it has a
+  // `metric`) is not a check of the whole run: it must not clear the other series' regressions.
+  const regressedIn = new Map(checks.filter((c) => c.run_id && c.metric === undefined).map((c) => [c.run_id, new Set((c.regressions ?? []).map(seriesKey))]));
   const runOrder = [...new Map(records.map((r) => [r.run_id, r.run_at])).entries()].sort((a, b) => Date.parse(a[1]) - Date.parse(b[1]));
   const keep = new Set(runOrder.slice(-runs).map(([id]) => id));
-  // The runs a baseline may use, as check picks them: among the runs before the judged one (so an
-  // accepted latest run resets the baseline after itself, not before). By run_at, as most series
-  // end at the same run.
-  const passingBefore = new Map();
-  const passing = (at) => {
-    if (!passingBefore.has(at)) {
-      const earlier = records.filter((r) => Date.parse(r.run_at) < at);
-      passingBefore.set(at, new Set(passingRuns(earlier, verdictOf).map((r) => r.run_id)));
+  // The baseline is the median check judged the series' last run by: same rules as check
+  // (whole-run accepts, `--metric` prefix accepts, window), so chart and check never disagree.
+  const judged = new Map();
+  const medianOf = (rec) => {
+    if (!judged.has(rec.run_id)) {
+      const { results } = evaluateRun(records, checks, rec.run_id, []);
+      judged.set(rec.run_id, new Map(results.map((j) => [seriesKey(j.record), j.median])));
     }
-    return passingBefore.get(at);
+    return judged.get(rec.run_id).get(seriesKey(rec)) ?? null;
   };
   const map = new Map();
   for (const r of records) {
@@ -39,8 +39,7 @@ export function seriesOf(records, checks, runs) {
     s.points = all.filter((p) => keep.has(p.run_id));
     if (s.points.length === 0) continue;
     s.last = all.at(-1);
-    const before = passing(Date.parse(s.last.run_at));
-    s.baseline = median(all.filter((p) => before.has(p.run_id)).slice(-7).map((p) => p.value));
+    s.baseline = medianOf(s.last);
     out.push(s);
   }
   return out.sort((a, b) => a.metric.localeCompare(b.metric) || paramsKey(a.params).localeCompare(paramsKey(b.params)));
