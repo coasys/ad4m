@@ -74,6 +74,8 @@ jobs:
           path: we/apps/we-web/dist
           retention-days: 1
           if-no-files-found: error
+          # "Re-run all jobs" uploads this name again in the same run.
+          overwrite: true
           include-hidden-files: true
 
       - name: Clean persistent checkout

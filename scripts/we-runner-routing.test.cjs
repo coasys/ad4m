@@ -93,7 +93,7 @@ test('web.yml: a push to dev deploys the development universe; no run cancels an
   assert.deepEqual(derive({ channel: '', deploy: false }), ['development', true])
   assert.deepEqual(derive({ channel: 'staging', deploy: true }), ['staging', true])
   assert.deepEqual(derive({ channel: 'development', deploy: false }), ['development', false])
-  // One group for both jobs of a run: the concurrency sits on the workflow, not on a job.
+  // No job has a concurrency group of its own either.
   assert.doesNotMatch(buildJob, /concurrency:/)
   assert.doesNotMatch(deployJob, /concurrency:/)
 })
@@ -107,8 +107,11 @@ test('web.yml: only an unpublished call may use Marvin', () => {
   assert.equal(run({ channel: 'staging', deploy: true }), 'ubuntu-latest')
   assert.equal(run({ channel: '', deploy: false }), 'ubuntu-latest')
   assert.equal(select({ channel: 'development', deploy: false }, {}, github, JSON.parse), 'ubuntu-latest')
-  const fork = { event: { pull_request: { head: { repo: { full_name: 'someone/ad4m' } } } }, repository: 'coasys/ad4m' }
-  assert.equal(select({ channel: 'development', deploy: false }, { USE_SELF_HOSTED: 'true' }, fork, JSON.parse), 'ubuntu-latest')
+  const pr = (repo) => ({ event: { pull_request: { head: { repo } } }, repository: 'coasys/ad4m' })
+  const unpublished = (gh) => select({ channel: 'development', deploy: false }, { USE_SELF_HOSTED: 'true' }, gh, JSON.parse)
+  assert.deepEqual(unpublished(pr({ full_name: 'coasys/ad4m' })), labels)
+  assert.equal(unpublished(pr({ full_name: 'someone/ad4m' })), 'ubuntu-latest')
+  assert.equal(unpublished(pr({})), 'ubuntu-latest')
 })
 
 test('web.yml: the build job holds no secret; the deploy job runs no repository code', () => {
@@ -118,6 +121,8 @@ test('web.yml: the build job holds no secret; the deploy job runs no repository 
   assert.match(buildJob, /path: we\/apps\/we-web\/dist/)
   assert.match(buildJob, /retention-days: 1/)
   assert.match(buildJob, /if-no-files-found: error/)
+  // "Re-run all jobs" uploads the same name again in the same run.
+  assert.match(buildJob, /overwrite: true/)
   assert.match(buildJob, /git clean -ffdx/)
   assert.match(deployJob, /needs: build/)
   assert.match(deployJob, /\n    runs-on: ubuntu-latest\n/)
