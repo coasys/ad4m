@@ -979,7 +979,7 @@ async fn unyt_commit(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
             "'proposal' is not an action hash (uhCkk…)",
         ));
     }
-    let hash = crate::unyt_service::commit_to_proposal(&body.proposal)
+    let hash = crate::hosting_payout::commit_one(body.proposal)
         .await
         .map_err(|e| {
             if e.to_string().contains("waits for this wallet") {

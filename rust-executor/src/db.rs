@@ -636,7 +636,8 @@ impl Ad4mDb {
                 completed_at TEXT
             )",
         )?;
-        // The host payout a send belongs to (its log id); NULL for every other send.
+        // The host payout a send belongs to (its log id); NULL for every other send. It is
+        // proof that this executor sent the payout, so a backup does not carry it.
         alter_add_column("ALTER TABLE pending_sends ADD COLUMN payout_id TEXT")?;
         // Dedup before creating unique index to handle legacy duplicate rows
         conn.execute_batch(
@@ -2808,7 +2809,7 @@ impl Ad4mDb {
         // Export pending_sends
         let pending_sends: Vec<serde_json::Value> = self
             .conn
-            .prepare("SELECT id, recipient, amount_hot, proposal_action_hash, status, created_at, completed_at, payout_id FROM pending_sends")?
+            .prepare("SELECT id, recipient, amount_hot, proposal_action_hash, status, created_at, completed_at FROM pending_sends")?
             .query_map([], |row| {
                 Ok(serde_json::json!({
                     "id": row.get::<_, i64>(0)?,
@@ -2817,8 +2818,7 @@ impl Ad4mDb {
                     "proposal_action_hash": row.get::<_, String>(3)?,
                     "status": row.get::<_, String>(4)?,
                     "created_at": row.get::<_, String>(5)?,
-                    "completed_at": row.get::<_, Option<String>>(6)?,
-                    "payout_id": row.get::<_, Option<String>>(7)?
+                    "completed_at": row.get::<_, Option<String>>(6)?
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3629,15 +3629,14 @@ impl Ad4mDb {
                 log::debug!("Importing {} pending_sends", sends.len());
                 for send in sends {
                     if let Err(e) = self.conn.execute(
-                        "INSERT OR IGNORE INTO pending_sends (recipient, amount_hot, proposal_action_hash, status, created_at, completed_at, payout_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        "INSERT OR IGNORE INTO pending_sends (recipient, amount_hot, proposal_action_hash, status, created_at, completed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         params![
                             send["recipient"].as_str().unwrap_or(""),
                             send["amount_hot"].as_str().unwrap_or("0"),
                             send["proposal_action_hash"].as_str().unwrap_or(""),
                             send["status"].as_str().unwrap_or("pending"),
                             send["created_at"].as_str().unwrap_or(""),
-                            send["completed_at"].as_str(),
-                            send["payout_id"].as_str()
+                            send["completed_at"].as_str()
                         ],
                     ) {
                         log::warn!("Failed to import pending_send: {}", e);
@@ -4783,7 +4782,7 @@ mod tests {
     }
 
     #[test]
-    fn a_payout_send_is_found_by_its_id_only_and_survives_a_backup() {
+    fn a_payout_send_is_found_by_its_id_only_and_never_from_a_backup() {
         let db = Ad4mDb::new(":memory:").unwrap();
         db.create_pending_send("uhCAkA", "1", "direct", None)
             .unwrap();
@@ -4791,12 +4790,15 @@ mod tests {
             .unwrap();
         db.complete_pending_send("payout").unwrap();
         let copy = Ad4mDb::new(":memory:").unwrap();
-        copy.import_from_json(db.export_all_to_json().unwrap(), None)
-            .unwrap();
-        for db in [db, copy] {
-            assert_eq!(db.get_payout_send("p1").unwrap().as_deref(), Some("payout"));
-            assert_eq!(db.get_payout_send("p2").unwrap(), None);
+        let mut backup = db.export_all_to_json().unwrap();
+        for send in backup["pending_sends"].as_array_mut().unwrap() {
+            send["payout_id"] = "p1".into();
         }
+        copy.import_from_json(backup, None).unwrap();
+        assert_eq!(copy.get_all_sends().unwrap().len(), 2);
+        assert_eq!(copy.get_payout_send("p1").unwrap(), None);
+        assert_eq!(db.get_payout_send("p1").unwrap().as_deref(), Some("payout"));
+        assert_eq!(db.get_payout_send("p2").unwrap(), None);
     }
 
     #[test]

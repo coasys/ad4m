@@ -12,8 +12,11 @@ impl Store for MemStore {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
-    fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        self.0.lock().unwrap().insert(key.into(), value.into());
+    fn set_all(&self, rows: &[(&str, &str)]) -> Result<(), String> {
+        let mut all = self.0.lock().unwrap();
+        for (key, value) in rows {
+            all.insert((*key).into(), (*value).into());
+        }
         Ok(())
     }
 }
@@ -553,8 +556,10 @@ fn restart_mid_payout_is_resolved() {
 fn log_is_capped_newest_first() {
     let store = MemStore::default();
     for i in 0..(LOG_CAP + 5) {
-        append_log(
+        finish(
             &store,
+            &Default::default(),
+            &Default::default(),
             load_log(&store).unwrap(),
             &PayoutLogEntry {
                 id: i.to_string(),
@@ -644,7 +649,7 @@ impl Store for StopsBeforeWrite<'_> {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         self.0.get(key)
     }
-    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+    fn set_all(&self, _: &[(&str, &str)]) -> Result<(), String> {
         Err("stopped".into())
     }
 }
@@ -764,7 +769,7 @@ impl Store for Unreadable {
     fn get(&self, _: &str) -> Result<Option<String>, String> {
         Err("database is locked".into())
     }
-    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+    fn set_all(&self, _: &[(&str, &str)]) -> Result<(), String> {
         panic!("a default must not be written over what could not be read");
     }
 }
@@ -782,7 +787,7 @@ async fn a_failed_read_writes_and_sends_nothing() {
     for key in [CONFIG_KEY, STATE_KEY, LOG_KEY] {
         let broken = MemStore::default();
         armed(&broken, now - Duration::hours(1));
-        broken.set(key, "{").unwrap();
+        broken.set_all(&[(key, "{")]).unwrap();
         assert!(tick(&broken, &wallet, now).await.is_err(), "{key}");
         assert!(wallet.sent().is_empty(), "{key}");
     }
@@ -799,15 +804,15 @@ impl Store for RefusesKey<'_> {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         self.inner.get(key)
     }
-    fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        if key == self.key {
+    fn set_all(&self, rows: &[(&str, &str)]) -> Result<(), String> {
+        if rows.iter().any(|(key, _)| *key == self.key) {
             let mut allowed = self.allowed.lock().unwrap();
             if *allowed == 0 {
                 return Err("disk full".into());
             }
             *allowed -= 1;
         }
-        self.inner.set(key, value)
+        self.inner.set_all(rows)
     }
 }
 
@@ -820,20 +825,22 @@ fn refuses<'a>(inner: &'a MemStore, key: &'static str, allowed: u32) -> RefusesK
 }
 
 #[tokio::test]
-async fn a_half_written_schedule_change_runs_no_past_slot() {
+async fn a_failed_schedule_change_changes_nothing_and_runs_no_past_slot() {
     let wallet = FakeWallet::with_balance("10");
     let now = at("2026-12-18T15:00:00Z");
     // The new times have an earlier last slot than the old ones (14:00), or a later one.
     for times in ["09:00", "14:30"] {
-        for (key, allowed) in [(STATE_KEY, 0), (CONFIG_KEY, 0), (STATE_KEY, 1)] {
+        for key in [STATE_KEY, CONFIG_KEY] {
             let store = MemStore::default();
             armed(&store, now);
             let change = SetPayoutConfigParams {
                 times_utc: Some(vec![times.into()]),
                 ..Default::default()
             };
-            let broken = refuses(&store, key, allowed);
+            let before = load_config(&store).unwrap();
+            let broken = refuses(&store, key, 0);
             assert!(set_config(&broken, change, any_addr, now).is_err());
+            assert_eq!(load_config(&store).unwrap(), before);
             assert_eq!(tick(&store, &wallet, now).await.unwrap(), None, "{times}");
         }
     }
@@ -869,7 +876,7 @@ async fn another_wallet_needs_its_own_confirmation() {
     assert_eq!(wallet.sent().len(), 2);
 }
 
-/// The log is written before the marker goes, so no failed write loses the entry.
+/// The log entry is written together with the end of the marker, so no failed write loses it.
 #[tokio::test]
 async fn a_failed_write_after_the_send_keeps_one_log_entry() {
     let now = at("2026-12-18T10:00:00Z");
