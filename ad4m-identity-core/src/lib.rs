@@ -35,6 +35,10 @@ pub mod browser_link;
 pub mod build;
 #[cfg(all(feature = "build", feature = "words"))]
 pub mod holder;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_key;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_record;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 #[cfg(feature = "words")]
