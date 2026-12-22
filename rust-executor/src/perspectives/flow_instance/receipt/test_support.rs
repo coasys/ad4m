@@ -70,6 +70,7 @@ pub(super) fn read_set(genesis: &str, proposals: Vec<ProposalLinks>) -> ReadSet 
         genesis: genesis.to_string(),
         proposals,
         role_grants: Vec::new(),
+        role_populations: Vec::new(),
     }
 }
 

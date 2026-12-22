@@ -11,6 +11,7 @@ use crate::perspectives::flow_spawn::initial_state_of;
 use crate::perspectives::shacl_parser::SHACLFlow;
 use crate::types::{DecoratedLinkExpression, LinkExpression};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 /// One proposal as the store returned it: every verified link on it, from
 /// every author, each carrying its own signature verdict and status
 /// (`atom::load_proposal_links`).
@@ -91,6 +92,15 @@ pub struct ReadSet {
     /// [`RoleGrant`] windows and gates every vote as of its own timestamp, so
     /// a verifier re-runs both the resolution and the decision itself.
     pub role_grants: Vec<RoleGrantEvidence>,
+    /// For a `ratio` rule's target state, the links behind EVERY member's
+    /// membership — the electorate its threshold is a fraction of —
+    /// partitioned per member DID into the same shape as [`Self::role_grants`].
+    /// A ratio threshold divides by the population's size, so an electorate a
+    /// minter could shorten would lower the bar its votes must reach: the
+    /// population is carried whole, resolved by [`fold_read_set`] the same way,
+    /// and completeness is the same caveat [`ReadSet`] names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_populations: Vec<RoleGrantEvidence>,
 }
 
 impl ReadSet {
@@ -223,6 +233,16 @@ impl ReadSet {
                     instances: evidence.instances.iter().map(reverified_history).collect(),
                 })
                 .collect(),
+            role_populations: self
+                .role_populations
+                .iter()
+                .map(|evidence| RoleGrantEvidence {
+                    to_state: evidence.to_state.clone(),
+                    role_class: evidence.role_class.clone(),
+                    did: evidence.did.clone(),
+                    instances: evidence.instances.iter().map(reverified_history).collect(),
+                })
+                .collect(),
         }
     }
 
@@ -236,14 +256,20 @@ impl ReadSet {
         self.proposals
             .iter()
             .flat_map(|p| p.links.iter().cloned().map(LinkExpression::from))
-            .chain(self.role_grants.iter().flat_map(|e| {
-                e.instances.iter().flat_map(|i| {
-                    i.grant_links
-                        .iter()
-                        .cloned()
-                        .chain(i.revocation_links.iter().cloned())
-                })
-            }))
+            .chain(
+                self.role_grants
+                    .iter()
+                    .chain(self.role_populations.iter())
+                    .flat_map(|e| {
+                        e.instances.iter().flat_map(|i| {
+                            i.grant_links
+                                .iter()
+                                .cloned()
+                                .chain(i.revocation_links.iter().cloned())
+                                .chain(i.grantees_own_links.iter().cloned())
+                        })
+                    }),
+            )
             .collect()
     }
 
@@ -381,7 +407,7 @@ pub fn fold_read_set(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Der
             initial
         );
     }
-    let grants = role_grant_views(flow, read_set)?;
+    let views = role_grant_views(flow, read_set)?;
     let vouched: Vec<VouchedAtom> = read_set
         .atoms()
         .into_iter()
@@ -391,7 +417,7 @@ pub fn fold_read_set(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Der
             // refusal also holds for anything reading `eligible_votes`
             // directly, rather than resting on one call site (#1078).
             let eligible_votes = match rule_for(flow, &atom.to_state) {
-                ResolvedRule::Rule(rule) => eligible_votes(&atom, &rule, &grants),
+                ResolvedRule::Rule(rule) => eligible_votes(&atom, &rule, &views.grants),
                 ResolvedRule::Refused => Vec::new(),
             };
             VouchedAtom {
@@ -400,7 +426,7 @@ pub fn fold_read_set(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Der
             }
         })
         .collect();
-    Ok(fold(&read_set.genesis, flow, &vouched))
+    Ok(fold(&read_set.genesis, flow, &vouched, &views.populations))
 }
 
 /// Resolve every carried [`RoleGrantEvidence`] into the [`RoleGrant`] view
@@ -428,29 +454,63 @@ pub fn fold_read_set(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Der
 /// flow definition passed in here** and never from the carried evidence: a
 /// minter who could name the granting flow would be naming the rule its own
 /// receipt is judged by.
-fn role_grant_views(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Vec<RoleGrant>> {
+fn role_grant_views(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<RoleViews> {
     let record = read_set.as_record(flow);
     let mut grants = Vec::with_capacity(read_set.role_grants.len());
-    for evidence in &read_set.role_grants {
+    let mut populations: HashMap<String, Vec<RoleGrant>> = HashMap::new();
+    let view_of = |evidence: &RoleGrantEvidence| -> anyhow::Result<Option<RoleGrant>> {
         // A refused rule is not the fail-open drop warned about above: it bars
         // the edge for every voter (`fold_read_set` empties `eligible_votes`),
         // so evidence targeting that state cannot sway any outcome.
         let ResolvedRule::Rule(rule) = rule_for(flow, &evidence.to_state) else {
-            continue;
+            return Ok(None);
         };
         let Some(role) = rule.from_role.as_ref() else {
-            continue;
+            return Ok(None);
         };
-        let view = requires_query_input(role, &record, &evidence.did)
+        requires_query_input(role, &record, &evidence.did)
             .and_then(|input| evidence.resolve(&input, role))
+            .map(Some)
             .map_err(|e| {
                 e.context(format!(
                     "flow instance {}: role evidence for `{}` on `{}` does not resolve, so no \
                      verdict can be derived from this read-set",
                     read_set.instance_uri, evidence.did, evidence.to_state
                 ))
-            })?;
-        grants.push(view);
+            })
+    };
+    for evidence in &read_set.role_grants {
+        if let Some(view) = view_of(evidence)? {
+            grants.push(view);
+        }
     }
-    Ok(grants)
+    // The electorate behind a ratio rule's threshold: every member's grant,
+    // resolved under the same authority rule. Only a `ratio` rule reads a
+    // population — under a fixed `n` the evidence is meaningless and is
+    // dropped, the way an ungated edge's candidate evidence is — and the
+    // same grants serve the members' own votes.
+    for evidence in &read_set.role_populations {
+        let is_ratio = matches!(rule_for(flow, &evidence.to_state), ResolvedRule::Rule(rule) if rule.ratio.is_some());
+        if is_ratio {
+            if let Some(view) = view_of(evidence)? {
+                populations
+                    .entry(evidence.to_state.clone())
+                    .or_default()
+                    .push(view.clone());
+                grants.push(view);
+            }
+        }
+    }
+    Ok(RoleViews {
+        grants,
+        populations,
+    })
+}
+
+/// What [`role_grant_views`] resolves from the carried evidence: `grants`
+/// gates each vote by DID at its own timestamp, and `populations` holds
+/// every ratio-gated state's electorate, keyed by target state.
+struct RoleViews {
+    grants: Vec<RoleGrant>,
+    populations: HashMap<String, Vec<RoleGrant>>,
 }

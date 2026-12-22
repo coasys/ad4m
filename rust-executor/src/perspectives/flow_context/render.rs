@@ -341,18 +341,36 @@ fn value_to_prompt_str(v: &serde_json::Value) -> String {
     }
 }
 
-/// English rendering of a consensus rule: `"1 signer"` or
-/// `"3 signers from role: <role sentence>"`. Used both flow-level and
-/// state-level. Tokens inside the role-gate query are preserved.
+/// English rendering of a consensus rule: `"1 signer"`,
+/// `"3 signers from role: <role sentence>"`, or a population-relative one —
+/// `"a majority of <role>"`, `"all <role>"`, `"2/3 of <role>"`. Used both
+/// flow-level and state-level. Tokens inside the role-gate query are
+/// preserved.
 pub fn render_consensus_rule(rule: &ConsensusRule) -> String {
-    let plural = if rule.n == 1 { "signer" } else { "signers" };
-    match rule.from_role.as_ref() {
-        None => format!("{} {plural}", rule.n),
-        Some(role) => format!(
-            "{} {plural} from role: {}",
-            rule.n,
-            render_model_query(role)
-        ),
+    match rule.threshold() {
+        Some(crate::perspectives::shacl_parser::ConsensusThreshold::Fixed(n)) => {
+            let plural = if n == 1 { "signer" } else { "signers" };
+            match rule.from_role.as_ref() {
+                None => format!("{n} {plural}"),
+                Some(role) => format!("{n} {plural} from role: {}", render_model_query(role)),
+            }
+        }
+        Some(crate::perspectives::shacl_parser::ConsensusThreshold::Ratio(ratio)) => {
+            let role = rule
+                .from_role
+                .as_ref()
+                .map(render_model_query)
+                .unwrap_or_else(|| "<unknown role>".to_string());
+            match (ratio.num, ratio.den, ratio.strict) {
+                (1, 2, true) => format!("a majority of {role}"),
+                (1, 1, false) => format!("all {role}"),
+                (num, den, false) => format!("{num}/{den} of {role}"),
+                (num, den, true) => format!("more than {num}/{den} of {role}"),
+            }
+        }
+        // Both set or neither: the rule is malformed and refuses every edge —
+        // say so rather than pick a side.
+        None => "unreadable consensus rule".to_string(),
     }
 }
 
@@ -415,7 +433,8 @@ mod tests {
             creation_hint: None,
             context: None,
             consensus_rule: Some(ConsensusRule {
-                n: 1,
+                n: Some(1),
+                ratio: None,
                 from_role: None,
             }),
             consensus_rule_malformed: false,
@@ -885,7 +904,8 @@ mod tests {
     #[test]
     fn render_consensus_rule_solo_actor_pluralizes_correctly() {
         let rule = ConsensusRule {
-            n: 1,
+            n: Some(1),
+            ratio: None,
             from_role: None,
         };
         assert_eq!(render_consensus_rule(&rule), "1 signer");
@@ -894,7 +914,8 @@ mod tests {
     #[test]
     fn render_consensus_rule_multi_signer_no_role() {
         let rule = ConsensusRule {
-            n: 3,
+            n: Some(3),
+            ratio: None,
             from_role: None,
         };
         assert_eq!(render_consensus_rule(&rule), "3 signers");
@@ -903,7 +924,8 @@ mod tests {
     #[test]
     fn render_consensus_rule_with_role() {
         let rule = ConsensusRule {
-            n: 2,
+            n: Some(2),
+            ratio: None,
             from_role: Some(ModelQuery {
                 class_name: "ad4m://Reviewer".to_string(),
                 did_property: Some("did".to_string()),
@@ -913,6 +935,40 @@ mod tests {
         assert_eq!(
             render_consensus_rule(&rule),
             "2 signers from role: at least 1 match of ad4m://Reviewer (signed by the acting DID via did)"
+        );
+    }
+
+    #[test]
+    fn render_consensus_rule_ratio_forms() {
+        let role = || {
+            Some(ModelQuery {
+                class_name: "ad4m://Reviewer".to_string(),
+                did_property: Some("did".to_string()),
+                ..Default::default()
+            })
+        };
+        let ratio = |num, den, strict| ConsensusRule {
+            n: None,
+            ratio: Some(crate::perspectives::shacl_parser::ConsensusRatio { num, den, strict }),
+            from_role: role(),
+        };
+        let rendered_role =
+            "at least 1 match of ad4m://Reviewer (signed by the acting DID via did)";
+        assert_eq!(
+            render_consensus_rule(&ratio(1, 2, true)),
+            format!("a majority of {rendered_role}")
+        );
+        assert_eq!(
+            render_consensus_rule(&ratio(1, 1, false)),
+            format!("all {rendered_role}")
+        );
+        assert_eq!(
+            render_consensus_rule(&ratio(2, 3, false)),
+            format!("2/3 of {rendered_role}")
+        );
+        assert_eq!(
+            render_consensus_rule(&ratio(3, 4, true)),
+            format!("more than 3/4 of {rendered_role}")
         );
     }
 

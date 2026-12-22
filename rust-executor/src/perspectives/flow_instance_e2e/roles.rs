@@ -655,3 +655,92 @@ async fn carried_role_evidence_has_no_status() {
         "carried role evidence has no status: {carried:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Ratio thresholds
+// ---------------------------------------------------------------------------
+
+/// `every` — a `1/1` ratio — over the task's owners.
+const EVERY_OWNER: &str =
+    r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"ns://Task","didProperty":"owner"}}"#;
+
+/// A `ratio` rule divides by the `fromRole` electorate the read-set carries,
+/// including members who never vote. Over one holder, `every` settles on the
+/// holder's own vote; over two, the second member's vote must arrive. And
+/// the carried evidence folds to the same answer off-perspective.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_member_of_the_role_must_sign() {
+    // One holder: `every` is their own vote.
+    let mut f = seed_satisfied_fixture(None).await;
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", EVERY_OWNER).await;
+    grant_owner_role(&mut f).await;
+    tick().await;
+    f.mint_one().await;
+    consensus_pass(&mut f).await;
+    assert_eq!(f.derived().await.state, "scoped", "`every` of 1 = 1 vote");
+
+    // The read-set carries the electorate — an off-perspective verifier
+    // recounts it from the carried evidence and folds the same way.
+    let read_set = f.read_set().await;
+    assert!(
+        read_set
+            .role_populations
+            .iter()
+            .any(|e| e.did == acting_did(&f)),
+        "the ratio rule's electorate is carried: {read_set:?}"
+    );
+    let flows = load_shacl_flows(&EvalStop::none(), &f.perspective)
+        .await
+        .expect("flows");
+    assert_eq!(
+        fold_read_set(&flows[&f.flow_uri], &read_set).expect("carried evidence folds"),
+        f.derived().await,
+        "the same links fold to the same state"
+    );
+
+    // Two holders: this agent's vote is not `every` — the other member's
+    // synced vote settles it.
+    let mut g = seed_satisfied_fixture(None).await;
+    set_consensus_rule(&mut g, "delivery://Delivery.scoped", EVERY_OWNER).await;
+    grant_owner_role(&mut g).await;
+    let peer = TestSigner::generate();
+    g.link(TASK, "ns://owner", &literal(&peer.did), LinkStatus::Local)
+        .await;
+    tick().await;
+    let proposal = g.mint_one().await;
+    consensus_pass(&mut g).await;
+    assert_eq!(
+        g.derived().await.state,
+        "identified",
+        "1 of 2 is short of `every`"
+    );
+    tick().await;
+    sync_vote_from(&mut g, &peer, &proposal).await;
+    consensus_pass(&mut g).await;
+    assert_eq!(g.derived().await.state, "scoped", "2 of 2 is `every`");
+}
+
+/// The electorate is counted as of the proposal's own timestamp: a grant
+/// written after it changed the role, not the proposal's bar. `every` over
+/// the one holder of then settles on their vote even though two hold the
+/// role now — the same anchoring that keeps a later revocation from moving
+/// an edge that already settled.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_electorate_is_counted_as_of_the_proposal() {
+    let mut f = seed_satisfied_fixture(None).await;
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", EVERY_OWNER).await;
+    grant_owner_role(&mut f).await;
+    tick().await;
+    f.mint_one().await;
+    tick().await;
+    // The second member's grant postdates the proposal.
+    let peer = TestSigner::generate();
+    f.link(TASK, "ns://owner", &literal(&peer.did), LinkStatus::Local)
+        .await;
+    consensus_pass(&mut f).await;
+    assert_eq!(
+        f.derived().await.state,
+        "scoped",
+        "population as of the proposal was 1 — the late grant changed the role, not the bar"
+    );
+}

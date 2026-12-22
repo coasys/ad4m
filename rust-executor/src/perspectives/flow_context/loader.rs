@@ -778,7 +778,8 @@ mod tests {
             creation_hint: None,
             context: None,
             consensus_rule: Some(ConsensusRule {
-                n: 1,
+                n: Some(1),
+                ratio: None,
                 from_role: None,
             }),
             consensus_rule_malformed: false,

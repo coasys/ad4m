@@ -126,13 +126,15 @@ pub mod rule;
 #[cfg(test)]
 mod test_support;
 
-pub use rule::{quorum, rule_for, ResolvedRule};
+pub use rule::{quorum, role_size_at, rule_for, ResolvedRule};
 
 use super::atom::{TransitionAtom, Vote};
+use super::roles::RoleGrant;
 use super::time::parse_link_timestamp;
 use crate::perspectives::shacl_parser::{ConsensusRule, SHACLFlow};
 use chrono::{DateTime, Utc};
 use reachability::feasibly_reachable;
+use std::collections::HashMap;
 
 /// An atom whose votes have already been filtered by its rule's `fromRole`,
 /// each as of its own timestamp ([`super::roles::eligible_votes`]). Role
@@ -211,13 +213,18 @@ enum Settlement {
 /// Terminates because every settled edge consumes at least one atom (a
 /// quorum needs at least one voter, and a voter needs an atom to vote on)
 /// and `atoms` is finite.
-pub fn fold(genesis: &str, flow: &SHACLFlow, atoms: &[VouchedAtom]) -> DerivedState {
+pub fn fold(
+    genesis: &str,
+    flow: &SHACLFlow,
+    atoms: &[VouchedAtom],
+    populations: &HashMap<String, Vec<RoleGrant>>,
+) -> DerivedState {
     let mut state = genesis.to_string();
     let mut settled_at = String::new(); // "" parses as no instant: no floor at genesis
     let mut settled: Vec<SettledEdge> = Vec::new();
     let mut contested = None;
     loop {
-        match settle(&state, &settled_at, flow, atoms, &settled) {
+        match settle(&state, &settled_at, flow, atoms, &settled, populations) {
             Settlement::None => break,
             Settlement::One(edge) => {
                 state = edge.to_state.clone();
@@ -271,12 +278,23 @@ fn settle(
     flow: &SHACLFlow,
     atoms: &[VouchedAtom],
     consumed: &[SettledEdge],
+    populations: &HashMap<String, Vec<RoleGrant>>,
 ) -> Settlement {
     let mut candidates: Vec<SettledEdge> = flow
         .transitions
         .iter()
         .filter(|t| t.from_state == state)
-        .filter_map(|t| settle_edge(state, &t.to_state, after, flow, atoms, consumed))
+        .filter_map(|t| {
+            settle_edge(
+                state,
+                &t.to_state,
+                after,
+                flow,
+                atoms,
+                consumed,
+                populations,
+            )
+        })
         .collect();
     // Rank by parsed instant, never by timestamp string (#1000). Every
     // `settled_at` here came out of `settle_edge`, which only emits parsed
@@ -348,6 +366,7 @@ fn settle_edge(
     flow: &SHACLFlow,
     atoms: &[VouchedAtom],
     consumed: &[SettledEdge],
+    populations: &HashMap<String, Vec<RoleGrant>>,
 ) -> Option<SettledEdge> {
     // A rule that could not be read admits no edge: return before any vote is
     // counted, so there is no path on which an unreadable gate settles (#1078).
@@ -365,8 +384,9 @@ fn settle_edge(
         .filter(|v| !consumed.iter().any(|e| e.atom_uris.contains(&v.atom.uri)))
         .collect();
 
+    let population = populations.get(to).map(Vec::as_slice);
     if !super::receipt::is_terminal_state(flow, to) {
-        return settle_pool(from, to, after, &rule, &candidates);
+        return settle_pool(from, to, after, &rule, &candidates, population);
     }
 
     // Terminal edge: group by commitment. BTreeMap so a tie between two
@@ -385,7 +405,7 @@ fn settle_edge(
     }
     groups
         .into_values()
-        .filter_map(|group| settle_pool(from, to, after, &rule, &group))
+        .filter_map(|group| settle_pool(from, to, after, &rule, &group, population))
         .min_by(|a, b| {
             (
                 parse_link_timestamp(&a.settled_at),
@@ -404,13 +424,25 @@ fn settle_edge(
 /// atoms: sort every eligible vote by parsed instant, count distinct voters
 /// ([`Vote::voter`]: the person, else the DID), and settle at the n-th —
 /// floored by `after`.
+///
+/// A `ratio` rule's threshold is a fraction of the `fromRole` population
+/// ([`role_size_at`]), measured as of the proposal the n-th voter was cast
+/// on — each atom's `proposed_at`, so a member the role gained or lost
+/// since the proposal was written does not move the bar its votes are
+/// counted against. `population` is that electorate's resolved grants: an
+/// edge whose population was not carried cannot reach a ratio threshold.
 fn settle_pool(
     from: &str,
     to: &str,
     after: &str,
     rule: &ConsensusRule,
     atoms: &[&VouchedAtom],
+    population: Option<&[RoleGrant]>,
 ) -> Option<SettledEdge> {
+    let proposed_at: HashMap<&str, &str> = atoms
+        .iter()
+        .map(|v| (v.atom.uri.as_str(), v.atom.proposed_at.as_str()))
+        .collect();
     // Pool with each vote's parsed instant and sort by it — string order is
     // client-library order inside a sub-second collision (#1000). Atom
     // construction already dropped unparseable timestamps, so the
@@ -455,7 +487,11 @@ fn settle_pool(
         if !atom_uris.iter().any(|u| u == uri) {
             atom_uris.push(uri.to_string());
         }
-        if quorum(rule, voters.len()) {
+        // `proposed_at` is one of the atom's proposer-signed fields, so an
+        // electorate cannot be anchored to it: `role_size_at` reads an
+        // unparseable time as "cannot be determined" — no window opens at it.
+        let size = role_size_at(rule, population, proposed_at[uri]);
+        if quorum(rule, voters.len(), size) {
             nth = Some((instant, vote.at.clone()));
             break;
         }
@@ -514,7 +550,7 @@ mod tests {
                     &[(ALICE, T2), (BOB, T3)],
                 ),
             ];
-            let derived = fold("review", &flow, &atoms);
+            let derived = fold("review", &flow, &atoms, &Default::default());
             assert_eq!(derived.state, "approved", "rival: {rival_commitment:?}");
             assert_eq!(
                 derived.settled[0].atom_uris,
@@ -553,7 +589,7 @@ mod tests {
                 &[("did:key:desktop", PERSON, T2)],
             ),
         ];
-        let derived = fold("review", &flow, &two_devices);
+        let derived = fold("review", &flow, &two_devices, &Default::default());
         assert_eq!(
             derived.state, "review",
             "two devices of one person are one voter: no quorum of two"
@@ -564,7 +600,7 @@ mod tests {
             two_devices[1].clone(),
             vouched_as("p-bob", "review", "approved", &[(BOB, BOB, T3)]),
         ];
-        let derived = fold("review", &flow, &with_bob);
+        let derived = fold("review", &flow, &with_bob, &Default::default());
         assert_eq!(derived.state, "approved");
         assert_eq!(derived.settled[0].settled_at, T3, "Bob is the second voter");
         // The receipt lists voters sorted, the person once.
@@ -573,7 +609,7 @@ mod tests {
 
     #[test]
     fn with_no_votes_the_state_is_genesis() {
-        let derived = fold("review", &review_flow(None), &[]);
+        let derived = fold("review", &review_flow(None), &[], &Default::default());
         assert_eq!(derived.state, "review");
         assert!(derived.settled.is_empty());
     }
@@ -589,6 +625,7 @@ mod tests {
             "review",
             &flow,
             &[vouched("p1", "review", "approved", &[(ALICE, T1)])],
+            &Default::default(),
         );
         assert_eq!(alone.state, "review", "1 < n = 2 must not advance");
 
@@ -599,6 +636,7 @@ mod tests {
                 vouched("p1", "review", "approved", &[(ALICE, T1)]),
                 vouched("p2", "review", "approved", &[(BOB, T2)]),
             ],
+            &Default::default(),
         );
         assert_eq!(together.state, "approved");
         assert_eq!(together.settled.len(), 1, "one consensus event, two atoms");
@@ -633,7 +671,11 @@ mod tests {
                 )],
             ),
         ] {
-            assert_eq!(fold("review", &flow, &atoms).state, "review", "{name}");
+            assert_eq!(
+                fold("review", &flow, &atoms, &Default::default()).state,
+                "review",
+                "{name}"
+            );
         }
     }
 
@@ -653,6 +695,7 @@ mod tests {
                 vouched("p3", "review", "approved", &[(ALICE, T2)]),
                 vouched("p2", "changes_requested", "review", &[(ALICE, T3)]),
             ],
+            &Default::default(),
         );
         assert_eq!(
             walked(&derived),
@@ -690,13 +733,13 @@ mod tests {
             vouched("p3", "review", "approved", &[(ALICE, T3)]),
             vouched("p4", "review", "approved", &[(BOB, T3)]),
         ];
-        let expected = fold("review", &flow, &atoms);
+        let expected = fold("review", &flow, &atoms, &Default::default());
         assert_eq!(expected.state, "approved");
         for rotation in 1..atoms.len() {
             let mut shuffled = atoms.clone();
             shuffled.rotate_left(rotation);
             assert_eq!(
-                fold("review", &flow, &shuffled),
+                fold("review", &flow, &shuffled, &Default::default()),
                 expected,
                 "rotation {rotation} derived a different state"
             );
@@ -730,7 +773,7 @@ mod tests {
                 vouched("p4", "review", "approved", &[]),
             ),
         ] {
-            let derived = fold("review", &flow, &[atom]);
+            let derived = fold("review", &flow, &[atom], &Default::default());
             assert_eq!(derived.state, "review", "{name}");
             assert!(derived.settled.is_empty(), "{name}");
         }

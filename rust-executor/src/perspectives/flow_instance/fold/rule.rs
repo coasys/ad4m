@@ -1,7 +1,10 @@
 //! Which `consensusRule` governs entry into a state, and what quorum means
 //! under it.
 
-use crate::perspectives::shacl_parser::{ConsensusRule, ConsensusRuleSlot, SHACLFlow};
+use super::super::roles::RoleGrant;
+use crate::perspectives::shacl_parser::{
+    ConsensusRule, ConsensusRuleSlot, ConsensusThreshold, SHACLFlow,
+};
 /// What governs entry INTO a state, once the scopes have been resolved.
 #[derive(Debug, Clone)]
 pub enum ResolvedRule {
@@ -65,7 +68,8 @@ pub fn rule_for(flow: &SHACLFlow, to_state: &str) -> ResolvedRule {
         ConsensusRuleSlot::Rule(rule) => ResolvedRule::Rule(Box::new(rule.clone())),
         ConsensusRuleSlot::Malformed => ResolvedRule::Refused,
         ConsensusRuleSlot::Absent => ResolvedRule::Rule(Box::new(ConsensusRule {
-            n: 1,
+            n: Some(1),
+            ratio: None,
             from_role: None,
         })),
     }
@@ -73,9 +77,44 @@ pub fn rule_for(flow: &SHACLFlow, to_state: &str) -> ResolvedRule {
 
 /// Whether enough distinct eligible voters signed. `{n: 0}` is a
 /// misconfigured rule and never satisfies quorum: "nobody set a threshold"
-/// must not read as "everybody passes".
-pub fn quorum(rule: &ConsensusRule, distinct_voters: usize) -> bool {
-    rule.n > 0 && distinct_voters as u32 >= rule.n
+/// must not read as "everybody passes". A `ratio` rule asks for a fraction
+/// of `role_size` — the `fromRole` population [`role_size_at`] measured as
+/// of the proposal's time — so a size of 0, or one the evidence could not
+/// determine, never satisfies quorum either. A malformed rule (both of `n`
+/// and `ratio` set, or neither) has no threshold and never passes.
+pub fn quorum(rule: &ConsensusRule, distinct_voters: usize, role_size: Option<usize>) -> bool {
+    match rule.threshold() {
+        Some(ConsensusThreshold::Fixed(n)) => n > 0 && distinct_voters as u32 >= n,
+        Some(ConsensusThreshold::Ratio(ratio)) => role_size
+            .and_then(|size| ratio.required(size))
+            .is_some_and(|required| distinct_voters as u64 >= required),
+        None => false,
+    }
+}
+
+/// The electorate a `ratio` rule measures its threshold against: the
+/// distinct DIDs whose grants on the rule's `fromRole` were open at the
+/// proposal's time, under the same dating and revocation rules as
+/// [`super::super::roles::resolve_role_grants`] — a member revoked before
+/// the proposal, or granted after it, is not counted. `None` for a fixed
+/// `n` rule, which consults no population, and for a `ratio` whose
+/// population the read-set did not carry: a size that cannot be determined
+/// never passes.
+pub fn role_size_at(
+    rule: &ConsensusRule,
+    population: Option<&[RoleGrant]>,
+    proposed_at: &str,
+) -> Option<usize> {
+    if !matches!(rule.threshold(), Some(ConsensusThreshold::Ratio(_))) {
+        return None;
+    }
+    let count = rule.from_role.as_ref()?.count.as_ref();
+    Some(
+        population?
+            .iter()
+            .filter(|g| g.eligible_at(proposed_at, count))
+            .count(),
+    )
 }
 
 #[cfg(test)]
@@ -87,7 +126,7 @@ mod tests {
     /// can never pass by way of a refusal.
     fn n_of(flow: &SHACLFlow, to_state: &str) -> u32 {
         match rule_for(flow, to_state) {
-            ResolvedRule::Rule(r) => r.n,
+            ResolvedRule::Rule(r) => r.n.expect("a ratio rule has no `n`"),
             ResolvedRule::Refused => panic!("expected a rule for `{to_state}`, got Refused"),
         }
     }
@@ -98,7 +137,8 @@ mod tests {
     fn the_target_states_rule_overrides_the_flows() {
         let mut flow = review_flow(Some(2));
         flow.consensus_rule = Some(ConsensusRule {
-            n: 1,
+            n: Some(1),
+            ratio: None,
             from_role: None,
         });
         assert_eq!(n_of(&flow, "approved"), 2, "the state's own rule wins");
@@ -150,6 +190,7 @@ mod tests {
             "review",
             &flow,
             &[vouched("p1", "review", "approved", &[(ALICE, T1)])],
+            &Default::default(),
         );
 
         assert_eq!(
@@ -186,6 +227,7 @@ mod tests {
             "review",
             &flow,
             &[vouched("p1", "review", "approved", &[(ALICE, T1)])],
+            &Default::default(),
         );
 
         assert_eq!(derived.state, "approved");
@@ -205,7 +247,8 @@ mod tests {
     fn a_malformed_state_rule_does_not_fall_back_to_the_flow_rule() {
         let mut flow = review_flow_with_unreadable_approved_rule();
         flow.consensus_rule = Some(ConsensusRule {
-            n: 1,
+            n: Some(1),
+            ratio: None,
             from_role: None,
         });
         assert_eq!(
@@ -223,6 +266,7 @@ mod tests {
             "review",
             &flow,
             &[vouched("p1", "review", "approved", &[(ALICE, T1)])],
+            &Default::default(),
         );
         assert_eq!(derived.state, "review");
     }
@@ -242,9 +286,317 @@ mod tests {
             "review",
             &flow,
             &[vouched("p1", "review", "changes_requested", &[(ALICE, T1)])],
+            &Default::default(),
         );
 
         assert_eq!(derived.state, "changes_requested");
         assert_eq!(walked(&derived), vec![("review", "changes_requested")]);
+    }
+
+    // --------------------- ratio thresholds ---------------------
+
+    use crate::perspectives::flow_evaluator::RoleRevocation;
+    use crate::perspectives::flow_instance::roles::{RoleGrant, RoleGrantWindow};
+    use crate::perspectives::shacl_parser::{ConsensusRatio, ModelQuery};
+    use std::collections::HashMap;
+
+    const CAROL: &str = "did:key:carol";
+    const DAVE: &str = "did:key:dave";
+
+    fn reviewer_role() -> ModelQuery {
+        serde_json::from_value(serde_json::json!({
+            "className": "ns://Reviewer",
+            "didProperty": "agent"
+        }))
+        .unwrap()
+    }
+
+    /// The `approved` state gated by a `ratio` rule over the Reviewer role.
+    fn ratio_flow(num: u32, den: u32, strict: bool) -> SHACLFlow {
+        let mut flow = review_flow(None);
+        flow.states
+            .iter_mut()
+            .find(|s| s.name == "approved")
+            .expect("fixture has approved")
+            .consensus_rule = Some(ConsensusRule {
+            n: None,
+            ratio: Some(ConsensusRatio { num, den, strict }),
+            from_role: Some(reviewer_role()),
+        });
+        flow
+    }
+
+    /// One electorate member's grant view: one role instance granted at
+    /// `granted_at`, optionally ended by a tombstone at `revoked_at`.
+    fn member(did: &str, granted_at: &str, revoked_at: Option<(&str, &str)>) -> RoleGrant {
+        let instance = format!("ns://reviewer/{did}");
+        RoleGrant {
+            to_state: "approved".to_string(),
+            role_class: "ns://Reviewer".to_string(),
+            did: did.to_string(),
+            instances: vec![instance.clone()],
+            windows: vec![RoleGrantWindow {
+                instance_id: instance,
+                granted_at: granted_at.to_string(),
+                revocations: revoked_at
+                    .map(|(by, at)| {
+                        vec![RoleRevocation {
+                            by: by.to_string(),
+                            at: at.to_string(),
+                        }]
+                    })
+                    .unwrap_or_default(),
+            }],
+        }
+    }
+
+    fn electorate(members: Vec<RoleGrant>) -> HashMap<String, Vec<RoleGrant>> {
+        HashMap::from([("approved".to_string(), members)])
+    }
+
+    /// A rule whose population is zero cannot be reached by any number of
+    /// votes: `required(0)` is `None`, and "0 of 0" must not read as
+    /// satisfied.
+    #[test]
+    fn a_ratio_threshold_with_no_holders_never_passes() {
+        let flow = ratio_flow(1, 1, false);
+        let derived = fold(
+            "review",
+            &flow,
+            &[
+                vouched("p1", "review", "approved", &[(ALICE, T1)]),
+                vouched("p2", "review", "approved", &[(BOB, T2)]),
+            ],
+            &electorate(Vec::new()),
+        );
+        assert_eq!(derived.state, "review");
+        assert!(derived.settled.is_empty());
+    }
+
+    /// A population the read-set did not carry is a size that cannot be
+    /// determined — never passes, not "zero holders" and not "everybody".
+    #[test]
+    fn a_ratio_threshold_without_carried_population_never_passes() {
+        let flow = ratio_flow(1, 2, true);
+        let derived = fold(
+            "review",
+            &flow,
+            &[vouched("p1", "review", "approved", &[(ALICE, T1)])],
+            &Default::default(),
+        );
+        assert_eq!(derived.state, "review");
+        assert!(derived.settled.is_empty());
+    }
+
+    /// One holder: a strict majority of one is one — the holder's own vote
+    /// settles it.
+    #[test]
+    fn a_ratio_threshold_with_one_holder() {
+        let flow = ratio_flow(1, 2, true);
+        let population = electorate(vec![member(ALICE, T1, None)]);
+        let derived = fold(
+            "review",
+            &flow,
+            &[vouched("p1", "review", "approved", &[(ALICE, T2)])],
+            &population,
+        );
+        assert_eq!(derived.state, "approved");
+    }
+
+    /// `every` is `1/1` — all three holders must vote, and distinct voters
+    /// still count once each.
+    #[test]
+    fn every_member_of_the_role_must_sign() {
+        let flow = ratio_flow(1, 1, false);
+        let population = electorate(vec![
+            member(ALICE, T1, None),
+            member(BOB, T1, None),
+            member(CAROL, T1, None),
+        ]);
+        let two_of_three = fold(
+            "review",
+            &flow,
+            &[
+                vouched("p1", "review", "approved", &[(ALICE, T2)]),
+                vouched("p2", "review", "approved", &[(BOB, T3)]),
+            ],
+            &population,
+        );
+        assert_eq!(two_of_three.state, "review", "2 of 3 < every");
+
+        let all_three = fold(
+            "review",
+            &flow,
+            &[
+                vouched("p1", "review", "approved", &[(ALICE, T2)]),
+                vouched("p2", "review", "approved", &[(BOB, T3)]),
+                vouched("p3", "review", "approved", &[(CAROL, T3)]),
+            ],
+            &population,
+        );
+        assert_eq!(all_three.state, "approved");
+    }
+
+    /// A strict majority: `floor(size/2) + 1` — 3 of 4, and 3 of 5. The
+    /// non-strict form of the same fraction is `ceil` — 2 of 4.
+    #[test]
+    fn a_strict_majority_on_even_and_odd_populations() {
+        for (size, needed, below) in [(4usize, 3usize, 2usize), (5, 3, 2)] {
+            let flow = ratio_flow(1, 2, true);
+            let dids = [ALICE, BOB, CAROL, DAVE, "did:key:erin"];
+            let population = electorate(
+                dids.iter()
+                    .take(size)
+                    .map(|d| member(d, T1, None))
+                    .collect(),
+            );
+            let atoms: Vec<VouchedAtom> = (0..size)
+                .map(|i| vouched(&format!("p{i}"), "review", "approved", &[(dids[i], T2)]))
+                .collect();
+            let derived = fold("review", &flow, &atoms[..below], &population);
+            assert_eq!(
+                derived.state, "review",
+                "{below} of {size} is short of a strict majority"
+            );
+            let derived = fold("review", &flow, &atoms[..needed], &population);
+            assert_eq!(
+                derived.state, "approved",
+                "{needed} of {size} is a strict majority"
+            );
+        }
+    }
+
+    /// A member whose grant ended before the proposal was written is not a
+    /// holder as of it: 3 grants minus 1 revoked = an electorate of 2, whose
+    /// strict majority is 2.
+    #[test]
+    fn a_holder_revoked_before_the_proposal_is_not_counted() {
+        let flow = ratio_flow(1, 2, true);
+        // Bob's grant was tombstoned at T1 — before the proposal's T2.
+        let population = electorate(vec![
+            member(ALICE, T1, None),
+            member(BOB, T1, Some(("ns://admin", T1))),
+            member(CAROL, T1, None),
+        ]);
+        let derived = fold(
+            "review",
+            &flow,
+            &[
+                vouched("p1", "review", "approved", &[(ALICE, T2)]),
+                vouched("p2", "review", "approved", &[(CAROL, T3)]),
+            ],
+            &population,
+        );
+        assert_eq!(
+            derived.state, "approved",
+            "population is 2 (Bob revoked), so 2 votes is a strict majority; \
+             counting Bob would make it 3 of 3+ and refuse"
+        );
+    }
+
+    /// Symmetric with revocation: a holder granted after the proposal's
+    /// time is not a holder as of it. The proposal was written when only
+    /// Alice and Carol held the role — Dave's grant at T3 postdates it, so
+    /// two votes of the two holders is a strict majority.
+    #[test]
+    fn a_holder_granted_after_the_proposal_is_not_counted() {
+        let flow = ratio_flow(1, 2, true);
+        let population = electorate(vec![
+            member(ALICE, T1, None),
+            member(CAROL, T1, None),
+            member(DAVE, T3, None),
+        ]);
+        // The proposal is dated T2 — before Dave's T3 grant.
+        let derived = fold(
+            "review",
+            &flow,
+            &[
+                vouched("p1", "review", "approved", &[(ALICE, T2)]),
+                vouched("p2", "review", "approved", &[(CAROL, T2)]),
+            ],
+            &population,
+        );
+        assert_eq!(derived.state, "approved", "electorate is 2 at T2");
+
+        // A proposal written when Dave already held the role counts three
+        // holders — whose strict majority is still 2.
+        let derived = fold(
+            "review",
+            &flow,
+            &[
+                vouched("p1", "review", "approved", &[(ALICE, T3)]),
+                vouched("p2", "review", "approved", &[(CAROL, T3)]),
+            ],
+            &electorate(vec![
+                member(ALICE, T1, None),
+                member(CAROL, T1, None),
+                member(DAVE, T3, None),
+            ]),
+        );
+        assert_eq!(
+            derived.state, "approved",
+            "3 holders, strict majority = 2: still passes"
+        );
+    }
+
+    /// `required` in integer math, on every peer alike.
+    #[test]
+    fn ratio_required_computes_the_threshold() {
+        let cases: &[((u32, u32, bool), usize, Option<u64>)] = &[
+            ((1, 1, false), 3, Some(3)),
+            ((1, 2, false), 4, Some(2)),
+            ((1, 2, true), 4, Some(3)),
+            ((1, 2, true), 5, Some(3)),
+            ((2, 3, false), 5, Some(4)),
+            ((2, 3, false), 3, Some(2)),
+            ((1, 3, false), 7, Some(3)),
+            // Malformed or undeterminable: no threshold.
+            ((1, 1, false), 0, None),
+            ((0, 1, false), 4, None),
+            ((1, 0, false), 4, None),
+            ((4, 3, false), 4, None),
+        ];
+        for &((num, den, strict), size, expected) in cases {
+            assert_eq!(
+                ConsensusRatio { num, den, strict }.required(size),
+                expected,
+                "{num}/{den} strict={strict} of {size}"
+            );
+        }
+    }
+
+    /// `{ n: 0 }` still never passes — "nobody set a threshold" is not
+    /// "everybody passes". A rule that sets both `n` and `ratio`, or
+    /// neither, has no threshold either: the malformed shape
+    /// `decode_consensus_rule` refuses upstream, answered here for a rule
+    /// built in code.
+    #[test]
+    fn a_rule_with_no_threshold_never_passes() {
+        let zero = ConsensusRule {
+            n: Some(0),
+            ratio: None,
+            from_role: None,
+        };
+        assert!(!quorum(&zero, 5, None), "n: 0 is a misconfiguration");
+        let both = ConsensusRule {
+            n: Some(1),
+            ratio: Some(ConsensusRatio {
+                num: 1,
+                den: 1,
+                strict: false,
+            }),
+            from_role: None,
+        };
+        let neither = ConsensusRule {
+            n: None,
+            ratio: None,
+            from_role: None,
+        };
+        for rule in [both, neither] {
+            assert!(
+                !quorum(&rule, 5, Some(5)),
+                "a rule that sets both or neither has no threshold"
+            );
+        }
     }
 }

@@ -336,14 +336,86 @@ pub struct ModelQueryCount {
 /// Consensus firing rule — how many distinct DIDs must sign a proposal
 /// before the engine advances the flow to the state. Mirrors
 /// `ConsensusRule` in `core/src/shacl/SHACLFlow.ts` §7.
+///
+/// A rule is a threshold relative to the number of holders of a role, or a
+/// fixed count — exactly one of `n` and `ratio` is set. A rule that sets
+/// both or neither is malformed and refuses every transition it governs
+/// ([`decode_consensus_rule`]).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ConsensusRule {
     /// Distinct-DID threshold. `1` = solo-actor / like-button semantics.
-    pub n: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    /// Threshold relative to the `fromRole` population: `num`/`den` of its
+    /// members must sign, measured as of the proposal's time (`every` =
+    /// `1/1`, a strict majority = `{ num: 1, den: 2, strict: true }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<ConsensusRatio>,
     /// Optional role gate: a signer must satisfy this ModelQuery
     /// (with `$did` substituted) to count toward the threshold.
     #[serde(rename = "fromRole", default, skip_serializing_if = "Option::is_none")]
     pub from_role: Option<ModelQuery>,
+}
+
+/// What a [`ConsensusRule`] asks, once `n` vs `ratio` is resolved. A rule
+/// that sets both or neither has no threshold — it is malformed, and
+/// [`super::flow_instance::fold::quorum`] never satisfies it.
+#[derive(Debug, Clone, Copy)]
+pub enum ConsensusThreshold<'a> {
+    /// `{ n }` — this many distinct eligible voters.
+    Fixed(u32),
+    /// `{ ratio }` — a fraction of the `fromRole` population.
+    Ratio(&'a ConsensusRatio),
+}
+
+impl ConsensusRule {
+    /// The threshold kind the rule carries, or `None` for a malformed one
+    /// (both set, or neither). Decode-time validation refuses the malformed
+    /// shapes; this is the backstop for a rule built in code.
+    pub fn threshold(&self) -> Option<ConsensusThreshold<'_>> {
+        match (self.n, &self.ratio) {
+            (Some(n), None) => Some(ConsensusThreshold::Fixed(n)),
+            (None, Some(ratio)) => Some(ConsensusThreshold::Ratio(ratio)),
+            _ => None,
+        }
+    }
+}
+
+/// A `consensusRule` threshold relative to the size of the role the rule
+/// gates on (`fromRole`): `num`/`den` of its holders must sign. `every` is
+/// `{ num: 1, den: 1 }`; a strict majority is `{ num: 1, den: 2, strict:
+/// true }` — `strict` asks for strictly more than the fraction rather than
+/// at least it. Mirrors `ConsensusRatio` in `core/src/shacl/SHACLFlow.ts`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ConsensusRatio {
+    /// Fraction numerator — nonzero, and at most `den`.
+    pub num: u32,
+    /// Fraction denominator — nonzero.
+    pub den: u32,
+    /// `true` = strictly more than `num`/`den` (a strict majority of four is
+    /// three, not two). Absent reads as `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
+}
+
+impl ConsensusRatio {
+    /// The voter count the fraction works out to on a population of
+    /// `role_size` — `ceil(size · num / den)`, `floor + 1` for `strict` — in
+    /// integer math so every peer computes the same threshold. `None` when
+    /// the fraction is malformed or the population is empty: a rule that
+    /// cannot name its electorate has no threshold to reach.
+    pub fn required(&self, role_size: usize) -> Option<u64> {
+        if role_size == 0 || self.num == 0 || self.den == 0 || self.num > self.den {
+            return None;
+        }
+        let n = role_size as u64 * u64::from(self.num);
+        let d = u64::from(self.den);
+        Some(if self.strict {
+            n / d + 1
+        } else {
+            n.div_ceil(d)
+        })
+    }
 }
 
 /// What the `consensusRule` predicate at ONE scope (the flow, or one state)
@@ -964,7 +1036,85 @@ fn decode_consensus_rule(target: &str) -> Result<ConsensusRule, String> {
     if !errors.is_empty() {
         return Err(errors.join("; "));
     }
-    serde_json::from_str(&s).map_err(|e| e.to_string())
+    let rule: ConsensusRule = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    consensus_rule_semantics_ok(&rule)?;
+    Ok(rule)
+}
+
+/// The semantic half of a rule's well-formedness serde cannot see: exactly
+/// one of `n` and `ratio`, and a `ratio` there is a population to count
+/// against — an enumerable `fromRole`. Any of these wrong is malformed, the
+/// same as a key the reader does not know: the transition is refused, never
+/// defaulted to the permissive `{ n: 1 }`.
+fn consensus_rule_semantics_ok(rule: &ConsensusRule) -> Result<(), String> {
+    match (rule.n, &rule.ratio) {
+        (Some(_), Some(_)) => Err(
+            "a `consensusRule` takes exactly one of `n` and `ratio`, and it sets both".to_string(),
+        ),
+        (None, None) => Err(
+            "a `consensusRule` takes exactly one of `n` and `ratio`, and it sets neither"
+                .to_string(),
+        ),
+        (Some(_), None) => Ok(()),
+        (None, Some(ratio)) => consensus_ratio_ok(ratio, rule.from_role.as_ref()),
+    }
+}
+
+fn consensus_ratio_ok(
+    ratio: &ConsensusRatio,
+    from_role: Option<&ModelQuery>,
+) -> Result<(), String> {
+    if ratio.den == 0 {
+        return Err("`ratio.den` must be at least 1".to_string());
+    }
+    if ratio.num == 0 {
+        return Err("`ratio.num` must be at least 1".to_string());
+    }
+    if ratio.num > ratio.den {
+        return Err(format!(
+            "`ratio.num` ({}) exceeds `ratio.den` ({})",
+            ratio.num, ratio.den
+        ));
+    }
+    let Some(role) = from_role else {
+        return Err(
+            "a `ratio` threshold is a fraction of the `fromRole` population, so it needs `fromRole`"
+                .to_string(),
+        );
+    };
+    if role_names_did_token(role) {
+        return Err(
+            "a `ratio` threshold needs a role whose members it can enumerate; the per-candidate \
+             `$did` form of `fromRole` is refused"
+                .to_string(),
+        );
+    }
+    if !role_names_member_field(role) {
+        return Err(
+            "a `ratio` threshold needs `fromRole` to name its member field (`didProperty`)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// `true` when the role query names the voter anywhere — the per-candidate
+/// form, whose member set is "the instances that name *this* DID" and so
+/// cannot be enumerated without one. The same check
+/// [`super::flow_instance::roles::resolve_role_grants`] makes before it runs
+/// the query.
+pub(crate) fn role_names_did_token(role: &ModelQuery) -> bool {
+    serde_json::to_string(role)
+        .map(|s| s.contains(crate::perspectives::flow_context::DID_TOKEN))
+        .unwrap_or(false)
+}
+
+/// `true` when the role names the field carrying each member's DID —
+/// `didProperty` at this level or in any `or` arm — which is what makes its
+/// member set enumerable for [`super::flow_instance::roles::resolve_role_population`].
+/// `didProperty: "author"` counts: the member is the instance's author.
+pub(crate) fn role_names_member_field(role: &ModelQuery) -> bool {
+    role.did_property.is_some() || role.or.iter().flatten().any(role_names_member_field)
 }
 
 /// The predicate a flow definition's `consensusRule` is written on, at the
@@ -3357,13 +3507,13 @@ mod tests {
         assert_eq!(flow.input_types, vec!["ns://Proposal".to_string()]);
         assert_eq!(flow.output_types, vec!["ns://Resolution".to_string()]);
         assert!(flow.creation_hint.is_some());
-        assert_eq!(flow.consensus_rule.as_ref().map(|c| c.n), Some(2));
+        assert_eq!(flow.consensus_rule.as_ref().map(|c| c.n), Some(Some(2)));
         assert!(flow.context.is_some());
 
         let tension = &flow.states[0];
         assert!(tension.interpretation_hint.is_some());
         assert!(tension.semantic_check.is_some());
-        assert_eq!(tension.consensus_rule.as_ref().map(|c| c.n), Some(2));
+        assert_eq!(tension.consensus_rule.as_ref().map(|c| c.n), Some(Some(2)));
         assert!(tension.consensus_rule.as_ref().unwrap().from_role.is_some());
 
         let requires = tension.requires.as_ref().expect("requires present");
@@ -3729,7 +3879,8 @@ mod tests {
                 state_uri,
                 "ad4m://consensusRule",
                 &lit_json(&ConsensusRule {
-                    n: 3,
+                    n: Some(3),
+                    ratio: None,
                     from_role: None,
                 }),
             ),
@@ -3764,7 +3915,7 @@ mod tests {
             .consensus_rule
             .as_ref()
             .expect("flow consensusRule present");
-        assert_eq!(rule.n, 2);
+        assert_eq!(rule.n, Some(2));
         assert!(rule.from_role.is_some());
         assert_eq!(flow.states.len(), 2);
         let resolution = flow
@@ -3787,7 +3938,7 @@ mod tests {
             .consensus_rule
             .as_ref()
             .expect("state consensusRule present");
-        assert_eq!(state_rule.n, 3);
+        assert_eq!(state_rule.n, Some(3));
         assert_eq!(flow.transitions.len(), 1);
         let t = &flow.transitions[0];
         assert_eq!(t.action_name, "Resolve");
@@ -3862,7 +4013,7 @@ mod tests {
             .consensus_rule
             .as_ref()
             .expect("flow consensusRule round-trips");
-        assert_eq!(rule.n, 2);
+        assert_eq!(rule.n, Some(2));
 
         // State-scope round-trip on the Resolution state (Overlap
         // deliberately keeps everything optional unset to prove the
@@ -3886,7 +4037,7 @@ mod tests {
             .consensus_rule
             .as_ref()
             .expect("state consensusRule round-trips");
-        assert_eq!(state_rule.n, 3);
+        assert_eq!(state_rule.n, Some(3));
         assert!(state_rule.from_role.is_some());
         let req = resolution.requires.as_ref().expect("requires round-trips");
         assert_eq!(req.len(), 1);
@@ -4021,10 +4172,11 @@ mod tests {
     /// the flow-scope `Err` arm.
     #[test]
     fn a_flow_consensus_rule_that_does_not_parse_is_recorded_as_malformed() {
-        let bad_rule = r#"{"threshold":5}"#; // `n` is required and missing
+        let bad_rule = r#"{"threshold":5}"#; // `n`/`ratio` missing, key unknown
         assert!(
-            serde_json::from_str::<ConsensusRule>(bad_rule).is_err(),
-            "premise: this literal must actually fail to deserialise"
+            decode_consensus_rule(&format!("literal:string:{}", urlencoding::encode(bad_rule)))
+                .is_err(),
+            "premise: this literal must actually fail to decode"
         );
 
         let flow_uri = "test://LooseFlow";
@@ -4094,6 +4246,112 @@ mod tests {
         );
     }
 
+    /// A `ratio` rule round-trips through `decode_consensus_rule`, and each
+    /// malformed shape is refused — "refused", never defaulted to
+    /// `{ n: 1 }`. The write-side gate runs the same decode, so these are
+    /// also the forms `addFlow` rejects before storing.
+    #[test]
+    fn consensus_rule_ratio_forms_decode_or_refuse() {
+        let role = r#"{"className":"Reviewer","didProperty":"agent"}"#;
+        let cases: &[(&str, bool)] = &[
+            // Well-formed.
+            (r#"{"n":2}"#, true),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                true,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":2,"strict":true},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                true,
+            ),
+            (
+                r#"{"ratio":{"num":2,"den":3},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                true,
+            ),
+            // Exactly one threshold: both set, or neither.
+            (
+                r#"{"n":1,"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                false,
+            ),
+            (r#"{}"#, false),
+            (
+                r#"{"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                false,
+            ),
+            // A malformed fraction.
+            (
+                r#"{"ratio":{"num":1,"den":0},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":0,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":3,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                false,
+            ),
+            // A ratio is a fraction of a population: `fromRole` required,
+            // enumerable (`didProperty`), not per-candidate (`$did`).
+            (r#"{"ratio":{"num":1,"den":2}}"#, false),
+            (
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer"}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","where":{"agent":"$did"}}}"#,
+                false,
+            ),
+        ];
+        for (json, ok) in cases {
+            let target = format!("literal:string:{}", urlencoding::encode(json));
+            assert_eq!(decode_consensus_rule(&target).is_ok(), *ok, "rule `{json}`");
+        }
+        let _ = role; // shape documented inline in each case
+    }
+
+    /// The malformed-ratio refusal reaches the parsed flow the same way the
+    /// unknown-key one does: `Malformed`, not `Absent` — `rule_for` answers
+    /// it `Refused`, never with the permissive default.
+    #[test]
+    fn a_ratio_rule_without_a_role_is_malformed_in_the_parsed_flow() {
+        let flow_uri = "test://RatioFlow";
+        let state_uri = "test://Ratio.approved";
+        let links = vec![
+            mk_link(
+                flow_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://Flow",
+            ),
+            mk_link(flow_uri, "ad4m://flowName", &lit_str("Ratio")),
+            mk_link(flow_uri, "ad4m://hasState", state_uri),
+            mk_link(
+                state_uri,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "ad4m://FlowState",
+            ),
+            mk_link(state_uri, "ad4m://stateName", &lit_str("approved")),
+            mk_link(state_uri, "ad4m://stateValue", &lit_num(1.0)),
+            mk_link(
+                state_uri,
+                "ad4m://consensusRule",
+                &format!(
+                    "literal:string:{}",
+                    urlencoding::encode(r#"{"ratio":{"num":1,"den":2}}"#)
+                ),
+            ),
+        ];
+
+        let flow = parse_flow_from_links(&links, flow_uri).expect("reader");
+        assert!(
+            matches!(
+                flow.states[0].consensus_rule_slot(),
+                ConsensusRuleSlot::Malformed
+            ),
+            "a ratio with no fromRole must record Malformed"
+        );
+    }
+
     /// A well-formed rule still decodes, with `fromRole` intact. Guards the
     /// `Result` conversion in `decode_json_literal`: an `Err`-always
     /// implementation would pass every test above.
@@ -4125,7 +4383,7 @@ mod tests {
                 flow.consensus_rule_slot()
             );
         };
-        assert_eq!(rule.n, 5);
+        assert_eq!(rule.n, Some(5));
         assert_eq!(
             rule.from_role.as_ref().map(|r| r.class_name.as_str()),
             Some("Reviewer"),
@@ -4181,7 +4439,7 @@ mod tests {
     fn both_contesting_rules_are_well_formed() {
         let genuine = serde_json::from_str::<ConsensusRule>(GENUINE_RULE)
             .expect("premise: the author's rule decodes");
-        assert_eq!(genuine.n, 5);
+        assert_eq!(genuine.n, Some(5));
         assert_eq!(
             genuine.from_role.as_ref().map(|r| r.class_name.as_str()),
             Some("Reviewer")
@@ -4189,7 +4447,7 @@ mod tests {
 
         let injected = serde_json::from_str::<ConsensusRule>(INJECTED_RULE)
             .expect("premise: the injected rule decodes too — that is the point");
-        assert_eq!(injected.n, 1);
+        assert_eq!(injected.n, Some(1));
         assert!(
             injected.from_role.is_none(),
             "premise: the injected rule is the permissive default, so a \
@@ -4269,7 +4527,7 @@ mod tests {
         let ConsensusRuleSlot::Rule(rule) = flow.consensus_rule_slot() else {
             panic!("one link ⇒ Rule, got {:?}", flow.consensus_rule_slot());
         };
-        assert_eq!(rule.n, 5, "the authored threshold must survive");
+        assert_eq!(rule.n, Some(5), "the authored threshold must survive");
         assert_eq!(
             rule.from_role.as_ref().map(|r| r.class_name.as_str()),
             Some("Reviewer"),
@@ -4279,7 +4537,7 @@ mod tests {
         let ResolvedRule::Rule(resolved) = rule_for(&flow, "any_state") else {
             panic!("a single readable rule must resolve, not refuse");
         };
-        assert_eq!(resolved.n, 5);
+        assert_eq!(resolved.n, Some(5));
     }
 
     /// Same contest at STATE scope. A separate test because the two scopes
@@ -4392,7 +4650,7 @@ mod tests {
                 flow.consensus_rule_slot()
             );
         };
-        assert_eq!(rule.n, 5, "and it is still the author's rule");
+        assert_eq!(rule.n, Some(5), "and it is still the author's rule");
     }
 
     /// The other half of that decision, written as a test so it cannot be
@@ -4441,10 +4699,11 @@ mod tests {
     /// that decode before matching on arity.
     #[test]
     fn a_contest_between_a_readable_and_an_unreadable_rule_is_still_refused() {
-        let garbage = r#"{"threshold":5}"#; // `n` missing — does not decode
+        let garbage = r#"{"threshold":5}"#; // `n`/`ratio` missing — does not decode
         assert!(
-            serde_json::from_str::<ConsensusRule>(garbage).is_err(),
-            "premise: this literal must fail to deserialise"
+            decode_consensus_rule(&format!("literal:string:{}", urlencoding::encode(garbage)))
+                .is_err(),
+            "premise: this literal must fail to decode"
         );
 
         for (label, order) in [
@@ -4627,13 +4886,13 @@ mod tests {
         );
         assert_eq!(
             state.consensus_rule.as_ref().map(|r| r.n),
-            Some(5),
+            Some(Some(5)),
             "premise: and it carries the 5-of-N gate"
         );
 
         let injected = serde_json::from_str::<ConsensusRule>(INJECTED_RULE)
             .expect("premise: the injected rule decodes too — that is the point");
-        assert_eq!(injected.n, 1);
+        assert_eq!(injected.n, Some(1));
         assert!(
             injected.from_role.is_none(),
             "premise: the injected rule is the permissive default, so a \
@@ -4706,7 +4965,8 @@ mod tests {
                 panic!("{label}: an unshadowed state must still gate normally");
             };
             assert_eq!(
-                done.n, 5,
+                done.n,
+                Some(5),
                 "{label}: and it must still gate at the author's threshold"
             );
         }
@@ -4733,7 +4993,11 @@ mod tests {
             let ResolvedRule::Rule(rule) = rule_for(&flow, name) else {
                 panic!("`{name}` has a unique name and must resolve, not refuse");
             };
-            assert_eq!(rule.n, expected_n, "the authored threshold must survive");
+            assert_eq!(
+                rule.n,
+                Some(expected_n),
+                "the authored threshold must survive"
+            );
             assert_eq!(
                 rule.from_role.as_ref().map(|r| r.class_name.as_str()),
                 Some("Reviewer"),
@@ -4788,7 +5052,7 @@ mod tests {
         let ResolvedRule::Rule(rule) = rule_for(&flow, SHADOWED_NAME) else {
             panic!("identical repeats must not refuse");
         };
-        assert_eq!(rule.n, 5, "and it is still the author's rule");
+        assert_eq!(rule.n, Some(5), "and it is still the author's rule");
     }
 
     /// **The other half of that decision, so it cannot be softened by

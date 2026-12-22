@@ -1086,12 +1086,14 @@ mod tests {
                     "The reviewer explicitly claims the work is testable".to_string(),
                 ),
                 consensus_rule: Some(ConsensusRule {
-                    n: 2,
+                    n: Some(2),
+                    ratio: None,
                     from_role: None,
                 }),
             }],
             consensus_rule: Some(ConsensusRule {
-                n: 1,
+                n: Some(1),
+                ratio: None,
                 from_role: None,
             }),
             contested: ContentionStatus::NotContested,

@@ -135,7 +135,7 @@ mod tests {
             vouched("a://reject", "triage", "rejected", &[(BOB, T2)]),
         ];
 
-        let derived = fold("triage", &flow, &atoms);
+        let derived = fold("triage", &flow, &atoms, &Default::default());
 
         assert_eq!(derived.state, "triage", "the walk must not leave the state");
         assert!(derived.settled.is_empty(), "and must take no edge");
@@ -167,7 +167,7 @@ mod tests {
             vouched("p2", "changes_requested", "review", &[(ALICE, T3)]),
         ];
 
-        let derived = fold("review", &flow, &atoms);
+        let derived = fold("review", &flow, &atoms, &Default::default());
 
         assert!(
             derived.contested.is_none(),
@@ -187,7 +187,8 @@ mod tests {
             .find(|s| s.name == "approved")
             .expect("fixture has approved")
             .consensus_rule = Some(ConsensusRule {
-            n: 2,
+            n: Some(2),
+            ratio: None,
             from_role: None,
         });
         let atoms = vec![
@@ -195,7 +196,7 @@ mod tests {
             vouched("a://reject", "triage", "rejected", &[(BOB, T2)]),
         ];
 
-        let derived = fold("triage", &flow, &atoms);
+        let derived = fold("triage", &flow, &atoms, &Default::default());
 
         assert_eq!(derived.state, "rejected");
         assert!(derived.contested.is_none(), "one candidate is not a race");
@@ -205,7 +206,7 @@ mod tests {
     /// safe test for "do not pay out on this".
     #[test]
     fn an_ordinary_stall_is_not_contention() {
-        let derived = fold("review", &review_flow(None), &[]);
+        let derived = fold("review", &review_flow(None), &[], &Default::default());
         assert_eq!(derived.state, "review");
         assert!(derived.contested.is_none());
     }
@@ -273,7 +274,7 @@ mod tests {
             // No atom for `approved → triage`; the back-edge is declared but phantom.
         ];
 
-        let derived = fold("triage", &flow, &atoms);
+        let derived = fold("triage", &flow, &atoms, &Default::default());
 
         assert_eq!(derived.state, "triage", "walk must not leave triage");
         assert!(derived.settled.is_empty(), "no edge may be taken");
@@ -306,7 +307,7 @@ mod tests {
             vouched("a://reset", "approved", "triage", &[(ALICE, T3)]),
         ];
 
-        let derived = fold("triage", &flow, &atoms);
+        let derived = fold("triage", &flow, &atoms, &Default::default());
 
         assert!(
             derived.contested.is_none(),
@@ -357,7 +358,7 @@ mod tests {
             vouched("a://reset", "approved", "triage", &[(ALICE, T3)]),
         ];
 
-        let derived = fold("triage", &flow, &atoms);
+        let derived = fold("triage", &flow, &atoms, &Default::default());
 
         let contention = derived
             .contested
@@ -384,7 +385,7 @@ mod tests {
             vouched("a://reset", "approved", "triage", &[]),
         ];
 
-        let derived = fold("triage", &flow, &atoms);
+        let derived = fold("triage", &flow, &atoms, &Default::default());
 
         assert_eq!(derived.state, "triage", "walk must not leave triage");
         let contention = derived
