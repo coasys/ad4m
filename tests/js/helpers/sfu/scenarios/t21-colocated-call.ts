@@ -206,7 +206,9 @@ async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
     for (const n of [0, 1]) {
       const [port, hcAdmin, hcApp] = ports.slice(n * 3, n * 3 + 3);
       procs.push(await startExecutor(
-        path.join(TST_TMP, "agents", `t21-node${n + 1}`), BOOTSTRAP_SEED,
+        path.join(TST_TMP, "agents", `t21-node${n + 1}`),
+        // The factory's seed: a host reads the people's logs through the centralized agent language.
+        tenants.seedPath,
         // Multi-user mode needs an admin credential.
         port, hcAdmin, hcApp,
         false,              // languageLanguageOnly

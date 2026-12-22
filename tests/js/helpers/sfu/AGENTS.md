@@ -15,7 +15,12 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
   peer joins the node with an identity of its own (`host.join`) and signs in with its device
   key (`user.loginWithKey`). The node must start with `tenants.executorEnv()`: the cascade
   cluster starts its own factory (`cluster.tenants`) and stops it at shutdown, and the
-  multi-machine tools do the same. A peer has one identity and one DID per node.
+  multi-machine tools do the same. A peer has one identity and one DID per node. A mint
+  starts and stops the person's executor: about 2.5 s a tenant with four minting at once, so
+  a scenario sets its timeout for `nodes x peers` of them (S2's 160 take over 5 minutes).
+  A host that starts through `startExecutor` (T21) takes the factory's `seedPath`, whose agent
+  language is the centralized one: with another seed `host.join` cannot read the identity's
+  log (`store-unreachable`).
 - **T21 executor logs.** T21 starts its own two executors. Each one's stdout
   and stderr go to `executor-node1.log` and `executor-node2.log` in the
   scenario run directory `ctx.tmpDirBase` (`<tmpdir>/ad4m-sfu-test-t21-*`,
