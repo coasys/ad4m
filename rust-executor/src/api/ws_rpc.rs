@@ -250,12 +250,6 @@ impl ConnStats {
     }
 }
 
-/// The context a connection keeps for its lifetime. Its session's `check` runs again on
-/// every request and event. The dispatcher clones the context and injects a fresh
-/// `cancel_token` per request.
-///
-/// Fails for a token that opens no session (invalid, expired, revoked, or a user whose DID
-/// does not load): the socket then closes at once with [`CLOSE_TOKEN_ENDED`].
 /// `ctx` with the `Origin` header its connection opened with (`user.redeemCode` checks it).
 fn with_origin(ctx: Arc<RequestContext>, origin: Option<String>) -> Arc<RequestContext> {
     let mut ctx = Arc::unwrap_or_clone(ctx);
@@ -263,6 +257,12 @@ fn with_origin(ctx: Arc<RequestContext>, origin: Option<String>) -> Arc<RequestC
     Arc::new(ctx)
 }
 
+/// The context a connection keeps for its lifetime. Its session's `check` runs again on
+/// every request and event. The dispatcher clones the context and injects a fresh
+/// `cancel_token` per request.
+///
+/// Fails for a token that opens no session (invalid, expired, revoked, or a user whose DID
+/// does not load): the socket then closes at once with [`CLOSE_TOKEN_ENDED`].
 fn connection_context(
     token: &str,
     admin_credential: &Option<Secret>,

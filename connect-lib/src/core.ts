@@ -73,9 +73,12 @@ export default class Ad4mConnect extends EventTarget {
 
   /** Asks the signer to sign in and answers the client once the person has. */
   connect(): Promise<Ad4mClient> {
-    this.connecting ??= this.signIn().finally(() => {
-      this.connecting = undefined;
-    });
+    if (!this.connecting) {
+      const signingIn: Promise<Ad4mClient> = this.signIn().finally(() => {
+        if (this.connecting === signingIn) this.connecting = undefined;
+      });
+      this.connecting = signingIn;
+    }
     return this.connecting;
   }
 
@@ -86,10 +89,18 @@ export default class Ad4mConnect extends EventTarget {
       this.attempt.cancelled = true;
       this.attempt.abort.abort();
       this.attempt = undefined;
+      // The next `connect()` starts its own sign-in, not this cancelled one.
+      this.connecting = undefined;
     }
     const { session, ad4mClient: client } = this;
+    // Forgotten first: a sign-in made while the executor and the signer are told must not be ended here.
+    this.ad4mClient = undefined;
+    this.endSession();
     // Every authenticated client revokes its grant, a guest's too; only the signer knows web sessions.
-    if (client) await client.agent.logout().catch(() => {});
+    if (client) {
+      await client.agent.logout().catch(() => {});
+      client.close();
+    }
     const signer = this.options.signer;
     if (session && signer?.signOut) {
       try {
@@ -98,7 +109,6 @@ export default class Ad4mConnect extends EventTarget {
         console.warn('[Connect] The signer was not told of the sign-out:', e);
       }
     }
-    this.endSession();
   }
 
   private async signIn(): Promise<Ad4mClient> {

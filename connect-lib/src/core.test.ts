@@ -4,6 +4,8 @@ const EXECUTOR = 'https://executor.example:12000';
 
 // The executor side: every client the library builds is recorded here.
 const clients: FakeClient[] = [];
+// When set, every logout waits for it: the executor is slow to end a grant.
+let logoutGate: Promise<void> | undefined;
 let redeem: (code: string, verifier: string) => Promise<unknown>;
 let renewSession: (proof: unknown) => Promise<unknown>;
 
@@ -21,6 +23,7 @@ class FakeClient {
     sessionChallenge: async () => ({ nonce: 'n' }),
     logout: async () => {
       this.logouts++;
+      await logoutGate;
       return true;
     },
     createUser: async () => ({ success: true }),
@@ -100,6 +103,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
   localStorage.clear();
   clients.length = 0;
+  logoutGate = undefined;
   signer = new FakeSigner();
   redeem = async () => session();
   renewSession = async () => ({ token: 't2', expiresAt: Date.now() / 1000 + 3600 });
@@ -407,5 +411,68 @@ describe('a disconnect while the sign-in is pending', () => {
     // The late code is never redeemed.
     expect(clients).toHaveLength(0);
     expect(connect.authState).toBe('unauthenticated');
+  });
+
+  it('signs in again after the disconnect, when the signer stops at once on the abort', async () => {
+    let asked!: () => void;
+    const started = new Promise<void>((resolve) => (asked = resolve));
+    signer.onConnect = (request) =>
+      new Promise((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(new Error('aborted')));
+        asked();
+      });
+    const connect = new Ad4mConnect(options());
+    // The signer's own refusal comes through.
+    const failed = expect(connect.connect()).rejects.toThrow('aborted');
+    await pump(started);
+    await connect.disconnect();
+    await pump(failed);
+
+    signer.onConnect = async () => ({ executor: EXECUTOR, code: 'code-2', did: 'did:key:a' });
+    await pump(connect.connect());
+    expect(signer.connects).toHaveLength(2);
+    expect(connect.authState).toBe('authenticated');
+  });
+
+  it('signs in again after the disconnect, while the cancelled request is still open', async () => {
+    let asked!: () => void;
+    const started = new Promise<void>((resolve) => (asked = resolve));
+    signer.onConnect = () =>
+      new Promise(() => {
+        asked();
+      });
+    const connect = new Ad4mConnect(options());
+    void connect.connect().catch(() => {});
+    await pump(started);
+    await connect.disconnect();
+
+    signer.onConnect = async () => ({ executor: EXECUTOR, code: 'code-2', did: 'did:key:a' });
+    await pump(connect.connect());
+    expect(signer.connects).toHaveLength(2);
+    expect(connect.token).toBe('t1');
+  });
+});
+
+describe('a sign-in while the sign-out still runs', () => {
+  it('keeps the new token and client: only the old session ends', async () => {
+    const connect = new Ad4mConnect(options());
+    await pump(connect.connect());
+    const old = connect.ad4mClient as unknown as FakeClient;
+
+    let released!: () => void;
+    logoutGate = new Promise((resolve) => (released = resolve));
+    const signingOut = connect.disconnect();
+    logoutGate = undefined;
+    redeem = async () => session({ token: 'new', grantId: 'g2' });
+    await pump(connect.connect());
+    released();
+    await pump(signingOut);
+
+    expect(connect.token).toBe('new');
+    expect(connect.authState).toBe('authenticated');
+    const fresh = connect.ad4mClient as unknown as FakeClient;
+    expect(fresh).not.toBe(old);
+    expect(fresh.closed).toBe(false);
+    expect(old.closed).toBe(true);
   });
 });
