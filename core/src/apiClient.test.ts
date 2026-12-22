@@ -1154,6 +1154,29 @@ describe('ApiClient on a network change', () => {
         await expect(read).resolves.toEqual(['p'])
     })
 
+    it.each([false, true])('does not redial on "online" while a refused socket drains, so its in-flight reply still arrives (asyncClose %s)', async (asyncClose) => {
+        TestSocket.asyncClose = asyncClose
+        const authFailed = jest.fn()
+        client.onAuthFailed(authFailed)
+        open()
+        socket(0).open()
+        const info = call('agent.get', {}, { timeoutMs: 120_000 })
+        const leave = call('host.leave', {}, { timeoutMs: 120_000 })
+        const sentId = (type: string) => socket(0).sent.find((m) => m.type === type)!.id
+        socket(0).reply({ id: sentId('agent.get'), error: { code: 401, message: 'token revoked' } })
+        await expect(info).rejects.toMatchObject({ status: 401 })
+
+        expect(() => online()).not.toThrow()
+        expect(socket(0).readyState).toBe(1)
+        expect(TestSocket.instances).toHaveLength(1)
+
+        socket(0).reply({ id: sentId('host.leave'), result: 'left' })
+        await expect(leave).resolves.toBe('left')
+        socket(0).drop(1008, 'token revoked')
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
     it('checks the socket when navigator.connection changes type: one that answers stays, and the change is told once on it', () => {
         setNet({ type: 'wifi' })
         const changed = jest.fn()
@@ -2141,6 +2164,20 @@ describe('ApiClient when the executor refuses the token', () => {
         await expect(second).rejects.toMatchObject({ status: 401, body: REASON })
         jest.advanceTimersByTime(60_000)
         expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('lets a subscriber register while the refused socket drains: on() returns its remover and throws nothing', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        let remove: (() => void) | undefined
+        expect(() => { remove = client.on('agent-updated', () => {}) }).not.toThrow()
+        expect(typeof remove).toBe('function')
+        expect(TestSocket.instances).toHaveLength(1)
+        socket(0).drop(1008, REASON)
+        expect(authFailed).toHaveBeenCalledTimes(1)
     })
 
     it('fails a call made while the refused socket drains with 401 and dials no socket', async () => {

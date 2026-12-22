@@ -373,8 +373,6 @@ export class ApiClient {
     private _ensureWs(): void {
         // Before the socket is reused: a refusal's first notifications run while the refused socket is still open.
         if (this._authFailed !== null) throw new RpcError(401, this._authFailed)
-        // The refused socket is draining: a new call fails now rather than dial with the dead token.
-        if (this._refused !== null) throw new RpcError(401, this._refused.reason)
         if (this._ws) return
         this._listenForNetworkChanges()
         // A dial ends any wait for one: a call or subscriber that dials during the backoff
@@ -655,6 +653,8 @@ export class ApiClient {
      * sends.
      */
     private _redialNow(): void {
+        // The refused socket still delivers the replies in flight; its close, or the timer, fails auth.
+        if (this._refused !== null) return
         const ws = this._ws
         if (ws) {
             this._onClose(ws)
@@ -1059,6 +1059,8 @@ export class ApiClient {
             signal?.addEventListener('abort', onAbort, { once: true })
 
             try {
+                // The refused socket is draining: a new call fails now rather than go out with the dead token.
+                if (this._refused !== null) throw new RpcError(401, this._refused.reason)
                 this._ensureWs()
             } catch (e) {
                 pending.reject(e)
