@@ -299,9 +299,9 @@ Each user's data is fully isolated within the shared executor:
 
 ## For App Developers
 
-A web app signs in with `@coasys/connect`, which asks the app's signer to sign the
-person in with their own browser key (see [Authentication](/auth)). To reach a hosted
-multi-user node without a signer, as a guest, connect to the host by URL:
+A web app signs in with `@coasys/connect`, which opens the coasys.id site in a popup to sign
+the person in with their master key (see [Authentication](/auth)). To reach a hosted
+multi-user node without signing in, as a guest, connect to the host by URL:
 
 ```typescript
 import Ad4mConnect from "@coasys/connect/core";

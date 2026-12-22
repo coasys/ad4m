@@ -10,6 +10,9 @@ function randomToken(bytes: number): string {
   return base64url(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
+/** A sign-in's `state`: 16 random bytes. It ties the site's answer to the request. */
+export const newState = (): string => randomToken(16);
+
 /** A PKCE `code_verifier`: 32 random bytes, 43 characters. It never leaves the page. */
 export const newVerifier = (): string => randomToken(32);
 

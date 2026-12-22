@@ -10,22 +10,29 @@
 //! ed25519Multikey(raw: Uint8Array): string;
 //! ```
 //!
-//! The master key holder's side (`crate::holder`; the coasys.id site keeps the seed sealed and
-//! passes it in for each step; the steps do no I/O):
+//! The master key holder's side (`crate::holder`; the coasys.id site keeps the current derived
+//! master key sealed and passes it in for each step, never the words' entropy; the steps do no
+//! I/O):
 //!
 //! ```ts
-//! newMaster(): { seed: Uint8Array, publicKeyMultibase: string };   // seed: 16 bytes
-//! masterWords(seed: Uint8Array): string[];                         // the 12 words
-//! masterSeedFromWords(words: string[]): Uint8Array;
-//! createLog(seed: Uint8Array): { scid: string, did: string, events: object[] };
-//! openNodeOffer(seed, events: object[], storeUrl: string, nowSeconds: number): { signedOffer: object, offerString: string };
-//! signStoreRequest(seed, events: object[], store: string, method: string, path: string,
+//! type Master = { index: number, secret: Uint8Array };             // secret: 32 bytes
+//! newMaster(): { entropy: Uint8Array, publicKeyMultibase: string }; // entropy: 16 bytes
+//! masterWords(entropy: Uint8Array): string[];                      // the 12 words
+//! masterEntropyFromWords(words: string[]): Uint8Array;
+//! createLog(entropy: Uint8Array):
+//!   { scid: string, did: string, events: object[], master: Master };
+//! currentMaster(entropy: Uint8Array, events: object[]): Master;    // a restore from the words
+//! openNodeOffer(master: Master, events: object[], storeUrl: string, nowSeconds: number):
+//!   { signedOffer: object, offerString: string };
+//! signStoreRequest(master, events: object[], store: string, method: string, path: string,
 //!                  body: Uint8Array, nowSeconds: number): string;  // the X-Coasys-Request value
 //! checkClaim(signedOffer: object, claimView: object):
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
-//! signAdd(seed, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
-//! signWebLogin(seed, statement: object): { statement: object, sig: string };
+//! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
+//! signWebLogin(master, statement: object): { statement: object, sig: string };
 //! ```
+//!
+//! A signing step throws `NotMaster` unless `master` is the log's current master key at the head.
 //!
 //! Errors are thrown as a `ChainErrorCode` object. A KEL refusal is
 //! `{ code: "policy", reason: <FoldError name>, detail: <message> }`. `didDocument` throws
@@ -36,7 +43,7 @@
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 
-use crate::holder::{self, Failure};
+use crate::holder::{self, Failure, MasterKey};
 use crate::{error_code, KelChain as Chain};
 
 fn to_js(value: &Value) -> Result<JsValue, JsValue> {
@@ -193,36 +200,75 @@ pub fn ed25519_multikey(raw: &[u8]) -> Result<String, JsValue> {
     Ok(ad4m_hash_chain::encode_ed25519_multikey(&secret_of(raw)?))
 }
 
-/// A new master key from the platform's randomness: `{ seed, publicKeyMultibase }`. `seed` is the
-/// 16 bytes of the 12 words' entropy ([`masterWords`] spells it); the public key is master key 0.
+/// A new master key from the platform's randomness: `{ entropy, publicKeyMultibase }`. `entropy`
+/// is the 16 bytes of the 12 words' entropy ([`masterWords`] spells it); the public key is master
+/// key 0.
 #[wasm_bindgen(js_name = newMaster)]
 pub fn new_master() -> Result<JsValue, JsValue> {
-    let (seed, key) = holder::new_master(&mut rand_core::OsRng).map_err(failed)?;
+    let (entropy, key) = holder::new_master(&mut rand_core::OsRng).map_err(failed)?;
     let out = js_sys::Object::new();
-    let bytes = js_sys::Uint8Array::from(&seed[..]);
-    js_sys::Reflect::set(&out, &"seed".into(), &bytes)?;
+    let bytes = js_sys::Uint8Array::from(&entropy[..]);
+    js_sys::Reflect::set(&out, &"entropy".into(), &bytes)?;
     js_sys::Reflect::set(&out, &"publicKeyMultibase".into(), &key.into())?;
     Ok(out.into())
 }
 
-/// The 12 words of `seed`.
-#[wasm_bindgen(js_name = masterWords)]
-pub fn master_words(seed: &[u8]) -> Result<Vec<String>, JsValue> {
-    holder::words_of(seed).map_err(failed)
+/// `{ index, secret }` of a derived master key.
+fn master_to_js(master: &MasterKey) -> Result<JsValue, JsValue> {
+    let out = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &out,
+        &"index".into(),
+        &JsValue::from_f64(master.index as f64),
+    )?;
+    let secret = js_sys::Uint8Array::from(&master.secret[..]);
+    js_sys::Reflect::set(&out, &"secret".into(), &secret)?;
+    Ok(out.into())
 }
 
-/// The seed of 12 `words`; throws for an unknown word, a wrong count or a failed checksum.
-#[wasm_bindgen(js_name = masterSeedFromWords)]
-pub fn master_seed_from_words(words: Vec<String>) -> Result<Vec<u8>, JsValue> {
+/// The derived master key `{ index, secret }` a JS caller passes in.
+fn master_of(master: &JsValue) -> Result<MasterKey, JsValue> {
+    let index = js_sys::Reflect::get(master, &"index".into())?
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64)
+        .ok_or_else(|| malformed("a master key has an index"))? as u32;
+    let secret = js_sys::Reflect::get(master, &"secret".into())?;
+    if !secret.is_instance_of::<js_sys::Uint8Array>() {
+        return Err(malformed("a master key's secret is a Uint8Array"));
+    }
+    let bytes = zeroize::Zeroizing::new(js_sys::Uint8Array::from(secret).to_vec());
+    MasterKey::from_parts(index, &bytes).map_err(failed)
+}
+
+/// The 12 words of `entropy`.
+#[wasm_bindgen(js_name = masterWords)]
+pub fn master_words(entropy: &[u8]) -> Result<Vec<String>, JsValue> {
+    holder::words_of(entropy).map_err(failed)
+}
+
+/// The entropy of 12 `words`; throws for an unknown word, a wrong count or a failed checksum.
+#[wasm_bindgen(js_name = masterEntropyFromWords)]
+pub fn master_entropy_from_words(words: Vec<String>) -> Result<Vec<u8>, JsValue> {
     Ok(holder::entropy_from_words(&words).map_err(failed)?.to_vec())
 }
 
-/// Event #0 of a new identity for `seed`, with no devices: `{ scid, did, events }`. An event
-/// carries no time, so the call reads no clock and takes no `now`.
+/// Event #0 of a new identity for `entropy`, with no devices: `{ scid, did, events, master }`;
+/// `master` is master key 0, the one the holder keeps. An event carries no time, so the call
+/// reads no clock and takes no `now`.
 #[wasm_bindgen(js_name = createLog)]
-pub fn create_log(seed: &[u8]) -> Result<JsValue, JsValue> {
-    let created = holder::create_log(seed).map_err(failed)?;
-    json_of(&json!({ "scid": created.scid, "did": created.did, "events": created.events }))
+pub fn create_log(entropy: &[u8]) -> Result<JsValue, JsValue> {
+    let created = holder::create_log(entropy).map_err(failed)?;
+    let out =
+        json_of(&json!({ "scid": created.scid, "did": created.did, "events": created.events }))?;
+    js_sys::Reflect::set(&out, &"master".into(), &master_to_js(&created.master)?)?;
+    Ok(out)
+}
+
+/// The master key of the words' `entropy` that is the current master key of the log `events`
+/// (a restore from the words): `{ index, secret }`; throws `NotMaster` when the words hold none.
+#[wasm_bindgen(js_name = currentMaster)]
+pub fn current_master(entropy: &[u8], events: JsValue) -> Result<JsValue, JsValue> {
+    master_to_js(&holder::current_master(entropy, &events_of(&events)?).map_err(failed)?)
 }
 
 /// Opens an offer of kind `node` for a host, signed by the master key at the head of `events`:
@@ -230,14 +276,14 @@ pub fn create_log(seed: &[u8]) -> Result<JsValue, JsValue> {
 /// `offerString` to the host's `host.join`.
 #[wasm_bindgen(js_name = openNodeOffer)]
 pub fn open_node_offer(
-    seed: &[u8],
+    master: JsValue,
     events: JsValue,
     store_url: &str,
     now_seconds: f64,
 ) -> Result<JsValue, JsValue> {
     let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
     let opened = holder::open_offer(
-        seed,
+        &master_of(&master)?,
         &events_of(&events)?,
         store_url,
         now,
@@ -251,7 +297,7 @@ pub fn open_node_offer(
 /// of `events`. `store` is the `did:key` of the store; `body` is empty for a read.
 #[wasm_bindgen(js_name = signStoreRequest)]
 pub fn sign_store_request(
-    seed: &[u8],
+    master: JsValue,
     events: JsValue,
     store: &str,
     method: &str,
@@ -261,7 +307,7 @@ pub fn sign_store_request(
 ) -> Result<String, JsValue> {
     let now = seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))?;
     holder::sign_store_request(
-        seed,
+        &master_of(&master)?,
         &events_of(&events)?,
         store,
         method,
@@ -294,13 +340,13 @@ pub fn check_claim(signed_offer: JsValue, claim_view: JsValue) -> Result<JsValue
 /// The `add` event that spends the claim, signed by the master key at the head of `events`.
 #[wasm_bindgen(js_name = signAdd)]
 pub fn sign_add(
-    seed: &[u8],
+    master: JsValue,
     events: JsValue,
     signed_offer: JsValue,
     claim_view: JsValue,
 ) -> Result<JsValue, JsValue> {
     let event = holder::sign_add(
-        seed,
+        &master_of(&master)?,
         &events_of(&events)?,
         &typed(&signed_offer)?,
         &typed(&claim_view)?,
@@ -310,8 +356,8 @@ pub fn sign_add(
 }
 
 /// `{ statement, sig }`, the `SignedKeyStatement` of a web login or renewal that the master key
-/// signs; throws for a native statement or a key the seed does not hold.
+/// signs; throws for a native statement or a key other than `master`'s.
 #[wasm_bindgen(js_name = signWebLogin)]
-pub fn sign_web_login(seed: &[u8], statement: JsValue) -> Result<JsValue, JsValue> {
-    to_js(&holder::sign_web_login(seed, &value_of(&statement)?).map_err(failed)?)
+pub fn sign_web_login(master: JsValue, statement: JsValue) -> Result<JsValue, JsValue> {
+    to_js(&holder::sign_web_login(&master_of(&master)?, &value_of(&statement)?).map_err(failed)?)
 }

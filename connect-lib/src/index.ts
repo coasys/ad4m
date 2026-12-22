@@ -6,11 +6,21 @@ export type { Ad4mConnectOptions, AuthStates } from './core';
 export type {
   ConnectApp,
   ConnectGrant,
-  ConnectRequest,
   ConnectSigner,
   RenewProof,
   RenewRequest,
+  SignInRequest,
 } from './signer';
+export type {
+  ConnectAnswer,
+  ConnectDenied,
+  ConnectReady,
+  ConnectRenew,
+  ConnectRenewed,
+  ConnectRequest,
+} from './messages';
+export { originOf } from './messages';
+export { PopupBlocked, PopupSigner } from './popup';
 export { isEmbedded } from './utils';
 /**
  * Asks the app's signer to sign in and returns the core at once and the client as a promise, so
