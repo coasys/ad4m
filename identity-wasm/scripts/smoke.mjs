@@ -62,4 +62,17 @@ assert.ok(requests.inboxPath.startsWith("/v1/inbox/pre/"));
 assert.equal(requests.signedOffer.offer.offerId, link.offerId);
 assert.throws(() => identity.checkClaim(requests.signedOffer, {}));
 assert.throws(() => identity.statementBytes({ ...statement, client: { kind: "native" } }), (e) => e.reason === "NotWeb");
+// The private record: version 1 with the words' recovery key and this page as its first device.
+const scid = created.scid, store = `did:key:${deviceKey}`;
+const recoveryKey = identity.recoveryKey(master.entropy);
+const record = identity.SiteRecord.withKey(scid, store, undefined, enc, "Phone", recoveryKey);
+assert.equal(record.read(created.events, undefined), undefined);
+const write = record.write(held, created.events, undefined, [], 1_800_000_000);
+assert.equal(JSON.parse(write.body).recoveryKey, recoveryKey);
+assert.equal(write.path, `/v1/private/${scid}`);
+assert.equal(record.marks().head.seq, 0);
+assert.equal(identity.hostUrl("http://host.example"), undefined);
+const own = identity.OwnKeyLink.open(held, created.events, deviceKey, enc.multikey(), 1_800_000_000);
+assert.equal(own.signedOffer().offer.offerId, own.offerId);
+assert.ok(own.claimBytes().length > 0);
 console.log("identity-wasm: ok");
