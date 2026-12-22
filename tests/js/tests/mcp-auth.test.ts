@@ -7,7 +7,7 @@ import chaiAsPromised from "chai-as-promised";
 import { startExecutor, pollUntil, stopChildProcess } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { ChildProcess } from 'node:child_process';
-import { callMcpTool, initializeMcp } from './mcp-utils';
+import { callMcpTool, initializeMcp, listMcpTools } from './mcp-utils';
 
 // Keep Node's native fetch for REST client calls. The node-fetch override here
 // breaks web-stream/EventSource expectations used by the REST/MCP stack.
@@ -22,7 +22,7 @@ const __dirname = path.dirname(__filename);
  * MCP Authentication Integration Tests (HTTP-only)
  *
  * Tests MCP auth tools via raw HTTP requests to the MCP Streamable HTTP server.
- * Verifies: login_email, request_capability + generate_jwt, auth_status, and unauthenticated rejection.
+ * Verifies: request_capability + generate_jwt, auth_status, and unauthenticated rejection.
  */
 
 let MCP_PORT: number;
@@ -222,86 +222,17 @@ describe("MCP Authentication HTTP Tests", function() {
     });
 
     // ========================================================================
-    // 4. login_email Tool (multi-user mode not enabled — should fail gracefully)
+    // 4. No email and password tools: a tenant signs in with a key, not over MCP
     // ========================================================================
 
-    describe("4. login_email Tool", function() {
-        it("should reject login_email when multi-user mode is not enabled", async function() {
+    describe("4. No email and password tools", function() {
+        it("offers no signup, login_email or email-verification tool", async function() {
             const init = await initializeMcp(MCP_BASE_URL);
-            const freshSession = init.sessionId;
-            const result = await callMcpTool(MCP_BASE_URL, 'login_email', {
-                email: "test@ad4m.dev",
-                password: "password123"
-            }, freshSession);
-            expect(result.success).to.be.false;
-            expect(result.error).to.include("Multi-user mode");
-            console.log("login_email (no multi-user):", JSON.stringify(result));
-        });
-    });
-
-    // ========================================================================
-    // 5. Email Signup + Login Flow (multi-user mode enabled, no SMTP)
-    // ========================================================================
-
-    describe("5. Email Signup + Login", function() {
-        let adminClient: Ad4mClient;
-
-        before(async function() {
-            // Enable multi-user mode via REST so email tools work
-            adminClient = new Ad4mClient(`http://127.0.0.1:${apiPort}`, adminCredential);
-            await adminClient.runtime.setMultiUserEnabled(true);
-            console.log("Multi-user mode enabled");
-        });
-
-        it("should signup a new user via MCP", async function() {
-            const init = await initializeMcp(MCP_BASE_URL);
-            const session = init.sessionId;
-
-            const result = await callMcpTool(MCP_BASE_URL, 'signup', {
-                email: "mcpuser@test.dev",
-                password: "TestPass123!"
-            }, session);
-
-            expect(result.success).to.be.true;
-            expect(result.did).to.be.a('string');
-            console.log("Signup result:", JSON.stringify(result));
-        });
-
-        it("should login with email+password and get JWT", async function() {
-            const init = await initializeMcp(MCP_BASE_URL);
-            const session = init.sessionId;
-
-            const result = await callMcpTool(MCP_BASE_URL, 'login_email', {
-                email: "mcpuser@test.dev",
-                password: "TestPass123!"
-            }, session);
-
-            expect(result.success).to.be.true;
-            expect(result.token).to.be.a('string');
-            expect(result.token.length).to.be.greaterThan(0);
-            console.log("Login JWT received:", result.token.substring(0, 30) + "...");
-        });
-
-        it("should use email JWT for authenticated operations", async function() {
-            const init = await initializeMcp(MCP_BASE_URL);
-            const session = init.sessionId;
-
-            // Login to get JWT stored in session
-            const loginResult = await callMcpTool(MCP_BASE_URL, 'login_email', {
-                email: "mcpuser@test.dev",
-                password: "TestPass123!"
-            }, session);
-            expect(loginResult.success).to.be.true;
-
-            // Verify auth status shows authenticated
-            const status = await callMcpTool(MCP_BASE_URL, 'auth_status', {}, session);
-            expect(status.authenticated).to.be.true;
-            console.log("Auth status after email login:", JSON.stringify(status));
-
-            // Use authenticated session for a real operation
-            const perspectives = await callMcpTool(MCP_BASE_URL, 'list_perspectives', {}, session);
-            expect(perspectives).to.be.an('array');
-            console.log("Authenticated list_perspectives:", JSON.stringify(perspectives));
+            const names = (await listMcpTools(MCP_BASE_URL, init.sessionId)).map((t: any) => t.name);
+            expect(names).to.include('auth_status');
+            for (const gone of ['signup', 'login_email', 'request_login_verification', 'verify_email_code']) {
+                expect(names, gone).to.not.include(gone);
+            }
         });
     });
 

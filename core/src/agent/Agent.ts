@@ -216,14 +216,3 @@ export class AuthInfoInput {
     this.appIconPath = appIconPath;
   }
 }
-export class UserCreationResult {
-  did: string;
-  success: boolean;
-  error?: string;
-
-  constructor(did: string, success: boolean, error?: string) {
-    this.did = did;
-    this.success = success;
-    this.error = error;
-  }
-}

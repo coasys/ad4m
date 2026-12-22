@@ -88,7 +88,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Executor** (crate `ad4m-executor`, `rust_executor::run`): The ADAM process that hosts agents, perspectives, language isolates, executor services and the APIs. Example: "The app connects to the executor over the RPC API." [Executor](agents/executor/README.md) — not: ADAM node
 
-**Executor service** (`ai_service/`, `sfu/`, `holochain_service/`, `billing.rs`, `email_service.rs`): A Rust module in the executor that is not a language, such as AI, SFU, Holochain, billing, email or the runtime service. Example: "The SFU is an executor service." [Executor services](agents/executor/services/README.md)
+**Executor service** (`ai_service/`, `sfu/`, `holochain_service/`, `billing.rs`): A Rust module in the executor that is not a language, such as AI, SFU, Holochain, billing or the runtime service. Example: "The SFU is an executor service." [Executor services](agents/executor/services/README.md)
 
 **Expression** (`Expression<T>`, `create_signed_expression`, `ExpressionProof`, `verify_expression_proof`): Data that an agent signs, in the form `{author, timestamp, data, proof}`. The executor that reads it marks the proof `valid` or `invalid`. Example: "The executor marks the expression's proof `valid`." [Expressions and addresses](languages/expressions/README.md)
 
@@ -198,7 +198,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Monotonic predicate** (`MONOTONIC_PREDICATES`, `Ending` in `perspectives/monotonic.rs`): A predicate, such as any predicate under `ad4m://flow/` and `ad4m://acceptedBy`, under which no diff removes a `Shared` link. Such a link ends only by its author's tombstone (`is_retractable`), or never (`ad4m://retracted`, `ad4m://monotonic`, `ad4m://flow/role_grant_revoked`). Example: "A peer's diff cannot remove a `Shared` link under `ad4m://acceptedBy`." [Link write path](perspectives/links/write-path.md)
 
-**Multi-user mode** (`enable_multi_user`, `Ad4mDb::get_multi_user_enabled`): The executor setting that lets anonymous callers sign up and log in as managed agents. Example: "In multi-user mode, a caller signs up with an email and gets a managed agent." [Managed agents](agents/executor/managed-agents.md)
+**Multi-user mode** (`enable_multi_user`, `Ad4mDb::get_multi_user_enabled`): The executor setting that lets callers join as tenants with a key from their own key log, each served by a managed agent. Example: "In multi-user mode, a caller joins with `host.join` and gets a managed agent." [Managed agents](agents/executor/managed-agents.md)
 
 **Neighbourhood** (`Neighbourhood`, `rust-executor/src/neighbourhoods.rs`): A perspective that agents share through a link language, published at a `neighbourhood://` URL. Example: "Bob joins the neighbourhood with its `neighbourhood://` URL." [Neighbourhoods](perspectives/neighbourhoods/README.md)
 
@@ -300,11 +300,11 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Universe** (`universes.json`, `seeds/<universe>.json`, `seeds/default-universe.txt`, `--universe`, `AD4M_UNIVERSE`, `Universe` in `ad4m-ldk`, `UniverseDescriptor`, `runtime.info.universe`, `bootstrap-languages/universe-build.ts`): One deployment's own set of bootstrap languages and public services (`development`, `staging`, `production`, `local`). A hashed bootstrap seed defines it. Each universe builds its languages with its own service URLs and name (the build banner and the DNA `network_seed`), so its language hashes are its own. It also has its own data folder, custody keys and stores. Universes share no language and see nothing of each other. Example: "The dev build runs in the development universe." [Universes](agents/executor/universes.md)
 
-**User account** (`users` table, `user_management.rs`): The login of a managed agent: email, DID and password hash. Example: "A user account holds the email and the password hash." [Managed agents](agents/executor/managed-agents.md)
+**User account** (`users` table, `user_management.rs`): The login record of a managed agent: its DID, and an email and password hash only for an account older than the key route. Example: "A tenant's user account has no email." [Managed agents](agents/executor/managed-agents.md)
 
 **User cell** (`UserCells`, `user_app_id`, app id `<app id>@<did>`): A managed agent's own copy of a language's Holochain app, installed from the main app's payload under the agent's own key for that language on its first call. It has the main cell's DNA hash, so it joins the same network, and it writes and signs as the managed agent. System languages have no user cells. Example: "The user's zome call goes to its user cell, not to the main agent's cell." [Holochain service](agents/executor/services/holochain.md)
 
-**User token** (`generate_user_jwt`): A JWT that the executor issues at a password or email-code login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.login` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
+**User token** (`generate_user_jwt`): A JWT that the executor issues at a key login, with the DID of a managed agent as its `sub`. Its grant holds the default user capabilities. Example: "`user.loginWithKey` returns the user token." [Managed agents](agents/executor/managed-agents.md) — not: user JWT, login JWT
 
 **Vault** (`Vault`): The place where a holder keeps its master keys, its retry list of master-key sends, the highest private record marks that it accepted from a read or a write, the seq and event hash of the highest log head at which it used a master key and a master-signed event that no log showed yet, with whether its publish was refused. For each person identity it keeps at most one kept key and one staged key, a vault id and custody notes. Example: "The device stores the master key in its vault." [Master key](agents/identity/person-identity/master-key/README.md)
 

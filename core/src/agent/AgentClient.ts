@@ -6,7 +6,6 @@ import {
   AuthInfoInput,
   EntanglementProof,
   EntanglementProofInput,
-  UserCreationResult,
 } from "./Agent";
 import { HostingUserInfo, PaymentRequestResult, ComputeLogEntry } from "../runtime/RuntimeTypes";
 import { AgentStatus } from "./AgentStatus";
@@ -15,7 +14,6 @@ import type { Live } from "../mirror/Mirror";
 import type { Entry } from "../mirror/Entry";
 import { AGENT_KIND } from "./AgentKind";
 import { LinkMutations, LinkExpression, LinkInput, linkEqual } from "../links/Links";
-import { VerificationRequestResult } from "../runtime/RuntimeTypes";
 import type { KeyedCache, StoredEntry } from "../cache/KeyedCache";
 import type { PersistentCache } from "../cache/PersistentCache";
 import type { Agent as AgentData } from "../generated/api/Agent";
@@ -359,22 +357,6 @@ export class AgentClient {
   }
 
   // Multi-user methods
-  async createUser(email: string, password: string): Promise<UserCreationResult> {
-    return this.#apiClient.call('user.create', { email, password });
-  }
-
-  async loginUser(email: string, password: string): Promise<string> {
-    return this.#apiClient.call('user.login', { email, password });
-  }
-
-  async requestLoginVerification(email: string, appInfo?: AuthInfoInput): Promise<VerificationRequestResult> {
-    return this.#apiClient.call('user.requestVerification', { email, appInfo });
-  }
-
-  async verifyEmailCode(email: string, code: string, verificationType: string): Promise<string> {
-    return this.#apiClient.call('user.verifyEmail', { email, code, verificationType });
-  }
-
   /**
    * Revokes this client's token: a user's login, an app's, or a key session's. The executor
    * then closes the client's sockets. A key session's device key stays valid.

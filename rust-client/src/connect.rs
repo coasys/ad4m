@@ -1,7 +1,7 @@
 //! The connect flow for Rust apps (the native counterpart of `@coasys/connect`): find the
 //! executor, authenticate — the capability handshake on a single-user
-//! executor, email sign-in on a multi-user one — and keep the token for the
-//! next run.
+//! executor; a multi-user one signs a person in with a key, which this flow
+//! cannot present — and keep the token for the next run.
 //!
 //! ```no_run
 //! # async fn demo() -> anyhow::Result<()> {
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
-use crate::types::{CapabilityInput, ResourceInput, UserCreationResult, VerificationRequestResult};
+use crate::types::{CapabilityInput, ResourceInput};
 use crate::ws_rpc::{RpcCallError, WsRpcClient};
 use crate::Ad4mClient;
 
@@ -112,16 +112,14 @@ pub struct ConnectOptions {
     pub url: Option<String>,
     /// An explicit port → `http://127.0.0.1:{port}`.
     pub port: Option<u16>,
-    /// A multi-user sign-in email; `None` asks through `ConnectPrompts::email`.
-    pub email: Option<String>,
     /// The directory holding [`SESSIONS_FILE`]; `None` = `{config}/ad4m-connect`.
     pub token_dir: Option<PathBuf>,
     /// The one port file to read; `None` = the port file of each universe's data folder
     /// ([`default_executor_port_files`]). Tests point it elsewhere.
     pub executor_port_file: Option<PathBuf>,
     /// Allow a plaintext (`http://`/`ws://`) executor that is not on
-    /// loopback. Off by default: the flow sends tokens (in the socket URL),
-    /// passwords and codes over it. Set with
+    /// loopback. Off by default: the flow sends tokens (in the socket URL)
+    /// and codes over it. Set with
     /// [`allow_insecure_remote`](Self::allow_insecure_remote).
     pub insecure_remote: bool,
     /// Whether this app's remembered URL may propose the executor (TS
@@ -137,7 +135,6 @@ impl ConnectOptions {
             app,
             url: None,
             port: None,
-            email: None,
             token_dir: None,
             executor_port_file: None,
             use_stored_url: true,
@@ -146,7 +143,7 @@ impl ConnectOptions {
     }
 
     /// Opt in to a plaintext executor off loopback (a trusted LAN, a TLS
-    /// proxy that terminates elsewhere): tokens, passwords and codes then
+    /// proxy that terminates elsewhere): tokens and codes then
     /// travel unencrypted.
     pub fn allow_insecure_remote(mut self, allow: bool) -> Self {
         self.insecure_remote = allow;
@@ -157,8 +154,7 @@ impl ConnectOptions {
 // ── The UI seam ──
 
 /// What a frontend must show while `connect` runs (TS's views):
-/// the pending capability request, the emailed-code and password prompts, and
-/// a "waiting" status line. An `Err` answer cancels the connect.
+/// the pending capability request and a "waiting" status line. An `Err` answer cancels the connect.
 pub trait ConnectPrompts {
     /// A capability request is pending approval (`request_id`): show it and
     /// return the 6-digit code the user typed.
@@ -169,37 +165,6 @@ pub trait ConnectPrompts {
     ) -> impl Future<Output = Result<String>> + Send + 'a {
         let _ = (request_id, app);
         async { Err(anyhow!("this frontend cannot ask for a capability code")) }
-    }
-
-    /// Ask the user's email for a multi-user sign-in (never called when
-    /// `ConnectOptions::email` is set).
-    fn email<'a>(&'a mut self) -> impl Future<Output = Result<String>> + Send + 'a {
-        async { Err(anyhow!("this frontend cannot ask for an email")) }
-    }
-
-    /// `email` was sent a sign-in code: return what the user typed.
-    ///
-    /// The answer `resend` (any letter case) is not sent to the executor.
-    /// The flow emails a new code and asks again. A sign-in code is six
-    /// digits, so this word is not a code.
-    fn email_code<'a>(
-        &'a mut self,
-        email: &'a str,
-    ) -> impl Future<Output = Result<String>> + Send + 'a {
-        let _ = email;
-        async { Err(anyhow!("this frontend cannot ask for an email code")) }
-    }
-
-    /// `email` needs a password: the new account's (`new_account = true`, the
-    /// executor emails a sign-up code too) or an existing user's login
-    /// password.
-    fn password<'a>(
-        &'a mut self,
-        email: &'a str,
-        new_account: bool,
-    ) -> impl Future<Output = Result<String>> + Send + 'a {
-        let _ = (email, new_account);
-        async { Err(anyhow!("this frontend cannot ask for a password")) }
     }
 
     /// A status line the frontend may display ("waiting for approval"…).
@@ -213,25 +178,12 @@ pub enum ConnectStatus {
     Connecting,
     /// A capability request waits for approval in the user's AD4M UI.
     WaitingForApproval { request_id: String },
-    /// `email` was sent a sign-in code.
-    WaitingForEmailCode { email: String },
-    /// The last code was refused. The prompt shows again. The user may type
-    /// another code. In the email flow they may also answer `resend`; a
-    /// capability flow submits that word as another code. A code that expired
-    /// by time is reported the same way: the executor deletes the challenge,
-    /// so another guess cannot succeed until the user asks for a new code.
+    /// The last code was refused. The prompt shows again; the user may type
+    /// another code.
     CodeRejected,
     /// The pending request died (expired, or five wrong codes); a fresh one
     /// is requested next.
     RequestExpired,
-    /// A new email code is being requested. The executor says this after
-    /// five wrong codes. The user can also ask for it by answering `resend`
-    /// after [`CodeRejected`](Self::CodeRejected), which covers a code that
-    /// expired by time.
-    EmailCodeExpired,
-    /// `resend` was refused because the previous code is still inside the
-    /// executor's cooldown. That code still works; the prompt shows again.
-    ResendCoolingDown { message: String },
 }
 
 /// The session's auth state (TS `AuthStates`).
@@ -254,7 +206,7 @@ pub enum AuthState {
 pub enum ConnectError {
     /// No candidate URL answered `GET /health` as an AD4M executor.
     ExecutorNotFound { tried: Vec<String> },
-    /// `user.requestVerification` or `user.create` answered `success: false`.
+    /// The executor refused the sign-in, with this `message`.
     Refused { message: String },
     /// The executor is plaintext (`http://`/`ws://`) and not on loopback;
     /// see `ConnectOptions::allow_insecure_remote`.
@@ -1586,8 +1538,8 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
     }
 
     /// Run the flow: resolve the URL, try the stored token, and when nothing
-    /// stored works go through the capability handshake (single-user) or the
-    /// email sign-in (multi-user). Returns the end state — `Locked` is not an
+    /// stored works go through the capability handshake (single-user; a
+    /// multi-user executor is an error: it takes a key). Returns the end state — `Locked` is not an
     /// error: the wallet must be unlocked, then run again.
     ///
     /// `Ok` means the flow completed, not that it authenticated: check the
@@ -1606,10 +1558,7 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
 
         // A stored token answers `agent.status` in one call on a good session;
         // it is looked up under a seed hash: a token minted on another universe
-        // is never presented. `--email` still runs email sign-in. The stored
-        // token stays until that sign-in stores its own, and stays if the
-        // sign-in fails.
-        let email_chosen = self.opts.email.is_some();
+        // is never presented.
 
         // No credential goes out before the universe is known: the anonymous
         // socket below reads this executor's seed first, and only a token
@@ -1618,25 +1567,17 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
         // token store) and the mode, and serves the auth calls. On an
         // executor without an admin credential a loopback caller is the
         // operator, so `agent.status` answers and there is nothing to mint.
-        // An explicit email is an account. That session is not it, and a
-        // single-user executor has no email sign-in to switch to.
         let anon = self.io.rpc(&url, "").await?;
         // This attempt reads its own seed from the executor that answers the
-        // URL now (never a previous connection's); the auth read is only
-        // asked without `--email`, in parallel with it.
-        let (seed, anon_auth) = if email_chosen {
-            (self.universe_seed(&anon).await, None)
-        } else {
-            let (seed, auth) = tokio::join!(self.universe_seed(&anon), self.read_auth(&anon));
-            (seed, Some(auth))
-        };
+        // URL now (never a previous connection's), in parallel with the auth read.
+        let (seed, anon_auth) = tokio::join!(self.universe_seed(&anon), self.read_auth(&anon));
         self.universe_seed = seed.clone();
         self.credential_unsaved = false;
 
         if let Some(seed) = seed.as_deref() {
             if let Some(token) = self.store.token(&url, seed, &self.opts.app.name)? {
                 match self.open_and_read(&url, &token).await {
-                    Ok((Reading::Authenticated, rpc)) if !email_chosen => {
+                    Ok((Reading::Authenticated, rpc)) => {
                         anon.close().await;
                         // The URL is remembered with the seed of the socket adopted, not the anonymous one's.
                         if let Some(adopted) = self.universe_seed(&rpc).await {
@@ -1646,13 +1587,10 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
                         let generation = self.adopt(rpc, &token).await;
                         return Ok(self.publish(generation, AuthState::Authenticated));
                     }
-                    Ok((Reading::Locked, rpc)) if !email_chosen => {
+                    Ok((Reading::Locked, rpc)) => {
                         anon.close().await;
                         let generation = self.adopt(rpc, &token).await;
                         return Ok(self.publish(generation, AuthState::Locked));
-                    }
-                    Ok((Reading::Authenticated | Reading::Locked, rpc)) => {
-                        rpc.close().await;
                     }
                     Ok((Reading::Unauthenticated { refused }, rpc)) => {
                         rpc.close().await;
@@ -1670,19 +1608,17 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             }
         }
 
-        if let Some(anon_auth) = anon_auth {
-            match anon_auth {
-                Reading::Authenticated => {
-                    let _ = self.remember_url(&url);
-                    let generation = self.adopt(anon, "").await;
-                    return Ok(self.publish(generation, AuthState::Authenticated));
-                }
-                Reading::Locked => {
-                    let generation = self.adopt(anon, "").await;
-                    return Ok(self.publish(generation, AuthState::Locked));
-                }
-                Reading::Unauthenticated { .. } => {}
+        match anon_auth {
+            Reading::Authenticated => {
+                let _ = self.remember_url(&url);
+                let generation = self.adopt(anon, "").await;
+                return Ok(self.publish(generation, AuthState::Authenticated));
             }
+            Reading::Locked => {
+                let generation = self.adopt(anon, "").await;
+                return Ok(self.publish(generation, AuthState::Locked));
+            }
+            Reading::Unauthenticated { .. } => {}
         }
 
         // TS `isMultiUser`: a failure means single-user.
@@ -1692,18 +1628,23 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if email_chosen && !multi_user {
+        // A multi-user executor signs a person in with a key from their key log
+        // (`user.loginWithKey`, `host.join`): this flow holds none, so it has no
+        // sign-in to offer. An operator's admin credential or a stored token got
+        // past it above.
+        if multi_user {
             anon.close().await;
-            return Err(anyhow!(
-                "{url} has no email sign-in, so the requested account was not used"
-            ));
+            return Err(ConnectError::Refused {
+                message: format!(
+                    "{url} is a multi-user host: it signs people in with a key from their \
+                     key log, which this client does not hold. Sign in from an app that \
+                     holds the key, or use the host's admin credential"
+                ),
+            }
+            .into());
         }
 
-        let jwt = if multi_user {
-            self.email_login(&anon, prompts).await
-        } else {
-            self.capability_handshake(&anon, prompts).await
-        };
+        let jwt = self.capability_handshake(&anon, prompts).await;
         // The anonymous socket is always closed — a dropped WsRpcClient keeps
         // its reader (and reconnect task) alive.
         anon.close().await;
@@ -2020,161 +1961,6 @@ impl<E: ExecutorIo> Ad4mConnect<E> {
             }
         }
     }
-
-    /// New accounts (`user.create` then `user.login`) and existing users when
-    /// no SMTP is configured both sign in by password.
-    async fn finish_with_password(
-        &self,
-        rpc: &E::Rpc,
-        prompts: &mut impl ConnectPrompts,
-        email: &str,
-        res: &VerificationRequestResult,
-    ) -> Result<String> {
-        let password = prompts.password(email, !res.is_existing_user).await?;
-        if !res.is_existing_user {
-            let result = rpc
-                .call(
-                    "user.create",
-                    json!({ "email": email, "password": password }),
-                )
-                .await?;
-            let created: UserCreationResult = serde_json::from_value(result)
-                .map_err(|e| anyhow!("bad user.create reply: {e}"))?;
-            if !created.success {
-                return Err(ConnectError::Refused {
-                    message: created
-                        .error
-                        .unwrap_or_else(|| "account creation failed".to_string()),
-                }
-                .into());
-            }
-        }
-        let result = rpc
-            .call(
-                "user.login",
-                json!({
-                    "email": email,
-                    "password": password,
-                    "appName": self.opts.app.name,
-                }),
-            )
-            .await?;
-        Ok(result
-            .as_str()
-            .ok_or_else(|| anyhow!("user.login did not answer a string"))?
-            .to_string())
-    }
-
-    /// `user.requestVerification` → email code (`user.verifyEmail`) or the
-    /// password path (`user.create` + `user.login`) — TS `submitEmail`,
-    /// `verifyEmailCode`, `loginWithPassword`, `createAccount`.
-    async fn email_login(&self, rpc: &E::Rpc, prompts: &mut impl ConnectPrompts) -> Result<String> {
-        let app = &self.opts.app;
-        let email = match &self.opts.email {
-            Some(email) => email.clone(),
-            None => prompts.email().await?,
-        };
-        let res = self.request_verification(rpc, &email).await?;
-
-        if res.requires_password {
-            return self.finish_with_password(rpc, prompts, &email, &res).await;
-        }
-
-        prompts.status(ConnectStatus::WaitingForEmailCode {
-            email: email.clone(),
-        });
-        loop {
-            let code = prompts.email_code(&email).await?;
-            // `resend` is not a code. An expired challenge is reported as a
-            // wrong code and then deleted, so the user must be able to ask
-            // for a new email instead of typing guesses that cannot succeed.
-            if code.eq_ignore_ascii_case("resend") {
-                match self.request_verification(rpc, &email).await {
-                    Ok(refreshed) => {
-                        prompts.status(ConnectStatus::EmailCodeExpired);
-                        if refreshed.requires_password {
-                            return self
-                                .finish_with_password(rpc, prompts, &email, &refreshed)
-                                .await;
-                        }
-                        prompts.status(ConnectStatus::WaitingForEmailCode {
-                            email: email.clone(),
-                        });
-                    }
-                    // The executor refuses a resend inside the cooldown and
-                    // leaves the original challenge in place. The code the
-                    // user already has still works.
-                    Err(e) if resend_is_cooling_down(&e) => {
-                        prompts.status(ConnectStatus::ResendCoolingDown {
-                            message: e.to_string(),
-                        });
-                    }
-                    Err(e) => return Err(e),
-                }
-                continue;
-            }
-            match rpc
-                .call(
-                    "user.verifyEmail",
-                    json!({
-                        "email": email,
-                        "code": code,
-                        "verificationType": "login",
-                        "appName": app.name,
-                    }),
-                )
-                .await
-            {
-                Ok(v) => {
-                    return Ok(v
-                        .as_str()
-                        .ok_or_else(|| anyhow!("user.verifyEmail did not answer a string"))?
-                        .to_string())
-                }
-                // A wrong code, or one past its expiry (the executor says
-                // the same and deletes the challenge). Ask again. The user
-                // can answer `resend`.
-                Err(e) if says_rpc(&e, EMAIL_CODE_INVALID) => {
-                    prompts.status(ConnectStatus::CodeRejected)
-                }
-                // Invalidated after five wrong codes: request a new one.
-                Err(e) if says_rpc(&e, EMAIL_CODE_GONE) => {
-                    prompts.status(ConnectStatus::EmailCodeExpired);
-                    self.request_verification(rpc, &email).await?;
-                    prompts.status(ConnectStatus::WaitingForEmailCode {
-                        email: email.clone(),
-                    });
-                }
-                // A dead socket, a policy refusal, anything else: another
-                // code will not help.
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// `user.requestVerification`: sends the email code (or says a password
-    /// is needed); `success: false` is `ConnectError::Refused`.
-    async fn request_verification(
-        &self,
-        rpc: &E::Rpc,
-        email: &str,
-    ) -> Result<VerificationRequestResult> {
-        let result = rpc
-            .call(
-                "user.requestVerification",
-                json!({ "email": email, "appInfo": { "appName": self.opts.app.name } }),
-            )
-            .await?;
-        let res: VerificationRequestResult = serde_json::from_value(result)
-            .map_err(|e| anyhow!("bad user.requestVerification reply: {e}"))?;
-        if !res.success {
-            return Err(ConnectError::Refused {
-                message: res.message,
-            }
-            .into());
-        }
-        Ok(res)
-    }
 }
 
 // ── Error classification (TS `saysLocked` / `refusesToken`) ──
@@ -2205,21 +1991,9 @@ fn refuses_token(err: &anyhow::Error) -> bool {
 
 /// `agent.generateJwt` on a wrong code or a request not approved yet.
 const CODE_NOT_PERMITTED: &str = "Can't find permitted request";
-/// `user.verifyEmail` on a wrong code (and on one past its expiry: the
-/// executor deletes it and answers the same).
-const EMAIL_CODE_INVALID: &str = "Invalid verification code";
-/// `user.verifyEmail` once five wrong codes invalidated the challenge.
-const EMAIL_CODE_GONE: &str = "Please request a new code";
 
 /// Whether `err` is an executor RPC error (not a transport failure) whose
 /// message holds `text`.
-/// The executor's rate-limit reply (`Please wait N seconds before
-/// requesting another verification code`). The original challenge is
-/// still in the store.
-fn resend_is_cooling_down(err: &anyhow::Error) -> bool {
-    error_text(err).contains("Please wait")
-}
-
 fn says_rpc(err: &anyhow::Error, text: &str) -> bool {
     err.downcast_ref::<RpcCallError>()
         .is_some_and(|e| e.message.contains(text))
@@ -2401,9 +2175,6 @@ mod tests {
     #[derive(Default)]
     struct ScriptedPrompts {
         cap_codes: VecDeque<String>,
-        emails: VecDeque<String>,
-        email_codes: VecDeque<String>,
-        passwords: VecDeque<String>,
         asked: Vec<String>,
         statuses: Vec<ConnectStatus>,
     }
@@ -2418,28 +2189,6 @@ mod tests {
             let next = self.cap_codes.pop_front();
             async move { next.ok_or_else(|| anyhow!("no scripted capability code")) }
         }
-        fn email<'a>(&'a mut self) -> impl Future<Output = Result<String>> + Send + 'a {
-            self.asked.push("email".to_string());
-            let next = self.emails.pop_front();
-            async move { next.ok_or_else(|| anyhow!("no scripted email")) }
-        }
-        fn email_code<'a>(
-            &'a mut self,
-            email: &'a str,
-        ) -> impl Future<Output = Result<String>> + Send + 'a {
-            self.asked.push(format!("email_code:{email}"));
-            let next = self.email_codes.pop_front();
-            async move { next.ok_or_else(|| anyhow!("no scripted email code")) }
-        }
-        fn password<'a>(
-            &'a mut self,
-            email: &'a str,
-            new_account: bool,
-        ) -> impl Future<Output = Result<String>> + Send + 'a {
-            self.asked.push(format!("password:{email}:{new_account}"));
-            let next = self.passwords.pop_front();
-            async move { next.ok_or_else(|| anyhow!("no scripted password")) }
-        }
         fn status(&mut self, status: ConnectStatus) {
             self.statuses.push(status);
         }
@@ -2453,15 +2202,6 @@ mod tests {
             _request_id: &'a str,
             _app: &'a AppInfo,
         ) -> Result<String> {
-            panic!("no prompt expected")
-        }
-        async fn email(&mut self) -> Result<String> {
-            panic!("no prompt expected")
-        }
-        async fn email_code<'a>(&'a mut self, _email: &'a str) -> Result<String> {
-            panic!("no prompt expected")
-        }
-        async fn password<'a>(&'a mut self, _email: &'a str, _new_account: bool) -> Result<String> {
             panic!("no prompt expected")
         }
     }
@@ -3234,82 +2974,6 @@ mod tests {
         assert_eq!(s.io.opened(), vec![(URL.to_string(), "".to_string())]);
     }
 
-    /// `--email` names an account. A loopback executor that authenticates the
-    /// anonymous socket is the operator, not that account.
-    #[tokio::test]
-    async fn an_explicit_email_is_not_an_anonymous_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let verified = Arc::new(AtomicBool::new(false));
-        let verified2 = verified.clone();
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            ("", "agent.status") => Ok(authed_status()),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => Ok(json!({
-                "success": true,
-                "message": "sent",
-                "requiresPassword": false,
-                "isExistingUser": true,
-            })),
-            (_, "user.verifyEmail") => {
-                assert_eq!(params["email"], "ada@example.com");
-                assert_eq!(params["code"], "123456");
-                verified2.store(true, Ordering::SeqCst);
-                Ok(Value::String("jwt-ada".to_string()))
-            }
-            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
-        });
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            email_codes: ["123456".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert!(
-            verified.load(Ordering::SeqCst),
-            "the email was never verified"
-        );
-        assert_eq!(
-            TokenStore::new(dir.path())
-                .token(URL, SEED, "test-app")
-                .unwrap()
-                .as_deref(),
-            Some("jwt-ada")
-        );
-    }
-
-    /// A single-user executor has no email sign-in. The anonymous operator
-    /// session must not be reported as the requested account.
-    #[tokio::test]
-    async fn an_explicit_email_on_a_single_user_executor_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let io = FakeIo::new(|token, method, _| match (token, method) {
-            ("", "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(false)),
-            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
-        });
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts::default();
-        let err = s.connect(&mut prompts).await.unwrap_err();
-        assert!(err.to_string().contains("email"), "{err}");
-        assert!(prompts.asked.is_empty(), "asked {:?}", prompts.asked);
-        assert_eq!(
-            TokenStore::new(dir.path())
-                .token(URL, SEED, "test-app")
-                .unwrap(),
-            None
-        );
-    }
-
     #[tokio::test]
     async fn a_locked_executor_reports_locked() {
         let dir = tempfile::tempdir().unwrap();
@@ -3322,6 +2986,41 @@ mod tests {
         });
         let mut s = session(dir.path(), io, opts());
         assert_eq!(s.connect(&mut NoPrompts).await.unwrap(), AuthState::Locked);
+    }
+
+    /// A multi-user host signs people in with a key from their key log. This
+    /// client holds none, so it refuses without prompting or calling any sign-up
+    /// or login method.
+    #[tokio::test]
+    async fn a_multi_user_host_is_refused_with_a_pointer_to_key_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = FakeIo::new(|token, method, _| match (token, method) {
+            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
+            (_, "agent.isLocked") => Ok(Value::Bool(false)),
+            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
+            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
+        });
+        let mut s = session(dir.path(), io, opts());
+        let err = s.connect(&mut NoPrompts).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ConnectError>(),
+                Some(ConnectError::Refused { message }) if message.contains("key")
+            ),
+            "{err}"
+        );
+        assert!(
+            s.io.rpcs
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| !r.0.calls.lock().unwrap().iter().any(|(m, _)| m
+                    .starts_with("user.create")
+                    || m.starts_with("user.login")
+                    || m.starts_with("user.requestVerification")
+                    || m.starts_with("user.verifyEmail"))),
+            "a removed sign-up method was called"
+        );
     }
 
     #[tokio::test]
@@ -3441,200 +3140,6 @@ mod tests {
                 "{err}"
             );
         }
-    }
-
-    /// An email challenge the executor invalidated (five wrong codes: "…
-    /// Please request a new code.") is not a wrong code: the flow requests
-    /// a new one and asks for that code.
-    #[tokio::test]
-    async fn an_invalidated_email_challenge_is_requested_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let requests = Arc::new(Mutex::new(0));
-        let requests2 = requests.clone();
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => {
-                *requests2.lock().unwrap() += 1;
-                Ok(json!({
-                    "success": true, "message": "sent",
-                    "requiresPassword": false, "isExistingUser": true,
-                }))
-            }
-            (_, "user.verifyEmail") => {
-                if *requests2.lock().unwrap() == 1 {
-                    Err(rpc_err(500, "Verification code has been invalidated due to too many failed attempts. Please request a new code."))
-                } else {
-                    assert_eq!(params["code"], "222222");
-                    Ok(Value::String("jwt-mu".to_string()))
-                }
-            }
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            email_codes: ["111111".into(), "222222".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert_eq!(*requests.lock().unwrap(), 2, "no new code was requested");
-        assert!(!prompts.statuses.contains(&ConnectStatus::CodeRejected));
-        assert!(prompts.statuses.contains(&ConnectStatus::EmailCodeExpired));
-    }
-
-    #[tokio::test]
-    async fn multi_user_email_code_logs_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => {
-                assert_eq!(params["email"], "ada@example.com");
-                Ok(json!({
-                    "success": true,
-                    "message": "Verification code sent.",
-                    "requiresPassword": false,
-                    "isExistingUser": true,
-                }))
-            }
-            (_, "user.verifyEmail") => {
-                assert_eq!(params["code"], "654321");
-                assert_eq!(params["verificationType"], "login");
-                Ok(Value::String("jwt-mu".to_string()))
-            }
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            email_codes: ["654321".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert_eq!(
-            TokenStore::new(dir.path())
-                .token(URL, SEED, "test-app")
-                .unwrap()
-                .as_deref(),
-            Some("jwt-mu")
-        );
-        assert!(prompts
-            .statuses
-            .iter()
-            .any(|st| matches!(st, ConnectStatus::WaitingForEmailCode { email } if email == "ada@example.com")));
-    }
-
-    #[tokio::test]
-    async fn multi_user_existing_user_logs_in_by_password() {
-        let dir = tempfile::tempdir().unwrap();
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => Ok(json!({
-                "success": true,
-                "message": "Email not configured. Please log in with your password.",
-                "requiresPassword": true,
-                "isExistingUser": true,
-            })),
-            (_, "user.login") => {
-                assert_eq!(params["email"], "bob@example.com");
-                assert_eq!(params["password"], "hunter2");
-                Ok(Value::String("jwt-pw".to_string()))
-            }
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut s = session(dir.path(), io, opts());
-        let mut prompts = ScriptedPrompts {
-            emails: ["bob@example.com".into()].into(),
-            passwords: ["hunter2".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert_eq!(
-            prompts.asked,
-            vec![
-                "email".to_string(),
-                "password:bob@example.com:false".to_string()
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn multi_user_new_account_creates_then_logs_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let created = Arc::new(AtomicBool::new(false));
-        let created2 = created.clone();
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => Ok(json!({
-                "success": true,
-                "message": "No account found yet. Provide a password to create one.",
-                "requiresPassword": true,
-                "isExistingUser": false,
-            })),
-            (_, "user.create") => {
-                assert_eq!(params["email"], "new@example.com");
-                assert_eq!(params["password"], "newpass");
-                created2.store(true, Ordering::SeqCst);
-                Ok(json!({
-                    "did": "did:key:new-user", "success": true, "error": null,
-                }))
-            }
-            (_, "user.login") => {
-                assert_eq!(params["password"], "newpass");
-                // No such user until `user.create` ran.
-                if !created2.load(Ordering::SeqCst) {
-                    return Err(rpc_err(401, "Invalid credentials"));
-                }
-                Ok(Value::String("jwt-new".to_string()))
-            }
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut s = session(dir.path(), io, opts());
-        let mut prompts = ScriptedPrompts {
-            emails: ["new@example.com".into()].into(),
-            passwords: ["newpass".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert!(prompts
-            .asked
-            .contains(&"password:new@example.com:true".to_string()));
-        assert!(created.load(Ordering::SeqCst), "user.create never ran");
-        let methods: Vec<String> = s.io.rpcs.lock().unwrap()[0]
-            .0
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(m, _)| m.clone())
-            .filter(|m| m.starts_with("user.create") || m.starts_with("user.login"))
-            .collect();
-        assert_eq!(methods, ["user.create", "user.login"]);
     }
 
     #[tokio::test]
@@ -4513,174 +4018,6 @@ mod tests {
         );
     }
 
-    /// An expired email code is reported like a wrong one, and the challenge
-    /// is gone. The user can ask for a new code instead of typing forever.
-    #[tokio::test]
-    async fn an_expired_email_code_can_be_resent() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let requests = Arc::new(Mutex::new(0u32));
-        let requests2 = requests.clone();
-        let codes = Arc::new(Mutex::new(Vec::new()));
-        let codes2 = codes.clone();
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => {
-                *requests2.lock().unwrap() += 1;
-                Ok(json!({
-                    "success": true,
-                    "message": "sent",
-                    "requiresPassword": false,
-                    "isExistingUser": true,
-                }))
-            }
-            (_, "user.verifyEmail") => {
-                let code = params["code"].as_str().unwrap_or("").to_string();
-                codes2.lock().unwrap().push(code.clone());
-                if code == "222222" {
-                    Ok(Value::String("jwt-new".to_string()))
-                } else {
-                    Err(rpc_err(500, "Invalid verification code"))
-                }
-            }
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            email_codes: ["111111".into(), "resend".into(), "222222".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert_eq!(
-            *requests.lock().unwrap(),
-            2,
-            "typing resend must email a new code"
-        );
-        assert_eq!(
-            codes.lock().unwrap().clone(),
-            vec!["111111".to_string(), "222222".to_string()],
-            "resend must not be submitted as a code"
-        );
-        assert!(prompts.statuses.contains(&ConnectStatus::CodeRejected));
-    }
-
-    /// The executor refuses `resend` inside the cooldown and keeps the
-    /// original challenge. The code the user already has still verifies.
-    #[tokio::test]
-    async fn a_resend_during_cooldown_keeps_the_original_code() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let requests = Arc::new(Mutex::new(0u32));
-        let requests2 = requests.clone();
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => {
-                let n = {
-                    let mut guard = requests2.lock().unwrap();
-                    *guard += 1;
-                    *guard
-                };
-                if n == 1 {
-                    Ok(json!({
-                        "success": true,
-                        "message": "sent",
-                        "requiresPassword": false,
-                        "isExistingUser": true,
-                    }))
-                } else {
-                    Ok(json!({
-                        "success": false,
-                        "message": "Please wait 30 seconds before requesting another verification code",
-                        "requiresPassword": false,
-                        "isExistingUser": true,
-                    }))
-                }
-            }
-            (_, "user.verifyEmail") => {
-                assert_eq!(params["code"], "654321");
-                Ok(Value::String("jwt-cool".to_string()))
-            }
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            email_codes: ["resend".into(), "654321".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert_eq!(*requests.lock().unwrap(), 2);
-        assert!(prompts.statuses.iter().any(|st| {
-            matches!(st, ConnectStatus::ResendCoolingDown { message } if message.contains("Please wait"))
-        }));
-        assert!(
-            !prompts.statuses.contains(&ConnectStatus::EmailCodeExpired),
-            "a cooldown was reported as an invalid code: {:?}",
-            prompts.statuses
-        );
-    }
-
-    /// A resend that fails for a reason other than the cooldown still ends
-    /// the sign-in. Another code will not help.
-    #[tokio::test]
-    async fn a_resend_transport_error_ends_sign_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let requests = Arc::new(Mutex::new(0u32));
-        let requests2 = requests.clone();
-        let io = FakeIo::new(move |token, method, _| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => {
-                let n = {
-                    let mut guard = requests2.lock().unwrap();
-                    *guard += 1;
-                    *guard
-                };
-                if n == 1 {
-                    Ok(json!({
-                        "success": true,
-                        "message": "sent",
-                        "requiresPassword": false,
-                        "isExistingUser": true,
-                    }))
-                } else {
-                    Err(rpc_err(500, "database is down"))
-                }
-            }
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            email_codes: ["resend".into(), "654321".into()].into(),
-            ..Default::default()
-        };
-        let err = s.connect(&mut prompts).await.unwrap_err();
-        assert!(err.to_string().contains("database is down"), "{err}");
-        assert_eq!(
-            TokenStore::new(dir.path())
-                .token(URL, SEED, "test-app")
-                .unwrap(),
-            None
-        );
-    }
-
     /// #1610's prefix is `major.minor.patch` then `-` or the end. `0.13.0.1`
     /// is not that prefix, so it is not adopted and not removed.
     #[test]
@@ -5017,158 +4354,5 @@ mod tests {
         legacy_store.remove_token(url, None, "cli").unwrap();
         let raw = std::fs::read_to_string(legacy.path().join(SESSIONS_FILE)).unwrap();
         assert!(!raw.contains("legacy-pipe"), "{raw}");
-    }
-
-    /// `--email` selects that account. A stored token for someone else is kept
-    /// until the new sign-in succeeds, and kept if the new sign-in fails.
-    #[tokio::test]
-    async fn a_requested_email_is_not_skipped_for_a_stored_token() {
-        let dir = tempfile::tempdir().unwrap();
-        TokenStore::new(dir.path())
-            .set_token(URL, SEED, "test-app", "ada-jwt")
-            .unwrap();
-        let io = FakeIo::new(|token, method, params| match (token, method) {
-            ("ada-jwt", "agent.status") => Ok(authed_status()),
-            ("", "agent.status") => Err(rpc_err(403, "missing capability")),
-            ("bob-jwt", "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => {
-                assert_eq!(params["email"], "bob@example.com");
-                Ok(json!({
-                    "success": true,
-                    "message": "smtp is off",
-                    "requiresPassword": true,
-                    "isExistingUser": true,
-                }))
-            }
-            (_, "user.login") => {
-                assert_eq!(params["email"], "bob@example.com");
-                assert_eq!(params["password"], "bob-secret");
-                Ok(Value::String("bob-jwt".to_string()))
-            }
-            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
-        });
-        let mut o = opts();
-        o.email = Some("bob@example.com".to_string());
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            passwords: ["bob-secret".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert!(
-            prompts
-                .asked
-                .iter()
-                .any(|asked| asked == "password:bob@example.com:false"),
-            "email sign-in was skipped: {:?}",
-            prompts.asked
-        );
-        assert_eq!(
-            TokenStore::new(dir.path())
-                .token(URL, SEED, "test-app")
-                .unwrap()
-                .as_deref(),
-            Some("bob-jwt")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_email_login_keeps_the_stored_token() {
-        let dir = tempfile::tempdir().unwrap();
-        TokenStore::new(dir.path())
-            .set_token(URL, SEED, "test-app", "ada-jwt")
-            .unwrap();
-        let io = FakeIo::new(|token, method, _| match (token, method) {
-            ("ada-jwt", "agent.status") => Ok(authed_status()),
-            ("", "agent.status") => Err(rpc_err(403, "missing capability")),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => Ok(json!({
-                "success": false,
-                "message": "nope",
-                "requiresPassword": false,
-                "isExistingUser": true,
-            })),
-            (_, other) => Err(rpc_err(404, &format!("unexpected {other}"))),
-        });
-        let mut o = opts();
-        o.email = Some("bob@example.com".to_string());
-        let mut s = session(dir.path(), io, o);
-        assert!(
-            s.connect(&mut NoPrompts).await.is_err(),
-            "the stored token was accepted instead of the requested email"
-        );
-        assert_eq!(
-            TokenStore::new(dir.path())
-                .token(URL, SEED, "test-app")
-                .unwrap()
-                .as_deref(),
-            Some("ada-jwt")
-        );
-    }
-
-    /// A resend whose verification now requires a password must take that path.
-    #[tokio::test]
-    async fn resend_uses_the_password_when_the_executor_stops_emailing() {
-        let dir = tempfile::tempdir().unwrap();
-        let calls = Arc::new(Mutex::new(0u32));
-        let calls2 = calls.clone();
-        let io = FakeIo::new(move |token, method, params| match (token, method) {
-            (_, "agent.status") if token.is_empty() => Err(rpc_err(403, "missing capability")),
-            (_, "agent.status") => Ok(authed_status()),
-            (_, "agent.isLocked") => Ok(Value::Bool(false)),
-            (_, "user.multiUserEnabled") => Ok(Value::Bool(true)),
-            (_, "user.requestVerification") => {
-                let mut n = calls2.lock().unwrap();
-                *n += 1;
-                if *n == 1 {
-                    Ok(json!({
-                        "success": true,
-                        "message": "sent",
-                        "requiresPassword": false,
-                        "isExistingUser": true,
-                    }))
-                } else {
-                    Ok(json!({
-                        "success": true,
-                        "message": "smtp is off",
-                        "requiresPassword": true,
-                        "isExistingUser": true,
-                    }))
-                }
-            }
-            (_, "user.login") => {
-                assert_eq!(params["password"], "hunter2");
-                Ok(Value::String("jwt-pw".to_string()))
-            }
-            (_, "user.verifyEmail") => Err(rpc_err(500, "resend was submitted as a code")),
-            (_, other) => Err(rpc_err(404, &format!("unknown {other}"))),
-        });
-        let mut o = opts();
-        o.email = Some("ada@example.com".to_string());
-        let mut s = session(dir.path(), io, o);
-        let mut prompts = ScriptedPrompts {
-            email_codes: ["resend".into()].into(),
-            passwords: ["hunter2".into()].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            s.connect(&mut prompts).await.unwrap(),
-            AuthState::Authenticated
-        );
-        assert!(
-            prompts
-                .asked
-                .iter()
-                .any(|asked| asked == "password:ada@example.com:false"),
-            "resend did not take the password path: {:?}",
-            prompts.asked
-        );
-        assert_eq!(*calls.lock().unwrap(), 2);
     }
 }

@@ -72,16 +72,15 @@ Options:
 | `capabilities` | What the app asks for. |
 | `appInfo` | Name, description and icon the signer shows the person. Default: the page's title. |
 | `authDomain` | The coasys.id site: a host (`coasys.id`) or an origin. Builds the popup signer (`PopupSigner`). |
-| `signer` | A `ConnectSigner` instead of the popup: `connect`, `renew` and optionally `begin`, `redirectUrl` and `signOut`. Without `authDomain` or `signer`, `connect()` refuses; `connectAsGuest` needs neither. |
+| `signer` | A `ConnectSigner` instead of the popup: `connect`, `renew` and optionally `begin`, `redirectUrl` and `signOut`. Without `authDomain` or `signer`, `connect()` refuses. |
 
 The library never sees the master key. `signer.connect` receives the PKCE `codeChallenge`, never the
 verifier, so the one-time code the signer returns is useless to it. The signer builds its
 statements with [`@coasys/identity-wasm`](../identity-wasm).
 
 `core.disconnect()` ends the session: it logs the token out at the executor, calls `signer.signOut`
-and aborts a sign-in still pending (`request.signal`), a guest's too. A `connect()` after it
-starts a new sign-in. `core.connectAsGuest(hostUrl)` connects to a hosted multi-user node as a
-guest, with no signer.
+and aborts a sign-in still pending (`request.signal`). A `connect()` after it
+starts a new sign-in.
 
 The types `ConnectSigner`, `SignInRequest`, `ConnectGrant`, `RenewRequest`, `RenewProof`,
 `ConnectApp` and the message types (`ConnectRequest`, `ConnectAnswer`, `ConnectDenied`, `ConnectReady`,

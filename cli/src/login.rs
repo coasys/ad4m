@@ -1,7 +1,8 @@
 //! `ad4m login <url>`: the rust-client connect flow (`ad4m_client::connect`).
 //!
 //! A local executor takes the admin credential, or a capability request when
-//! none is given. A multi-user executor takes an email login. The token is
+//! none is given. A multi-user executor signs people in with a key from their key log, which
+//! the CLI does not hold: its login is refused there. The token is
 //! stored per executor URL under the package version (`#1610`), not in the
 //! single `~/.ad4m-cli/cap_token` file.
 
@@ -139,22 +140,15 @@ pub fn is_loopback(url: &str) -> bool {
 ///
 /// `admin_credential` is checked and stored. It does not start the capability
 /// handshake. Without it, [`Ad4mConnect`] runs the capability handshake on a
-/// single-user executor and the email login on a multi-user one.
+/// single-user executor and refuses a multi-user one.
 pub async fn login(
     url: &str,
-    email: Option<String>,
     admin_credential: Option<&str>,
     allow_insecure_remote: bool,
 ) -> Result<()> {
     let url = normalize_base_url(url);
     if url.is_empty() {
         bail!("login needs an executor URL");
-    }
-    // Both name an account. The admin path returns before `email` is read,
-    // so accepting both would store the admin credential and print success
-    // for an account that was never used.
-    if email.is_some() && admin_credential.is_some() {
-        bail!("--email and --admin-credential cannot be used together");
     }
     // Same function `get_ad4m_client` calls. Before either path opens a socket.
     credential_transport(&url, allow_insecure_remote)?;
@@ -168,7 +162,6 @@ pub async fn login(
     let mut opts = ConnectOptions::new(AppInfo::new(APP_NAME, APP_DESC, APP_URL))
         .allow_insecure_remote(allow_insecure_remote);
     opts.url = Some(url.clone());
-    opts.email = email;
     opts.token_dir = Some(token_dir());
     // The URL was given on the command line. Do not replace it with a
     // remembered one.
@@ -268,17 +261,12 @@ fn ask(prompt: &str, secret: bool) -> Result<String> {
         std::io::stdin().read_line(&mut line)?;
         line
     };
-    accept_answer(prompt, &answer)
+    accept_answer(&answer)
 }
 
-/// What `ask` returns. A password keeps its characters and only drops the
-/// trailing newline. Every other prompt is trimmed. An empty answer cancels.
-fn accept_answer(prompt: &str, raw: &str) -> Result<String> {
-    let answer = if prompt == "password> " {
-        raw.trim_end_matches(['\r', '\n'])
-    } else {
-        raw.trim()
-    };
+/// What `ask` returns: the answer, trimmed. An empty answer cancels.
+fn accept_answer(raw: &str) -> Result<String> {
+    let answer = raw.trim();
     if answer.is_empty() {
         Err(anyhow!("cancelled"))
     } else {
@@ -305,57 +293,14 @@ impl ConnectPrompts for TermPrompts {
         }
     }
 
-    async fn email(&mut self) -> Result<String> {
-        ask("email> ", false)
-    }
-
-    fn email_code<'a>(
-        &'a mut self,
-        email: &'a str,
-    ) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
-        let email = email.to_string();
-        async move {
-            say(&format!("A sign-in code was emailed to {email}."));
-            say("Type the code. Type resend to email a new code.");
-            ask("code> ", true)
-        }
-    }
-
-    fn password<'a>(
-        &'a mut self,
-        email: &'a str,
-        new_account: bool,
-    ) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
-        let email = email.to_string();
-        async move {
-            if new_account {
-                say(&format!(
-                    "No account for {email} yet. Type a password to create one."
-                ));
-            } else {
-                say(&format!(
-                    "This executor has no email configured. Log in to {email} with a password."
-                ));
-            }
-            ask("password> ", true)
-        }
-    }
-
     fn status(&mut self, status: ConnectStatus) {
         match status {
             ConnectStatus::Connecting => say("Looking for an executor..."),
             ConnectStatus::WaitingForApproval { request_id } => {
                 say(&format!("Request {request_id} waits for approval..."));
             }
-            ConnectStatus::WaitingForEmailCode { email } => {
-                say(&format!("Waiting for the code emailed to {email}..."));
-            }
             ConnectStatus::CodeRejected => say("That code did not take. Type another code."),
             ConnectStatus::RequestExpired => say("The request expired. Asking again..."),
-            ConnectStatus::EmailCodeExpired => {
-                say("That code is no longer valid. Sending a new one...");
-            }
-            ConnectStatus::ResendCoolingDown { message } => say(&message),
         }
     }
 }
@@ -486,7 +431,6 @@ mod tests {
             Duration::from_secs(3),
             login(
                 "http://203.0.113.55:9",
-                None,
                 Some("admin-secret-should-not-travel"),
                 false,
             ),
@@ -513,37 +457,10 @@ mod tests {
     }
 
     #[test]
-    fn a_password_keeps_its_spaces_and_other_prompts_trim() {
-        assert_eq!(accept_answer("password> ", " pass \n").unwrap(), " pass ");
-        assert_eq!(accept_answer("password> ", " pass \r\n").unwrap(), " pass ");
-        assert_eq!(accept_answer("password> ", "  \n").unwrap(), "  ");
-        assert!(accept_answer("password> ", "\n").is_err());
-        assert_eq!(accept_answer("code> ", " 123456 \n").unwrap(), "123456");
-        assert_eq!(
-            accept_answer("email> ", " ada@example.com \n").unwrap(),
-            "ada@example.com"
-        );
-        assert!(accept_answer("code> ", "   \n").is_err());
-    }
-
-    /// `--email` and `--admin-credential` name different accounts. The admin
-    /// path used to return before the email was read and still print success.
-    #[tokio::test]
-    async fn email_and_admin_credential_are_mutually_exclusive() {
-        let err = login(
-            "http://127.0.0.1:9",
-            Some("ada@example.com".to_string()),
-            Some("admin-secret"),
-            false,
-        )
-        .await
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("--email") && msg.contains("--admin-credential"),
-            "{msg}"
-        );
-        assert!(!msg.contains("admin-secret"), "{msg}");
+    fn an_answer_is_trimmed_and_an_empty_one_cancels() {
+        assert_eq!(accept_answer(" 123456 \n").unwrap(), "123456");
+        assert!(accept_answer("   \n").is_err());
+        assert!(accept_answer("\n").is_err());
     }
 
     /// A listener that accepts TCP and never completes the WebSocket upgrade
@@ -567,7 +484,7 @@ mod tests {
         std::env::set_var("AD4M_TOKEN_DIR", dir.path());
         let url = format!("http://127.0.0.1:{port}");
         let started = std::time::Instant::now();
-        let result = login(&url, None, Some("admin-secret"), false).await;
+        let result = login(&url, Some("admin-secret"), false).await;
         let elapsed = started.elapsed();
         match previous {
             Some(value) => std::env::set_var("AD4M_TOKEN_DIR", value),

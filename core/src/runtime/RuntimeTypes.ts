@@ -106,13 +106,6 @@ export class UserStatistics {
     hotWalletAddress?: string;
 }
 
-export class VerificationRequestResult {
-    success: boolean;
-    message: string;
-    requiresPassword: boolean;
-    isExistingUser: boolean;
-}
-
 export class HostingUserInfo {
     /** The hosted account's DID: the key of its credits, wallet and free access. */
     did: string;

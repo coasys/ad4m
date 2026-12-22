@@ -19,7 +19,7 @@ use ts_rs::TS;
 
 use crate::agent::capabilities::pending::PendingRequests;
 use crate::agent::capabilities::{
-    anonymous_capabilities_when, capability_matches, capability_matches_any_pointer,
+    anonymous_capabilities, capability_matches, capability_matches_any_pointer,
     perspective_query_capability, AuthInfo, Capability, AGENT_AUTH_CAPABILITY,
     AGENT_READ_CAPABILITY, AGENT_UPDATE_CAPABILITY, AI_PROMPT_CAPABILITY,
 };
@@ -93,9 +93,9 @@ pub(super) fn unrelated_capability() -> Capability {
     perspective_query_capability(vec!["matrix-unrelated-perspective".to_string()])
 }
 
-/// Whether a caller without a token holds `cap` (multi-user mode on: the widest set).
+/// Whether a caller without a token holds `cap`.
 fn anonymous_holds(cap: &Capability) -> bool {
-    capability_matches(&anonymous_capabilities_when(true), cap)
+    capability_matches(&anonymous_capabilities(), cap)
 }
 
 /// Guards that name no resource: who passes each. `Guard::Owns` has its own rows
@@ -157,7 +157,7 @@ pub(super) fn resource_rows(guard: &Guard) -> Vec<(Caller, Expect)> {
             ),
             (
                 Anonymous,
-                if capability_matches_any_pointer(&anonymous_capabilities_when(true), cap) {
+                if capability_matches_any_pointer(&anonymous_capabilities(), cap) {
                     Granted
                 } else {
                     Forbidden
@@ -439,24 +439,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "id": "n1", "granted": true }),
     ),
     ("runtime.deleteNotification", || json!({ "id": "n1" })),
-    (
-        "user.create",
-        || json!({ "email": "new@example.org", "password": "p" }),
-    ),
-    (
-        "user.login",
-        || json!({ "email": "new@example.org", "password": "p" }),
-    ),
-    (
-        "user.verifyEmail",
-        || json!({ "email": "new@example.org", "code": "123456" }),
-    ),
-    (
-        "user.requestVerification",
-        || json!({ "email": "new@example.org" }),
-    ),
     ("user.wallet", || json!({ "did": "did:key:new" })),
-    ("user.emailTest", || json!({ "action": "clear" })),
     (
         "neighbourhood.join",
         || json!({ "url": "neighbourhood://Qm" }),
@@ -905,11 +888,10 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         Caller::UserAppWithout => {
             RequestContext::user_for_test(USER_DID, vec![unrelated_capability()])
         }
-        // The most a caller without a token holds: multi-user mode on adds signing up,
-        // logging in and verifying an email.
+        // The most a caller without a token holds.
         Caller::Anonymous => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Anonymous)
-                .with_caps(anonymous_capabilities_when(true)),
+                .with_caps(anonymous_capabilities()),
         ),
     }
 }
@@ -1517,13 +1499,9 @@ fn anonymous_callers_reach_only_the_anonymous_capabilitys_methods() {
         vec![
             "agent.generateJwt",
             "agent.requestCapability",
-            "user.create",
-            "user.login",
             "user.loginWithKey",
             "user.multiUserEnabled",
             "user.redeemCode",
-            "user.requestVerification",
-            "user.verifyEmail",
         ]
     );
 }

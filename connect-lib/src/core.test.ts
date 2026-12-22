@@ -6,7 +6,6 @@ const EXECUTOR = 'https://executor.example:12000';
 const clients: FakeClient[] = [];
 // When set, every logout waits for it: the executor is slow to end a grant.
 let logoutGate: Promise<void> | undefined;
-let guestLogin: () => Promise<string>;
 let redeem: (code: string, verifier: string) => Promise<unknown>;
 let renewSession: (proof: unknown) => Promise<unknown>;
 
@@ -27,8 +26,6 @@ class FakeClient {
       await logoutGate;
       return true;
     },
-    createUser: async () => ({ success: true }),
-    loginUser: () => guestLogin(),
   };
   setToken(token: string) {
     this.token = token;
@@ -115,7 +112,6 @@ beforeEach(() => {
   localStorage.clear();
   clients.length = 0;
   logoutGate = undefined;
-  guestLogin = async () => 'guest-token';
   signer = new FakeSigner();
   redeem = async () => session();
   renewSession = async () => ({ token: 't2', expiresAt: Date.now() / 1000 + 3600 });
@@ -218,12 +214,11 @@ describe('Ad4mConnect.connect', () => {
     expect(clients).toHaveLength(0);
   });
 
-  it('refuses without a signer, and still connects as a guest', async () => {
+  it('refuses without a signer', async () => {
     const connect = new Ad4mConnect(options({ signer: undefined }));
     await pump(expect(connect.connect()).rejects.toThrow('needs an authDomain or a signer'));
     expect(clients).toHaveLength(0);
-    await connect.connectAsGuest('https://host.example');
-    expect(connect.authState).toBe('authenticated');
+    expect(connect.authState).toBe('unauthenticated');
   });
 
   it('refuses an answer without an executor or a code', async () => {
@@ -350,29 +345,6 @@ describe('Ad4mConnect session', () => {
   });
 });
 
-describe('Ad4mConnect.connectAsGuest', () => {
-  it('connects with a new guest account and writes nothing to storage', async () => {
-    localStorage.clear();
-    const connect = new Ad4mConnect(options());
-    await connect.connectAsGuest('https://host.example');
-    expect(connect.token).toBe('guest-token');
-    expect(connect.authState).toBe('authenticated');
-    expect(localStorage.length).toBe(0);
-    expect(signer.connects).toHaveLength(0);
-  });
-
-  it('revokes the guest grant on disconnect, without telling the signer', async () => {
-    const connect = new Ad4mConnect(options());
-    await connect.connectAsGuest('https://host.example');
-    const client = connect.ad4mClient as unknown as FakeClient;
-    await connect.disconnect();
-    expect(client.logouts).toBe(1);
-    expect(signer.signOuts).toEqual([]);
-    expect(connect.token).toBe('');
-    expect(connect.authState).toBe('unauthenticated');
-  });
-});
-
 describe('a disconnect while the sign-in is pending', () => {
   it('does not adopt a code redeemed after it, and logs the late token out', async () => {
     let release!: (session: unknown) => void;
@@ -464,33 +436,6 @@ describe('a disconnect while the sign-in is pending', () => {
     await pump(connect.connect());
     expect(signer.connects).toHaveLength(2);
     expect(connect.token).toBe('t1');
-  });
-});
-
-describe('a disconnect while a guest sign-in is pending', () => {
-  it('does not adopt the guest token that arrives after it, and logs it out', async () => {
-    let release!: (token: string) => void;
-    let loggingIn!: () => void;
-    const started = new Promise<void>((resolve) => (loggingIn = resolve));
-    guestLogin = () =>
-      new Promise((resolve) => {
-        release = resolve;
-        loggingIn();
-      });
-    const connect = new Ad4mConnect(options());
-    const failed = expect(connect.connectAsGuest(EXECUTOR)).rejects.toThrow('cancelled');
-    await pump(started);
-
-    await connect.disconnect();
-    release('late-guest');
-    await pump(failed);
-
-    expect(connect.authState).toBe('unauthenticated');
-    expect(connect.token).toBe('');
-    expect(connect.ad4mClient).toBeUndefined();
-    const late = clients.find((c) => c.token === 'late-guest')!;
-    expect(late.logouts).toBe(1);
-    expect(late.closed).toBe(true);
   });
 });
 

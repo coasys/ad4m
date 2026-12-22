@@ -20,7 +20,6 @@ const originalWebSocket = (global as any).WebSocket;
  * from a response map — no HTTP server, no Express, no REST translation.
  *
  * Server-side unauthenticated WS RPC types (empty token allowed):
- *   user.create, user.login, user.verifyEmail, user.requestVerification,
  *   user.multiUserEnabled, runtime.info, runtime.tlsDomain
  *
  * The only real HTTP endpoints on the server are:
@@ -286,9 +285,6 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'ai.discoverModels': [{ id: 'qwen3:8b', capabilities: ['chat'] }],
 
     // ── Users (unauthenticated on server — empty token allowed) ──
-    'user.create': { success: true, did: 'did:test:new-user' },
-    'user.login': 'login-jwt-token',
-    'user.verifyEmail': 'verified-token',
     'user.logout': true,
     'user.revokeAllSessions': true,
     'user.sessionChallenge': (() => {
@@ -306,17 +302,12 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
         statement: { ...(p.statement as object), scid: 'did:scid:coasys:1:QmS', key: 'z6MkDevice' },
         sig: 'zSig',
     }),
-    'user.requestVerification': { success: true, message: 'Verification email sent', requiresPassword: false, isExistingUser: true },
     'user.list': [{ email: 'user@test.com', credits: 100, freeAccess: false }],
     'user.multiUserEnabled': false,
     'user.setMultiUserEnabled': true,
     'user.credits': true,
     'user.freeAccess': true,
     'user.wallet': '0x1234567890abcdef',
-    'user.emailTest': (p: Record<string, unknown>) => {
-        if (p.action === 'get-code') return '123456';
-        return true;
-    },
 
     // ── Hosting ──
     'hosting.info': {
@@ -1611,19 +1602,15 @@ describe('AIClient', () => {
 
 // ===================== USER/AUTH TESTS =====================
 describe('User and Auth', () => {
-    test('createUser() creates a user', async () => {
-        const result = await ad4m.agent.createUser('test@test.com', 'password');
-        expect(result.success).toBe(true);
-    });
-
-    test('loginUser() returns JWT', async () => {
-        const jwt = await ad4m.agent.loginUser('test@test.com', 'password');
-        expect(jwt).toBe('login-jwt-token');
-    });
-
-    test('verifyEmailCode() returns token', async () => {
-        const token = await ad4m.agent.verifyEmailCode('test@test.com', '123456', 'login');
-        expect(token).toBe('verified-token');
+    test('the client has no email and password sign-up or login', () => {
+        const agent = ad4m.agent as unknown as Record<string, unknown>;
+        const runtime = ad4m.runtime as unknown as Record<string, unknown>;
+        for (const name of ['createUser', 'loginUser', 'requestLoginVerification', 'verifyEmailCode']) {
+            expect(agent[name]).toBeUndefined();
+        }
+        for (const name of ['emailTestModeEnable', 'emailTestModeDisable', 'emailTestGetCode', 'emailTestClearCodes', 'emailTestSetExpiry']) {
+            expect(runtime[name]).toBeUndefined();
+        }
     });
 
     test('logout() revokes the session token', async () => {
@@ -1708,12 +1695,6 @@ describe('User and Auth', () => {
         expect(info.email).toBe('test@test.com');
     });
 
-    test('requestLoginVerification() sends email and returns result', async () => {
-        const result = await ad4m.agent.requestLoginVerification('test@test.com');
-        expect(result.success).toBe(true);
-        expect(result.isExistingUser).toBe(true);
-        expect(lastRpcCall!.params.email).toBe('test@test.com');
-    });
 
     test('setHotWalletAddress() sends address', async () => {
         const result = await ad4m.agent.setHotWalletAddress('0xABC');
@@ -1753,24 +1734,6 @@ describe('Multi-user and Hosting', () => {
         const addr = await ad4m.runtime.userWalletAddress('did:test:user');
         expect(addr).toBe('0x1234567890abcdef');
         expect(lastRpcCall!.params.did).toBe('did:test:user');
-    });
-
-    test('emailTestModeEnable() enables email test mode', async () => {
-        const result = await ad4m.runtime.emailTestModeEnable();
-        expect(result).toBe(true);
-        expect(lastRpcCall!.params.action).toBe('enable');
-    });
-
-    test('emailTestModeDisable() disables email test mode', async () => {
-        const result = await ad4m.runtime.emailTestModeDisable();
-        expect(result).toBe(true);
-        expect(lastRpcCall!.params.action).toBe('disable');
-    });
-
-    test('emailTestClearCodes() clears test codes', async () => {
-        const result = await ad4m.runtime.emailTestClearCodes();
-        expect(result).toBe(true);
-        expect(lastRpcCall!.params.action).toBe('clear-codes');
     });
 
     test('hostRates() returns the rates', async () => {

@@ -665,7 +665,6 @@
       "dapp": {
         "packageJson": {
           "dependencies": [
-            "npm:@coasys/ad4m@*",
             "npm:@types/node@^16.7.13",
             "npm:@types/react-dom@18",
             "npm:@types/react@18",

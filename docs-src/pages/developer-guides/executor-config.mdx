@@ -65,12 +65,10 @@ ignored, and the error names the key by its path, e.g.
 | `log_dir` | string (folder) | stdout | `--log-dir` / `AD4M_LOG_DIR` |
 | `multi_user_config.enabled` | bool | `false` | `--enable-multi-user` / `AD4M_ENABLE_MULTI_USER` |
 | `multi_user_config.tls_config` | object or `null` | no TLS | see below |
-| `multi_user_config.smtp_config` | object or `null` | no email | see below |
 
 Inside the nested objects some keys are required: `enabled` in
 `multi_user_config`; `enabled`, `cert_file_path` and `key_file_path` in
-`tls_config`; every key but `password_file` in `smtp_config`.
-`tls_config` and `smtp_config` may be `null` or left out.
+`tls_config`. `tls_config` may be `null` or left out.
 
 A string value that is empty or only whitespace (`"app_data_path": ""`)
 stops `run` with an error that names the key
@@ -107,17 +105,6 @@ plain RPC port then stays on `127.0.0.1`.
 `--tls-key-file` and `--tls-port` (`AD4M_TLS_CERT_FILE`, `AD4M_TLS_KEY_FILE`,
 `AD4M_TLS_PORT`) override the file's values; giving a certificate or key
 flag turns TLS on, and TLS without both a certificate and a key stops `run`.
-
-**`smtp_config`** is the account multi-user verification emails are sent from.
-
-```json
-{ "enabled": true, "host": "smtp.example.org", "port": 465,
-  "username": "ad4m@example.org", "from_address": "ad4m@example.org",
-  "password_file": "/etc/ad4m/secrets/smtp-password" }
-```
-
-With `enabled: true`, `run` stops unless a password is set (see
-[Secrets](#secrets)).
 
 **The `sfu_*` keys** decide where callers send media. Unset, the SFU binds
 127.0.0.1 and the machine's LAN address (the default route's interface) on
@@ -475,8 +462,7 @@ A supervisor (the desktop app, systemd, a host) reads the exit code:
 ## Secrets
 
 The config file never holds one of the executor's own secrets. An
-`admin_credential` key or a `smtp_config.password` key stops `run` with an
-error that names the key. What it does hold is a TURN relay's, in
+`admin_credential` key stops `run` with an error that names the key. What it does hold is a TURN relay's, in
 `sfu_ice_servers`: a fixed `credential`, which callers receive, or a shared
 `secret`, from which callers get short-lived credentials (`runtime.config`
 returns either to the operator). The executor's secrets come from files or
@@ -485,11 +471,9 @@ environment variables:
 | Secret | From a file | From a value | In the config file |
 |---|---|---|---|
 | Admin credential | `AD4M_ADMIN_CREDENTIAL_FILE` | `AD4M_ADMIN_CREDENTIAL` | — |
-| SMTP password | `AD4M_SMTP_PASSWORD_FILE` | `AD4M_SMTP_PASSWORD` | `smtp_config.password_file` |
 | Agent passphrase | `AD4M_UNLOCK_PASSPHRASE_FILE` | — | — |
 
-- Setting both variables of one secret stops `run`. The variables win over
-  `smtp_config.password_file`.
+- Setting both variables of one secret stops `run`.
 - The custody credential (`--custody-channel`) comes from none of these: only
   from the first line of stdin (see [Running under a supervisor](#running-under-a-supervisor)).
   A `custody_credential` key in the config file stops `run`, and so does
@@ -498,7 +482,7 @@ environment variables:
   `0400`, otherwise `run` stops and names the file and its mode.
 - One trailing newline is removed, so `echo "$SECRET" > file` works.
 - An empty secret stops `run`: an empty file (or one holding only a
-  newline), an empty `AD4M_ADMIN_CREDENTIAL` or `AD4M_SMTP_PASSWORD`, or
+  newline), an empty `AD4M_ADMIN_CREDENTIAL`, or
   `--admin-credential ""`. An empty admin credential would match the empty
   token a client without credentials sends.
 - `--admin-credential <value>` still works and wins over both variables,
@@ -539,12 +523,7 @@ the next start unlocks it.
   "run_dapp_server": false,
   "multi_user_config": {
     "enabled": true,
-    "tls_config": null,
-    "smtp_config": {
-      "enabled": true, "host": "smtp.example.org", "port": 465,
-      "username": "ad4m@example.org", "from_address": "ad4m@example.org",
-      "password_file": "/etc/ad4m/secrets/smtp-password"
-    }
+    "tls_config": null
   },
   "log_config": { "rust_executor": "info", "holochain": "warn" },
   "mcp_enabled": true,

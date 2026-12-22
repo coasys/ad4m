@@ -49,7 +49,6 @@ import type { CreateExpressionRequest } from "./CreateExpressionRequest";
 import type { CreateInviteParams } from "./CreateInviteParams";
 import type { CreateInviteResult } from "./CreateInviteResult";
 import type { CreatePerspectiveRequest } from "./CreatePerspectiveRequest";
-import type { CreateUserRequest } from "./CreateUserRequest";
 import type { DataChunk } from "./DataChunk";
 import type { DataExportChunkParams } from "./DataExportChunkParams";
 import type { DataExportPrepareParams } from "./DataExportPrepareParams";
@@ -295,18 +294,11 @@ import type { UnytJoinResult } from "./UnytJoinResult";
 import type { UnytStatus } from "./UnytStatus";
 import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
-import type { UserCreationResult } from "./UserCreationResult";
 import type { UserStatistics } from "./UserStatistics";
 import type { UsersDidParams } from "./UsersDidParams";
-import type { UsersEmailTestParams } from "./UsersEmailTestParams";
-import type { UsersEmailTestResult } from "./UsersEmailTestResult";
-import type { UsersLoginParams } from "./UsersLoginParams";
-import type { UsersRequestVerificationParams } from "./UsersRequestVerificationParams";
 import type { UsersRevokeAllSessionsParams } from "./UsersRevokeAllSessionsParams";
 import type { UsersSetCreditsParams } from "./UsersSetCreditsParams";
-import type { UsersVerifyEmailParams } from "./UsersVerifyEmailParams";
 import type { ValidOutput } from "./ValidOutput";
-import type { VerificationRequestResult } from "./VerificationRequestResult";
 import type { VerifySignatureRequest } from "./VerifySignatureRequest";
 
 /** Every executor RPC method: its params and result. */
@@ -571,24 +563,19 @@ export interface RpcMethods {
   "sfu.startRoom": { params: SfuRoomParams; result: SfuRoomInfo };
   "sfu.status": { params: Record<string, never>; result: SfuStatus };
   "sfu.stopRoom": { params: SfuRoomParams; result: boolean };
-  "user.create": { params: CreateUserRequest; result: UserCreationResult };
   "user.credits": { params: UsersSetCreditsParams; result: boolean };
   "user.currentSession": { params: Record<string, never>; result: SessionInfo };
-  "user.emailTest": { params: UsersEmailTestParams; result: UsersEmailTestResult };
   "user.endAllSessions": { params: EndAllSessionsParams; result: EndedSessions };
   "user.freeAccess": { params: SetUserFreeAccessRequest; result: boolean };
   "user.list": { params: Record<string, never>; result: Array<UserStatistics> };
-  "user.login": { params: UsersLoginParams; result: string };
   "user.loginWithKey": { params: LoginWithKeyParams; result: LoginWithKeyResult };
   "user.logout": { params: Record<string, never>; result: boolean };
   "user.multiUserEnabled": { params: Record<string, never>; result: boolean };
   "user.redeemCode": { params: RedeemCodeParams; result: KeySessionResult };
   "user.renewSession": { params: RenewSessionParams; result: RenewedSession };
-  "user.requestVerification": { params: UsersRequestVerificationParams; result: VerificationRequestResult };
   "user.revokeAllSessions": { params: UsersRevokeAllSessionsParams; result: boolean };
   "user.sessionChallenge": { params: Record<string, never>; result: SessionChallenge };
   "user.setMultiUserEnabled": { params: SetMultiUserRequest; result: boolean };
-  "user.verifyEmail": { params: UsersVerifyEmailParams; result: string };
   "user.wallet": { params: UsersDidParams; result: string };
 }
 

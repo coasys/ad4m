@@ -12,9 +12,6 @@
       "ad4m_template_update",
       "ad4m_get_my_did",
       "ad4m_auth_status",
-      "ad4m_login_email",
-      "ad4m_signup",
-      "ad4m_verify_email_code",
       "ad4m_set_agent_profile",
       "ad4m_list_perspectives",
       "ad4m_add_perspective",
@@ -115,20 +112,7 @@
       "declareBot": {
         "type": "boolean",
         "default": true,
-        "description": "Mark the agent as a bot in its public profile (ad4m://agent_kind) on every start, so apps can tell its messages from a person's. Managed mode marks the agent it runs; external mode marks only an account of the plugin's own (a multi-user login), never the executor's main agent. Set false to leave the profile as it is, e.g. when the plugin logs in as a person's own account. False does not remove an earlier mark."
-      },
-      "multiUser": {
-        "type": "boolean",
-        "default": false,
-        "description": "External mode: on a multi-user executor, provision the assistant's own user identity (signup + login) instead of requesting a capability against the executor's main agent."
-      },
-      "email": {
-        "type": "string",
-        "description": "Multi-user: the assistant's user email/identifier. Persisted by setup for re-authentication."
-      },
-      "password": {
-        "type": "string",
-        "description": "Multi-user: password for runtime re-authentication. NOT persisted by setup — provide via AD4M_PASSWORD env var or set manually for headless operation."
+        "description": "Mark the agent as a bot in its public profile (ad4m://agent_kind) on every start, so apps can tell its messages from a person's. Managed mode marks the agent it runs; external mode marks only a token that acts as a user account, never the executor's main agent. Set false to leave the profile as it is, e.g. when the plugin logs in as a person's own account. False does not remove an earlier mark."
       }
     },
     "required": [],
@@ -161,10 +145,6 @@
     },
     "wakeToken": {
       "label": "Wake Token",
-      "sensitive": true
-    },
-    "password": {
-      "label": "Account Password",
       "sensitive": true
     }
   }
