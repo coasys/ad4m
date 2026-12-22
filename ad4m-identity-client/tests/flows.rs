@@ -227,6 +227,10 @@ struct TestExecutor {
     lose_publish_answer: Cell<bool>,
     /// The next `identity.publish` fails before it reaches the store.
     refuse_publish: Cell<bool>,
+    /// A store that wants a vouching token: a publish without one answers `vouch-required`.
+    vouch_required: Cell<bool>,
+    /// The `vouchToken` of each `identity.publish` call, in order.
+    vouch_tokens: RefCell<Vec<Option<String>>>,
     /// The next `identity.publish` commits, then the executor's binding write fails: it
     /// records no identity and answers 500.
     fail_binding: Cell<bool>,
@@ -283,6 +287,8 @@ impl TestExecutor {
             publishes: Cell::new(0),
             lose_publish_answer: Cell::new(false),
             refuse_publish: Cell::new(false),
+            vouch_required: Cell::new(false),
+            vouch_tokens: RefCell::new(Vec::new()),
             fail_binding: Cell::new(false),
             refuse_inbox_put: Cell::new(false),
             refuse_record_put: Cell::new(false),
@@ -647,10 +653,18 @@ impl TestExecutor {
                     .map(|e| Event::from_json(e).unwrap())
                     .collect();
                 let scid = events[0].scid.clone();
+                let token = p["vouchToken"].as_str().map(str::to_string);
+                self.vouch_tokens.borrow_mut().push(token.clone());
                 if self.refuse_publish.replace(false) {
                     return Err(RpcError {
                         code: 503,
                         message: "unavailable: the store did not answer".into(),
+                    });
+                }
+                if self.vouch_required.get() && token.is_none() {
+                    return Err(RpcError {
+                        code: 400,
+                        message: "invalid: vouch-required".into(),
                     });
                 }
                 self.publishes.set(self.publishes.get() + 1);
@@ -1344,6 +1358,77 @@ async fn a_create_that_cannot_keep_its_receipt_publishes_nothing() {
     assert_eq!(refusing.0.master_index(&created.scid).unwrap(), None);
 }
 
+/// The vouching service failed once at the first send: the kept incept goes out again with the
+/// same token, and a retry without one is what the store refuses (`vouch-required`).
+#[tokio::test]
+async fn a_retry_over_a_kept_incept_sends_the_vouching_token_again() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    a.fake().vouch_required.set(true);
+    a.fake().refuse_publish.set(true);
+    let mut flow = confirmed(223);
+    flow.vouched_by("t-1");
+    assert!(flow
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .is_err());
+    assert_eq!(vault.pending_incepts().unwrap().len(), 1);
+
+    let again = confirmed(223)
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await;
+    assert!(
+        matches!(&again, Err(ClientError::Rpc(e)) if e.message == "invalid: vouch-required"),
+        "{again:?}"
+    );
+
+    let mut flow = confirmed(223);
+    flow.vouched_by("t-1");
+    flow.finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    assert_eq!(
+        *a.fake().vouch_tokens.borrow(),
+        vec![Some("t-1".to_string()), None, Some("t-1".to_string())]
+    );
+    assert!(vault.pending_incepts().unwrap().is_empty());
+}
+
+/// The service redeemed the token and the store committed nothing: the same pending DID gets
+/// through with the token of a new email check, which `resume` sends.
+#[tokio::test]
+async fn a_resume_sends_the_token_of_a_new_email_check_for_the_same_did() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    a.fake().vouch_required.set(true);
+    a.fake().refuse_publish.set(true);
+    let mut flow = confirmed(224);
+    flow.vouched_by("t-spent");
+    assert!(flow
+        .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
+        .await
+        .is_err());
+    let pending = vault.pending_incepts().unwrap()[0].scid.clone();
+
+    let without = resume(&a, &vault, None).await;
+    assert!(
+        matches!(&without, Err(ClientError::Rpc(e)) if e.message == "invalid: vouch-required"),
+        "{without:?}"
+    );
+    let created = resume(&a, &vault, Some("t-new"))
+        .await
+        .unwrap()
+        .expect("a kept incept");
+    assert_eq!(created.scid, pending);
+    assert_eq!(
+        a.fake().vouch_tokens.borrow().last(),
+        Some(&Some("t-new".to_string()))
+    );
+    assert!(vault.pending_incepts().unwrap().is_empty());
+}
+
 /// `resume` has no words. The receipt the create kept before its publish has their recovery key:
 /// the next refresh writes the first record.
 #[tokio::test]
@@ -1356,7 +1441,10 @@ async fn a_refresh_writes_the_first_record_of_a_resumed_create() {
         .finish(&a, &vault, this_computer(), &SystemClock, &OsRandom)
         .await
         .is_err());
-    let created = resume(&a, &vault).await.unwrap().expect("a kept incept");
+    let created = resume(&a, &vault, None)
+        .await
+        .unwrap()
+        .expect("a kept incept");
 
     let refreshed = refresh_master(&a, &vault, &created.did, &SystemClock, &OsRandom)
         .await
@@ -2516,7 +2604,7 @@ async fn resume_finishes_a_create_from_the_vault_alone() {
     let store = TestStore::new();
     let a = custody(&store, 1);
     let vault = MemoryVault::new();
-    assert!(resume(&a, &vault).await.unwrap().is_none());
+    assert!(resume(&a, &vault, None).await.unwrap().is_none());
 
     // The publish answer is lost and the flow (with the words) is gone.
     a.fake().lose_publish_answer.set(true);
@@ -2540,7 +2628,10 @@ async fn resume_finishes_a_create_from_the_vault_alone() {
         "{other:?}"
     );
 
-    let created = resume(&a, &vault).await.unwrap().expect("a kept incept");
+    let created = resume(&a, &vault, None)
+        .await
+        .unwrap()
+        .expect("a kept incept");
     assert_eq!(
         (created.did.as_str(), created.device_key_id.as_str()),
         (did.as_str(), "d1")
@@ -2550,7 +2641,7 @@ async fn resume_finishes_a_create_from_the_vault_alone() {
     assert_eq!(a.fake().publishes.get(), 2);
     assert!(vault.unlock(&created.scid, MasterUse::Link, 0).is_ok());
     // Done: nothing left to resume, and another create is refused as before.
-    assert!(resume(&a, &vault).await.unwrap().is_none());
+    assert!(resume(&a, &vault, None).await.unwrap().is_none());
     assert!(matches!(
         confirmed(11).finish(&a, &vault, this_computer(), &SystemClock, &OsRandom).await,
         Err(ClientError::HasIdentity(d)) if d == did
@@ -2577,7 +2668,10 @@ async fn resume_publishes_an_incept_whose_publish_never_reached_the_store() {
     // The master key is kept already, under the identity the incept makes.
     assert!(vault.unlock(&kept[0].scid, MasterUse::Link, 0).is_ok());
 
-    let created = resume(&a, &vault).await.unwrap().expect("a kept incept");
+    let created = resume(&a, &vault, None)
+        .await
+        .unwrap()
+        .expect("a kept incept");
     assert_eq!(created.scid, kept[0].scid);
     assert_eq!(a.status().await.unwrap().did, Some(created.did));
     assert!(vault.pending_incepts().unwrap().is_empty());
@@ -26021,7 +26115,7 @@ async fn a_create_whose_custody_epoch_cannot_be_read_reports_it_on_the_record() 
         created.record
     );
     assert_eq!(a.events(&created.did).await.unwrap().len(), 1);
-    assert!(resume(&a, &vault).await.unwrap().is_none());
+    assert!(resume(&a, &vault, None).await.unwrap().is_none());
     assert_eq!(vault.0.master_index(&created.scid).unwrap(), Some(0));
 }
 
@@ -27504,7 +27598,7 @@ async fn a_refresh_that_promotes_proves_custody() {
         .finish(&a, &vault.0, this_computer(), &SystemClock, &OsRandom)
         .await
         .unwrap_err();
-    let did = resume(&a, &vault.0).await.unwrap().expect("kept").did;
+    let did = resume(&a, &vault.0, None).await.unwrap().expect("kept").did;
     let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
     let words = words::from_entropy(&[82; 16]);
     let rotated = rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
