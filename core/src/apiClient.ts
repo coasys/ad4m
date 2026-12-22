@@ -1118,7 +1118,9 @@ export class ApiClient {
             this._scheduleWatch()
             if (this._handlers.size === 0 && [...this._pendingCalls.values()].every(p => p.watch)) {
                 for (const pending of this._pendingCalls.values()) pending.reject(closedError())
-                this._closeWs()
+                // A socket that answered 401 ends as a refusal, so `onAuthFailed` still fires.
+                if (this._refused !== null) this._failAuth(this._refused.reason)
+                else this._closeWs()
             }
         }
     }
