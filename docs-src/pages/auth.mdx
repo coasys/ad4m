@@ -66,7 +66,7 @@ How it works:
 1. The library makes a random PKCE `codeVerifier`, and gives the signer the SHA-256
    `codeChallenge` (RFC 7636). The verifier stays in the library.
 2. The signer signs a `user.loginWithKey` statement with the person's master key, or with the
-   linked browser's own key. The
+   linked browser's own sign-in key. The
    statement names the page's origin, the app's id and the capabilities it asks for, and the
    executor answers the signer with a one-time **code** (60 seconds, one use), not a token.
    The executor grants exactly the signed capabilities. It reads no app registry: the app id
@@ -87,7 +87,7 @@ removes those keys when it starts.
 
 ### Hosted multi-user nodes
 
-A hosted multi-user node takes the same web login: the person's browser key must be in their key
+A hosted multi-user node takes the same web login: the person's sign-in key must be in their key
 log, and the host's sign-up policy decides who may join. There is no email or password sign-up. See
 [Multi-User Mode](/multi-user).
 

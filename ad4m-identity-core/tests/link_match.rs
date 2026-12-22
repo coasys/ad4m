@@ -46,7 +46,7 @@ fn the_code_covers_what_shows_the_string() {
         };
         match_code("QmPerson", "offer-v", SIGN, Some(scanned))
     };
-    assert_ne!(as_kind(ShownBy::Browser), as_kind(ShownBy::Device));
+    assert_ne!(as_kind(ShownBy::SignIn), as_kind(ShownBy::Device));
 }
 
 #[test]

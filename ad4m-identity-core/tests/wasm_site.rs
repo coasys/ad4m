@@ -187,7 +187,7 @@ fn the_words_change_the_master_key_and_the_log_is_saved() {
 
     let listed = rust(&list_devices(js(&json!(events)), JsValue::UNDEFINED).unwrap());
     let device = json!({ "keyId": "d1", "key": Signer::key(&phone), "added": 1,
-        "life": "browser", "mayKeepMaster": false });
+        "life": "sign-in", "mayKeepMaster": false });
     assert_eq!(listed, json!([device]));
 
     assert!(WordsRotationJs::new(&js_sys::Uint8Array::new_with_length(32)).is_err());

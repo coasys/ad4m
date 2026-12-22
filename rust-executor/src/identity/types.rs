@@ -215,7 +215,9 @@ pub enum OfferKind {
     Device,
     Node,
     Bot,
-    Browser,
+    /// A key that only proves the person is here; serialised `"sign-in"`.
+    #[serde(rename = "sign-in")]
+    SignIn,
 }
 
 /// An offer. Absent fields are left out: the signature covers the JCS form.
@@ -1173,7 +1175,7 @@ pub struct KeyStatement {
     pub issued_at: u64,
 }
 
-/// What a web login asks for, in the statement the browser key signs: the executor grants
+/// What a web login asks for, in the statement the sign-in key signs: the executor grants
 /// exactly this, whatever else the call carries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1410,8 +1412,8 @@ mod tests {
         let mirror: OfferState = convert(&claimed).unwrap();
         let back: ad4m_ldk::identity::OfferState = convert(&mirror).unwrap();
         assert_eq!(back, claimed);
-        // An identity's browser offer is listed too: an unknown kind fails the whole list.
-        let browser: OfferKind = convert(&ad4m_ldk::identity::OfferKind::Browser).unwrap();
-        assert_eq!(serde_json::to_value(browser).unwrap(), "browser");
+        // An identity's sign-in offer is listed too: an unknown kind fails the whole list.
+        let sign_in: OfferKind = convert(&ad4m_ldk::identity::OfferKind::SignIn).unwrap();
+        assert_eq!(serde_json::to_value(sign_in).unwrap(), "sign-in");
     }
 }

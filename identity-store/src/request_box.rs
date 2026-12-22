@@ -1,6 +1,6 @@
 //! The request box: short requests between a person's own devices. Any device key of the
-//! identity without the bot or the browser mark, valid at the head, posts (`403 signer` for a
-//! master key too): a web page asks for no master key and no revoke. Those keys, a browser's key and
+//! identity without the bot or the sign-in mark, valid at the head, posts (`403 signer` for a
+//! master key too): a web page asks for no master key and no revoke. Those keys, a sign-in key and
 //! the current master key read; the poster or the current master key
 //! deletes. A request lives at most 7 days, an identity holds at most 16 and one posting key
 //! at most 4 of them (so one device cannot keep the others out), and a new `send-master` from
@@ -67,7 +67,7 @@ impl Store {
         if !device {
             return Err(ApiError::forbidden(
                 "signer",
-                "only a device key without the bot or the browser mark posts a request",
+                "only a device key without the bot or the sign-in mark posts a request",
             ));
         }
         check_post(post, state, chain.head().seq, now)

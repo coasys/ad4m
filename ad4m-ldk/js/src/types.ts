@@ -246,7 +246,7 @@ export interface SignedBy {
 }
 
 /** "node" = an executor. */
-export type OfferKind = "device" | "node" | "bot" | "browser";
+export type OfferKind = "device" | "node" | "bot" | "sign-in";
 
 export interface Offer {
     scid: string;

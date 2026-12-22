@@ -1053,12 +1053,12 @@ async fn a_did_scid_record_signed_by_a_bot_key_is_refused() {
 }
 
 #[tokio::test]
-async fn a_did_scid_record_signed_by_a_browsers_key_is_refused() {
+async fn a_did_scid_record_signed_by_a_sign_in_key_is_refused() {
     let t = TestStore::new();
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let bot = Device::new("alice browser");
-    t.link(&mut alice, &bot, OfferKind::Browser).await;
+    t.link(&mut alice, &bot, OfferKind::SignIn).await;
     let d1 = alice.device_key(1);
     let path = format!("/v1/agents/{}", alice.did());
     // The person's own request carries it; the record is the browser's, valid at its anchor.

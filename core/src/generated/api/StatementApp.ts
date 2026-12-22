@@ -2,7 +2,7 @@
 import type { CapabilityInput } from "./CapabilityInput";
 
 /**
- * What a web login asks for, in the statement the browser key signs: the executor grants
+ * What a web login asks for, in the statement the sign-in key signs: the executor grants
  * exactly this, whatever else the call carries.
  */
 export type StatementApp = { 

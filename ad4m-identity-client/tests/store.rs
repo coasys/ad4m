@@ -2028,10 +2028,10 @@ async fn a_bot_offer_links_through_via_store_and_the_bot_signs_nothing_for_the_p
     );
 }
 
-// A linked browser's key, held by a `ViaStore`: it has no position in the log, so it signs no
+// A linked browser's sign-in key, held by a `ViaStore`: it has no position in the log, so it signs no
 // request for the person.
 #[tokio::test]
-async fn a_browsers_key_signs_nothing_for_the_person_through_via_store() {
+async fn a_sign_in_key_signs_nothing_for_the_person_through_via_store() {
     let (router, _dir) = store();
     let holder = phone(&router, 1, None);
     let holder_vault = MemoryVault::new();
@@ -2040,7 +2040,7 @@ async fn a_browsers_key_signs_nothing_for_the_person_through_via_store() {
         &holder,
         &holder_vault,
         &did,
-        OfferKind::Browser,
+        OfferKind::SignIn,
         None,
         STORE_URL,
         &SystemClock,

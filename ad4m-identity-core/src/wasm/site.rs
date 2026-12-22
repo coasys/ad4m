@@ -38,7 +38,7 @@
 //! hostUrl(address: string): string | undefined;
 //!
 //! // Change the master key with the 12 words ([`crate::site_rotation`]):
-//! type Device = { keyId: string, key: string, added: number, life: "device" | "browser" | "bot",
+//! type Device = { keyId: string, key: string, added: number, life: "device" | "sign-in" | "bot",
 //!                 mayKeepMaster: boolean, name?: string, kind?: string };
 //! type Pending = { events: object[], revoke: string[], since?: number };   // public: no secret
 //! type Settled = { state: "done" } | { state: "send", events: object[] }
@@ -63,7 +63,7 @@
 //! verifyKeyLogFile(text: string, scid: string | undefined, stores: string[]):
 //!   { scid, did, lines: number, head: { seq, hash }, time: number, store: string,
 //!     storeTrusted: boolean, master?: { keyId, key },
-//!     keys: { keyId: string, key: string, kind: "device" | "browser" | "bot" }[] };
+//!     keys: { keyId: string, key: string, kind: "device" | "sign-in" | "bot" }[] };
 //! ```
 
 use super::*;
