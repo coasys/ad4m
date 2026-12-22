@@ -18,8 +18,7 @@
 //! comes here: no function takes or returns its private bytes.
 //!
 //! A browser's key signs web logins only: [`statement_bytes`] gives no bytes for a native
-//! statement. That keeps an honest page honest. The log does not mark the key as a browser's, so
-//! an executor takes a native statement from whoever has the key sign one.
+//! statement, and the log marks the key as a browser's, so an executor refuses one.
 
 use std::fmt;
 
@@ -137,11 +136,21 @@ pub fn new_r<R: CryptoRng + RngCore>(rng: &mut R) -> String {
     bs58::encode(r).into_string()
 }
 
-/// The device string the holder scans: `coasys:device:1:…`. `hint` is cut to 64 characters.
+/// What the device keeps back for its match codes, for one device string ([`link::CodeChain`]).
+pub fn new_code_chain<R: CryptoRng + RngCore>(rng: &mut R) -> link::CodeChain {
+    let mut seed = [0u8; link::SECRET_LEN];
+    rng.fill_bytes(&mut seed);
+    link::CodeChain::new(seed)
+}
+
+/// The device string the holder scans: `coasys:device:1:…`. `commit` is [`link::CodeChain::commit`]
+/// of the chain the device keeps for this string. `hint` is cut to 64 characters.
+#[allow(clippy::too_many_arguments)]
 pub fn device_string(
     sign: &str,
     enc: &str,
     r: &str,
+    commit: &str,
     exp: u64,
     hint: Option<&str>,
     store: &str,
@@ -150,6 +159,7 @@ pub fn device_string(
         sign: sign.to_string(),
         enc: enc.to_string(),
         r: r.to_string(),
+        commit: commit.to_string(),
         exp,
         hint: hint.map(|h| h.chars().take(link::HINT_MAX_CHARS).collect()),
         store: store.to_string(),
@@ -284,11 +294,12 @@ fn unsigned_claim(
         can_keep_master,
         hint,
         co_sig: String::new(),
+        reveal: None,
     }
 }
 
 /// The claim to post to the store, with the device key's `co_sig` over [`claim_bytes`]; refuses
-/// a co-signature that does not verify.
+/// a co-signature that does not verify. `reveal` is [`link::CodeChain::reveal_for`] this offer.
 pub fn claim(
     ticket: &OfferTicket,
     device_key: &str,
@@ -296,6 +307,7 @@ pub fn claim(
     can_keep_master: bool,
     hint: Option<&str>,
     co_sig: &str,
+    reveal: &str,
 ) -> Result<Claim, Failure> {
     let mut claim = unsigned_claim(
         ticket,
@@ -305,13 +317,19 @@ pub fn claim(
         hint.map(|h| h.chars().take(link::HINT_MAX_CHARS).collect()),
     );
     claim.co_sig = co_sig.to_string();
+    claim.reveal = Some(reveal.to_string());
     link::verify_claim(&ticket.scid, &claim)?;
     Ok(claim)
 }
 
-/// The match code both screens show; `r` is the device string's `r`, which the code covers.
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str) -> String {
-    link::match_code(scid, offer_id, device_key, Some(r))
+/// The match code both screens show; it covers the device string's `r` and the claim's `reveal`.
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str, reveal: &str) -> String {
+    link::match_code(
+        scid,
+        offer_id,
+        device_key,
+        Some(link::Scanned { r, reveal }),
+    )
 }
 
 /// The bytes the device key signs for a key statement (`coasys:session`): a login or a renewal

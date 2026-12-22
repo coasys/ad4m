@@ -3,7 +3,7 @@
 //!
 //! An event is parsed only through [`Event::from_json`] (the serde `Deserialize` impl calls it),
 //! which refuses unknown ops, unknown fields, floats, integers at or above 2^53, `kind` other
-//! than `human` and `bot`, and any JSON that would not serialise back to the same value. The
+//! than `human`, `bot` and `browser`, and any JSON that would not serialise back to the same value. The
 //! last rule keeps the event hash a receiver computes equal to the hash of the bytes it got.
 //! Text is read by [`Event::from_json_text`] or the `Deserialize` impl, which also refuse an
 //! object that names one member twice: one text must not carry two events.
@@ -79,7 +79,7 @@ impl Op {
 }
 
 /// A device key as the log lists it. Serialises flat:
-/// `{id, sign, enc}` · `{id, sign, enc, kind: "bot"}`.
+/// `{id, sign, enc}` · `{id, sign, enc, kind: "bot"}` · `{id, sign, enc, kind: "browser"}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceKey {
     pub id: KeyId,
@@ -88,13 +88,16 @@ pub struct DeviceKey {
     pub life: KeyLife,
 }
 
-/// Whether a device key carries the bot flag. Either kind is valid until revoked or unlinked.
+/// The mark a device key carries in the log. Every kind is valid until revoked or unlinked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyLife {
     /// No `kind`.
     Standing,
     /// `kind: "bot"`.
     Bot,
+    /// `kind: "browser"`: the key of a web page. It signs web logins and store requests; what it
+    /// signs otherwise does not count as the person's ([`crate::KeyState::speaks_for_person`]).
+    Browser,
 }
 
 /// The kind of identity. `"group"` is reserved: format 1 refuses it.
@@ -122,8 +125,10 @@ impl Serialize for DeviceKey {
         map.serialize_entry("id", &self.id)?;
         map.serialize_entry("sign", &self.sign)?;
         map.serialize_entry("enc", &self.enc)?;
-        if self.life == KeyLife::Bot {
-            map.serialize_entry("kind", "bot")?;
+        match self.life {
+            KeyLife::Standing => {}
+            KeyLife::Bot => map.serialize_entry("kind", "bot")?,
+            KeyLife::Browser => map.serialize_entry("kind", "browser")?,
         }
         map.end()
     }
@@ -532,6 +537,7 @@ fn parse_device_key(value: &Value) -> Result<DeviceKey, FoldError> {
     let life = match map.get("kind") {
         None => KeyLife::Standing,
         Some(Value::String(kind)) if kind == "bot" => KeyLife::Bot,
+        Some(Value::String(kind)) if kind == "browser" => KeyLife::Browser,
         Some(Value::String(kind)) => {
             return Err(format_err(FormatError::UnsupportedKind(kind.clone())))
         }

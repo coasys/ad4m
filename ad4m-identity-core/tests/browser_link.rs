@@ -6,12 +6,16 @@
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
+use std::cell::RefCell;
+
 use ad4m_identity_core::browser_link::{sign_revoke, BrowserLink, Requests, BROWSER_LINK_TTL_S};
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::device::{self, EncKey};
 use ad4m_identity_core::holder::{self, MasterKey};
 use ad4m_identity_core::inbox::Accept;
-use ad4m_identity_core::link::{claim_view, may_keep_master, verify_offer, ClaimView, OfferKind};
+use ad4m_identity_core::link::{
+    claim_view, may_keep_master, verify_offer, ClaimView, CodeChain, OfferKind,
+};
 use ad4m_identity_core::{fold_json, Event, Op};
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
@@ -37,6 +41,7 @@ struct Computer {
     key: SigningKey,
     enc: EncKey,
     r: String,
+    codes: RefCell<CodeChain>,
 }
 
 impl Computer {
@@ -45,6 +50,7 @@ impl Computer {
             key: SigningKey::from_bytes(&[seed; 32]),
             enc: EncKey::generate(&mut OsRng),
             r: device::new_r(&mut OsRng),
+            codes: RefCell::new(device::new_code_chain(&mut OsRng)),
         }
     }
 
@@ -53,6 +59,7 @@ impl Computer {
             &self.key.key(),
             &self.enc.multikey(),
             &self.r,
+            &self.codes.borrow().commit(),
             exp,
             Some("Firefox on a laptop"),
             STORE_URL,
@@ -87,10 +94,16 @@ impl Computer {
         let (key, enc) = (self.key.key(), self.enc.multikey());
         let bytes = device::claim_bytes(&ticket, &key, &enc, can_keep_master).unwrap();
         let co_sig = device::proof_value(&Signer::sign(&self.key, &bytes)).unwrap();
-        let claim = device::claim(&ticket, &key, &enc, can_keep_master, None, &co_sig).unwrap();
+        let reveal = self
+            .codes
+            .borrow_mut()
+            .reveal_for(&ticket.offer_id)
+            .unwrap();
+        let claim =
+            device::claim(&ticket, &key, &enc, can_keep_master, None, &co_sig, &reveal).unwrap();
         (
             claim_view(&claim, NOW + 5),
-            device::match_code(&ticket.scid, &ticket.offer_id, &key, &self.r),
+            device::match_code(&ticket.scid, &ticket.offer_id, &key, &self.r, &reveal),
         )
     }
 }
@@ -123,7 +136,7 @@ fn the_typed_code_adds_the_browsers_own_key_and_a_revoke_ends_it() {
     let chain = fold_json(&events).unwrap();
     assert_eq!(verify_offer(&requests.signed_offer, &chain, NOW), Ok(()));
     let offer = &requests.signed_offer.offer;
-    assert_eq!(offer.kind, OfferKind::Device);
+    assert_eq!(offer.kind, OfferKind::Browser);
     assert_eq!(offer.device_key, Some(computer.key.key()));
     assert_eq!(link.offer_id(), offer.offer_id);
     assert_eq!(link.expires(), NOW + BROWSER_LINK_TTL_S);
@@ -146,6 +159,8 @@ fn the_typed_code_adds_the_browsers_own_key_and_a_revoke_ends_it() {
         .unwrap()
         .clone();
     assert!(chain.state().key_valid_at(&id, chain.head().seq));
+    // The master key signed the browser mark with it: what the key signs is not the person's word.
+    assert!(chain.state().is_browser(&id) && !chain.state().speaks_for_person(&id));
     // The log does not let this key keep the master key.
     let typed_events: Vec<Event> = linked
         .iter()
@@ -291,18 +306,59 @@ fn a_store_cannot_swap_the_key_or_skip_the_code() {
     }
 }
 
+/// An attacker reads the real QR code and shows the phone its own. It needs the real computer to
+/// show the code the phone expects, so it searches among offers of its own identity. The search
+/// needs the computer's `reveal`, which is out only once the computer has claimed one offer, and
+/// a claim on another offer opens another step.
+#[test]
+fn a_swapped_qr_code_gives_no_code_to_search_for() {
+    let (master, events) = phone();
+    let (attackers_master, attackers_log) = phone();
+    let computer = Computer::new(10);
+    let string = computer.string(NOW + 300);
+    let one = open(&attackers_master, &attackers_log, &string, false).unwrap();
+    let two = open(&attackers_master, &attackers_log, &string, false).unwrap();
+    let (first, shown) = computer.claim(&one.1, &attackers_log, false);
+    let (second, _) = computer.claim(&two.1, &attackers_log, false);
+    let key = computer.key.key();
+    // With the first step the attacker computes the code of the offer it was for...
+    let guess = |offer: &BrowserLink, reveal: &ClaimView| {
+        let scid = fold_json(&attackers_log).unwrap().id().clone();
+        let reveal = reveal.reveal.as_deref().unwrap();
+        device::match_code(&scid, offer.offer_id(), &key, &computer.r, reveal)
+    };
+    assert_eq!(guess(&one.0, &first), shown);
+    // ... and not the one the computer shows for any other offer.
+    assert_ne!(guess(&two.0, &first), guess(&two.0, &second));
+
+    // The other side: the attacker's own string fixed its steps before the phone drew the offer,
+    // so its claim cannot carry a value it searched for, nor none.
+    let attacker = Computer::new(11);
+    let (link, requests) = open(&master, &events, &attacker.string(NOW + 300), false).unwrap();
+    let (view, _) = attacker.claim(&requests, &events, false);
+    for reveal in [None, first.reveal.clone()] {
+        let searched = ClaimView {
+            reveal,
+            ..view.clone()
+        };
+        let refused = link.check_claim(&searched, NOW + 1).unwrap_err();
+        assert_eq!(refused.reason, "reveal");
+    }
+    link.check_claim(&view, NOW + 1).unwrap();
+}
+
 #[test]
 fn the_code_is_not_known_before_the_scan() {
     let (master, events) = phone();
     let computer = Computer::new(8);
     let string = computer.string(NOW + 300);
-    let codes: std::collections::BTreeSet<String> = (0..20)
+    let codes: std::collections::BTreeSet<String> = (0..10)
         .map(|_| {
             let (_, requests) = open(&master, &events, &string, false).unwrap();
             computer.claim(&requests, &events, false).1
         })
         .collect();
-    assert_eq!(codes.len(), 20, "each scan draws its own offer id");
+    assert_eq!(codes.len(), 10, "each scan draws its own offer id");
 }
 
 #[test]

@@ -86,6 +86,7 @@ fn the_claim_and_the_match_code_match_the_vector() {
         claim_bytes(js(&ticket), device_key, enc_key, true).unwrap(),
         l["claimSigningBytes"].as_str().unwrap().as_bytes()
     );
+    let reveal = l["matchDeviceString"]["reveal"].as_str().unwrap();
     let got = rust(
         &claim(
             js(&ticket),
@@ -94,23 +95,28 @@ fn the_claim_and_the_match_code_match_the_vector() {
             true,
             claim_v["hint"].as_str().map(str::to_string),
             claim_v["coSig"].as_str().unwrap(),
+            reveal,
         )
         .unwrap(),
     );
-    assert_eq!(&got, claim_v);
+    let mut with_reveal = claim_v.clone();
+    with_reveal["reveal"] = json!(reveal);
+    assert_eq!(got, with_reveal);
     // A co-signature that is not the device's is refused.
     let wrong = sign(&SigningKey::from_bytes(&[3; 32]), b"x");
-    let err = rust(&claim(js(&ticket), device_key, enc_key, true, None, &wrong).unwrap_err());
+    let err =
+        rust(&claim(js(&ticket), device_key, enc_key, true, None, &wrong, reveal).unwrap_err());
     assert_eq!(err["code"], "link");
 
-    // The device-string path: the code covers the device string's `r`.
+    // The device-string path: the code covers the device string's `r` and the claim's `reveal`.
     let m = &l["matchDeviceString"];
     assert_eq!(
         match_code(
             m["scid"].as_str().unwrap(),
             m["offerId"].as_str().unwrap(),
             m["deviceKey"].as_str().unwrap(),
-            m["r"].as_str().unwrap()
+            m["r"].as_str().unwrap(),
+            m["reveal"].as_str().unwrap()
         ),
         m["code"].as_str().unwrap()
     );
@@ -249,11 +255,13 @@ fn a_new_key_makes_a_device_string_the_holder_parses() {
         &sign,
         &enc.multikey(),
         &new_r(),
+        &CodeChainJs::new().commit(),
         1_700_000_300.0,
         None,
         "https://store.ad4m.dev",
     )
     .unwrap();
     assert!(text.starts_with("coasys:device:1:"));
-    assert!(device_string("nope", &enc.multikey(), &new_r(), 1.0, None, "x").is_err());
+    let commit = CodeChainJs::new().commit();
+    assert!(device_string("nope", &enc.multikey(), &new_r(), &commit, 1.0, None, "x").is_err());
 }

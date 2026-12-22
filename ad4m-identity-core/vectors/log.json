@@ -203,6 +203,7 @@
       "d1": {
         "added": 0,
         "bot": false,
+        "browser": false,
         "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
         "id": "d1",
         "revoked": 6,
@@ -213,6 +214,7 @@
       "d2": {
         "added": 0,
         "bot": false,
+        "browser": false,
         "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
         "id": "d2",
         "revoked": 3,
@@ -223,6 +225,7 @@
       "d3": {
         "added": 1,
         "bot": true,
+        "browser": false,
         "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSppc",
         "id": "d3",
         "revoked": 6,
@@ -233,6 +236,7 @@
       "d4": {
         "added": 5,
         "bot": false,
+        "browser": false,
         "enc": "z6LSg48mscT2aR7KbSouwbP26ne6LKsPegK9fdUbEJKatcCD",
         "id": "d4",
         "revoked": 6,
@@ -246,6 +250,7 @@
       {
         "added": 0,
         "bot": false,
+        "browser": false,
         "enc": null,
         "id": "m0",
         "revoked": 4,
@@ -256,6 +261,7 @@
       {
         "added": 4,
         "bot": false,
+        "browser": false,
         "enc": null,
         "id": "m1",
         "revoked": 6,
@@ -266,6 +272,7 @@
       {
         "added": 6,
         "bot": false,
+        "browser": false,
         "enc": null,
         "id": "m2",
         "revoked": 6,

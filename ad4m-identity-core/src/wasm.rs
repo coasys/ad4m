@@ -55,7 +55,8 @@
 //! KelHandle.deviceKeyId(signMultikey: string): string | undefined;  // listed and valid at the head
 //! x25519Multikey(raw: Uint8Array): string;  proofValue(signature: Uint8Array): string;
 //! newR(): string;
-//! deviceString(sign, enc, r, exp, hint: string | undefined, store): string;
+//! class CodeChain { constructor(); readonly commit: string; revealFor(offerId): string | undefined; }  // one per device string
+//! deviceString(sign, enc, r, commit, exp, hint: string | undefined, store): string;
 //! deviceLink(deviceString: string): string;   // what the QR code holds
 //! preInboxAddress(sign, r): string;
 //! preInboxBytes(auth): Uint8Array;  preInboxHeader(auth, sig): string;
@@ -63,8 +64,8 @@
 //! ticketScid(payload): string | undefined;
 //! checkMessage(payload, me: string, chain: KelHandle, now: number): Accept;
 //! claimBytes(ticket, deviceKey, encKey, canKeepMaster): Uint8Array;
-//! claim(ticket, deviceKey, encKey, canKeepMaster, hint: string | undefined, coSig): Claim;
-//! matchCode(scid, offerId, deviceKey, r): string;
+//! claim(ticket, deviceKey, encKey, canKeepMaster, hint: string | undefined, coSig, reveal): Claim;
+//! matchCode(scid, offerId, deviceKey, r, reveal): string;
 //! bodyHash(body: Uint8Array): string;
 //! requestBytes(req): Uint8Array;  requestHeader(req, sig): string;
 //! openRecord(sealed, receipt, chain: KelHandle, stores: string[], seen: Seen | undefined, keyId, enc: EncKey): { record: PrivateRecord, seen: Seen };
@@ -592,18 +593,50 @@ pub fn new_r() -> String {
     device::new_r(&mut rand_core::OsRng)
 }
 
-/// The device string to show as a link or a QR code.
+/// What the device keeps back for its match codes ([`crate::link::CodeChain`]): a new one for each
+/// device string, in memory only. `revealFor` an offer gives the `reveal` its claim and its code
+/// carry, `undefined` once the string took its last offer.
+#[wasm_bindgen(js_name = CodeChain)]
+pub struct CodeChainJs {
+    chain: crate::link::CodeChain,
+}
+
+#[wasm_bindgen(js_class = CodeChain)]
+impl CodeChainJs {
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> CodeChainJs {
+        CodeChainJs {
+            chain: device::new_code_chain(&mut rand_core::OsRng),
+        }
+    }
+
+    /// The device string's `commit`.
+    #[wasm_bindgen(getter)]
+    pub fn commit(&self) -> String {
+        self.chain.commit()
+    }
+
+    #[wasm_bindgen(js_name = revealFor)]
+    pub fn reveal_for(&mut self, offer_id: &str) -> Option<String> {
+        self.chain.reveal_for(offer_id)
+    }
+}
+
+/// The device string to show as a link or a QR code. `commit` is the string's `CodeChain.commit`.
 #[wasm_bindgen(js_name = deviceString)]
+#[allow(clippy::too_many_arguments)]
 pub fn device_string(
     sign: &str,
     enc: &str,
     r: &str,
+    commit: &str,
     exp: f64,
     hint: Option<String>,
     store: &str,
 ) -> Result<String, JsValue> {
     let exp = seq_of(exp).ok_or_else(|| malformed("exp must be a safe integer"))?;
-    device::device_string(sign, enc, r, exp, hint.as_deref(), store).map_err(device_failed)
+    device::device_string(sign, enc, r, commit, exp, hint.as_deref(), store).map_err(device_failed)
 }
 
 /// The link of a device string, for the QR code (a phone's camera opens it in the browser).
@@ -681,8 +714,10 @@ pub fn claim_bytes(
 }
 
 /// The claim to `POST` to the store, with the device key's signature `co_sig` over
-/// `claimBytes`; throws for a signature that does not verify.
+/// `claimBytes`; throws for a signature that does not verify. `reveal` is `CodeChain.revealFor`
+/// the ticket's offer.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn claim(
     ticket: JsValue,
     device_key: &str,
@@ -690,6 +725,7 @@ pub fn claim(
     can_keep_master: bool,
     hint: Option<String>,
     co_sig: &str,
+    reveal: &str,
 ) -> Result<JsValue, JsValue> {
     json_of(
         &device::claim(
@@ -699,15 +735,16 @@ pub fn claim(
             can_keep_master,
             hint.as_deref(),
             co_sig,
+            reveal,
         )
         .map_err(device_failed)?,
     )
 }
 
-/// The match code both screens show; `r` is the device string's `r`.
+/// The match code both screens show; `r` is the device string's, `reveal` the claim's.
 #[wasm_bindgen(js_name = matchCode)]
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str) -> String {
-    device::match_code(scid, offer_id, device_key, r)
+pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str, reveal: &str) -> String {
+    device::match_code(scid, offer_id, device_key, r, reveal)
 }
 
 /// The `bodyHash` of a store request for `body`.

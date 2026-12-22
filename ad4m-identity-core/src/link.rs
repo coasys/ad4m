@@ -56,9 +56,9 @@ pub const DEVICE_R_LEN: usize = 16;
 /// Characters of a claim's or device string's hint.
 pub const HINT_MAX_CHARS: usize = 64;
 /// Bytes of the JSON an offer string or a device string holds, at most. The largest legitimate
-/// one is a device string: two multikeys (48 characters each), `r` (22), `exp` (16 digits), a
+/// one is a device string: two multikeys (48 characters each), `r` (22), `commit` (44), `exp` (16 digits), a
 /// 64-character hint (at most 384 bytes as JSON, every character escaped as `\u00XX`) and the
-/// field names come to under 600 bytes, which leaves over 1400 bytes for the store's URL.
+/// field names come to under 660 bytes, which leaves over 1350 bytes for the store's URL.
 pub const ENVELOPE_JSON_MAX: usize = 2048;
 
 // Base58 decoding costs time quadratic in the text length, so every decoder refuses text longer
@@ -73,13 +73,15 @@ const ID_TEXT_MAX: usize = 22;
 /// 2049 bytes of it take at least 2798 characters: the text bound is the byte bound.
 const ENVELOPE_TEXT_MAX: usize = 2797;
 
-/// What the offer adds: a device (an app), a node (an executor) or a bot.
+/// What the offer adds: a device (an app), a node (an executor), a bot or a browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OfferKind {
     Device,
     Node,
     Bot,
+    /// The browser of a coasys.id page: the key it adds carries the browser mark.
+    Browser,
 }
 
 /// An offer, as the holder signs it.
@@ -138,6 +140,10 @@ pub struct Claim {
     pub hint: Option<String>,
     /// The device key over `signing_bytes("coasys:claim", ClaimBody)`.
     pub co_sig: String,
+    /// On the device-string path: the step of the device's [`CodeChain`] for this offer, base58btc.
+    /// Outside the co-signature: the device string's `commit` binds it ([`check_reveal`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<String>,
 }
 
 /// What the claim's co-signature covers. `enc_key` and `can_keep_master` are in it, so a store
@@ -163,6 +169,9 @@ pub struct ClaimView {
     pub hint: Option<String>,
     pub co_sig: String,
     pub claimed_at: u64,
+    /// [`Claim::reveal`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<String>,
 }
 
 /// The state of an offer. Only `Open` and `Claimed` are live.
@@ -221,6 +230,8 @@ pub enum LinkError {
     Bound,
     #[error("the claim's co-signature does not verify")]
     CoSig,
+    #[error("the claim does not open the commitment of the scanned device string")]
+    Reveal,
     #[error("the add does not spend the claim: {0}")]
     Claim(&'static str),
     #[error("{0}")]
@@ -241,6 +252,7 @@ impl LinkError {
             LinkError::Secret => "secret",
             LinkError::Bound => "bound",
             LinkError::CoSig => "cosig",
+            LinkError::Reveal => "reveal",
             LinkError::Claim(_) => "claim",
             LinkError::Domain(_) => "domain",
         }
@@ -308,6 +320,7 @@ pub fn claim_view(claim: &Claim, claimed_at: u64) -> ClaimView {
         hint: claim.hint.clone(),
         co_sig: claim.co_sig.clone(),
         claimed_at,
+        reveal: claim.reveal.clone(),
     }
 }
 
@@ -396,6 +409,7 @@ pub fn make_claim(
         can_keep_master,
         hint,
         co_sig: String::new(),
+        reveal: None,
     };
     let bytes = signing_bytes(CLAIM_DOMAIN, &claim_body(scid, &claim))?;
     claim.co_sig = ad4m_hash_chain::encode_proof_value(&device.sign(&bytes));
@@ -422,6 +436,12 @@ pub fn verify_claim(scid: &str, c: &Claim) -> Result<(), LinkError> {
         .is_some_and(|h| h.chars().count() > HINT_MAX_CHARS)
     {
         return Err(malformed("hint is at most 64 characters"));
+    }
+    if c.reveal
+        .as_ref()
+        .is_some_and(|r| decode_secret(r).is_none())
+    {
+        return Err(malformed("reveal is 32 bytes of base58btc"));
     }
     let sig = decode_proof_value(&c.co_sig).ok_or(LinkError::CoSig)?;
     if !verify_signed(CLAIM_DOMAIN, &claim_body(scid, c), &c.device_key, &sig) {
@@ -475,8 +495,8 @@ pub fn verify_claim_view(offer: &Offer, view: &ClaimView) -> Result<(), LinkErro
 }
 
 /// Whether the log `events` (the identity's log from #0) lets device key `key_id` keep the
-/// master key: a standing key of the `incept` (a device that made the identity), or a standing
-/// key whose `add` carries the device's co-signature over a claim that said
+/// master key: a standing key of the `incept` (a device that made the identity), or a key that
+/// is no bot's whose `add` carries the device's co-signature over a claim that said
 /// `canKeepMaster: true` (the co-signature covers the flag, so the log proves it). A key the log
 /// does not list is not let. Whether the key is still valid is the caller's check.
 ///
@@ -488,7 +508,7 @@ pub fn may_keep_master(events: &[Event], key_id: &str) -> bool {
             .any(|k| k.id == key_id && k.life == KeyLife::Standing),
         Op::Add { add, offer, co_sig } => add.iter().any(|k| {
             k.id == key_id
-                && k.life == KeyLife::Standing
+                && k.life != KeyLife::Bot
                 && claimed_can_keep_master(&event.scid, offer, &k.sign, &k.enc, co_sig)
         }),
         _ => false,
@@ -522,22 +542,113 @@ pub fn check_secret(offer: &Offer, c: &Claim) -> bool {
     decode_secret(&c.s).is_some_and(|s| offer_commit(&s) == offer.commit)
 }
 
+/// Offers one device string can be claimed on: the steps of a [`CodeChain`].
+pub const CODE_STEPS: usize = 16;
+/// The hash label of a [`CodeChain`] step (one of [`crate::domain::LABELS`]).
+pub const CODE_STEP_LABEL: &str = "coasys:code-step";
+
+/// What a device keeps back so that nobody can search for a match code. The device string
+/// carries [`CodeChain::commit`]; the claim on an offer carries the next step
+/// ([`CodeChain::reveal_for`]), and the code covers it. So:
+///
+/// - whoever sends the device an offer fixes that offer before it knows the step, and cannot try
+///   offers until the code is the one it wants;
+/// - whoever shows a device string of its own fixes its steps before the holder draws the offer.
+///
+/// Each offer opens another step (a hash chain read from its end), so a step that is out says
+/// nothing of the next one. After [`CODE_STEPS`] offers the device shows a new string.
+pub struct CodeChain {
+    seed: Zeroizing<[u8; SECRET_LEN]>,
+    offers: Vec<String>,
+}
+
+fn code_step(value: &[u8; SECRET_LEN]) -> [u8; SECRET_LEN] {
+    let mut input = Zeroizing::new(CODE_STEP_LABEL.as_bytes().to_vec());
+    input.extend_from_slice(value);
+    sha256(&input)
+}
+
+impl CodeChain {
+    /// The chain of `seed`, 32 fresh random bytes for each device string.
+    pub fn new(seed: [u8; SECRET_LEN]) -> CodeChain {
+        CodeChain {
+            seed: Zeroizing::new(seed),
+            offers: Vec::new(),
+        }
+    }
+
+    fn after(&self, steps: usize) -> String {
+        let mut value = self.seed.clone();
+        for _ in 0..steps {
+            *value = code_step(&value);
+        }
+        bs58::encode(&value[..]).into_string()
+    }
+
+    /// The device string's `commit`.
+    pub fn commit(&self) -> String {
+        self.after(CODE_STEPS)
+    }
+
+    /// The step for the claim on `offer_id`: the same one each time for one offer, the next one
+    /// for another. `None` once every step is used.
+    pub fn reveal_for(&mut self, offer_id: &str) -> Option<String> {
+        let at = match self.offers.iter().position(|id| id == offer_id) {
+            Some(at) => at,
+            None if self.offers.len() < CODE_STEPS => {
+                self.offers.push(offer_id.to_string());
+                self.offers.len() - 1
+            }
+            None => return None,
+        };
+        Some(self.after(CODE_STEPS - 1 - at))
+    }
+}
+
+/// The holder's check of a claim on an offer it opened for a scanned device string: `reveal` is
+/// a step of the chain that the string's `commit` ends. Without it the code proves nothing.
+pub fn check_reveal(commit: &str, reveal: Option<&str>) -> Result<(), LinkError> {
+    let mut value = reveal.and_then(decode_secret).ok_or(LinkError::Reveal)?;
+    let commit = decode_secret(commit).ok_or(LinkError::Reveal)?;
+    for _ in 0..CODE_STEPS {
+        *value = code_step(&value);
+        if value == commit {
+            return Ok(());
+        }
+    }
+    Err(LinkError::Reveal)
+}
+
+/// What the match code covers beside the claim on the device-string path.
+#[derive(Clone, Copy)]
+pub struct Scanned<'a> {
+    /// The device string's `r`, which the store never sees.
+    pub r: &'a str,
+    /// The claim's `reveal`, checked against the string's `commit` ([`check_reveal`]).
+    pub reveal: &'a str,
+}
+
 /// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`,
-/// with `r` added on the device-string path. On that path the sender of a ticket picks `scid`
-/// and `offerId` after it has seen the device key, so without a secret it could grind a code
-/// equal to the one the person's other device shows. `r` is the device string's secret, which
-/// the holder has from the QR code and the store never sees, so only a holder that scanned the
-/// code can compute the code. The offer-string path (the device scans the holder's offer, so the
-/// offer id is fixed first) passes `None`.
-pub fn match_input(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> Vec<u8> {
+/// with `r` and `reveal` added on the device-string path. On that path the sender of a ticket
+/// picks `scid` and `offerId` after it has seen the device key: `r`, from the QR code, keeps the
+/// store from computing the code, and `reveal`, unknown until the device claims, keeps one who
+/// read the QR code from searching for an offer with a chosen code ([`CodeChain`]). The
+/// offer-string path (the device scans the holder's offer) passes `None`.
+pub fn match_input(
+    scid: &str,
+    offer_id: &str,
+    device_key: &str,
+    scanned: Option<Scanned>,
+) -> Vec<u8> {
     let mut value = json!({
         "scid": scid,
         "offerId": offer_id,
         "deviceKey": device_key,
         "domain": MATCH_LABEL,
     });
-    if let Some(r) = r {
-        value["r"] = json!(r);
+    if let Some(scanned) = scanned {
+        value["r"] = json!(scanned.r);
+        value["reveal"] = json!(scanned.reveal);
     }
     canonical_json(&value)
         .expect("an object of strings has a canonical form")
@@ -545,10 +656,14 @@ pub fn match_input(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>
 }
 
 /// The match code both devices show: the first 6 characters of base32 (RFC 4648, no padding) of
-/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits). `r` is the device
-/// string's `r` on the device-string path ([`match_input`]).
-pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: Option<&str>) -> String {
-    let digest = sha256(&match_input(scid, offer_id, device_key, r));
+/// `sha256(match_input)`, as two groups of three (`"R7K Q2M"`, 30 bits).
+pub fn match_code(
+    scid: &str,
+    offer_id: &str,
+    device_key: &str,
+    scanned: Option<Scanned>,
+) -> String {
+    let digest = sha256(&match_input(scid, offer_id, device_key, scanned));
     let code = base32(&digest[..4]);
     format!("{} {}", &code[0..3], &code[3..6])
 }
@@ -614,11 +729,13 @@ pub fn check_add(
         return Err(LinkError::Claim("the key is not the claimed key"));
     }
     match (offer.offer.kind, key.life) {
-        (OfferKind::Bot, KeyLife::Standing) => Err(LinkError::Claim("a bot offer adds a bot key")),
-        (OfferKind::Device | OfferKind::Node, KeyLife::Bot) => {
-            Err(LinkError::Claim("only a bot offer adds a bot key"))
-        }
-        _ => Ok(()),
+        (OfferKind::Bot, KeyLife::Bot)
+        | (OfferKind::Browser, KeyLife::Browser)
+        | (OfferKind::Device | OfferKind::Node, KeyLife::Standing) => Ok(()),
+        (OfferKind::Bot, _) => Err(LinkError::Claim("a bot offer adds a bot key")),
+        (OfferKind::Browser, _) => Err(LinkError::Claim("a browser offer adds a browser key")),
+        (_, KeyLife::Bot) => Err(LinkError::Claim("only a bot offer adds a bot key")),
+        (_, _) => Err(LinkError::Claim("only a browser offer adds a browser key")),
     }
 }
 
@@ -716,7 +833,7 @@ impl OfferString {
     }
 }
 
-/// What a device string carries: the device's public keys, a fresh `r`, its expiry, a hint and
+/// What a device string carries: the device's public keys, a fresh `r` and `commit`, its expiry, a hint and
 /// the store. No secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -725,6 +842,8 @@ pub struct DeviceString {
     pub enc: Multikey,
     /// 16 bytes, base58btc.
     pub r: String,
+    /// The end of the device's [`CodeChain`]: 32 bytes, base58btc.
+    pub commit: String,
     /// Unix seconds; 5 minutes after the string shows.
     pub exp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -733,7 +852,7 @@ pub struct DeviceString {
 }
 
 impl DeviceString {
-    /// `coasys:device:1:<base58btc(JCS({sign, enc, r, exp, hint, store}))>`.
+    /// `coasys:device:1:<base58btc(JCS({sign, enc, r, commit, exp, hint, store}))>`.
     pub fn encode(&self) -> String {
         encode_string(
             DEVICE_STRING_PREFIX,
@@ -776,6 +895,9 @@ impl DeviceString {
         }
         if b58_exact(&parsed.r, DEVICE_R_LEN, ID_TEXT_MAX).is_none() {
             return Err(malformed("r is 16 bytes of base58btc"));
+        }
+        if decode_secret(&parsed.commit).is_none() {
+            return Err(malformed("commit is 32 bytes of base58btc"));
         }
         if parsed
             .hint

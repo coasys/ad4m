@@ -182,7 +182,12 @@ fn run(
             &exec,
             vault,
             did,
-            OfferKind::Device,
+            // The page's key goes into the log marked as a browser's.
+            if browser {
+                OfferKind::Browser
+            } else {
+                OfferKind::Device
+            },
             device,
             store_url,
             &clock,

@@ -3411,7 +3411,12 @@ async fn run_scan(
             &executor,
             &unlocking,
             &did,
-            OfferKind::Device,
+            // The page's key goes into the log marked as a browser's.
+            if browser {
+                OfferKind::Browser
+            } else {
+                OfferKind::Device
+            },
             &device,
             &store_url,
             &CLOCK,
@@ -12139,6 +12144,7 @@ mod tests {
             sign: Signer::key(&KeySigner::new(&[7u8; 32], 0)),
             enc: ad4m_identity_core::encode_x25519_multikey(&[8u8; 32]),
             r: bs58::encode([1u8; ad4m_identity_core::link::DEVICE_R_LEN]).into_string(),
+            commit: ad4m_identity_core::link::CodeChain::new([1u8; 32]).commit(),
             exp: 1_000,
             hint: None,
             store: "https://store.example/".into(),

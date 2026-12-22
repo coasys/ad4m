@@ -649,12 +649,13 @@ pub fn signature_holds(proof: &SignedKeyStatement) -> bool {
     ad4m_identity_core::verify_signed(SESSION_DOMAIN, &proof.statement, &proof.statement.key, &sig)
 }
 
-/// Whether `key` may sign a statement for `client`: a device key either way, a master key only
-/// for a web page. The person's master key lives in the apps that hold it (the desktop, the
+/// Whether `key` may sign a statement for `client`: a device key either way, a browser's key and
+/// a master key only for a web page. A browser's key sits in a page's storage and is marked in the
+/// log by the master key. The person's master key lives in the apps that hold it (the desktop, the
 /// phone, the sign-in site); it signs a web login, never a native one, and never holds the
 /// operator role.
 fn may_sign_for(key: &SessionKey, client: &SessionClient) -> bool {
-    !key.master || matches!(client, SessionClient::Web { .. })
+    !(key.master || key.browser) || matches!(client, SessionClient::Web { .. })
 }
 
 /// The verdict of the statement's key in the statement's log, at most [`LOGIN_MAX_AGE`] old, or
@@ -706,7 +707,11 @@ async fn role_for(
     key: &SessionKey,
     operator_allowed: bool,
 ) -> Result<Role, KeyLoginError> {
-    if operator_allowed && db(|db| db.operator_record())?.is_some_and(|record| record.scid == did) {
+    if operator_allowed
+        && !key.browser
+        && !key.master
+        && db(|db| db.operator_record())?.is_some_and(|record| record.scid == did)
+    {
         return Ok(Role::Operator);
     }
     let mut agents = db(|db| db.agents_of_identity(&key.scid))?;
@@ -2580,6 +2585,43 @@ mod tests {
         // The device key's web login answers a code that redeems.
         let web = world.web_code().await;
         assert!(redeem(&world, &web.code, VERIFIER, now()).is_ok());
+        no_operator();
+    }
+
+    // A linked browser's key, marked in the log, signs the person in on a page and nothing else:
+    // no native login, so never the operator role, and nothing that counts as the person's word.
+    #[tokio::test]
+    async fn a_browsers_key_signs_a_web_login_only_and_never_speaks_for_the_person() {
+        let (mut world, _bound) = main_agent_world(166).await;
+        let browser = signing_key(169);
+        let enc = crate::identity::device::enc_key_of(&browser.key()).unwrap();
+        add_key(&mut world.log, browser.key(), enc, KeyLife::Browser);
+        accept_signed(&world.service.cache, &world.log.events).await;
+        let world = world.with_store();
+        world.operate();
+
+        assert_eq!(
+            world.login_as(&browser).await.unwrap_err(),
+            KeyLoginError::Key
+        );
+        assert_eq!(live_grants_of(&browser), 0);
+        // The control: the same native login by a standing device key is the operator's.
+        world.login_as(&world.phone).await.unwrap();
+
+        let code = match world.web_login_by(&browser, Some(web_app())).await.unwrap() {
+            LoginWithKeyResult::Code(code) => code,
+            LoginWithKeyResult::Session(_) => panic!("a web login answered a token"),
+        };
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        assert_eq!(session.role, SessionRole::App);
+        assert!(!open(&session.token).unwrap().is_operator());
+
+        let speaks = |key: String| {
+            let (cache, did) = (world.service.cache.clone(), world.did.clone());
+            async move { crate::identity::resolver::key_speaks_for(&cache, &did, &key).await }
+        };
+        assert!(speaks(world.phone.key()).await);
+        assert!(!speaks(browser.key()).await);
         no_operator();
     }
 

@@ -363,7 +363,7 @@ impl TestExecutor {
         custody_enc: Option<&str>,
     ) -> Result<Value, RpcError> {
         let s = link::decode_secret(&offer.s).unwrap();
-        let claim = link::make_claim(
+        let mut claim = link::make_claim(
             &offer.scid,
             &offer.offer_id,
             *s,
@@ -373,6 +373,11 @@ impl TestExecutor {
             hint.map(str::to_string),
         )
         .unwrap();
+        let reveal = r.map(|r| codes_of(r).reveal_for(&offer.offer_id).unwrap());
+        claim.reveal = reveal.clone();
+        let scanned = r
+            .zip(reveal.as_deref())
+            .map(|(r, reveal)| link::Scanned { r, reveal });
         let (code, body) = self
             .store
             .send(
@@ -397,7 +402,7 @@ impl TestExecutor {
         Ok(json!({
             "did": did_of(&offer.scid),
             "offerId": offer.offer_id,
-            "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key(), r),
+            "matchCode": link::match_code(&offer.scid, &offer.offer_id, &self.device_key(), scanned),
             "kind": body["kind"],
             "expires": body["expires"],
             "needsAccept": needs_accept,
@@ -2704,6 +2709,7 @@ async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
         sign: device_key.clone(),
         enc: b.fake().device_enc(),
         r: r.clone(),
+        commit: codes_of(&r).commit(),
         exp: SystemClock.now() + 300,
         hint: None,
         store: STORE_URL.into(),
@@ -2763,6 +2769,7 @@ async fn an_expired_device_string_opens_no_offer() {
         sign: b.fake().device_key(),
         enc: b.fake().device_enc(),
         r: bs58::encode([7u8; link::DEVICE_R_LEN]).into_string(),
+        commit: codes_of("any").commit(),
         exp: SystemClock.now() - 1,
         hint: None,
         store: STORE_URL.into(),
@@ -3725,14 +3732,21 @@ fn this_computer() -> DeviceEntry {
     entry("This computer", DeviceKind::DesktopApp)
 }
 
+/// The code chain of the device string with this `r`: a test's device keeps no state for it.
+fn codes_of(r: &str) -> link::CodeChain {
+    link::CodeChain::new(ad4m_hash_chain::sha256(r.as_bytes()))
+}
+
 /// The device string `device` shows (`identity.prepareDevice`).
 fn device_string(device: &Custody, store: &str, exp: u64) -> DeviceString {
     let mut r = [0u8; 16];
     OsRandom.fill(&mut r);
+    let r = bs58::encode(r).into_string();
     DeviceString {
         sign: device.fake().device_key(),
         enc: device.fake().device_enc(),
-        r: bs58::encode(r).into_string(),
+        commit: codes_of(&r).commit(),
+        r,
         exp,
         hint: Some("Desk".into()),
         store: store.into(),
@@ -27960,6 +27974,7 @@ async fn a_browser_links_through_the_device_module_alone() {
         &sign,
         &enc.multikey(),
         &r,
+        &codes_of(&r).commit(),
         SystemClock.now() + 300,
         Some("Chrome on a laptop"),
         STORE_URL,
@@ -28015,6 +28030,7 @@ async fn a_browser_links_through_the_device_module_alone() {
         &device::claim_bytes(&ticket, &sign, &enc.multikey(), false).unwrap(),
     ))
     .unwrap();
+    let reveal = codes_of(&r).reveal_for(&ticket.offer_id).unwrap();
     let claim = device::claim(
         &ticket,
         &sign,
@@ -28022,6 +28038,7 @@ async fn a_browser_links_through_the_device_module_alone() {
         false,
         Some("Chrome on a laptop"),
         &co_sig,
+        &reveal,
     )
     .unwrap();
     let claim_path = format!("/v1/offers/{scid}/{}/claim", ticket.offer_id);
@@ -28039,7 +28056,7 @@ async fn a_browser_links_through_the_device_module_alone() {
     let claimed = flow.wait_for_claim().await.unwrap();
     assert_eq!(
         claimed.match_code,
-        device::match_code(&scid, &ticket.offer_id, &sign, &r)
+        device::match_code(&scid, &ticket.offer_id, &sign, &r, &reveal)
     );
     let linked = flow
         .confirm(&claimed, entry("Chrome", DeviceKind::Browser), false)
@@ -28318,6 +28335,7 @@ impl Laptop {
             &Signer::key(&self.key),
             &self.enc.multikey(),
             &self.r,
+            &codes_of(&self.r).commit(),
             SystemClock.now() + 300,
             Some("Firefox"),
             STORE_URL,
@@ -28365,7 +28383,9 @@ impl Laptop {
         use ad4m_identity_core::device;
         let (me, enc) = (Signer::key(&self.key), self.enc.multikey());
         let co_sig = self.sign(&device::claim_bytes(ticket, &me, &enc, false).unwrap());
-        let claim = device::claim(ticket, &me, &enc, false, Some("Firefox"), &co_sig).unwrap();
+        let reveal = codes_of(&self.r).reveal_for(&ticket.offer_id).unwrap();
+        let claim =
+            device::claim(ticket, &me, &enc, false, Some("Firefox"), &co_sig, &reveal).unwrap();
         let path = format!("/v1/offers/{}/{}/claim", ticket.scid, ticket.offer_id);
         let claim = serde_json::to_value(&claim).unwrap();
         store.send("POST", &path, Some(&claim), None).await
@@ -28377,8 +28397,14 @@ impl Laptop {
         let (code, answer) = self.post_claim(store, &ticket).await;
         assert_eq!(code, 201, "{answer}");
         let me = Signer::key(&self.key);
-        let code =
-            ad4m_identity_core::device::match_code(&ticket.scid, &ticket.offer_id, &me, &self.r);
+        let reveal = codes_of(&self.r).reveal_for(&ticket.offer_id).unwrap();
+        let code = ad4m_identity_core::device::match_code(
+            &ticket.scid,
+            &ticket.offer_id,
+            &me,
+            &self.r,
+            &reveal,
+        );
         (ticket, code)
     }
 

@@ -73,6 +73,7 @@ fn the_device_string_round_trips_and_refuses_a_bad_field() {
         &mk(&browser()),
         &enc().multikey(),
         &device_r(),
+        &device_codes().commit(),
         LINK_NOW + 300,
         Some(&"h".repeat(100)),
         "https://store.ad4m.dev",
@@ -82,8 +83,12 @@ fn the_device_string_round_trips_and_refuses_a_bad_field() {
     assert_eq!(parsed.sign, mk(&browser()));
     assert_eq!(parsed.hint.unwrap().chars().count(), 64);
 
-    let bad = device::device_string("nope", &enc().multikey(), &device_r(), 1, None, "x");
-    assert_eq!(bad.unwrap_err().code, "link");
+    let commit = device_codes().commit();
+    for (sign, commit) in [("nope", commit.as_str()), (mk(&browser()).as_str(), "nope")] {
+        let enc = enc().multikey();
+        let bad = device::device_string(sign, &enc, &device_r(), commit, 1, None, "x");
+        assert_eq!(bad.unwrap_err().code, "link");
+    }
 }
 
 #[test]
@@ -122,6 +127,7 @@ fn a_new_device_takes_every_link_step_with_the_bytes_it_signs() {
     else {
         panic!("a ticket asks for a claim");
     };
+    let reveal = device_codes().reveal_for(&ticket.offer_id).unwrap();
     let co_sig = sign_text(&device::claim_bytes(&ticket, &me, &enc().multikey(), false).unwrap());
     let claim = device::claim(
         &ticket,
@@ -130,19 +136,18 @@ fn a_new_device_takes_every_link_step_with_the_bytes_it_signs() {
         false,
         Some("Chrome"),
         &co_sig,
+        &reveal,
     )
     .unwrap();
     assert_eq!(claim.offer_id, link_offer_id());
     ad4m_identity_core::link::verify_claim(&scid, &claim).unwrap();
-    assert_eq!(
-        device::match_code(&scid, &ticket.offer_id, &me, &device_r()),
-        ad4m_identity_core::link::match_code(&scid, &ticket.offer_id, &me, Some(&device_r()))
-    );
-    // The code covers the device string's `r`: another `r` shows another code.
-    assert_ne!(
-        device::match_code(&scid, &ticket.offer_id, &me, &device_r()),
-        device::match_code(&scid, &ticket.offer_id, &me, "another-r")
-    );
+    assert_eq!(claim.reveal.as_deref(), Some(reveal.as_str()));
+    // The code covers the device string's `r` and the claim's `reveal`: another one of either
+    // shows another code.
+    let code = |r: &str, reveal: &str| device::match_code(&scid, &ticket.offer_id, &me, r, reveal);
+    let shown = code(&device_r(), &reveal);
+    assert_ne!(shown, code("another-r", &reveal));
+    assert_ne!(shown, code(&device_r(), "another-reveal"));
 }
 
 #[test]
@@ -176,15 +181,24 @@ fn a_step_refuses_what_does_not_hold() {
         panic!();
     };
     let bytes = device::claim_bytes(&ticket, &me, &enc().multikey(), false).unwrap();
+    let reveal = device_codes().reveal_for(&ticket.offer_id).unwrap();
     let forged = device::proof_value(&Signer::sign(&dev(5), &bytes)).unwrap();
     assert_eq!(
-        device::claim(&ticket, &me, &enc().multikey(), false, None, &forged)
-            .unwrap_err()
-            .code,
+        device::claim(
+            &ticket,
+            &me,
+            &enc().multikey(),
+            false,
+            None,
+            &forged,
+            &reveal
+        )
+        .unwrap_err()
+        .code,
         "link"
     );
     let good = sign_text(&bytes);
-    assert!(device::claim(&ticket, &me, &enc().multikey(), true, None, &good).is_err());
+    assert!(device::claim(&ticket, &me, &enc().multikey(), true, None, &good, &reveal).is_err());
     assert_eq!(
         device::proof_value(&[0u8; 12]).unwrap_err().code,
         "malformed"

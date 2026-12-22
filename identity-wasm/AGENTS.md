@@ -33,6 +33,9 @@ Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_dev
 - `BrowserLink` never answers the match code: the page asks the person to type the code the
   computer shows. One `approve` per link. `checkClaim` and `signAdd` take a host's `node` offer
   only, so no path adds a scanned browser without the typed code.
+- A `CodeChain` belongs to one device string and stays in memory: its `commit` is in the QR code,
+  and each claim reveals the next step, so nobody can search for a match code
+  (`ad4m-identity-core/src/link.rs`). Never log or store it.
 - `canKeepMaster` is a parameter, false by default. No export copies the master key.
 - A signing function refuses (`NotMaster`) a master key that is not the log's current master key
   at its head. `signWebLogin` signs a `client.kind: "web"` login or renew statement whose key is

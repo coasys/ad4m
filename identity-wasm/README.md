@@ -37,8 +37,8 @@ The computer's page (`key` is a WebCrypto Ed25519 pair made with `extractable: f
 const sign = async (bytes) =>
   proofValue(new Uint8Array(await crypto.subtle.sign("Ed25519", key.privateKey, bytes)));
 const me = ed25519Multikey(new Uint8Array(await crypto.subtle.exportKey("raw", key.publicKey)));
-const enc = EncKey.generate(), r = newR();
-const qr = deviceLink(deviceString(me, enc.multikey(), r, now + 300, "Firefox", storeUrl)); // 1
+const enc = EncKey.generate(), r = newR(), codes = new CodeChain(); // `codes`: one per device string
+const qr = deviceLink(deviceString(me, enc.multikey(), r, codes.commit, now + 300, "Firefox", storeUrl)); // 1
 // 3. Poll GET /v1/inbox/pre/{address} with the header X-Coasys-Inbox:
 const address = preInboxAddress(me, r);
 const auth = { address, sign: me, store, method: "GET", path, nonce: newR(), expires: now + 60 };
@@ -48,8 +48,9 @@ const chain = KelChain.fold(eventsOf(ticketScid(payload)));      // GET /v1/logs
 const { ticket } = checkMessage(payload, me, chain, now);        // name this identity on screen
 const coSig = await sign(claimBytes(ticket, me, enc.multikey(), false));
 // POST /v1/offers/{scid}/{offerId}/claim, then show the code:
-const body = claim(ticket, me, enc.multikey(), false, "Firefox", coSig);
-const code = matchCode(ticket.scid, ticket.offerId, me, r);
+const reveal = codes.revealFor(ticket.offerId);                  // undefined: show a new QR code
+const body = claim(ticket, me, enc.multikey(), false, "Firefox", coSig, reveal);
+const code = matchCode(ticket.scid, ticket.offerId, me, r, reveal);
 // 6. Linked once the log lists the key: chain.deviceKeyId(me). A web login:
 const proof = signedStatement(statement, await sign(statementBytes(statement)));
 ```

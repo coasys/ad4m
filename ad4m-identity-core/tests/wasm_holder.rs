@@ -164,10 +164,12 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     let sign = |bytes: &[u8]| proof_value(&Signer::sign(&key, bytes)).unwrap();
     let enc = EncKeyJs::generate();
     let r = new_r();
+    let mut codes = CodeChainJs::new();
     let string = device_string(
         &me,
         &enc.multikey(),
         &r,
+        &codes.commit(),
         NOW + 300.0,
         None,
         "https://store.example",
@@ -200,10 +202,11 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     assert_eq!(accept["kind"], "claim-offer");
     let ticket = js(&accept["ticket"]);
     let co_sig = sign(&claim_bytes(ticket.clone(), &me, &enc.multikey(), false).unwrap());
-    let claimed = claim(ticket, &me, &enc.multikey(), false, None, &co_sig).unwrap();
+    let reveal = codes.reveal_for(&phone.offer_id()).unwrap();
+    let claimed = claim(ticket, &me, &enc.multikey(), false, None, &co_sig, &reveal).unwrap();
     let claimed: link::Claim = serde_json::from_value(rust(&claimed)).unwrap();
     let view = serde_json::to_value(link::claim_view(&claimed, NOW as u64 + 1)).unwrap();
-    let code = match_code(&chain.id(), &phone.offer_id(), &me, &r);
+    let code = match_code(&chain.id(), &phone.offer_id(), &me, &r, &reveal);
 
     let seen = rust(&phone.check_claim(js(&view), NOW + 1.0).unwrap());
     assert_eq!(seen["deviceKey"], me);

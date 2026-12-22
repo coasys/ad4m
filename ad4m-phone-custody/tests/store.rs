@@ -1697,6 +1697,7 @@ fn a_device_code_of_another_store_is_refused() {
         )),
         // 16 zero bytes in base58btc.
         r: "1111111111111111".into(),
+        commit: ad4m_identity_core::link::CodeChain::new([9; 32]).commit(),
         exp: 4_000_000_000,
         hint: None,
         store: "https://elsewhere.example".into(),
