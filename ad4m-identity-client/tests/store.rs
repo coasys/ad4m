@@ -2028,6 +2028,54 @@ async fn a_bot_offer_links_through_via_store_and_the_bot_signs_nothing_for_the_p
     );
 }
 
+// A linked browser's key, held by a `ViaStore`: it has no position in the log, so it signs no
+// request for the person.
+#[tokio::test]
+async fn a_browsers_key_signs_nothing_for_the_person_through_via_store() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 47).await;
+    let flow = LinkFlow::open(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Browser,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let page = phone(&router, 8, None);
+    let params = json!({ "offer": flow.offer_string(), "canKeepMaster": false });
+    let claimed = page
+        .rpc()
+        .call("identity.claimOffer", params)
+        .await
+        .unwrap();
+    accept(&page, &claimed["offerId"]).await;
+    let seen = flow.wait_for_claim().await.unwrap();
+    flow.confirm(&seen, entry("Browser", DeviceKind::Browser), false)
+        .await
+        .unwrap();
+    let join = join_status(&page, &claimed["offerId"]).await;
+    assert_eq!(join["state"], "spent");
+
+    let refusal = page
+        .rpc()
+        .call("identity.requests", json!({ "since": 0 }))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, 409);
+    assert!(
+        refusal.message.starts_with("no-identity"),
+        "{}",
+        refusal.message
+    );
+}
+
 // A device the log shows unlinked: `identity.devices` names the seq in `unlinkedSeq` and the
 // device's own `identity.status` in `unlinked`, as the executor answers both from the log. A
 // live key has `null`, and an unlink is no revoke.

@@ -1255,6 +1255,32 @@ fn add_a_browser(bare: bool) {
     assert_eq!(added.kind.as_deref(), Some("browser"));
     assert_eq!(added.name, "Browser");
     assert_eq!(added.holds_master, "no");
+
+    // The record, which any device writes, calls it a phone app: the log's mark decides.
+    let mut entry = world
+        .on(record::read(&laptop.exec, &laptop.vault, &did))
+        .unwrap()
+        .unwrap()
+        .record
+        .devices["d3"]
+        .clone();
+    entry.kind = DeviceKind::PhoneApp;
+    let change = record::Change::Describe {
+        key_id: "d3".into(),
+        entry,
+    };
+    world
+        .on(record::write(
+            &laptop.exec,
+            &laptop.vault,
+            &did,
+            &[change],
+            &OsRandom,
+        ))
+        .unwrap();
+    let devices = phone.identity.devices().unwrap();
+    let added = devices.iter().find(|d| d.key_id == "d3").unwrap();
+    assert_eq!(added.kind.as_deref(), Some("browser"));
 }
 
 // The store takes no inbox message while the phone adds a computer, so the master key push stays
