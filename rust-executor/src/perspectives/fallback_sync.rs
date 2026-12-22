@@ -19,10 +19,21 @@ use crate::languages::capability::Capability;
 use crate::languages::language::Language;
 use crate::types::{LinkExpression, LinkStatus, PerspectiveDiff};
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::PoisonError;
 
 /// A fallback pass may always send up to this many links.
 pub(crate) const FALLBACK_ALWAYS_SENDS: usize = 20;
+
+/// Idle fallback passes between forced compares.
+///
+/// After a success the loop waits 300s (`fallback_sync_loop`), so 12 idle
+/// passes is about an hour. A link language that reports no revision, or
+/// the same one, still gets a compare on that pass: that is what repairs a
+/// remote that lost links while the local queue stayed empty. Passes that
+/// already compare — the first, an unsent diff, a revision change, a
+/// link-language change — are not counted.
+pub(crate) const FALLBACK_FORCED_COMPARE_EVERY_N_PASSES: u64 = 12;
 
 /// How many links one `perspectiveSyncMissing` call asks about. The shared
 /// set goes to the language in calls of at most this many links, so no call
@@ -34,6 +45,12 @@ pub(crate) const MISSING_BATCH: usize = 500;
 /// and more than half the shared set.
 pub(crate) fn fallback_push_refused(missing: usize, shared: usize) -> bool {
     missing > FALLBACK_ALWAYS_SENDS && missing * 2 > shared
+}
+
+/// An empty revision is the same as none: server-link-language reports `""`
+/// when its cursor has no revision.
+fn normalize_revision(revision: Option<String>) -> Option<String> {
+    revision.filter(|revision| !revision.is_empty())
 }
 
 /// The links of `links` the link language lacks, asked in calls of
@@ -123,6 +140,76 @@ async fn rendered_remote_links(
 }
 
 impl PerspectiveInstance {
+    /// An idle fallback (this language was compared, nothing queued or parked)
+    /// still compares when the remote revision changed, and on every
+    /// [`FALLBACK_FORCED_COMPARE_EVERY_N_PASSES`]th such pass.
+    ///
+    /// `current_revision` does not render. server-link-language returns the
+    /// revision stored with its cursor; p-diff-sync returns the revision it
+    /// already holds. A failure here is not treated as a change: rendering
+    /// the room on a transient error would be the stall this skip exists to
+    /// stop, and the forced pass still runs.
+    async fn idle_fallback_must_compare(&self, link_language: &mut Language) -> bool {
+        let pass = self.fallback_idle_passes.fetch_add(1, Ordering::AcqRel) + 1;
+        if pass.is_multiple_of(FALLBACK_FORCED_COMPARE_EVERY_N_PASSES) {
+            return true;
+        }
+        if !link_language.has(Capability::PerspectiveCurrentRevision) {
+            return false;
+        }
+        match link_language.current_revision().await {
+            Ok(revision) => normalize_revision(revision) != self.recorded_fallback_revision(),
+            Err(e) => {
+                log::warn!(
+                    "ensure_public_links_are_shared: current_revision() failed on an idle pass for perspective {}: {:?} — not rendering; a later pass still compares",
+                    self.uuid, e
+                );
+                false
+            }
+        }
+    }
+
+    fn recorded_fallback_revision(&self) -> Option<String> {
+        self.fallback_compared_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_fallback_revision(&self, revision: Option<String>) {
+        *self
+            .fallback_compared_revision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = normalize_revision(revision);
+    }
+
+    /// A finished compare records the remote's revision — read again now: a
+    /// catch-up or the pass's commits changed it, and the next idle pass
+    /// should see the revision this pass left — and the generation the pass
+    /// captured at its start, so a later idle pass can skip the whole
+    /// compare. A `fallback_generation` bump during the pass (a
+    /// link-language change or an import) leaves the stored value not
+    /// matching, so the next pass compares again.
+    async fn finish_fallback_compare(&self, link_language: &mut Language, generation: u64) {
+        let revision = if link_language.has(Capability::PerspectiveCurrentRevision) {
+            match link_language.current_revision().await {
+                Ok(revision) => revision,
+                Err(e) => {
+                    log::warn!(
+                        "ensure_public_links_are_shared: current_revision() failed after the compare for perspective {}: {:?} — the next idle pass compares if a revision appears",
+                        self.uuid, e
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.record_fallback_revision(revision);
+        self.fallback_compared_generation
+            .store(generation, Ordering::Release);
+    }
+
     /// The background fallback sync: commits the Shared links the link
     /// language lacks, unless that is most of them (`fallback_push_refused`).
     /// A language with `perspectiveSyncMissing` is asked which links it lacks,
@@ -131,9 +218,21 @@ impl PerspectiveInstance {
     /// (`rendered_remote_links`). Holds `share_links_mutex` for the whole
     /// pass. False when it sent nothing it should have, so the caller's
     /// backoff retries; every false return is logged where it is decided.
+    ///
+    /// An idle pass — the link language already had a finished compare and
+    /// the queue holds nothing — does not ask the language anything unless
+    /// the remote's `current_revision` changed or every
+    /// [`FALLBACK_FORCED_COMPARE_EVERY_N_PASSES`]th such pass forces one:
+    /// `render()` and the `missing()` scan are ordered calls and stall every
+    /// other call on that language.
     pub async fn ensure_public_links_are_shared(&self) -> bool {
         let _sharing = self.share_links_mutex.lock().await;
         let uuid = self.uuid.clone();
+
+        // Taken with the clone: a link-language change during the compare
+        // bumps `fallback_generation`, and the value stored at the end is
+        // this one, so it no longer matches.
+        let language_generation = self.fallback_generation.load(Ordering::Acquire);
 
         // Clone link_language without holding the lock
         let Some(mut link_language) = self.link_language.read().await.clone() else {
@@ -143,6 +242,35 @@ impl PerspectiveInstance {
             );
             return false;
         };
+
+        // A completed compare of this link language already ran, and
+        // nothing is queued or parked. `render()` is ordered and reads the
+        // whole room on the language thread, and the `missing()` scan shares
+        // its queue: repeating either on the 5-minute fallback stalls every
+        // other call on that language (staging 2026-11-27: ~35–55s every
+        // ~6 min on a 307k-link room, with nothing unsent). Skip unless the
+        // remote revision changed or this is the periodic forced compare. An
+        // import, a link-language change, and a compare that failed leave the
+        // generation not matching, so they compare without this check.
+        if self.fallback_compared_generation.load(Ordering::Acquire) == language_generation {
+            match self.unsent_additions("ensure_public_links_are_shared") {
+                Some(unsent) if unsent.is_empty() => {
+                    if !self.idle_fallback_must_compare(&mut link_language).await {
+                        return true;
+                    }
+                }
+                Some(_) => {}
+                None => return false,
+            }
+        }
+
+        // This pass will compare. Clear the last success first. A failure
+        // returns below without storing, and the pending loop may then drain
+        // the row that made this pass run. The next fallback would otherwise
+        // see the old generation and an empty queue and skip.
+        self.fallback_compared_generation
+            .store(0, Ordering::Release);
+
         let Some(local_links) = self.shared_links("ensure_public_links_are_shared") else {
             return false;
         };
@@ -164,6 +292,8 @@ impl PerspectiveInstance {
             return false;
         };
         if links_to_commit.is_empty() {
+            self.finish_fallback_compare(&mut link_language, language_generation)
+                .await;
             return true;
         }
 
@@ -202,6 +332,8 @@ impl PerspectiveInstance {
         let unsent_now: HashSet<_> = unsent_now.iter().map(link_identity).collect();
         links_to_commit.retain(|l| !unsent_now.contains(&link_identity(l)));
         if links_to_commit.is_empty() {
+            self.finish_fallback_compare(&mut link_language, language_generation)
+                .await;
             return true;
         }
 
@@ -244,6 +376,8 @@ impl PerspectiveInstance {
             "Successfully committed {} links to link language in fallback sync",
             links_count
         );
+        self.finish_fallback_compare(&mut link_language, language_generation)
+            .await;
         true
     }
 

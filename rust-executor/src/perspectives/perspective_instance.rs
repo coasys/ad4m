@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::Duration;
 use tokio::join;
@@ -771,6 +771,25 @@ pub struct PerspectiveInstance {
     // Fallback sync tracking for ensure_public_links_are_shared
     last_successful_fallback_sync: Arc<Mutex<Option<crate::rt::time::TimerInstant>>>,
     fallback_sync_interval: Arc<Mutex<Duration>>,
+    /// Bumped when the link language changes, when a new one is stored, and
+    /// when an import writes links that were not committed. Starts at 1 so
+    /// 0 can mean "never compared". A compare records the value it started
+    /// with (`fallback_compared_generation`); a bump during that compare
+    /// stores the old value, which no longer matches.
+    pub(super) fallback_generation: Arc<AtomicU64>,
+    /// Generation of the last completed compare. 0 means this process has not
+    /// finished a compare of the current generation. A real compare clears it
+    /// when it starts, and only a pass that finishes stores the generation it
+    /// captured. A refused or failed pass leaves it cleared, so the next
+    /// fallback retries even after the queue that made the pass run has drained.
+    pub(super) fallback_compared_generation: Arc<AtomicU64>,
+    /// `current_revision` at that completed compare. An empty string is stored
+    /// as none. An idle fallback compares again when the language reports a
+    /// different revision.
+    pub(super) fallback_compared_revision: Arc<std::sync::Mutex<Option<String>>>,
+    /// Idle passes since this process started. See
+    /// [`fallback_sync::FALLBACK_FORCED_COMPARE_EVERY_N_PASSES`].
+    pub(super) fallback_idle_passes: Arc<AtomicU64>,
     pub(crate) sparql_store: Arc<crate::perspectives::sparql_store::SparqlStore>,
     /// Held by every write to `sparql_store` ([`Self::persist_link_diff`]), and by
     /// [`Self::commit_batch_if`] from checking what it expects through its write, so no other
@@ -982,6 +1001,10 @@ impl PerspectiveInstance {
             batch_store: Arc::new(RwLock::new(HashMap::new())),
             last_successful_fallback_sync: Arc::new(Mutex::new(None)),
             fallback_sync_interval: Arc::new(Mutex::new(Duration::from_secs(30))),
+            fallback_generation: Arc::new(AtomicU64::new(1)),
+            fallback_compared_generation: Arc::new(AtomicU64::new(0)),
+            fallback_compared_revision: Arc::new(std::sync::Mutex::new(None)),
+            fallback_idle_passes: Arc::new(AtomicU64::new(0)),
             sparql_store: Arc::new(
                 crate::perspectives::sparql_store::SparqlStore::new(sparql_data_path.as_deref())
                     .expect("Failed to create per-perspective SPARQL service"),
@@ -1465,7 +1488,16 @@ impl PerspectiveInstance {
         }
         let registered = self.register_local_agents(&mut language, None).await;
 
-        *self.link_language.write().await = Some(language.clone());
+        {
+            let mut slot = self.link_language.write().await;
+            *slot = Some(language.clone());
+            // `link_language_changed` bumps before this function runs, and
+            // `register_local_agents` awaits before the store. A compare in
+            // that window clones the previous language and would record the
+            // bumped generation. Bumping after the store, while this lock is
+            // held, means only a compare that cloned this language can match.
+            self.fallback_generation.fetch_add(1, Ordering::AcqRel);
+        }
         // A user who joined while this attached (`install_neighbourhood_with_context`
         // adds them as an owner) found no link language to tell, and joins
         // now land straight after a publish. From here on the join tells it
@@ -1864,6 +1896,8 @@ impl PerspectiveInstance {
     /// (a publish). Only `update_perspective_with` calls it, and only on such a change: the
     /// loop writes its own state through there and must not cut its backoff short.
     pub(crate) fn link_language_changed(&self) {
+        // The new language's store is not the one we compared.
+        self.fallback_generation.fetch_add(1, Ordering::AcqRel);
         self.wakes.link_language.notify_one();
     }
 
