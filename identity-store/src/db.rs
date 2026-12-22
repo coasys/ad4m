@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS keys (
 );
 CREATE INDEX IF NOT EXISTS keys_of_log ON keys(scid, key_id);
 CREATE INDEX IF NOT EXISTS masters_of_log ON keys(scid, added) WHERE master = 1;
+CREATE TABLE IF NOT EXISTS notes (
+    scid      TEXT PRIMARY KEY,
+    note      TEXT NOT NULL,
+    stored_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agents (
     did       TEXT PRIMARY KEY,
     record    TEXT NOT NULL,

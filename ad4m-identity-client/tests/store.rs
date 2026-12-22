@@ -98,6 +98,11 @@ impl HttpClient for RouterHttp {
 
 /// A store router on a temp SQLite file (as `flows.rs`'s `TestStore`).
 fn store() -> (Router, tempfile::TempDir) {
+    store_with(Settings::default())
+}
+
+/// [`store`] with `settings` on top of the test's proof-of-work and burst values.
+fn store_with(settings: Settings) -> (Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path().join("store.sqlite")).unwrap();
     let store = Store::new(
@@ -107,7 +112,7 @@ fn store() -> (Router, tempfile::TempDir) {
         Settings {
             pow_bits: 8,
             identity_burst: 100,
-            ..Settings::default()
+            ..settings
         },
     );
     (router(store), dir)
@@ -281,6 +286,61 @@ async fn create(executor: &ViaExecutor<ViaStore>, vault: &MemoryVault, entropy: 
         .await
         .unwrap()
         .did
+}
+
+// The vouching token of `finish` is the one the store gets with event #0: a store that requires
+// vouching refuses a create without one (`vouch-required`), and one with a token reaches the
+// redeem, which has no vouching service here (`503 vouch-unavailable`). A retry that finds the
+// incept kept sends no token.
+#[tokio::test]
+async fn a_create_sends_its_vouching_token_with_event_zero() {
+    let (router, _dir) = store_with(Settings {
+        vouch_required: true,
+        ..Settings::default()
+    });
+    let phone = phone(&router, 1, None);
+    let vault = MemoryVault::new();
+
+    let without = confirmed(60)
+        .finish(&phone, &vault, this_phone(), &SystemClock, &OsRandom)
+        .await
+        .expect_err("a store that requires vouching admits no log without a token");
+    assert!(
+        matches!(&without, ClientError::Rpc(e) if e.message.contains("vouch-required")),
+        "{without:?}"
+    );
+
+    // A vault of its own: the first try kept its incept, which a retry publishes without a token.
+    let mut flow = confirmed(60);
+    flow.vouched_by("a-token");
+    let with = flow
+        .finish(
+            &phone,
+            &MemoryVault::new(),
+            this_phone(),
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .expect_err("the token reaches the store, which has no vouching service to redeem it");
+    assert!(
+        matches!(&with, ClientError::Rpc(e) if e.code == 503 && e.message.contains("vouch-unavailable")),
+        "{with:?}"
+    );
+}
+
+// The DID is known from the confirmed words and the executor's keys, before anything is
+// published: the one the vouching service binds its token to is the one `finish` makes.
+#[tokio::test]
+async fn a_confirmed_flow_names_the_did_finish_makes() {
+    let (router, _dir) = store();
+    let phone = phone(&router, 1, None);
+    let flow = confirmed(62);
+    let before = flow
+        .new_did(&phone.status().await.unwrap())
+        .expect("the words are confirmed");
+    let made = create(&phone, &MemoryVault::new(), 62).await;
+    assert_eq!(before, made);
 }
 
 /// The SCID of a `did:scid` DID.

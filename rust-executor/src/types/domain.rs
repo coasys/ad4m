@@ -811,7 +811,7 @@ pub struct RuntimeInfo {
     pub is_unlocked: bool,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
-    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `unytBootstrapUrl`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
     /// `unytRelayUrl`, `unytAuthUrl`.
     pub universe: UniverseDescriptor,
 }
@@ -839,6 +839,10 @@ pub struct UniverseDescriptor {
     pub link_server: String,
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
+    /// The base URL (no path) of the universe's identity services, when it has them: the email
+    /// check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_services: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.
     pub unyt_trusted_signers: Vec<String>,
     /// The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.

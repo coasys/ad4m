@@ -50,6 +50,8 @@ bs58 = "0.5"
 dirs = "5"
 # Reads the address of a host the person types (`cloud::host_url`).
 url = "2"
+# The vouching service's email check (`platform`): two HTTPS POSTs. rustls, so no OpenSSL is needed.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure Rust over zbus, so no libdbus or libsecret is needed to build.
@@ -69,7 +71,8 @@ tempfile = "3"
 # The fake executor in the service tests implements the client's `ExecutorRpc`.
 async-trait = "0.1"
 # `test-util`: a cancel the executor never answers is waited out on a paused clock.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
+# `net`: the fake vouching service the email-check tests serve on a local port.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util", "net"] }
 sha2 = "0.10"
 
 [lints]
