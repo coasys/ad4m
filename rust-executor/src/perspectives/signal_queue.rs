@@ -10,33 +10,54 @@
 //! - **Order.** While a sender has a queue, every later signal of that sender joins it, also
 //!   one that would verify at once. The drain task publishes them in arrival order. A sender
 //!   with no queue and a signal that verifies at once publishes it on the spot, as before.
-//! - **One read.** The drain task reads the logs of the signers it has not tried yet, at most
-//!   once each, and judges the queued signals on what the key map then holds.
-//! - **Limits.** [`MAX_QUEUED_PER_SENDER`] signals wait per sender and [`MAX_WAITING_SENDERS`]
-//!   senders at once: a signal over a limit is dropped (a signal that stays unverified is
-//!   dropped by the mesh anyway, and publishing it out of order could break a call).
-//!   A read that does not answer within [`LOG_READ_TIMEOUT`] ends all reads of that drain:
-//!   the signals still waiting are published in order, as the key map judges them.
+//! - **One read.** The drain task asks for the logs of the signers it has not tried yet, at
+//!   most once each, and judges the queued signals on what the key map then holds. The read
+//!   itself runs in a task of its own that nothing aborts, so it ends (and caches the log, or
+//!   notes the failure in the resolver) whatever the drain does. One read per signer is in
+//!   flight at a time for the whole executor: a drain that needs a signer already being read
+//!   waits on that read instead of starting another.
+//! - **Limits.** [`MAX_QUEUED_PER_SENDER`] signals wait per sender, [`MAX_WAITING_SENDERS_PER_SPACE`]
+//!   senders per link language and [`MAX_WAITING_SENDERS`] senders at once: a signal over a
+//!   limit is dropped (a signal that stays unverified is dropped by the mesh anyway, and
+//!   publishing it out of order could break a call).
+//! - **Timeout.** [`LOG_READ_TIMEOUT`] bounds only the drain's wait: past it the signals still
+//!   waiting are published in order, as the key map judges them, and the read keeps running.
+//!   A later signal of the signer finds the log in the key map (or waits on the same read).
+//!   The [`PendingHold`] of a read goes to every drain that waited for it, which keeps it
+//!   while it judges its signal; the read task drops its own end when it finishes, so the
+//!   hold lives exactly as long as someone still judges by it, and a drain that timed out
+//!   judges by the key map and the resolver's pending marks, as a batch with no hold does.
 
 use crate::identity::cache::PendingHold;
 use crate::types::PerspectiveExpression;
+use futures::future::join_all;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// The signals one sender may have waiting. A sender is one tenant of a neighbourhood: a call
 /// sends tens of signals a second (ICE candidates, offers), and a read of a log is bounded by
 /// [`LOG_READ_TIMEOUT`], so a longer queue is a sender that floods, not one that waits.
 pub(crate) const MAX_QUEUED_PER_SENDER: usize = 64;
 
-/// The senders that may have signals waiting at once: each costs one drain task and at most one
-/// read of the store at a time.
-pub(crate) const MAX_WAITING_SENDERS: usize = 256;
+/// The senders of one link language (one space) that may have signals waiting at once. A
+/// space has a few dozen tenants at most, each sending through one device at a time; the limit
+/// keeps a space that floods with new senders (each costing a drain task and a read) from using
+/// up the room of every other space.
+pub(crate) const MAX_WAITING_SENDERS_PER_SPACE: usize = 64;
+
+/// The senders that may have signals waiting at once over all spaces: each costs one drain task
+/// and a queue of at most [`MAX_QUEUED_PER_SENDER`] signals, so this bounds the memory the
+/// queues use. It is well above one space's limit, so a few busy spaces do not crowd out
+/// others, but a flood over many spaces still stops.
+pub(crate) const MAX_WAITING_SENDERS: usize = 1024;
 
 /// How long a drain waits for the key logs of one signal's signers. Past it the waiting signals
-/// are published as the key map judges them (unverified), and no signal of the drain reads
-/// again: the resolver's breaker and pending marks decide the next read.
+/// are published as the key map judges them (unverified), and no signal of the drain waits
+/// again. The read itself is not cut: it runs on, so the log is in the key map for the next
+/// signal (a store that needs longer than this for each of its two calls still gets read).
 pub(crate) const LOG_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A `(did:key, anchor)` signer whose log is to be read.
@@ -67,7 +88,8 @@ struct Waiting {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Enqueued {
     Queued,
-    /// Over [`MAX_QUEUED_PER_SENDER`] or [`MAX_WAITING_SENDERS`] (or the limits of the queues).
+    /// Over [`MAX_QUEUED_PER_SENDER`], [`MAX_WAITING_SENDERS_PER_SPACE`] or
+    /// [`MAX_WAITING_SENDERS`] (or the limits of the queues).
     Dropped,
 }
 
@@ -75,27 +97,91 @@ pub(crate) enum Enqueued {
 /// waiting signal until its drain task has published the last one.
 pub(crate) struct SignalQueues {
     senders: Mutex<HashMap<SenderKey, VecDeque<Waiting>>>,
+    /// The reads running now, by the signer's DID: each ends by handing its hold (or nothing,
+    /// when it panicked) to whoever waits on the receiver. An entry exists from the read's
+    /// start until its task ends.
+    in_flight: Mutex<HashMap<String, ReadEnd>>,
     max_per_sender: usize,
+    max_per_space: usize,
     max_senders: usize,
     read_timeout: Duration,
 }
 
+/// The end of a read: `None` while it runs, then the hold it made.
+type ReadEnd = watch::Receiver<Option<Arc<PendingHold>>>;
+
 impl SignalQueues {
     pub(crate) fn new() -> Arc<Self> {
-        Self::with_limits(MAX_QUEUED_PER_SENDER, MAX_WAITING_SENDERS, LOG_READ_TIMEOUT)
+        Self::with_limits(
+            MAX_QUEUED_PER_SENDER,
+            MAX_WAITING_SENDERS_PER_SPACE,
+            MAX_WAITING_SENDERS,
+            LOG_READ_TIMEOUT,
+        )
     }
 
     pub(crate) fn with_limits(
         max_per_sender: usize,
+        max_per_space: usize,
         max_senders: usize,
         read_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             senders: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             max_per_sender,
+            max_per_space,
             max_senders,
             read_timeout,
         })
+    }
+
+    /// How many reads run now (tests wait for them to end).
+    #[cfg(test)]
+    pub(crate) fn reads_in_flight(&self) -> usize {
+        self.in_flight.lock().map(|reads| reads.len()).unwrap_or(0)
+    }
+
+    /// Starts a read for each signer of `fresh` that has none running (one task for all of
+    /// them, which nothing aborts) and returns the ends of the reads that cover `fresh`: the
+    /// new one and the running ones. Checked and registered under one lock, so two drains
+    /// that need the same signer start one read.
+    fn start_reads<R, RF>(self: &Arc<Self>, fresh: Vec<Signer>, read: &R) -> Vec<ReadEnd>
+    where
+        R: Fn(Vec<Signer>) -> RF,
+        RF: Future<Output = PendingHold> + Send + 'static,
+    {
+        let Ok(mut reads) = self.in_flight.lock() else {
+            return Vec::new();
+        };
+        let mut ends = Vec::new();
+        let mut mine = Vec::new();
+        for signer in fresh {
+            match reads.get(&signer.0) {
+                Some(end) => ends.push(end.clone()),
+                None => mine.push(signer),
+            }
+        }
+        if mine.is_empty() {
+            return ends;
+        }
+        let (done, end) = watch::channel(None);
+        let keys: Vec<String> = mine.iter().map(|(did, _)| did.clone()).collect();
+        for key in &keys {
+            reads.insert(key.clone(), end.clone());
+        }
+        ends.push(end);
+        let read = read(mine);
+        let clear = ClearRead {
+            queues: self.clone(),
+            keys,
+        };
+        crate::rt::spawn(async move {
+            // Cleared when the task ends, also by a panic (the receivers then see no hold).
+            let _clear = clear;
+            done.send_replace(Some(Arc::new(read.await)));
+        });
+        ends
     }
 
     /// Whether `sender` has signals waiting: a later signal of it must queue behind them.
@@ -142,6 +228,17 @@ impl SignalQueues {
             queue.push_back(waiting);
             return Enqueued::Queued;
         }
+        let in_space = senders
+            .keys()
+            .filter(|key| key.language_address == sender.language_address)
+            .count();
+        if in_space >= self.max_per_space {
+            log::warn!(
+                "telepresence signal dropped: {} senders of one space wait for a key log",
+                self.max_per_space
+            );
+            return Enqueued::Dropped;
+        }
         if senders.len() >= self.max_senders {
             log::warn!(
                 "telepresence signal dropped: {} senders wait for a key log",
@@ -158,7 +255,7 @@ impl SignalQueues {
     async fn drain<R, RF, P, PF>(self: Arc<Self>, sender: SenderKey, read: R, publish: P)
     where
         R: Fn(Vec<Signer>) -> RF,
-        RF: Future<Output = PendingHold>,
+        RF: Future<Output = PendingHold> + Send + 'static,
         P: Fn(PerspectiveExpression, Option<String>) -> PF,
         PF: Future<Output = ()>,
     {
@@ -201,12 +298,20 @@ impl SignalQueues {
                     .filter(|(did, _)| tried.insert(did.clone()))
                     .collect();
                 if !fresh.is_empty() {
-                    match crate::rt::time::timeout(self.read_timeout, read(fresh)).await {
-                        Ok(_hold) => signal.verify_signatures(),
+                    let ends = self.start_reads(fresh, &read);
+                    // Only the wait has a limit; the reads go on. The holds stay here while
+                    // the signal is judged.
+                    match crate::rt::time::timeout(
+                        self.read_timeout,
+                        join_all(ends.into_iter().map(wait_for_read)),
+                    )
+                    .await
+                    {
+                        Ok(_holds) => signal.verify_signatures(),
                         Err(_) => {
                             gave_up = true;
                             log::warn!(
-                                "telepresence signals published unverified: a key log was not read within {:?}",
+                                "telepresence signals published unverified: a key log was not read within {:?} (the read goes on)",
                                 self.read_timeout
                             );
                         }
@@ -214,6 +319,28 @@ impl SignalQueues {
                 }
             }
             publish(signal, recipient_did).await;
+        }
+    }
+}
+
+/// Waits for a read to end: the hold it made, `None` when its task died without one.
+async fn wait_for_read(mut end: ReadEnd) -> Option<Arc<PendingHold>> {
+    let done = end.wait_for(Option::is_some).await.ok()?;
+    done.clone()
+}
+
+/// Takes a read's signers out of the in-flight map when its task ends.
+struct ClearRead {
+    queues: Arc<SignalQueues>,
+    keys: Vec<String>,
+}
+
+impl Drop for ClearRead {
+    fn drop(&mut self) {
+        if let Ok(mut reads) = self.queues.in_flight.lock() {
+            for key in &self.keys {
+                reads.remove(key);
+            }
         }
     }
 }
@@ -315,10 +442,20 @@ mod tests {
         /// Queues `signal` with a read through this world's resolver and a publish step that
         /// reports to `published`.
         fn enqueue(&self, queues: &Arc<SignalQueues>, signal: PerspectiveExpression) -> Enqueued {
+            self.enqueue_as(queues, self.sender(), signal)
+        }
+
+        /// [`World::enqueue`] for another sender (another space, the same signer).
+        fn enqueue_as(
+            &self,
+            queues: &Arc<SignalQueues>,
+            sender: SenderKey,
+            signal: PerspectiveExpression,
+        ) -> Enqueued {
             let (resolver, reads, out) =
                 (self.resolver.clone(), self.reads.clone(), self.out.clone());
             queues.enqueue(
-                self.sender(),
+                sender,
                 signal,
                 None,
                 move |signers| {
@@ -422,12 +559,125 @@ mod tests {
         wait_until_free(&queues, &world.sender()).await;
     }
 
+    async fn wait_for_reads_to_end(queues: &SignalQueues) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while queues.reads_in_flight() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the read ends");
+    }
+
+    /// A store that answers after the timeout: the signals waiting go out unverified at the
+    /// timeout, the read still ends and caches the log, and a later signal of the sender is
+    /// verified with no second read.
+    #[tokio::test]
+    async fn a_read_that_ends_after_the_timeout_serves_the_next_signal() {
+        let mut world = World::new(177);
+        let queues = SignalQueues::with_limits(8, 8, 8, Duration::from_millis(50));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *world.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let first = world.signal(1);
+        assert_eq!(world.enqueue(&queues, first), Enqueued::Queued);
+        entered.notified().await;
+        let second = world.signal(2);
+        assert_eq!(world.enqueue(&queues, second), Enqueued::Queued);
+        for n in 1..=2 {
+            let (timestamp, valid) = world.next().await;
+            assert_eq!(timestamp, format!("2026-01-01T00:00:00.{n:03}Z"));
+            assert_ne!(valid, Some(true));
+        }
+        wait_until_free(&queues, &world.sender()).await;
+        // The drain is gone and the read still waits on the store.
+        assert_eq!(queues.reads_in_flight(), 1);
+        release.notify_one();
+        wait_for_reads_to_end(&queues).await;
+
+        let third = world.signal(3);
+        assert_eq!(world.enqueue(&queues, third), Enqueued::Queued);
+        assert_eq!(
+            world.next().await,
+            ("2026-01-01T00:00:00.003Z".into(), Some(true))
+        );
+        assert_eq!(world.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(world.store.log_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(world.store.key_owner_calls.load(Ordering::SeqCst), 1);
+        wait_until_free(&queues, &world.sender()).await;
+    }
+
+    /// Two drains (two senders of one signer, in two spaces) that need the signer while its read
+    /// runs cause one read, and both are verified by it.
+    #[tokio::test]
+    async fn two_drains_for_one_unknown_signer_cause_one_read() {
+        let mut world = World::new(178);
+        let queues = SignalQueues::new();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *world.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let (first, second) = (world.signal(1), world.signal(2));
+        let other = SenderKey::new("other language", &world.signal(2).author);
+        assert_eq!(world.enqueue(&queues, first), Enqueued::Queued);
+        entered.notified().await;
+        assert_eq!(world.enqueue_as(&queues, other, second), Enqueued::Queued);
+        release.notify_one();
+        let mut seen = vec![world.next().await, world.next().await];
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("2026-01-01T00:00:00.001Z".to_string(), Some(true)),
+                ("2026-01-01T00:00:00.002Z".to_string(), Some(true)),
+            ]
+        );
+        assert_eq!(world.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(world.store.log_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(world.store.key_owner_calls.load(Ordering::SeqCst), 1);
+        wait_until_free(&queues, &world.sender()).await;
+        wait_for_reads_to_end(&queues).await;
+    }
+
+    /// One space that fills its limit of waiting senders does not stop a sender of another
+    /// space; the overall limit still holds.
+    #[tokio::test]
+    async fn a_space_at_its_sender_limit_leaves_room_for_other_spaces() {
+        let world = World::new(179);
+        let queues = SignalQueues::with_limits(8, 2, 3, Duration::from_secs(30));
+        let entered = Arc::new(Notify::new());
+        // Never released: the senders stay waiting.
+        *world.store.pause_store.lock().unwrap() = Some((entered.clone(), Arc::new(Notify::new())));
+        let signal = world.signal(1);
+        let sender = |space: &str, n: u8| SenderKey::new(space, &format!("{}-{n}", signal.author));
+        for n in 0..2 {
+            assert_eq!(
+                world.enqueue_as(&queues, sender("busy", n), signal.clone()),
+                Enqueued::Queued
+            );
+        }
+        entered.notified().await;
+        assert_eq!(
+            world.enqueue_as(&queues, sender("busy", 2), signal.clone()),
+            Enqueued::Dropped
+        );
+        assert_eq!(
+            world.enqueue_as(&queues, sender("quiet", 0), signal.clone()),
+            Enqueued::Queued
+        );
+        // The overall limit of 3: a fourth waiting sender of any space is dropped.
+        assert_eq!(
+            world.enqueue_as(&queues, sender("third", 0), signal.clone()),
+            Enqueued::Dropped
+        );
+    }
+
     /// A store that never answers: the waiting signals are published in order, unverified,
-    /// once the read times out, and no later signal of the drain reads again.
+    /// once the wait times out, with one read in flight (not one per signal), and a signal of
+    /// the sender that comes later waits on that read instead of starting another.
     #[tokio::test]
     async fn a_store_that_never_answers_delivers_the_signals_unverified_in_order() {
         let mut world = World::new(175);
-        let queues = SignalQueues::with_limits(8, 8, Duration::from_millis(50));
+        let queues = SignalQueues::with_limits(8, 8, 8, Duration::from_millis(50));
         let entered = Arc::new(Notify::new());
         // Never released.
         *world.store.pause_store.lock().unwrap() = Some((entered.clone(), Arc::new(Notify::new())));
@@ -446,6 +696,14 @@ mod tests {
         assert_eq!(world.reads.load(Ordering::SeqCst), 1);
         assert_eq!(world.store.log_calls.load(Ordering::SeqCst), 1);
         wait_until_free(&queues, &world.sender()).await;
+        assert_eq!(queues.reads_in_flight(), 1);
+        let later = world.signal(5);
+        assert_eq!(world.enqueue(&queues, later), Enqueued::Queued);
+        let (timestamp, valid) = world.next().await;
+        assert_eq!(timestamp, "2026-01-01T00:00:00.005Z");
+        assert_ne!(valid, Some(true));
+        assert_eq!(world.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(world.store.log_calls.load(Ordering::SeqCst), 1);
     }
 
     /// Over the limit of a sender's queue, the newest signal is dropped and the others keep
@@ -453,7 +711,7 @@ mod tests {
     #[tokio::test]
     async fn a_signal_over_a_limit_is_dropped() {
         let mut world = World::new(176);
-        let queues = SignalQueues::with_limits(2, 1, LOG_READ_TIMEOUT);
+        let queues = SignalQueues::with_limits(2, 8, 1, LOG_READ_TIMEOUT);
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         *world.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
