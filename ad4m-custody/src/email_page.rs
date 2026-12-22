@@ -19,6 +19,11 @@
 //!
 //! The token, the state and the address are never logged, and no `Debug` here prints them. The
 //! address never reaches this computer at all.
+//!
+//! Known limit: the page URL, with `state`, goes to the OS opener as an argument, so another
+//! local account can read it in the process list while the opener runs. With it, that account can
+//! end the check (`error=cancelled`) or send a token it got for this DID with its own address.
+//! This needs a second account on the same computer at that moment.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -224,6 +229,8 @@ async fn serve(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
+                // No limit on connections: with one, slow local clients could crowd out the
+                // browser's answer. Each connection ends within `IO_TIMEOUT`.
                 if let Ok((stream, _)) = accepted {
                     connections.spawn(read_one(stream, host.clone(), state.clone()));
                 }
