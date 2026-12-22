@@ -607,7 +607,7 @@ them against those two guards.
   the same frame a failed check sends. A grant revoked before the socket starts serving gives an
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
-  `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
+  `user.logout` gets its answer (the SDK rejects only the call a 401 reply answers, and fails auth when the socket closes, or after a 2 s safety timer, so a call that ends its own session still gets its reply); each call's `cancel_token` is a child of the socket's token, so
   calls still running are cancelled (401), except mutations that already attempted a language
   interaction: those finish to retain their result or partial-effects error. A socket whose token opens no session is closed
   by `close_refused` right after the upgrade, which then reads (and ignores) what the client
