@@ -65,7 +65,7 @@ request box), is informative.
   bot mark, plus `"recovery"` exactly when `recoveryKey` is set; a fresh record key and nonce
   every version. The store checks the set with `record::check_sealed`.
 - **A record is signed by its writer** (`coasys:private-record`, `record::verify_envelope`): a
-  device key without the bot mark valid at the head, or the current master, when it writes.
+  device key without the bot or the browser mark valid at the head, or the current master, when it writes.
   `check_sealed` (the store, on a write) verifies the signature against the log at its head;
   the AAD binds `scid`, `version`, `recoveryKey` and `keyHash`. `keyHash` (signed, the hash of
   the record key) makes every reader of one envelope read one plaintext: `open_record` refuses a

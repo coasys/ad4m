@@ -210,7 +210,7 @@ impl Store {
         }
     }
 
-    /// `POST /v1/notes/{scid} {token}`: a signed request by a non-bot device key valid at the head
+    /// `POST /v1/notes/{scid} {token}`: a signed request by a device key without the bot or the browser mark valid at the head
     /// or the current master key, then the redeem, then the note stored. `409 already-vouched`
     /// when the log has a note (checked before the redeem, so no token is spent on it, and again
     /// when it is stored).
@@ -220,9 +220,12 @@ impl Store {
         incoming: &Incoming<'_>,
     ) -> Result<VouchNote, ApiError> {
         let did = did_of(scid);
-        let signer = self
-            .verify_request(incoming, Some(&did), Signer::AnyKey)?
-            .key_id;
+        let verified = self.verify_request(incoming, Some(&did), Signer::AnyKey)?;
+        let signer = verified.key_id;
+        // Before the redeem: a web page's key spends no token and takes no note slot.
+        if !verified.chain.state().speaks_for_person(&signer) {
+            return Err(not_the_persons());
+        }
         let token = note_token(incoming.body)?;
         let vouched = {
             let conn = self.db.lock()?;
@@ -240,10 +243,7 @@ impl Store {
             // the requesting key since it was verified. It is checked again here, in the
             // transaction that takes the identity's one note slot.
             if !self.speaks_for(&tx, scid, &signer)? {
-                return Err(ApiError::forbidden(
-                    "vouch",
-                    "the requesting key no longer speaks for the identity",
-                ));
+                return Err(not_the_persons());
             }
             put_note(&tx, scid, &note, now)?;
             tx.commit()?;
@@ -252,12 +252,13 @@ impl Store {
     }
 
     /// True when the key `key_id` is valid at the stored head of `scid` and the identity is not
-    /// frozen: what [`Store::verify_request`] checked of the key, read again on `conn`.
+    /// frozen, which [`Store::verify_request`] checked too, and the key is no bot's and no browser's.
     fn speaks_for(&self, conn: &Connection, scid: &str, key_id: &str) -> Result<bool, ApiError> {
         let Some(chain) = self.held_chain(conn, scid)? else {
             return Ok(false);
         };
         Ok(crate::db::freezing_fork(conn, scid, &chain)?.is_none()
+            && chain.state().speaks_for_person(key_id)
             && chain.state().key_valid_at(key_id, chain.head().seq))
     }
 
@@ -280,6 +281,13 @@ impl Store {
         }
         self.log_page(scid, from)
     }
+}
+
+fn not_the_persons() -> ApiError {
+    ApiError::forbidden(
+        "vouch",
+        "the requesting key does not speak for the identity",
+    )
 }
 
 /// The `token` of a `{token}` body (`400 malformed` for any other shape).

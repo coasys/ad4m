@@ -107,8 +107,8 @@ A device key has one of three flat forms, and no other member:
 ```
 
 The first is a standing key, the second a bot key: a device key with the bot mark. The third is
-a browser key: the key of a web page, with the browser mark. It signs web logins and requests to
-the store, and nothing it signs besides counts as the person's word. All are valid until an event ends them: a key's validity over time comes from the log's ordered
+a browser key: the key of a web page, with the browser mark. It signs web logins and reads
+at the store, and nothing it signs besides counts as the person's word. All are valid until an event ends them: a key's validity over time comes from the log's ordered
 events, never from a reader's clock. A log holds nothing else: no names, device
 models, addresses, endpoints, emails or free text. The private record, kept outside the log,
 holds names. `fold` does not read `offer` or
@@ -751,7 +751,7 @@ key from its configuration, or fetches it from the service (`GET /key`).
 
 A host may require a note for every new log: without a `vouch`, a new log is `403
 vouch-required`, a proof of work included. `POST /notes/{scid} {token}`, signed by a device key
-without the bot mark valid at the head or by the current master, attaches a note to a log the
+without the bot or the browser mark valid at the head or by the current master, attaches a note to a log the
 host holds (`201` and the note; `409 already-vouched` when the log has one, checked before the
 token is redeemed). A log page that holds the head carries `note` and `vouched` (true when the
 note verifies under a trusted key); a page below the head carries neither, since pages below
@@ -816,7 +816,7 @@ binds the recipient's bytes, so its holder could not open a seal to another enco
 
 **Inbox addresses.** Before a device joins, its device string gives the pre-join address
 `base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))` (raw digest), written
-`pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot mark has no
+`pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot or the browser mark has no
 inbox. The device string's `r` (16 random bytes) is the secret that the QR code carries from the
 device to the holder that scans it: it enters the pre-join seal (below) and, on this path, the match code
 both devices show (`match_input` adds `"r"` and the claim's `"reveal"`, section 11; vector
@@ -898,12 +898,12 @@ null, "keyHash": keyHash})`, ciphertext in base64url. `keyHash` is the hash (sec
 32-byte record key: a reader refuses a wrap that holds any other key, so a writer cannot wrap
 different keys to different readers and give them different plaintexts under one envelope (the
 cipher's tag does not commit to its key). The writer signs the whole envelope: `signer` is its key id,
-a device key without the bot mark valid at the head or the current master, and `sig` (base58btc
+a device key without the bot or the browser mark valid at the head or the current master, and `sig` (base58btc
 multibase) is that key over `signing_bytes("coasys:private-record", {scid, version, wrapped,
 keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
 `recoveryAttestation` as `null`. A host checks the signature against the log at its head before
 it keeps a write: anyone can seal to the log's public keys, so an unsigned or wrongly signed
-envelope, or one by a key revoked, rotated out or with the bot mark, is refused. A host also
+envelope, or one by a key revoked, rotated out or with either mark, is refused. A host also
 refuses an envelope with no reader (no wrap and no recovery key), a ciphertext of 16 bytes or
 less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), a
 reader's key (the recovery key included) that is also the `enc` of another key the log has ever
@@ -922,7 +922,7 @@ over `signing_bytes("coasys:record-receipt", {scid, version, envelope, seq, kelH
 field, that the receipt names this identity, the record's version and this envelope, that a
 store key it trusts for heads signed it, that its log has reached `seq` (else it reads
 the log first) and that its log's event at `seq` has the hash `kelHash` (else the store admitted
-the write on another branch of the log, and the reader refuses it); then that the envelope's `signer` was a device key without the bot mark or the
+the write on another branch of the log, and the reader refuses it); then that the envelope's `signer` was a device key without the bot or the browser mark or the
 master key valid at `seq`, and signed it, and that no `revoke` of a writing device key names a
 `since` (K17, in ms) with `floor(since / 1000) <= time`: from `since` on the person does not
 trust the key, so what the host accepted from it then does not count. A `revoke` that omits
@@ -966,7 +966,8 @@ only by the operation that keeps the key, never by an earlier unlock — a vault
 outlives the kept slot it was taken from, so a mark written from it could re-advertise a copy
 a removal on the shared vault already took. The record
 key is sealed (above) with `info = "coasys:record" ‖ 0x00 ‖ scid` to the `enc` key of every
-device key valid at the head without the bot mark (`wrapped[keyId]`), and to `recoveryKey` when
+device key valid at the head without the bot mark, a linked browser's among them: it reads the
+record and never writes it (`wrapped[keyId]`), and to `recoveryKey` when
 set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log. A later version is not
 sealed to a device key the log has revoked. It is still sealed to the recovery key when one
 counts. `version` rises by one with each write (a host refuses any
@@ -1096,7 +1097,7 @@ masterIndex, vault, n, sig, masterSig}`, where `sig` (base58btc multibase) is de
 `holdsMaster` is a boolean with `masterIndex`, `vault` (the vault id of the copy) and `masterSig` left out when it is `false`, and
 `masterSig` is master `masterIndex` over the same bytes. A fact is the word of the device of
 `keyId` when `scid` is this identity, `sig` verifies against that device key, and the key is
-valid at the head and has no bot mark. It says the device keeps a master key only when, besides,
+valid at the head and has neither the bot nor the browser mark. It says the device keeps a master key only when, besides,
 `holdsMaster` is `true`, `masterIndex` names a master the log lists and `masterSig` verifies
 against that master's key. A device that removed the master key still has its device key, so
 `sig` alone is no proof of custody: `masterSig` is. An executor signs `sig`
@@ -1144,7 +1145,7 @@ A pending revocation's `reason` is `left-host` or `account-deleted`. A device
 entry's `operator` is absent, `null` or a bare `did:scid`, never a DID URL: a writer seals no
 record with another value, and a reader refuses to open one.
 
-**The request box.** A device key without the bot mark posts `{body, expires}` with `body`
+**The request box.** A device key without the bot or the browser mark posts `{body, expires}` with `body`
 `{kind: "send-master"}` or `{kind: "confirm-revoke", keyIds, rotate}`; `expires` lies at most 7
 days ahead. A poster sends the post as `JCS({body, expires})`, the bytes its signed store
 request's `bodyHash` covers; a host refuses any other bytes (`400 canonical`), even when they
@@ -1153,7 +1154,7 @@ with the signed store request it came with, so a reader checks the poster itself
 (`verify_posted` in the core): the request names the identity, `POST /v1/requests/<scid>`,
 the poster's key id as `keyId` and the hash of `JCS({body, expires})` as `bodyHash`; its
 `kelSeq` and `kelHash` name a position of the reader's log (a reader whose log has not
-reached `kelSeq` reads the log first); the poster is a device key without the bot mark valid
+reached `kelSeq` reads the log first); the poster is a device key without the bot or the browser mark valid
 at `kelSeq` and at the reader's head, so a request of a key revoked since does not count, as
 the host drops it with the revocation; and its `coasys:store-request` signature verifies. The
 store request's own `expires` and `store` are not read. A host keeps at most 16 open requests

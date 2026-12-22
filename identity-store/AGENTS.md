@@ -70,7 +70,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `PUT /inbox/pre/{a}` `{sealed, bind:{scid, offerId, sign}, ttl?}` (no `r`: a body with it is `400`) + master-signed request | `201 {id, expires}` (expires = the offer's, or `ttl` from now when sooner) · `400` (`ttl` 0 included) · `403 writer` · `413` · `429 identity` (2 messages per writing identity at the address, 2 per offer over every address, or the bucket) |
 | `GET /inbox/pre/{a}?after=&wait=` `X-Coasys-Inbox` | `200 [InboxMessage]` by `seq`, one page · `403 signer`/`store` |
 | `DELETE /inbox/pre/{a}/{id}` `X-Coasys-Inbox` | `204` · `403 signer`/`store` · `404` |
-| `PUT /inbox/{scid}/{keyId}` `{sealed, ttl?}` + master-signed request | `201 {id, expires}` (`ttl` seconds, at most and by default 30 days) · `400` (`ttl` 0 included) · `403 writer` · `404` no such key valid at the head without the bot mark · `413` · `429 identity` (16 messages, or the bucket) |
+| `PUT /inbox/{scid}/{keyId}` `{sealed, ttl?}` + master-signed request | `201 {id, expires}` (`ttl` seconds, at most and by default 30 days) · `400` (`ttl` 0 included) · `403 writer` · `404` no such key valid at the head without the bot or the browser mark · `413` · `429 identity` (16 messages, or the bucket) |
 | `GET /inbox/{scid}/{keyId}?after=&wait=` signed by `keyId` | `200 [InboxMessage]` by `seq`, one page · `403 signer` |
 | `DELETE /inbox/{scid}/{keyId}/{id}` signed by `keyId` | `204` · `403 signer` · `404` |
 | `GET /private/{scid}` signed (device key or master) | `200 {record: SealedRecord, receipt: RecordReceipt}` · `403` · `404` none yet |
@@ -128,7 +128,8 @@ tests name them by these names.
    2. the offer's signer is still the current master key;
    3. the offer's confirm time (`expires` + `CONFIRM_GRACE_S`) has not passed;
    4. the `add` lists one key, and its `sign`, `enc` and `coSig` are the claim's;
-   5. a bot offer adds a bot key, and only a bot offer adds a bot key;
+   5. a bot offer adds a bot key and a browser offer a browser key, and no other offer adds
+      either; a browser's claim does not say `canKeepMaster`;
    6. the append spends the claim and closes the offer, in the append's transaction.
 
    Conditions 2–5 are the core's `link::check_add`. A failure is `403 {error:"claim"}`.
@@ -458,7 +459,8 @@ tests name them by these names.
   An acknowledgement checks the reader and deletes in one transaction.
   Pre-join messages go whenever their offer leaves `open` (`offers::end`, the claim,
   `supersede`, `refresh`).
-- **Record rules.** Readers and writers are the identity's device keys without the bot mark and
+- **Record rules.** Readers are the identity's device keys without the bot mark, writers those without the
+  browser mark too, and both
   the current master (`Signer::AnyKey`). The envelope must be signed by its writer, a device key
   without the bot mark valid at the head or the current master (`record::verify_envelope`,
   `400 signer`/`signature`; the writer need not be the request's signer), and wrapped to
@@ -480,7 +482,7 @@ tests name them by these names.
   receipt, after the signed request's checks, and takes no token. The signed
   request is checked inside the write's transaction (`Store::verify_request_in`), against the
   held fold at the head it reads; the request box's post and delete do the same.
-- **Request box rules.** Only a device key without the bot mark posts (a master gets
+- **Request box rules.** Only a device key without the bot or the browser mark posts (a master gets
   `403 signer`); a new `send-master` replaces the poster's older one; a request lives at most 7
   days; the poster or the current master deletes. The stored `signed` is the post's own signed
   request, so a reader checks the poster without trusting the store.

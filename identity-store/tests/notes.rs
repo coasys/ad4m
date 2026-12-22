@@ -364,6 +364,26 @@ async fn a_note_request_by_the_master_is_201_and_by_a_key_revoked_at_the_head_40
     assert!(page(&t, &alice).await.vouched);
 }
 
+/// A web page's key takes no note slot of the identity, and spends no token on trying.
+#[tokio::test]
+async fn a_note_request_by_a_browsers_key_is_403_and_redeems_nothing() {
+    let (t, server) = world().await;
+    server.give("t-alice", "alice@example.org");
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let page_key = common::agent::Device::new("alice browser");
+    let id = t
+        .link(
+            &mut alice,
+            &page_key,
+            ad4m_identity_core::link::OfferKind::Browser,
+        )
+        .await;
+    let refused = ask_note(&t, &alice, &id, &page_key.key, "t-alice").await;
+    assert_error(&refused, StatusCode::FORBIDDEN, "vouch");
+    assert_eq!((server.redeems(), t.count("notes")), (0, 0));
+}
+
 #[tokio::test]
 async fn a_restarted_store_reads_vouched_by_fetching_the_service_key_and_not_under_another_key() {
     let (t, server) = world().await;

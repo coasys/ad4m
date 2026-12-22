@@ -4544,6 +4544,77 @@ async fn a_retry_marks_offered_only_the_devices_that_do_not_hold_the_master_key(
     );
 }
 
+/// A browser's key asks for nothing: the store refuses its posts, and the holder's app refuses a
+/// request it signed even when a store serves one.
+#[tokio::test]
+async fn a_browsers_request_is_neither_posted_nor_answered() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let page = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 19).await;
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Browser,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let claimed_page = claim(&page, &flow.link(), None).await.unwrap();
+    let claimed = flow.wait_for_claim().await.unwrap();
+    let linked = flow
+        .confirm(&claimed, entry("Browser", DeviceKind::Browser), false)
+        .await
+        .unwrap();
+    join(&page, &claimed_page["offerId"]).await;
+    assert!(ask_for_master(&page, None).await.is_err());
+    assert!(ask_confirm_revoke(&page, &did, &["d1".into()], false, None)
+        .await
+        .is_err());
+
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let chain = fold_page(&a.fake().log(&scid).await.unwrap());
+    let unlocks = vault.unlocks().len();
+    for body in [
+        json!({"kind": "send-master"}),
+        json!({"kind": "confirm-revoke", "keyIds": ["d1"], "rotate": false}),
+    ] {
+        let expires = SystemClock.now() + 600;
+        let post = json!({ "body": body, "expires": expires });
+        let path = format!("/v1/requests/{scid}");
+        let header = page
+            .fake()
+            .device_request("POST", &path, Some(&post))
+            .await
+            .unwrap();
+        let signed: Value = {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(header);
+            serde_json::from_slice(&bytes.unwrap()).unwrap()
+        };
+        let request: ad4m_ldk::identity::DeviceRequest = serde_json::from_value(json!({
+            "id": "r1", "body": body, "by": linked.key_id, "created": expires - 600,
+            "expires": expires, "signed": signed,
+        }))
+        .unwrap();
+        assert!(matches!(
+            check_poster(&request, &did, &chain),
+            Err(ClientError::Poster(_))
+        ));
+        let answered = answer(&a, &vault, &did, &request, &SystemClock, &OsRandom).await;
+        assert!(
+            matches!(answered, Err(ClientError::Poster(_))),
+            "{answered:?}"
+        );
+    }
+    assert_eq!(vault.unlocks().len(), unlocks);
+}
+
 /// A device asks for the master key; the holder checks the poster, sends the key, marks the
 /// device offered and deletes the request. A request whose body changed after it was signed,
 /// or that names another poster, is refused; one asking for a rotation is left for it.
