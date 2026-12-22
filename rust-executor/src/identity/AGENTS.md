@@ -75,7 +75,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   lives in the pending entry); a wrong try spends the code. **A web login never holds the
   operator role**, also on the operator record's identity: it gets the grant of the agent that
   speaks for the identity, within the capabilities it asked for (`not-known` when none does).
-  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. A web statement is signed by a master key (`SessionKey::master`): `may_sign_for` admits a master only for a web statement, so a native statement from it is refused and a master never gets the operator role. A rotated-away master reads as revoked and ends its grants. A web renewal statement
+  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. A web statement is signed by a master key (`SessionKey::master`): `may_sign_for` admits a master only for a web statement, so a native statement from it is refused and a master never gets the operator role. A browser linked by its own device key signs web statements too; `KeyRecord` has no mark for it, so a native statement signed by it is taken like an app's, with the operator role on the operator identity (the site's code signs none). A rotated-away master reads as revoked and ends its grants. A web renewal statement
   must name that origin (`grant`; a native statement never renews a web grant).
   A login for a key the cached log does not list reads the store once more, at most once per
   identity per `UNLISTED_READ_FLOOR` (`Resolver::unlisted_read_due`). `agent.signSessionStatement`

@@ -522,6 +522,20 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   single claim an offer takes, and, for a scanned device string, the offer bound to that
   device's key; the match code catches a claim by another device than the one in front of
   the person.
+- **A browser linked by a phone's page** ("link this browser") shows its device string as a link,
+  `https://coasys.id/d#<device string>`. The page that scans it holds the master key, so it asks
+  the person to type the code the other screen shows, and never shows a code itself: whoever
+  forwarded the QR code must also get the person to type a code. One typed code per scan, within
+  180 seconds. The asking browser cannot know the code before the scan (the phone draws the
+  offer id after it) and can change nothing in it afterwards; the host never sees `r`, so it
+  cannot compute the code. Two attacks stay. An attacker who talks to the person live can pass on
+  both the QR code and the code. An attacker who replaces the QR code on its way, and has read the
+  real one, can grind an offer of its own identity (2^30 hashes, seconds) until the real browser
+  shows the code the phone expects. So the computer's page names the identity it is about to
+  join before it shows the code.
+- The log does not mark a browser's key. It is a standing key: a verifier counts its
+  signatures as the person's, like any app's. Only `canKeepMaster` in the claim, which the key's
+  co-signature in the `add` covers, sets apart a key that may be sent the master key.
 - The core reads no clock. Expiries are compared with the caller's trusted time.
 - A generic DID Core verifier ignores `coasys:bot`. Bot keys sit outside `authentication` and
   `assertionMethod`, so such a verifier never takes a bot's signature as the person's.

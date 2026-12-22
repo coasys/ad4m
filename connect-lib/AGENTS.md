@@ -1,8 +1,8 @@
 # @coasys/connect
 
 The app's side of Coasys Connect on the web. It replaces `@coasys/ad4m-connect`: no dialog, no
-host browser, no token in storage. A web-only person's master key is sealed on coasys.id (no
-device key is ever in a browser); the library reaches it by a popup the app's click opens
+host browser, no token in storage. A web-only person's master key is sealed on coasys.id (or that
+site has a linked browser's own device key; the app's page never has a key); the library reaches it by a popup the app's click opens
 (`src/popup.ts`) and `postMessage` (`src/messages.ts`). coasys.id runs top level, never as a
 signing iframe: browsers partition a frame's storage by the top-level site.
 
