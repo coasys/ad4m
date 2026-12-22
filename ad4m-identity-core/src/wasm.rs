@@ -83,6 +83,7 @@
 
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 use crate::browser_link;
 use crate::device::{self, EncKey as Enc};
@@ -292,7 +293,7 @@ fn master_of(master: &JsValue) -> Result<MasterKey, JsValue> {
     if !secret.is_instance_of::<js_sys::Uint8Array>() {
         return Err(malformed("a master key's secret is a Uint8Array"));
     }
-    let bytes = zeroize::Zeroizing::new(js_sys::Uint8Array::from(secret).to_vec());
+    let bytes = Zeroizing::new(js_sys::Uint8Array::from(secret).to_vec());
     MasterKey::from_parts(index, &bytes).map_err(failed)
 }
 
@@ -558,15 +559,23 @@ impl EncKeyJs {
 
     /// The key with this 32-byte secret.
     #[wasm_bindgen(js_name = fromSecret)]
-    pub fn from_secret(secret: &[u8]) -> Result<EncKeyJs, JsValue> {
+    pub fn from_secret(secret: &js_sys::Uint8Array) -> Result<EncKeyJs, JsValue> {
+        // Copied by hand into a wiped buffer: a `&[u8]` argument leaves a copy in WASM memory.
+        if secret.length() != 32 {
+            return Err(malformed("a key is 32 bytes"));
+        }
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        secret.copy_to(&mut bytes[..]);
         Ok(EncKeyJs {
-            key: Enc::from_secret(secret_of(secret)?),
+            key: Enc::from_secret(*bytes),
         })
     }
 
-    /// The 32-byte secret. Only a surface that keeps the key beyond one link asks for it.
-    pub fn secret(&self) -> Vec<u8> {
-        self.key.secret().to_vec()
+    /// The 32-byte secret. Only a surface that keeps the key beyond one link asks for it. The
+    /// copy in WASM memory is wiped; the page wipes its own (`fill(0)`) once it has sealed it.
+    pub fn secret(&self) -> js_sys::Uint8Array {
+        let secret = Zeroizing::new(self.key.secret());
+        js_sys::Uint8Array::from(&secret[..])
     }
 
     /// The public key as a multikey.
