@@ -447,7 +447,7 @@ tests name them by these names.
   write's `ttl`; a joined message lives for `ttl`, at most and by default 30 days (a `Master`
   message is sent with 24 hours, `InboxBody::ttl_s`; the store cannot see the kind). A joined write
   needs the current master (`403 writer`) and a receiving device key valid at the head without
-  the bot mark (`404`). The signed request (`Store::verify_request_in`) and each check run
+  the bot or the browser mark (`404`). The signed request (`Store::verify_request_in`) and each check run
   inside the write's transaction, on the log's fold at the head that transaction reads
   (`Store::held_chain`, no replay) and the offers as it reads them, so a revoke or an offer
   change that lands first is seen. A joined inbox is
@@ -462,7 +462,7 @@ tests name them by these names.
 - **Record rules.** Readers are the identity's device keys without the bot mark, writers those without the
   browser mark too, and both
   the current master (`Signer::AnyKey`). The envelope must be signed by its writer, a device key
-  without the bot mark valid at the head or the current master (`record::verify_envelope`,
+  without either mark valid at the head or the current master (`record::verify_envelope`,
   `400 signer`/`signature`; the writer need not be the request's signer), and wrapped to
   exactly the log's readers at the head, none of whose keys is another key's `enc`
   (`record::check_sealed`, `400 wrapped`), its version must be the stored one plus

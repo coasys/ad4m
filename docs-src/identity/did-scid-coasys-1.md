@@ -819,7 +819,7 @@ binds the recipient's bytes, so its holder could not open a seal to another enco
 `pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot or the browser mark has no
 inbox. The device string's `r` (16 random bytes) is the secret that the QR code carries from the
 device to the holder that scans it: it enters the pre-join seal (below) and, on this path, the match code
-both devices show (`match_input` adds `"r"` and the claim's `"reveal"`, section 11; vector
+both devices show (`match_input` adds the string's `"kind"`, `"r"` and the claim's `"reveal"`, section 11; vector
 `link.json` `matchDeviceString`), and a
 device never sends it to a host.
 
