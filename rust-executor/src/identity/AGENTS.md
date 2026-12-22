@@ -331,8 +331,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   profile's verdict: a revocation the refresh brings in does not touch a profile anchored
   before it. Offline policy: when that refresh fails (the store unreachable or behind, a
   conflict, a fork) the cached trusted head
-  answers, and the failed attempt counts as the window's read, so an unreachable store is tried
-  once per window per log, not on every read.
+  answers. `Resolver::prepare` reads a log whose head the store confirmed once per window; one it
+  did not confirm (a failed read, an unreachable store) again after `REFRESH_RETRY` (5 s), so a
+  signal waits for no more than that, and a store down is not asked on every batch.
 - An agent keeps the first identity it joined (`identity_agents`); `agent.status` and
   `agent.get` carry it as `identity` only while the agent speaks for it
   (`IdentityService::identity_of`: `key_speaks_for` at the trusted seq, no store read), so after
@@ -396,7 +397,11 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   bytes the proof names, then `verdict::judge` on what the key map holds. The check does no
   I/O, so it runs the same in the store, in flows and in every recompute.
   `identity::prepare_link_signers` fills the key map first (`persist_link_diff`, the
-  re-check). A telepresence signal is judged the same way: `handle_telepresence_signal_from_link_language`
+  re-check). A signal an agent of this executor signs and routes to its own agents
+  (`sendSignal`, `sendBroadcast`: the local delivery and the loopback) is judged on the own
+  exemption (`PerspectiveExpression::verify_own_signatures`, `check_signed_own`), and
+  `build_signed_perspective` decorates its links the same way, so the envelope the receiver
+  recomputes matches. Any other telepresence signal is judged the same way as a link: `handle_telepresence_signal_from_link_language`
   verifies on the key map at once, and a signal whose signature holds but is not `valid`
   (`PerspectiveExpression::awaits_signer_logs`) is judged again after
   `identity::prepare_signers` read its signers' logs. That happens in
@@ -445,7 +450,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   counts (`valid`) only when the store confirmed the signer's trusted head (`accept`,
   `KeyMap::note_confirmed`) less than `ADMIT_FRESHNESS` ago, whatever its anchor: an older
   head may miss a revocation of the key. Otherwise the link is `cantCheck`, and `prepare`
-  re-reads the log (at most once per window); with the store unreachable it stays
+  re-reads the log (once per window, or every `REFRESH_RETRY` while the head stays
+  unconfirmed); with the store unreachable it stays
   `cantCheck` and the 60 s re-check tries again. Exempt: a link this executor signs during
   the call that writes it (`addLink`, `addLinks`, `linkMutations`, `updateLink`, `commitBatch`
   and the paths through them — `check_signed_own`, the store's `own` write), so local links

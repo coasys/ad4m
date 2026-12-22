@@ -49,6 +49,10 @@ const PAGE_EVENTS: usize = 256;
 /// How long (seconds) a log refreshed from the configured store may admit a key before the
 /// next admission refreshes it again ([`verify_expression`]).
 pub const ADMIT_FRESHNESS: u64 = 60;
+/// How long (seconds) after a read of a log [`Resolver::prepare`] leaves it alone although the
+/// store confirmed no head in the last [`ADMIT_FRESHNESS`]: a read that failed, or ended on a
+/// head the store did not confirm, is tried again after this, not after the whole window.
+pub const REFRESH_RETRY: u64 = 5;
 /// The most signers the key map does not know that one [`Resolver::prepare`] asks the key
 /// index about; the rest wait for a later batch or the re-check.
 pub const DISCOVERY_PER_BATCH: usize = 64;
@@ -1223,9 +1227,9 @@ impl Resolver {
     /// it (or unanchored) by the next admission, as [`verify_expression`] does for records.
     /// Offline, a failed refresh confirms nothing: past the window a new link on the cached
     /// head is `CantCheck` ([`KeyMap::admits`] in [`check_signed_with`]) until a read
-    /// succeeds. The failed attempt still counts as the window's read, so an unreachable
-    /// store is tried once per window per log, not on every batch; the periodic re-check
-    /// of `cantCheck` links retries it. At most [`DISCOVERY_PER_BATCH`] signers the key map
+    /// succeeds. A log whose head the store confirmed is read once per window; one it did
+    /// not (a failed read, or an unreachable store) is tried again after [`REFRESH_RETRY`],
+    /// not on every batch, and not only after the window. At most [`DISCOVERY_PER_BATCH`] signers the key map
     /// does not know are looked up per call; the others stay unknown until a later one.
     ///
     /// The returned hold keeps every signer of the batch pending in the key map
@@ -1293,7 +1297,13 @@ impl Resolver {
                     continue;
                 }
             };
-            if !self.cache.refreshed_within(&scid, now, ADMIT_FRESHNESS) {
+            // Read when no read ran in the window, or when the last one confirmed no head
+            // (it failed or ended unconfirmed) and [`REFRESH_RETRY`] has passed: a new link
+            // is `CantCheck` until the store confirms the head.
+            let due = !self.cache.refreshed_within(&scid, now, ADMIT_FRESHNESS)
+                || (!map.admits(&scid, now, ADMIT_FRESHNESS)
+                    && !self.cache.refreshed_within(&scid, now, REFRESH_RETRY));
+            if due {
                 if let Err(e) = self
                     .cache
                     .refresh(self.backend.as_ref(), &did_of(&scid))
@@ -4667,6 +4677,56 @@ mod link_check_tests {
                 "stale head, anchor {anchor:?}"
             );
         }
+    }
+
+    /// A read of a log that ran without the store confirming its head (`refreshed` is young,
+    /// the confirmation is older than `ADMIT_FRESHNESS`) leaves a new link `CantCheck`. The next
+    /// `prepare` reads the log again, however young `refreshed` is, once
+    /// [`REFRESH_RETRY`] has passed since that read: a signal waits for no more than that.
+    #[tokio::test]
+    async fn a_read_that_confirmed_no_head_is_repeated_after_a_short_pause() {
+        let log = TestLog::new(76);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let resolver = resolver_on(store.clone());
+        let device = format!("did:key:{}", log.device.key());
+        let scid = log.scid();
+        let now = super::super::service::now();
+        let link = signed_with(&log.device, Some(0));
+        let judge = |at: u64| check_signed_with(&link, resolver.cache.key_map(), None, at);
+
+        let _hold = resolver.prepare_at(&[(device.clone(), Some(0))], now).await;
+        assert_eq!(judge(now), valid_for(Some(did_of(&scid))), "setup: read");
+
+        // The last read ended without a confirmed head: a failed one counts as read, and
+        // the confirmation is older than the window.
+        let stale = |read_at: u64| {
+            resolver
+                .cache
+                .key_map()
+                .note_confirmed(&scid, now - ADMIT_FRESHNESS - 5);
+            resolver.cache.note_refreshed(&scid, read_at);
+        };
+        stale(now - 1);
+        assert_eq!(
+            judge(now).verdict,
+            LinkVerdict::CantCheck,
+            "setup: stale head"
+        );
+        let reads = store.log_calls.load(Ordering::SeqCst);
+        let _hold = resolver.prepare_at(&[(device.clone(), Some(0))], now).await;
+        assert_eq!(
+            store.log_calls.load(Ordering::SeqCst),
+            reads,
+            "a read a second ago is not repeated"
+        );
+
+        stale(now - REFRESH_RETRY - 1);
+        let _hold = resolver.prepare_at(&[(device.clone(), Some(0))], now).await;
+        assert!(
+            store.log_calls.load(Ordering::SeqCst) > reads,
+            "the head is not confirmed and the last read is past the pause: read again"
+        );
+        assert_eq!(judge(now), valid_for(Some(did_of(&scid))));
     }
 
     /// `DISCOVERY_PER_BATCH` signers the key index fails on every time stand before one it
