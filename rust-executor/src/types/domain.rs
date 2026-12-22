@@ -35,6 +35,10 @@ pub struct RequestContext {
     /// address behind a reverse proxy). `None` outside the WS RPC socket, or on a server that
     /// keeps no connect info.
     pub peer: Option<std::net::IpAddr>,
+    /// The client's address as the trusted-proxy rule resolves it (`AD4M_TRUSTED_PROXIES`): the
+    /// socket peer, or the address a trusted proxy forwards. Rate limits key on it. `None` as
+    /// for `peer`.
+    pub client_ip: Option<String>,
     /// The connection's running-query slots: a query-running call acquires
     /// one before evaluating and holds it until the evaluation has actually
     /// ended. `None` outside the WS RPC dispatcher — those calls are not
@@ -60,6 +64,7 @@ impl RequestContext {
             session: std::sync::Arc::new(session),
             connection_id: None,
             peer: None,
+            client_ip: None,
             query_slots: None,
         })
     }
@@ -98,6 +103,7 @@ impl RequestContext {
             session: std::sync::Arc::new(session),
             connection_id: None,
             peer: None,
+            client_ip: None,
             query_slots: None,
         }
     }
@@ -798,6 +804,59 @@ pub struct RuntimeInfo {
     pub ad4m_executor_commit: Option<String>,
     pub is_initialized: bool,
     pub is_unlocked: bool,
+    /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
+    /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `unytBootstrapUrl`,
+    /// `unytRelayUrl`, `unytAuthUrl`.
+    pub universe: UniverseDescriptor,
+}
+
+/// The universe a `runtime.info` answers for: its name, the hash of the bootstrap seed it runs
+/// on (what clients key their persistent caches on), and the service URLs in use.
+#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UniverseDescriptor {
+    /// `development`, `staging`, `production` or `local`.
+    pub name: String,
+    /// The canonical hash of the bootstrap seed (`sha256:` of its canonical JSON).
+    pub seed_hash: String,
+    /// The Holochain bootstrap service URL in use (a configured override included).
+    pub holochain_bootstrap: String,
+    /// The Holochain relay URL in use (a configured override included).
+    pub holochain_relay: String,
+    /// The hosting index URL (Unyt host accounts, membrane proofs).
+    pub hosting_index: String,
+    /// The identity store this executor uses, when the universe names one: its base URL and the
+    /// store keys it trusts (`url` is `null` when a configured store names no URL).
+    pub identity_store: Option<UniverseIdentityStore>,
+    /// The link server URL neighbourhoods share links through.
+    pub link_server: String,
+    /// The gateway URL the bootstrap store (language bundles) is fetched through.
+    pub bootstrap_store_gateway: String,
+    /// The Unyt signers this universe's `unytJoin` accepts.
+    pub unyt_trusted_signers: Vec<String>,
+    /// The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unyt_bootstrap_url: Option<String>,
+    /// The seed's Unyt relay URL for a non-MainNet signer, when the universe sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unyt_relay_url: Option<String>,
+    /// The seed's Unyt auth server URL for a non-MainNet signer, when the universe sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unyt_auth_url: Option<String>,
+}
+
+/// A seed's or a setting's identity store: the store's base URL and the keys (bare Ed25519
+/// multikeys) its signed heads must carry.
+#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UniverseIdentityStore {
+    /// The store's base URL; `null` when no store is configured.
+    pub url: Option<String>,
+    /// The store keys (multikeys) a signed head must carry.
+    pub keys: Vec<String>,
 }
 
 /// Readiness status returned by the `runtimeReadiness` query.

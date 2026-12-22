@@ -15,8 +15,6 @@ mod startup;
 mod util;
 
 mod agent;
-mod bootstrap_publish;
-mod dev;
 mod expression;
 mod languages;
 mod neighbourhoods;
@@ -189,12 +187,14 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
     login::credential_transport(&executor_url, args.allow_insecure_remote)?;
 
     // `log` and `login` must not read the store: `stored_token` adopts and writes.
+    // A credential a command presents is looked up under the executor's live
+    // seed, read anonymously first — the URL may serve another universe now.
     let stored = if args.admin_credential.is_some() || args.no_capability {
         None
     } else {
         match domain {
             Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => None,
-            _ => login::stored_token(&executor_url)?,
+            _ => login::verified_token(&executor_url).await?,
         }
     };
     let cap_token = command_token(
@@ -296,7 +296,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
                 "admin credential (--admin-credential)".to_string()
             } else if args.no_capability {
                 "none (--no-capability)".to_string()
-            } else if login::stored_token(&executor_url)?.is_some() {
+            } else if login::verified_token(&executor_url).await?.is_some() {
                 "stored token (ad4m login)".to_string()
             } else {
                 "none (loopback without a stored token)".to_string()
@@ -335,6 +335,8 @@ mod client_transport_tests {
     use tokio::io::AsyncReadExt;
 
     const SECRET: &str = "admin-secret-should-not-travel";
+    /// The seed hash the fixtures' token keys are written under.
+    const SEED: &str = "sha256:test-seed";
 
     struct TokenDirGuard {
         previous: Option<std::ffi::OsString>,
@@ -422,7 +424,7 @@ mod client_transport_tests {
         let (_lock, dir, _guard) = hold_token_dir().await;
         let url = "http://203.0.113.55:9";
         ad4m_client::connect::TokenStore::new(dir.path())
-            .set_token(url, crate::login::APP_NAME, SECRET)
+            .set_token(url, SEED, crate::login::APP_NAME, SECRET)
             .unwrap();
         let app = runtime_app(url, None, false);
         let msg = connect_error(&app).await;
@@ -517,7 +519,7 @@ mod client_transport_tests {
     }
 
     /// `ad4m log` reads `ad4m.log` in the executor's default data folder (`~/.ad4m`, or the
-    /// folder of the network this build belongs to). A plaintext remote URL must not
+    /// folder of the universe this build belongs to). A plaintext remote URL must not
     /// refuse it, and the command must not dial.
     #[tokio::test]
     async fn log_reads_the_file_without_connecting() {

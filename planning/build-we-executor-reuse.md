@@ -32,12 +32,12 @@ the nginx-served public commit directory is the existing WE executor-resolution 
 The composite `fetch-ci-executor` action polls that public manifest for up to 45 minutes.
 It requires an exact SHA and Linux x64 platform, an allowlisted filename, compressed
 SHA-256 and exact uncompressed size, then runs `--version` (ABI/startup check) and checks
-the embedded development network seed. The version output does **not** contain a commit;
+the embedded development universe seed. The version output does **not** contain a commit;
 SHA binding is the HTTPS commit-addressed manifest plus checksum, not a fictional version
 SHA comparison. The script installs atomically only after successful verification.
 
 A missing publication (including CircleCI failure/draft gate), timeout, bad checksum,
-wrong SHA/platform, unusable ABI or wrong network logs an explicit source fallback.
+wrong SHA/platform, unusable ABI or wrong universe logs an explicit source fallback.
 The fetch job has an additional 50-minute job limit; failed fetch/upload jobs also select
 the source producer. There is no CircleCI token or other new secret. A checksum is an
 integrity check, not an independent signature: trust remains the existing HTTPS publisher.
@@ -45,9 +45,9 @@ integrity check, not an independent signature: trust remains the existing HTTPS 
 The published Linux binary currently requires glibc 2.39. Fetch/startup runs on Ubuntu 24.04; unpublished Linux Electron packaging uses
 `ubuntu-latest` (currently Ubuntu 24.04) or the opted-in Marvin runner with glibc >=2.39,
 **outside** the existing Ubuntu 22.04 source container. Reused PR AppImages therefore inherit that higher glibc floor; release
-artifacts do not. Unsupported older binaries fail the network/startup checks and rebuild.
+artifacts do not. Unsupported older binaries fail the universe/startup checks and rebuild.
 
-## Network and release boundaries
+## Universe and release boundaries
 
 CircleCI compiles the committed **development** seed. PR builds formerly sealed **staging**,
 which cannot safely accept a development executor. All unpublished app jobs now explicitly
@@ -69,7 +69,7 @@ roughly 90 MB rather than compiling the executor; a miss can add up to 45 minute
 fallback. Native macOS publication is separate future infrastructure work.
 
 Local checks: `python3 scripts/fetch-ci-executor.test.py`, actionlint on the two workflows,
-shellcheck on composite action scripts, and `node --test scripts/network-seed.test.cjs`.
+shellcheck on composite action scripts, and `node --test scripts/universe-seed.test.cjs`.
 A real public download at dev `5d2dc16e9ecbdda0331169549174ab751cd58976` verified checksum,
 400778160-byte decompressed size, startup (`ad4m 0.13.1-staging.29`) and development seed.
 No signing or full multi-platform app build is claimed by those checks.

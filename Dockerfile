@@ -16,9 +16,9 @@
 #                           become ready.
 #   RUN_HOLOCHAIN=true    — include Holochain conductor (false = standalone mode)
 #
-# The image is built from the checkout's seed, so it belongs to the network that seed names:
-# `development` unless `node scripts/network-seed.cjs staging` ran in the checkout first. A
-# /data volume from an image of another network is refused; use a new volume.
+# The image runs the `local` universe (AD4M_UNIVERSE=local): loopback services and the plain-JS
+# languages of bootstrap-languages/local, which need no Holochain and no store. A /data volume
+# from another universe is refused; use a new volume.
 # =============================================================================
 
 ARG RUST_VERSION=1.92
@@ -169,6 +169,8 @@ COPY --chown=builder:builder ad4m-ldk/ ./ad4m-ldk/
 COPY --chown=builder:builder ad4m-hooks/ ./ad4m-hooks/
 COPY --chown=builder:builder link-server/ ./link-server/
 COPY --chown=builder:builder tests/ ./tests/
+# The universe seeds the executor embeds (include_str!).
+COPY --chown=builder:builder seeds/ ./seeds/
 COPY --chown=builder:builder patches/ ./patches/
 COPY --chown=builder:builder hooks/ ./hooks/
 COPY --chown=builder:builder docs-src/ ./docs-src/
@@ -249,12 +251,12 @@ RUN rm -rf /home/builder/deno-local /home/builder/rusty_v8-local \
     && rm -rf /tmp/rustc* \
     && rm -rf /home/builder/.cargo/registry/cache
 
-# ── Generate Docker bootstrap seed ────────────────────────────────────
-# Local bootstrap languages replace Holochain-backed ones for standalone mode.
-# docker/ is copied here (not with the source tree above) so that changes
-# to generate-seed.mjs don't bust the Rust cache.
-COPY --chown=builder:builder docker/ ./docker/
-RUN node docker/generate-seed.mjs docker/bootstrap-languages docker/seed-output
+# ── The local universe's file-storage language address ─────────────────
+# The Flux sources name the file-storage language by the old universe-independent address;
+# stage 2a swaps in this one, the address the `local` seed's `fileStorageLanguage` carries.
+RUN node --input-type=module -e \
+    'import { readLocalLanguages } from "./bootstrap-languages/local/languages.mjs"; process.stdout.write(readLocalLanguages().addresses.fileStorageLanguage)' \
+    > /home/builder/ad4m/local-file-storage-hash.txt
 
 # =============================================================================
 # Stage 2a: WE web frontend (conditional)
@@ -304,15 +306,9 @@ RUN if [ "${INCLUDE_WE}" != "true" ]; then exit 0; fi && \
     pnpm install --no-frozen-lockfile && \
     pnpm --filter "@we/app-web..." --workspace-concurrency=1 run build
 
-# Patch the built WE bundle: replace the hardcoded centralized
-# file-storage language hash with the Docker-local version.
-COPY --from=builder /home/builder/ad4m/docker/seed-output/file-storage-hash.txt /tmp/file-storage-hash.txt
-RUN if [ "${INCLUDE_WE}" = "true" ] && [ -d /we/apps/we-web/dist ]; then \
-      LOCAL_FS_HASH=$(cat /tmp/file-storage-hash.txt) && \
-      find /we/apps/we-web/dist -name '*.js' -exec \
-        sed -i "s/QmzSYwddqhm49PrRMzSrJf3AvmmreXMKtr1u56nbTjBFVmCzS8N/${LOCAL_FS_HASH}/g" {} + && \
-      echo "Patched FILE_STORAGE_LANGUAGE → ${LOCAL_FS_HASH}"; \
-    fi
+# WE names the file-storage language by the system alias `file-storage`, so its bundle needs
+# no patch. The file-storage hash is read below for Flux.
+COPY --from=builder /home/builder/ad4m/local-file-storage-hash.txt /tmp/file-storage-hash.txt
 
 RUN mkdir -p /we-dist && \
     if [ "${INCLUDE_WE}" = "true" ] && [ -d /we/apps/we-web/dist ]; then \
@@ -370,6 +366,8 @@ RUN mkdir -p /opt/ad4m/local-ai /opt/ad4m/local-ai-state && \
 FROM ubuntu:24.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
+# `init` and `run` both read it: the image is the local universe's.
+ENV AD4M_UNIVERSE=local
 
 ARG CADDY_VERSION=2.9.1
 
@@ -405,11 +403,6 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 COPY --from=builder /home/builder/ad4m-bin /usr/local/bin/ad4m
 COPY --from=builder /home/builder/ad4m-executor-bin /usr/local/bin/ad4m-executor
-
-# Docker bootstrap seed, language bundles, and the language-language's store
-COPY --from=builder /home/builder/ad4m/docker/seed-output/docker_seed.json /opt/ad4m/docker_seed.json
-COPY --from=builder /home/builder/ad4m/docker/seed-output/languages/ /opt/ad4m/bootstrap-languages/
-COPY --from=builder /home/builder/ad4m/docker/seed-output/language-language-store/ /opt/ad4m/language-language-store/
 
 # WE web frontend (empty dir if INCLUDE_WE=false)
 COPY --from=we-builder /we-dist/ /opt/ad4m/we-dist/

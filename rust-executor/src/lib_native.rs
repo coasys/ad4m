@@ -14,6 +14,7 @@ pub mod fd_limit;
 mod globals;
 pub mod helpers;
 pub mod holochain_service;
+pub mod hosting;
 pub mod identity;
 pub mod js_core;
 pub mod mcp;
@@ -310,12 +311,66 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // start it (`exit::request_shutdown`), and it exits with the reason they give.
     let shutdown_rx = exit::graceful_stop_channel();
 
-    // A data folder of another network is not run, and nothing in it is opened or swept first:
-    // it holds that network's identities and store. A seed file whose network cannot be read
+    // A data folder of another universe is not run, and nothing in it is opened or swept first:
+    // it holds that universe's identities and store. A seed file whose universe cannot be read
     // refuses the same way. With no `app_data_path`, the folder checked is the default that
     // `prepare` picks later.
-    if let Err(e) = init::check_data_folder_network(&config.data_folder()) {
-        return failed_start(e.to_string());
+    if let Err(e) = init::check_data_folder_universe(&config.data_folder()) {
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
+    }
+
+    if let Err(e) =
+        runtime_service::check_environment_for(runtime_service::selected_universe(), |key| {
+            std::env::var(key).ok()
+        })
+    {
+        // This precedes logger initialization; stderr makes a CLI refusal actionable too.
+        eprintln!("Universe configuration refused: {e}");
+        return refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        );
+    }
+
+    // One executor per data folder, before anything in it is opened or written — the seed
+    // refresh below writes — and before the log rotation: a refused start must not rename
+    // the running executor's log. It reports to stdout.
+    if let Err(e) = exit::hold_data_folder(&config.data_folder()) {
+        crate::logging::init_cli_logging(config.log_config.as_ref());
+        return refused_start(e);
+    }
+
+    // Load the checked seed before prepare resolves transport defaults, so URLs come from
+    // this folder's active seed rather than a second compiled-in default.
+    // An upgraded executor replaces an older built-in seed of the same universe in the folder.
+    // The logger does not exist yet: what the refresh has to say is logged once it does.
+    let seed_refresh = match config.bootstrap_seed {
+        Some(_) => None,
+        None => match init::refresh_stale_seed(&config.data_folder()) {
+            Ok(outcome) => outcome.message().map(str::to_owned),
+            Err(e) => Some(format!("Could not refresh the data folder's seed: {e}")),
+        },
+    };
+    let seed_path = config
+        .bootstrap_seed
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| config.data_folder().join("mainnet_seed.seed"));
+    if seed_path.exists() {
+        let text = std::fs::read_to_string(&seed_path).map_err(|e| e.to_string());
+        match text.and_then(|text| init::check_seed_text(&text).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                if let Err(handle) = load_runtime_seed(seed_path.to_string_lossy().into_owned()) {
+                    return handle;
+                }
+            }
+            Err(e) => {
+                return refused_start(
+                    exit::StartRefused::new(exit::ExitReason::ConfigRefused, e).into(),
+                )
+            }
+        }
     }
 
     // Spawn a task that listens for OS signals (SIGTERM, SIGINT, SIGHUP) and triggers shutdown.
@@ -384,14 +439,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         }
     });
 
-    // One executor per data folder, before anything in it is opened, and before the log
-    // rotation: a refused start must not rename the running executor's log. It reports to
-    // stdout.
-    if let Err(e) = exit::hold_data_folder(&config.data_folder()) {
-        crate::logging::init_cli_logging(config.log_config.as_ref());
-        return refused_start(e);
-    }
-
     // Logging: to rotated files in `log_dir` when set, else to stdout. Respects RUST_LOG.
     match config.log_dir.as_deref() {
         Some(dir) => {
@@ -405,6 +452,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             }
         }
         None => crate::logging::init_cli_logging(config.log_config.as_ref()),
+    }
+    if let Some(message) = seed_refresh {
+        warn!("{message}");
     }
 
     // `exit_with_parent`: end with the process that started us, however it ended. A launcher
@@ -442,7 +492,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     config.prepare();
 
-    if let Err(message) = config.check_admin_credential() {
+    if let Err(message) = config
+        .check_admin_credential()
+        .and_then(|()| config.check_public_service_urls())
+    {
         error!("{}", message);
         panic!("{}", message);
     }
@@ -620,14 +673,19 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // A turn left `running` by the process that just died is interrupted, not still going.
     ai_sessions::service::startup_sweep();
 
-    // The seed names the network's identity store, which the identity module reads below.
+    // The seed names the universe's identity store, which the identity module reads below. A
+    // folder without a seed file starts without the runtime service, as before; a seed file
+    // that is there and fails to load refuses the start.
     info!("Initializing Runtime service...");
-    RuntimeService::init_global_instance(
-        std::path::Path::new(&config.app_data_path.clone().unwrap().to_string())
-            .join("mainnet_seed.seed")
-            .to_string_lossy()
-            .into_owned(),
-    );
+    let seed_path = config
+        .bootstrap_seed
+        .clone()
+        .expect("prepare sets the seed path");
+    if std::path::Path::new(&seed_path).exists() {
+        if let Err(handle) = load_runtime_seed(seed_path) {
+            return handle;
+        }
+    }
 
     // Grants are the allowlist of tokens: load them before the identity module starts its
     // watchers, so a verdict change they answer acts on the loaded grants (a revoked row is
@@ -694,6 +752,16 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         );
     }
 
+    // The config file's `host` section becomes the stored host policy (AR-05 4.3). After the
+    // checks above, so a refused start leaves the stored policy as it was.
+    if let Some(section) = &config.host {
+        if let Err(e) = crate::hosting::policy::seed_from_config(section) {
+            return failed_start(format!(
+                "Could not apply the config file's host section: {e}"
+            ));
+        }
+    }
+
     // Before the AI service loads, so the models the config file names start with it.
     if let Some(ai_settings) = &config.ai_settings {
         ai_service::endpoints::config::apply(ai_settings, |var| std::env::var(var).ok());
@@ -731,6 +799,31 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 error!("Failed to cleanup expired verification codes: {}", e);
             } else {
                 debug!("Cleaned up expired verification codes");
+            }
+        }
+    });
+
+    // Tenants: a joining device key becomes active once the person's log lists it, a join
+    // that never completes expires, and a key the log revoked ends its tenant (AR-05 4.6, 4.8).
+    tokio::spawn(async {
+        let env = crate::hosting::live::LiveEnv;
+        // A leave that finishes here deletes perspectives, so they must be open first.
+        crate::perspectives::opened().await;
+        let mut polls = 0u32;
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+            if !crate::user_management::is_multi_user_enabled() {
+                continue;
+            }
+            // Every 120th poll (10 minutes) also asks the store about each active key.
+            polls = (polls + 1) % 120;
+            let swept = if polls == 0 {
+                crate::hosting::tenants::sweep(&env).await
+            } else {
+                crate::hosting::tenants::sweep_pending(&env).await
+            };
+            if let Err(e) = swept {
+                warn!("tenant sweep failed: {}", e);
             }
         }
     });
@@ -1088,6 +1181,16 @@ fn failed_start(reason: String) -> JoinHandle<Result<(), AnyError>> {
     refused_start(deno_core::anyhow::anyhow!(reason))
 }
 
+/// Loads the seed into the runtime service. A seed that fails to load refuses the start
+/// (`ConfigRefused`, exit 78), so the executor never runs with a seed file it could not read.
+fn load_runtime_seed(path: String) -> Result<(), JoinHandle<Result<(), AnyError>>> {
+    RuntimeService::init_global_instance(path).map_err(|e| {
+        refused_start(
+            exit::StartRefused::new(exit::ExitReason::ConfigRefused, e.to_string()).into(),
+        )
+    })
+}
+
 /// [`failed_start`] with the error itself, so a [`exit::StartRefused`] keeps its exit code.
 fn refused_start(error: AnyError) -> JoinHandle<Result<(), AnyError>> {
     error!("{error}");
@@ -1175,6 +1278,23 @@ pub fn exit_when_api_fails(api_thread: JoinHandle<Result<(), AnyError>>) {
 mod start_tests {
     // Grants that did not load used to panic inside `run`, which the launcher runs in its own
     // process. The failure now comes back through the handle `run` returns.
+
+    // A seed file that exists but fails to load must stop the start with the config exit code,
+    // not leave the executor running without a runtime service.
+    #[test]
+    fn a_seed_that_fails_to_load_refuses_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.json");
+        std::fs::write(&seed, "not json").unwrap();
+        let handle = super::load_runtime_seed(seed.to_string_lossy().into_owned())
+            .expect_err("an unreadable seed refuses the start");
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!(
+            super::exit::exit_code_of(&error),
+            super::exit::ExitReason::ConfigRefused.code()
+        );
+    }
+
     #[test]
     fn a_failed_start_reports_its_reason_through_the_handle() {
         let reason = super::failed_start("Could not load the grants: no database".to_string())
@@ -1182,5 +1302,49 @@ mod start_tests {
             .expect("the handle does not panic")
             .unwrap_err();
         assert_eq!(reason.to_string(), "Could not load the grants: no database");
+    }
+
+    /// A second start on a held folder is refused (79) before the seed refresh
+    /// writes: seed and origin record keep their bytes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_busy_data_folder_is_refused_before_the_seed_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stale seed whose record proves it built-in: a start that got the
+        // lock would refresh it.
+        let mut stale: serde_json::Value = serde_json::from_str(
+            crate::runtime_service::embedded_seed(crate::runtime_service::selected_universe()),
+        )
+        .unwrap();
+        stale["holochainRelay"] = "https://old-relay.example".into();
+        let stale = stale.to_string();
+        std::fs::write(dir.path().join("mainnet_seed.seed"), &stale).unwrap();
+        crate::init::write_seed_origin(
+            dir.path(),
+            crate::init::SeedOrigin::BuiltIn,
+            &crate::runtime_service::seed_hash(&stale).unwrap(),
+        )
+        .unwrap();
+        let origin = std::fs::read_to_string(dir.path().join("mainnet_seed.origin")).unwrap();
+
+        let _held = crate::exit::DataFolderLock::take(dir.path()).unwrap();
+        let mut config = crate::Ad4mConfig::unprepared();
+        config.app_data_path = Some(dir.path().to_string_lossy().into_owned());
+        let handle = super::run(config).await;
+        let error = handle
+            .join()
+            .expect("the refused start's thread does not panic")
+            .unwrap_err();
+        assert_eq!(
+            super::exit::exit_code_of(&error),
+            super::exit::ExitReason::DataFolderBusy.code()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mainnet_seed.seed")).unwrap(),
+            stale
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mainnet_seed.origin")).unwrap(),
+            origin
+        );
     }
 }

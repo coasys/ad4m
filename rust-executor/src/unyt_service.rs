@@ -1077,8 +1077,12 @@ pub fn joining_config() -> JoiningConfig {
     if let Some(provision) = crate::unyt_join::stored_provision() {
         return provision.config;
     }
-    let (bootstrap_url, relay_url, auth_server_url) =
-        crate::unyt_join::mainnet_network_urls(|k| std::env::var(k).ok());
+    // Startup refuses release-network overrides. Keep this fallback safe even if a caller
+    // changes the environment after startup or uses the library without the native runner.
+    let development = crate::runtime_service::selected_universe().accepts_overrides();
+    let (bootstrap_url, relay_url, auth_server_url) = crate::unyt_join::mainnet_network_urls(|k| {
+        development.then(|| std::env::var(k).ok()).flatten()
+    });
     let mut config = JoiningConfig::mainnet();
     config.bootstrap_url = bootstrap_url;
     config.relay_url = relay_url;
@@ -1233,7 +1237,18 @@ pub fn space_override_snapshot(dna_hash: &str) -> Option<(JoiningConfig, Option<
         return None;
     }
     let config = joining_config();
-    let material = bound_auth_material_for(dna_hash, &config.auth_server_url);
+    let no_auth = config.auth_server_url.trim().is_empty();
+    // An auth-free Unyt network is a development/local state; elsewhere there is no
+    // override at all (fail closed, like reinstall_reason), so the cell cannot reach a
+    // bootstrap that authenticates nothing.
+    if no_auth && !crate::runtime_service::selected_universe().accepts_unyt_no_auth() {
+        return None;
+    }
+    let material = if no_auth {
+        None
+    } else {
+        bound_auth_material_for(dna_hash, &config.auth_server_url)
+    };
     Some((config, material))
 }
 
@@ -1346,7 +1361,20 @@ async fn setup_bootstrap_auth_with(effects: &dyn BootstrapAuthEffects) -> Result
     // Capture from the conductor, not the last best-effort DB value, before binding material.
     let dna_hash = effects.capture_dna_hash().await?;
     let config = joining_config();
+    // No auth URL (a test network whose bootstrap needs no hc-auth, e.g. the development
+    // universe's bootstrap.ad4m.dev): no material; the space override leaves
+    // `base64_auth_material` out. The restart below still applies the override's URLs.
+    let no_auth = config.auth_server_url.trim().is_empty();
+    // authenticate_provision stores no empty auth URL outside development/local; refuse
+    // to consume one here too, so staging and production never join auth-free.
+    if no_auth && !crate::runtime_service::selected_universe().accepts_unyt_no_auth() {
+        return Err(anyhow!(
+            "the stored provision has no Unyt auth server URL, and the {} universe joins only authenticated Unyt networks",
+            crate::runtime_service::selected_universe()
+        ));
+    }
     let material = match bound_auth_material_for(&dna_hash, &config.auth_server_url) {
+        _ if no_auth => String::new(),
         Some(material) => material,
         None => {
             let mut last_error = None;
@@ -3345,6 +3373,39 @@ mod tests {
         assert_eq!(fake.created_for.lock().unwrap().len(), 1);
         assert_eq!(*fake.restarts.lock().unwrap(), 1);
         assert!(bound_auth_material("uhC0kFRESH").is_some());
+    }
+
+    /// A joining config without an auth URL (the development universe: bootstrap.ad4m.dev needs
+    /// no hc-auth): setup asks no auth server, stores no material, still restarts once so the
+    /// override's URLs apply, and the space override carries no auth material.
+    #[tokio::test]
+    async fn no_auth_url_makes_no_material_and_still_restarts() {
+        let _guard = AUTH_TEST_LOCK.lock().await;
+        auth_test_db();
+        let mut config = JoiningConfig::mainnet();
+        config.joining_server_signer = "uhCAkTestSigner".into();
+        config.bootstrap_url = "http://bootstrap.ad4m.dev:4433".into();
+        config.relay_url = "http://bootstrap.ad4m.dev:4433".into();
+        config.auth_server_url = String::new();
+        store_test_joining_config(&config);
+        crate::db_backend::db_backend()
+            .set_setting("unyt_dna_hash", MAINNET_DNA_HASH)
+            .unwrap();
+        let fake = FakeAuth::default();
+        setup_bootstrap_auth_with(&fake).await.unwrap();
+        assert!(fake.created_for.lock().unwrap().is_empty());
+        assert_eq!(*fake.restarts.lock().unwrap(), 1);
+        let (joining, material) = space_override_snapshot(MAINNET_DNA_HASH).unwrap();
+        assert_eq!(joining.bootstrap_url, "http://bootstrap.ad4m.dev:4433");
+        assert_eq!(material, None);
+        // Applied once: a second setup does not restart again.
+        let again = FakeAuth::default();
+        setup_bootstrap_auth_with(&again).await.unwrap();
+        assert_eq!(*again.restarts.lock().unwrap(), 0);
+        crate::db_backend::db_backend()
+            .delete_setting(crate::unyt_join::PROVISION_SETTING)
+            .unwrap();
+        forget_bootstrap_auth();
     }
 
     #[tokio::test]

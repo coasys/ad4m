@@ -51,7 +51,7 @@ use ad4m_identity_core::build::unlink_self;
 
 use super::cache::KelCache;
 use super::device::{device_key, WalletSigner};
-use super::service::{db, error, mirror_head, now, IdentityService};
+use super::service::{cache_error, db, error, mirror_head, now, IdentityService};
 use super::types::{PublishParams, SignedHead};
 use super::verdict::{key_verdict, KeyVerdict, VerdictChange};
 use crate::agent::grants::Grants;
@@ -119,10 +119,13 @@ impl IdentityService {
                     "no-identity: this agent speaks for no identity, so there is nothing to unlink",
                 )),
             };
+        // The log is read from the store, not the cache: an unlink signed against a cached
+        // prefix could rival an event the cache cannot read.
         let chain = self
-            .refreshed_or_cached(&scid)
-            .await?
-            .ok_or_else(|| WsRpcError::not_found("not-found: no log of this identity"))?;
+            .cache
+            .refresh(self.backend.as_ref(), &scid)
+            .await
+            .map_err(cache_error)?;
         let record = chain
             .state()
             .device_key_id_of(&key)

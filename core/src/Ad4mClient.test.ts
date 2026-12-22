@@ -43,7 +43,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'agent.get': { did: 'did:test:123', perspective: new Perspective(), directMessageLanguage: 'lang://dm', identity: 'did:scid:coasys:1:QmTest' },
     'agent.status': { did: 'did:test:123', didDocument: 'doc', isInitialized: true, isUnlocked: true, identity: 'did:scid:coasys:1:QmTest' },
     // ── Identity ──
-    'identity.status': { did: 'did:scid:coasys:1:QmTest', deviceKey: 'z6MkTest', deviceEnc: 'z6LSTest', keyId: 'd1', revoked: null, head: null, fork: null, storeBehind: null, store: { url: 'https://store.ad4m.dev', trusted: true } },
+    'identity.status': { did: 'did:scid:coasys:1:QmTest', deviceKey: 'z6MkTest', deviceEnc: 'z6LSTest', keyId: 'd1', revoked: null, head: null, fork: null, storeBehind: null, newerFormat: null, store: { url: 'https://store.ad4m.dev', trusted: true } },
     'identity.claimOffer': (p: Record<string, unknown>) => ({ did: 'did:scid:coasys:1:QmTest', offerId: 'offer', matchCode: 'R7K Q2M', kind: 'node', expires: 1, needsAccept: false, echo: p }),
     'identity.acceptJoin': { accepted: true },
     'identity.cancelJoin': { cancelled: true },
@@ -51,6 +51,18 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'identity.log': (p: Record<string, unknown>) => ({ did: p.did, events: [], head: null, fork: null }),
     'identity.devices': [],
     'identity.rekey': { sign: 'did:key:z6MkNew', enc: 'z6LSNew' },
+    // ── Host ──
+    'host.join': { joinHandle: 'h1', tenantId: 't1', deviceDid: 'did:key:z6MkTenant', rejoin: false },
+    'host.joinStatus': { state: 'active', reason: null },
+    'host.leave': (p: Record<string, unknown>) => ({ kept: p.keepData, removedPerspectives: 0, leftSharedPerspectives: 0 }),
+    'host.createInvite': { inviteId: 'i-1', secret: 'c2VjcmV0', expiresAt: 9 },
+    'host.removeTenant': { removed: true },
+    // ── Data ── (the file is the bytes of "abc")
+    'data.exportPrepare': { exportId: 'e1', size: 3, sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', chunks: 1, expiresAt: 9 },
+    'data.exportChunk': { data: 'YWJj' },
+    'data.importBegin': { importId: 'i1' },
+    'data.importChunk': (p: Record<string, unknown>) => ({ chunks: (p.index as number) + 1 }),
+    'data.importCommit': { perspectives: [['a', 'b']], linksWritten: 1, linksInvalid: 0, neighbourhoodUrls: [] },
     'identity.custodyStatus': { sign: 'did:key:z6MkTest', enc: 'z6LSTest' },
     'identity.resolve': (p: Record<string, unknown>) => ({
         didDocument: { '@context': ['https://www.w3.org/ns/did/v1'], id: p.didUrl, controller: p.didUrl, verificationMethod: [], authentication: [], assertionMethod: [], keyAgreement: [], capabilityInvocation: [] },
@@ -219,7 +231,7 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     'expression.interact': 'interaction-result',
 
     // ── Runtime ──
-    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true },
+    'runtime.info': { ad4mExecutorVersion: '0.1.0', ad4mExecutorCommit: null, isUnlocked: true, isInitialized: true, universe: { name: 'test', seedHash: 'sha256:test-seed' } },
     'runtime.tlsDomain': 'test.domain.com',
     'runtime.quit': true,
     'runtime.openLink': true,
@@ -905,12 +917,14 @@ describe('PerspectiveClient', () => {
         freshClient.on('link-added', jest.fn(), { perspective: 'A' });
         await freshClient.perspective.snapshotByUUID('A');
         const ws = lastOf(MockWebSocket.instances);
-        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
+        // `runtime.info` names the universe the persistent tier keys on; it goes
+        // out once per socket open, behind the watch.
+        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'runtime.info', 'perspective.snapshot']);
 
         // Open socket: a listener added in the same tick as the call.
         freshClient.on('link-removed', jest.fn(), { perspective: 'A' });
         await freshClient.perspective.snapshotByUUID('A');
-        expect(ws.rpc.slice(2).map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
+        expect(ws.rpc.slice(3).map(c => c.type)).toEqual(['events.watch', 'perspective.snapshot']);
     });
 
     test('a failed events.watch is sent again, a bounded number of times', async () => {
@@ -1133,7 +1147,7 @@ describe('NeighbourhoodClient', () => {
         freshClient.neighbourhood.subscribeSfuDataChannel(data);
         await freshClient.runtime.sfuStatus();
         const ws = lastOf(MockWebSocket.instances);
-        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'sfu.status']);
+        expect(ws.rpc.map(c => c.type)).toEqual(['events.watch', 'runtime.info', 'sfu.status']);
         expect(ws.rpc[0].params).toEqual({ 'sfu-call-renegotiation-offer': null, 'sfu-data': null, 'sfu-migrate': null });
 
         const room = { neighbourhoodUrl: 'neighbourhood://n', roomName: 'r' };
@@ -1382,6 +1396,64 @@ describe('RuntimeClient', () => {
         expect(lastRpcCall!.params).toMatchObject({ set: { mcp_port: 3005 }, unset: ['port'] });
         expect(result.restartPending).toBe(true);
         expect(result.refused).toEqual([{ key: 'port', reason: 'local-only' }]);
+    });
+});
+
+// ===================== HOST TESTS =====================
+describe('HostClient', () => {
+    test('join() sends the identity, the offer and the invite secret', async () => {
+        const joined = await ad4m.host.join('did:scid:coasys:1:QmTest', 'coasys:offer:1:x', 'c2VjcmV0');
+        expect(lastRpcCall!.type).toBe('host.join');
+        expect(lastRpcCall!.params).toEqual({ didScid: 'did:scid:coasys:1:QmTest', offer: 'coasys:offer:1:x', inviteSecret: 'c2VjcmV0', joinHandle: null });
+        expect(joined.joinHandle).toBe('h1');
+    });
+
+    test('join() without an invite sends null', async () => {
+        await ad4m.host.join('did:scid:coasys:1:QmTest', 'coasys:offer:1:x');
+        expect(lastRpcCall!.params.inviteSecret).toBeNull();
+    });
+
+    test('joinStatus() names the handle', async () => {
+        const status = await ad4m.host.joinStatus('h1');
+        expect(lastRpcCall!.params).toEqual({ joinHandle: 'h1' });
+        expect(status.state).toBe('active');
+    });
+
+    test('leave() sends keepData', async () => {
+        const left = await ad4m.host.leave(false);
+        expect(lastRpcCall!.type).toBe('host.leave');
+        expect(lastRpcCall!.params).toEqual({ keepData: false });
+        expect(left.kept).toBe(false);
+    });
+
+    test('createInvite() and removeTenant() send their params', async () => {
+        await ad4m.host.createInvite(3, 'for ada');
+        expect(lastRpcCall!.params).toEqual({ expiresInDays: 3, note: 'for ada' });
+        await ad4m.host.removeTenant('t1');
+        expect(lastRpcCall!.params).toEqual({ tenantId: 't1' });
+    });
+});
+
+describe('DataClient', () => {
+    test('exportFile() prepares, reads every chunk and returns the checked bytes', async () => {
+        const file = await ad4m.data.exportFile(['p1']);
+        expect(Array.from(file)).toEqual([97, 98, 99]);
+        expect(lastRpcCall!.type).toBe('data.exportChunk');
+        expect(lastRpcCall!.params).toEqual({ exportId: 'e1', index: 0 });
+    });
+
+    test('importFile() declares size and hash, sends the chunks, then commits', async () => {
+        const imported = await ad4m.data.importFile(new Uint8Array([97, 98, 99]));
+        expect(lastRpcCall!.type).toBe('data.importCommit');
+        expect(lastRpcCall!.params).toEqual({ importId: 'i1' });
+        expect(imported.linksWritten).toBe(1);
+    });
+
+    test('importBegin() and importChunk() send their params', async () => {
+        await ad4m.data.importBegin(3, 'ab');
+        expect(lastRpcCall!.params).toEqual({ size: 3, sha256: 'ab' });
+        await ad4m.data.importChunk('i1', 0, 'YWJj');
+        expect(lastRpcCall!.params).toEqual({ importId: 'i1', index: 0, data: 'YWJj' });
     });
 });
 

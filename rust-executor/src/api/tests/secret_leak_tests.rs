@@ -124,13 +124,13 @@ impl RuntimeServiceGuard {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("seed.json");
-        let empty = json!({
-            "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-            "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-            "languageLanguageBundle": "",
-        });
+        let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+            universe: crate::runtime_service::selected_universe(),
+            ..Default::default()
+        })
+        .unwrap();
         std::fs::write(&seed, empty.to_string()).unwrap();
-        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned());
+        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned()).unwrap();
         assert!(RuntimeService::global_instance().lock().unwrap().is_some());
         RuntimeServiceGuard
     }
@@ -241,6 +241,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
         "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
+        "host.joinStatus" => json!({ "joinHandle": "leak-join" }),
         "identity.keyOwner" => json!({ "key": "z6MkLeak" }),
         "identity.offers" => json!({ "request": {
             "req": {
