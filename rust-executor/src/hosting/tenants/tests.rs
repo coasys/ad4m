@@ -881,14 +881,19 @@ async fn the_operator_removes_an_email_account_and_the_sweep_leaves_it() {
     assert!(!env.calls().iter().any(|c| c.starts_with("end ")));
 
     let joined = active(&env, "a").await;
-    assert!(remove_tenant(&env, &joined.tenant_id).await.is_err(), "a live did:scid tenant is refused");
+    assert!(
+        remove_tenant(&env, &joined.tenant_id).await.is_err(),
+        "a live did:scid tenant is refused"
+    );
 
     assert!(remove_tenant(&env, "t-email").await.unwrap());
     assert!(env
         .calls()
         .iter()
         .any(|c| c.starts_with("end did:key:z6MkEmailAccount")));
-    assert!(env.calls().contains(&"leave t-email keep=false".to_string()));
+    assert!(env
+        .calls()
+        .contains(&"leave t-email keep=false".to_string()));
     assert_eq!(row_of("t-email").state, TenantState::Deleted);
 }
 

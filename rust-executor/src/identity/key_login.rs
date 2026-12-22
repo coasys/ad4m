@@ -2481,7 +2481,10 @@ mod tests {
         for _ in 0..connect::MAX_CODES_PER_IDENTITY {
             codes.push(world.web_code().await.code);
         }
-        assert_eq!(live_grants_of(&world.phone), connect::MAX_CODES_PER_IDENTITY);
+        assert_eq!(
+            live_grants_of(&world.phone),
+            connect::MAX_CODES_PER_IDENTITY
+        );
         // One more login drops one of the identity's open codes and ends its grant.
         codes.push(world.web_code().await.code);
         assert_eq!(
