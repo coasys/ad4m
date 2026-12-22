@@ -76,7 +76,7 @@
         "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
       }
     ],
-    "coSig": "z26rD3QALkEC3wYFhhFnYvYQvTHm9kHt58SwkJ16p6XQ4WbBMu4KjT3iiUN1PzYutvoTAQmwZPMbB7UTd5THY7DqL",
+    "coSig": "z4nTjoFr76kXMhhCnksnF2pG2dFqH9xhV9b6a5rVsBwEyfuSkFSNrZ3DffaoGYb3pGNMGSg5EoiWB3DnZH5cjkoV3",
     "format": "coasys/1",
     "offer": "TpTwGZwLZ3MB973zpcsj5V",
     "op": "add",
@@ -86,13 +86,21 @@
         "cryptosuite": "eddsa-jcs-2022",
         "domain": "coasys:kel",
         "proofPurpose": "assertionMethod",
-        "proofValue": "z3BAxTAbWGFZ5bN8W9of1XTVgNSTSiimMP7PGxsUZLyQwoKj566iRUVgzbj7rFf69V9bxZapQo6u8y9cyE8HgrBQG",
+        "proofValue": "z3WicE74yFrFW6xKCzSNiZkceLd6W22zusmtQao5XYPoZpDrkrw4TbrkHU5C1tUUgDree1JM61geb6BHhFeV6Jb7f",
         "type": "DataIntegrityProof",
         "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
       }
     ],
     "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
     "seq": 1
+  },
+  "browserClaimView": {
+    "canKeepMaster": false,
+    "claimedAt": 1700000010,
+    "coSig": "z4nTjoFr76kXMhhCnksnF2pG2dFqH9xhV9b6a5rVsBwEyfuSkFSNrZ3DffaoGYb3pGNMGSg5EoiWB3DnZH5cjkoV3",
+    "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
+    "encKey": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
+    "hint": "Pixel 8"
   },
   "browserOffer": {
     "by": {

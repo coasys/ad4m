@@ -444,7 +444,7 @@ pub struct BrowserLinkJs {
 impl BrowserLinkJs {
     /// The person scanned `device` (a device string or link): opens an offer bound to it.
     /// `store` is the `did:key` of the store at `store_url`. `allow_keep_master` is false when
-    /// absent.
+    /// absent; `true` throws `MasterNotAllowed` while no browser may keep the master key.
     pub fn open(
         master: JsValue,
         events: JsValue,

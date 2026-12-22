@@ -232,6 +232,8 @@ pub enum LinkError {
     CoSig,
     #[error("the claim does not open the commitment of the scanned device string")]
     Reveal,
+    #[error("the claim asks to keep the master key, which a browser may not")]
+    KeepMaster,
     #[error("the add does not spend the claim: {0}")]
     Claim(&'static str),
     #[error("{0}")]
@@ -253,6 +255,7 @@ impl LinkError {
             LinkError::Bound => "bound",
             LinkError::CoSig => "cosig",
             LinkError::Reveal => "reveal",
+            LinkError::KeepMaster => "keep-master",
             LinkError::Claim(_) => "claim",
             LinkError::Domain(_) => "domain",
         }
@@ -452,7 +455,8 @@ pub fn verify_claim(scid: &str, c: &Claim) -> Result<(), LinkError> {
 
 /// The holder's check of a [`ClaimView`] the store answered for `offer`: the keys are well
 /// formed, the hint is short, and the co-signature by `device_key` covers `scid`, `offer_id`,
-/// `device_key`, `enc_key` and `can_keep_master`. The match code covers `device_key` only, so
+/// `device_key`, `enc_key` and `can_keep_master`, and a browser's claim does not ask for the
+/// master key ([`check_keep_master`]). The match code covers `device_key` only, so
 /// without this check a store could answer a view with another `enc_key` (where the device's
 /// messages, and later the master key, are sealed to) or another `can_keep_master`, and the
 /// master would sign it into the log. The co-signature cannot stop a store that swaps the whole
@@ -491,12 +495,35 @@ pub fn verify_claim_view(offer: &Offer, view: &ClaimView) -> Result<(), LinkErro
     if !verify_signed(CLAIM_DOMAIN, &body, &view.device_key, &sig) {
         return Err(LinkError::CoSig);
     }
+    check_keep_master(offer.kind, view.can_keep_master)
+}
+
+/// The kinds of key that may ever hold the master key: a standing key only. Every rule on who
+/// keeps it, or is sent it, asks here ([`may_keep_master`], [`check_keep_master`],
+/// `record::own_fact`, the store's joined inbox). To let a person opt in for a browser one day,
+/// change this rule: the formats already carry what it needs (the key's mark in the log, and
+/// `canKeepMaster` under the claim's co-signature).
+pub fn life_may_keep_master(life: KeyLife) -> bool {
+    match life {
+        KeyLife::Standing => true,
+        KeyLife::Bot | KeyLife::Browser => false,
+    }
+}
+
+/// Refuses a claim that says `canKeepMaster` on a browser's offer while
+/// [`life_may_keep_master`] refuses browsers. The holder checks it before it signs and the store
+/// before it takes the `add`, so the log holds no such claim for a later rule to honour. A bot's
+/// claim may say it (the claiming executor does not know the offer's kind); its key gets nothing.
+pub fn check_keep_master(kind: OfferKind, can_keep_master: bool) -> Result<(), LinkError> {
+    if can_keep_master && kind == OfferKind::Browser && !life_may_keep_master(KeyLife::Browser) {
+        return Err(LinkError::KeepMaster);
+    }
     Ok(())
 }
 
 /// Whether the log `events` (the identity's log from #0) lets device key `key_id` keep the
-/// master key: a standing key of the `incept` (a device that made the identity), or a key that
-/// is no bot's whose `add` carries the device's co-signature over a claim that said
+/// master key: a standing key of the `incept` (a device that made the identity), or a key of a
+/// kind that may ([`life_may_keep_master`]) whose `add` carries the device's co-signature over a claim that said
 /// `canKeepMaster: true` (the co-signature covers the flag, so the log proves it). A key the log
 /// does not list is not let. Whether the key is still valid is the caller's check.
 ///
@@ -505,10 +532,10 @@ pub fn may_keep_master(events: &[Event], key_id: &str) -> bool {
     events.iter().any(|event| match &event.op {
         Op::Incept { add, .. } => add
             .iter()
-            .any(|k| k.id == key_id && k.life == KeyLife::Standing),
+            .any(|k| k.id == key_id && life_may_keep_master(k.life)),
         Op::Add { add, offer, co_sig } => add.iter().any(|k| {
             k.id == key_id
-                && k.life != KeyLife::Bot
+                && life_may_keep_master(k.life)
                 && claimed_can_keep_master(&event.scid, offer, &k.sign, &k.enc, co_sig)
         }),
         _ => false,
@@ -728,6 +755,7 @@ pub fn check_add(
     if key.sign != claim.device_key || key.enc != claim.enc_key || co_sig != &claim.co_sig {
         return Err(LinkError::Claim("the key is not the claimed key"));
     }
+    check_keep_master(offer.offer.kind, claim.can_keep_master)?;
     match (offer.offer.kind, key.life) {
         (OfferKind::Bot, KeyLife::Bot)
         | (OfferKind::Browser, KeyLife::Browser)

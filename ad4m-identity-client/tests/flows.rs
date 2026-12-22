@@ -3790,6 +3790,44 @@ async fn link_app(
     linked.key_id
 }
 
+/// A page that asks to keep the master key gets no key at all from the app that links it: the
+/// claim is refused before the person sees a code, and nothing is signed into the log.
+#[tokio::test]
+async fn an_app_refuses_a_browser_that_asks_to_keep_the_master_key() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let page = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 15).await;
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Browser,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    page.rpc()
+        .call(
+            "identity.claimOffer",
+            json!({ "offer": flow.offer_string(), "canKeepMaster": true }),
+        )
+        .await
+        .unwrap();
+    let refused = flow.wait_for_claim().await;
+    assert!(
+        matches!(refused, Err(ClientError::Link(link::LinkError::KeepMaster))),
+        "{refused:?}"
+    );
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let chain = fold_page(&a.fake().log(&scid).await.unwrap());
+    assert_eq!(chain.state().keys.len(), 1);
+}
+
 /// The holder scans the desktop's device string: a bound offer, its ticket in the pre-join
 /// inbox, the desktop's claim, the same match code; on confirm with "keep the master key" the
 /// key goes into the desktop's inbox and the record lists it as offered; the desktop's custody

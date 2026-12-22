@@ -247,7 +247,7 @@ fn an_expired_string_or_link_is_refused() {
 }
 
 #[test]
-fn a_browser_that_asks_for_the_master_key_is_refused_unless_the_holder_lets_it() {
+fn a_browser_that_asks_for_the_master_key_is_refused() {
     let (master, events) = phone();
     let computer = Computer::new(5);
     let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
@@ -267,11 +267,9 @@ fn a_browser_that_asks_for_the_master_key_is_refused_unless_the_holder_lets_it()
         "cosig"
     );
 
-    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), true).unwrap();
-    let (view, code) = computer.claim(&requests, &events, true);
-    assert!(link.check_claim(&view, NOW + 1).unwrap().can_keep_master);
-    link.approve(&master, &events, &view, &code, NOW + 1)
-        .unwrap();
+    // No opt-in exists yet: a page that asks for one opens no offer.
+    let opted_in = open(&master, &events, &computer.string(NOW + 300), true);
+    assert_eq!(opted_in.err().unwrap().reason, "MasterNotAllowed");
 }
 
 #[test]

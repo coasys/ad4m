@@ -130,6 +130,58 @@ fn the_log_says_which_device_may_keep_the_master_key() {
     );
 }
 
+/// A browser's key never keeps the master key, even when its claim said it may and the master
+/// signed the `add` all the same. A standing key with the very same claim may.
+#[test]
+fn a_browser_key_may_not_keep_the_master_key_whatever_its_claim_says() {
+    for (kind, may) in [(OfferKind::Browser, false), (OfferKind::Device, true)] {
+        let mut log = Log::new();
+        let offer = link_offer(&log, kind);
+        let view = claim_view(&link_claim(&log, 2, true), LINK_NOW + 5);
+        let add = build::add_claimed(&log.chain, &master(0), &offer, &view).unwrap();
+        log.push(add);
+        assert_eq!(may_keep_master(&log.events, "d2"), may, "{kind:?}");
+    }
+}
+
+/// The holder and the store both refuse a browser's claim that asks for the master key.
+#[test]
+fn a_browsers_claim_that_asks_for_the_master_key_is_refused() {
+    let log = Log::new();
+    let offer = signed_offer(&log, link_offer(&log, OfferKind::Browser));
+    let view = claim_view(&link_claim(&log, 2, true), LINK_NOW + 5);
+    assert_eq!(
+        verify_claim_view(&offer.offer, &view),
+        Err(LinkError::KeepMaster)
+    );
+    let add = build::add_claimed(&log.chain, &master(0), &offer.offer, &view).unwrap();
+    assert_eq!(
+        check_add(&offer, &view, log.chain.state(), &add, LINK_NOW),
+        Err(LinkError::KeepMaster)
+    );
+}
+
+/// The mark in the `add` is the offer's kind: a browser's key cannot enter the log unmarked, nor
+/// another device's key marked.
+#[test]
+fn check_add_holds_the_browser_mark_to_the_offers_kind() {
+    let log = Log::new();
+    let view = claimed(&log, 2);
+    let browser = signed_offer(&log, link_offer(&log, OfferKind::Browser));
+    let marked = build::add_claimed(&log.chain, &master(0), &browser.offer, &view).unwrap();
+    for kind in [OfferKind::Device, OfferKind::Node, OfferKind::Bot] {
+        let other = signed_offer(&log, link_offer(&log, kind));
+        let unmarked = build::add_claimed(&log.chain, &master(0), &other.offer, &view).unwrap();
+        let check = |offer, add| {
+            check_add(offer, &view, log.chain.state(), add, LINK_NOW).map_err(|e| e.name())
+        };
+        assert_eq!(check(&browser, &marked), Ok(()));
+        assert_eq!(check(&other, &unmarked), Ok(()));
+        assert_eq!(check(&browser, &unmarked), Err("claim"), "{kind:?}");
+        assert_eq!(check(&other, &marked), Err("claim"), "{kind:?}");
+    }
+}
+
 #[test]
 fn the_holder_checks_the_stores_claim_view_before_signing_the_add() {
     let log = Log::new();

@@ -375,7 +375,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
 
     /// Waits until the offer is claimed; fails when it ends unclaimed (expired, cancelled,
     /// superseded) or expires. A claim whose co-signature does not cover the view the store
-    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`.
+    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`; a browser's
+    /// claim that asks for the master key is `LinkError::KeepMaster`.
     pub async fn wait_for_claim(&self) -> Result<Claimed, ClientError> {
         let (_, mut chain) = master_log_of(self.executor, self.vault, &self.did).await?;
         // The store's wait answers at a change or at its timeout, so the first look takes the
