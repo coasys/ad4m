@@ -40,10 +40,10 @@ This flow ensures that:
 
 ### Using @coasys/connect
 
-A web app signs in with `@coasys/connect`. The person does not type a code: the app passes the
-library a signer that has the person's master key sign the login. The master key is sealed in the
-browser on the coasys.id site; no device key is ever in a browser. The signer asks the person, and
-the master key signs a web login. The first time, the site also links the host's managed agent as
+A web app signs in with `@coasys/connect`. The person does not type a code: the app's click opens
+the coasys.id site in a popup (a redirect when the browser blocks it), which has the person's master
+key sign the login. A web-only person's master key is sealed on that site; no device key is ever in a
+browser. The library talks to the site by `postMessage`, to and from its origin only. The first time, the site also links the host's managed agent as
 a device of the identity (the host makes and keeps that key).
 
 ```js
@@ -51,7 +51,7 @@ import { getAd4mConnect } from "@coasys/connect";
 
 const { core, client } = getAd4mConnect({
   appId: "my-app", // your app's id, kept with the grant
-  signer, // your app's ConnectSigner: connect, renew and optionally signOut
+  authDomain: "coasys.id", // call getAd4mConnect from the person's click: the popup opens at once
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 });
 

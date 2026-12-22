@@ -20,11 +20,14 @@ Node: `ad4m-identity-core/tests/{holder,wasm_holder}.rs`.
 
 ## Rules
 
-- The only secret is the master seed (the 16 bytes of the 12 recovery words). The site seals it
-  in the browser; the package takes it as an argument and keeps nothing between calls. No device
-  key is ever made or held here: a device key lives in an executor.
-- `signWebLogin` signs a `client.kind: "web"` login or renew statement for a master key of the
-  seed, and refuses a native one.
+- The only secret is the current derived master key, `{ index, secret }`. The site seals it in the
+  browser; the package takes it as an argument and keeps nothing between calls. The 16 bytes of
+  entropy of the 12 recovery words are never kept: only `createLog` (event #0 commits to the next
+  master key) and `currentMaster` (a restore from the words) take them. No device key is ever
+  made or held here: a device key lives in an executor.
+- A signing function refuses (`NotMaster`) a master key that is not the log's current master key
+  at its head. `signWebLogin` signs a `client.kind: "web"` login or renew statement whose key is
+  `master`'s, and refuses a native one.
 - `pkg/` is build output (git-ignored). Scripts are `.mjs` so the root `*.js` ignore does not
   hide them.
 - Every export is one `holder`/`KelChain` function of the core. A new format goes into the

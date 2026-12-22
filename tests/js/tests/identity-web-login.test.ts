@@ -6,8 +6,9 @@
  *
  * The person's identity is made by the identity-client holder on the executor, which also hands
  * out the 12 recovery words. The site's side is `@coasys/identity-wasm` (built from the Rust
- * core): the master seed comes back from the words and `signWebLogin` signs every web statement
- * here. Nothing in the test asks the executor to sign, and no device key is made in JS.
+ * core): the master key comes back from the words (`masterEntropyFromWords`, then `currentMaster`
+ * against the log) and `signWebLogin` signs every web statement here with the derived key, never
+ * the entropy. Nothing in the test asks the executor to sign, and no device key is made in JS.
  *
  * Needs `pnpm run prepare-test-local` first (the centralized agent language) and the built
  * `identity-wasm` package (`pnpm --filter @coasys/identity-wasm build`).
@@ -62,8 +63,8 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
     let did = "";
     /** `@coasys/identity-wasm`, the site's code. */
     let site: any;
-    /** The master seed the site rebuilds from the words, and its public key from the log. */
-    let seed: Uint8Array;
+    /** The derived master key the site rebuilds from the words and the log, and its public key. */
+    let master: { index: number; secret: Uint8Array };
     let masterKey = "";
 
     /** The master key's statement of `purpose` for a page at `origin`, signed by the site's code. */
@@ -86,7 +87,7 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
             ...extra,
             issuedAt: Math.floor(Date.now() / 1000),
         };
-        return site.signWebLogin(seed, body) as any;
+        return site.signWebLogin(master, body) as any;
     }
 
     /** A web login for a page at `origin` of the app `appId`: the code and the verifier. */
@@ -139,8 +140,9 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
         await holder.send({ cmd: "connect", url: baseUrl(ports[0]), token: "" });
         const created = await holder.send({ cmd: "create" });
         did = created.did;
-        seed = site.masterSeedFromWords(String(created.words).split(" "));
+        const entropy: Uint8Array = site.masterEntropyFromWords(String(created.words).split(" "));
         const page = await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json();
+        master = site.currentMaster(entropy, page.events);
         masterKey = page.events[0].master;
     });
 
@@ -153,12 +155,17 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
     });
 
     it("rebuilds the master key from the 12 words: the site's key is the log's master", async () => {
-        expect(seed).to.have.length(16);
-        const chain = site.KelChain.fold((await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json()).events);
+        expect(master.index).to.equal(0);
+        expect(master.secret).to.have.length(32);
+        const { events } = await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json();
+        const chain = site.KelChain.fold(events);
         expect(chain.id()).to.equal(did.split(":").pop());
-        // A statement for a key the seed does not hold is refused before it is signed.
+        // A statement for a key the derived master is not is refused before it is signed.
         const foreign = site.newMaster();
-        expect(() => site.signWebLogin(seed, { v: 1, purpose: "login", key: foreign.publicKeyMultibase, client: { kind: "web", origin: APP_ORIGIN } }))
+        expect(() => site.signWebLogin(master, { v: 1, purpose: "login", key: foreign.publicKeyMultibase, client: { kind: "web", origin: APP_ORIGIN } }))
+            .to.throw();
+        // The words of another person give no master key of this log.
+        expect(() => site.currentMaster(foreign.entropy, events))
             .to.throw();
     });
 
@@ -197,7 +204,7 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
             audience: baseUrl(node.ports[0]), challenge: challenge.challenge,
             client: { kind: "native" }, issuedAt: Math.floor(Date.now() / 1000),
         };
-        expect(() => site.signWebLogin(seed, native)).to.throw();
+        expect(() => site.signWebLogin(master, native)).to.throw();
         const web = await statement("login", APP_ORIGIN, {
             codeChallenge: pkce().challenge,
             app: { appId: APP_ID, capabilities: CAPABILITIES },

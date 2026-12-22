@@ -1,8 +1,10 @@
 # @coasys/connect
 
 The app's side of Coasys Connect on the web. It replaces `@coasys/ad4m-connect`: no dialog, no
-host browser, no token in storage. The master key is sealed in the browser on coasys.id, behind a
-signer the app passes in (no device key is ever in a browser); this library has no frame and no postMessage.
+host browser, no token in storage. A web-only person's master key is sealed on coasys.id (no
+device key is ever in a browser); the library reaches it by a popup the app's click opens
+(`src/popup.ts`) and `postMessage` (`src/messages.ts`). coasys.id runs top level, never as a
+signing iframe: browsers partition a frame's storage by the top-level site.
 
 ## Flow (`src/core.ts`)
 
@@ -10,13 +12,22 @@ signer the app passes in (no device key is ever in a browser); this library has 
 
 1. Make `codeVerifier` (32 random bytes, `src/pkce.ts`); `codeChallenge` = base64url SHA-256 of
    the verifier (RFC 7636 S256).
-2. `signer.connect({app, origin, capabilities, codeChallenge, signal})` (types in
-   `src/signer.ts`). The signer asks the person, has the master key sign the web login and answers
-   a `ConnectGrant`: the executor URL, the one-time code and the person's DID.
+2. `signer.begin()` first, synchronously (the popup opens inside the click), then
+   `signer.connect({app, origin, capabilities, state, codeChallenge, signal})` (types in
+   `src/signer.ts`). The default signer is `PopupSigner(authDomain)`: it opens
+   `{authDomain}/connect`, waits for `ready`, posts the request to the auth origin only and takes
+   the answer only from that origin and that window (`event.origin`, `event.source`). It answers a
+   `ConnectGrant`: the executor URL, the one-time code and the person's DID. A blocked popup is
+   `PopupBlocked`: the core stores `{state, verifier}` in `sessionStorage`, goes top level to
+   `signer.redirectUrl(...)` with this page as `return`, and the next `connect()` redeems the
+   `#coasys-connect=` answer in the fragment once and removes it from the URL (an answer for
+   another `state` is ignored).
 3. `user.redeemCode {code, codeVerifier}` on an anonymous client at that executor (http, https,
    ws, wss only). Build the `Ad4mClient` with the token.
 4. Renew `RENEW_LEAD_S` before expiry: `agent.sessionChallenge`, `signer.renew` answers the signed
-   statement (`RenewProof`), `agent.renewSession`, `client.setToken`. `disconnect()` calls
+   statement (`RenewProof`; the popup opens again, the master key is on the site),
+   `agent.renewSession`, `client.setToken`. A blocked renewal popup fires `renewblocked`; the
+   app's button calls `renewNow()`. `disconnect()` calls
    `agent.logout` (a guest's too) and `signer.signOut` when there is a web session. A
    `disconnect()` during a sign-in (a guest's too) cancels it: `signal` aborts, and a code or
    guest token that arrives late is logged out, not adopted. `disconnect()` forgets the old
@@ -32,9 +43,11 @@ signer the app passes in (no device key is ever in a browser); this library has 
   is checked for its scheme, and the executor checks the code, the statement and the origin.
 - `connectAsGuest(hostUrl)` is the one path without a signer (hosted multi-user nodes): a random
   account per call; its credentials and its token stay in memory, nothing in storage.
-- The signer types (`ConnectSigner`, `ConnectRequest`, `ConnectGrant`, `RenewRequest`,
-  `RenewProof`, `ConnectApp`) are the contract with the app's signer (WE `apps/we-web`). Change
-  one only together with it.
+- The message types in `src/messages.ts` are the contract with the coasys.id Connect page (WE
+  `apps/identity-site`, which imports them); the signer types (`ConnectSigner`, `SignInRequest`,
+  `ConnectGrant`, `RenewRequest`, `RenewProof`, `ConnectApp`) are the contract with an app's own
+  signer. Change them only together with those.
+- Post to the auth origin only (never `*`), and take a message only through `isSiteMessage`.
 - Entry points `@coasys/connect`, `/core` (default export `Ad4mConnect`) and `/utils`
   (`getLocal`, `setLocal`) are used by WE. Keep them.
 

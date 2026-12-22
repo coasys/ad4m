@@ -1,18 +1,22 @@
-//! The master key's holder, for a surface that keeps the master seed (the coasys.id site, which
-//! seals it in the browser): every step it takes, as pure functions on bytes, JSON and text. The
-//! `wasm` exports call these and nothing else, so a native test runs the same steps. None of
-//! them does I/O: the site does the HTTP and WebSocket calls and passes what it read in.
+//! The master key's holder, for a surface that keeps the current master key (the coasys.id site,
+//! which seals it in the browser): every step it takes, as pure functions on bytes, JSON and
+//! text. The `wasm` exports call these and nothing else, so a native test runs the same steps.
+//! None of them does I/O: the site does the HTTP and WebSocket calls and passes what it read in.
 //!
 //! The seed is the 16 bytes of entropy of the 12 words ([`crate::words`]): the words are its
-//! text, and every master key *n* derives from it. A function that signs finds the master key
-//! it needs by deriving keys `0..`[`MASTER_SEARCH`] until one matches the identity's current
-//! master key (or the key a statement names).
+//! text, and every master key *n* derives from it. The holder never keeps the entropy: it is
+//! shown once at creation, and a stolen entropy would give every later master key. A step that
+//! signs takes the derived [`MasterKey`] (its index and 32-byte secret) and refuses unless it is
+//! the identity's current master key at the head of the log (`NotMaster`). Only [`create_log`]
+//! takes the entropy (event #0 commits to the next master key), and [`current_master`] derives
+//! the key again from the words, for a restore: it searches `0..`[`MASTER_SEARCH`].
 //!
 //! | step | function |
 //! |---|---|
 //! | a new master key | [`new_master`] |
 //! | its words, and back | [`words_of`], [`entropy_from_words`] |
 //! | the log of a new identity (event #0) | [`create_log`] |
+//! | the master key the log names, from the words | [`current_master`] |
 //! | open a node offer for a host | [`open_offer`] |
 //! | a signed store request (offer list, publish) | [`sign_store_request`] |
 //! | check the host's claim, the match code | [`check_claim`] |
@@ -98,6 +102,51 @@ impl From<ad4m_hash_chain::ChainError<FoldError>> for Failure {
     }
 }
 
+/// A derived master key: its index (master key *n* of the words) and its 32-byte Ed25519 secret.
+/// The secret is wiped on drop, and `Debug` does not print it.
+#[derive(Clone)]
+pub struct MasterKey {
+    pub index: u32,
+    pub secret: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MasterKey")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MasterKey {
+    /// The key from its index and the 32 bytes of its secret; refused for another length.
+    pub fn from_parts(index: u32, secret: &[u8]) -> Result<Self, Failure> {
+        let secret: [u8; 32] = secret
+            .try_into()
+            .map_err(|_| malformed("a master key's secret is 32 bytes"))?;
+        Ok(Self {
+            index,
+            secret: Zeroizing::new(secret),
+        })
+    }
+
+    fn of(index: u32, signer: &SigningKey) -> Self {
+        Self {
+            index,
+            secret: Zeroizing::new(signer.to_bytes()),
+        }
+    }
+
+    fn signer(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.secret)
+    }
+
+    /// The public key as a multikey.
+    pub fn key(&self) -> Multikey {
+        self.signer().key()
+    }
+}
+
 /// The seed of `entropy`: refused unless it is 16 bytes.
 fn seed_of(entropy: &[u8]) -> Result<Seed, Failure> {
     let entropy: &[u8; 16] = entropy
@@ -140,6 +189,8 @@ pub struct Created {
     pub scid: String,
     pub did: String,
     pub events: Vec<Event>,
+    /// Master key 0, which signed event #0: the holder keeps it, not the entropy.
+    pub master: MasterKey,
 }
 
 /// The log of a new identity for `entropy`.
@@ -153,33 +204,52 @@ pub fn create_log(entropy: &[u8]) -> Result<Created, Failure> {
         scid: event.scid.clone(),
         did: did_of(&event.scid),
         events: vec![event],
+        master: MasterKey::of(0, &master),
     })
 }
 
-/// The master key of `seed` that is `wanted`.
-fn master_for(seed: &Seed, wanted: &Multikey) -> Result<SigningKey, Failure> {
-    for n in 0..MASTER_SEARCH {
-        let key = words::master_key(seed, n)?;
-        if key.key() == *wanted {
-            return Ok(key);
-        }
-    }
-    Err(failure(
+fn not_master() -> Failure {
+    failure(
         "master",
         "NotMaster",
-        "the seed holds no such master key of this identity",
-    ))
+        "this is not the current master key of the identity",
+    )
 }
 
-/// The log of `events` folded, the current master key's signer from `entropy`, and its position
-/// at the log's head.
-fn at_head(entropy: &[u8], events: &[Value]) -> Result<(KelChain, SigningKey, SignedBy), Failure> {
+/// The master key of the words `entropy` that is the current master key of the log `events`
+/// (a restore from the words): found among the keys `0..`[`MASTER_SEARCH`]; `NotMaster` when the
+/// words hold none.
+pub fn current_master(entropy: &[u8], events: &[Value]) -> Result<MasterKey, Failure> {
     let chain = crate::fold_json(events)?;
     let current = chain
         .state()
         .current_master()
         .ok_or_else(|| failure("master", "Ended", "the identity has ended"))?;
-    let signer = master_for(&seed_of(entropy)?, &current.sign)?;
+    let seed = seed_of(entropy)?;
+    for n in 0..MASTER_SEARCH {
+        let key = words::master_key(&seed, n)?;
+        if key.key() == current.sign {
+            return Ok(MasterKey::of(n, &key));
+        }
+    }
+    Err(not_master())
+}
+
+/// The log of `events` folded, `master`'s signer, and its position at the log's head; refused
+/// unless `master` is the log's current master key.
+fn at_head(
+    master: &MasterKey,
+    events: &[Value],
+) -> Result<(KelChain, SigningKey, SignedBy), Failure> {
+    let chain = crate::fold_json(events)?;
+    let current = chain
+        .state()
+        .current_master()
+        .ok_or_else(|| failure("master", "Ended", "the identity has ended"))?;
+    let signer = master.signer();
+    if signer.key() != current.sign {
+        return Err(not_master());
+    }
     let head = chain.head();
     let by = SignedBy {
         key_id: current.id.clone(),
@@ -201,13 +271,13 @@ pub struct Opened {
 /// [`link::OFFER_TTL_S`], signed by the current master key at the log's head. The host's managed
 /// agent claims it with the secret in the offer string.
 pub fn open_offer<R: CryptoRng + RngCore>(
-    entropy: &[u8],
+    master: &MasterKey,
     events: &[Value],
     store_url: &str,
     now: u64,
     rng: &mut R,
 ) -> Result<Opened, Failure> {
-    let (chain, signer, by) = at_head(entropy, events)?;
+    let (chain, signer, by) = at_head(master, events)?;
     let mut s = Zeroizing::new([0u8; link::SECRET_LEN]);
     rng.fill_bytes(&mut s[..]);
     let mut id = [0u8; link::OFFER_ID_LEN];
@@ -239,7 +309,7 @@ pub fn open_offer<R: CryptoRng + RngCore>(
 /// `did:key`): `base64url(JCS({ req, sig }))`.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_store_request<R: CryptoRng + RngCore>(
-    entropy: &[u8],
+    master: &MasterKey,
     events: &[Value],
     store: &str,
     method: &str,
@@ -249,7 +319,7 @@ pub fn sign_store_request<R: CryptoRng + RngCore>(
     rng: &mut R,
 ) -> Result<String, Failure> {
     use base64::Engine;
-    let (chain, signer, by) = at_head(entropy, events)?;
+    let (chain, signer, by) = at_head(master, events)?;
     let mut nonce = [0u8; 16];
     rng.fill_bytes(&mut nonce);
     let signed = sign_request(
@@ -299,12 +369,12 @@ pub fn check_claim(signed_offer: &SignedOffer, view: &ClaimView) -> Result<Check
 /// key at the head of `events`; the site publishes it. The claim is checked first
 /// ([`check_claim`]); the offer must be for this identity.
 pub fn sign_add(
-    entropy: &[u8],
+    master: &MasterKey,
     events: &[Value],
     signed_offer: &SignedOffer,
     view: &ClaimView,
 ) -> Result<Event, Failure> {
-    let (chain, signer, _) = at_head(entropy, events)?;
+    let (chain, signer, _) = at_head(master, events)?;
     if signed_offer.offer.scid != *chain.id() {
         return Err(LinkError::WrongScid.into());
     }
@@ -314,9 +384,9 @@ pub fn sign_add(
 
 /// `{ statement, sig }`: the `SignedKeyStatement` of a web login (or a renewal) that the master
 /// key signs. `statement` is the executor's `KeyStatement` without a signature. Refused unless it
-/// is a `client: web` statement of purpose `login` or `renew` whose `key` is a master key of
-/// `entropy`: a master key never signs a native statement.
-pub fn sign_web_login(entropy: &[u8], statement: &Value) -> Result<Value, Failure> {
+/// is a `client: web` statement of purpose `login` or `renew` whose `key` is `master`'s public
+/// key (`NotMaster` otherwise): a master key never signs a native statement.
+pub fn sign_web_login(master: &MasterKey, statement: &Value) -> Result<Value, Failure> {
     let web = statement
         .pointer("/client/kind")
         .and_then(Value::as_str)
@@ -338,7 +408,10 @@ pub fn sign_web_login(entropy: &[u8], statement: &Value) -> Result<Value, Failur
         .get("key")
         .and_then(Value::as_str)
         .ok_or_else(|| malformed("a statement names its key"))?;
-    let signer = master_for(&seed_of(entropy)?, &key.to_string())?;
+    let signer = master.signer();
+    if signer.key() != key {
+        return Err(not_master());
+    }
     let sig = encode_proof_value(&sign_domain(SESSION_DOMAIN, statement, &signer)?);
     Ok(json!({ "statement": statement, "sig": sig }))
 }

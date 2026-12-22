@@ -50,14 +50,17 @@ vi.mock('@coasys/ad4m', () => ({
 
 import Ad4mConnect from './core';
 import { challengeOf } from './pkce';
-import type { ConnectGrant, ConnectRequest, ConnectSigner, RenewProof, RenewRequest } from './signer';
+import { PopupBlocked } from './popup';
+import type { ConnectGrant, SignInRequest, ConnectSigner, RenewProof, RenewRequest } from './signer';
 
 /** The app's signer: records what the library asks and answers from the handlers a test sets. */
 class FakeSigner implements ConnectSigner {
-  connects: ConnectRequest[] = [];
+  connects: SignInRequest[] = [];
   renews: RenewRequest[] = [];
   signOuts: string[] = [];
-  onConnect: (request: ConnectRequest) => Promise<ConnectGrant> = async () => ({
+  begins = 0;
+  redirects: { request: Omit<SignInRequest, 'signal'>; returnUrl: string }[] = [];
+  onConnect: (request: SignInRequest) => Promise<ConnectGrant> = async () => ({
     executor: EXECUTOR,
     code: 'code-1',
     did: 'did:key:a',
@@ -65,7 +68,14 @@ class FakeSigner implements ConnectSigner {
   onRenew: (request: RenewRequest) => Promise<RenewProof> = async () => ({ proof: { signed: true } as any });
   onSignOut: (grantId: string) => Promise<void> = async () => {};
 
-  connect(request: ConnectRequest) {
+  begin() {
+    this.begins++;
+  }
+  redirectUrl(request: Omit<SignInRequest, 'signal'>, returnUrl: string) {
+    this.redirects.push({ request, returnUrl });
+    return 'https://auth.example/connect?redirect=1';
+  }
+  connect(request: SignInRequest) {
     this.connects.push(request);
     return this.onConnect(request);
   }
@@ -210,7 +220,7 @@ describe('Ad4mConnect.connect', () => {
 
   it('refuses without a signer, and still connects as a guest', async () => {
     const connect = new Ad4mConnect(options({ signer: undefined }));
-    await pump(expect(connect.connect()).rejects.toThrow('needs a signer'));
+    await pump(expect(connect.connect()).rejects.toThrow('needs an authDomain or a signer'));
     expect(clients).toHaveLength(0);
     await connect.connectAsGuest('https://host.example');
     expect(connect.authState).toBe('authenticated');
@@ -264,7 +274,9 @@ describe('Ad4mConnect session', () => {
     };
     signer.onRenew = async () => ({ proof: { signed: 'by-signer' } as any });
     await vi.advanceTimersByTimeAsync((3600 - 300) * 1000 + 100);
-    expect(signer.renews).toEqual([{ executor: EXECUTOR, grantId: 'g1', challenge: { nonce: 'n' } }]);
+    expect(signer.renews).toEqual([
+      { state: signer.connects[0].state, executor: EXECUTOR, grantId: 'g1', challenge: { nonce: 'n' } },
+    ]);
     expect(proofs).toEqual([{ signed: 'by-signer' }]);
     expect(connect.token).toBe('t2');
     expect(connect.ad4mClient).toBe(client);
@@ -503,5 +515,137 @@ describe('a sign-in while the sign-out still runs', () => {
     expect(fresh).not.toBe(old);
     expect(fresh.closed).toBe(false);
     expect(old.closed).toBe(true);
+  });
+});
+
+describe('a sign-in in the popup and a sign-in back from the site', () => {
+  let assign: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    sessionStorage.clear();
+    window.location.hash = '';
+    assign = vi.fn();
+    vi.spyOn(window.location, 'assign').mockImplementation(assign as any);
+    // happy-dom's history does not move the location: the removal is read from the call.
+    replaceState = vi.spyOn(window.history, 'replaceState').mockImplementation(() => {});
+  });
+  let replaceState: ReturnType<typeof vi.spyOn>;
+
+  /** The URL the page leaves in its address bar once it took the answer out. */
+  const cleanedUrl = () => replaceState.mock.calls.at(-1)?.[2];
+
+  const answerFragment = (answer: unknown, more = '') => {
+    window.location.hash = `${more}coasys-connect=${encodeURIComponent(JSON.stringify(answer))}`;
+  };
+
+  it('opens the signer before anything is awaited, inside the click', () => {
+    const connect = new Ad4mConnect(options());
+    void connect.connect().catch(() => {});
+    expect(signer.begins).toBe(1);
+    expect(signer.connects).toHaveLength(0);
+  });
+
+  it('goes to the site top level when the popup is blocked, keeping the verifier for the way back', async () => {
+    signer.onConnect = async () => {
+      throw new PopupBlocked();
+    };
+    const connect = new Ad4mConnect(options());
+    const signingIn = connect.connect();
+    const settled = vi.fn();
+    signingIn.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(50);
+    await new Promise((resolve) => setImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(signer.redirects).toHaveLength(1);
+    expect(signer.redirects[0].returnUrl).toBe('http://localhost:3000/');
+    expect(assign).toHaveBeenCalledWith('https://auth.example/connect?redirect=1');
+    const pending = JSON.parse(sessionStorage.getItem('coasys-connect/pending')!);
+    expect(pending.state).toBe(signer.redirects[0].request.state);
+    // The signer never saw the verifier, only its challenge.
+    expect(await challengeOf(pending.verifier)).toBe(signer.redirects[0].request.codeChallenge);
+    expect(JSON.stringify(signer.redirects)).not.toContain(pending.verifier);
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it('does not follow a signer that cannot redirect: the blocked popup reaches the app', async () => {
+    signer.onConnect = async () => {
+      throw new PopupBlocked();
+    };
+    (signer as any).redirectUrl = undefined;
+    await pump(expect(new Ad4mConnect(options()).connect()).rejects.toBeInstanceOf(PopupBlocked));
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('redeems the answer in the fragment once, with the stored verifier, and removes it from the URL', async () => {
+    sessionStorage.setItem('coasys-connect/pending', JSON.stringify({ state: 'st', verifier: 'v'.repeat(43) }));
+    answerFragment({ type: 'connected', state: 'st', executor: EXECUTOR, code: 'code-back', did: 'did:key:a' });
+    let redeemed: unknown[] = [];
+    redeem = async (code, verifier) => {
+      redeemed = [code, verifier];
+      return session();
+    };
+    const connect = new Ad4mConnect(options());
+    await pump(connect.connect());
+
+    expect(redeemed).toEqual(['code-back', 'v'.repeat(43)]);
+    expect(connect.authState).toBe('authenticated');
+    expect(signer.begins).toBe(0);
+    expect(signer.connects).toHaveLength(0);
+    expect(cleanedUrl()).toBe('/');
+    expect(sessionStorage.getItem('coasys-connect/pending')).toBeNull();
+
+    // The answer is gone: a second page load asks the signer instead of redeeming it again.
+    window.location.hash = '';
+    await pump(new Ad4mConnect(options()).connect());
+    expect(signer.connects).toHaveLength(1);
+  });
+
+  it('keeps other fragment parts and rejects a denial from the site', async () => {
+    sessionStorage.setItem('coasys-connect/pending', JSON.stringify({ state: 'st', verifier: 'v'.repeat(43) }));
+    answerFragment({ type: 'denied', state: 'st', reason: 'No.' }, 'a=1&');
+    await pump(expect(new Ad4mConnect(options()).connect()).rejects.toThrow('No.'));
+    expect(cleanedUrl()).toBe('/#a=1');
+    expect(clients).toHaveLength(0);
+  });
+
+  it('ignores an answer for another state, or with no pending sign-in, and still removes it', async () => {
+    const forged = { type: 'connected', state: 'other', executor: 'https://evil.example', code: 'stolen', did: 'd' };
+    sessionStorage.setItem('coasys-connect/pending', JSON.stringify({ state: 'st', verifier: 'v'.repeat(43) }));
+    answerFragment(forged);
+    await pump(new Ad4mConnect(options()).connect());
+    expect(cleanedUrl()).toBe('/');
+    expect(signer.connects).toHaveLength(1);
+    expect(clients.some((c) => c.url.includes('evil'))).toBe(false);
+
+    answerFragment({ ...forged, state: 'st' });
+    await pump(new Ad4mConnect(options()).connect());
+    expect(signer.connects).toHaveLength(2);
+    expect(clients.some((c) => c.url.includes('evil'))).toBe(false);
+  });
+});
+
+describe('renewing in a click', () => {
+  it('tells the app when the timer finds the popup blocked, and renewNow opens it inside the click', async () => {
+    const connect = new Ad4mConnect(options());
+    await pump(connect.connect());
+    const blocked = vi.fn();
+    connect.addEventListener('renewblocked', blocked);
+    signer.onRenew = async () => {
+      throw new PopupBlocked();
+    };
+    await vi.advanceTimersByTimeAsync((3600 - 300) * 1000 + 100);
+    expect(blocked).toHaveBeenCalledTimes(1);
+    expect(connect.authState).toBe('authenticated');
+
+    signer.onRenew = async () => ({ proof: { signed: 'now' } as any });
+    const begins = signer.begins;
+    const renewing = connect.renewNow();
+    expect(signer.begins).toBe(begins + 1);
+    await pump(renewing);
+    expect(connect.token).toBe('t2');
+  });
+
+  it('has nothing to renew before a sign-in', async () => {
+    await expect(new Ad4mConnect(options()).renewNow()).rejects.toThrow('no session');
   });
 });

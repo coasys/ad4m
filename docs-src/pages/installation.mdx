@@ -68,11 +68,11 @@ import { getAd4mConnect } from "@coasys/connect";
 
 const { client } = getAd4mConnect({
   appId: "my-app",
-  signer, // your app's ConnectSigner: it holds the person's browser key
+  authDomain: "coasys.id", // opens the site in a popup: call it from the person's click
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 });
 
-// The signer asks the person; the promise answers once they have signed in.
+// The coasys.id popup asks the person; the promise answers once they have signed in.
 const ad4m = await client;
 const perspectives = await ad4m.perspective.all();
 ```

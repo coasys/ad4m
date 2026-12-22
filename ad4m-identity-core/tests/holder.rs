@@ -7,7 +7,7 @@
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use ad4m_identity_core::build::{self, Signer};
-use ad4m_identity_core::holder::{self, MASTER_SEARCH};
+use ad4m_identity_core::holder::{self, MasterKey, MASTER_SEARCH};
 use ad4m_identity_core::link::{
     self, claim_view, ClaimView, OfferKind, OfferString, SignedOffer, OFFER_TTL_S,
 };
@@ -31,11 +31,11 @@ fn events_json(events: &[ad4m_identity_core::Event]) -> Vec<Value> {
         .collect()
 }
 
-/// A new master, its log, and the seed.
-fn identity() -> (Vec<u8>, Vec<Value>) {
-    let (seed, _) = holder::new_master(&mut OsRng).unwrap();
-    let created = holder::create_log(&seed[..]).unwrap();
-    (seed.to_vec(), events_json(&created.events))
+/// A new identity: its master key 0 (the entropy is dropped, as the site does) and its log.
+fn identity() -> (MasterKey, Vec<Value>) {
+    let (entropy, _) = holder::new_master(&mut OsRng).unwrap();
+    let created = holder::create_log(&entropy[..]).unwrap();
+    (created.master, events_json(&created.events))
 }
 
 /// A host's managed agent claims `opened`'s offer with its own device key.
@@ -87,6 +87,13 @@ fn bad_words_and_a_short_seed_are_refused() {
 fn the_log_of_a_new_identity_is_event_zero_with_no_devices() {
     let (seed, _) = holder::new_master(&mut OsRng).unwrap();
     let created = holder::create_log(&seed[..]).unwrap();
+    assert_eq!(created.master.index, 0);
+    assert_eq!(
+        created.master.key(),
+        words::master_key(&words::seed(&words::from_entropy(&seed)), 0)
+            .unwrap()
+            .key()
+    );
     assert_eq!(created.events.len(), 1);
     assert_eq!(created.did, did_of(&created.scid));
     let chain = fold_json(&events_json(&created.events)).unwrap();
@@ -130,15 +137,15 @@ fn a_node_offer_verifies_against_the_log_and_carries_its_secret() {
 }
 
 #[test]
-fn a_seed_that_is_not_the_masters_signs_nothing() {
+fn a_key_that_is_not_the_current_master_signs_nothing() {
     let (_, events) = identity();
-    let (other, _) = holder::new_master(&mut OsRng).unwrap();
-    let err = holder::open_offer(&other[..], &events, "https://s.example", NOW, &mut OsRng)
+    let (other, _) = identity();
+    let err = holder::open_offer(&other, &events, "https://s.example", NOW, &mut OsRng)
         .err()
         .unwrap();
     assert_eq!((err.code, err.reason.as_str()), ("master", "NotMaster"));
     let err = holder::sign_store_request(
-        &other[..],
+        &other,
         &events,
         "did:key:z",
         "GET",
@@ -149,6 +156,45 @@ fn a_seed_that_is_not_the_masters_signs_nothing() {
     )
     .unwrap_err();
     assert_eq!(err.reason, "NotMaster");
+    let (_, other_events) = identity();
+    let (mine, _) = identity();
+    let view = {
+        let (m, ev) = identity();
+        let opened = holder::open_offer(&m, &ev, "https://s.example", NOW, &mut OsRng).unwrap();
+        (
+            opened.signed_offer.clone(),
+            claim_of(&opened, &SigningKey::from_bytes(&[43; 32])),
+        )
+    };
+    assert_eq!(
+        holder::sign_add(&mine, &other_events, &view.0, &view.1)
+            .unwrap_err()
+            .reason,
+        "NotMaster"
+    );
+}
+
+#[test]
+fn the_master_comes_back_from_the_words_and_the_log() {
+    let (entropy, _) = holder::new_master(&mut OsRng).unwrap();
+    let created = holder::create_log(&entropy[..]).unwrap();
+    let events = events_json(&created.events);
+    let restored = holder::current_master(&entropy[..], &events).unwrap();
+    assert_eq!(restored.index, 0);
+    assert_eq!(restored.secret[..], created.master.secret[..]);
+    // Other words hold no master key of this log.
+    let (other, _) = holder::new_master(&mut OsRng).unwrap();
+    assert_eq!(
+        holder::current_master(&other[..], &events)
+            .unwrap_err()
+            .reason,
+        "NotMaster"
+    );
+    // The key of the wrong length is refused.
+    assert_eq!(
+        MasterKey::from_parts(0, &[1u8; 31]).unwrap_err().code,
+        "malformed"
+    );
 }
 
 #[test]
@@ -255,9 +301,12 @@ fn a_store_request_is_signed_by_the_current_master_at_the_head() {
 }
 
 #[test]
-fn after_a_rotation_the_new_master_key_signs() {
-    let (seed, events) = identity();
-    let s = words::seed(&words::from_entropy(seed[..].try_into().unwrap()));
+fn after_a_rotation_the_new_master_key_signs_and_the_old_one_does_not() {
+    let (entropy, _) = holder::new_master(&mut OsRng).unwrap();
+    let created = holder::create_log(&entropy[..]).unwrap();
+    let old = created.master.clone();
+    let events = events_json(&created.events);
+    let s = words::seed(&words::from_entropy(&entropy));
     let chain = fold_json(&events).unwrap();
     let (_, salt) = words::next_commitment(&s, 1).unwrap();
     let m1 = words::master_key(&s, 1).unwrap();
@@ -265,7 +314,16 @@ fn after_a_rotation_the_new_master_key_signs() {
     let rotate = build::rotate(&chain, &m1, &salt, Some(after), &[]).unwrap();
     let mut grown = events.clone();
     grown.push(serde_json::to_value(&rotate).unwrap());
-    let opened = holder::open_offer(&seed, &grown, "https://s.example", NOW, &mut OsRng).unwrap();
+    assert_eq!(
+        holder::open_offer(&old, &grown, "https://s.example", NOW, &mut OsRng)
+            .unwrap_err()
+            .reason,
+        "NotMaster"
+    );
+    // A restore from the words finds the new key.
+    let new = holder::current_master(&entropy[..], &grown).unwrap();
+    assert_eq!(new.index, 1);
+    let opened = holder::open_offer(&new, &grown, "https://s.example", NOW, &mut OsRng).unwrap();
     assert_eq!(opened.signed_offer.by.key_id, "m1");
     let chain = fold_json(&grown).unwrap();
     assert_eq!(
@@ -285,34 +343,29 @@ fn web_statement(key: &str, client: Value, purpose: &str) -> Value {
 
 #[test]
 fn the_master_signs_a_web_login_and_a_renewal_but_not_a_native_one() {
-    let (seed, _) = holder::new_master(&mut OsRng).unwrap();
-    let s = words::seed(&words::from_entropy(seed[..].try_into().unwrap()));
-    let master = words::master_key(&s, 0).unwrap().key();
+    let (held, _) = identity();
+    let master = held.key();
     let web = json!({ "kind": "web", "origin": "https://coasys.id" });
     for purpose in ["login", "renew"] {
         let statement = web_statement(&master, web.clone(), purpose);
-        let signed = holder::sign_web_login(&seed[..], &statement).unwrap();
+        let signed = holder::sign_web_login(&held, &statement).unwrap();
         assert_eq!(signed["statement"], statement);
         let sig = ad4m_hash_chain::decode_proof_value(signed["sig"].as_str().unwrap()).unwrap();
         assert!(verify_signed(SESSION_DOMAIN, &statement, &master, &sig));
     }
     let native = web_statement(&master, json!({ "kind": "native" }), "login");
     assert_eq!(
-        holder::sign_web_login(&seed[..], &native)
-            .unwrap_err()
-            .reason,
+        holder::sign_web_login(&held, &native).unwrap_err().reason,
         "NotWeb"
     );
     let other = web_statement("z6MkNotHeld", web.clone(), "login");
     assert_eq!(
-        holder::sign_web_login(&seed[..], &other)
-            .unwrap_err()
-            .reason,
+        holder::sign_web_login(&held, &other).unwrap_err().reason,
         "NotMaster"
     );
     let odd = web_statement(&master, web, "logout");
     assert_eq!(
-        holder::sign_web_login(&seed[..], &odd).unwrap_err().code,
+        holder::sign_web_login(&held, &odd).unwrap_err().code,
         "malformed"
     );
 }
