@@ -744,3 +744,57 @@ async fn the_electorate_is_counted_as_of_the_proposal() {
         "population as of the proposal was 1 — the late grant changed the role, not the bar"
     );
 }
+
+/// The electorate counts the grants the rule's `author` wrote, also on an
+/// instance somebody else created. Here a peer's older link makes the peer
+/// the instance's author, and the admin grants the role to two agents on it.
+/// `every` needs both votes; read as the instance's author, `author: admin`
+/// would find no holder at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_on_another_agents_instance_counts_in_the_electorate() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let admin = acting_did(&f);
+    let creator = TestSigner::generate();
+    let oldest = creator.sign_at(
+        Link {
+            source: TASK.to_string(),
+            predicate: Some("ns://owner".to_string()),
+            target: literal(&creator.did),
+        }
+        .normalize(),
+        chrono::DateTime::UNIX_EPOCH,
+    );
+    f.perspective
+        .add_link_expression(LinkExpression::from(oldest), LinkStatus::Shared, None)
+        .await
+        .expect("sync the creator's link");
+    let rule = format!(
+        r#"{{"ratio":{{"num":1,"den":1}},"fromRole":{{"className":"ns://Task","didProperty":"owner","where":{{"author":"{admin}"}}}}}}"#
+    );
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &rule).await;
+    let (voter, other) = (TestSigner::generate(), TestSigner::generate());
+    for did in [&voter.did, &other.did] {
+        f.link(TASK, "ns://owner", &literal(did), LinkStatus::Shared)
+            .await;
+    }
+    tick().await;
+    let seal = seal_for(&f, "scoped").await;
+    let proposal =
+        sync_proposal_from(&mut f, &voter, "voter-1", "identified", "scoped", &seal).await;
+    assert_eq!(f.derived().await.state, "identified", "1 of 2 holders");
+    let holders: std::collections::BTreeSet<String> = f
+        .read_set()
+        .await
+        .role_populations
+        .iter()
+        .map(|e| e.did.clone())
+        .collect();
+    assert_eq!(
+        holders,
+        [voter.did.clone(), other.did.clone()].into(),
+        "the two agents the admin granted, and not the creator's own claim"
+    );
+    tick().await;
+    sync_vote_from(&mut f, &other, &proposal).await;
+    assert_eq!(f.derived().await.state, "scoped", "2 of 2 holders");
+}

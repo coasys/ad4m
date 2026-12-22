@@ -179,7 +179,7 @@ use crate::perspectives::flow_evaluator::{
 use crate::perspectives::model_query::links_rows;
 use crate::perspectives::shacl_parser::{role_names_member_field, ConsensusRule, ModelQuery};
 use crate::types::LinkExpression;
-use dating::GrantDating;
+use dating::{fixed_did_fields, GrantDating};
 pub use evidence::{RoleGrantEvidence, RoleInstanceHistory};
 use serde_json::Value;
 pub use window::{RoleGrant, RoleGrantWindow};
@@ -361,7 +361,10 @@ pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
     let mut input = population_query_input(role, record)?;
     let mut link_keys = own_link_keys.clone();
     link_keys.extend(field.map(str::to_string));
+    link_keys.extend(fixed_did_fields(&input));
     link_keys.push(super::atom::ROLE_GRANT_REVOKED_PREDICATE.to_string());
+    link_keys.sort();
+    link_keys.dedup();
     input["links"] = Value::from(link_keys);
     let matched = run_query(perspective, &role.class_name, &input).await?;
 
@@ -615,6 +618,37 @@ mod tests {
             "the population query names no member DID: {}",
             calls[0]
         );
+    }
+
+    /// A fixed DID in the rule's `where` is a DID field for the member who is
+    /// that DID, so the population query asks for its links too. Without them
+    /// that member's history cannot be read and the whole edge is an error.
+    #[tokio::test]
+    async fn the_population_reads_the_links_of_a_field_with_a_fixed_did() {
+        let stub = RoleStub {
+            unconditional_instances: Some(2),
+            histories: [
+                ("r0".to_string(), history(ALICE(), Some(T0), &[])),
+                ("r1".to_string(), history(BOB(), Some(T0), &[])),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let role = role(json!({
+            "className": "ns://Reviewer",
+            "didProperty": "agent",
+            "where": { "sponsor": ALICE() },
+        }));
+        let evidence = resolve_role_population(&stub, "approved", &role, &record())
+            .await
+            .expect("Alice, who is also the fixed sponsor, resolves");
+        let grants = views(&evidence, &role);
+        let mut holders = eligible_now(&grants, None);
+        holders.sort_unstable();
+        let mut both = vec![ALICE(), BOB()];
+        both.sort_unstable();
+        assert_eq!(holders, both);
     }
 
     /// A role whose members cannot be enumerated — the shapes

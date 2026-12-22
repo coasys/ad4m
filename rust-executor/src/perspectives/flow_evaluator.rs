@@ -350,7 +350,7 @@ pub(crate) fn requires_query_input(
 /// The enumerating form of [`requires_query_input`]: the role's own
 /// conditions translated identically, but WITHOUT the `didProperty` member
 /// equality — it matches every instance of the role, not the instances of
-/// one member. [`roles::resolve_role_population`](crate::perspectives::flow_instance::roles::resolve_role_population)
+/// one member. A rule `author` stays on the `didProperty` link. [`roles::resolve_role_population`](crate::perspectives::flow_instance::roles::resolve_role_population)
 /// runs it once and reads the member DIDs back off the instances' grant
 /// links, where the per-candidate form runs once per member.
 ///
@@ -438,9 +438,11 @@ pub(crate) fn population_query_input(
 /// scope) is matched from any author: `model_query` has no author condition
 /// on it yet (#1139).
 ///
-/// `enumerate` drops the DID-field member equality only — every other
-/// condition, `author` scoping included, is emitted unchanged
-/// ([`population_query_input`]).
+/// `enumerate` drops the member equality only ([`population_query_input`]).
+/// Under a rule `author` the DID property then carries that author alone,
+/// `{ agent: { author: A } }`: A wrote some `agent` link. Without it a rule
+/// with no other field would keep a bare `author`, which is the instance's
+/// author, and lose every grant A wrote on somebody else's instance.
 fn requires_where(
     query: &ModelQuery,
     record: &FlowInstanceRecord,
@@ -530,6 +532,9 @@ fn requires_where(
     if let Some(scope) = scope {
         for (field, value) in out.iter_mut() {
             *value = with_author(field, value.take(), scope)?;
+        }
+        if let Some(prop) = did_here.filter(|_| enumerate) {
+            out.insert(prop.to_string(), json!({ "author": scope }));
         }
     }
     if out.is_empty() {

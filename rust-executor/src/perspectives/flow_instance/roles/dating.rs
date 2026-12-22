@@ -43,7 +43,7 @@ impl GrantDating {
     pub fn new(role: &ModelQuery, translated_query: &Value, did: &str) -> anyhow::Result<Self> {
         let mut fields = Vec::new();
         if let Some(Value::Object(where_clause)) = translated_query.get("where") {
-            did_fields(where_clause, did, &mut fields);
+            did_fields(where_clause, &|v| v == did, &mut fields);
         }
         fields.sort();
         fields.dedup();
@@ -140,26 +140,42 @@ pub(crate) fn earliest_first(links: &mut Vec<LinkExpression>, cap: usize) {
     links.truncate(cap);
 }
 
+/// The `where` fields a member's [`GrantDating`] can count as a DID field
+/// because the rule names a fixed DID there (`sponsor: "did:…"`): the member
+/// who is that DID reads their grant links on it too. A query for all members
+/// asks for the links of each.
+pub(crate) fn fixed_did_fields(translated_query: &Value) -> Vec<String> {
+    let mut fields = Vec::new();
+    if let Some(Value::Object(where_clause)) = translated_query.get("where") {
+        did_fields(where_clause, &|v| v.starts_with("did:"), &mut fields);
+    }
+    fields
+}
+
 /// The `where` fields, at this level and in its `OR` arms, whose condition is
-/// `did` itself: the bare value, or `{ eq: did }` with at most the `author`
+/// a DID `names` accepts: the bare value, or `{ eq: … }` with at most the `author`
 /// the translator nests beside it. `author` is never a field here. The
 /// translator emits no `AND` or `NOT`.
-fn did_fields(where_clause: &Map<String, Value>, did: &str, out: &mut Vec<String>) {
+fn did_fields(
+    where_clause: &Map<String, Value>,
+    names: &dyn Fn(&str) -> bool,
+    out: &mut Vec<String>,
+) {
     for (key, condition) in where_clause {
         match key.as_str() {
             "author" => {}
             "OR" => {
                 for arm in condition.as_array().into_iter().flatten() {
                     if let Some(arm) = arm.as_object() {
-                        did_fields(arm, did, out);
+                        did_fields(arm, names, out);
                     }
                 }
             }
             _ => {
                 let is_did = match condition {
-                    Value::String(s) => s == did,
+                    Value::String(s) => names(s),
                     Value::Object(ops) => {
-                        ops.get("eq").and_then(Value::as_str) == Some(did)
+                        ops.get("eq").and_then(Value::as_str).is_some_and(names)
                             && ops.keys().all(|k| k == "eq" || k == "author")
                     }
                     _ => false,

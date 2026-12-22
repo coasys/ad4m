@@ -174,7 +174,8 @@ export interface ProducedByFlow {
  *
  * Exactly one of `n` and `ratio` is set. `ratio` needs a `fromRole` whose
  * members the engine can enumerate (`didProperty`, not the per-candidate
- * `$did` form): the role size is counted as of the proposal's time, a
+ * `$did` form) and whose `count`, when set, has a `min` of at least 1:
+ * the role size is counted as of the proposal's time, a
  * size of zero never passes, and a size that cannot be determined never
  * passes.
  *
@@ -406,7 +407,7 @@ function roleNamesMemberField(q: ModelQuery): boolean {
  * threshold form — `n` (an integer `>= 1`) or `ratio` (`num`/`den` both
  * integers `>= 1`, `num <= den`, `strict` a boolean when present) — and,
  * for `ratio`, a `fromRole` whose members can be enumerated
- * (`didProperty`, no `$did`). The same validation the executor's
+ * (`didProperty`, no `$did`, no `count` that zero satisfies). The same validation the executor's
  * `consensus_rule_semantics_ok` applies, so a literal this accepts is one
  * the executor reads identically. A malformed literal (e.g.
  * `{ n: "many" }`, `{ n: 1, ratio: {...} }`, or `{ n: 1, fromRole: null }`)
@@ -452,6 +453,10 @@ function isConsensusRuleShape(v: unknown): v is ConsensusRule {
     if (fromRole === undefined) return false;
     if (JSON.stringify(fromRole).includes("$did")) return false;
     if (!roleNamesMemberField(fromRole as ModelQuery)) return false;
+    // A `count` that zero grants satisfy lets agents vote whom no query can
+    // enumerate. An unset `count` means at least one.
+    const count = (fromRole as ModelQuery).count;
+    if (count !== undefined && !((count.min ?? 0) >= 1)) return false;
   }
   return true;
 }

@@ -1102,6 +1102,14 @@ fn consensus_ratio_ok(
                 .to_string(),
         );
     }
+    if crate::perspectives::flow_evaluator::cardinality_satisfied(role.count.as_ref(), 0) {
+        return Err(
+            "a `ratio` threshold needs a `fromRole` that holds only with a grant, and its `count` \
+             is satisfied by zero: agents nobody granted the role could vote, and they cannot be \
+             counted. Set `count.min` to at least 1"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -4325,6 +4333,24 @@ mod tests {
             ),
             (
                 r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","or":[{"className":"Reviewer","didProperty":"agent"},{"className":"Reviewer","where":{"kind":"a"}}]}}"#,
+                false,
+            ),
+            // A `count` satisfied by zero grants lets agents vote whom no
+            // query can enumerate.
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"min":2}}}"#,
+                true,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"max":0}}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"min":0}}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"max":3}}}"#,
                 false,
             ),
             // A ratio is a fraction of a population: `fromRole` required,

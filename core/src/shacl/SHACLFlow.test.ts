@@ -1231,6 +1231,9 @@ describe('SHACLFlow', () => {
       ['strict ratio of the whole role', { ratio: { num: 1, den: 1, strict: true }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
       ['ratio role whose or arm replaces didProperty', { ratio: { num: 1, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent', or: [{ className: 'ns://R', didProperty: 'lead' }] } }],
       ['ratio role with didProperty in one or arm only', { ratio: { num: 1, den: 2 }, fromRole: { className: 'ns://R', or: [{ className: 'ns://R', didProperty: 'agent' }, { className: 'ns://R', where: { kind: 'a' } }] } }],
+      ['ratio role with count.max 0', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', count: { max: 0 } } }],
+      ['ratio role with count.min 0', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', count: { min: 0 } } }],
+      ['ratio role with count.max and no min', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', count: { max: 3 } } }],
       ['ratio not an object', { ratio: 0.5, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
     ])('rejects a malformed ratio consensusRule: %s', (_name, badRule) => {
       const flow = SHACLFlow.fromJSON({
