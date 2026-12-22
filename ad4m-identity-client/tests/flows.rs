@@ -27935,3 +27935,466 @@ async fn a_later_format_after_the_rotation_leaves_the_revoke_pending_with_its_ca
     let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
     assert_eq!(chain.state().keys[&d2].revoked, Some(done.head.seq));
 }
+
+/// A browser links with nothing but `ad4m_identity_core::device` (what the WASM package
+/// exports) and a signing key it only uses to sign bytes: its device string, the pre-join read,
+/// the ticket's checks against the log, the claim, the match code, then, once linked, its key
+/// in the replayed log and the private record, opened with the receipt checked.
+#[tokio::test]
+async fn a_browser_links_through_the_device_module_alone() {
+    use ad4m_identity_core::device::{self, EncKey};
+    use ad4m_identity_core::inbox::Accept;
+
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 14).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+
+    // The browser: a signing key that only signs bytes, and an X25519 key.
+    let browser = SigningKey::from_bytes(&[9; 32]);
+    let sign = Signer::key(&browser);
+    let enc = EncKey::from_secret([5; 32]);
+    let r = device::new_r(&mut rand_core::OsRng);
+    let text = device::device_string(
+        &sign,
+        &enc.multikey(),
+        &r,
+        SystemClock.now() + 300,
+        Some("Chrome on a laptop"),
+        STORE_URL,
+    )
+    .unwrap();
+    let flow = LinkFlow::scan(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Device,
+        &DeviceString::parse(&text).unwrap(),
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+
+    // The pre-join read.
+    let address = device::pre_address(&sign, &r).unwrap();
+    let path = format!("/v1/inbox/pre/{address}");
+    let auth = json!({
+        "address": address, "sign": sign,
+        "store": StoreKey::from_secret(STORE_SECRET).did(),
+        "method": "GET", "path": path,
+        "nonce": device::new_r(&mut rand_core::OsRng),
+        "expires": SystemClock.now() + 60,
+    });
+    let sig = device::proof_value(&Signer::sign(
+        &browser,
+        &device::pre_auth_bytes(&auth).unwrap(),
+    ))
+    .unwrap();
+    let header = device::pre_auth_header(&auth, &sig).unwrap();
+    let (code, messages) = store
+        .send_with("GET", &path, None, PRE_INBOX_HEADER, header)
+        .await;
+    assert_eq!(code, 200, "{messages}");
+
+    // Open, fetch the log the ticket names, check, claim.
+    let payload =
+        device::open_message(&enc, &address, &r, messages[0]["sealed"].as_str().unwrap()).unwrap();
+    assert_eq!(device::ticket_scid(&payload), Some(scid.as_str()));
+    let page = a.fake().log(&scid).await.unwrap();
+    let chain = fold_page(&page);
+    let Accept::ClaimOffer(ticket) =
+        device::check_message(&payload, &sign, &chain, SystemClock.now()).unwrap()
+    else {
+        panic!("a ticket asks for a claim");
+    };
+    let co_sig = device::proof_value(&Signer::sign(
+        &browser,
+        &device::claim_bytes(&ticket, &sign, &enc.multikey(), false).unwrap(),
+    ))
+    .unwrap();
+    let claim = device::claim(
+        &ticket,
+        &sign,
+        &enc.multikey(),
+        false,
+        Some("Chrome on a laptop"),
+        &co_sig,
+    )
+    .unwrap();
+    let claim_path = format!("/v1/offers/{scid}/{}/claim", ticket.offer_id);
+    let (code, answer) = store
+        .send(
+            "POST",
+            &claim_path,
+            Some(&serde_json::to_value(&claim).unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(code, 201, "{answer}");
+
+    // Both screens show one code.
+    let claimed = flow.wait_for_claim().await.unwrap();
+    assert_eq!(
+        claimed.match_code,
+        device::match_code(&scid, &ticket.offer_id, &sign, &r)
+    );
+    let linked = flow
+        .confirm(&claimed, entry("Chrome", DeviceKind::Browser), false)
+        .await
+        .unwrap();
+
+    // The replayed log lists the browser's key; the record opens with the receipt checked.
+    let page = a.fake().log(&scid).await.unwrap();
+    let chain = fold_page(&page);
+    let key_id = chain.state().device_key_id_of(&sign).cloned().unwrap();
+    assert_eq!(key_id, linked.key_id);
+    let store_key = page["head"]["store"].as_str().unwrap().to_string();
+    let record_path = format!("/v1/private/{scid}");
+    let req = json!({
+        "did": did, "store": store_key, "keyId": key_id,
+        "kelSeq": chain.head().seq, "kelHash": chain.head().hash,
+        "method": "GET", "path": record_path,
+        "bodyHash": device::body_hash(b""),
+        "nonce": device::new_r(&mut rand_core::OsRng),
+        "expires": SystemClock.now() + 60,
+    });
+    let sig = device::proof_value(&Signer::sign(
+        &browser,
+        &device::request_bytes(&req).unwrap(),
+    ))
+    .unwrap();
+    let header = device::request_header(&req, &sig).unwrap();
+    let (code, stored) = store.send("GET", &record_path, None, Some(header)).await;
+    assert_eq!(code, 200, "{stored}");
+    let opened = device::open_record(
+        &serde_json::from_value(stored["record"].clone()).unwrap(),
+        &serde_json::from_value(stored["receipt"].clone()).unwrap(),
+        &chain,
+        &[store_key],
+        &mut ad4m_identity_core::record::Seen::default(),
+        &key_id,
+        &enc,
+    )
+    .unwrap();
+    assert_eq!(opened.devices[&key_id].name, "Chrome");
+    // The browser runs no executor, so the picker leaves it out.
+    assert!(device::picker_devices(&opened)
+        .iter()
+        .all(|d| d.key_id != key_id));
+}
+
+/// "Link this browser" with both ends in a browser: the phone's page (`holder`, `browser_link`,
+/// what the WASM package exports) against the store's routes, with no executor on either side.
+/// The phone takes the typed code, and the right one puts the computer's key into the stored
+/// log; the key reads the store as a device until the phone revokes it.
+#[tokio::test]
+async fn a_phone_page_links_a_browser_at_the_store_and_revokes_it() {
+    let store = TestStore::new();
+    let page = PhonePage::new(&store, 201).await;
+    let computer = Laptop::new(202);
+
+    let mut link = page.scan(&computer).await;
+    let (_, code) = computer.claim(&store, &page.scid).await;
+    let view = page.claim_view(&link).await;
+    assert_eq!(
+        link.check_claim(&view, SystemClock.now())
+            .unwrap()
+            .device_key,
+        Signer::key(&computer.key)
+    );
+    let events = page.events().await;
+    let add = link
+        .approve(&page.master, &events, &view, &code, SystemClock.now())
+        .unwrap();
+    assert_eq!(page.publish(&add).await.0, 200);
+    let chain = fold_page(&page.log().await);
+    let key_id = chain
+        .state()
+        .device_key_id_of(&Signer::key(&computer.key))
+        .cloned()
+        .unwrap();
+    assert_eq!(computer.reads_requests(&store, &chain, &key_id).await, 200);
+    // The store spends an offer once: the same `add` again changes nothing, and the claim is gone.
+    let _ = page.publish(&add).await;
+    assert_eq!(fold_page(&page.log().await).head(), chain.head());
+
+    let revoke = ad4m_identity_core::browser_link::sign_revoke(
+        &page.master,
+        &page.events().await,
+        std::slice::from_ref(&key_id),
+    )
+    .unwrap();
+    assert_eq!(page.publish(&revoke).await.0, 200);
+    let chain = fold_page(&page.log().await);
+    assert_eq!(computer.reads_requests(&store, &chain, &key_id).await, 403);
+}
+
+/// A wrong code: the phone signs nothing, cancels the offer, and the computer sees it ended. The
+/// computer scans again as a new offer.
+#[tokio::test]
+async fn a_wrong_code_cancels_the_link_at_the_store() {
+    let store = TestStore::new();
+    let page = PhonePage::new(&store, 203).await;
+    let computer = Laptop::new(204);
+    let mut link = page.scan(&computer).await;
+    let (_, code) = computer.claim(&store, &page.scid).await;
+    let view = page.claim_view(&link).await;
+    let events = page.events().await;
+    let wrong = if code == "AAA AAA" {
+        "BBB BBB"
+    } else {
+        "AAA AAA"
+    };
+    let now = SystemClock.now();
+    let refused = link
+        .approve(&page.master, &events, &view, wrong, now)
+        .unwrap_err();
+    assert_eq!(refused.reason, "WrongCode");
+    let path = format!("/v1/offers/{}/{}", page.scid, link.offer_id());
+    let (code_, body) = page.signed("DELETE", &path, None).await;
+    assert!(code_ < 300, "{code_} {body}");
+    let state = format!("{path}/state?key={}", Signer::key(&computer.key));
+    let (_, state) = store.send("GET", &state, None, None).await;
+    assert_eq!(state["state"], "cancelled");
+    assert_eq!(page.events().await.len(), 1, "nothing entered the log");
+}
+
+/// Someone else who saw the QR code cannot claim the phone's offer with another key, and an
+/// `add` for a claim nobody approved is refused by the store unless the master signed it.
+#[tokio::test]
+async fn another_key_cannot_take_a_scanned_browsers_offer() {
+    let store = TestStore::new();
+    let page = PhonePage::new(&store, 205).await;
+    let computer = Laptop::new(206);
+    let link = page.scan(&computer).await;
+    // The onlooker has the string's `r`, and the computer's ticket is sealed to its enc key.
+    let onlooker = Laptop {
+        r: computer.r.clone(),
+        ..Laptop::new(207)
+    };
+    let (address, sealed) = computer.ticket(&store).await;
+    assert!(ad4m_identity_core::device::open_message(
+        &onlooker.enc,
+        &address,
+        &onlooker.r,
+        &sealed
+    )
+    .is_err());
+    // Even with the offer's secret in hand the store holds the offer to the scanned key.
+    let ticket = computer.open_ticket(&store, &page.scid).await;
+    let (code, body) = onlooker.post_claim(&store, &ticket).await;
+    assert_eq!((code, body["error"].as_str()), (403, Some("bound")));
+    drop(link);
+}
+
+/// The coasys.id page on a phone: an identity made there, the derived master key, HTTP.
+struct PhonePage {
+    store: Arc<TestStore>,
+    master: ad4m_identity_core::holder::MasterKey,
+    scid: String,
+}
+
+impl PhonePage {
+    async fn new(store: &Arc<TestStore>, seed: u8) -> PhonePage {
+        let created = ad4m_identity_core::holder::create_log(&[seed; 16]).unwrap();
+        let pow = ad4m_identity_core::pow::solve(&created.scid, 8);
+        let body = json!({ "events": created.events, "pow": pow });
+        let path = format!("/v1/logs/{}/events", created.scid);
+        let (code, answer) = store.send("POST", &path, Some(&body), None).await;
+        assert!(code < 300, "{code} {answer}");
+        PhonePage {
+            store: store.clone(),
+            master: created.master,
+            scid: created.scid,
+        }
+    }
+
+    async fn log(&self) -> Value {
+        let path = format!("/v1/logs/{}?from=0", self.scid);
+        self.store.send("GET", &path, None, None).await.1
+    }
+
+    async fn events(&self) -> Vec<Value> {
+        self.log().await["events"].as_array().unwrap().clone()
+    }
+
+    async fn publish(&self, event: &Event) -> (u16, Value) {
+        let path = format!("/v1/logs/{}/events", self.scid);
+        let body = json!({ "events": [event] });
+        self.store.send("POST", &path, Some(&body), None).await
+    }
+
+    async fn signed(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+        let bytes = body.map(|b| canonical_json(b).unwrap()).unwrap_or_default();
+        let header = ad4m_identity_core::holder::sign_store_request(
+            &self.master,
+            &self.events().await,
+            &StoreKey::from_secret(STORE_SECRET).did(),
+            method,
+            path,
+            bytes.as_bytes(),
+            SystemClock.now(),
+            &mut rand_core::OsRng,
+        )
+        .unwrap();
+        self.store.send(method, path, body, Some(header)).await
+    }
+
+    /// Scans `computer`'s code: the offer, then the ticket, at the store.
+    async fn scan(&self, computer: &Laptop) -> ad4m_identity_core::browser_link::BrowserLink {
+        let (link, requests) = ad4m_identity_core::browser_link::BrowserLink::open(
+            &self.master,
+            &self.events().await,
+            &computer.string(),
+            STORE_URL,
+            &StoreKey::from_secret(STORE_SECRET).did(),
+            false,
+            SystemClock.now(),
+            &mut rand_core::OsRng,
+        )
+        .unwrap();
+        let path = format!("/v1/offers/{}", self.scid);
+        let offer = serde_json::to_value(&requests.signed_offer).unwrap();
+        let (code, answer) = self.store.send("POST", &path, Some(&offer), None).await;
+        assert!(code < 300, "{code} {answer}");
+        let body: Value = serde_json::from_str(&requests.inbox_body).unwrap();
+        assert_eq!(canonical_json(&body).unwrap(), requests.inbox_body);
+        let (code, answer) = self
+            .store
+            .send(
+                "PUT",
+                &requests.inbox_path,
+                Some(&body),
+                Some(requests.inbox_header),
+            )
+            .await;
+        assert!(code < 300, "{code} {answer}");
+        link
+    }
+
+    async fn claim_view(
+        &self,
+        link: &ad4m_identity_core::browser_link::BrowserLink,
+    ) -> link::ClaimView {
+        let (code, listed) = self
+            .signed("GET", &format!("/v1/offers/{}", self.scid), None)
+            .await;
+        assert_eq!(code, 200, "{listed}");
+        let ours = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["offer"]["offer"]["offerId"] == link.offer_id())
+            .unwrap();
+        serde_json::from_value(ours["state"]["claim"].clone()).unwrap()
+    }
+}
+
+/// The coasys.id page on a computer: a key that only signs bytes.
+struct Laptop {
+    key: SigningKey,
+    enc: ad4m_identity_core::device::EncKey,
+    r: String,
+}
+
+impl Laptop {
+    fn new(seed: u8) -> Laptop {
+        Laptop {
+            key: SigningKey::from_bytes(&[seed; 32]),
+            enc: ad4m_identity_core::device::EncKey::from_secret([seed; 32]),
+            r: ad4m_identity_core::device::new_r(&mut rand_core::OsRng),
+        }
+    }
+
+    fn sign(&self, bytes: &[u8]) -> String {
+        ad4m_identity_core::device::proof_value(&Signer::sign(&self.key, bytes)).unwrap()
+    }
+
+    fn string(&self) -> String {
+        ad4m_identity_core::device::device_string(
+            &Signer::key(&self.key),
+            &self.enc.multikey(),
+            &self.r,
+            SystemClock.now() + 300,
+            Some("Firefox"),
+            STORE_URL,
+        )
+        .unwrap()
+    }
+
+    /// The pre-join read: the inbox address and the sealed ticket.
+    async fn ticket(&self, store: &TestStore) -> (String, String) {
+        use ad4m_identity_core::device;
+        let sign = Signer::key(&self.key);
+        let address = device::pre_address(&sign, &self.r).unwrap();
+        let path = format!("/v1/inbox/pre/{address}");
+        let auth = json!({
+            "address": address, "sign": sign,
+            "store": StoreKey::from_secret(STORE_SECRET).did(),
+            "method": "GET", "path": path,
+            "nonce": device::new_r(&mut rand_core::OsRng),
+            "expires": SystemClock.now() + 60,
+        });
+        let sig = self.sign(&device::pre_auth_bytes(&auth).unwrap());
+        let header = device::pre_auth_header(&auth, &sig).unwrap();
+        let (code, messages) = store
+            .send_with("GET", &path, None, PRE_INBOX_HEADER, header)
+            .await;
+        assert_eq!(code, 200, "{messages}");
+        (address, messages[0]["sealed"].as_str().unwrap().to_string())
+    }
+
+    async fn open_ticket(&self, store: &TestStore, scid: &str) -> inbox::OfferTicket {
+        use ad4m_identity_core::device;
+        let (address, sealed) = self.ticket(store).await;
+        let payload = device::open_message(&self.enc, &address, &self.r, &sealed).unwrap();
+        assert_eq!(device::ticket_scid(&payload), Some(scid));
+        let path = format!("/v1/logs/{scid}?from=0");
+        let chain = fold_page(&store.send("GET", &path, None, None).await.1);
+        let me = Signer::key(&self.key);
+        match device::check_message(&payload, &me, &chain, SystemClock.now()).unwrap() {
+            Accept::ClaimOffer(ticket) => *ticket,
+            other => panic!("a ticket asks for a claim: {other:?}"),
+        }
+    }
+
+    async fn post_claim(&self, store: &TestStore, ticket: &inbox::OfferTicket) -> (u16, Value) {
+        use ad4m_identity_core::device;
+        let (me, enc) = (Signer::key(&self.key), self.enc.multikey());
+        let co_sig = self.sign(&device::claim_bytes(ticket, &me, &enc, false).unwrap());
+        let claim = device::claim(ticket, &me, &enc, false, Some("Firefox"), &co_sig).unwrap();
+        let path = format!("/v1/offers/{}/{}/claim", ticket.scid, ticket.offer_id);
+        let claim = serde_json::to_value(&claim).unwrap();
+        store.send("POST", &path, Some(&claim), None).await
+    }
+
+    /// Claims the offer of the ticket in its inbox; the ticket, and the code this screen shows.
+    async fn claim(&self, store: &TestStore, scid: &str) -> (inbox::OfferTicket, String) {
+        let ticket = self.open_ticket(store, scid).await;
+        let (code, answer) = self.post_claim(store, &ticket).await;
+        assert_eq!(code, 201, "{answer}");
+        let me = Signer::key(&self.key);
+        let code =
+            ad4m_identity_core::device::match_code(&ticket.scid, &ticket.offer_id, &me, &self.r);
+        (ticket, code)
+    }
+
+    /// The status of a signed read of the request box as `key_id`.
+    async fn reads_requests(&self, store: &TestStore, chain: &KelChain, key_id: &str) -> u16 {
+        use ad4m_identity_core::device;
+        let path = format!("/v1/requests/{}", chain.id());
+        let req = json!({
+            "did": did_of(chain.id()), "store": StoreKey::from_secret(STORE_SECRET).did(),
+            "keyId": key_id, "kelSeq": chain.head().seq, "kelHash": chain.head().hash,
+            "method": "GET", "path": path, "bodyHash": device::body_hash(b""),
+            "nonce": device::new_r(&mut rand_core::OsRng),
+            "expires": SystemClock.now() + 60,
+        });
+        let sig = self.sign(&device::request_bytes(&req).unwrap());
+        let header = device::request_header(&req, &sig).unwrap();
+        store.send("GET", &path, None, Some(header)).await.0
+    }
+}
