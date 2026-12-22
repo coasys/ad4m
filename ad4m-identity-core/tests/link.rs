@@ -443,9 +443,50 @@ fn an_offer_link_with_the_string_in_a_query_or_path_is_refused() {
     assert!(OfferString::parse_link(&format!("https://coasys.id/{string}#{string}")).is_err());
 }
 
+/// The string says what shows it, whatever form it is scanned in: a page that shows the bare
+/// string is still a browser, and a link around an app's string is refused.
+#[test]
+fn a_device_string_says_what_shows_it() {
+    let mut device = DeviceString {
+        kind: ShownBy::Browser,
+        sign: mk(&dev(2)),
+        enc: enc("d2"),
+        r: bs58::encode([3u8; 16]).into_string(),
+        commit: device_codes().commit(),
+        exp: LINK_NOW + 300,
+        hint: None,
+        store: "https://store.ad4m.dev".into(),
+    };
+    let local = format!("  http://localhost:5173/link#{}\n", device.encode());
+    for shown in [device.encode(), device.link(), local] {
+        let parsed = DeviceString::parse_link(&shown).unwrap();
+        assert_eq!(parsed.kind.offer_kind(), OfferKind::Browser, "{shown}");
+    }
+    let ftp = format!("ftp://x/#{}", device.encode());
+    assert!(DeviceString::parse_link(&ftp).is_err());
+
+    device.kind = ShownBy::Device;
+    let parsed = DeviceString::parse_link(&device.encode()).unwrap();
+    assert_eq!(parsed.kind.offer_kind(), OfferKind::Device);
+    assert!(DeviceString::parse_link(&device.link()).is_err());
+
+    // A string that names no kind, or another one, is no device string.
+    for kind in [None, Some("node")] {
+        let mut value = serde_json::to_value(&device).unwrap();
+        match kind {
+            Some(kind) => value["kind"] = kind.into(),
+            None => drop(value.as_object_mut().unwrap().remove("kind")),
+        }
+        let text = ad4m_hash_chain::canonical_json(&value).unwrap();
+        let text = format!("{DEVICE_STRING_PREFIX}{}", bs58::encode(text).into_string());
+        assert!(DeviceString::parse(&text).is_err(), "{kind:?}");
+    }
+}
+
 #[test]
 fn the_device_string_round_trips_and_refuses_extra_fields() {
     let device = DeviceString {
+        kind: ShownBy::Device,
         sign: mk(&dev(2)),
         enc: enc("d2"),
         r: bs58::encode([3u8; 16]).into_string(),
@@ -573,6 +614,7 @@ fn an_offer_string_up_to_the_envelope_limit_parses_and_a_longer_one_is_refused()
 fn a_device_string_up_to_the_envelope_limit_parses_and_a_longer_one_is_refused() {
     // The largest device string with an empty store: the room left for the store's URL.
     let worst = DeviceString {
+        kind: ShownBy::Device,
         sign: ad4m_hash_chain::encode_ed25519_multikey(&[0xff; 32]),
         // The high bytes of the largest canonical key.
         enc: ad4m_identity_core::encode_x25519_multikey(&[0x7e; 32]),
@@ -582,7 +624,7 @@ fn a_device_string_up_to_the_envelope_limit_parses_and_a_longer_one_is_refused()
         hint: Some("\u{1}".repeat(HINT_MAX_CHARS)),
         store: String::new(),
     };
-    assert!(json_len(&worst) < 660, "{}", json_len(&worst));
+    assert!(json_len(&worst) < 680, "{}", json_len(&worst));
 
     let mut longest = worst;
     pad_store(&mut longest, |d| &mut d.store, ENVELOPE_JSON_MAX);

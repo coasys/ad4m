@@ -537,7 +537,7 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   forwarded the QR code must also get the person to type a code. One typed code per scan, within
   180 seconds. The asking browser cannot know the code before the scan (the phone draws the
   offer id after it) and can change nothing in it afterwards; the host never sees `r`, so it
-  cannot compute the code. One attack stays: an attacker who talks to the person live can pass on
+  cannot compute the code. The page refuses a device string that does not say `kind: "browser"`. One attack stays: an attacker who talks to the person live can pass on
   both the QR code and the code. So the computer's page names the identity it is about to join
   before it shows the code.
 - **The device string commits to its codes.** An attacker who replaces the QR code on its way,
@@ -551,11 +551,25 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   scanned `commit`, so a claimant cannot choose its step after it saw the offer. This holds for
   every device that shows a device string: a computer, a phone and a browser. An offer string (the
   device scans the holder's code) has no such step.
+- **The device string says what shows it** (`kind`: `device` or `browser`), and the match code
+  covers it. The holder opens an offer of kind `browser` for a browser's string and never another
+  one, whether the string is scanned as a link or bare. If another party changes `kind` on its
+  way, the two screens show different codes, and a page refuses a ticket whose offer is of another
+  kind. A link around a string that says `device` is refused: an app shows the bare string.
+  `kind` is the word of what shows the string, so a hostile page can write `device`. No format
+  can stop this: a page and an app can make the same bytes. The person is the only check. So for a
+  `device` string the holder's screen must say, before the person confirms, that the new device
+  can act as the person, and that a code on a web page does not come from the app. It must not
+  preselect "keep my master key". For a `browser` string it says that the browser can sign
+  the person in on web pages only.
+- **A browser's key never holds the master key.** The log rule refuses it whatever its claim says
+  (`link::life_may_keep_master`). A holder and the host refuse a claim that says `canKeepMaster`
+  on an offer of kind `browser`. No rotation, push or answered request sends it the master key.
 - The master key signs the browser mark: the holder's offer is of kind `browser`, and a host
   refuses the `add` of a key without the mark for it. An executor refuses a native login, and so
   the operator role, to a marked key, and no verifier counts a link or a record under it as the
   person's. Only `canKeepMaster` in the claim, which the key's co-signature in the `add` covers,
-  sets apart a key that may be sent the master key.
+  sets apart a standing key that may be sent the master key.
 - The core reads no clock. Expiries are compared with the caller's trusted time.
 - A generic DID Core verifier ignores `coasys:bot`. Bot keys sit outside `authentication` and
   `assertionMethod`, so such a verifier never takes a bot's signature as the person's.

@@ -375,9 +375,11 @@ impl TestExecutor {
         .unwrap();
         let reveal = r.map(|r| codes_of(r).reveal_for(&offer.offer_id).unwrap());
         claim.reveal = reveal.clone();
-        let scanned = r
-            .zip(reveal.as_deref())
-            .map(|(r, reveal)| link::Scanned { r, reveal });
+        let scanned = r.zip(reveal.as_deref()).map(|(r, reveal)| link::Scanned {
+            kind: link::ShownBy::Device,
+            r,
+            reveal,
+        });
         let (code, body) = self
             .store
             .send(
@@ -2706,6 +2708,7 @@ async fn a_bound_offer_takes_only_its_device_and_gives_its_ticket() {
     let device_key = b.fake().device_key();
     let r = bs58::encode([7u8; link::DEVICE_R_LEN]).into_string();
     let device = DeviceString {
+        kind: link::ShownBy::Device,
         sign: device_key.clone(),
         enc: b.fake().device_enc(),
         r: r.clone(),
@@ -2766,6 +2769,7 @@ async fn an_expired_device_string_opens_no_offer() {
     let vault = MemoryVault::new();
     let did = create(&a, &vault, 9).await;
     let device = DeviceString {
+        kind: link::ShownBy::Device,
         sign: b.fake().device_key(),
         enc: b.fake().device_enc(),
         r: bs58::encode([7u8; link::DEVICE_R_LEN]).into_string(),
@@ -3743,6 +3747,7 @@ fn device_string(device: &Custody, store: &str, exp: u64) -> DeviceString {
     OsRandom.fill(&mut r);
     let r = bs58::encode(r).into_string();
     DeviceString {
+        kind: link::ShownBy::Device,
         sign: device.fake().device_key(),
         enc: device.fake().device_enc(),
         commit: codes_of(&r).commit(),
@@ -28018,12 +28023,29 @@ async fn a_browser_links_through_the_device_module_alone() {
         STORE_URL,
     )
     .unwrap();
+    let string = DeviceString::parse(&text).unwrap();
+    // The string says it is a browser's, so no offer for an unmarked key opens for it.
+    for kind in [OfferKind::Device, OfferKind::Node, OfferKind::Bot] {
+        let refused = LinkFlow::scan(
+            &a,
+            &vault,
+            &did,
+            kind,
+            &string,
+            STORE_URL,
+            &SystemClock,
+            &OsRandom,
+        )
+        .await;
+        assert!(matches!(refused, Err(ClientError::Protocol(_))), "{kind:?}");
+    }
+    assert!(vault.unlocks().is_empty());
     let flow = LinkFlow::scan(
         &a,
         &vault,
         &did,
-        OfferKind::Device,
-        &DeviceString::parse(&text).unwrap(),
+        string.kind.offer_kind(),
+        &string,
         STORE_URL,
         &SystemClock,
         &OsRandom,
@@ -28106,6 +28128,7 @@ async fn a_browser_links_through_the_device_module_alone() {
     let chain = fold_page(&page);
     let key_id = chain.state().device_key_id_of(&sign).cloned().unwrap();
     assert_eq!(key_id, linked.key_id);
+    assert!(chain.state().is_browser(&key_id));
     let store_key = page["head"]["store"].as_str().unwrap().to_string();
     let record_path = format!("/v1/private/{scid}");
     let req = json!({

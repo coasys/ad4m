@@ -4,14 +4,23 @@
 //! claim. So even one who read the QR code cannot search for an offer with a chosen code.
 
 use ad4m_identity_core::link::{
-    check_reveal, match_code, CodeChain, LinkError, Scanned, CODE_STEPS,
+    check_reveal, match_code, CodeChain, LinkError, Scanned, ShownBy, CODE_STEPS,
 };
 
 const SIGN: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 const R: &str = "8Y7oCfKLqXbWMS6Gfo9Hxo";
 
 fn code(offer: &str, r: &str, reveal: &str) -> String {
-    match_code("QmPerson", offer, SIGN, Some(Scanned { r, reveal }))
+    match_code(
+        "QmPerson",
+        offer,
+        SIGN,
+        Some(Scanned {
+            kind: ShownBy::Device,
+            r,
+            reveal,
+        }),
+    )
 }
 
 #[test]
@@ -23,6 +32,21 @@ fn the_code_covers_r_and_the_reveal() {
     assert_ne!(person, code("offer-v", "8Y7oCfKLqXbWMS6Gfo9Hxp", &reveal));
     let other = CodeChain::new([2; 32]).reveal_for("offer-v").unwrap();
     assert_ne!(person, code("offer-v", R, &other));
+}
+
+/// A browser's string changed into an app's on its way: the holder's code is not the browser's.
+#[test]
+fn the_code_covers_what_shows_the_string() {
+    let reveal = CodeChain::new([1; 32]).reveal_for("offer-v").unwrap();
+    let as_kind = |kind| {
+        let scanned = Scanned {
+            kind,
+            r: R,
+            reveal: &reveal,
+        };
+        match_code("QmPerson", "offer-v", SIGN, Some(scanned))
+    };
+    assert_ne!(as_kind(ShownBy::Browser), as_kind(ShownBy::Device));
 }
 
 #[test]

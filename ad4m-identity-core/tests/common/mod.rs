@@ -14,7 +14,7 @@ use ad4m_identity_core::link::{
     check_add, check_reveal, check_secret, claim_body, claim_view, decode_secret, make_claim,
     match_code, match_input, offer_commit, offer_signing_bytes, sign_offer, verify_claim,
     verify_offer, Claim, ClaimView, CodeChain, DeviceString, Offer, OfferKind, OfferString,
-    Scanned, SignedBy, SignedOffer, CLAIM_DOMAIN, OFFER_TTL_S,
+    Scanned, ShownBy, SignedBy, SignedOffer, CLAIM_DOMAIN, OFFER_TTL_S,
 };
 use ad4m_identity_core::record::{
     attest_recovery_key, attestation_signing_bytes, check_sealed, envelope_hash,
@@ -1236,6 +1236,7 @@ fn build_link() -> Value {
         s: bs58::encode(s).into_string(),
     };
     let device_string = DeviceString {
+        kind: ShownBy::Device,
         sign: mk(&dev(2)),
         enc: enc("d2"),
         r: bs58::encode(&sha256(b"device r")[..16]).into_string(),
@@ -1245,16 +1246,31 @@ fn build_link() -> Value {
         store: "https://store.ad4m.dev".into(),
     };
     let claim_bytes = signing_bytes(CLAIM_DOMAIN, &claim_body(&scid, &claim)).unwrap();
-    let (r, reveal) = (
-        device_r(),
-        device_codes().reveal_for(&link_offer_id()).unwrap(),
-    );
-    let scanned = Scanned {
-        r: &r,
-        reveal: &reveal,
+    let match_vector = |kind: ShownBy| {
+        let (r, reveal) = (
+            device_r(),
+            device_codes().reveal_for(&link_offer_id()).unwrap(),
+        );
+        let scanned = Some(Scanned {
+            kind,
+            r: &r,
+            reveal: &reveal,
+        });
+        let input = match_input(&scid, &link_offer_id(), &mk(&dev(2)), scanned);
+        json!({
+            "scid": scid,
+            "offerId": link_offer_id(),
+            "deviceKey": mk(&dev(2)),
+            "kind": kind,
+            "r": r,
+            "commit": device_codes().commit(),
+            "reveal": reveal,
+            "input": String::from_utf8(input).unwrap(),
+            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), scanned),
+        })
     };
     json!({
-        "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; on the device-string path the hashed object also holds `r` and the claim's `reveal`, one of the 16 steps x -> sha256(\"coasys:code-step\" || x) that end at the device string's `commit`; offer and device strings are prefix + base58btc(JCS(value)).",
+        "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; on the device-string path the hashed object also holds the device string's `kind` (`device` or `browser`) and `r` and the claim's `reveal`, one of the 16 steps x -> sha256(\"coasys:code-step\" || x) that end at the device string's `commit`; offer and device strings are prefix + base58btc(JCS(value)).",
         "log": log.json(),
         "now": LINK_NOW,
         "commit": {"s": bs58::encode(s).into_string(), "commit": offer_commit(&s)},
@@ -1271,16 +1287,8 @@ fn build_link() -> Value {
             "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), None)).unwrap(),
             "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), None),
         },
-        "matchDeviceString": {
-            "scid": scid,
-            "offerId": link_offer_id(),
-            "deviceKey": mk(&dev(2)),
-            "r": device_r(),
-            "commit": device_codes().commit(),
-            "reveal": reveal,
-            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), Some(scanned))).unwrap(),
-            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), Some(scanned)),
-        },
+        "matchDeviceString": match_vector(ShownBy::Device),
+        "matchBrowserString": match_vector(ShownBy::Browser),
         "addClaimed": json(&add),
         "botOffer": bot_offer,
         "botAddClaimed": json(&bot_add),
@@ -1337,18 +1345,21 @@ fn check_link(file: &Value) {
         match_code(scid, offer_id, key, None),
         m["code"].as_str().unwrap()
     );
-    let m = &file["matchDeviceString"];
-    let (r, reveal) = (m["r"].as_str().unwrap(), m["reveal"].as_str().unwrap());
-    check_reveal(m["commit"].as_str().unwrap(), Some(reveal)).unwrap();
-    let scanned = Scanned { r, reveal };
-    assert_eq!(
-        match_input(scid, offer_id, key, Some(scanned)),
-        m["input"].as_str().unwrap().as_bytes()
-    );
-    assert_eq!(
-        match_code(scid, offer_id, key, Some(scanned)),
-        m["code"].as_str().unwrap()
-    );
+    for vector in ["matchDeviceString", "matchBrowserString"] {
+        let m = &file[vector];
+        let (r, reveal) = (m["r"].as_str().unwrap(), m["reveal"].as_str().unwrap());
+        check_reveal(m["commit"].as_str().unwrap(), Some(reveal)).unwrap();
+        let kind: ShownBy = serde_json::from_value(m["kind"].clone()).unwrap();
+        let scanned = Scanned { kind, r, reveal };
+        assert_eq!(
+            match_input(scid, offer_id, key, Some(scanned)),
+            m["input"].as_str().unwrap().as_bytes()
+        );
+        assert_eq!(
+            match_code(scid, offer_id, key, Some(scanned)),
+            m["code"].as_str().unwrap()
+        );
+    }
 
     for (offer_key, view_key, add_key) in [
         ("signedOffer", "claimView", "addClaimed"),

@@ -139,14 +139,15 @@
     "commit": "QmYaNuQLt6Cd2vRiVBqKn3YC9Q9fTuAtRLukhk6GpM4G3p",
     "s": "BhW1AHkQTp8xYHCAVGNdubJwmXEEddiN9ADmXeecSM3c"
   },
-  "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; on the device-string path the hashed object also holds `r` and the claim's `reveal`, one of the 16 steps x -> sha256(\"coasys:code-step\" || x) that end at the device string's `commit`; offer and device strings are prefix + base58btc(JCS(value)).",
+  "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; on the device-string path the hashed object also holds the device string's `kind` (`device` or `browser`) and `r` and the claim's `reveal`, one of the 16 steps x -> sha256(\"coasys:code-step\" || x) that end at the device string's `commit`; offer and device strings are prefix + base58btc(JCS(value)).",
   "deviceString": {
-    "string": "coasys:device:1:UVdc3pv7sMQ8bEuoFr1VM4qWAKtgsDzbGj85p5sq7ecZTWQH852i9V6BvNcHZvhN8Y8KakWx4g8LUexsFxzGB55SzoEz8U7UeJq5UsJWJAkzoexuiGErJjWaFhDYiqKu8rA9igU7mmmwqrQpEzEtTtHEQXQd7BUxcTMozhyXRj8iVedKuxBDxEpG6YnLBLC6hZLNPiHzwpevJ1x6jpcBpiBntVpBTNLBjseporyWYEohbLtgXdxwdMuTVdwd2ST3brEe7ZGSQfzupfTc7Jbs3tyybxWj4xDKXE2ZK9umbtGhzBMwfSydPxatWnuDzH7ZQT32DUz8GxtbN3v2xLZGmdDDxNDDKTzK8eemKYJ2gz992t",
+    "string": "coasys:device:1:Fz8S7Wwkba2SRK1B4ptcdfmrZQBkx84jJTighnqWgVBDwgYYNQizGiBcHcZnpWA6coByAW2fAHTMVcJm3uqjUp1HjJ33DXBkDdVvttK8zAQRKthJLHJGGDUCHasS8SEN5ZnU1VG8EifCy93kTwTe8ap76UwyrsrupeTLuo6cejHc3jnChQqaEd2aYNVnwT1oNKk9bBhjGx1nQsJdGKgMFtvoJ8HV3EwBnpH9yJueq5FRnmM5bswW5G7vaPy7YPEzsorbkJY4wc5no4UWdR57PupRAb1LHBEyUDkTzSZ8m4PY1TQYoMKJkiW6BqZZy15sa11Dp9viwoSUYMVUFWe5RT27kzD1kVBgU4xSdYZ8Hg2ancfpoGkLJ76iHfk4aHtjHin8",
     "value": {
       "commit": "D8PqGzcnJFMPUZWe9vrWKRqgVpfE148RJntdup1j9JcC",
       "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
       "exp": 1700000300,
       "hint": "Pixel 8",
+      "kind": "device",
       "r": "HEtkUQvb8LqPRpB1jE32Zs",
       "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
       "store": "https://store.ad4m.dev"
@@ -197,11 +198,23 @@
     "offerId": "TpTwGZwLZ3MB973zpcsj5V",
     "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
   },
-  "matchDeviceString": {
-    "code": "GIG E4H",
+  "matchBrowserString": {
+    "code": "OUI F2C",
     "commit": "D8PqGzcnJFMPUZWe9vrWKRqgVpfE148RJntdup1j9JcC",
     "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
-    "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"reveal\":\"3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
+    "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"kind\":\"browser\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"reveal\":\"3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
+    "kind": "browser",
+    "offerId": "TpTwGZwLZ3MB973zpcsj5V",
+    "r": "HEtkUQvb8LqPRpB1jE32Zs",
+    "reveal": "3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18",
+    "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
+  },
+  "matchDeviceString": {
+    "code": "4ST UPI",
+    "commit": "D8PqGzcnJFMPUZWe9vrWKRqgVpfE148RJntdup1j9JcC",
+    "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
+    "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"kind\":\"device\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"reveal\":\"3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
+    "kind": "device",
     "offerId": "TpTwGZwLZ3MB973zpcsj5V",
     "r": "HEtkUQvb8LqPRpB1jE32Zs",
     "reveal": "3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18",

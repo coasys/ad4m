@@ -95,7 +95,7 @@ use ad4m_identity_core::inbox::{
     InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
-    decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned,
+    decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned, ShownBy,
     CONFIRM_GRACE_S, OFFER_TTL_S,
 };
 use ad4m_identity_core::record::{
@@ -1544,6 +1544,7 @@ impl ViaStore {
         self.random.fill(&mut seed);
         let codes = CodeChain::new(seed);
         let device = DeviceString {
+            kind: ShownBy::Device,
             sign: sign.clone(),
             enc: enc.clone(),
             r: r.clone(),
@@ -1776,6 +1777,7 @@ impl ViaStore {
                 None,
                 &json!({ "canKeepMaster": self.can_keep_master }),
                 Some(Scanned {
+                    kind: ShownBy::Device,
                     r: &pre.r,
                     reveal: &reveal,
                 }),

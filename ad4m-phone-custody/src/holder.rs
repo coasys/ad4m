@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use ad4m_identity_client::flows::link::LinkFlow;
 use ad4m_identity_client::{Clock, MasterUse, OsRandom, SystemClock};
-use ad4m_identity_core::link::{DeviceString, OfferKind};
+use ad4m_identity_core::link::{DeviceString, ShownBy};
 use ad4m_identity_steps::{linked_entry, NewDevice};
 use futures_executor::block_on;
 
@@ -33,6 +33,10 @@ pub enum LinkStep {
         code: String,
         hint: Option<String>,
         can_keep_master: bool,
+        /// The code says a browser shows it: the key signs the person in on web pages only. When
+        /// false, the card says that the device will act as the person, and that a code shown on
+        /// a web page is not from the app.
+        browser: bool,
     },
     /// The device is in the log as `key_id`, added at `seq`.
     Linked {
@@ -74,14 +78,12 @@ impl Drop for SetOnDrop {
 
 impl HolderLink {
     /// Checks the code against the clock and the store, then starts the link's thread.
-    /// `browser`: the code came from a browser's link (`ad4m_identity_steps::browser_link`), so
-    /// the device is listed as a browser and never keeps the master key.
+    /// A device whose string says `browser` is listed as a browser and never keeps the master key.
     pub(crate) fn start(
         parts: Parts,
         vault: Arc<PhoneVault>,
         did: String,
         device: DeviceString,
-        browser: bool,
     ) -> Result<Arc<HolderLink>, PhoneKeyError> {
         let store_url = parts.store_url();
         if SystemClock.now() >= device.exp {
@@ -114,7 +116,6 @@ impl HolderLink {
                     &did,
                     &device,
                     &store_url,
-                    browser,
                     &flag,
                     &step_tx,
                     &command_rx,
@@ -164,12 +165,12 @@ fn run(
     did: &str,
     device: &DeviceString,
     store_url: &str,
-    browser: bool,
     cancelled: &Arc<AtomicBool>,
     steps: &Sender<Result<LinkStep, PhoneKeyError>>,
     commands: &Receiver<Command>,
 ) -> Result<(), PhoneKeyError> {
     let exec = parts.executor(Some(cancelled.clone()))?;
+    let browser = device.kind == ShownBy::Browser;
     let clock = SystemClock;
     let random = OsRandom;
     block_on(async {
@@ -182,12 +183,8 @@ fn run(
             &exec,
             vault,
             did,
-            // The page's key goes into the log marked as a browser's.
-            if browser {
-                OfferKind::Browser
-            } else {
-                OfferKind::Device
-            },
+            // A page's string says so, and its key goes into the log marked as a browser's.
+            device.kind.offer_kind(),
             device,
             store_url,
             &clock,
@@ -204,6 +201,7 @@ fn run(
             code: claimed.match_code.clone(),
             hint: claimed.hint.clone(),
             can_keep_master: can_keep,
+            browser,
         }));
         let Command::Confirm { name, keep_master } =
             await_command(commands, unlocked_until, clock.now())?;
