@@ -530,7 +530,8 @@ impl IndexClient {
 fn canonical_url(url: &str) -> Result<String, IndexError> {
     let url = url.trim();
     let parsed = reqwest::Url::parse(url)
-        .map_err(|e| IndexError::Malformed(format!("the index URL {url:?}: {e}")))?;
+        // The message never repeats the URL: a malformed one may still carry a password.
+        .map_err(|e| IndexError::Malformed(format!("the index URL is malformed: {e}")))?;
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 

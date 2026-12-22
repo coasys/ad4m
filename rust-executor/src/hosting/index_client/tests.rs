@@ -333,6 +333,8 @@ fn an_index_url_with_credentials_is_refused() {
         "https://user@index.example/v1/index",
         "https://:s3cret@index.example/v1/index",
         "http://user:s3cret@127.0.0.1:1/v1/index",
+        // Malformed, so the parser refuses it before the user name check.
+        "https://user:s3cret@index.example:bad/v1/index",
     ] {
         let err = IndexClient::new(url)
             .err()

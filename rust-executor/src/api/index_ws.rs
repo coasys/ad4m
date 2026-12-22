@@ -479,11 +479,12 @@ async fn publish_locked(text: ListingText) -> Result<OwnListing, WsRpcError> {
     // the index takes but whose answer is lost is withdrawn here, read by `index.status` and the
     // next renewal tick here, blocks a move to another index until this one has answered, and is
     // never renewed with older text. The listing id stays only when this index confirmed a
-    // listing that is not withdrawn; else it is empty (unconfirmed) and the state `publishing`,
-    // which is not renewed until the index says otherwise.
-    let live = old
-        .as_ref()
-        .filter(|k| k.is_at(client.url()) && k.state != "withdrawn");
+    // listing that is not withdrawn or being withdrawn; else it is empty (unconfirmed) and the
+    // state `publishing`, which is not renewed until the index says otherwise. So a publish that
+    // replaces a withdrawal and whose answer is lost is adopted by the next read of the index.
+    let live = old.as_ref().filter(|k| {
+        k.is_at(client.url()) && !matches!(k.state.as_str(), "withdrawn" | "withdrawing")
+    });
     store_local(&LocalListing {
         index_url: client.url().to_string(),
         listing_id: live.map(|k| k.listing_id.clone()).unwrap_or_default(),
@@ -603,12 +604,29 @@ async fn index_withdraw(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
         _ => configured,
     };
     // The renewal stops first: when the index's answer is lost, nothing publishes again. A later
-    // withdraw or status completes it.
-    if let Some(known) = load_local()?.filter(|k| k.state != "withdrawn") {
-        store_local(&LocalListing {
+    // withdraw or status completes it. With no record (the settings were lost), the marker names
+    // the index and no listing id, so a later read of the index does not adopt its listing as
+    // one to renew: only an explicit `index.publish` does.
+    match load_local()? {
+        Some(known) if known.state == "withdrawn" => {}
+        Some(known) => store_local(&LocalListing {
             state: "withdrawing".into(),
             ..known
-        })?;
+        })?,
+        None => store_local(&LocalListing {
+            index_url: client.url().to_string(),
+            listing_id: String::new(),
+            draft: ListingText {
+                name: String::new(),
+                description: String::new(),
+                location: String::new(),
+                url: String::new(),
+            },
+            state: "withdrawing".into(),
+            reason: None,
+            published_at: now(),
+            rates_hash: String::new(),
+        })?,
     }
     with_session(&client, |s| {
         let client = &client;

@@ -644,6 +644,71 @@ async fn a_withdrawal_that_fails_at_the_index_is_not_renewed() {
     configure("", false).await;
 }
 
+/// A withdrawal with no record (the settings were lost) that fails at the index still leaves a
+/// `withdrawing` marker for that index: a later read does not adopt the index's listing as one
+/// to renew.
+#[tokio::test]
+async fn a_withdrawal_without_a_record_that_fails_is_not_renewed() {
+    init_db();
+    configure("http://127.0.0.1:1/v1/index", true).await;
+    drop_local().unwrap();
+    call(
+        "index.withdraw",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap_err();
+    let marker = load_local().unwrap().unwrap();
+    assert_eq!(
+        (marker.index_url.as_str(), marker.listing_id.as_str(), marker.state.as_str()),
+        ("http://127.0.0.1:1/v1/index", "", "withdrawing")
+    );
+    assert!(!observe(
+        &own_listing("listed", None),
+        false,
+        "http://127.0.0.1:1/v1/index"
+    )
+    .unwrap());
+    assert!(!renew().await.unwrap());
+    assert_eq!(load_local().unwrap().unwrap().state, "withdrawing");
+    configure("", false).await;
+}
+
+/// An explicit publish replaces a withdrawal in flight: when the index takes it and its answer
+/// is lost, the next read of the index adopts the listing.
+#[tokio::test]
+async fn a_publish_that_replaces_a_withdrawal_and_loses_its_answer_is_adopted() {
+    init_db();
+    let (b, fb) = start().await;
+    configure(b.url(), true).await;
+    store_local(&LocalListing {
+        index_url: b.url().into(),
+        ..stored_listing("withdrawing")
+    })
+    .unwrap();
+    *SESSION.lock().await = Some(session_at(&b).await);
+    *fb.lose_publish_answer.lock().unwrap() = true;
+    publish_text("again").await.unwrap_err();
+    let sent = load_local().unwrap().unwrap();
+    assert_eq!(
+        (sent.state.as_str(), sent.listing_id.as_str()),
+        ("publishing", "")
+    );
+    call(
+        "index.status",
+        json!({}),
+        RequestContext::operator_for_test(),
+    )
+    .await
+    .unwrap();
+    let adopted = load_local().unwrap().unwrap();
+    assert_eq!(adopted.state, "listed");
+    assert_eq!(adopted.draft.name, "again");
+    *SESSION.lock().await = None;
+    configure("", false).await;
+}
+
 #[tokio::test]
 async fn a_publish_waits_until_the_old_index_has_withdrawn_the_listing() {
     init_db();
