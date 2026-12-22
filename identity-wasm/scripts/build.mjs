@@ -2,6 +2,10 @@
 // `web` target into `pkg/`: an ES module (`identity.js`, default export `init`), its types and
 // `identity_bg.wasm`.
 //
+// `--test-forgery` builds the test package instead: the feature `test-forgery` on top of `wasm`
+// (it adds `signKeyStatement`, which signs a native login with the master key), written to
+// `pkg-test/`. That folder is git-ignored and not in the package's `files`; the site never loads it.
+//
 // The wasm-bindgen CLI must be the version `Cargo.lock` pins for the `wasm-bindgen` crate (the
 // two refuse each other otherwise). It is looked up at `$WASM_BINDGEN_BIN` or on `PATH`.
 import { execFileSync } from "node:child_process";
@@ -29,16 +33,17 @@ if (!locked || have !== locked) {
   process.exit(1);
 }
 
+const testForgery = process.argv.includes("--test-forgery");
 const target = "wasm32-unknown-unknown";
 // `--crate-type cdylib` here, not in the crate's manifest: a manifest cdylib would make every
 // native consumer (the executor too) link an unused shared library.
 run("cargo", [
   "rustc", "-p", "ad4m-identity-core", "--lib", "--release", "--target", target,
-  "--features", "wasm", "--crate-type", "cdylib",
+  "--features", testForgery ? "wasm,test-forgery" : "wasm", "--crate-type", "cdylib",
 ]);
 const targetDir = JSON.parse(output("cargo", ["metadata", "--format-version", "1", "--no-deps"])).target_directory;
 
-const out = join(root, "identity-wasm", "pkg");
+const out = join(root, "identity-wasm", testForgery ? "pkg-test" : "pkg");
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 run(cli, [

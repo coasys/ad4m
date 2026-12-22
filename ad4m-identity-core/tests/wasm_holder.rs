@@ -246,7 +246,7 @@ fn vector_words() -> Vec<String> {
 }
 
 #[wasm_bindgen_test]
-fn the_master_of_the_vector_words_signs_a_native_statement() {
+fn the_master_of_the_vector_words_is_the_key_createlog_keeps() {
     let words = vector_words();
     let master = master_from_words(words.clone(), None).unwrap();
     // Master key 0 of the words' entropy is what `createLog` keeps.
@@ -261,7 +261,13 @@ fn the_master_of_the_vector_words_signs_a_native_statement() {
         rust(&master_from_words(words.clone(), Some(1)).unwrap())["index"],
         1
     );
+}
 
+#[cfg(feature = "test-forgery")]
+#[wasm_bindgen_test]
+fn the_master_of_the_vector_words_signs_a_native_statement() {
+    let words = vector_words();
+    let master = master_from_words(words.clone(), None).unwrap();
     let statement = json!({ "v": 1, "purpose": "login", "client": { "kind": "native" },
                             "executor": "did:key:z6MkExecutor", "challenge": "c-1",
                             "audience": "https://host.example" });
@@ -284,6 +290,7 @@ fn the_master_of_the_vector_words_signs_a_native_statement() {
     );
 }
 
+#[cfg(feature = "test-forgery")]
 fn bs58_secret(master: &JsValue) -> [u8; 32] {
     let secret = js_sys::Reflect::get(master, &"secret".into()).unwrap();
     js_sys::Uint8Array::from(secret)
@@ -298,8 +305,9 @@ fn bad_words_throw_a_code_without_the_words() {
     typo[3] = "gardan".into();
     for error in [
         master_from_words(typo.clone(), None).unwrap_err(),
-        sign_key_statement(typo, js(&json!({})), None).unwrap_err(),
         master_from_words(vector_words()[..3].to_vec(), None).unwrap_err(),
+        #[cfg(feature = "test-forgery")]
+        sign_key_statement(typo, js(&json!({})), None).unwrap_err(),
     ] {
         let text = js_sys::JSON::stringify(&error)
             .unwrap()

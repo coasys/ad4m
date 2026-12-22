@@ -392,7 +392,7 @@ fn vector_words() -> Vec<String> {
 }
 
 #[test]
-fn the_master_of_the_vector_words_is_the_derived_key_and_signs_any_statement() {
+fn the_master_of_the_vector_words_is_the_derived_key() {
     let derived = ad4m_identity_core::words::master_key(
         &ad4m_identity_core::words::seed(&ad4m_identity_core::words::parse(VECTOR_WORDS).unwrap()),
         0,
@@ -407,7 +407,12 @@ fn the_master_of_the_vector_words_is_the_derived_key_and_signs_any_statement() {
             .secret,
         held.secret
     );
+}
 
+#[cfg(feature = "test-forgery")]
+#[test]
+fn the_master_of_the_vector_words_signs_any_statement() {
+    let held = holder::master_from_words(&vector_words(), 0).unwrap();
     // A native statement without a key: the master's key is added and the signature verifies.
     let native = json!({ "v": 1, "purpose": "login", "client": { "kind": "native" },
                          "executor": "did:key:z6MkExecutor", "challenge": "c-1",

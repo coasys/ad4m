@@ -31,8 +31,9 @@
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
 //! masterFromWords(words: string[], index?: number): Master;        // index 0 unless given
+//! // Only in the test build (feature `test-forgery`, `identity-wasm/pkg-test/`), never in the package:
 //! signKeyStatement(words: string[], statement: object, index?: number):
-//!   { statement: object, sig: string };   // any client; adds `key` when absent; test tool, not for the site
+//!   { statement: object, sig: string };   // any client; adds `key` when absent
 //! ```
 //!
 //! "Link this browser", on the page that holds the master key (`crate::browser_link`):
@@ -315,6 +316,7 @@ pub fn master_from_words(words: Vec<String>, index: Option<u32>) -> Result<JsVal
 /// `{ statement, sig }`, a `KeyStatement` of any client signed with master key `index` (default 0)
 /// of the 12 `words`; adds `key` when the statement lacks it, throws `NotMaster` for another key.
 /// For a test that forges what the master key must never sign; use `signWebLogin` otherwise.
+#[cfg(feature = "test-forgery")]
 #[wasm_bindgen(js_name = signKeyStatement)]
 pub fn sign_key_statement(
     words: Vec<String>,

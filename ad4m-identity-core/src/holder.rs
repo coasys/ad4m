@@ -23,7 +23,7 @@
 //! | the `add` that spends the claim | [`sign_add`] |
 //! | a web login of the identity | [`sign_web_login`] |
 //! | the master key of the 12 words, as typed | [`master_from_words`] |
-//! | a statement of any client signed by it (a test's forgery) | [`sign_key_statement`] |
+//! | a statement of any client signed by it (feature `test-forgery`, a test's forgery) | `sign_key_statement` |
 
 use std::fmt;
 
@@ -464,7 +464,8 @@ pub fn sign_web_login(master: &MasterKey, statement: &Value) -> Result<Value, Fa
 /// under [`SESSION_DOMAIN`]. A statement without `key` gets master's public key; a statement
 /// that names another key is refused (`NotMaster`). It is the tool of a test that forges what
 /// the master key must never sign (see [`sign_web_login`], which refuses it); the site does not
-/// call it.
+/// call it. Only with the feature `test-forgery`, which the site's build never enables.
+#[cfg(feature = "test-forgery")]
 pub fn sign_key_statement(master: &MasterKey, statement: &Value) -> Result<Value, Failure> {
     let mut statement = statement.clone();
     let object = statement

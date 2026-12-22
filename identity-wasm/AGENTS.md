@@ -39,7 +39,8 @@ record, the rotation and the key log file against a real store and the client li
 - A `CodeChain` belongs to one device string and stays in memory: its `commit` is in the QR code,
   and each claim reveals the next step, so nobody can search for a match code
   (`ad4m-identity-core/src/link.rs`). Never log or store it.
-- `masterFromWords` and `signKeyStatement` take the 12 words (never kept) for a test that needs the master key without a sealed record: `signKeyStatement` signs a statement of any client, a native one too, so the site never calls it, and neither error names a word.
+- `masterFromWords` takes the 12 words (never kept) for a test that needs the master key without a sealed record; its error names no word.
+- `signKeyStatement` signs a statement of any client, a native one too, with the master key of 12 words. It exists only in the test build (`pnpm build:test-forgery` -> `pkg-test/`, cargo feature `test-forgery`, not in `wasm`, not in `files`), never in `pkg/`, so no page of the site can call it whatever it does wrong. `smoke` fails if `pkg/` exports it; `node scripts/smoke.mjs --test-forgery` checks `pkg-test/`. Do not add `test-forgery` to `wasm` or to `build.mjs`'s normal features.
 - `canKeepMaster` is a parameter, false by default. No export copies the master key.
 - A signing function refuses (`NotMaster`) a master key that is not the log's current master key
   at its head. `signWebLogin` signs a `client.kind: "web"` login or renew statement whose key is
