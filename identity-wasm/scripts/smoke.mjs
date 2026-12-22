@@ -49,4 +49,17 @@ const statement = {
 const signed = identity.signWebLogin(held, statement);
 assert.ok(signed.sig.length > 0);
 assert.throws(() => identity.signWebLogin(held, { ...statement, client: { kind: "native" } }));
+
+// "Link this browser", up to the claim: the phone's page opens a link for the computer's code.
+const enc = identity.EncKey.generate();
+const deviceKey = identity.ed25519Multikey(new Uint8Array(32).fill(9));
+const deviceText = identity.deviceString(deviceKey, enc.multikey(), identity.newR(), 1_800_000_300, undefined, "https://store.example");
+assert.ok(identity.deviceLink(deviceText).includes("#coasys:device:1:"));
+const link = identity.BrowserLink.open(held, created.events, identity.deviceLink(deviceText), "https://store.example", "did:key:z6MkStore", 1_800_000_000);
+const requests = link.requests();
+assert.equal(requests.signedOffer.offer.deviceKey, deviceKey);
+assert.ok(requests.inboxPath.startsWith("/v1/inbox/pre/"));
+assert.equal(requests.signedOffer.offer.offerId, link.offerId);
+assert.throws(() => identity.checkClaim(requests.signedOffer, {}));
+assert.throws(() => identity.statementBytes({ ...statement, client: { kind: "native" } }), (e) => e.reason === "NotWeb");
 console.log("identity-wasm: ok");
