@@ -569,8 +569,13 @@ fn save<T: Serialize>(store: &dyn Store, key: &str, value: &T) -> Result<(), Str
     store.set(key, &json)
 }
 
-fn append_log(store: &dyn Store, entry: &PayoutLogEntry) -> Result<(), String> {
-    let mut log = load_log(store)?;
+/// Adds `entry` to `log`, which the caller read before it sent or wrote anything: a log that
+/// cannot be read stops a payout, not only its entry.
+fn append_log(
+    store: &dyn Store,
+    mut log: Vec<PayoutLogEntry>,
+    entry: &PayoutLogEntry,
+) -> Result<(), String> {
     log.insert(0, entry.clone());
     log.truncate(LOG_CAP);
     save(store, LOG_KEY, &log)
@@ -661,6 +666,7 @@ pub fn recover(
     let Some(flight) = state.in_flight.take() else {
         return Ok(None);
     };
+    let log = load_log(store)?;
     let found = wallet
         .sends_since(flight.started_at)?
         .into_iter()
@@ -703,7 +709,7 @@ pub fn recover(
         record(&mut state, &entry, now);
     }
     save(store, STATE_KEY, &state)?;
-    append_log(store, &entry)?;
+    append_log(store, log, &entry)?;
     Ok(Some(entry))
 }
 
@@ -804,6 +810,7 @@ async fn run_payout_locked(
 ) -> Result<PayoutLogEntry, String> {
     let mut config = load_config(store)?;
     let mut state = load_state(store)?;
+    let log = load_log(store)?;
     if slot.is_some() {
         // A new slot replaces an outstanding retry.
         state.last_slot = slot;
@@ -867,7 +874,7 @@ async fn run_payout_locked(
         record(&mut state, &entry, now);
     }
     save(store, STATE_KEY, &state)?;
-    append_log(store, &entry)?;
+    append_log(store, log, &entry)?;
     Ok(entry)
 }
 

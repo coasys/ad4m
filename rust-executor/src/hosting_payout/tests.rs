@@ -547,6 +547,7 @@ fn log_is_capped_newest_first() {
     for i in 0..(LOG_CAP + 5) {
         append_log(
             &store,
+            load_log(&store).unwrap(),
             &PayoutLogEntry {
                 id: i.to_string(),
                 at: i as i64,
@@ -771,7 +772,11 @@ async fn a_failed_read_writes_and_sends_nothing() {
     assert!(status(&Unreadable, now).is_err());
     assert!(wallet.sent().is_empty());
 
-    let broken = MemStore::default();
-    broken.set(STATE_KEY, "{").unwrap();
-    assert!(tick(&broken, &wallet, now).await.is_err());
+    for key in [CONFIG_KEY, STATE_KEY, LOG_KEY] {
+        let broken = MemStore::default();
+        armed(&broken, now - Duration::hours(1));
+        broken.set(key, "{").unwrap();
+        assert!(tick(&broken, &wallet, now).await.is_err(), "{key}");
+        assert!(wallet.sent().is_empty(), "{key}");
+    }
 }
