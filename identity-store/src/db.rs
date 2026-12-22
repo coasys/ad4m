@@ -194,7 +194,11 @@ fn drop_offers_without_browser(conn: &Connection) -> Result<(), ApiError> {
         )
         .optional()?;
     if made_by.is_some_and(|sql| !sql.contains("'browser'")) {
-        conn.execute_batch("BEGIN; DROP TABLE claims; DROP TABLE offers; COMMIT;")?;
+        // Rolls back when it drops: a statement that fails leaves both tables and no open
+        // transaction on the connection.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("DROP TABLE claims; DROP TABLE offers;")?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -647,5 +651,22 @@ mod tests {
         // Opened again, the new file keeps its offers.
         let db = Db::from_connection(conn).unwrap();
         assert_eq!(rows(&db.lock().unwrap(), "offers"), 1);
+    }
+
+    /// A drop that fails leaves no transaction open: the connection still begins one.
+    #[test]
+    fn a_failed_drop_of_the_offer_tables_rolls_back() {
+        for missing in ["claims", "neither"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&SCHEMA.replace(", 'browser'", ""))
+                .unwrap();
+            if missing == "claims" {
+                conn.execute_batch("DROP TABLE claims").unwrap();
+            }
+            let dropped = drop_offers_without_browser(&conn);
+            assert_eq!(dropped.is_err(), missing == "claims");
+            assert!(conn.is_autocommit(), "{missing}");
+            conn.execute_batch("BEGIN; COMMIT;").unwrap();
+        }
     }
 }
