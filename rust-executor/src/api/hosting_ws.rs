@@ -317,7 +317,9 @@ fn payout_err(e: String) -> WsRpcError {
 }
 
 async fn get_payout_config(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    Ok(serde_json::to_value(payout::load_config(&DbStore))?)
+    Ok(serde_json::to_value(
+        payout::load_config(&DbStore).map_err(WsRpcError::internal)?,
+    )?)
 }
 
 async fn set_payout_config(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -335,10 +337,8 @@ async fn set_payout_config(params: Value, ctx: Arc<RequestContext>) -> Result<Va
 }
 
 async fn get_payout_status(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    Ok(serde_json::to_value(payout::status(
-        &DbStore,
-        chrono::Utc::now(),
-    ))?)
+    let status = payout::status(&DbStore, chrono::Utc::now()).map_err(WsRpcError::internal)?;
+    Ok(serde_json::to_value(status)?)
 }
 
 async fn get_payout_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -351,6 +351,7 @@ async fn get_payout_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     let offset = body.offset.unwrap_or(0) as usize;
     let limit = body.limit.unwrap_or(20).min(payout::LOG_CAP as u32) as usize;
     let page: Vec<_> = payout::load_log(&DbStore)
+        .map_err(WsRpcError::internal)?
         .into_iter()
         .skip(offset)
         .take(limit)
@@ -360,7 +361,8 @@ async fn get_payout_log(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
 
 async fn payout_now(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     super::runtime_ws::require_admin_credential(&ctx)?;
-    if payout::load_config(&DbStore).address.is_none() {
+    let config = payout::load_config(&DbStore).map_err(WsRpcError::internal)?;
+    if config.address.is_none() {
         return Err(WsRpcError::bad_request("Set a payout address first."));
     }
     let entry = payout::pay_now().await.map_err(WsRpcError::internal)?;

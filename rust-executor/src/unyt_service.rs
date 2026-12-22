@@ -1727,7 +1727,11 @@ pub fn hf_unit_index(units: &JsonValue) -> Option<String> {
 /// The HF unit index of the live alliance cell's network, for reading a balance out of a
 /// `get_ledger` unit map.
 pub async fn live_hf_unit_index() -> Result<String, AnyError> {
-    let cell = live_alliance_cell().await?;
+    hf_unit_index_of(&live_alliance_cell().await?).await
+}
+
+/// The HoloFuel unit index of the network `cell` is on.
+pub async fn hf_unit_index_of(cell: &holochain::prelude::CellId) -> Result<String, AnyError> {
     resolve_hf_unit_index_for(&cell.dna_hash().to_string()).await
 }
 
@@ -1965,6 +1969,17 @@ pub async fn send_hot(
     amount_hot: &str,
     note: Option<&str>,
 ) -> Result<String, AnyError> {
+    send_hot_on(None, recipient_agent_key, amount_hot, note).await
+}
+
+/// [`send_hot`] on `cell` only: refused before anything is written when the wallet runs on
+/// another cell by then. `None` takes the cell that runs.
+pub async fn send_hot_on(
+    cell: Option<holochain::prelude::CellId>,
+    recipient_agent_key: &str,
+    amount_hot: &str,
+    note: Option<&str>,
+) -> Result<String, AnyError> {
     if !is_positive_decimal_amount(amount_hot) {
         return Err(deno_core::anyhow::anyhow!(
             "amount must be a positive decimal number"
@@ -1974,12 +1989,13 @@ pub async fn send_hot(
     let amount_hot = amount_hot.to_string();
     let note = note.map(str::to_string);
     service_owned(async move {
-        send_hot_inner(&recipient_agent_key, &amount_hot, note.as_deref()).await
+        send_hot_inner(cell, &recipient_agent_key, &amount_hot, note.as_deref()).await
     })
     .await
 }
 
 async fn send_hot_inner(
+    cell: Option<holochain::prelude::CellId>,
     recipient_agent_key: &str,
     amount_hot: &str,
     note: Option<&str>,
@@ -1987,7 +2003,10 @@ async fn send_hot_inner(
     // Negate the amount: negative = "I send to counterparty"
     let neg_amount = format!("-{}", amount_hot.trim_start_matches('-'));
     ensure_installed().await?;
-    let cell = live_alliance_cell().await?;
+    let cell = match cell {
+        Some(cell) => cell,
+        None => live_alliance_cell().await?,
+    };
     let proposal_hash = create_proposal(cell, &neg_amount, recipient_agent_key, note).await?;
 
     // Track in DB so the poller can auto-accept when commitment arrives

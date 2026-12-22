@@ -329,6 +329,7 @@ pub fn due_slot(
 #[ts(export)]
 pub struct PayoutInFlight {
     pub id: String,
+    #[ts(type = "number")]
     pub started_at: i64,
     pub amount: String,
     pub address: String,
@@ -376,6 +377,7 @@ pub enum PayoutOutcome {
 pub struct PayoutLogEntry {
     pub id: String,
     /// Unix seconds.
+    #[ts(type = "number")]
     pub at: i64,
     pub trigger: PayoutTrigger,
     pub outcome: PayoutOutcome,
@@ -412,6 +414,7 @@ pub enum PayoutPhase {
 pub struct PayoutStatus {
     pub phase: PayoutPhase,
     /// Unix seconds of the next automatic attempt; `null` when none is planned.
+    #[ts(type = "number | null")]
     pub next_run_at: Option<i64>,
     pub consecutive_failures: u32,
     pub paused_reason: Option<String>,
@@ -434,9 +437,14 @@ pub struct PayoutLogParams {
 
 /// Key-value storage (the `settings` table in the executor).
 pub trait Store: Send + Sync {
-    fn get(&self, key: &str) -> Option<String>;
+    /// `Ok(None)` for a key that was never written. A read error stays one: a default in its
+    /// place would be written back over the address, a pause or an in-flight marker.
+    fn get(&self, key: &str) -> Result<Option<String>, String>;
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
 }
+
+/// The Unyt cell a balance was read from; `None` in tests.
+pub type Network = Option<holochain::prelude::CellId>;
 
 /// A transfer that did not go out as planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,21 +458,30 @@ pub struct SendError {
 /// The node's wallet.
 #[async_trait::async_trait]
 pub trait Wallet: Send + Sync {
-    async fn spendable(&self) -> Result<Hf, String>;
-    /// Creates the transfer; returns the proposal hash.
-    async fn send(&self, address: &str, amount: &str, note: &str) -> Result<String, SendError>;
+    /// The spendable amount, and the network it was read on.
+    async fn spendable(&self) -> Result<(Hf, Network), String>;
+    /// Creates the transfer on `network` and refuses when the wallet changed networks since;
+    /// returns the proposal hash.
+    async fn send(
+        &self,
+        network: Network,
+        address: &str,
+        amount: &str,
+        note: &str,
+    ) -> Result<String, SendError>;
     /// Transfers that wait for settlement: `(recipient, amount, proposal hash)`.
     fn pending_sends(&self) -> Result<Vec<(String, String, String)>, String>;
+    /// Transfers recorded at or after `since` (unix seconds), settled ones too.
+    fn sends_since(&self, since: i64) -> Result<Vec<(String, String, String)>, String>;
 }
 
 pub struct DbStore;
 
 impl Store for DbStore {
-    fn get(&self, key: &str) -> Option<String> {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
         crate::db_backend::db_backend()
             .get_setting(key)
-            .ok()
-            .flatten()
+            .map_err(|e| format!("reading {key} failed: {e}"))
     }
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
         crate::db_backend::db_backend()
@@ -477,19 +494,35 @@ pub struct UnytWallet;
 
 #[async_trait::async_trait]
 impl Wallet for UnytWallet {
-    async fn spendable(&self) -> Result<Hf, String> {
-        let ledger = crate::unyt_service::get_ledger()
+    async fn spendable(&self) -> Result<(Hf, Network), String> {
+        // One cell for the balance, the unit and the transfer: a network change in between must
+        // not send one network's balance on another.
+        let unreadable = |e| format!("reading the wallet failed: {e}");
+        crate::unyt_service::ensure_installed()
             .await
-            .map_err(|e| format!("reading the wallet failed: {e}"))?;
-        let index = crate::unyt_service::live_hf_unit_index()
+            .map_err(unreadable)?;
+        let cell = crate::unyt_service::live_alliance_cell()
+            .await
+            .map_err(unreadable)?;
+        let ledger = crate::unyt_service::get_ledger_for_cell(cell.clone())
+            .await
+            .map_err(unreadable)?;
+        let index = crate::unyt_service::hf_unit_index_of(&cell)
             .await
             .map_err(|e| format!("reading the HoloFuel unit failed: {e}"))?;
         // The ledger itself stays out of the message: it goes into the log a remote operator reads.
-        spendable_from_ledger(&ledger, &index)
-            .ok_or_else(|| "the wallet answer has no readable HoloFuel balance".to_string())
+        let spendable = spendable_from_ledger(&ledger, &index)
+            .ok_or_else(|| "the wallet answer has no readable HoloFuel balance".to_string())?;
+        Ok((spendable, Some(cell)))
     }
-    async fn send(&self, address: &str, amount: &str, note: &str) -> Result<String, SendError> {
-        crate::unyt_service::send_hot(address, amount, Some(note))
+    async fn send(
+        &self,
+        network: Network,
+        address: &str,
+        amount: &str,
+        note: &str,
+    ) -> Result<String, SendError> {
+        crate::unyt_service::send_hot_on(network, address, amount, Some(note))
             .await
             .map_err(|e| SendError {
                 nothing_sent: crate::unyt_service::proposal_definitely_rejected(&e),
@@ -501,27 +534,33 @@ impl Wallet for UnytWallet {
             .get_pending_sends()
             .map_err(|e| e.to_string())
     }
+    fn sends_since(&self, since: i64) -> Result<Vec<(String, String, String)>, String> {
+        crate::db_backend::db_backend()
+            .get_sends_since(since)
+            .map_err(|e| e.to_string())
+    }
 }
 
-pub fn load_config(store: &dyn Store) -> PayoutConfig {
-    store
-        .get(CONFIG_KEY)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn load<T: Default + serde::de::DeserializeOwned>(
+    store: &dyn Store,
+    key: &str,
+) -> Result<T, String> {
+    match store.get(key)? {
+        None => Ok(T::default()),
+        Some(json) => serde_json::from_str(&json).map_err(|e| format!("{key} is unreadable: {e}")),
+    }
 }
 
-pub fn load_state(store: &dyn Store) -> PayoutState {
-    store
-        .get(STATE_KEY)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+pub fn load_config(store: &dyn Store) -> Result<PayoutConfig, String> {
+    load(store, CONFIG_KEY)
 }
 
-pub fn load_log(store: &dyn Store) -> Vec<PayoutLogEntry> {
-    store
-        .get(LOG_KEY)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+pub fn load_state(store: &dyn Store) -> Result<PayoutState, String> {
+    load(store, STATE_KEY)
+}
+
+pub fn load_log(store: &dyn Store) -> Result<Vec<PayoutLogEntry>, String> {
+    load(store, LOG_KEY)
 }
 
 fn save<T: Serialize>(store: &dyn Store, key: &str, value: &T) -> Result<(), String> {
@@ -530,7 +569,7 @@ fn save<T: Serialize>(store: &dyn Store, key: &str, value: &T) -> Result<(), Str
 }
 
 fn append_log(store: &dyn Store, entry: &PayoutLogEntry) -> Result<(), String> {
-    let mut log = load_log(store);
+    let mut log = load_log(store)?;
     log.insert(0, entry.clone());
     log.truncate(LOG_CAP);
     save(store, LOG_KEY, &log)
@@ -559,9 +598,9 @@ pub fn set_config(
     valid_address: impl Fn(&str) -> bool,
     now: DateTime<Utc>,
 ) -> Result<PayoutConfig, String> {
-    let current = load_config(store);
+    let current = load_config(store)?;
     let (next, _) = apply_config(&current, params, valid_address)?;
-    let mut state = load_state(store);
+    let mut state = load_state(store)?;
     state.paused_reason = None;
     state.consecutive_failures = 0;
     state.retry_at = None;
@@ -573,9 +612,9 @@ pub fn set_config(
     Ok(next)
 }
 
-pub fn status(store: &dyn Store, now: DateTime<Utc>) -> PayoutStatus {
-    let config = load_config(store);
-    let state = load_state(store);
+pub fn status(store: &dyn Store, now: DateTime<Utc>) -> Result<PayoutStatus, String> {
+    let config = load_config(store)?;
+    let state = load_state(store)?;
     let phase = if state.in_flight.is_some() {
         PayoutPhase::Running
     } else if !config.enabled {
@@ -599,17 +638,17 @@ pub fn status(store: &dyn Store, now: DateTime<Utc>) -> PayoutStatus {
         }
         _ => None,
     };
-    PayoutStatus {
+    Ok(PayoutStatus {
         phase,
         next_run_at,
         consecutive_failures: state.consecutive_failures,
         paused_reason: state.paused_reason,
-        last_run: load_log(store).into_iter().next(),
-    }
+        last_run: load_log(store)?.into_iter().next(),
+    })
 }
 
-/// Resolves an in-flight marker left by a stopped executor: a recorded proposal to the
-/// address with that amount counts as sent; else the attempt is `interrupted` and counts as
+/// Resolves an in-flight marker left by a stopped executor: a proposal recorded
+/// since then to the address with that amount counts as sent, settled or not; else the attempt is `interrupted` and counts as
 /// a failure. The caller holds [`PAYOUT_LOCK`]. When the transfers cannot be read, the marker
 /// stays for the next step.
 pub fn recover(
@@ -617,12 +656,12 @@ pub fn recover(
     wallet: &dyn Wallet,
     now: DateTime<Utc>,
 ) -> Result<Option<PayoutLogEntry>, String> {
-    let mut state = load_state(store);
+    let mut state = load_state(store)?;
     let Some(flight) = state.in_flight.take() else {
         return Ok(None);
     };
     let found = wallet
-        .pending_sends()?
+        .sends_since(flight.started_at)?
         .into_iter()
         .find(|(to, amount, _)| *to == flight.address && *amount == flight.amount);
     let entry = PayoutLogEntry {
@@ -647,6 +686,14 @@ pub fn recover(
     } else {
         entry
     };
+    if entry.outcome == PayoutOutcome::Sent && entry.trigger == PayoutTrigger::Manual {
+        let mut config = load_config(store)?;
+        // As in a run that ended: unless the operator changed the address since.
+        if config.address.as_deref() == Some(flight.address.as_str()) && !config.address_confirmed {
+            config.address_confirmed = true;
+            save(store, CONFIG_KEY, &config)?;
+        }
+    }
     record(&mut state, &entry, now);
     save(store, STATE_KEY, &state)?;
     append_log(store, &entry)?;
@@ -702,6 +749,7 @@ pub async fn run_payout(
     now: DateTime<Utc>,
 ) -> Result<PayoutLogEntry, String> {
     let _guard = PAYOUT_LOCK.lock().await;
+    recover(store, wallet, now)?;
     run_payout_locked(store, wallet, trigger, None, now).await
 }
 
@@ -739,8 +787,8 @@ async fn run_payout_locked(
     slot: Option<i64>,
     now: DateTime<Utc>,
 ) -> Result<PayoutLogEntry, String> {
-    let mut config = load_config(store);
-    let mut state = load_state(store);
+    let mut config = load_config(store)?;
+    let mut state = load_state(store)?;
     if slot.is_some() {
         // A new slot replaces an outstanding retry.
         state.last_slot = slot;
@@ -851,7 +899,7 @@ async fn attempt(
         });
     }
     // What open transfers to other addresses reserve is off already.
-    let spendable = wallet.spendable().await.map_err(|e| (None, e))?;
+    let (spendable, network) = wallet.spendable().await.map_err(|e| (None, e))?;
     let keep = Hf::parse(&config.keep_balance).unwrap_or(Hf::ZERO);
     let amount = spendable.saturating_sub(keep);
     let amount_str = amount.to_string();
@@ -878,7 +926,7 @@ async fn attempt(
     });
     save(store, STATE_KEY, state).map_err(|e| (Some(amount_str.clone()), e))?;
     let note = format!("AD4M host payout {id}");
-    match wallet.send(&address, &amount_str, &note).await {
+    match wallet.send(network, &address, &amount_str, &note).await {
         Ok(tx) => Ok(Attempt::Sent {
             amount: amount_str,
             tx,
@@ -903,8 +951,8 @@ pub async fn tick(
     if let Some(entry) = recover(store, wallet, now)? {
         log::warn!("Recovered an interrupted host payout: {entry:?}");
     }
-    let config = load_config(store);
-    let mut state = load_state(store);
+    let config = load_config(store)?;
+    let mut state = load_state(store)?;
     let armed = config.enabled
         && config.address.is_some()
         && config.address_confirmed
@@ -931,6 +979,17 @@ pub async fn tick(
 /// Starts the scheduler task. Call once, after the Unyt service started.
 pub fn spawn_scheduler() {
     tokio::spawn(async {
+        {
+            let _guard = PAYOUT_LOCK.lock().await;
+            if let Err(e) = recover(&DbStore, &UnytWallet, Utc::now()) {
+                log::error!("Host payout: a payout that was cut off is not resolved yet: {e}");
+            }
+        }
+        // A locked agent has no conductor yet. Slots stay due until the wallet first answers, so
+        // the wait does not count as three failures.
+        while crate::unyt_service::live_alliance_cell().await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)).await;
+        }
         loop {
             match tick(&DbStore, &UnytWallet, Utc::now()).await {
                 Ok(Some(entry)) => log::info!("Host payout: {:?}", entry),

@@ -4330,6 +4330,17 @@ impl Ad4mDb {
         Ok(sends)
     }
 
+    /// The sends recorded at or after `since` (unix seconds), whatever became of them.
+    pub fn get_sends_since(&self, since: i64) -> Ad4mDbResult<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT recipient, amount_hot, proposal_action_hash FROM pending_sends WHERE created_at >= datetime(?1, 'unixepoch')",
+        )?;
+        let sends = stmt
+            .query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sends)
+    }
+
     /// Get all sends (for transaction history display)
     pub fn get_all_sends(&self) -> Ad4mDbResult<Vec<(String, String, String, String)>> {
         let mut stmt = self.conn.prepare(
@@ -4763,6 +4774,30 @@ mod tests {
             timestamp: Utc::now().to_rfc3339(),
             status: Some(status),
         }
+    }
+
+    #[test]
+    fn sends_since_a_time_include_settled_ones_and_no_older_ones() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.create_pending_send("uhCAkA", "1", "old").unwrap();
+        db.create_pending_send("uhCAkA", "2", "settled").unwrap();
+        db.create_pending_send("uhCAkA", "3", "open").unwrap();
+        db.complete_pending_send("settled").unwrap();
+        db.conn
+            .execute(
+                "UPDATE pending_sends SET created_at = '2020-01-01 00:00:00' WHERE proposal_action_hash = 'old'",
+                [],
+            )
+            .unwrap();
+        let since = Utc::now().timestamp() - 60;
+        let hashes: Vec<String> = db
+            .get_sends_since(since)
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, hash)| hash)
+            .collect();
+        assert_eq!(hashes, ["settled", "open"]);
+        assert_eq!(db.get_sends_since(Utc::now().timestamp() + 60).unwrap(), []);
     }
 
     #[test]

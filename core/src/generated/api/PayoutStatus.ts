@@ -6,4 +6,4 @@ export type PayoutStatus = { phase: PayoutPhase,
 /**
  * Unix seconds of the next automatic attempt; `null` when none is planned.
  */
-nextRunAt: bigint | null, consecutiveFailures: number, pausedReason: string | null, lastRun: PayoutLogEntry | null, };
+nextRunAt: number | null, consecutiveFailures: number, pausedReason: string | null, lastRun: PayoutLogEntry | null, };

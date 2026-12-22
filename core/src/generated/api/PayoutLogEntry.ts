@@ -6,7 +6,7 @@ export type PayoutLogEntry = { id: string,
 /**
  * Unix seconds.
  */
-at: bigint, trigger: PayoutTrigger, outcome: PayoutOutcome, 
+at: number, trigger: PayoutTrigger, outcome: PayoutOutcome, 
 /**
  * The amount sent or attempted; `null` when no amount was computed.
  */

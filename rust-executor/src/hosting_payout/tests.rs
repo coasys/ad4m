@@ -9,8 +9,8 @@ const ADDR: &str = "uhCAkAddress";
 struct MemStore(Mutex<HashMap<String, String>>);
 
 impl Store for MemStore {
-    fn get(&self, key: &str) -> Option<String> {
-        self.0.lock().unwrap().get(key).cloned()
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap().get(key).cloned())
     }
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
         self.0.lock().unwrap().insert(key.into(), value.into());
@@ -23,6 +23,7 @@ struct FakeWallet {
     send_result: Mutex<Result<String, SendError>>,
     sent: Mutex<Vec<(String, String)>>,
     pending: Mutex<Vec<(String, String, String)>>,
+    settled: Mutex<Vec<(String, String, String)>>,
     pending_error: Option<String>,
 }
 
@@ -33,6 +34,7 @@ impl FakeWallet {
             send_result: Mutex::new(Ok("uhCkkTx".into())),
             sent: Mutex::new(vec![]),
             pending: Mutex::new(vec![]),
+            settled: Mutex::new(vec![]),
             pending_error: None,
         }
     }
@@ -43,10 +45,16 @@ impl FakeWallet {
 
 #[async_trait::async_trait]
 impl Wallet for FakeWallet {
-    async fn spendable(&self) -> Result<Hf, String> {
-        self.balance.lock().unwrap().clone()
+    async fn spendable(&self) -> Result<(Hf, Network), String> {
+        self.balance.lock().unwrap().clone().map(|hf| (hf, None))
     }
-    async fn send(&self, address: &str, amount: &str, _note: &str) -> Result<String, SendError> {
+    async fn send(
+        &self,
+        _network: Network,
+        address: &str,
+        amount: &str,
+        _note: &str,
+    ) -> Result<String, SendError> {
         let r = self.send_result.lock().unwrap().clone();
         if r.is_ok() {
             self.sent
@@ -61,6 +69,11 @@ impl Wallet for FakeWallet {
             Some(e) => Err(e.clone()),
             None => Ok(self.pending.lock().unwrap().clone()),
         }
+    }
+    fn sends_since(&self, _since: i64) -> Result<Vec<(String, String, String)>, String> {
+        let mut all = self.pending_sends()?;
+        all.extend(self.settled.lock().unwrap().clone());
+        Ok(all)
     }
 }
 
@@ -92,7 +105,7 @@ fn armed(store: &MemStore, now: DateTime<Utc>) {
         now,
     )
     .unwrap();
-    let mut c = load_config(store);
+    let mut c = load_config(store).unwrap();
     c.address_confirmed = true;
     save(store, CONFIG_KEY, &c).unwrap();
 }
@@ -253,9 +266,9 @@ fn config_validation() {
 #[test]
 fn config_persists() {
     let store = MemStore::default();
-    assert_eq!(load_config(&store), PayoutConfig::default());
+    assert_eq!(load_config(&store).unwrap(), PayoutConfig::default());
     armed(&store, at("2026-12-18T10:00:00Z"));
-    let c = load_config(&store);
+    let c = load_config(&store).unwrap();
     assert!(c.enabled);
     assert_eq!(c.address.as_deref(), Some(ADDR));
 }
@@ -310,11 +323,11 @@ async fn scheduled_payout_sends_balance_minus_reserve_once_per_slot() {
         .unwrap()
         .is_none());
     assert_eq!(wallet.sent().len(), 1);
-    let st = status(&store, at("2026-12-18T14:05:00Z"));
+    let st = status(&store, at("2026-12-18T14:05:00Z")).unwrap();
     assert_eq!(st.phase, PayoutPhase::Armed);
     assert_eq!(st.next_run_at, Some(at("2026-12-19T02:00:00Z").timestamp()));
     assert_eq!(st.last_run.unwrap().tx.as_deref(), Some("uhCkkTx"));
-    assert!(load_state(&store).in_flight.is_none());
+    assert!(load_state(&store).unwrap().in_flight.is_none());
 }
 
 #[tokio::test]
@@ -347,7 +360,7 @@ async fn disarmed_states_do_not_send() {
     )
     .unwrap();
     assert_eq!(
-        status(&store, at("2026-12-18T10:00:00Z")).phase,
+        status(&store, at("2026-12-18T10:00:00Z")).unwrap().phase,
         PayoutPhase::AwaitingConfirmation
     );
     assert!(tick(&store, &wallet, at("2026-12-18T14:00:00Z"))
@@ -365,7 +378,7 @@ async fn disarmed_states_do_not_send() {
     .await
     .unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Sent);
-    assert!(load_config(&store).address_confirmed);
+    assert!(load_config(&store).unwrap().address_confirmed);
     // The 14:00 slot passed while disarmed: it is not replayed.
     assert!(tick(&store, &wallet, at("2026-12-18T15:01:00Z"))
         .await
@@ -383,7 +396,10 @@ async fn failures_retry_with_backoff_then_pause() {
     let t0 = at("2026-12-18T14:00:00Z");
     let e = tick(&store, &wallet, t0).await.unwrap().unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Failed);
-    assert_eq!(load_state(&store).retry_at, Some(t0.timestamp() + 300));
+    assert_eq!(
+        load_state(&store).unwrap().retry_at,
+        Some(t0.timestamp() + 300)
+    );
     // Not yet due.
     assert!(tick(&store, &wallet, t0 + Duration::seconds(299))
         .await
@@ -391,10 +407,13 @@ async fn failures_retry_with_backoff_then_pause() {
         .is_none());
     let t1 = t0 + Duration::seconds(300);
     tick(&store, &wallet, t1).await.unwrap().unwrap();
-    assert_eq!(load_state(&store).retry_at, Some(t1.timestamp() + 900));
+    assert_eq!(
+        load_state(&store).unwrap().retry_at,
+        Some(t1.timestamp() + 900)
+    );
     let t2 = t1 + Duration::seconds(900);
     tick(&store, &wallet, t2).await.unwrap().unwrap();
-    let st = status(&store, t2);
+    let st = status(&store, t2).unwrap();
     assert_eq!(st.phase, PayoutPhase::Failed);
     assert_eq!(st.consecutive_failures, 3);
     assert!(st.paused_reason.unwrap().contains("network down"));
@@ -414,7 +433,7 @@ async fn failures_retry_with_backoff_then_pause() {
     .await
     .unwrap();
     assert_eq!(
-        status(&store, at("2026-12-19T03:00:00Z")).phase,
+        status(&store, at("2026-12-19T03:00:00Z")).unwrap().phase,
         PayoutPhase::Armed
     );
 }
@@ -431,7 +450,7 @@ async fn over_cap_pauses_and_manual_sends() {
     assert_eq!(e.outcome, PayoutOutcome::Failed);
     assert!(wallet.sent().is_empty());
     assert_eq!(
-        status(&store, at("2026-12-18T14:00:00Z")).phase,
+        status(&store, at("2026-12-18T14:00:00Z")).unwrap().phase,
         PayoutPhase::Failed
     );
     let e = run_payout(
@@ -444,7 +463,7 @@ async fn over_cap_pauses_and_manual_sends() {
     .unwrap();
     assert_eq!(e.amount.as_deref(), Some("999.5"));
     assert_eq!(
-        status(&store, at("2026-12-18T14:10:00Z")).phase,
+        status(&store, at("2026-12-18T14:10:00Z")).unwrap().phase,
         PayoutPhase::Armed
     );
 }
@@ -498,7 +517,7 @@ fn restart_mid_payout_is_resolved() {
     let e = recover(&store, &wallet, now).unwrap().unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Sent);
     assert_eq!(e.tx.as_deref(), Some("uhCkkDone"));
-    assert!(load_state(&store).in_flight.is_none());
+    assert!(load_state(&store).unwrap().in_flight.is_none());
     assert!(recover(&store, &wallet, now).unwrap().is_none());
 
     // Nothing recorded: interrupted, counted as a failure with a retry.
@@ -515,10 +534,10 @@ fn restart_mid_payout_is_resolved() {
     .unwrap();
     let e = recover(&store, &wallet, now).unwrap().unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Interrupted);
-    let st = load_state(&store);
+    let st = load_state(&store).unwrap();
     assert_eq!(st.consecutive_failures, 1);
     assert!(st.retry_at.is_some());
-    assert_eq!(load_log(&store).len(), 1);
+    assert_eq!(load_log(&store).unwrap().len(), 1);
 }
 
 #[test]
@@ -540,7 +559,7 @@ fn log_is_capped_newest_first() {
         )
         .unwrap();
     }
-    let log = load_log(&store);
+    let log = load_log(&store).unwrap();
     assert_eq!(log.len(), LOG_CAP);
     assert_eq!(log[0].id, (LOG_CAP + 4).to_string());
 }
@@ -574,9 +593,9 @@ async fn a_send_with_an_unknown_result_pauses_at_once() {
     let e = tick(&store, &wallet, t0).await.unwrap().unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Failed);
     assert!(e.reason.unwrap().contains("timed out"));
-    let state = load_state(&store);
+    let state = load_state(&store).unwrap();
     assert_eq!((state.retry_at, state.in_flight), (None, None));
-    assert_eq!(status(&store, t0).phase, PayoutPhase::Failed);
+    assert_eq!(status(&store, t0).unwrap().phase, PayoutPhase::Failed);
     *wallet.send_result.lock().unwrap() = Ok("uhCkkTx".into());
     for later in [t0 + Duration::seconds(300), at("2026-12-19T02:00:00Z")] {
         assert!(tick(&store, &wallet, later).await.unwrap().is_none());
@@ -597,12 +616,15 @@ async fn three_slots_behind_an_unsettled_payout_pause() {
         "2026-12-19T14:00:00Z",
     ];
     for (i, slot) in slots.iter().enumerate() {
-        assert_eq!(status(&store, at(slot)).phase, PayoutPhase::Armed);
+        assert_eq!(status(&store, at(slot)).unwrap().phase, PayoutPhase::Armed);
         let e = tick(&store, &wallet, at(slot)).await.unwrap().unwrap();
         assert_eq!(e.outcome, PayoutOutcome::Skipped);
-        assert_eq!(load_state(&store).consecutive_failures, i as u32 + 1);
+        assert_eq!(
+            load_state(&store).unwrap().consecutive_failures,
+            i as u32 + 1
+        );
     }
-    let st = status(&store, at(slots[2]));
+    let st = status(&store, at(slots[2])).unwrap();
     assert_eq!(st.phase, PayoutPhase::Failed);
     assert!(st.paused_reason.unwrap().contains("waits for settlement"));
 }
@@ -611,7 +633,7 @@ async fn three_slots_behind_an_unsettled_payout_pause() {
 struct StopsBeforeWrite<'a>(&'a MemStore);
 
 impl Store for StopsBeforeWrite<'_> {
-    fn get(&self, key: &str) -> Option<String> {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
         self.0.get(key)
     }
     fn set(&self, _: &str, _: &str) -> Result<(), String> {
@@ -648,13 +670,13 @@ async fn a_config_change_waits_for_the_running_payout() {
     };
     let running = PAYOUT_LOCK.lock().await;
     assert!(change_config(&store, other(), any_addr, now).is_err());
-    assert_eq!(load_config(&store).address.as_deref(), Some(ADDR));
+    assert_eq!(load_config(&store).unwrap().address.as_deref(), Some(ADDR));
     drop(running);
     // The other tests share the lock, so wait for it instead of assuming it is free.
     while change_config(&store, other(), any_addr, now).is_err() {
         tokio::task::yield_now().await;
     }
-    let config = load_config(&store);
+    let config = load_config(&store).unwrap();
     assert_eq!(config.address.as_deref(), Some("uhCAkOther"));
     assert!(!config.address_confirmed);
 }
@@ -672,20 +694,83 @@ async fn a_marker_stays_until_the_transfers_can_be_read() {
             address: ADDR.into(),
             trigger: PayoutTrigger::Scheduled,
         }),
-        ..load_state(&store)
+        ..load_state(&store).unwrap()
     };
     save(&store, STATE_KEY, &state).unwrap();
     let mut wallet = FakeWallet::with_balance("10");
     wallet.pending_error = Some("database is locked".into());
     assert!(tick(&store, &wallet, now).await.is_err());
-    assert_eq!(load_state(&store).in_flight, state.in_flight);
+    assert_eq!(load_state(&store).unwrap().in_flight, state.in_flight);
 
     wallet.pending_error = None;
     *wallet.pending.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkA".into())];
     assert_eq!(tick(&store, &wallet, now).await.unwrap(), None);
-    assert_eq!(load_state(&store).in_flight, None);
-    let last = load_log(&store).remove(0);
+    assert_eq!(load_state(&store).unwrap().in_flight, None);
+    let last = load_log(&store).unwrap().remove(0);
     assert_eq!(last.outcome, PayoutOutcome::Sent);
     assert_eq!(last.tx.as_deref(), Some("uhCkkA"));
     assert!(wallet.sent().is_empty());
+}
+
+/// The first manual payout was cut off after its transfer was recorded, and even settled: it
+/// counts as sent and confirms the address, unless the address changed since.
+#[tokio::test]
+async fn a_recovered_manual_payout_confirms_its_address() {
+    let now = at("2026-12-18T10:00:00Z");
+    for (address, confirmed) in [(ADDR, true), ("uhCAkOther", false)] {
+        let store = MemStore::default();
+        let config = PayoutConfig {
+            enabled: true,
+            address: Some(address.into()),
+            ..Default::default()
+        };
+        save(&store, CONFIG_KEY, &config).unwrap();
+        let state = PayoutState {
+            last_slot: Some(now.timestamp()),
+            in_flight: Some(PayoutInFlight {
+                id: "a".into(),
+                started_at: now.timestamp(),
+                amount: "9.5".into(),
+                address: ADDR.into(),
+                trigger: PayoutTrigger::Manual,
+            }),
+            ..Default::default()
+        };
+        save(&store, STATE_KEY, &state).unwrap();
+        let wallet = FakeWallet::with_balance("0.5");
+        *wallet.settled.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkA".into())];
+        tick(&store, &wallet, now).await.unwrap();
+        let last = load_log(&store).unwrap().remove(0);
+        assert_eq!(last.outcome, PayoutOutcome::Sent);
+        assert_eq!(load_config(&store).unwrap().address_confirmed, confirmed);
+    }
+}
+
+/// A store whose reads fail.
+struct Unreadable;
+
+impl Store for Unreadable {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Err("database is locked".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        panic!("a default must not be written over what could not be read");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_writes_and_sends_nothing() {
+    let now = at("2026-12-18T14:00:00Z");
+    let wallet = FakeWallet::with_balance("10");
+    assert!(tick(&Unreadable, &wallet, now).await.is_err());
+    assert!(run_payout(&Unreadable, &wallet, PayoutTrigger::Manual, now)
+        .await
+        .is_err());
+    assert!(set_config(&Unreadable, Default::default(), any_addr, now).is_err());
+    assert!(status(&Unreadable, now).is_err());
+    assert!(wallet.sent().is_empty());
+
+    let broken = MemStore::default();
+    broken.set(STATE_KEY, "{").unwrap();
+    assert!(tick(&broken, &wallet, now).await.is_err());
 }
