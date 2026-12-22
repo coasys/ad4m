@@ -4,7 +4,7 @@ import fs from "fs-extra";
 import { fileURLToPath } from 'url';
 import * as chai from "chai";
 import chaiAsPromised from "chai-as-promised";
-import { sleep, startExecutor, stopChildProcess } from "../utils/utils";
+import { sleep, startExecutor, stopChildProcess, resetAppDataPath } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { ChildProcess } from 'node:child_process';
 import { testPeer } from "../utils/testPeer.js";
@@ -203,10 +203,7 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
         console.log(appDataPath);
 
         // Clean up and create test directory
-        // rmSync with force also removes a dangling symlink, which existsSync reports as absent:
-        // startExecutor links appDataPath to /tmp/ad4m-<hash>, and CI deletes old /tmp dirs.
-        fs.rmSync(appDataPath, { recursive: true, force: true });
-        fs.mkdirSync(appDataPath, { recursive: true });
+        resetAppDataPath(appDataPath);
 
         // Start executor with MCP enabled, languageLanguageOnly to skip network bootstrap
         executorProcess = await startExecutor(
