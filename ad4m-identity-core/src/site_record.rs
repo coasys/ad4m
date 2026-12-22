@@ -369,7 +369,11 @@ impl SiteRecord {
             }
             _ => return Ok(None),
         };
-        let valid = readers(chain.state(), chain.head().seq, sealed.recovery_key.as_ref());
+        let valid = readers(
+            chain.state(),
+            chain.head().seq,
+            sealed.recovery_key.as_ref(),
+        );
         let recoverable = recovery.is_some();
         Ok(Some(Listed {
             version: sealed.version,
@@ -380,8 +384,7 @@ impl SiteRecord {
                 .cloned()
                 .collect(),
             stale: !valid.keys().eq(sealed.wrapped.keys())
-                || (!recoverable
-                    && (sealed.recovery_key.is_some() || self.recovery_key.is_some())),
+                || (!recoverable && (sealed.recovery_key.is_some() || self.recovery_key.is_some())),
             recoverable,
             record,
         }))
@@ -547,11 +550,7 @@ fn place_of(kind: DeviceKind) -> Option<Place> {
 
 /// Puts `change` into `record`. A listed entry keeps what the change does not say, its word on
 /// the master key above all.
-fn apply(
-    record: &mut PrivateRecord,
-    chain: &KelChain,
-    change: &SiteChange,
-) -> Result<(), Failure> {
+fn apply(record: &mut PrivateRecord, chain: &KelChain, change: &SiteChange) -> Result<(), Failure> {
     let (SiteChange::Host { key_id, .. } | SiteChange::Browser { key_id, .. }) = change;
     let state = chain.state();
     if !state.keys.contains_key(key_id)
@@ -721,13 +720,21 @@ mod tests {
     fn a_host_address_is_https_or_loopback() {
         for (address, url, loopback) in [
             ("https://Host.example/", "https://host.example", false),
-            ("wss://host.example:12100/a", "https://host.example:12100/a", false),
+            (
+                "wss://host.example:12100/a",
+                "https://host.example:12100/a",
+                false,
+            ),
             ("https://10.0.0.2:8443", "https://10.0.0.2:8443", false),
             ("http://localhost:12000", "http://localhost:12000", true),
             ("ws://127.0.0.1:12000/", "http://127.0.0.1:12000", true),
             ("http://[::1]:12000", "http://[::1]:12000", true),
         ] {
-            assert_eq!(host_url(address), Some((url.to_string(), loopback)), "{address}");
+            assert_eq!(
+                host_url(address),
+                Some((url.to_string(), loopback)),
+                "{address}"
+            );
         }
         for address in [
             "",
