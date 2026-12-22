@@ -691,6 +691,9 @@ fn activate_and_bind(
     }
     let promoted = promoted?;
     if promoted == Promotion::Done {
+        if let Some(device) = &row.device_did {
+            env.publish_profile(device);
+        }
         env.emit(HostEvent::TenantJoined {
             tenant_id: row.id.clone(),
             did_scid: row.did_scid.clone(),

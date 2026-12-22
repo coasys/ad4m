@@ -133,12 +133,10 @@ describe("Multi-User integration tests", () => {
             // Alice creates a perspective
             const alicePerspective = await aliceClient.perspective.add("Alice Private Perspective");
 
-            // Bob tries to access Alice's perspective
-            const call = async () => {
-                return await bobClient.perspective.byUUID(alicePerspective.uuid);
-            };
-
-            await expect(call()).to.be.rejectedWith(/not found|access denied|unauthorized/i);
+            // Bob asks for Alice's perspective: the executor answers 404, which the SDK's
+            // byUUID reports as null, the same as for a perspective that does not exist.
+            expect(await bobClient.perspective.byUUID(alicePerspective.uuid)).to.be.null;
+            expect((await bobClient.perspective.all()).map(p => p.uuid)).to.not.include(alicePerspective.uuid);
         })
 
         it("should handle perspective updates with user scoping", async () => {

@@ -345,6 +345,12 @@ impl HostEnv for LiveEnv {
         Ok(left)
     }
 
+    fn publish_profile(&self, device_did: &str) {
+        if let Err(e) = AgentService::init_managed_agent_profile(device_did) {
+            log::warn!("the profile of the tenant {device_did} was not stored: {e}");
+        }
+    }
+
     fn emit(&self, event: HostEvent) {
         event.publish();
     }
@@ -864,6 +870,7 @@ mod tests {
         ) -> Result<LeaveResult, String> {
             LiveEnv.leave_person(tenant_id, keep_data).await
         }
+        fn publish_profile(&self, _device_did: &str) {}
         fn emit(&self, _event: HostEvent) {}
     }
 
@@ -955,6 +962,37 @@ mod tests {
             .get_ai_session(Some(old), "rejoin-flow-session")
             .unwrap()
             .is_none());
+    }
+
+    /// A tenant that turns active gets the empty profile of a managed agent stored (a read of
+    /// the agent fails without one) and published; a profile it already has is kept.
+    #[tokio::test]
+    async fn an_active_tenant_gets_a_stored_profile_for_the_agent_language() {
+        ensure_db_init();
+        AgentService::init_global_test_instance();
+        let (_, did) = LiveEnv.make_device("t-profile").await.unwrap();
+        LiveEnv.make_account(&did).unwrap();
+        assert!(AgentService::load_managed_agent_profile(&did)
+            .unwrap()
+            .is_none());
+        LiveEnv.publish_profile(&did);
+        let stored = AgentService::load_managed_agent_profile(&did)
+            .unwrap()
+            .expect("the profile is stored");
+        assert_eq!(stored.did, did);
+        assert!(stored.perspective.is_some_and(|p| p.links.is_empty()));
+
+        let named = crate::types::domain::Agent {
+            did: did.clone(),
+            direct_message_language: Some("lang://dm".into()),
+            perspective: None,
+        };
+        AgentService::store_managed_agent_profile(&did, &named).unwrap();
+        LiveEnv.publish_profile(&did);
+        let kept = AgentService::load_managed_agent_profile(&did)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.direct_message_language.as_deref(), Some("lang://dm"));
     }
 
     /// A first join makes the account of the new key, with no email and no password.

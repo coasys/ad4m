@@ -276,6 +276,9 @@ impl HostEnv for FakeEnv {
             left_shared_perspectives: 0,
         })
     }
+    fn publish_profile(&self, device_did: &str) {
+        self.note(format!("publish {device_did}"));
+    }
     fn emit(&self, event: HostEvent) {
         self.events.lock().unwrap().push(event);
     }
@@ -638,6 +641,9 @@ async fn a_join_makes_a_pending_record_a_key_and_a_claim_and_activates_when_the_
         ]
     );
     assert_eq!(join_status(&joined.join_handle).unwrap().state, "pending");
+    // A pending person has no profile on the agent language yet.
+    let publish = format!("publish {}", joined.device_did);
+    assert!(!env.calls().contains(&publish));
 
     // The key is not listed yet: nothing changes.
     assert_eq!(sweep(&env).await.unwrap(), SweepReport::default());
@@ -649,6 +655,8 @@ async fn a_join_makes_a_pending_record_a_key_and_a_claim_and_activates_when_the_
     assert!(env
         .calls()
         .contains(&format!("bind {} {}", joined.device_did, did("a"))));
+    // The tenant's profile is published once, when the tenant turns active.
+    assert_eq!(env.calls().iter().filter(|c| **c == publish).count(), 1);
     assert_eq!(
         env.events(),
         vec![HostEvent::TenantJoined {

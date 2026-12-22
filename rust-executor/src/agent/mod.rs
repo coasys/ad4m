@@ -890,6 +890,32 @@ impl AgentService {
         Self::with_global_instance(|svc| svc.store_user_agent_profile(&dir, agent))
     }
 
+    /// Gives the new managed agent `did` the empty profile it starts with (kept when it has
+    /// one) and publishes it to the agent language. Without a stored profile every read of the
+    /// agent fails with "User profile not found", until the agent sets one.
+    ///
+    /// The publish runs in the background: it is best-effort (a failure is only logged) and
+    /// serialized behind every other agent's publish, on an agent language that may still be
+    /// installing its DNA. `publish_agent_to_language` reads the profile under its lock, so a
+    /// profile update made right after still wins.
+    pub fn init_managed_agent_profile(did: &str) -> Result<(), AnyError> {
+        if Self::load_managed_agent_profile(did)?.is_none() {
+            let agent = Agent {
+                did: did.to_string(),
+                direct_message_language: None,
+                perspective: Some(crate::types::domain::Perspective { links: vec![] }),
+            };
+            Self::store_managed_agent_profile(did, &agent)?;
+        }
+        let ctx = AgentContext::managed(did.to_string());
+        crate::rt::spawn(async move {
+            if let Err(e) = Self::publish_agent_to_language(&ctx).await {
+                log::warn!("Failed to publish new user to agent language: {}", e);
+            }
+        });
+        Ok(())
+    }
+
     /// Store agent profile for a specific user
     pub fn store_user_agent_profile(
         &self,

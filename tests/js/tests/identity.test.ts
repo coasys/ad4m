@@ -21,7 +21,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { ChildProcess, execSync } from "child_process";
 import {
-    Ad4mClient, Ad4mModel, ExpressionProof, Flag, Link, LinkExpression, Model, Perspective,
+    Ad4mClient, Ad4mModel, ExpressionProof, Flag, Link, LinkExpression, LinkQuery, Model, Perspective,
     PerspectiveProxy, PerspectiveState,
 } from "@coasys/ad4m";
 import {
