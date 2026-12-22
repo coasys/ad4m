@@ -34,6 +34,8 @@ use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     // The universe descriptor does not need an agent: a fresh executor reports it too, so a
     // client can key its tokens and caches on the seed hash before `agent.generate`.
+    // Read before the agent lock: the descriptor takes the runtime service's lock.
+    let universe = crate::runtime_service::universe_info();
     let info = AgentService::with_global_instance(|agent_service| {
         Ok::<RuntimeInfo, WsRpcError>(RuntimeInfo {
             is_initialized: agent_service.is_initialized(),
@@ -41,7 +43,7 @@ async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<V
             ad4m_executor_version: AD4M_VERSION.clone(),
             ad4m_executor_commit: AD4M_COMMIT.clone(),
             features: RUNTIME_FEATURES.iter().map(|f| f.to_string()).collect(),
-            universe: crate::runtime_service::universe_info(),
+            universe,
         })
     })?;
     Ok(serde_json::to_value(info)?)
