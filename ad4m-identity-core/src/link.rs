@@ -45,6 +45,8 @@ pub const OFFER_STRING_PREFIX: &str = "coasys:offer:1:";
 pub const DEVICE_STRING_PREFIX: &str = "coasys:device:1:";
 /// The page that opens an offer link; the offer string sits only in the fragment.
 pub const OFFER_LINK_PAGE: &str = "https://coasys.id/o";
+/// The page that opens a device link; the device string sits only in the fragment.
+pub const DEVICE_LINK_PAGE: &str = "https://coasys.id/d";
 /// Bytes of the offer secret `s`.
 pub const SECRET_LEN: usize = 32;
 /// Bytes of an offer id.
@@ -737,6 +739,28 @@ impl DeviceString {
             DEVICE_STRING_PREFIX,
             &serde_json::to_value(self).expect("strings and an integer serialise"),
         )
+    }
+
+    /// The device link: the device string only in the fragment of `https://coasys.id/d`. A phone's
+    /// camera opens it in the browser, where the bare string opens nothing.
+    pub fn link(&self) -> String {
+        format!("{DEVICE_LINK_PAGE}#{}", self.encode())
+    }
+
+    /// Parses a device string, or a device link that holds the string in its fragment. A link
+    /// with a query, or with the string anywhere but the fragment, is refused.
+    pub fn parse_link(text: &str) -> Result<DeviceString, LinkError> {
+        let text = text.trim();
+        if text.starts_with(DEVICE_STRING_PREFIX) {
+            return DeviceString::parse(text);
+        }
+        let (page, fragment) = text
+            .split_once('#')
+            .ok_or_else(|| malformed("a device link holds the device string in its fragment"))?;
+        if page.contains('?') || page.contains(DEVICE_STRING_PREFIX) {
+            return Err(malformed("the device string sits only in the fragment"));
+        }
+        DeviceString::parse(fragment)
     }
 
     /// Parses a device string. Refuses any other prefix, any extra field and malformed keys.

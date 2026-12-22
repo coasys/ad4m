@@ -19,6 +19,7 @@ mod policy;
 mod seal;
 mod state;
 
+pub mod device;
 pub mod document;
 pub mod domain;
 pub mod inbox;
@@ -28,6 +29,8 @@ pub mod record;
 pub mod requests;
 pub mod vouch;
 
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod browser_link;
 #[cfg(feature = "build")]
 pub mod build;
 #[cfg(all(feature = "build", feature = "words"))]
