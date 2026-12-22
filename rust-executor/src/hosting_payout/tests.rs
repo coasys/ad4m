@@ -25,6 +25,7 @@ struct FakeWallet {
     pending: Mutex<Vec<(String, String, String)>>,
     settled: Mutex<Vec<(String, String, String)>>,
     pending_error: Option<String>,
+    network: Mutex<Network>,
 }
 
 impl FakeWallet {
@@ -36,6 +37,7 @@ impl FakeWallet {
             pending: Mutex::new(vec![]),
             settled: Mutex::new(vec![]),
             pending_error: None,
+            network: Mutex::new(None),
         }
     }
     fn sent(&self) -> Vec<(String, String)> {
@@ -46,7 +48,11 @@ impl FakeWallet {
 #[async_trait::async_trait]
 impl Wallet for FakeWallet {
     async fn spendable(&self) -> Result<(Hf, Network), String> {
-        self.balance.lock().unwrap().clone().map(|hf| (hf, None))
+        self.balance
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|hf| (hf, self.network.lock().unwrap().clone()))
     }
     async fn send(
         &self,
@@ -90,6 +96,14 @@ fn at(s: &str) -> DateTime<Utc> {
 
 fn any_addr(_: &str) -> bool {
     true
+}
+
+async fn manual(
+    store: &dyn Store,
+    wallet: &dyn Wallet,
+    now: DateTime<Utc>,
+) -> Result<PayoutLogEntry, String> {
+    run_manual_payout(store, wallet, &load_config(store)?, now).await
 }
 
 /// An armed config (address confirmed), times 02:00 and 14:00, set at `now`.
@@ -369,14 +383,9 @@ async fn disarmed_states_do_not_send() {
         .is_none());
     assert!(wallet.sent().is_empty());
     // A manual payout confirms the address.
-    let e = run_payout(
-        &store,
-        &wallet,
-        PayoutTrigger::Manual,
-        at("2026-12-18T15:00:00Z"),
-    )
-    .await
-    .unwrap();
+    let e = manual(&store, &wallet, at("2026-12-18T15:00:00Z"))
+        .await
+        .unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Sent);
     assert!(load_config(&store).unwrap().address_confirmed);
     // The 14:00 slot passed while disarmed: it is not replayed.
@@ -424,14 +433,9 @@ async fn failures_retry_with_backoff_then_pause() {
         .unwrap()
         .is_none());
     // A manual payout that succeeds re-arms.
-    run_payout(
-        &store,
-        &wallet,
-        PayoutTrigger::Manual,
-        at("2026-12-19T03:00:00Z"),
-    )
-    .await
-    .unwrap();
+    manual(&store, &wallet, at("2026-12-19T03:00:00Z"))
+        .await
+        .unwrap();
     assert_eq!(
         status(&store, at("2026-12-19T03:00:00Z")).unwrap().phase,
         PayoutPhase::Armed
@@ -453,14 +457,9 @@ async fn over_cap_pauses_and_manual_sends() {
         status(&store, at("2026-12-18T14:00:00Z")).unwrap().phase,
         PayoutPhase::Failed
     );
-    let e = run_payout(
-        &store,
-        &wallet,
-        PayoutTrigger::Manual,
-        at("2026-12-18T14:10:00Z"),
-    )
-    .await
-    .unwrap();
+    let e = manual(&store, &wallet, at("2026-12-18T14:10:00Z"))
+        .await
+        .unwrap();
     assert_eq!(e.amount.as_deref(), Some("999.5"));
     assert_eq!(
         status(&store, at("2026-12-18T14:10:00Z")).unwrap().phase,
@@ -495,6 +494,7 @@ fn restart_mid_payout_is_resolved() {
         amount: "9.5".into(),
         address: ADDR.into(),
         trigger: PayoutTrigger::Scheduled,
+        wallet: None,
     };
 
     // The proposal was recorded before the stop: it counts as sent.
@@ -575,9 +575,7 @@ async fn unsettled_transfers_to_others_do_not_block_a_payout() {
     armed(&store, now);
     let wallet = FakeWallet::with_balance("6");
     *wallet.pending.lock().unwrap() = vec![("uhCAkOther".into(), "4".into(), "uhCkkA".into())];
-    run_payout(&store, &wallet, PayoutTrigger::Manual, now)
-        .await
-        .unwrap();
+    manual(&store, &wallet, now).await.unwrap();
     assert_eq!(wallet.sent(), vec![(ADDR.to_string(), "5.5".to_string())]);
 }
 
@@ -670,12 +668,13 @@ async fn a_config_change_waits_for_the_running_payout() {
         address: Some("uhCAkOther".into()),
         ..Default::default()
     };
+    let wallet = FakeWallet::with_balance("10");
     let running = PAYOUT_LOCK.lock().await;
-    assert!(change_config(&store, other(), any_addr, now).is_err());
+    assert!(change_config(&store, &wallet, other(), any_addr, now).is_err());
     assert_eq!(load_config(&store).unwrap().address.as_deref(), Some(ADDR));
     drop(running);
     // The other tests share the lock, so wait for it instead of assuming it is free.
-    while change_config(&store, other(), any_addr, now).is_err() {
+    while change_config(&store, &wallet, other(), any_addr, now).is_err() {
         tokio::task::yield_now().await;
     }
     let config = load_config(&store).unwrap();
@@ -695,6 +694,7 @@ async fn a_marker_stays_until_the_transfers_can_be_read() {
             amount: "9.5".into(),
             address: ADDR.into(),
             trigger: PayoutTrigger::Scheduled,
+            wallet: None,
         }),
         ..load_state(&store).unwrap()
     };
@@ -735,6 +735,7 @@ async fn a_recovered_manual_payout_confirms_its_address() {
                 amount: "9.5".into(),
                 address: ADDR.into(),
                 trigger: PayoutTrigger::Manual,
+                wallet: None,
             }),
             ..Default::default()
         };
@@ -765,9 +766,7 @@ async fn a_failed_read_writes_and_sends_nothing() {
     let now = at("2026-12-18T14:00:00Z");
     let wallet = FakeWallet::with_balance("10");
     assert!(tick(&Unreadable, &wallet, now).await.is_err());
-    assert!(run_payout(&Unreadable, &wallet, PayoutTrigger::Manual, now)
-        .await
-        .is_err());
+    assert!(manual(&Unreadable, &wallet, now).await.is_err());
     assert!(set_config(&Unreadable, Default::default(), any_addr, now).is_err());
     assert!(status(&Unreadable, now).is_err());
     assert!(wallet.sent().is_empty());
@@ -779,4 +778,178 @@ async fn a_failed_read_writes_and_sends_nothing() {
         assert!(tick(&broken, &wallet, now).await.is_err(), "{key}");
         assert!(wallet.sent().is_empty(), "{key}");
     }
+}
+
+/// A store that refuses the writes of one key after the first `allowed` ones.
+struct RefusesKey<'a> {
+    inner: &'a MemStore,
+    key: &'static str,
+    allowed: Mutex<u32>,
+}
+
+impl Store for RefusesKey<'_> {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        if key == self.key {
+            let mut allowed = self.allowed.lock().unwrap();
+            if *allowed == 0 {
+                return Err("disk full".into());
+            }
+            *allowed -= 1;
+        }
+        self.inner.set(key, value)
+    }
+}
+
+fn refuses<'a>(inner: &'a MemStore, key: &'static str, allowed: u32) -> RefusesKey<'a> {
+    RefusesKey {
+        inner,
+        key,
+        allowed: Mutex::new(allowed),
+    }
+}
+
+#[tokio::test]
+async fn a_half_written_schedule_change_runs_no_past_slot() {
+    let wallet = FakeWallet::with_balance("10");
+    let now = at("2026-12-18T10:00:00Z");
+    for (key, allowed) in [(STATE_KEY, 0), (CONFIG_KEY, 0), (STATE_KEY, 1)] {
+        let store = MemStore::default();
+        armed(&store, now);
+        let change = SetPayoutConfigParams {
+            times_utc: Some(vec!["09:00".into()]),
+            ..Default::default()
+        };
+        let broken = refuses(&store, key, allowed);
+        assert!(set_config(&broken, change, any_addr, now).is_err());
+        assert_eq!(tick(&store, &wallet, now).await.unwrap(), None);
+    }
+    assert!(wallet.sent().is_empty());
+}
+
+#[tokio::test]
+async fn another_wallet_needs_its_own_confirmation() {
+    use holochain::prelude::{AgentPubKey, CellId, DnaHash};
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("10");
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    *wallet.network.lock().unwrap() = Some(CellId::new(
+        DnaHash::from_raw_36(vec![1; 36]),
+        AgentPubKey::from_raw_36(vec![2; 36]),
+    ));
+    let slot = at("2026-12-18T14:00:00Z");
+    let e = tick(&store, &wallet, slot).await.unwrap().unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Skipped);
+    assert!(wallet.sent().is_empty());
+    assert_eq!(
+        status(&store, slot).unwrap().phase,
+        PayoutPhase::AwaitingConfirmation
+    );
+    manual(&store, &wallet, slot).await.unwrap();
+    let next = at("2026-12-19T02:00:00Z");
+    let e = tick(&store, &wallet, next).await.unwrap().unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Sent);
+    assert_eq!(wallet.sent().len(), 2);
+}
+
+/// The log is written before the marker goes, so no failed write loses the entry.
+#[tokio::test]
+async fn a_failed_write_after_the_send_keeps_one_log_entry() {
+    let now = at("2026-12-18T10:00:00Z");
+    // The log write fails; the state write that clears the marker fails.
+    for (key, allowed) in [(LOG_KEY, 0), (STATE_KEY, 1)] {
+        let store = MemStore::default();
+        armed(&store, now);
+        let wallet = FakeWallet::with_balance("10");
+        assert!(manual(&refuses(&store, key, allowed), &wallet, now)
+            .await
+            .is_err());
+        assert_eq!(wallet.sent().len(), 1);
+        *wallet.pending.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkTx".into())];
+        tick(&store, &wallet, now).await.unwrap();
+        let log = load_log(&store).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].tx.as_deref(), Some("uhCkkTx"));
+        assert_eq!(load_state(&store).unwrap().in_flight, None);
+    }
+}
+
+#[tokio::test]
+async fn a_manual_payout_with_old_settings_is_refused() {
+    let now = at("2026-12-18T10:00:00Z");
+    let store = MemStore::default();
+    armed(&store, now);
+    let wallet = FakeWallet::with_balance("10");
+    let asked = load_config(&store).unwrap();
+    let change = SetPayoutConfigParams {
+        address: Some("uhCAkOther".into()),
+        ..Default::default()
+    };
+    set_config(&store, change, any_addr, now).unwrap();
+    assert!(run_manual_payout(&store, &wallet, &asked, now)
+        .await
+        .is_err());
+    assert!(wallet.sent().is_empty());
+}
+
+#[test]
+fn a_settings_change_keeps_the_pause_after_an_unknown_send() {
+    let now = at("2026-12-18T10:00:00Z");
+    let store = MemStore::default();
+    armed(&store, now);
+    let state = PayoutState {
+        paused_reason: Some("check".into()),
+        unknown_send: true,
+        ..load_state(&store).unwrap()
+    };
+    save(&store, STATE_KEY, &state).unwrap();
+    let set = |enabled, max: Option<&str>| {
+        let params = SetPayoutConfigParams {
+            enabled,
+            max_amount: max.map(Into::into),
+            ..Default::default()
+        };
+        set_config(&store, params, any_addr, now).unwrap();
+        load_state(&store).unwrap().paused_reason.is_some()
+    };
+    assert!(set(None, Some("50")));
+    assert!(set(Some(true), None));
+    assert!(set(Some(false), None));
+    assert!(!set(Some(true), None));
+}
+
+/// Changing the address away and back does not let the earlier payout confirm it.
+#[tokio::test]
+async fn an_earlier_payout_does_not_confirm_later_settings() {
+    let now = at("2026-12-18T10:00:00Z");
+    let store = MemStore::default();
+    armed(&store, now);
+    let state = PayoutState {
+        in_flight: Some(PayoutInFlight {
+            id: "a".into(),
+            started_at: now.timestamp(),
+            amount: "9.5".into(),
+            address: ADDR.into(),
+            trigger: PayoutTrigger::Manual,
+            wallet: None,
+        }),
+        ..load_state(&store).unwrap()
+    };
+    save(&store, STATE_KEY, &state).unwrap();
+    let wallet = FakeWallet::with_balance("0.5");
+    *wallet.settled.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkA".into())];
+    for address in ["uhCAkOther", ADDR] {
+        let params = || SetPayoutConfigParams {
+            address: Some(address.into()),
+            ..Default::default()
+        };
+        // The other tests share the lock.
+        while change_config(&store, &wallet, params(), any_addr, now).is_err() {
+            tokio::task::yield_now().await;
+        }
+    }
+    tick(&store, &wallet, now).await.unwrap();
+    assert!(!load_config(&store).unwrap().address_confirmed);
 }

@@ -328,6 +328,7 @@ async fn set_payout_config(params: Value, ctx: Arc<RequestContext>) -> Result<Va
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     let config = payout::change_config(
         &DbStore,
+        &payout::UnytWallet,
         body,
         |a| check_wallet_address(a).is_ok(),
         chrono::Utc::now(),
@@ -365,7 +366,9 @@ async fn payout_now(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     if config.address.is_none() {
         return Err(WsRpcError::bad_request("Set a payout address first."));
     }
-    let entry = payout::pay_now().await.map_err(WsRpcError::internal)?;
+    let entry = payout::pay_now(config)
+        .await
+        .map_err(WsRpcError::internal)?;
     Ok(serde_json::to_value(entry)?)
 }
 
