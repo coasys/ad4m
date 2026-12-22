@@ -115,7 +115,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   whose base is not dev still runs them.
 - `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests against this
   checkout's executor (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
-  `we.ref` (cloned by the script); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
+  `we.ref` (cloned by the script), with the restored `identity-store` and test holder as
+  `AD4M_TARGET_DIR` (the tests sign in as a tenant); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
   is known to fail.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on

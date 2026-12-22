@@ -32,6 +32,8 @@
 #   AD4M_EXECUTOR    electron, verify: the executor to package or test (default
 #                    target/release/ad4m-executor, from `pnpm build-libs`)
 #   AD4M_CUSTODY     electron: the ad4m-custody to package (default: built here)
+#   AD4M_TARGET_DIR  verify: the folder with identity-store and examples/holder, which the live
+#                    tests use to make a tenant (default: target/release)
 #   WASM_BINDGEN_BIN the wasm-bindgen CLI for @coasys/identity-wasm (default: the release that
 #                    Cargo.lock pins, fetched into target/)
 #   WE_VERSION_NAME  the release version of the desktop and Android apps
@@ -224,7 +226,10 @@ case "$target" in
     pnpm --filter "@we/backend-ad4m^..." --filter "@we/backend-conformance..." build
     # A downloaded or restored executor may have lost its executable bit.
     chmod +x "$executor"
-    AD4M_EXECUTOR="$executor" AD4M_COMMIT="$(git -C "$root" rev-parse HEAD)" pnpm verify:ad4m
+    # The live tests sign in as a tenant, which WE's @we/e2e mints with this build's identity-store and
+    # test holder (`restore_binaries` puts them beside the executor, the holder in examples/).
+    AD4M_TARGET_DIR="${AD4M_TARGET_DIR:-$cargo_target/release}" \
+      AD4M_EXECUTOR="$executor" AD4M_COMMIT="$(git -C "$root" rev-parse HEAD)" pnpm verify:ad4m
     ;;
 
   electron-*)
