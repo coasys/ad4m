@@ -86,7 +86,7 @@ pub fn init(
 pub(crate) enum SeedOrigin {
     /// The compiled-in seed of the selected universe: `run` may replace it with a newer one.
     BuiltIn,
-    /// A seed the operator gave to `init --seed`: `run` never replaces it.
+    /// A seed the operator gave to `init --bootstrap-seed`: `run` never replaces it.
     Operator,
 }
 
@@ -130,59 +130,78 @@ fn proven_seed_origin(app_data_path: &Path, seed_hash: &str) -> Option<SeedOrigi
     }
 }
 
-/// For `run` without `--seed`: replaces the data folder's seed with the compiled-in seed of the
+/// What [`refresh_stale_seed`] did. `run` calls it before the logger exists, so the text for the
+/// operator is returned, and `run` logs it once logging is up.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeedRefresh {
+    /// The seed is the built-in one, or the checks after the refresh refuse it.
+    Unchanged,
+    /// The seed differs from the built-in one and is not proven built-in, so it stays.
+    Kept(String),
+    /// An older built-in seed was replaced.
+    Replaced(String),
+}
+
+impl SeedRefresh {
+    /// The text to log, if there is anything to tell.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            SeedRefresh::Unchanged => None,
+            SeedRefresh::Kept(text) | SeedRefresh::Replaced(text) => Some(text),
+        }
+    }
+}
+
+/// For `run` without a seed option: replaces the data folder's seed with the compiled-in seed of the
 /// selected universe when the folder's seed is an older built-in seed of the same universe.
 /// `init` writes the seed once, so without this an upgraded executor keeps running on the seed
 /// of the build that ran `init` (for example without the Unyt URLs a later seed adds).
 ///
 /// Only a seed the origin record proves built-in is replaced — a record that names the seed's
-/// own hash. Every other seed is kept: one `init --seed` wrote (`operator`), a folder an older
+/// own hash. Every other seed is kept: one `init --bootstrap-seed` wrote (`operator`), a folder an older
 /// `init` wrote (it has no record), and one whose record names another seed or cannot be read —
 /// it may be an operator's custom seed, so when in doubt it is kept, and the log says how to
 /// adopt the built-in one. Never touched either: a missing seed, a seed of another universe or
 /// one that does not parse (the checks after this refuse them), and a seed equal to the
 /// built-in one.
 ///
-/// Returns true when it replaced the seed.
-pub fn refresh_stale_seed(app_data_path: &Path) -> Result<bool, Box<dyn Error>> {
+pub fn refresh_stale_seed(app_data_path: &Path) -> Result<SeedRefresh, Box<dyn Error>> {
     let seed_path = app_data_path.join(SEED_FILE);
     let Ok(text) = fs::read_to_string(&seed_path) else {
-        return Ok(false);
+        return Ok(SeedRefresh::Unchanged);
     };
     let Ok(folder) = serde_json::from_str::<BootstrapSeed>(&text) else {
-        return Ok(false);
+        return Ok(SeedRefresh::Unchanged);
     };
     let universe = crate::runtime_service::selected_universe();
     if folder.universe != universe {
-        return Ok(false);
+        return Ok(SeedRefresh::Unchanged);
     }
     let built_in_text = crate::runtime_service::embedded_seed(universe);
     let (Ok(folder_hash), Ok(built_in_hash)) = (
         crate::runtime_service::seed_hash(&text),
         crate::runtime_service::seed_hash(built_in_text),
     ) else {
-        return Ok(false);
+        return Ok(SeedRefresh::Unchanged);
     };
     if folder_hash == built_in_hash {
-        return Ok(false);
+        return Ok(SeedRefresh::Unchanged);
     }
     if proven_seed_origin(app_data_path, &folder_hash) != Some(SeedOrigin::BuiltIn) {
-        warn!(
+        return Ok(SeedRefresh::Kept(format!(
             "Keeping the data folder's {universe} seed ({folder_hash}): it differs from this \
              executor's built-in seed ({built_in_hash}) and no origin record proves it is a \
              built-in copy — it may be an operator's. To adopt the built-in seed, stop the \
              executor and run `ad4m-executor init` on this data folder again (it rewrites the \
              seed and its record); a custom seed stays by giving it to `init --bootstrap-seed`."
-        );
-        return Ok(false);
+        )));
     }
     write_seed_config(app_data_path, built_in_text)?;
     write_seed_origin(app_data_path, SeedOrigin::BuiltIn, &built_in_hash)?;
-    warn!(
+    Ok(SeedRefresh::Replaced(format!(
         "Refreshed the data folder's stale {universe} seed: {folder_hash} -> {built_in_hash} \
          (the built-in seed of this executor)"
-    );
-    Ok(true)
+    )))
 }
 
 /// The file that alone proves a folder is an executor's data folder: `run`'s
@@ -862,7 +881,10 @@ mod tests {
             origin_record("built-in", &stale),
         )
         .unwrap();
-        assert!(refresh_stale_seed(dir.path()).unwrap());
+        assert!(matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             selected_seed()
@@ -882,7 +904,10 @@ mod tests {
             None
         );
         // A second run finds nothing to do.
-        assert!(!refresh_stale_seed(dir.path()).unwrap());
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
     }
 
     #[test]
@@ -895,7 +920,10 @@ mod tests {
             origin_record("operator", &stale),
         )
         .unwrap();
-        assert!(!refresh_stale_seed(dir.path()).unwrap());
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             stale
@@ -913,7 +941,9 @@ mod tests {
         for seed in [stale_seed(), custom.to_string()] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(SEED_FILE), &seed).unwrap();
-            assert!(!refresh_stale_seed(dir.path()).unwrap());
+            let outcome = refresh_stale_seed(dir.path()).unwrap();
+            assert!(matches!(outcome, SeedRefresh::Kept(_)), "{outcome:?}");
+            assert!(outcome.message().unwrap().contains("ad4m-executor init"));
             assert_eq!(
                 fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
                 seed
@@ -937,7 +967,10 @@ mod tests {
             origin_record("built-in", selected_seed()),
         )
         .unwrap();
-        assert!(!refresh_stale_seed(dir.path()).unwrap());
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             operator_seed
@@ -952,7 +985,10 @@ mod tests {
             origin_record("built-in", selected_seed()),
         )
         .unwrap();
-        assert!(!refresh_stale_seed(dir.path()).unwrap());
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
         assert_eq!(
             fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
             old_seed
@@ -974,7 +1010,13 @@ mod tests {
             let stale = stale_seed();
             fs::write(dir.path().join(SEED_FILE), &stale).unwrap();
             fs::write(dir.path().join(SEED_ORIGIN_FILE), record).unwrap();
-            assert!(!refresh_stale_seed(dir.path()).unwrap(), "{record:?}");
+            assert!(
+                !matches!(
+                    refresh_stale_seed(dir.path()).unwrap(),
+                    SeedRefresh::Replaced(_)
+                ),
+                "{record:?}"
+            );
             assert_eq!(
                 fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
                 stale
@@ -1029,7 +1071,10 @@ mod tests {
                 origin_record("built-in", &seed),
             )
             .unwrap();
-            assert!(!refresh_stale_seed(dir.path()).unwrap());
+            assert!(!matches!(
+                refresh_stale_seed(dir.path()).unwrap(),
+                SeedRefresh::Replaced(_)
+            ));
             assert_eq!(
                 fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
                 seed

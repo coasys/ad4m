@@ -343,11 +343,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // Load the checked seed before prepare resolves transport defaults, so URLs come from
     // this folder's active seed rather than a second compiled-in default.
     // An upgraded executor replaces an older built-in seed of the same universe in the folder.
-    if config.bootstrap_seed.is_none() {
-        if let Err(e) = init::refresh_stale_seed(&config.data_folder()) {
-            log::warn!("Could not refresh the data folder's seed: {e}");
-        }
-    }
+    // The logger does not exist yet: what the refresh has to say is logged once it does.
+    let seed_refresh = match config.bootstrap_seed {
+        Some(_) => None,
+        None => match init::refresh_stale_seed(&config.data_folder()) {
+            Ok(outcome) => outcome.message().map(str::to_owned),
+            Err(e) => Some(format!("Could not refresh the data folder's seed: {e}")),
+        },
+    };
     let seed_path = config
         .bootstrap_seed
         .as_ref()
@@ -448,6 +451,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             }
         }
         None => crate::logging::init_cli_logging(config.log_config.as_ref()),
+    }
+    if let Some(message) = seed_refresh {
+        warn!("{message}");
     }
 
     // `exit_with_parent`: end with the process that started us, however it ended. A launcher
