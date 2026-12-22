@@ -1,8 +1,8 @@
 /**
- * A web login end to end (Coasys Connect): a page signs in with the person's browser key, the
- * executor answers a one-time code, and the page redeems it with its PKCE verifier. One executor
- * with no Holochain, a real identity-store this suite starts, and the centralized agent language.
- * No app registry is read: a web login never gets the operator role.
+ * A web login end to end: a page signs in with the person's browser key, the executor answers a
+ * one-time code, and the page redeems it with its PKCE verifier. One executor with no Holochain, a
+ * real identity-store this suite starts, and the centralized agent language. A web login never
+ * gets the operator role.
  *
  * The person's identity is made by the identity-client holder on the executor. The browser key
  * lives here, in JS, as in an app's signer: it claims the holder's offer at the store with its
