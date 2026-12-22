@@ -1,3 +1,4 @@
+import { BrowserMonitor } from "../helpers/sfu/browser/probe.js";
 import { expect } from "chai";
 import type { Server } from "node:http";
 import {
@@ -97,7 +98,12 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
     });
   });
 
+  let monitor: BrowserMonitor;
+  beforeEach(function () { monitor = new BrowserMonitor(`browsers-${Date.now()}-${this.currentTest!.title}`); });
   afterEach(async function () {
+    let failure: unknown;
+    try { if (this.currentTest?.state === "passed") await monitor.stop(); else await monitor.monitor.abort(); }
+    catch (error) { failure = error; }
     // Hang up as an app does, then close the tab. A tab closed mid-call holds its SFU slot until
     // the server notices (ICE consent, then 10 s), and a user is in at most 4 calls on a node:
     // without the leave, the next scenarios' joins are refused ("Already in 4 calls on this node").
@@ -109,6 +115,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
       await user.context.close().catch(() => {});
     }
     open = [];
+    if (failure) throw failure;
   });
 
   after(async function () {
@@ -142,6 +149,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
       room: `browsers-${topology}-${scenario}`,
       name,
     });
+    monitor.join(user);
     return user;
   }
 
@@ -246,6 +254,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
         const lost = users[1];
         const device = await deviceIdOf(lost);
         const profile = await lost.context.storageState();
+        monitor.leave(lost);
         await lost.context.close();
         open = open.filter((u) => u !== lost);
 
@@ -307,6 +316,7 @@ describe("SFU: calls in real browsers, mixed, through the SDK", function () {
 
         // The second device goes without a word: no leave, its sockets and connections cut,
         // and its profile with it, so nothing comes back as that device.
+        monitor.leave(second);
         await second.context.close();
         open = open.filter((u) => u !== second);
         const lostAt = Date.now();

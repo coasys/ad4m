@@ -14,6 +14,8 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type BrowserType, type Page } from "playwright-core";
+import { createTelemetry } from "../telemetry.js";
+import { mediaGrowth } from "../invariants.js";
 import { installCallHarness, PAGE, type Inbound, type JoinArgs, type PageReport } from "./page.js";
 
 export type BrowserKind = "chromium" | "firefox" | "webkit";
@@ -132,7 +134,7 @@ export async function openTab(browser: Browser, kind: BrowserKind, name: string,
     ...(kind === "firefox" ? {} : { permissions: ["camera", "microphone"] }),
     ...(profile ? { storageState: profile } : {}),
   });
-  await context.addInitScript(installCallHarness);
+  await context.addInitScript({ content: `window.__sfuTelemetryFactory = (${createTelemetry.toString()}); (${installCallHarness.toString()})();` });
   const page = await context.newPage();
   const consoleErrors: string[] = [];
   page.on("console", (message) => {
@@ -148,7 +150,7 @@ export async function openTab(browser: Browser, kind: BrowserKind, name: string,
 }
 
 export async function joinCall(user: BrowserUser, args: JoinArgs): Promise<void> {
-  await user.page.evaluate((a) => (window as any).__call.join(a), args);
+  await user.page.evaluate((a) => (window as any).__call.join(a), { ...args, did: user.did });
 }
 
 /** The device id the SDK keeps in the tab's profile (`defaultDeviceId`), or null before a join made one. */
@@ -195,9 +197,8 @@ export function receiveProblems(before: PageReport | undefined, now: PageReport,
   const b = now.inbound[did];
   const problems: string[] = [];
   if (!b) return [`has no inbound media from ${short(did)}`];
-  if (!(b.audioPackets > (a?.audioPackets ?? 0))) problems.push(`audio packets from ${short(did)} not growing (${a?.audioPackets ?? 0} → ${b.audioPackets})`);
-  if (!(b.videoPackets > (a?.videoPackets ?? 0))) problems.push(`video packets from ${short(did)} not growing (${a?.videoPackets ?? 0} → ${b.videoPackets})`);
-  if (!(b.framesDecoded > (a?.framesDecoded ?? 0))) problems.push(`no new decoded frames from ${short(did)} (${a?.framesDecoded ?? 0} → ${b.framesDecoded})`);
+  const pair = (v: Inbound | undefined) => v && ({ receiver: now.monitor.user, sender: did, audioPkts: v.audioPackets, videoPkts: v.videoPackets, videoFrames: v.framesDecoded });
+  problems.push(...mediaGrowth(pair(a), pair(b)).map((p) => `${short(did)}: ${p}`));
   if (!(b.audioPeak > AUDIBLE_PEAK)) problems.push(`audio from ${short(did)} is silent (peak ${b.audioPeak.toFixed(4)}, ${b.audioMeter})`);
   if (b.luma !== null && !(b.luma > NOT_BLACK_LUMA)) problems.push(`video from ${short(did)} is black (luma ${b.luma.toFixed(1)})`);
   return problems;

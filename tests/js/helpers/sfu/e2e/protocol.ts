@@ -1,9 +1,12 @@
 /** Messages between a scenario and its participant processes. */
 
+import type { Tick } from "../invariants.js";
 import type { SfuQualityPreference } from "@coasys/ad4m";
 
 export interface JoinOptions {
   port: number;
+  did: string;
+  topology?: "sfu" | "mesh";
   token: string;
   neighbourhoodUrl: string;
   room: string;
@@ -31,6 +34,7 @@ export type Command =
   /** Create the session, as a tab that shows the space, without joining the call. */
   | { kind: "open"; options: JoinOptions }
   | { kind: "rejoin" }
+  | { kind: "switchTo"; topology: "sfu" | "mesh" }
   | { kind: "leave" }
   | { kind: "mute"; media: "audio" | "video" }
   | { kind: "unmute"; media: "audio" | "video" }
@@ -47,13 +51,13 @@ export type Command =
 
 /** What arrives from one remote participant. */
 export interface Remote {
-  /** Audio frames received from this participant: a total that never falls, retired receivers' frames included. */
+  /** Audio frames received from this participant; cumulative by default, or held tracks only in current scope. */
   audioFrames: number;
   /** Audio frames in the last second. */
   audioRecent: number;
   /** The tone this audio carries, or null for silence. */
   tone: number | null;
-  /** Video frames received from this participant: a total that never falls, retired receivers' frames included. */
+  /** Video frames received from this participant; cumulative by default, or held tracks only in current scope. */
   videoFrames: number;
   videoRecent: number;
   width: number;
@@ -81,6 +85,7 @@ export interface LocalCandidate {
 }
 
 export interface Snapshot {
+  monitor: Tick;
   joined: boolean;
   state: string;
   topology: string | null;
@@ -94,7 +99,7 @@ export interface Snapshot {
   /** Media per remote DID, as the SDK attributed it. */
   remotes: Record<string, Remote>;
   /** Media per remote participant (one per session: an agent on two devices is two). */
-  sessions: (Remote & { agentDid: string })[];
+  sessions: (Remote & { agentDid: string; participantId: string })[];
   /** The session said another session of this agent on this device took the call over. */
   replaced: boolean;
   data: { from: string; label: string; data: string; binary: boolean }[];

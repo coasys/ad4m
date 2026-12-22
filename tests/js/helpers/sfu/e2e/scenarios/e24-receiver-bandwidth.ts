@@ -53,6 +53,7 @@ export const e24ReceiverBandwidth = e2eScenario({
   id: "e24",
   name: "A receiver's bandwidth picks its simulcast layer",
   description: "One receiver's downlink is capped at 700 kbit/s: it gets the low layer, the others full size, audio keeps flowing; it recovers when the cap goes",
+  monitor: false,
   world: {
     users: EVERYONE.map((name) => ({ name })),
     neighbourhoods: [{ name: "space", owner: "u1", members: EVERYONE, call: { mode: "designated" } }],

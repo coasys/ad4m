@@ -30,6 +30,8 @@ import { e11Outsider } from "../helpers/sfu/e2e/scenarios/e11-outsider.js";
 import { e12Topology } from "../helpers/sfu/e2e/scenarios/e12-topology.js";
 import { e13Mesh } from "../helpers/sfu/e2e/scenarios/e13-mesh.js";
 import { e14AdvertisedAddress } from "../helpers/sfu/e2e/scenarios/e14-advertised-address.js";
+import { e15OneDropout } from "../helpers/sfu/e2e/scenarios/e15-one-dropout.js";
+import { e16SwitchTopology } from "../helpers/sfu/e2e/scenarios/e16-switch-topology.js";
 import { e17NetworkSwitch } from "../helpers/sfu/e2e/scenarios/e17-network-switch.js";
 import { e18NetworkChangeEvent } from "../helpers/sfu/e2e/scenarios/e18-network-change-event.js";
 import { e19TabOpensSpace } from "../helpers/sfu/e2e/scenarios/e19-tab-opens-space.js";
@@ -456,6 +458,10 @@ describe("SFU: end to end through the SDK", function () {
   scenario(e12Topology, 900_000);
   scenario(e13Mesh, 900_000);
   scenario(e14AdvertisedAddress, 600_000);
+  // Include executor startup (300 s), settling, drain/cleanup and one binding-crash retry.
+  // E15 additionally acquires the host network lease (up to 600 s per attempt).
+  scenario(e15OneDropout, 3_600_000);
+  scenario(e16SwitchTopology, 1_800_000);
   scenario(e17NetworkSwitch, 600_000);
   scenario(e18NetworkChangeEvent, 600_000);
   scenario(e19TabOpensSpace, 600_000);

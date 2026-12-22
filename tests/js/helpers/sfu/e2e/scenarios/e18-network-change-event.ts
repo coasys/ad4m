@@ -26,6 +26,7 @@ export const e18NetworkChangeEvent = e2eScenario({
   id: "e18",
   name: "One participant switches networks and hears of it",
   description: "Every socket one participant holds goes dark, then `online` fires: its call comes back within seconds",
+  monitor: false,
   world: {
     users: EVERYONE.map((name) => ({ name })),
     neighbourhoods: [{ name: "space", owner: "u1", members: EVERYONE, call: { mode: "designated" } }],

@@ -28,10 +28,10 @@
  * flow throughout.
  */
 
-import { all, type Check } from "../call.js";
+import { all } from "../call.js";
 import { e2eScenario } from "../scenario.js";
 import { within } from "../time.js";
-import { RunChecks, WsShaper, matchEvent, parse, reconnected, replyTo } from "../../faults/index.js";
+import { injectFault, WsShaper, matchEvent, parse, reconnected, replyTo } from "../../faults/index.js";
 import { RESUME_MS } from "../../faults/timing.js";
 
 const PRESENT = ["alice", "bob", "carol"];
@@ -52,8 +52,8 @@ export const e30MissedState = e2eScenario({
     const proxy = new WsShaper(world.users.carol.port);
     await proxy.listen();
     world.routeThrough("carol", proxy.port);
-    let checks: RunChecks | undefined;
     let suppression: ReturnType<WsShaper["intercept"]> | undefined;
+    let stateFault: ReturnType<typeof injectFault> | undefined;
     const suppressed = () => {
       const counts = new Map<string, number>();
       for (const d of suppression?.seen ?? []) {
@@ -65,24 +65,30 @@ export const e30MissedState = e2eScenario({
     try {
       await step("three join and settle", () => call.settle(PRESENT));
 
-      checks = new RunChecks(call);
-      await checks.start();
-      const fault = checks.fault("socket-blackout", ["carol"], { uninterrupted: true });
-      suppression = proxy.intercept({
-        direction: "down",
-        match: (text, direction) => STATE_EVENTS.some((name) => matchEvent(name)(text, direction)),
-        once: false,
-        action: "drop",
-      });
+
+      stateFault = injectFault(call.monitor, {
+        kind: "missed-state-events",
+        async apply() {
+          suppression = proxy.intercept({ direction: "down", match: (text, direction) => STATE_EVENTS.some((name) => matchEvent(name)(text, direction)), once: false, action: "drop" });
+        },
+        async clear() { suppression?.stop(); },
+      }, ["carol"], { uninterrupted: true, recoverMs: RESUME_MS });
+      await stateFault.apply();
       const resumed = proxy.intercept({ direction: "down", match: replyTo("sfu.callResume"), once: true, action: "observe" });
-      const cut = proxy.blackout();
+      let cut: number[] = [];
+      const fault = injectFault(call.monitor, {
+        kind: "socket-blackout", apply: async () => { cut = proxy.blackout(); }, clear: async () => { proxy.restore(); },
+      }, ["carol"], { uninterrupted: true, recoverMs: RESUME_MS });
+      await fault.apply();
       if (cut.length === 0) throw new Error("carol had no connection to cut");
 
       let linkBack = 0;
       await step("dave joins while carol's socket is down", async () => {
         await call.join(["dave"]);
         linkBack = Date.now();
-        proxy.restore();
+        await call.monitor.untilJudged(fault.window!);
+        await fault.clear();
+        linkBack = fault.window!.end!;
       });
       const left = () => linkBack + RESUME_MS - Date.now();
 
@@ -115,32 +121,19 @@ export const e30MissedState = e2eScenario({
         }
       });
 
-      await step(`carol's and dave's audio and video frames grow both ways within ${RESUME_MS / 1000} s of the link coming back`, async () => {
-        const remaining = left();
-        if (remaining <= 0) throw new Error(`frames: the ${RESUME_MS}ms bound from the link coming back had passed`);
-        const baseline = await call.snapshots();
-        const since = Date.now();
-        const pairs = [["carol", "dave"], ["dave", "carol"]] as const;
-        // A pair with no counters in the baseline is a failure here: framesGrow would skip it.
-        const baselined: Check = () => pairs
-          .filter(([me, other]) => !baseline.get(me)?.remotes[call.who(other).did])
-          .map(([me, other]) => `${me} had no frame counters for ${other} in the baseline`);
-        const grow: Check = (snaps, holding) => call.framesGrow(baseline, Date.now() - since, ["carol", "dave"])(snaps, holding);
-        await call.eventually(all(baselined, grow, call.hearsEveryone(["carol", "dave"]), call.seesEveryone(undefined, ["carol", "dave"])), left(), "frames");
-        await checks!.untilJudged(fault);
-        fault.end();
+      await step("fresh media after the resume is observed by the Monitor", async () => {
+        await call.monitor.untilRecovered(fault.window!, left());
       });
 
-      suppression.stop();
+      await stateFault.clear();
       metric("state_events_eaten", suppressed());
-      await step("nobody left, and media flowed on every pair throughout", async () => {
-        const violations = await checks!.stop();
-        if (violations.length) throw new Error(violations.join("\n"));
-      });
       await step("no session reported an error", () => call.now(call.noErrors(), "errors"));
+      await step("Monitor completes: nobody left, rosters converged, and media flowed on every pair", async () => {
+        const { violations } = await call.monitor.stop();
+        if (violations.length) throw new Error(violations.map((v) => `${v.rule}: ${v.detail}`).join("\n"));
+      });
     } finally {
-      suppression?.stop();
-      await checks?.abort();
+      await stateFault?.clear();
       proxy.close();
     }
   },

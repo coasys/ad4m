@@ -5,6 +5,8 @@
 .hc-toolchain/
 # Per-job CI test artifacts (.circleci/config.yml test_artifacts_dir)
 /test-artifacts/
+# SFU Monitor violation evidence, retained locally for replay.
+/tests/js/evidence/
 *.js
 !executor/scripts/*.js
 !skills/ad4m/waker/*.js

@@ -25,6 +25,8 @@
 export const TIMED_SCENARIOS: readonly string[] = [
   // Outages of 6 s and 20 s, either side of the server's disconnect grace; 20 s of loss.
   "e6",
+  // One participant loses all sockets for 4 s and 30 s.
+  "e15",
   // A 20 s hold under the receiver's cap, whose rate is measured over that window.
   "e24",
 ];
