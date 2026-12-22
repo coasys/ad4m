@@ -1439,12 +1439,13 @@ async fn idle(reads: &mut StateReads<'_>, rx: &mut Rx) -> Option<Next> {
 async fn finish_pending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &Arc<DesktopVault>,
+    vouch_token: Option<&str>,
 ) -> Result<Option<Created>, PublishError> {
     // One publish of the incept at a time, and none again once the store has refused it for good:
     // both are the shared publish driver's, held by the vault.
     vault
         .publishing()
-        .finish(executor, &vault.unlocking(None))
+        .finish(executor, &vault.unlocking(None), vouch_token)
         .await
 }
 
@@ -1455,13 +1456,23 @@ fn own_pending(vault: &Arc<DesktopVault>, device_key: &str) -> Result<Option<Eve
     }))
 }
 
+/// The DID of the incept kept for this executor's device key.
+async fn pending_did<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &Arc<DesktopVault>,
+) -> Option<String> {
+    let status = executor.status().await.ok()?;
+    let incept = own_pending(vault, &status.device_key).ok().flatten()?;
+    Some(ad4m_identity_core::did_of(&incept.scid))
+}
+
 /// [`finish_pending`] for a step that is about something else: a failure is logged, and the step
 /// goes on with what the executor says.
 async fn finish_pending_quietly<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &Arc<DesktopVault>,
 ) {
-    if let Err(e) = finish_pending(executor, vault).await {
+    if let Err(e) = finish_pending(executor, vault, None).await {
         log::warn!("custody: the pending identity is not finished yet: {e}");
     }
 }
@@ -2071,7 +2082,25 @@ async fn create_on<R: ExecutorRpc>(
     }
     // An identity made here earlier whose publish was not confirmed is finished, never replaced:
     // its master key is already kept, and its words are the ones the person wrote down.
-    match finish_pending(executor, vault).await {
+    let mut finished = finish_pending(executor, vault, None).await;
+    // The store wants a vouching token for the pending identity (its first send was not
+    // committed, or never carried one): the email check is offered again for the same pending
+    // DID, and the incept goes out once more with the new token.
+    if let Err(PublishError::Failed(e)) = &finished {
+        if ad4m_identity_steps::needs_vouch(e) {
+            if let Some(did) = pending_did(executor, vault).await {
+                let Some(token) =
+                    vouch_token(executor, &did, None, vault, address, rx, reply).await
+                else {
+                    return;
+                };
+                if let Some(token) = token {
+                    finished = finish_pending(executor, vault, Some(token.as_str())).await;
+                }
+            }
+        }
+    }
+    match finished {
         Ok(Some(created)) => {
             // The resumed publish writes no record: the receipt the create kept says whether the
             // device list is still owed.
@@ -2171,22 +2200,15 @@ async fn create_on<R: ExecutorRpc>(
     // The universe's identity services check an email address before a new identity, on their
     // page: the token the page gives is bound to the DID the words make, and goes to the store
     // with event #0.
-    let mut email_page: Option<(String, String)> = None;
-    match executor.identity_services().await {
-        Ok(Some(services)) => {
-            let did = match flow.new_did(&status) {
-                Ok(did) => did,
-                Err(e) => return answer(reply, Ok(failed(&e))),
-            };
-            let Some(token) = check_email(&services, &did, None, vault, address, rx, reply).await
-            else {
-                return;
-            };
-            flow.vouched_by(token.as_str());
-            email_page = Some((services, did));
-        }
-        Ok(None) => {}
-        Err(e) => return answer(reply, Ok(failed(&ClientError::Rpc(e)))),
+    let did = match flow.new_did(&status) {
+        Ok(did) => did,
+        Err(e) => return answer(reply, Ok(failed(&e))),
+    };
+    let Some(token) = vouch_token(executor, &did, None, vault, address, rx, reply).await else {
+        return;
+    };
+    if let Some(token) = token {
+        flow.vouched_by(token.as_str());
     }
 
     // A new identity's item goes where a new item goes. The macOS keychain asks when the item is
@@ -2211,14 +2233,23 @@ async fn create_on<R: ExecutorRpc>(
         let finished = flow
             .finish(executor, &unlocking, this.clone(), &CLOCK, &RANDOM)
             .await;
-        match (&finished, &email_page) {
-            (Err(e), Some((site, did))) if vouch_refused(e) => {
-                let Some(token) =
-                    check_email(site, did, Some(TOKEN_REFUSED), vault, address, rx, reply).await
-                else {
-                    return;
-                };
-                flow.vouched_by(token.as_str());
+        match &finished {
+            Err(e) if ad4m_identity_steps::needs_vouch(e) => {
+                match vouch_token(
+                    executor,
+                    &did,
+                    Some(TOKEN_REFUSED),
+                    vault,
+                    address,
+                    rx,
+                    reply,
+                )
+                .await
+                {
+                    None => return,
+                    Some(None) => break finished,
+                    Some(Some(token)) => flow.vouched_by(token.as_str()),
+                }
             }
             _ => break finished,
         }
@@ -2247,6 +2278,32 @@ async fn create_on<R: ExecutorRpc>(
 }
 
 // ─── the email check ─────────────────────────────────────────────────────────────
+
+/// The vouching token for `did`, from the universe's identity services' email check
+/// ([`check_email`]); `note` is what the window is told first, when the check starts again.
+/// `Some(None)` when the universe has no identity services; `None` when the step has ended (the
+/// person left, or a failure was answered). The one place both creates (a new identity, and the
+/// pending one the store wants a token for) start the check.
+async fn vouch_token<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    did: &str,
+    note: Option<&str>,
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+    reply: &mut Reply,
+) -> Option<Option<zeroize::Zeroizing<String>>> {
+    match executor.identity_services().await {
+        Ok(Some(services)) => check_email(&services, did, note, vault, address, rx, reply)
+            .await
+            .map(Some),
+        Ok(None) => Some(None),
+        Err(e) => {
+            answer(reply, Ok(failed(&ClientError::Rpc(e))));
+            None
+        }
+    }
+}
 
 /// The email check of a new identity `did`, on the identity services' page at `site`: custody
 /// listens on the loopback ([`crate::email_page`]), opens the page in the system browser, and
@@ -2365,12 +2422,6 @@ fn answer_ended(reply: &mut Reply, message: &str) {
 
 /// What a cancelled email check says.
 const EMAIL_CANCELLED: &str = "The email check was cancelled. Nothing was made.";
-
-/// True when the store refused event #0's vouching token (spent, expired or for another DID):
-/// `403 forbidden: "vouch"` through the executor.
-fn vouch_refused(e: &ClientError) -> bool {
-    matches!(e, ClientError::Rpc(rpc) if rpc.code == 403 && rpc.message == "forbidden: \"vouch\"")
-}
 
 /// What the window is told when the store refused the token and the check starts again.
 const TOKEN_REFUSED: &str = "The email check ran out of time. Check your email address again.";
@@ -6765,6 +6816,9 @@ mod tests {
         refuse_publish: Cell<bool>,
         /// Vouching tokens the store refuses event #0 for (`403 forbidden: "vouch"`).
         refuse_vouch: RefCell<Vec<String>>,
+        /// A store that wants a vouching token: a publish without `vouchToken` answers
+        /// `vouch-required`.
+        vouch_required: Cell<bool>,
         /// A refusal every publish answers with, as a store that never takes this incept.
         refuse_for_good: RefCell<Option<(u16, String)>>,
         /// Every `identity.publish` the executor was asked for, taken or refused.
@@ -6820,6 +6874,7 @@ mod tests {
                 held: RefCell::new(None),
                 refuse_publish: Cell::new(false),
                 refuse_vouch: RefCell::new(Vec::new()),
+                vouch_required: Cell::new(false),
                 refuse_for_good: RefCell::new(None),
                 publish_attempts: Cell::new(0),
                 refuse_after: RefCell::new(None),
@@ -7099,6 +7154,12 @@ mod tests {
                         return Err(RpcError {
                             code: 503,
                             message: "the store did not answer".into(),
+                        });
+                    }
+                    if self.vouch_required.get() && p.get("vouchToken").is_none() {
+                        return Err(RpcError {
+                            code: 400,
+                            message: "invalid: vouch-required".into(),
                         });
                     }
                     let event = Event::from_json(&p["events"][0]).unwrap();
@@ -7774,7 +7835,7 @@ mod tests {
         assert!(message.contains(did.as_str()), "{message}");
 
         // Finishing it publishes the same incept, with no unlock, and forgets it.
-        let created = finish_pending(&executor, &vault).await.unwrap();
+        let created = finish_pending(&executor, &vault, None).await.unwrap();
         let created = created.expect("a pending identity");
         assert_eq!(created.did, did_of(&scid));
         assert_eq!(created.device_key_id, "d1");
@@ -7789,7 +7850,10 @@ mod tests {
 
         // Nothing left: finishing again asks the executor nothing.
         let calls = executor.rpc().calls.get();
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(executor.rpc().calls.get(), calls);
     }
 
@@ -8110,6 +8174,64 @@ mod tests {
         let published = executor.rpc().called("identity.publish");
         assert_eq!(published.len(), 1);
         assert!(published[0].get("vouchToken").is_none(), "{published:?}");
+    }
+
+    /// A pending identity whose first send carried no token the store took (`vouch-required`) is
+    /// not refused for good: the create offers the email check again for the same pending DID,
+    /// on the page, and publishes the kept incept with the new token.
+    #[tokio::test]
+    async fn a_pending_incept_the_store_wants_a_token_for_gets_a_new_email_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = executor_with_email_page();
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let failed_create = confirmed(41)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        assert!(failed_create.is_err(), "{failed_create:?}");
+        let scid = vault.pending_incepts().unwrap()[0].scid.clone();
+        let did = did_of(&scid);
+
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![first];
+            let (waited, ()) = tokio::join!(
+                window.step(StepInput::WaitEmailCheck),
+                page_answers("token=t-2")
+            );
+            seen.push(waited);
+            seen
+        })
+        .await;
+        assert_eq!(
+            screens[0],
+            Screen::CheckEmailInBrowser {
+                url_opened: true,
+                note: None
+            },
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[1], Screen::IdentityReady { did: made, .. } if *made == did),
+            "{screens:?}"
+        );
+        let opens = crate::email_page::tests::opens();
+        assert_eq!(opens.len(), 1);
+        let url = url::Url::parse(&opens[0]).unwrap();
+        let page_did = url
+            .query_pairs()
+            .find(|(k, _)| k == "did")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(page_did.as_deref(), Some(did.as_str()));
+        let published = executor.rpc().called("identity.publish");
+        assert_eq!(published.last().unwrap()["vouchToken"], json!("t-2"));
+        assert!(vault.pending_incepts().unwrap().is_empty());
     }
 
     #[test]
@@ -8898,7 +9020,10 @@ mod tests {
 
         // Meanwhile this computer came to speak for another identity.
         *executor.rpc().held.borrow_mut() = Some("QmAnotherIdentity".into());
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert!(vault.pending_incepts().unwrap().is_empty());
         assert_eq!(executor.rpc().publishes.get(), 0);
         // Only the incept is forgotten: the master key stays where it rests.
@@ -8923,13 +9048,16 @@ mod tests {
         let scid = vault.pending_incepts().unwrap()[0].scid.clone();
         *executor.rpc().refuse_for_good.borrow_mut() =
             Some((409, "conflict: the store's head is seq 2 (h)".into()));
-        let first = finish_pending(&executor, &vault).await;
+        let first = finish_pending(&executor, &vault, None).await;
         assert!(matches!(first, Err(PublishError::Refused(_))), "{first:?}");
         let tried = executor.rpc().publish_attempts.get();
 
         // Then this computer came to speak for another identity: the refusal is moot.
         *executor.rpc().held.borrow_mut() = Some("QmAnotherIdentity".into());
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert!(vault.pending_incepts().unwrap().is_empty());
         assert_eq!(vault.publishing().refusal_of(&scid), None);
         assert_eq!(executor.rpc().publish_attempts.get(), tried);
@@ -9035,12 +9163,12 @@ mod tests {
         let before = executor.rpc().publish_attempts.get();
 
         // The first finish asks the store and is refused for good.
-        let first = finish_pending(&executor, &vault).await;
+        let first = finish_pending(&executor, &vault, None).await;
         assert!(matches!(first, Err(PublishError::Refused(_))), "{first:?}");
         assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
 
         // Neither a step nor any number of state reads publish it again.
-        let again = finish_pending(&executor, &vault).await;
+        let again = finish_pending(&executor, &vault, None).await;
         assert!(matches!(again, Err(PublishError::Refused(_))), "{again:?}");
         for _ in 0..3 {
             let public = public_state_on(Some(&executor), &vault).await;
@@ -9051,7 +9179,10 @@ mod tests {
         // Discarded, it is forgotten: nothing is pending and the executor is asked nothing.
         vault.forget_pending(&scid).unwrap();
         vault.publishing().forget(&scid);
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
     }
 
@@ -9152,7 +9283,10 @@ mod tests {
         let vault = open_vault(dir.path());
 
         // Not this executor's to publish.
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(executor.rpc().publishes.get(), 0);
         assert_eq!(vault.pending_incepts().unwrap(), vec![foreign.clone()]);
 

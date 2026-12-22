@@ -1404,7 +1404,9 @@ jobs:
       - run:
           name: WE live tests
           command: scripts/build-we.sh verify
-          no_output_timeout: 20m
+          # vitest prints nothing while conformance.live.ts runs: 14 min on a quiet runner, over 20 on
+          # a busy one.
+          no_output_timeout: 40m
       - run:
           # The workdir persists across jobs; WE's node_modules would stay on the runner's disk.
           name: Remove the WE checkout

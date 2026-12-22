@@ -248,11 +248,15 @@ Screen `check-email-in-browser` (`urlOpened`, `note`) is drawn while the window 
 opens the same page again; the window's Cancel ends the step. A cancel on the page ends it too
 (`failed`). After 30 minutes `email-check-timed-out` answers the wait, and `open-email-page` starts
 the check again with a new listener and state. When the store refuses event #0's token (`403
-forbidden: "vouch"`: spent or expired) the check starts again for the same DID, with a `note`.
-The one-use token goes with event #0 as `identity.publish`'s `vouchToken`; a kept incept published
-again by that retry (`CreateFlow` `finish`) carries the new token. A universe without
-`identityServices` (`local`) asks for no email. A kept incept that `resume` publishes goes without a
-token.
+forbidden: "vouch"`: spent or expired) or wants one (`400 invalid: vouch-required`;
+`needs_vouch` in `ad4m-identity-steps`, neither is refused for good) the check starts again for
+the same DID, with a `note`. The one-use token goes with event #0 as `identity.publish`'s
+`vouchToken`; the incept kept by a failed publish is published again with the new token
+(`CreateFlow` `finish`). A universe without `identityServices` (`local`) asks for no email. A kept
+incept that is published again (see below) goes without a token until the store answers
+`vouch-required` or `vouch`: `create` then runs the same check for the pending DID and publishes
+the incept with the new token. The vouching service answers the same note for the same address
+and DID, so this always gets the person out.
 
 ## Pending identities
 

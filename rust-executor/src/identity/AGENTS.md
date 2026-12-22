@@ -402,11 +402,15 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `identity::prepare_signers` read its signers' logs. That happens in
   `perspectives/signal_queue.rs`: per sender (link language + author DID) one queue and one
   drain task, so signals of a sender with one waiting queue behind it and publish in arrival
-  order, and the signers' logs are read once per drain, not per signal
-  (`Resolver::prepare` does not coalesce concurrent reads of one key). At most 64 signals
-  wait per sender and 256 senders at once (the newest signal over a limit is dropped); a read
-  that takes over 3 s ends the drain's reads and the signals still waiting publish in order
-  as the key map judges them (unverified).
+  order. Each read runs in a task of its own that nothing aborts, with one read per signer
+  in flight for the whole executor (`Resolver::prepare` does not coalesce concurrent reads
+  of one key; the queue does): a drain that needs a signer being read waits on that read.
+  At most 64 signals wait per sender, 64 senders per link language and 1024 senders at once
+  (the newest signal over a limit is dropped). The 3 s limit bounds only the drain's wait:
+  past it the signals still waiting publish in order as the key map judges them
+  (unverified), and the read goes on, caches the log and notes a failure in the resolver, so
+  the next signal of that signer needs no read. The read's `PendingHold` goes to each drain
+  that waited for it, which keeps it while it judges its signal.
 - **The rules** (`judge`). A bad signature: `invalid`. No anchor and no log that lists the
   key: `valid`, as before key logs. No anchor and a log lists the key: judged as anchored at
   the seq that added the key. With an anchor: no log lists the key, `invalid`; nothing known
