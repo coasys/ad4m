@@ -467,31 +467,24 @@ mod tests {
     }
 
     /// A member whose grant ended before the proposal was written is not a
-    /// holder as of it: 3 grants minus 1 revoked = an electorate of 2, whose
-    /// strict majority is 2.
+    /// holder as of it: `every` is the two who are left.
     #[test]
     fn a_holder_revoked_before_the_proposal_is_not_counted() {
-        let flow = ratio_flow(1, 2, true);
-        // Bob's grant was tombstoned at T1 — before the proposal's T2.
-        let population = electorate(vec![
-            member(ALICE, T1, None),
-            member(BOB, T1, Some(("ns://admin", T1))),
-            member(CAROL, T1, None),
-        ]);
-        let derived = fold(
-            "review",
-            &flow,
-            &[
-                vouched("p1", "review", "approved", &[(ALICE, T2)]),
-                vouched("p2", "review", "approved", &[(CAROL, T3)]),
-            ],
-            &population,
-        );
-        assert_eq!(
-            derived.state, "approved",
-            "population is 2 (Bob revoked), so 2 votes is a strict majority; \
-             counting Bob would make it 3 of 3+ and refuse"
-        );
+        let flow = ratio_flow(1, 1, false);
+        let votes = [
+            vouched("p1", "review", "approved", &[(ALICE, T2)]),
+            vouched("p2", "review", "approved", &[(CAROL, T3)]),
+        ];
+        let state = |bobs_revocation| {
+            let population = electorate(vec![
+                member(ALICE, T1, None),
+                member(BOB, T1, bobs_revocation),
+                member(CAROL, T1, None),
+            ]);
+            fold("review", &flow, &votes, &population).state
+        };
+        assert_eq!(state(Some(("ns://admin", T1))), "approved", "2 of 2");
+        assert_eq!(state(None), "review", "2 of 3 while Bob holds the role");
     }
 
     /// A twin proposal dated back to when the role was smaller must not
@@ -612,48 +605,24 @@ mod tests {
     }
 
     /// Symmetric with revocation: a holder granted after the proposal's
-    /// time is not a holder as of it. The proposal was written when only
-    /// Alice and Carol held the role — Dave's grant at T3 postdates it, so
-    /// two votes of the two holders is a strict majority.
+    /// time is not a holder as of it.
     #[test]
     fn a_holder_granted_after_the_proposal_is_not_counted() {
-        let flow = ratio_flow(1, 2, true);
+        let flow = ratio_flow(1, 1, false);
         let population = electorate(vec![
             member(ALICE, T1, None),
             member(CAROL, T1, None),
             member(DAVE, T3, None),
         ]);
-        // The proposal is dated T2 — before Dave's T3 grant.
-        let derived = fold(
-            "review",
-            &flow,
-            &[
-                vouched("p1", "review", "approved", &[(ALICE, T2)]),
-                vouched("p2", "review", "approved", &[(CAROL, T2)]),
-            ],
-            &population,
-        );
-        assert_eq!(derived.state, "approved", "electorate is 2 at T2");
-
-        // A proposal written when Dave already held the role counts three
-        // holders — whose strict majority is still 2.
-        let derived = fold(
-            "review",
-            &flow,
-            &[
-                vouched("p1", "review", "approved", &[(ALICE, T3)]),
-                vouched("p2", "review", "approved", &[(CAROL, T3)]),
-            ],
-            &electorate(vec![
-                member(ALICE, T1, None),
-                member(CAROL, T1, None),
-                member(DAVE, T3, None),
-            ]),
-        );
-        assert_eq!(
-            derived.state, "approved",
-            "3 holders, strict majority = 2: still passes"
-        );
+        let state = |at| {
+            let votes = [
+                vouched("p1", "review", "approved", &[(ALICE, at)]),
+                vouched("p2", "review", "approved", &[(CAROL, at)]),
+            ];
+            fold("review", &flow, &votes, &population).state
+        };
+        assert_eq!(state(T2), "approved", "2 of 2 before Dave's grant");
+        assert_eq!(state(T3), "review", "2 of 3 once Dave holds the role");
     }
 
     /// `required` in integer math, on every peer alike.

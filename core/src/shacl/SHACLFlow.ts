@@ -390,7 +390,7 @@ function isModelQueryShape(v: unknown): v is ModelQuery {
 }
 
 /**
- * Runtime shape check for a decoded `ConsensusRule`: `n` an integer `>= 1`,
+ * Runtime shape check for a decoded `ConsensusRule`: `n` an integer `>= 0`,
  * and a `fromRole`, when present, with a `className`. A malformed literal
  * (e.g. `{ n: "many" }` or `{ n: 1, fromRole: null }`) leaves the field unset
  * rather than becoming corrupt flow metadata that downstream engines would
@@ -399,13 +399,14 @@ function isModelQueryShape(v: unknown): v is ModelQuery {
  * A rule with a `ratio` is kept as written, also when the executor would
  * refuse it (`consensus_rule_semantics_ok`). Dropped here, it would read as
  * "no rule", and `addFlow` of the flow that was read would remove the stored
- * gate and leave `{ n: 1 }`. Kept, `addFlow` gets the executor's error.
+ * gate and leave `{ n: 1 }`. Kept, `addFlow` gets the executor's error. For
+ * the same reason `{ n: 0 }`, which the executor reads as "never", is kept.
  */
 function isConsensusRuleShape(v: unknown): v is ConsensusRule {
   if (typeof v !== "object" || v === null) return false;
   if ((v as { ratio?: unknown }).ratio !== undefined) return true;
   const n = (v as { n?: unknown }).n;
-  if (typeof n !== "number" || !Number.isFinite(n) || n < 1 || !Number.isInteger(n)) return false;
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0 || !Number.isInteger(n)) return false;
   const fromRole = (v as { fromRole?: unknown }).fromRole;
   if (fromRole !== undefined && !isModelQueryShape(fromRole)) return false;
   return true;

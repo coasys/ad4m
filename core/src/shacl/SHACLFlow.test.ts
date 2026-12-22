@@ -1249,6 +1249,12 @@ describe('SHACLFlow', () => {
       expect(read.states[0].consensusRule).toEqual(badRule);
     });
 
+    it('keeps { n: 0 }, which never passes, instead of reading it as no rule', () => {
+      const flow = new SHACLFlow('Closed', 'ns://');
+      flow.consensusRule = { n: 0 };
+      expect(SHACLFlow.fromLinks(flow.toLinks(), flow.flowUri).consensusRule).toEqual({ n: 0 });
+    });
+
     it('leaves a rule with neither n nor ratio unset', () => {
       const flow = SHACLFlow.fromJSON({
         name: 'NoThreshold',

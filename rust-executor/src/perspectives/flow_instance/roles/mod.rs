@@ -308,6 +308,11 @@ fn did_named_by_target(target: &str) -> Option<String> {
     decoded.starts_with("did:").then_some(decoded)
 }
 
+/// The most DIDs a `ratio` rule's role may name, former holders included. Each
+/// one's grant history is in the read set, and a role without an `author`
+/// condition lets anybody add one.
+pub(crate) const MAX_ELECTORATE: usize = 1_000;
+
 /// Every member of a `ratio` rule's `fromRole`, as the same per-member
 /// [`RoleGrantEvidence`] [`resolve_role_grants`] collects — the electorate
 /// the ratio is a fraction of. A ratio threshold divides by the
@@ -321,6 +326,9 @@ fn did_named_by_target(target: &str) -> Option<String> {
 /// each candidate is put to [`resolve_role_grants`], which costs one query
 /// per candidate. Someone the voter gate would refuse is never a member:
 /// counting them would let anybody raise the threshold.
+///
+/// A role that names more than [`MAX_ELECTORATE`] DIDs has no population, so
+/// its `ratio` never passes, and the other edges of the flow still settle.
 ///
 /// Fail-closed like its sibling: a role whose member set cannot be
 /// enumerated (the shapes `consensus_ratio_ok` already refuses) is an `Err`,
@@ -350,8 +358,8 @@ pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
 
     // `BTreeMap`/`BTreeSet`: the carried evidence must not depend on the
     // order the store returns anything in.
-    let mut all_candidates = BTreeSet::new();
-    let mut by_did: BTreeMap<String, Vec<RoleInstanceHistory>> = BTreeMap::new();
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let mut instances: Vec<(&str, Value, BTreeSet<String>)> = Vec::with_capacity(matched.len());
     for item in &matched {
         let content: Value = serde_json::from_str(&item.content)?;
         let candidates: BTreeSet<String> = match field {
@@ -366,38 +374,51 @@ pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
                 .into_iter()
                 .collect(),
         };
-        if !one_query {
-            all_candidates.extend(candidates);
-            continue;
-        }
-        for did in candidates {
-            // The candidate's own translated query and dating rule, so
-            // `from_instance` carries exactly the links that would ride for
-            // this member under `resolve_role_grants`.
-            let dating = GrantDating::new(role, &requires_query_input(role, record, &did)?, &did)?;
-            let links = RoleGrantLinks::from_instance(&content, &dating, &[])?;
-            if dating
-                .granted_at(&item.id, &links.grant_links, &links.grantees_own_links)
-                .is_some()
-            {
-                by_did.entry(did).or_default().push(RoleInstanceHistory {
-                    instance_id: item.id.clone(),
-                    grant_links: links.grant_links,
-                    grantees_own_links: links.grantees_own_links,
-                    revocation_links: links.revocation_links,
-                    produced_at: None,
-                });
-            }
-        }
+        named.extend(candidates.iter().cloned());
+        instances.push((&item.id, content, candidates));
+    }
+    if named.len() > MAX_ELECTORATE {
+        log::warn!(
+            "the `{}` role names {} DIDs, more than the {MAX_ELECTORATE} a `ratio` rule counts, so \
+             no transition into `{to_state}` passes",
+            role.class_name,
+            named.len()
+        );
+        return Ok(Vec::new());
     }
     if !one_query {
-        let candidates: Vec<String> = all_candidates.into_iter().collect();
+        let candidates: Vec<String> = named.into_iter().collect();
         let mut evidence =
             resolve_role_grants(perspective, to_state, role, record, &candidates).await?;
         evidence.retain(|e| !e.instances.is_empty());
         return Ok(evidence);
     }
 
+    let mut by_did: BTreeMap<String, Vec<RoleInstanceHistory>> = BTreeMap::new();
+    for (id, content, candidates) in &instances {
+        for did in candidates {
+            // The candidate's own translated query and dating rule, so
+            // `from_instance` carries exactly the links that would ride for
+            // this member under `resolve_role_grants`.
+            let dating = GrantDating::new(role, &requires_query_input(role, record, did)?, did)?;
+            let links = RoleGrantLinks::from_instance(content, &dating, &[])?;
+            if dating
+                .granted_at(id, &links.grant_links, &links.grantees_own_links)
+                .is_some()
+            {
+                by_did
+                    .entry(did.clone())
+                    .or_default()
+                    .push(RoleInstanceHistory {
+                        instance_id: id.to_string(),
+                        grant_links: links.grant_links,
+                        grantees_own_links: links.grantees_own_links,
+                        revocation_links: links.revocation_links,
+                        produced_at: None,
+                    });
+            }
+        }
+    }
     Ok(by_did
         .into_iter()
         .map(|(did, mut instances)| {
@@ -647,6 +668,28 @@ mod tests {
                 json!(asked),
                 "the voter gate's own evidence"
             );
+        }
+    }
+
+    /// Above the bound there is no population, so a `ratio` never passes.
+    #[tokio::test]
+    async fn a_role_with_too_many_dids_has_no_population() {
+        for (holders, expected) in [(MAX_ELECTORATE, MAX_ELECTORATE), (MAX_ELECTORATE + 1, 0)] {
+            let stub = RoleStub {
+                unconditional_instances: Some(holders),
+                histories: (0..holders)
+                    .map(|i| {
+                        let did = format!("did:key:holder{i}");
+                        (format!("r{i}"), history(&did, Some(T0), &[]))
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let role = role(json!({ "className": "ns://Reviewer", "didProperty": "agent" }));
+            let evidence = resolve_role_population(&stub, "approved", &role, &record())
+                .await
+                .expect("the bound is not an error: other edges still settle");
+            assert_eq!(evidence.len(), expected);
         }
     }
 
