@@ -50,7 +50,8 @@ impl RuntimeService {
         String::new()
     }
 
-    pub fn get_trusted_agents(&self) -> Vec<String> {
+    /// As the native one: not a method on the instance, so it is called without its lock.
+    pub fn trusted_agents() -> Vec<String> {
         let mut trusted_agents = crate::db_backend::db_backend()
             .get_all_trusted_agents()
             .unwrap_or_default();
