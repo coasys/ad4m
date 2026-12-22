@@ -23,6 +23,7 @@ pub mod device;
 pub mod document;
 pub mod domain;
 pub mod inbox;
+pub mod key_log_file;
 pub mod link;
 pub mod pow;
 pub mod record;
