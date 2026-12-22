@@ -427,10 +427,11 @@ fn store_for<'a>(
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::{did_for_context, AgentContext};
 use crate::events::Event;
 use crate::pubsub::get_global_pubsub;
+use crate::types::SentMessage;
 use crate::types::{ExceptionInfo, ExceptionType, NotificationInput};
-use crate::{agent::did, types::SentMessage};
 
 lazy_static! {
     static ref RUNTIME_INSTANCE: Arc<Mutex<Option<RuntimeService>>> = Arc::new(Mutex::new(None));
@@ -533,13 +534,22 @@ impl RuntimeService {
         self.seed.direct_message_language.clone()
     }
 
-    pub fn get_trusted_agents(&self) -> Vec<String> {
-        let mut trusted_agents: Vec<String> = self.seed.trusted_agents.clone();
+    /// The agents whose languages this executor installs: the seed's, the stored ones and the
+    /// main agent (left out while there is none).
+    ///
+    /// Not a method on the instance, so that no caller can hold the runtime lock here: reading
+    /// the main agent's DID takes the `AgentService` lock, and `agent.generate` takes the
+    /// runtime lock while it holds that one. Taking them the other way round deadlocks the
+    /// executor. The runtime lock is always the inner one.
+    pub fn trusted_agents() -> Vec<String> {
+        let main_did = did_for_context(&AgentContext::main_agent()).ok();
+        let mut trusted_agents =
+            Self::with_global_instance(|runtime| runtime.seed.trusted_agents.clone());
         let mut stored_agents = crate::db_backend::db_backend()
             .get_all_trusted_agents()
             .map_err(|e| e.to_string())
             .unwrap_or_default();
-        trusted_agents.push(did());
+        trusted_agents.extend(main_did);
         trusted_agents.append(&mut stored_agents);
         trusted_agents.sort();
         trusted_agents.dedup();
@@ -658,10 +668,51 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentService;
 
     /// Held by each test that replaces `RUNTIME_INSTANCE` or `GLOBAL_AD4M_CONFIG`, so tests
     /// that read them do not see another test's values.
     static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `trusted_agents` waits for the agent lock without holding the runtime lock, which
+    /// `agent.generate` takes inside the agent lock. Held the other way round, the two calls
+    /// waited for each other for good, and every later call with them: `agent.unlock` at the
+    /// login screen got no answer (`runtime.info`, sent on every connect, nested them as well).
+    #[test]
+    fn trusted_agents_waits_for_the_agent_without_the_runtime_lock() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::test_utils::ensure_test_db();
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let previous = RUNTIME_INSTANCE.lock().unwrap().replace(RuntimeService {
+            seed: BootstrapSeed::default(),
+            seed_hash: "sha256:test".into(),
+        });
+
+        let agent = AgentService::global_instance();
+        let agent_lock = agent.lock().unwrap_or_else(|e| e.into_inner());
+        let main_did = agent_lock.as_ref().and_then(|a| a.did.clone());
+        let (running, started) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            running.send(()).unwrap();
+            RuntimeService::trusted_agents()
+        });
+        // The reader runs; then time for the few steps to the agent lock, which this test holds.
+        started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let waiting = !reader.is_finished();
+        let runtime_is_free = RUNTIME_INSTANCE.try_lock().is_ok();
+        drop(agent_lock);
+        let trusted = reader.join().unwrap();
+        *RUNTIME_INSTANCE.lock().unwrap() = previous;
+
+        assert!(waiting, "the reader never needed the agent lock");
+        assert!(
+            runtime_is_free,
+            "the reader holds the runtime lock while it waits"
+        );
+        assert!(trusted.contains(&main_did.expect("the test agent has a DID")));
+    }
 
     #[test]
     fn a_seed_file_that_fails_to_load_is_an_error() {
