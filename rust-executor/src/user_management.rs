@@ -18,7 +18,9 @@ pub fn executor_is_unlocked() -> bool {
 /// After a restart, in-memory keys are gone until the admin calls `unlockAgent`. Any
 /// call to `AgentService::user_exists` before that point returns `false`, which would
 /// otherwise surface as "User key not found" — indistinguishable from a deleted account.
-/// Calling this guard first gives callers a clear, actionable message.
+/// Calling this guard first gives callers a clear, actionable message. Its one caller is
+/// hosting, which the wasm build leaves out.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn check_executor_unlocked() -> Result<(), String> {
     if !executor_is_unlocked() {
         return Err(

@@ -1288,35 +1288,40 @@ fn tombstone(row: &TenantRow, now: u64) -> Result<(), HostRefusal> {
 
 /// `host.removeTenant` (AR-05 4.13.1): deletes a `Detached` tenant's data. `false` when there
 /// is no such record or it is deleted already; an `Active`, `Held` or `Pending` one is
-/// refused: the person leaves or revokes the key first.
+/// refused: the person leaves or revokes the key first. The one exception is a live record
+/// whose identity is no `did:scid`: an email account from before key logins, which nobody can
+/// sign in to or leave. Its removal ends its sessions and wallet key and deletes its data in
+/// one step, so the operator decides for each such tenant (after an export).
 pub async fn remove_tenant(env: &dyn HostEnv, tenant_id: &str) -> Result<bool, HostRefusal> {
     let Some(t) = tenant(tenant_id)? else {
         return Ok(false);
     };
-    match t.state {
-        TenantState::Deleted => Ok(false),
-        TenantState::Detached => {
-            let Some(_running) = begin_leaving(tenant_id) else {
-                return Err(HostRefusal::AlreadyATenant);
-            };
-            // The record leaves `detached` before any data is touched: a rejoin that got there
-            // first (the record is `pending` now) is not undone, and one that comes later finds
-            // a live record and joins nothing. The sweep finishes a removal that stops half way.
-            let removing = TenantRow {
-                state: TenantState::LeavingDelete.as_str().into(),
-                ..t.row.clone()
-            };
-            if !db_backend()
-                .transition_tenant(&t.row.id, &["detached"], &removing)
-                .map_err(db_err)?
-            {
-                return Err(HostRefusal::AlreadyATenant);
-            }
-            complete_leave(env, &t.row, false, "removed").await?;
-            Ok(true)
+    let from: &[&str] = match t.state {
+        TenantState::Deleted => return Ok(false),
+        TenantState::Detached => &["detached"],
+        TenantState::Active | TenantState::Held if !t.row.did_scid.starts_with("did:scid:") => {
+            &["active", "held"]
         }
-        _ => Err(HostRefusal::AlreadyATenant),
+        _ => return Err(HostRefusal::AlreadyATenant),
+    };
+    let Some(_running) = begin_leaving(tenant_id) else {
+        return Err(HostRefusal::AlreadyATenant);
+    };
+    // The record leaves its state before any data is touched: a rejoin that got there first
+    // (the record is `pending` now) is not undone, and one that comes later finds a live record
+    // and joins nothing. The sweep finishes a removal that stops half way.
+    let removing = TenantRow {
+        state: TenantState::LeavingDelete.as_str().into(),
+        ..t.row.clone()
+    };
+    if !db_backend()
+        .transition_tenant(&t.row.id, from, &removing)
+        .map_err(db_err)?
+    {
+        return Err(HostRefusal::AlreadyATenant);
     }
+    complete_leave(env, &t.row, false, "removed").await?;
+    Ok(true)
 }
 
 // ---- A claimed guest ----------------------------------------------------------------------

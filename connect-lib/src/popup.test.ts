@@ -108,6 +108,25 @@ describe('PopupSigner.connect', () => {
     await grant;
   });
 
+  it('posts the open request again when the reloaded page says ready again', async () => {
+    const signer = new PopupSigner('coasys.id', 'a', opener);
+    signer.begin();
+    const grant = signer.connect(request());
+    deliver({ type: 'ready' });
+    await flush();
+    expect(popup.posted).toHaveLength(1);
+
+    deliver({ type: 'ready' });
+    await flush();
+    expect(popup.posted).toHaveLength(2);
+    expect(popup.posted[1]).toEqual(popup.posted[0]);
+
+    deliver({ type: 'connected', state: 's1', executor: 'e', code: 'k', did: 'd' });
+    await grant;
+    deliver({ type: 'ready' });
+    expect(popup.posted).toHaveLength(2);
+  });
+
   it('ignores answers from another origin, another window or another state', async () => {
     const signer = new PopupSigner('coasys.id', 'a', opener);
     signer.begin();

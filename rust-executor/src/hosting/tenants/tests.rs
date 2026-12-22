@@ -853,6 +853,45 @@ async fn the_sweep_detaches_an_active_tenant_whose_key_is_gone_and_keeps_it_on_n
     );
 }
 
+/// An email account from before key logins has a `did:key` as its identity: nobody can sign in
+/// to it. The sweep leaves it (ending its key is the operator's choice); `host.removeTenant`
+/// ends its key and deletes its data in one step. A live `did:scid` tenant is still refused.
+#[tokio::test]
+async fn the_operator_removes_an_email_account_and_the_sweep_leaves_it() {
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    let row = TenantRow {
+        id: "t-email".into(),
+        did_scid: "did:key:z6MkEmailAccount".into(),
+        device_key_name: Some("email-key".into()),
+        device_did: Some("did:key:z6MkEmailAccount".into()),
+        state: TenantState::Active.as_str().into(),
+        joined_via: r#"{"kind":"email"}"#.into(),
+        created_at: T0,
+        activated_at: Some(T0),
+        detached_at: None,
+        pending_expires_at: None,
+        moving_to: None,
+    };
+    db_backend().insert_tenant(&row).unwrap();
+    // The store has no key log for a `did:key` (`key_standing` answers `Unknown`).
+    assert_eq!(sweep(&env).await.unwrap(), SweepReport::default());
+    assert_eq!(row_of("t-email").state, TenantState::Active);
+    assert!(!env.calls().iter().any(|c| c.starts_with("end ")));
+
+    let joined = active(&env, "a").await;
+    assert!(remove_tenant(&env, &joined.tenant_id).await.is_err(), "a live did:scid tenant is refused");
+
+    assert!(remove_tenant(&env, "t-email").await.unwrap());
+    assert!(env
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("end did:key:z6MkEmailAccount")));
+    assert!(env.calls().contains(&"leave t-email keep=false".to_string()));
+    assert_eq!(row_of("t-email").state, TenantState::Deleted);
+}
+
 #[tokio::test]
 async fn a_detached_tenant_rejoins_with_a_new_key_and_keeps_its_person() {
     fresh();

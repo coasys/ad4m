@@ -2475,19 +2475,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_open_codes_are_capped_and_expired_ones_are_swept_by_the_next_login() {
+    async fn one_identity_keeps_a_few_codes_and_expired_ones_are_swept_by_the_next_login() {
         let (world, _bound) = main_agent_world(168).await;
         let mut codes = Vec::new();
-        for _ in 0..connect::MAX_OPEN_CODES {
+        for _ in 0..connect::MAX_CODES_PER_IDENTITY {
             codes.push(world.web_code().await.code);
         }
-        assert_eq!(live_grants_of(&world.phone), connect::MAX_OPEN_CODES);
-        let full = world.web_login(Some(web_app())).await.err();
-        assert_eq!(full, Some(KeyLoginError::TooManyCodes));
+        assert_eq!(live_grants_of(&world.phone), connect::MAX_CODES_PER_IDENTITY);
+        // One more login drops one of the identity's open codes and ends its grant.
+        codes.push(world.web_code().await.code);
         assert_eq!(
             live_grants_of(&world.phone),
-            connect::MAX_OPEN_CODES,
-            "the refused login left no grant"
+            connect::MAX_CODES_PER_IDENTITY,
+            "the dropped code's grant ended"
         );
 
         // Past their expiry the codes make room: the next login sweeps them and ends their grants.
@@ -2508,6 +2508,50 @@ mod tests {
             KeyLoginError::Code
         );
         no_operator();
+    }
+
+    /// The host-wide cap holds across identities; within one identity the oldest code goes.
+    #[test]
+    fn the_open_codes_are_capped_for_the_host_and_for_each_identity() {
+        let session = |scid: &str| KeySessionResult {
+            token: String::new(),
+            expires_at: 0,
+            grant_id: String::new(),
+            role: SessionRole::Tenant,
+            did: String::new(),
+            scid: scid.into(),
+        };
+        let issue = |codes: &connect::Codes, scid: &str, at: u64| {
+            codes.issue(
+                session(scid),
+                EndUnlessAnswered(None),
+                connect::s256(VERIFIER),
+                WEB_ORIGIN.into(),
+                at,
+            )
+        };
+        let per = connect::MAX_CODES_PER_IDENTITY;
+
+        let host = connect::Codes::default();
+        for i in 0..connect::MAX_OPEN_CODES {
+            issue(&host, &format!("did:scid:{}", i / per), 1_000).unwrap();
+        }
+        assert_eq!(
+            issue(&host, "did:scid:other", 1_000).err(),
+            Some(KeyLoginError::TooManyCodes)
+        );
+
+        // Within one identity the next login drops the oldest code, so it is never refused. The
+        // first code had the right verifier: its refusal shows that it was dropped.
+        let one = connect::Codes::default();
+        let (first, _) = issue(&one, "did:scid:a", 1_000).unwrap();
+        for at in 1..=per as u64 {
+            issue(&one, "did:scid:a", 1_000 + at).unwrap();
+        }
+        assert_eq!(
+            one.redeem(&first, VERIFIER, None, 1_010).err(),
+            Some(KeyLoginError::Code)
+        );
     }
 
     #[tokio::test]

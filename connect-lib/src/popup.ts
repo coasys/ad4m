@@ -33,7 +33,7 @@ export function authOrigin(authDomain: string): string {
 /** The open popup and what it said, from the moment it opened (a fast `ready` is not missed). */
 class Channel {
   private readonly ready: Promise<void>;
-  private waiting?: { state: string; resolve: (message: FromSite) => void };
+  private waiting?: { message: ToSite; resolve: (message: FromSite) => void };
   private readonly listener: (event: MessageEvent) => void;
 
   constructor(
@@ -45,18 +45,25 @@ class Channel {
     this.listener = (event) => {
       if (!isSiteMessage(event, this.origin, this.popup)) return;
       const message = event.data as FromSite;
-      if (message.type === 'ready') return ready();
-      if (this.waiting && 'state' in message && message.state === this.waiting.state) {
+      if (message.type === 'ready') {
+        // A reload or a navigation of the popup says `ready` again: the open request goes again.
+        if (this.waiting) this.popup.postMessage(this.waiting.message, this.origin);
+        return ready();
+      }
+      if (this.waiting && 'state' in message && message.state === this.waiting.message.state) {
         this.waiting.resolve(message);
       }
     };
     window.addEventListener('message', this.listener);
   }
 
-  /** Posts `message` once the page is ready and answers its reply for `message.state`. */
+  /**
+   * Posts `message` once the page is ready, and again on each later `ready` of the popup, and
+   * answers its reply for `message.state`.
+   */
   async ask(message: ToSite, signal?: AbortSignal): Promise<FromSite> {
     await this.until(this.ready, signal, READY_TIMEOUT_MS, 'The Connect page did not load');
-    const answer = new Promise<FromSite>((resolve) => (this.waiting = { state: message.state, resolve }));
+    const answer = new Promise<FromSite>((resolve) => (this.waiting = { message, resolve }));
     this.popup.postMessage(message, this.origin);
     return this.until(answer, signal);
   }

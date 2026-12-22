@@ -6,7 +6,8 @@
 //! connect library holds a PKCE `codeVerifier` the signer never saw, and `user.redeemCode` gives the token for
 //! the code only with the verifier whose SHA-256 is the statement's `codeChallenge`.
 //!
-//! - [`Codes`]: the open codes, 60 s, single use, at most [`MAX_OPEN_CODES`]. A code that is
+//! - [`Codes`]: the open codes, 60 s, single use, at most [`MAX_OPEN_CODES`] and at most
+//!   [`MAX_CODES_PER_IDENTITY`] for one identity (its oldest goes first). A code that is
 //!   used (right or wrong) or dropped ends its grant: the token it held was never released. An
 //!   expired code is swept by the next login (no timer runs per code); its token was never
 //!   released, so it opens nothing meanwhile.
@@ -31,6 +32,11 @@ pub const CODE_TTL: u64 = 60;
 /// How many codes wait at once. A login is refused (`too-many-codes`) while this many are open
 /// and none has expired; an expired code is swept, and its grant ended, by the next login.
 pub const MAX_OPEN_CODES: usize = 256;
+
+/// How many of the open codes one identity holds. Its next login drops its oldest code (and
+/// ends that grant), so one identity can not fill [`MAX_OPEN_CODES`] and block the web logins
+/// of everyone else on the host.
+pub const MAX_CODES_PER_IDENTITY: usize = 8;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -95,7 +101,17 @@ impl Codes {
             .filter(|(_, pending)| pending.expires < now)
             .map(|(code, _)| code.clone())
             .collect();
-        let dropped: Vec<Pending> = expired.iter().filter_map(|c| open.remove(c)).collect();
+        let mut dropped: Vec<Pending> = expired.iter().filter_map(|c| open.remove(c)).collect();
+        let mut own: Vec<(u64, String)> = open
+            .iter()
+            .filter(|(_, pending)| pending.session.scid == session.scid)
+            .map(|(code, pending)| (pending.expires, code.clone()))
+            .collect();
+        if own.len() >= MAX_CODES_PER_IDENTITY {
+            own.sort();
+            let excess = own.len() + 1 - MAX_CODES_PER_IDENTITY;
+            dropped.extend(own.iter().take(excess).filter_map(|(_, c)| open.remove(c)));
+        }
         if open.len() >= MAX_OPEN_CODES {
             drop(open);
             drop(dropped);

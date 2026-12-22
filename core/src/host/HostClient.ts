@@ -130,7 +130,11 @@ export class HostClient {
         return this.#api().call("host.tenants", {});
     }
 
-    /** Removes a detached tenant's record and its kept data (operator). */
+    /**
+     * Removes a detached tenant's record and its kept data (operator). A live tenant whose
+     * identity is no `did:scid` (an email account from before key logins) is removed too: its
+     * sessions and wallet key end and its data is deleted in one step.
+     */
     async removeTenant(tenantId: string): Promise<RemoveTenantResult> {
         return this.#api().call("host.removeTenant", { tenantId });
     }

@@ -67,7 +67,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   call's: `app.capabilities` beside a web statement is refused, a native statement and a renewal
   name no `app`. The sizes of the request (`check_auth_info_bounds`) are checked before the
   signature. No app registry is read. The grant is minted, but its
-  token waits in `Codes` (at most `MAX_OPEN_CODES`; `too-many-codes` when full; the next login
+  token waits in `Codes` (at most `MAX_OPEN_CODES`; `too-many-codes` when full; at most
+  `MAX_CODES_PER_IDENTITY` for one identity, whose next login drops its oldest; the next login
   sweeps the expired ones, no timer per code) for 60 s: `user.redeemCode {code, codeVerifier}` gives it once, when
   `S256(verifier)` is the statement's challenge and the request's `Origin` header, if it has
   one, is the statement's origin (a native caller can send any header, so PKCE stays the
