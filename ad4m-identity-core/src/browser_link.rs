@@ -23,8 +23,8 @@
 //! code cannot search for an offer that makes the real browser show the same code. What the code
 //! does not stop is in the spec, section 11.
 //!
-//! The key goes into the log with the browser mark, signed by the master key: it signs web logins,
-//! never a native one.
+//! The key goes into the log with the sign-in mark, signed by the master key: it signs web logins,
+//! never a native one (the host's rule, not part of the key's name).
 //!
 //! Like [`crate::holder`]: no I/O, no clock.
 
@@ -89,7 +89,7 @@ impl BrowserLink {
     /// browser's key, signed by the log's current master key, and its ticket sealed to the
     /// browser. `store_url` is the store's address, `store` its `did:key`. A claim that asks to
     /// keep the master key is refused. `allow_keep_master` is the person's opt-in: refused
-    /// (`MasterNotAllowed`) while [`link::life_may_keep_master`] refuses browsers.
+    /// (`MasterNotAllowed`) while [`link::life_may_keep_master`] refuses sign-in keys.
     #[allow(clippy::too_many_arguments)]
     pub fn open<R: CryptoRng + RngCore>(
         master: &MasterKey,
@@ -101,16 +101,16 @@ impl BrowserLink {
         now: u64,
         rng: &mut R,
     ) -> Result<(BrowserLink, Requests), Failure> {
-        if allow_keep_master && !link::life_may_keep_master(KeyLife::Browser) {
+        if allow_keep_master && !link::life_may_keep_master(KeyLife::SignIn) {
             return Err(refused(
                 "MasterNotAllowed",
-                "a browser may not keep the master key",
+                "a sign-in key may not keep the master key",
             ));
         }
         let device = DeviceString::parse_link(text)?;
-        if device.kind != ShownBy::Browser {
+        if device.kind != ShownBy::SignIn {
             return Err(refused(
-                "NotABrowser",
+                "NotASignIn",
                 "that code is an app's: add it with the app that holds the master key",
             ));
         }
@@ -137,7 +137,7 @@ impl BrowserLink {
         let offer = Offer {
             scid: chain.id().clone(),
             offer_id: bs58::encode(id).into_string(),
-            kind: OfferKind::Browser,
+            kind: OfferKind::SignIn,
             commit: link::offer_commit(&s),
             expires: now + BROWSER_LINK_TTL_S,
             device_key: Some(device.sign.clone()),
@@ -258,7 +258,7 @@ impl BrowserLink {
             &self.offer.offer_id,
             &view.device_key,
             Some(link::Scanned {
-                kind: ShownBy::Browser,
+                kind: ShownBy::SignIn,
                 r: &self.r,
                 reveal: view.reveal.as_deref().unwrap_or_default(),
             }),

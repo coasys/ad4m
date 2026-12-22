@@ -27,7 +27,7 @@ The **identity services** are an external Worker. Its page `/email?did=…&state
 | Token or `pow` on an event that is not #0 | `400 malformed` |
 | Event #0 that the store holds, sent again with a token or `pow` | `409` with the stored head; the token is not redeemed again |
 
-- A log that has no note can get one later: `POST /v1/notes/{scid} {token}`, signed by a device key without the bot or browser mark, or by the current master key (`Store::attach_note`). A log with a note answers `409 already-vouched` before the redeem.
+- A log that has no note can get one later: `POST /v1/notes/{scid} {token}`, signed by a device key without the bot or sign-in mark, or by the current master key (`Store::attach_note`). A log with a note answers `409 already-vouched` before the redeem.
 - A proof of work is a 16-byte `nonce` where `sha256("coasys:pow" ‖ scid ‖ nonce)` has `POW_BITS` leading zero bits. It binds to one SCID. `GET /v1/pow` tells the bits.
 - `export` writes the note with the log. `import` keeps it only when it verifies under `VOUCH_KEYS`; it never fetches the service key. Without a match, the log is imported with `vouched` false.
 

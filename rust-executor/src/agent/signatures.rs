@@ -33,10 +33,19 @@ pub fn verify_string_signed_by_did(
 /// `Err` only for a malformed proof envelope (a signature that is not hex, a timestamp that
 /// does not parse).
 pub fn verify<T: Serialize>(expr: &Expression<T>) -> Result<bool, AnyError> {
+    verify_with(expr, crate::identity::check_signed)
+}
+
+/// [`verify`] with the check the caller names: [`crate::identity::check_signed_own`] for an
+/// expression this executor's own agent signs in the call that carries it.
+fn verify_with<T: Serialize>(
+    expr: &Expression<T>,
+    check: impl FnOnce(&Expression<T>) -> crate::identity::resolver::CheckedLink,
+) -> Result<bool, AnyError> {
     // The envelope first: a malformed one is an error, not a verdict.
     hex::decode(&expr.proof.signature)?;
     parse_timestamp(&expr.timestamp)?;
-    Ok(crate::identity::check_signed(expr).verdict.counts())
+    Ok(check(expr).verdict.counts())
 }
 
 /// Whether `expr`'s signature holds under its author's `did:key`, over the bytes its proof
@@ -142,10 +151,26 @@ pub fn verify_by<T: Serialize>(expr: &Expression<T>, did: &str) -> Result<bool, 
 ///
 /// `context` names the caller in the log line.
 pub fn verify_or_false<T: Serialize>(expr: &Expression<T>, context: &str) -> bool {
+    verify_or_false_with(expr, context, crate::identity::check_signed)
+}
+
+/// [`verify_or_false`] for an expression this executor's own agent signs in the call that
+/// carries it ([`crate::identity::check_signed_own`]).
+pub fn verify_own_or_false<T: Serialize>(expr: &Expression<T>, context: &str) -> bool {
+    verify_or_false_with(expr, context, |expr| {
+        crate::identity::check_signed_own(expr, None, None)
+    })
+}
+
+fn verify_or_false_with<T: Serialize>(
+    expr: &Expression<T>,
+    context: &str,
+    check: impl FnOnce(&Expression<T>) -> crate::identity::resolver::CheckedLink,
+) -> bool {
     if expr.proof.signature.is_empty() {
         return false;
     }
-    match verify(expr) {
+    match verify_with(expr, check) {
         Ok(valid) => valid,
         Err(e) => {
             log::warn!(

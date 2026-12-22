@@ -3493,7 +3493,7 @@ async fn run_scan(
             &executor,
             &unlocking,
             &did,
-            // A page's string says so, and its key goes into the log marked as a browser's.
+            // A page's string says so, and its key goes into the log marked as a sign-in key.
             device.kind.offer_kind(),
             &device,
             &store_url,
@@ -3526,7 +3526,7 @@ async fn run_scan(
         rx,
         reply,
         false,
-        device.kind == ShownBy::Browser,
+        device.kind == ShownBy::SignIn,
     )
     .await
 }
@@ -12533,12 +12533,12 @@ mod tests {
         let link = |code: &str| format!("https://id.coasys.example/link#{code}");
         assert!(check_code(&link(&code), "https://store.example", 999).is_err());
         // A browser says so inside the string: it is one as a link and as the bare string.
-        device.kind = ShownBy::Browser;
+        device.kind = ShownBy::SignIn;
         let code = device.encode();
         let link = link(&code);
         for shown in [&code, &link] {
             let checked = check_code(shown, "https://store.example", 999).unwrap();
-            assert_eq!(checked.kind.offer_kind(), OfferKind::Browser);
+            assert_eq!(checked.kind.offer_kind(), OfferKind::SignIn);
         }
         assert!(check_code(&format!("{link}x"), "https://store.example", 999).is_err());
         assert!(check_code(&format!("ftp://x/#{code}"), "https://store.example", 999).is_err());

@@ -1612,16 +1612,16 @@ async fn a_device_posts_a_request_that_the_master_reads_and_deletes() {
     );
 }
 
-/// A linked browser's key acts for nobody at the store: it asks for no master key and no revoke,
+/// A linked browser's sign-in key acts for nobody at the store: it asks for no master key and no revoke,
 /// writes no private record, and has no inbox a master key could go to. It reads the record and
 /// the box.
 #[tokio::test]
-async fn a_browsers_key_reads_and_never_acts_for_the_person() {
+async fn a_sign_in_key_reads_and_never_acts_for_the_person() {
     let t = TestStore::with_identity_burst(100);
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
     let page = Device::new("alice browser");
-    let id = t.link(&mut alice, &page, OfferKind::Browser).await;
+    let id = t.link(&mut alice, &page, OfferKind::SignIn).await;
     let browser = (id.as_str(), &page.key);
     let d1 = ("d1", &alice.device_key(1));
 

@@ -1616,10 +1616,10 @@ mod tests {
         joins_and_speaks_for_no_one(63, ad4m_identity_core::KeyLife::Bot).await;
     }
 
-    /// An agent whose own key a holder added as a browser's signs no store request either.
+    /// An agent whose own key a holder added as a sign-in key signs no store request either.
     #[tokio::test]
-    async fn an_agent_with_a_browsers_key_speaks_for_no_one() {
-        joins_and_speaks_for_no_one(65, ad4m_identity_core::KeyLife::Browser).await;
+    async fn an_agent_with_a_sign_in_key_speaks_for_no_one() {
+        joins_and_speaks_for_no_one(65, ad4m_identity_core::KeyLife::SignIn).await;
     }
 
     async fn joins_and_speaks_for_no_one(seed: u8, life: ad4m_identity_core::KeyLife) {

@@ -472,7 +472,7 @@ pub struct DeviceView {
     pub key_id: String,
     pub fingerprint: String,
     pub name: String,
-    /// `browser` for a key the log marks as a browser's; else the record's kind (`phone-app`,
+    /// `browser` for a key the log marks as a sign-in key (listed as the browser it is); else the record's kind (`phone-app`,
     /// `desktop-app`, …), `None` when the record does not list it.
     pub kind: Option<String>,
     pub added_seq: u64,
@@ -846,7 +846,7 @@ impl PhoneIdentity {
                     fingerprint: fingerprint(&key.sign),
                     name: device_name(&devices, &key.id),
                     // The log's mark goes before the record's word, which any device writes.
-                    kind: if key.browser {
+                    kind: if key.sign_in {
                         Some(kind_name(DeviceKind::Browser))
                     } else {
                         entry.map(|e| kind_name(e.kind))
@@ -910,7 +910,7 @@ impl PhoneIdentity {
     }
 
     /// Adds the device whose `coasys:device:1:` code (or a browser's link to it) this phone scanned. The code
-    /// says whether a browser shows it; its key then carries the browser mark. Puts its ticket in the device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
+    /// says whether a browser shows it; its key then carries the sign-in mark. Puts its ticket in the device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
     /// link's own.
     pub fn scan_device(&self, code: String) -> Result<Arc<HolderLink>, PhoneKeyError> {
         let (_, did) = self.parts.member(&self.vault)?;

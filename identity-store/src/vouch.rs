@@ -210,7 +210,7 @@ impl Store {
         }
     }
 
-    /// `POST /v1/notes/{scid} {token}`: a signed request by a device key without the bot or the browser mark valid at the head
+    /// `POST /v1/notes/{scid} {token}`: a signed request by a device key without the bot or the sign-in mark valid at the head
     /// or the current master key, then the redeem, then the note stored. `409 already-vouched`
     /// when the log has a note (checked before the redeem, so no token is spent on it, and again
     /// when it is stored).
@@ -252,7 +252,7 @@ impl Store {
     }
 
     /// True when the key `key_id` is valid at the stored head of `scid` and the identity is not
-    /// frozen, which [`Store::verify_request`] checked too, and the key is no bot's and no browser's.
+    /// frozen, which [`Store::verify_request`] checked too, and the key is no bot's and no sign-in key.
     fn speaks_for(&self, conn: &Connection, scid: &str, key_id: &str) -> Result<bool, ApiError> {
         let Some(chain) = self.held_chain(conn, scid)? else {
             return Ok(false);

@@ -3902,7 +3902,7 @@ async fn an_app_refuses_a_browser_that_asks_to_keep_the_master_key() {
         &a,
         &vault,
         &did,
-        OfferKind::Browser,
+        OfferKind::SignIn,
         None,
         STORE_URL,
         &SystemClock,
@@ -4638,10 +4638,10 @@ async fn a_retry_marks_offered_only_the_devices_that_do_not_hold_the_master_key(
     );
 }
 
-/// A browser's key asks for nothing: the store refuses its posts, and the holder's app refuses a
+/// A sign-in key asks for nothing: the store refuses its posts, and the holder's app refuses a
 /// request it signed even when a store serves one.
 #[tokio::test]
-async fn a_browsers_request_is_neither_posted_nor_answered() {
+async fn a_sign_in_keys_request_is_neither_posted_nor_answered() {
     let store = TestStore::new();
     let a = custody(&store, 1);
     let page = custody(&store, 2);
@@ -4651,7 +4651,7 @@ async fn a_browsers_request_is_neither_posted_nor_answered() {
         &a,
         &vault,
         &did,
-        OfferKind::Browser,
+        OfferKind::SignIn,
         None,
         STORE_URL,
         &SystemClock,
@@ -28307,7 +28307,7 @@ async fn a_browser_links_through_the_device_module_alone() {
     )
     .unwrap();
     let string = DeviceString::parse(&text).unwrap();
-    // The string says it is a browser's, so no offer for an unmarked key opens for it.
+    // The string says it is a sign-in string, so no offer for an unmarked key opens for it.
     for kind in [OfferKind::Device, OfferKind::Node, OfferKind::Bot] {
         let refused = LinkFlow::scan(
             &a,
@@ -28406,12 +28406,12 @@ async fn a_browser_links_through_the_device_module_alone() {
         .await
         .unwrap();
 
-    // The replayed log lists the browser's key; the record opens with the receipt checked.
+    // The replayed log lists the sign-in key; the record opens with the receipt checked.
     let page = a.fake().log(&scid).await.unwrap();
     let chain = fold_page(&page);
     let key_id = chain.state().device_key_id_of(&sign).cloned().unwrap();
     assert_eq!(key_id, linked.key_id);
-    assert!(chain.state().is_browser(&key_id));
+    assert!(chain.state().is_sign_in(&key_id));
     let store_key = page["head"]["store"].as_str().unwrap().to_string();
     let record_path = format!("/v1/private/{scid}");
     let req = json!({

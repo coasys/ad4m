@@ -67,7 +67,7 @@ pub enum Answered {
 }
 
 /// Checks that `request` of `did`'s box was posted by the device key it names: a device key
-/// of the log without the bot or the browser mark, valid at the head and at the position its signed request
+/// of the log without the bot or the sign-in mark, valid at the head and at the position its signed request
 /// names, which signed a `POST /v1/requests/{scid}` over this body and expiry.
 pub fn check_poster(
     request: &DeviceRequest,

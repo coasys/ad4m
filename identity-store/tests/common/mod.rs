@@ -295,7 +295,7 @@ impl TestStore {
         let reply = self.open_offer(&offer).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         // A browser's claim never asks for the master key: the store refuses its `add`.
-        let can_keep = kind != OfferKind::Browser;
+        let can_keep = kind != OfferKind::SignIn;
         let claim = device.claim(&person.scid(), &offer.offer.offer_id, s, can_keep);
         let reply = self.claim(&person.scid(), &claim).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);

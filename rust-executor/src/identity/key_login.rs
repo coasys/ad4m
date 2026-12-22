@@ -649,13 +649,13 @@ pub fn signature_holds(proof: &SignedKeyStatement) -> bool {
     ad4m_identity_core::verify_signed(SESSION_DOMAIN, &proof.statement, &proof.statement.key, &sig)
 }
 
-/// Whether `key` may sign a statement for `client`: a device key either way, a browser's key and
-/// a master key only for a web page. A browser's key sits in a page's storage and is marked in the
-/// log by the master key. The person's master key lives in the apps that hold it (the desktop, the
+/// Whether `key` may sign a statement for `client`: a device key either way, a sign-in key and
+/// a master key only for a web page. That is the host's rule, not part of what the sign-in key is
+/// called. A sign-in key sits in a page's storage and is marked in the log by the master key. The person's master key lives in the apps that hold it (the desktop, the
 /// phone, the sign-in site); it signs a web login, never a native one, and never holds the
 /// operator role.
 fn may_sign_for(key: &SessionKey, client: &SessionClient) -> bool {
-    !(key.master || key.browser) || matches!(client, SessionClient::Web { .. })
+    !(key.master || key.sign_in) || matches!(client, SessionClient::Web { .. })
 }
 
 /// The verdict of the statement's key in the statement's log, at most [`LOGIN_MAX_AGE`] old, or
@@ -708,7 +708,7 @@ async fn role_for(
     operator_allowed: bool,
 ) -> Result<Role, KeyLoginError> {
     if operator_allowed
-        && !key.browser
+        && !key.sign_in
         && !key.master
         && db(|db| db.operator_record())?.is_some_and(|record| record.scid == did)
     {
@@ -2635,14 +2635,14 @@ mod tests {
         no_operator();
     }
 
-    // A linked browser's key, marked in the log, signs the person in on a page and nothing else:
+    // A linked browser's sign-in key, marked in the log, signs the person in on a page and nothing else:
     // no native login, so never the operator role, and nothing that counts as the person's word.
     #[tokio::test]
-    async fn a_browsers_key_signs_a_web_login_only_and_never_speaks_for_the_person() {
+    async fn a_sign_in_key_signs_a_web_login_only_and_never_speaks_for_the_person() {
         let (mut world, _bound) = main_agent_world(166).await;
         let browser = signing_key(169);
         let enc = crate::identity::device::enc_key_of(&browser.key()).unwrap();
-        add_key(&mut world.log, browser.key(), enc, KeyLife::Browser);
+        add_key(&mut world.log, browser.key(), enc, KeyLife::SignIn);
         accept_signed(&world.service.cache, &world.log.events).await;
         let world = world.with_store();
         world.operate();
@@ -2715,14 +2715,14 @@ mod tests {
 
     // A restore on the coasys.id site puts the `rotate` and the `revoke` of the lost phone in one
     // append, so this executor reads both at once: the sessions of the old master key and of the
-    // phone's browser key end, and a browser that stays keeps its session.
+    // phone's sign-in key end, and a browser that stays keeps its session.
     #[tokio::test]
     async fn a_restore_ends_the_lost_phones_sessions_and_no_other() {
         let (mut world, _bound) = main_agent_world(170).await;
         let (lost, stays) = (signing_key(175), signing_key(176));
         for key in [&lost, &stays] {
             let enc = crate::identity::device::enc_key_of(&key.key()).unwrap();
-            add_key(&mut world.log, key.key(), enc, KeyLife::Browser);
+            add_key(&mut world.log, key.key(), enc, KeyLife::SignIn);
         }
         accept_signed(&world.service.cache, &world.log.events).await;
         let mut world = world.with_store();

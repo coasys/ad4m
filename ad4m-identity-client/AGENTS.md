@@ -314,7 +314,7 @@ master key for the person.
   one; the `pow` step comes with the brake.
 - **A master key leaves the vault only sealed.** `MasterSigner::seal_self` builds, signs and
   seals the `master` body inside the signer; the payload's copy of the secret is wiped there.
-  It goes only to a device key valid at the head, without the bot or the browser mark, that the log lets
+  It goes only to a device key valid at the head, without the bot or the sign-in mark, that the log lets
   keep it (`ad4m_identity_core::link::may_keep_master`: a standing key of the incept, or an
   `add` whose claim co-signature said `canKeepMaster`), checked by `master::keeper` on every
   push (link, `send_master`, a `send-master` request, the retry list); at a link, only on a

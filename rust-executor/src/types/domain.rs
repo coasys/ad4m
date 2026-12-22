@@ -3,7 +3,7 @@ use super::core::{
     ModelType,
 };
 use crate::agent::capabilities::{AuthInfo, Capability};
-use crate::agent::signatures::verify_or_false;
+use crate::agent::signatures::{verify_or_false, verify_own_or_false};
 use crate::secret::Secret;
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
@@ -656,7 +656,26 @@ impl PerspectiveExpression {
     }
 
     pub fn verify_signatures(&mut self) {
-        self.data.verify_link_signatures();
+        self.verify_with(false);
+    }
+
+    /// [`PerspectiveExpression::verify_signatures`] for a signal this executor's own agent signed
+    /// in the call that routes it to the agents here (`neighbourhood.sendSignal`, the loopback and
+    /// local delivery of `neighbourhood.sendBroadcast`): it needs no head the store confirmed
+    /// within the window ([`crate::identity::check_signed_own`]), as a link signed by a write
+    /// does not. Never for a signal that arrived from a peer.
+    pub fn verify_own_signatures(&mut self) {
+        self.verify_with(true);
+    }
+
+    fn verify_with(&mut self, own: bool) {
+        for link in &mut self.data.links {
+            if own {
+                link.verify_signature_own();
+            } else {
+                link.verify_signature();
+            }
+        }
 
         let perspective_expression = Expression::<Perspective> {
             author: self.author.clone(),
@@ -665,10 +684,12 @@ impl PerspectiveExpression {
             timestamp: self.timestamp.clone(),
         };
 
-        let valid = verify_or_false(
-            &perspective_expression,
-            "PerspectiveExpression::verify_signatures",
-        );
+        let context = "PerspectiveExpression::verify_signatures";
+        let valid = if own {
+            verify_own_or_false(&perspective_expression, context)
+        } else {
+            verify_or_false(&perspective_expression, context)
+        };
 
         self.proof.valid = Some(valid);
         self.proof.invalid = Some(!valid);
