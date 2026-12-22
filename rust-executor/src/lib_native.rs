@@ -346,11 +346,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // An upgraded executor replaces an older built-in seed of the same universe in the folder.
     // The logger does not exist yet: what the refresh has to say is logged once it does.
     let seed_refresh = match config.bootstrap_seed {
-        Some(_) => None,
-        None => match init::refresh_stale_seed(&config.data_folder()) {
-            Ok(outcome) => outcome.message().map(str::to_owned),
-            Err(e) => Some(format!("Could not refresh the data folder's seed: {e}")),
-        },
+        Some(_) => Ok(init::SeedRefresh::Unchanged),
+        None => init::refresh_stale_seed(&config.data_folder()).map_err(|e| e.to_string()),
     };
     let seed_path = config
         .bootstrap_seed
@@ -453,8 +450,11 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
         }
         None => crate::logging::init_cli_logging(config.log_config.as_ref()),
     }
-    if let Some(message) = seed_refresh {
-        warn!("{message}");
+    match seed_refresh {
+        Ok(init::SeedRefresh::Unchanged) => {}
+        Ok(init::SeedRefresh::Replaced(message)) => info!("{message}"),
+        Ok(init::SeedRefresh::Kept(message)) => warn!("{message}"),
+        Err(e) => warn!("Could not refresh the data folder's seed: {e}"),
     }
 
     // `exit_with_parent`: end with the process that started us, however it ended. A launcher

@@ -69,15 +69,44 @@ pub fn init(
         fs::write(last_seen_file, AD4M_VERSION.to_string())?;
     }
 
-    //Write the mainnet seed to the data directory: the seed first, then the record of where
-    //it came from, bound to that seed's hash. A stop between them leaves a record that names
-    //an older seed — it proves nothing for the newer one, which is kept.
+    //Write the mainnet seed to the data directory, then the record of where it came from, bound
+    //to that seed's hash. The old record goes first: a stop in between leaves no record, and a
+    //seed without one is kept. Without that, the same content given by an operator would keep
+    //the built-in record of the seed before it.
     let seed_hash = crate::runtime_service::seed_hash(&seed_file_data)
         .map_err(|e| format!("The bootstrap seed cannot be hashed: {e}"))?;
+    let _writing = lock_seed_writes(&app_data_path)?;
+    remove_seed_origin(&app_data_path)?;
     write_seed_config(&app_data_path, &seed_file_data)?;
     write_seed_origin(&app_data_path, seed_origin, &seed_hash)?;
 
     Ok(())
+}
+
+/// Held while the seed and its record are written, by `init` and by [`refresh_stale_seed`]: `init`
+/// does not take the [`DataFolderLock`], so without this a `run` that decided to refresh could
+/// overwrite the seed an `init` wrote after that decision. Waits for the other writer; the lock
+/// goes when the file is dropped, or with its process.
+fn lock_seed_writes(app_data_path: &Path) -> Result<fs::File, Box<dyn Error>> {
+    let path = app_data_path.join(SEED_WRITE_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("Cannot lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+const SEED_WRITE_LOCK_FILE: &str = "mainnet_seed.lock";
+
+fn remove_seed_origin(app_data_path: &Path) -> Result<(), Box<dyn Error>> {
+    match fs::remove_file(app_data_path.join(SEED_ORIGIN_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Where the data folder's seed came from, recorded by `init` in `SEED_ORIGIN_FILE`,
@@ -142,16 +171,6 @@ pub enum SeedRefresh {
     Replaced(String),
 }
 
-impl SeedRefresh {
-    /// The text to log, if there is anything to tell.
-    pub fn message(&self) -> Option<&str> {
-        match self {
-            SeedRefresh::Unchanged => None,
-            SeedRefresh::Kept(text) | SeedRefresh::Replaced(text) => Some(text),
-        }
-    }
-}
-
 /// For `run` without a seed option: replaces the data folder's seed with the compiled-in seed of the
 /// selected universe when the folder's seed is an older built-in seed of the same universe.
 /// `init` writes the seed once, so without this an upgraded executor keeps running on the seed
@@ -196,12 +215,36 @@ pub fn refresh_stale_seed(app_data_path: &Path) -> Result<SeedRefresh, Box<dyn E
              seed and its record); a custom seed stays by giving it to `init --bootstrap-seed`."
         )));
     }
+    replace_seed_if_unchanged(app_data_path, &text, built_in_text, &built_in_hash).map(|replaced| {
+        if !replaced {
+            return SeedRefresh::Unchanged;
+        }
+        SeedRefresh::Replaced(format!(
+            "Refreshed the data folder's stale {universe} seed: {folder_hash} -> {built_in_hash} \
+             (the built-in seed of this executor)"
+        ))
+    })
+}
+
+/// Writes the built-in seed and its record, unless an `init` wrote the seed or its record since
+/// `judged` was read: then that `init`'s seed stays, and the answer is `false`.
+fn replace_seed_if_unchanged(
+    app_data_path: &Path,
+    judged: &str,
+    built_in_text: &str,
+    built_in_hash: &str,
+) -> Result<bool, Box<dyn Error>> {
+    let _writing = lock_seed_writes(app_data_path)?;
+    let judged_hash = crate::runtime_service::seed_hash(judged)
+        .map_err(|e| format!("The data folder's seed cannot be hashed: {e}"))?;
+    if fs::read_to_string(app_data_path.join(SEED_FILE))? != judged
+        || proven_seed_origin(app_data_path, &judged_hash) != Some(SeedOrigin::BuiltIn)
+    {
+        return Ok(false);
+    }
     write_seed_config(app_data_path, built_in_text)?;
-    write_seed_origin(app_data_path, SeedOrigin::BuiltIn, &built_in_hash)?;
-    Ok(SeedRefresh::Replaced(format!(
-        "Refreshed the data folder's stale {universe} seed: {folder_hash} -> {built_in_hash} \
-         (the built-in seed of this executor)"
-    )))
+    write_seed_origin(app_data_path, SeedOrigin::BuiltIn, built_in_hash)?;
+    Ok(true)
 }
 
 /// The file that alone proves a folder is an executor's data folder: `run`'s
@@ -910,6 +953,63 @@ mod tests {
         ));
     }
 
+    /// An `init` that wrote its seed after `run` judged the old one wins, whether it changed the
+    /// content or only the owner of the same content.
+    #[test]
+    fn a_seed_written_after_the_judgement_is_kept() {
+        let stale = stale_seed();
+        let mut custom: serde_json::Value = serde_json::from_str(&stale).unwrap();
+        custom["holochainRelay"] = "https://operator-relay.example".into();
+        for written in [custom.to_string(), stale.clone()] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SEED_FILE), &written).unwrap();
+            fs::write(
+                dir.path().join(SEED_ORIGIN_FILE),
+                origin_record("operator", &written),
+            )
+            .unwrap();
+            let new_hash = crate::runtime_service::seed_hash(selected_seed()).unwrap();
+            assert!(
+                !replace_seed_if_unchanged(dir.path(), &stale, selected_seed(), &new_hash).unwrap()
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                written
+            );
+        }
+    }
+
+    /// The refresh waits for an `init` that is writing, then sees what it wrote.
+    #[test]
+    fn a_refresh_waits_for_a_seed_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = stale_seed();
+        fs::write(dir.path().join(SEED_FILE), &stale).unwrap();
+        fs::write(
+            dir.path().join(SEED_ORIGIN_FILE),
+            origin_record("built-in", &stale),
+        )
+        .unwrap();
+        let writing = lock_seed_writes(dir.path()).unwrap();
+        let folder = dir.path().to_path_buf();
+        let refresh =
+            std::thread::spawn(move || refresh_stale_seed(&folder).map_err(|e| e.to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!refresh.is_finished());
+        write_seed_origin(
+            dir.path(),
+            SeedOrigin::Operator,
+            &crate::runtime_service::seed_hash(&stale).unwrap(),
+        )
+        .unwrap();
+        drop(writing);
+        assert_eq!(refresh.join().unwrap(), Ok(SeedRefresh::Unchanged));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            stale
+        );
+    }
+
     #[test]
     fn an_operator_seed_is_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -943,7 +1043,9 @@ mod tests {
             fs::write(dir.path().join(SEED_FILE), &seed).unwrap();
             let outcome = refresh_stale_seed(dir.path()).unwrap();
             assert!(matches!(outcome, SeedRefresh::Kept(_)), "{outcome:?}");
-            assert!(outcome.message().unwrap().contains("ad4m-executor init"));
+            assert!(
+                matches!(&outcome, SeedRefresh::Kept(text) if text.contains("ad4m-executor init"))
+            );
             assert_eq!(
                 fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
                 seed
