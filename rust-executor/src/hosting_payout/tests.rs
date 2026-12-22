@@ -23,6 +23,7 @@ struct FakeWallet {
     send_result: Mutex<Result<String, String>>,
     sent: Mutex<Vec<(String, String)>>,
     pending: Mutex<Vec<(String, String, String)>>,
+    pending_error: Option<String>,
 }
 
 impl FakeWallet {
@@ -32,6 +33,7 @@ impl FakeWallet {
             send_result: Mutex::new(Ok("uhCkkTx".into())),
             sent: Mutex::new(vec![]),
             pending: Mutex::new(vec![]),
+            pending_error: None,
         }
     }
     fn sent(&self) -> Vec<(String, String)> {
@@ -55,7 +57,10 @@ impl Wallet for FakeWallet {
         r
     }
     fn pending_sends(&self) -> Result<Vec<(String, String, String)>, String> {
-        Ok(self.pending.lock().unwrap().clone())
+        match &self.pending_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(self.pending.lock().unwrap().clone()),
+        }
     }
 }
 
@@ -109,23 +114,33 @@ fn hf_parses_and_formats() {
     );
 }
 
+/// The shape is a real `get_ledger` answer from the test network.
 #[test]
-fn ledger_balance_is_read_from_common_shapes() {
-    let hf = |v: Value, i: Option<&str>| spendable_from_ledger(&v, i).map(|h| h.to_string());
-    assert_eq!(hf(json!("10 HF"), None).as_deref(), Some("10"));
-    assert_eq!(hf(json!(3.5), None).as_deref(), Some("3.5"));
-    assert_eq!(hf(json!({"balance": "10 HF"}), None).as_deref(), Some("10"));
+fn ledger_balance_is_the_hf_entry_less_fees() {
+    let hf = |v: Value| spendable_from_ledger(&v, "0").map(|h| h.to_string());
+    let ledger = |balance: Value, fees: Value| {
+        json!({
+            "balance": balance, "carry_forward_units": {}, "fees_owed": fees,
+            "proposed_balance": {}
+        })
+    };
+    let read = |b, f| hf(ledger(b, f));
+    assert_eq!(read(json!({"0": "5"}), json!({})).as_deref(), Some("5"));
+    assert_eq!(read(json!({"0": 5}), json!({})).as_deref(), Some("5"));
+    assert_eq!(read(json!({"0": "-5"}), json!({})).as_deref(), Some("0"));
     assert_eq!(
-        hf(json!({"balance": {"0": "1", "3": "7.25"}}), Some("3")).as_deref(),
-        Some("7.25")
+        read(json!({"0": "5"}), json!({"0": "0.5"})).as_deref(),
+        Some("4.5")
     );
-    assert_eq!(hf(json!({"0": "4"}), None).as_deref(), Some("4"));
-    assert_eq!(
-        hf(json!({"spendable": "2", "balance": "9"}), None).as_deref(),
-        Some("2")
-    );
-    assert_eq!(hf(json!({"a": "1", "b": "2"}), None), None);
-    assert_eq!(hf(json!(null), None), None);
+    // A new wallet has no entry yet: nothing to pay out, not an error.
+    assert_eq!(read(json!({}), json!({})).as_deref(), Some("0"));
+    // Another unit's number is never read as HoloFuel.
+    assert_eq!(read(json!({"3": "70"}), json!({})).as_deref(), Some("0"));
+    // Unknown shapes are refused.
+    assert_eq!(hf(json!({"balance": "10"})), None);
+    assert_eq!(hf(json!({"0": "4"})), None);
+    assert_eq!(read(json!({"0": {"x": 1}}), json!({})), None);
+    assert_eq!(hf(json!(null)), None);
 }
 
 #[test]
@@ -504,4 +519,70 @@ fn log_is_capped_newest_first() {
     let log = load_log(&store);
     assert_eq!(log.len(), LOG_CAP);
     assert_eq!(log[0].id, (LOG_CAP + 4).to_string());
+}
+
+#[tokio::test]
+async fn unsettled_transfers_to_others_are_not_paid_out() {
+    let store = MemStore::default();
+    let now = at("2026-12-18T10:00:00Z");
+    armed(&store, now);
+    let wallet = FakeWallet::with_balance("10");
+    *wallet.pending.lock().unwrap() = vec![("uhCAkOther".into(), "4".into(), "uhCkkA".into())];
+    run_payout(&store, &wallet, PayoutTrigger::Manual, now)
+        .await
+        .unwrap();
+    assert_eq!(wallet.sent(), vec![(ADDR.to_string(), "5.5".to_string())]);
+}
+
+#[tokio::test]
+async fn a_config_change_waits_for_the_running_payout() {
+    let store = MemStore::default();
+    let now = at("2026-12-18T10:00:00Z");
+    armed(&store, now);
+    let other = || SetPayoutConfigParams {
+        address: Some("uhCAkOther".into()),
+        ..Default::default()
+    };
+    let running = PAYOUT_LOCK.lock().await;
+    assert!(change_config(&store, other(), any_addr, now).is_err());
+    assert_eq!(load_config(&store).address.as_deref(), Some(ADDR));
+    drop(running);
+    // The other tests share the lock, so wait for it instead of assuming it is free.
+    while change_config(&store, other(), any_addr, now).is_err() {
+        tokio::task::yield_now().await;
+    }
+    let config = load_config(&store);
+    assert_eq!(config.address.as_deref(), Some("uhCAkOther"));
+    assert!(!config.address_confirmed);
+}
+
+#[tokio::test]
+async fn a_marker_stays_until_the_transfers_can_be_read() {
+    let store = MemStore::default();
+    let now = at("2026-12-18T10:00:00Z");
+    armed(&store, now);
+    let state = PayoutState {
+        in_flight: Some(PayoutInFlight {
+            id: "a".into(),
+            started_at: now.timestamp(),
+            amount: "9.5".into(),
+            address: ADDR.into(),
+            trigger: PayoutTrigger::Scheduled,
+        }),
+        ..load_state(&store)
+    };
+    save(&store, STATE_KEY, &state).unwrap();
+    let mut wallet = FakeWallet::with_balance("10");
+    wallet.pending_error = Some("database is locked".into());
+    assert!(tick(&store, &wallet, now).await.is_err());
+    assert_eq!(load_state(&store).in_flight, state.in_flight);
+
+    wallet.pending_error = None;
+    *wallet.pending.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkA".into())];
+    assert_eq!(tick(&store, &wallet, now).await.unwrap(), None);
+    assert_eq!(load_state(&store).in_flight, None);
+    let last = load_log(&store).remove(0);
+    assert_eq!(last.outcome, PayoutOutcome::Sent);
+    assert_eq!(last.tx.as_deref(), Some("uhCkkA"));
+    assert!(wallet.sent().is_empty());
 }

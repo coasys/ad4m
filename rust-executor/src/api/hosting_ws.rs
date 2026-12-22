@@ -324,7 +324,7 @@ async fn set_payout_config(params: Value, ctx: Arc<RequestContext>) -> Result<Va
     super::runtime_ws::require_admin_credential(&ctx)?;
     let body: payout::SetPayoutConfigParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
-    let config = payout::set_config(
+    let config = payout::change_config(
         &DbStore,
         body,
         |a| check_wallet_address(a).is_ok(),

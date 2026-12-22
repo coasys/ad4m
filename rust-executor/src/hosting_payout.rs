@@ -6,13 +6,17 @@
 //!
 //! Safety rules:
 //! - One payout runs at a time ([`PAYOUT_LOCK`]); `hosting.payoutNow` and the timer share it.
+//!   A config change is refused while one runs, so it cannot be overwritten by its result.
 //! - A changed address pauses automatic payouts until one manual payout to it succeeds.
 //! - A scheduled payout above `maxAmount` stops and waits for a manual payout.
 //! - Three failed scheduled attempts in a row pause automatic payouts (`failed`).
 //! - Before the transfer, an in-flight marker is written. After a restart, the marker is
 //!   resolved against the `pending_sends` table: a recorded proposal counts as sent, else the
 //!   attempt is logged as `interrupted`. A payout never starts while an earlier transfer to
-//!   the address still waits for settlement, so a restart cannot send twice.
+//!   the address still waits for settlement. A transfer that was dispatched but not recorded
+//!   never settles, because the executor accepts commitments on recorded proposals only. So
+//!   neither a restart nor a retry can pay twice.
+//! - HoloFuel promised to another address in an unsettled transfer is not paid out.
 
 use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -95,40 +99,20 @@ impl std::fmt::Display for Hf {
     }
 }
 
-/// The spendable HoloFuel in a Unyt `get_ledger` answer. The zome's JSON is open, so this
-/// reads, in order: a number or numeric string; the first of `spendable`, `available`,
-/// `spendable_balance`, `available_balance`, `balance`, `balances`, `amount`; else a unit
-/// map, by the HF unit index or its only entry. `None` when nothing reads as an amount.
-pub fn spendable_from_ledger(ledger: &Value, hf_index: Option<&str>) -> Option<Hf> {
-    match ledger {
-        Value::Number(n) => Hf::parse(&n.to_string()),
-        Value::String(s) => Hf::parse(s),
-        Value::Object(map) => {
-            for key in [
-                "spendable",
-                "available",
-                "spendable_balance",
-                "available_balance",
-                "balance",
-                "balances",
-                "amount",
-            ] {
-                if let Some(inner) = map.get(key) {
-                    if let Some(hf) = spendable_from_ledger(inner, hf_index) {
-                        return Some(hf);
-                    }
-                }
-            }
-            if let Some(inner) = hf_index.and_then(|i| map.get(i)) {
-                return spendable_from_ledger(inner, hf_index);
-            }
-            if map.len() == 1 {
-                return spendable_from_ledger(map.values().next()?, hf_index);
-            }
-            None
-        }
-        _ => None,
-    }
+/// The spendable HoloFuel in a Unyt `get_ledger` answer: the HF entry of its `balance` unit
+/// map, less the HF entry of `fees_owed`. A map without an HF entry holds no HoloFuel, so it
+/// reads as zero (a new wallet answers `{"balance": {}}`). `None` when the answer has another
+/// shape: a guess could pay out another unit's number.
+pub fn spendable_from_ledger(ledger: &Value, hf_index: &str) -> Option<Hf> {
+    let entry = |units: &Value| match units.as_object()?.get(hf_index) {
+        None => Some(Hf::ZERO),
+        Some(Value::String(amount)) => Hf::parse(amount),
+        Some(Value::Number(amount)) => Hf::parse(&amount.to_string()),
+        Some(_) => None,
+    };
+    let balance = entry(ledger.get("balance")?)?;
+    let fees = ledger.get("fees_owed").map_or(Some(Hf::ZERO), entry)?;
+    Some(balance.saturating_sub(fees))
 }
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -455,8 +439,10 @@ impl Wallet for UnytWallet {
         let ledger = crate::unyt_service::get_ledger()
             .await
             .map_err(|e| format!("reading the wallet failed: {e}"))?;
-        let index = crate::unyt_service::live_hf_unit_index().await.ok();
-        spendable_from_ledger(&ledger, index.as_deref())
+        let index = crate::unyt_service::live_hf_unit_index()
+            .await
+            .map_err(|e| format!("reading the HoloFuel unit failed: {e}"))?;
+        spendable_from_ledger(&ledger, &index)
             .ok_or_else(|| format!("the wallet answer has no readable balance: {ledger}"))
     }
     async fn send(&self, address: &str, amount: &str, note: &str) -> Result<String, String> {
@@ -506,7 +492,20 @@ fn append_log(store: &dyn Store, entry: &PayoutLogEntry) -> Result<(), String> {
 
 // ── Operations ──────────────────────────────────────────────────────────────
 
-/// Writes a new config. Any change clears a pause; turning payouts on starts from the
+/// [`set_config`], refused while a payout runs.
+pub fn change_config(
+    store: &dyn Store,
+    params: SetPayoutConfigParams,
+    valid_address: impl Fn(&str) -> bool,
+    now: DateTime<Utc>,
+) -> Result<PayoutConfig, String> {
+    let _guard = PAYOUT_LOCK
+        .try_lock()
+        .map_err(|_| "A payout is running. Try again when it is done.".to_string())?;
+    set_config(store, params, valid_address, now)
+}
+
+/// Writes a new config. The caller holds [`PAYOUT_LOCK`]. Any change clears a pause; turning payouts on starts from the
 /// current slot, so a stale slot never runs as a catch-up.
 pub fn set_config(
     store: &dyn Store,
@@ -565,7 +564,8 @@ pub fn status(store: &dyn Store, now: DateTime<Utc>) -> PayoutStatus {
 
 /// Resolves an in-flight marker left by a stopped executor: a recorded proposal to the
 /// address with that amount counts as sent; else the attempt is `interrupted` and counts as
-/// a failure.
+/// a failure. The caller holds [`PAYOUT_LOCK`]. When the transfers cannot be read, the marker
+/// stays for the next step.
 pub fn recover(
     store: &dyn Store,
     wallet: &dyn Wallet,
@@ -576,8 +576,7 @@ pub fn recover(
         return Ok(None);
     };
     let found = wallet
-        .pending_sends()
-        .unwrap_or_default()
+        .pending_sends()?
         .into_iter()
         .find(|(to, amount, _)| *to == flight.address && *amount == flight.amount);
     let entry = PayoutLogEntry {
@@ -635,8 +634,7 @@ fn record(state: &mut PayoutState, entry: &PayoutLogEntry, now: DateTime<Utc>) {
     }
 }
 
-/// Runs one payout. Holds [`PAYOUT_LOCK`]. A manual payout ignores `minAmount` and
-/// `maxAmount` (the owner asked for it) and confirms a new address when it succeeds.
+/// Runs one payout under [`PAYOUT_LOCK`].
 pub async fn run_payout(
     store: &dyn Store,
     wallet: &dyn Wallet,
@@ -644,6 +642,17 @@ pub async fn run_payout(
     now: DateTime<Utc>,
 ) -> Result<PayoutLogEntry, String> {
     let _guard = PAYOUT_LOCK.lock().await;
+    run_payout_locked(store, wallet, trigger, now).await
+}
+
+/// Runs one payout. The caller holds [`PAYOUT_LOCK`]. A manual payout ignores `minAmount` and
+/// `maxAmount` (the owner asked for it) and confirms a new address when it succeeds.
+async fn run_payout_locked(
+    store: &dyn Store,
+    wallet: &dyn Wallet,
+    trigger: PayoutTrigger,
+    now: DateTime<Utc>,
+) -> Result<PayoutLogEntry, String> {
     let mut config = load_config(store);
     let mut state = load_state(store);
     let id = uuid::Uuid::new_v4().to_string();
@@ -735,7 +744,18 @@ async fn attempt(
             reason: "an earlier payout to this address still waits for settlement".into(),
         });
     }
-    let spendable = wallet.spendable().await.map_err(|e| (None, e))?;
+    // The balance still holds what unsettled transfers to other addresses will take.
+    let mut promised = Hf::ZERO;
+    for (_, amount, hash) in &pending {
+        let amount = Hf::parse(amount)
+            .ok_or_else(|| (None, format!("transfer {hash} has no readable amount")))?;
+        promised = Hf(promised.0 + amount.0);
+    }
+    let spendable = wallet
+        .spendable()
+        .await
+        .map_err(|e| (None, e))?
+        .saturating_sub(promised);
     let keep = Hf::parse(&config.keep_balance).unwrap_or(Hf::ZERO);
     let amount = spendable.saturating_sub(keep);
     let amount_str = amount.to_string();
@@ -771,12 +791,18 @@ async fn attempt(
     }
 }
 
-/// One scheduler step: runs a payout when a slot or a retry is due.
+/// One scheduler step under [`PAYOUT_LOCK`]: resolves a marker a stopped payout left, then
+/// runs a payout when a slot or a retry is due.
 pub async fn tick(
     store: &dyn Store,
     wallet: &dyn Wallet,
     now: DateTime<Utc>,
 ) -> Result<Option<PayoutLogEntry>, String> {
+    let _guard = PAYOUT_LOCK.lock().await;
+    // No payout runs while the lock is held here, so a marker is always a leftover.
+    if let Some(entry) = recover(store, wallet, now)? {
+        log::warn!("Recovered an interrupted host payout: {entry:?}");
+    }
     let config = load_config(store);
     let mut state = load_state(store);
     let armed = config.enabled
@@ -802,7 +828,7 @@ pub async fn tick(
         state.retry_at = None;
         save(store, STATE_KEY, &state)?;
     }
-    run_payout(store, wallet, PayoutTrigger::Scheduled, now)
+    run_payout_locked(store, wallet, PayoutTrigger::Scheduled, now)
         .await
         .map(Some)
 }
@@ -810,11 +836,6 @@ pub async fn tick(
 /// Starts the scheduler task. Call once, after the Unyt service started.
 pub fn spawn_scheduler() {
     tokio::spawn(async {
-        match recover(&DbStore, &UnytWallet, Utc::now()) {
-            Ok(Some(entry)) => log::warn!("Recovered an interrupted host payout: {:?}", entry),
-            Ok(None) => {}
-            Err(e) => log::error!("Host payout recovery failed: {e}"),
-        }
         loop {
             match tick(&DbStore, &UnytWallet, Utc::now()).await {
                 Ok(Some(entry)) => log::info!("Host payout: {:?}", entry),
