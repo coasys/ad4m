@@ -35,6 +35,10 @@ pub struct RequestContext {
     /// address behind a reverse proxy). `None` outside the WS RPC socket, or on a server that
     /// keeps no connect info.
     pub peer: Option<std::net::IpAddr>,
+    /// The client's address as the trusted-proxy rule resolves it (`AD4M_TRUSTED_PROXIES`): the
+    /// socket peer, or the address a trusted proxy forwards. Rate limits key on it. `None` as
+    /// for `peer`.
+    pub client_ip: Option<String>,
     /// The connection's running-query slots: a query-running call acquires
     /// one before evaluating and holds it until the evaluation has actually
     /// ended. `None` outside the WS RPC dispatcher — those calls are not
@@ -60,6 +64,7 @@ impl RequestContext {
             session: std::sync::Arc::new(session),
             connection_id: None,
             peer: None,
+            client_ip: None,
             query_slots: None,
         })
     }
@@ -98,6 +103,7 @@ impl RequestContext {
             session: std::sync::Arc::new(session),
             connection_id: None,
             peer: None,
+            client_ip: None,
             query_slots: None,
         }
     }

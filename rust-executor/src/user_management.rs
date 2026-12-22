@@ -24,7 +24,7 @@ pub fn executor_is_unlocked() -> bool {
 /// call to `AgentService::user_exists` before that point returns `false`, which would
 /// otherwise surface as "User key not found" — indistinguishable from a deleted account.
 /// Calling this guard first gives callers a clear, actionable message.
-fn check_executor_unlocked() -> Result<(), String> {
+pub(crate) fn check_executor_unlocked() -> Result<(), String> {
     if !executor_is_unlocked() {
         return Err(
             "Executor is locked: its admin has not unlocked the agent yet (keys are held in \
@@ -101,6 +101,29 @@ pub async fn send_verification_email(
 /// Create a new user: create its managed agent's key, save the wallet, add the user to the DB.
 /// Returns the agent's DID.
 pub fn create_user(email: &str, password: &str) -> Result<String, String> {
+    let (_, prepared) = prepare_local_user(email, password)?;
+    let (did, shared) = create_local_user(prepared, &mut |_| Ok(None))?;
+    publish_user(email, &did, shared);
+    Ok(did)
+}
+
+/// The password hash of a user made by [`create_local_user`], for [`publish_user`].
+pub struct NewUserRecord {
+    password_hash: String,
+}
+
+/// What [`prepare_local_user`] made for [`create_local_user`]: the agent's key, named by its DID,
+/// and the password hash.
+pub struct PreparedUser {
+    email: String,
+    did: String,
+    password_hash: String,
+}
+
+/// The slow part of a sign-up, which needs no slot: the checks that the email is free, the
+/// agent's key, the saved wallet and the password hash. Answers the agent's DID and what
+/// [`create_local_user`] writes.
+pub fn prepare_local_user(email: &str, password: &str) -> Result<(String, PreparedUser), String> {
     check_executor_unlocked()?;
 
     // Check if user already exists (local DB or shared DB) before creating a key: a key made
@@ -124,6 +147,15 @@ pub fn create_user(email: &str, password: &str) -> Result<String, String> {
     // The agent's key, named by its DID
     let did = AgentService::create_managed_agent_key(Some(email))
         .map_err(|e| format!("Failed to create user key: {}", e))?;
+    // A wallet that names keys by email hands out the key of that name if it exists: one that
+    // an account here holds (adopted from the shared database meanwhile) is not a new one.
+    if crate::db_backend::db_backend()
+        .get_user_by_did(&did)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("User already exists".to_string());
+    }
 
     // Save wallet
     AgentService::with_global_instance(|s| {
@@ -136,32 +168,75 @@ pub fn create_user(email: &str, password: &str) -> Result<String, String> {
     let password_hash =
         Ad4mDb::hash_password(password).map_err(|e| format!("Failed to hash password: {}", e))?;
 
-    // Add user to local DB
-    crate::db_backend::db_backend()
-        .add_user_prehashed(&did, Some(email), Some(&password_hash))
-        .map_err(|e| format!("Failed to add user: {}", e))?;
+    Ok((
+        did.clone(),
+        PreparedUser {
+            email: email.to_string(),
+            did,
+            password_hash,
+        },
+    ))
+}
 
-    // Also store in shared DB for cross-executor access
+/// [`create_user`] after [`prepare_local_user`], without its records in the shared database: the
+/// local user row. `record` runs with the agent's DID before the user row, the login, is
+/// written: a `record` that fails leaves no account anyone can
+/// sign in to. A tenant record it answers is written in the same transaction as the login, so a
+/// stop between the two leaves neither. The caller publishes the shared records (`publish_user`)
+/// once whatever else must be written with the user is.
+pub fn create_local_user(
+    prepared: PreparedUser,
+    record: &mut dyn FnMut(&str) -> Result<Option<crate::db::TenantRow>, String>,
+) -> Result<(String, NewUserRecord), String> {
+    let PreparedUser {
+        email,
+        did,
+        password_hash,
+    } = prepared;
+    let tenant = record(&did)?;
+
+    // Add user to local DB: the login, written last
+    let db = crate::db_backend::db_backend();
+    match tenant {
+        Some(tenant) => db
+            .add_user_with_tenant(&tenant, &did, &email, &password_hash)
+            .map_err(|e| e.to_string())
+            .and_then(|written| match written {
+                crate::db::TenantInsert::Inserted => Ok(()),
+                crate::db::TenantInsert::LiveExists => {
+                    Err("The account already has a tenant record".to_string())
+                }
+            }),
+        None => db
+            .add_user_prehashed(&did, Some(&email), Some(&password_hash))
+            .map_err(|e| e.to_string()),
+    }
+    .map_err(|e| format!("Failed to add user: {}", e))?;
+
+    Ok((did, NewUserRecord { password_hash }))
+}
+
+/// Stores the user in the shared database for cross-executor access.
+pub fn publish_user(email: &str, did: &str, record: NewUserRecord) {
+    let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
         let backend = crate::db_backend::db_backend();
         let user_data = serde_json::json!({
             "email": email,
-            "did": &did,
-            "password_hash": &password_hash,
+            "did": did,
+            "password_hash": &record.password_hash,
         });
-        if let Err(e) = backend.upsert(SHARED_NAMESPACE, SHARED_USERS, &did, user_data) {
+        if let Err(e) = backend.upsert(SHARED_NAMESPACE, SHARED_USERS, did, user_data) {
             log::warn!("Failed to sync user to shared DB: {}", e);
         } else if let Err(e) = backend.upsert(
             SHARED_NAMESPACE,
             SHARED_EMAIL_INDEX,
             email,
-            serde_json::json!({ "did": &did }),
+            serde_json::json!({ "did": did }),
         ) {
             log::warn!("Failed to index the user's email in the shared DB: {}", e);
         }
     }
-
-    Ok(did)
 }
 
 /// A token for the user `email` with the default user capabilities, for the app `app_name`,
@@ -615,6 +690,24 @@ mod tests {
         if was_unlocked {
             backend.unlock(test_pass).expect("restore wallet unlock");
         }
+    }
+
+    /// A host's email sign-up writes its tenant record through `record`: when that fails, the
+    /// account must have no login, even if taking its key back out fails as well.
+    #[test]
+    fn a_failed_record_writes_no_login() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let email = "record-fails@example.org";
+        let mut seen = None;
+        let (_, prepared) = prepare_local_user(email, "a-password").expect("prepared");
+        let result = create_local_user(prepared, &mut |did| {
+            seen = Some(did.to_string());
+            Err("the tenant record failed".into())
+        });
+        assert!(seen.is_some(), "record runs once the key is made");
+        assert!(crate::db_backend::db_backend().get_user(email).is_err());
+        assert_eq!(result.err().as_deref(), Some("the tenant record failed"));
     }
 
     /// An agent that signed up through MCP had no stored profile, unlike one made by

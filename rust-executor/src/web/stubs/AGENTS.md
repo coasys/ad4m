@@ -14,6 +14,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
 | `holochain_service.rs`, `email_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
+| `hosting.rs` | `hosting/types.rs` | `tenants::admit_call` admits every call (no tenants) |
 | `mcp.rs` | `shacl` | — |
 | `interpretation.rs`, `agent_session.rs` | `interpretation/types.rs` | every run and overlay call an error; two pure helpers copied |
 | `mod.rs` | — | `NotAvailable` and `not_available()` (an `anyhow::Error` that holds that value) |
