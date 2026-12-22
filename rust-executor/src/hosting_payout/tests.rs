@@ -520,7 +520,7 @@ fn restart_mid_payout_is_resolved() {
     assert!(load_state(&store).unwrap().in_flight.is_none());
     assert!(recover(&store, &wallet, now).unwrap().is_none());
 
-    // Nothing recorded: interrupted, counted as a failure with a retry.
+    // Nothing recorded: a proposal may still exist, so automatic payouts wait for the owner.
     let store = MemStore::default();
     let wallet = FakeWallet::with_balance("10");
     save(
@@ -535,8 +535,9 @@ fn restart_mid_payout_is_resolved() {
     let e = recover(&store, &wallet, now).unwrap().unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Interrupted);
     let st = load_state(&store).unwrap();
-    assert_eq!(st.consecutive_failures, 1);
-    assert!(st.retry_at.is_some());
+    assert_eq!((st.retry_at, st.in_flight), (None, None));
+    assert_eq!(st.paused_reason, e.reason);
+    assert!(e.reason.unwrap().contains("check the wallet"));
     assert_eq!(load_log(&store).unwrap().len(), 1);
 }
 

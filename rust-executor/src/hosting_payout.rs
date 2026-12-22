@@ -17,7 +17,7 @@
 //!   payouts at once. Only a send that surely wrote nothing is retried.
 //! - Before the transfer, an in-flight marker is written. After a restart, the marker is
 //!   resolved against the `pending_sends` table: a recorded proposal counts as sent, else the
-//!   attempt is logged as `interrupted`. A payout never starts while an earlier transfer to
+//!   attempt is logged as `interrupted` and automatic payouts pause. A payout never starts while an earlier transfer to
 //!   the address still waits for settlement. A transfer that was dispatched but not recorded
 //!   never settles, because the executor accepts commitments on recorded proposals only. So
 //!   neither a restart nor a retry can pay twice.
@@ -367,7 +367,8 @@ pub enum PayoutOutcome {
     /// Nothing to send, or an earlier transfer still settles.
     Skipped,
     Failed,
-    /// The executor stopped during the transfer and no proposal was recorded.
+    /// The executor stopped during the transfer and no proposal was recorded. One may exist, so
+    /// automatic payouts pause.
     Interrupted,
 }
 
@@ -647,9 +648,9 @@ pub fn status(store: &dyn Store, now: DateTime<Utc>) -> Result<PayoutStatus, Str
     })
 }
 
-/// Resolves an in-flight marker left by a stopped executor: a proposal recorded
-/// since then to the address with that amount counts as sent, settled or not; else the attempt is `interrupted` and counts as
-/// a failure. The caller holds [`PAYOUT_LOCK`]. When the transfers cannot be read, the marker
+/// Resolves an in-flight marker left by a stopped executor: a proposal recorded since then to the
+/// address with that amount counts as sent, settled or not; else the attempt is `interrupted`
+/// and automatic payouts pause, as after any send with an unknown result. The caller holds [`PAYOUT_LOCK`]. When the transfers cannot be read, the marker
 /// stays for the next step.
 pub fn recover(
     store: &dyn Store,
@@ -680,7 +681,7 @@ pub fn recover(
     };
     let entry = if entry.outcome == PayoutOutcome::Interrupted {
         PayoutLogEntry {
-            reason: Some("the executor stopped during the payout; no transfer was recorded".into()),
+            reason: Some(unknown_result("the executor stopped during the payout")),
             ..entry
         }
     } else {
@@ -694,10 +695,24 @@ pub fn recover(
             save(store, CONFIG_KEY, &config)?;
         }
     }
-    record(&mut state, &entry, now);
+    if entry.outcome == PayoutOutcome::Interrupted {
+        // No row is no proof that nothing was proposed: the stop can fall between the two.
+        state.retry_at = None;
+        state.paused_reason = entry.reason.clone();
+    } else {
+        record(&mut state, &entry, now);
+    }
     save(store, STATE_KEY, &state)?;
     append_log(store, &entry)?;
     Ok(Some(entry))
+}
+
+/// What the owner reads when a transfer may or may not have been proposed.
+fn unknown_result(why: &str) -> String {
+    format!(
+        "the wallet did not confirm the transfer, so it may still hold the money; check the \
+         wallet before you pay out again ({why})"
+    )
 }
 
 /// Why a payout waits for the one before it.
@@ -836,10 +851,7 @@ async fn run_payout_locked(
             paused = true;
             entry.outcome = PayoutOutcome::Failed;
             entry.amount = Some(amount);
-            entry.reason = Some(format!(
-                "the wallet did not confirm the transfer, so it may still hold the money; check \
-                 the wallet before you pay out again ({reason})"
-            ));
+            entry.reason = Some(unknown_result(&reason));
             state.paused_reason = entry.reason.clone();
         }
         Err((amount, reason)) => {
