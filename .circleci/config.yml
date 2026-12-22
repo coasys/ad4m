@@ -1635,6 +1635,17 @@ jobs:
           name: Install link-server dependencies
           command: pnpm --filter @coasys/link-server install
       - run:
+          # The web login suite signs with `@coasys/identity-wasm`'s `signWebLogin`, as the
+          # coasys.id site does: Rust built for wasm32 with the wasm-bindgen CLI that Cargo.lock pins.
+          name: Build identity-wasm (wasm32, the pinned wasm-bindgen CLI)
+          command: |
+            rustup target add wasm32-unknown-unknown
+            WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+            if [ "$(wasm-bindgen --version 2>/dev/null | cut -d' ' -f2)" != "$WASM_BINDGEN" ]; then
+              cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+            fi
+            pnpm --filter @coasys/identity-wasm run build
+      - run:
           name: Run identity integration tests (identity-store, three executors)
           command: |
             mkdir -p "${TEST_ARTIFACTS:?}"
