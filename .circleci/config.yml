@@ -1777,6 +1777,12 @@ jobs:
     steps:
       - setup_integration_test_environment:
           local: true
+      # The model and flow suites mint key tenants, which read the agent language that this
+      # step builds and publishes (scripts/centralized-agent-language-hash, gitignored).
+      # Without it the job takes whatever an earlier job left on the runner.
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
       - run:
           name: Run Ad4mModel unit + integration tests (local)
           command: cd ./tests/js && pnpm run test-model

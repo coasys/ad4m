@@ -798,14 +798,15 @@ async fn a_new_log_with_no_note_passes_without_a_proof_and_a_sent_proof_must_mee
     t.publish(&bob).await;
     let page = t.get(&format!("/v1/logs/{}", bob.scid())).await.body;
     assert_eq!(page["vouched"], false);
-    // A proof on a log that exists: 400.
+    // A proof with a resent event #0 of a log that exists: the plain 409 with the head.
     let reply = t
         .post(
             &path,
             &json!({ "events": events, "pow": { "nonce": proof.nonce, "bits": 8 } }),
         )
         .await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(reply.body["error"], "conflict");
 
     let pow_params = t.get("/v1/pow").await.body;
     assert_eq!(pow_params["bits"], 8);

@@ -45,7 +45,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `tests/held_memory.rs` | the heap a held fold takes per event (a counting allocator; the bound stated under "Held folds") |
 | `tests/miss.rs` | a miss in the held folds checks no stored signature (every stored proof replaced, the miss still folds; a new event is still checked); the per-log budget (`log-too-large`) on the live part and the whole fold, a `rotate` taken past either, the owner's recovery from a log a thief padded (rotate, revoke the thief's bot keys, add a device), and pad-revoke-pad stopped at the whole-fold bound |
 | `tests/miss_cost.rs` | ignored: the wall time of one signed request on a miss on a full rotation log; of a rival that does not replay on a held full rotation log (`-- --ignored --nocapture`, release) |
-| `tests/transfer.rs` | export then import: heads byte-equal, logs, agents, private, key index and freeze state the same; a tampered line; importing twice; another head key; a missing database; a database from before the `records` table |
+| `tests/transfer.rs` | export then import: heads byte-equal, logs, agents, private, key index and freeze state the same; a tampered line; a vouch note kept by the round trip and a tampered note not imported; importing twice; another head key; a missing database; a database from before the `records` table |
 | `tests/serve.rs` | the `serve` process stops cleanly on SIGTERM and SIGINT |
 | `examples/test_agent.rs` | the test person over JSON lines, for the agent language suites |
 | `Dockerfile` | the container image (build from the repo root) |
@@ -350,6 +350,11 @@ tests name them by these names.
   the store's clock, forks recorded without their signing master and key rows without their
   role would otherwise stay as they are. Run `identity-store export` with the old build and
   `identity-store import` into an empty database with the new one ("Export and import", below).
+  One exception needs no export: a file whose `offers` table does not allow kind `browser` loses
+  all its open offers and claims (`db::drop_offers_without_browser`) when the new build opens
+  it. Both tables are made again, empty. Logs, notes, records and the key index stay. Export
+  and import do not carry offers and claims either ("Not exported", below); an offer lives
+  minutes, so a person whose link was open scans again.
 - **Export and import**: `identity-store export [--db <file>]` streams every identity of the
   database (default `IDENTITY_STORE_DB`) as NDJSON on stdout, reading the file directly and
   read-only (a missing file is an error and creates nothing) in one read transaction, so every
@@ -374,6 +379,12 @@ tests name them by these names.
   - **Replay order**: the events in appends of at most `MAX_EVENTS` (32), then each rival, then
     the agent record, then the private record. The log, its rivals and its key rows are one
     transaction; the agent and private records follow, one write each.
+  - **Vouch notes**: a log's note is exported with it (`note`, optional, so an export of a
+    build that did not export notes still imports). `import` keeps the note only when it
+    verifies for the log's DID under the keys known without a network call (`VOUCH_KEYS`). A
+    note that does not verify is not imported: the log is, with no note (`vouched: false`), and
+    `identity-store:` with the scid goes to stderr. Set `VOUCH_KEYS` for the `import` run to
+    keep the notes.
   - **Not exported**: the inbox, the request box, open offers and claims (short-lived; senders
     send again), the rate-limit buckets and nonces, the feed's cursors (the replay makes new
     ones), and the head key file.
@@ -416,7 +427,9 @@ tests name them by these names.
   so a fork means two master-signed events at one seq: duplicity, two wallets with the same
   words racing, or a retired (stolen) master signing on the prefix where it was current. A
   resent stored event, an event past the head and one that does not replay are plain
-  `409 {head}`.
+  `409 {head}`. This holds for a resent event #0 that carries a vouching token or a proof of
+  work: the answer is `409 {head}` and the token is not redeemed again (a lost answer to the
+  first append is thus recoverable). A token or proof with a later event is `400 malformed`.
 - **The freeze** (`db::freezing_fork` on the held log for a signed request, the key index's
   current master for an append; derived from the fork rows each time, no stored flag): the
   identity is frozen only while a recorded fork's signing master is the current master at

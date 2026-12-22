@@ -580,6 +580,18 @@ impl Store {
                 // The log was created while the token was redeemed.
                 return Err(ApiError::conflict(&current_head(&tx, scid)?));
             }
+            if (req.vouch.is_some() || req.pow.is_some()) && first.seq == 0 {
+                // A resent event #0 that the store holds is a stored event, as without a token:
+                // `409` with the head, and the token is not redeemed again. The response of the
+                // first append may have been lost, and the sender recovers the head from this.
+                if let (Some(ours), Ok(theirs)) =
+                    (db::stored_hash(&tx, scid, 0)?, event_hash(first))
+                {
+                    if ours == theirs {
+                        return Err(ApiError::conflict(&current_head(&tx, scid)?));
+                    }
+                }
+            }
             if req.vouch.is_some() || req.pow.is_some() {
                 return Err(ApiError::invalid(
                     "malformed",
@@ -812,6 +824,7 @@ impl Store {
             appended_at,
             rivals,
             admitted_by,
+            note,
             created_at,
             head_time,
         } = *log;
@@ -934,6 +947,18 @@ impl Store {
         let head = chain.head();
         let signed = self.key.sign_head(scid, head.seq, &head.hash, head_time);
         db::put_head(&tx, &signed)?;
+        if let Some(note) = note {
+            // Only a note that verifies under the keys known here: an exported note is data of
+            // the old file, and a note the store does not pass would read as `vouched: false`.
+            if vouch::note_vouches(note, &did_of(scid), &self.vouch_keys_known()) {
+                vouch::put_note(&tx, scid, note, created_at)?;
+            } else {
+                eprintln!(
+                    "identity-store: the note of {scid} does not verify under the known vouching \
+                     keys (VOUCH_KEYS); the log is imported without it"
+                );
+            }
+        }
         for rival in rivals {
             let head = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?
                 .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))?;

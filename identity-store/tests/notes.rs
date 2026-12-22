@@ -144,10 +144,23 @@ async fn a_replayed_or_unknown_or_spent_token_is_403_vouch_and_commits_nothing()
     );
     assert_eq!((t.count("logs"), t.count("notes")), (1, 1));
 
-    // A repeat of #0 with its token on the log the store holds is refused, and nothing is
-    // redeemed.
+    // A repeat of #0 with its token on the log the store holds (the answer of the first
+    // append was lost) is the plain `409` with the stored head, and nothing is redeemed.
     let redeems = server.redeems();
     let reply = post_new(&t, &alice, json!({ "vouch": "t-alice" })).await;
+    assert_error(&reply, StatusCode::CONFLICT, "conflict");
+    let stored = t.get(&format!("/v1/heads/{}", alice.scid())).await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(reply.body["head"]["hash"], stored.body["hash"]);
+    assert_eq!(server.redeems(), redeems);
+    // A token on a later event stays a `400`.
+    let next = alice.rotate(&[]);
+    let reply = t
+        .post(
+            &format!("/v1/logs/{}/events", alice.scid()),
+            &json!({ "events": [serde_json::to_value(&next).unwrap()], "vouch": "t-alice" }),
+        )
+        .await;
     assert_error(&reply, StatusCode::BAD_REQUEST, "malformed");
     assert_eq!(server.redeems(), redeems);
 }

@@ -183,8 +183,9 @@ impl Db {
 }
 
 /// Drops the offers and claims of a file made before offers of kind `browser`, whose column check
-/// refuses them; [`SCHEMA`] makes both tables again. An offer lives minutes, so a person whose link
-/// was open scans again.
+/// refuses them; [`SCHEMA`] makes both tables again, empty. Logs, notes, records and the key index
+/// stay. Neither this drop nor export and import carries the dropped rows: an offer lives
+/// minutes, so a person whose link was open scans again.
 fn drop_offers_without_browser(conn: &Connection) -> Result<(), ApiError> {
     let made_by: Option<String> = conn
         .query_row(
