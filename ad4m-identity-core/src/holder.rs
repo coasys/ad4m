@@ -130,14 +130,14 @@ impl MasterKey {
         })
     }
 
-    fn of(index: u32, signer: &SigningKey) -> Self {
+    pub(crate) fn of(index: u32, signer: &SigningKey) -> Self {
         Self {
             index,
             secret: Zeroizing::new(signer.to_bytes()),
         }
     }
 
-    fn signer(&self) -> SigningKey {
+    pub(crate) fn signer(&self) -> SigningKey {
         SigningKey::from_bytes(&self.secret)
     }
 
@@ -148,7 +148,7 @@ impl MasterKey {
 }
 
 /// The seed of `entropy`: refused unless it is 16 bytes.
-fn seed_of(entropy: &[u8]) -> Result<Seed, Failure> {
+pub(crate) fn seed_of(entropy: &[u8]) -> Result<Seed, Failure> {
     let entropy: &[u8; 16] = entropy
         .try_into()
         .map_err(|_| malformed("a master seed is 16 bytes"))?;

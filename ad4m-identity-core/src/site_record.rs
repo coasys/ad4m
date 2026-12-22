@@ -78,6 +78,36 @@ pub struct Marks {
     pub head: Option<Head>,
 }
 
+impl Marks {
+    /// The log `events`, refused when it is another identity's or lacks the head used before.
+    pub fn check(&self, events: &[Value]) -> Result<KelChain, Failure> {
+        let chain = crate::fold_json(events)?;
+        if *chain.id() != self.scid {
+            return Err(failure("log", "OtherIdentity", "the log is another one's"));
+        }
+        if let Some(head) = &self.head {
+            match chain.hash_at(head.seq) {
+                None => {
+                    return Err(failure(
+                        "log",
+                        "OlderLog",
+                        format!("the log ends before seq {}, used before", head.seq),
+                    ))
+                }
+                Some(hash) if *hash != head.hash => {
+                    return Err(failure(
+                        "log",
+                        "ForkedLog",
+                        format!("the log holds another event at seq {}", head.seq),
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(chain)
+    }
+}
+
 /// One change the page with the master key makes. Everything else in the record stays.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -122,6 +152,9 @@ pub struct Host {
 #[serde(rename_all = "camelCase")]
 pub struct Listed {
     pub version: u64,
+    /// The key id that signed this version (`m0`, `d3`). A lost device wrote what it liked: when
+    /// the log ended this key, the person checks the names and addresses.
+    pub writer: KeyId,
     /// The whole record, as its writers left it. Its texts are not cleaned.
     pub record: PrivateRecord,
     /// The hosts to pick from.
@@ -177,6 +210,8 @@ pub struct SiteRecord {
     opener: Opener,
     /// The recovery key of the words, to install in a record that names none.
     recovery_key: Option<Multikey>,
+    /// The next write goes over a version that the words do not open.
+    start_over: bool,
 }
 
 impl SiteRecord {
@@ -197,6 +232,7 @@ impl SiteRecord {
                 name: name.to_string(),
             },
             recovery_key,
+            start_over: false,
         }
     }
 
@@ -209,6 +245,7 @@ impl SiteRecord {
             store: store.to_string(),
             recovery_key: Some(x25519_multikey_of(&secret)),
             opener: Opener::Words(secret),
+            start_over: false,
         })
     }
 
@@ -230,32 +267,8 @@ impl SiteRecord {
         Ok(())
     }
 
-    /// The log `events`, refused when it is another identity's or lacks the head used before.
     fn log(&self, events: &[Value]) -> Result<KelChain, Failure> {
-        let chain = crate::fold_json(events)?;
-        if *chain.id() != self.marks.scid {
-            return Err(failure("log", "OtherIdentity", "the log is another one's"));
-        }
-        if let Some(head) = &self.marks.head {
-            match chain.hash_at(head.seq) {
-                None => {
-                    return Err(failure(
-                        "log",
-                        "OlderLog",
-                        format!("the log ends before seq {}, used before", head.seq),
-                    ))
-                }
-                Some(hash) if *hash != head.hash => {
-                    return Err(failure(
-                        "log",
-                        "ForkedLog",
-                        format!("the log holds another event at seq {}", head.seq),
-                    ))
-                }
-                Some(_) => {}
-            }
-        }
-        Ok(chain)
+        self.marks.check(events)
     }
 
     fn stores(&self) -> [Multikey; 1] {
@@ -325,6 +338,16 @@ impl SiteRecord {
                 (id, &words)
             }
         };
+        if self.start_over {
+            // It still is the store's newest one, and not older than what was read before.
+            self.marks.seen.check(sealed, receipt, chain)?;
+            let mut seen = self.marks.seen.clone();
+            if open_record(sealed, receipt, chain, &stores, &mut seen, &entry, secret).is_err() {
+                return Ok(Newest::Distrusted {
+                    recovery: recovery_of(sealed, chain),
+                });
+            }
+        }
         if !sealed.wrapped.contains_key(&entry) {
             // Never written over: the entries in it would be lost.
             return Err(refused(
@@ -377,6 +400,7 @@ impl SiteRecord {
         let recoverable = recovery.is_some();
         Ok(Some(Listed {
             version: sealed.version,
+            writer: sealed.signer.clone(),
             hosts: hosts(&record, &chain),
             unlisted: valid
                 .keys()
@@ -471,6 +495,31 @@ impl SiteRecord {
             facts: Seen::of_facts(&record, &chain),
             sealed,
         })
+    }
+
+    /// [`SiteRecord::write`] for a restore whose words do not open the newest version: whoever held
+    /// the old master key can put another recovery key in. The next version starts from nothing;
+    /// one that opens is written as ever. The person agrees first: every name and address in the
+    /// record is lost, and with them the proof of which apps keep the master key.
+    pub fn start_over<R: CryptoRng + RngCore>(
+        &mut self,
+        master: &MasterKey,
+        events: &[Value],
+        stored: Option<&Stored>,
+        changes: &[SiteChange],
+        now: u64,
+        rng: &mut R,
+    ) -> Result<Write, Failure> {
+        if !matches!(self.opener, Opener::Words(_)) {
+            return Err(refused(
+                "RecoveryNeedsWords",
+                "only the 12 words start a record over",
+            ));
+        }
+        self.start_over = true;
+        let write = self.write(master, events, stored, changes, now, rng);
+        self.start_over = false;
+        write
     }
 
     /// The store's answer to `write`, checked: its receipt holds for the envelope sent. Raises

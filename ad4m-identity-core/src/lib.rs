@@ -40,6 +40,8 @@ pub mod holder;
 pub mod site_key;
 #[cfg(all(feature = "build", feature = "words"))]
 pub mod site_record;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_rotation;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 #[cfg(feature = "words")]
