@@ -89,7 +89,8 @@ pub async fn ws_rpc(
         // No socket peer: a forwarding header has nothing to be checked against.
         None => "-".to_string(),
     };
-    match connection_context(&token, &state.admin_credential, reach, peer) {
+    let client = (remote != "-").then(|| remote.clone());
+    match connection_context(&token, &state.admin_credential, reach, peer, client) {
         Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx, remote, origin)),
         Err(e) => {
             let code = e.close_code();
@@ -254,11 +255,13 @@ fn connection_context(
     admin_credential: &Option<Secret>,
     reach: ListenerReach,
     peer: Option<IpAddr>,
+    client_ip: Option<String>,
 ) -> Result<Arc<RequestContext>, AuthError> {
     let mut ctx = RequestContext::open(token, admin_credential, reach)?;
     // Live queries opened on this connection belong to it and end when it closes.
     ctx.connection_id = Some(uuid::Uuid::new_v4().to_string());
     ctx.peer = peer;
+    ctx.client_ip = client_ip;
     Ok(Arc::new(ctx))
 }
 
@@ -1179,7 +1182,7 @@ mod connection_context_tests {
         for token in &refused {
             for reach in [ListenerReach::Loopback, ListenerReach::Network] {
                 assert!(
-                    connection_context(token, &Some(ADMIN.into()), reach, None).is_err(),
+                    connection_context(token, &Some(ADMIN.into()), reach, None, None).is_err(),
                     "token {token:.20}…, {reach:?}"
                 );
             }
@@ -1194,12 +1197,22 @@ mod connection_context_tests {
         setup_agent();
         let admin = Some(crate::secret::Secret::from(ADMIN.to_string()));
         let peer: IpAddr = "203.0.113.7".parse().unwrap();
-        let a = connection_context(ADMIN, &admin, ListenerReach::Network, Some(peer)).unwrap();
-        let b = connection_context(ADMIN, &admin, ListenerReach::Network, None).unwrap();
+        let a = connection_context(
+            ADMIN,
+            &admin,
+            ListenerReach::Network,
+            Some(peer),
+            Some("198.51.100.9".into()),
+        )
+        .unwrap();
+        let b = connection_context(ADMIN, &admin, ListenerReach::Network, None, None).unwrap();
         assert!(a.connection_id.is_some());
         assert_ne!(a.connection_id, b.connection_id);
         // The address it comes from, which `user.sessionChallenge` budgets by.
         assert_eq!(a.peer, Some(peer));
+        // The client the trusted-proxy rule resolved, which `host.join` budgets by.
+        assert_eq!(a.client_ip.as_deref(), Some("198.51.100.9"));
+        assert_eq!(b.client_ip, None);
         let http = RequestContext::open(ADMIN, &admin, ListenerReach::Network).unwrap();
         assert_eq!(http.connection_id, None);
     }
@@ -1210,8 +1223,14 @@ mod connection_context_tests {
         setup_agent();
         let token = jwt(Some(vec![AGENT_READ_CAPABILITY.clone()]));
 
-        let ctx =
-            connection_context(&token, &Some(ADMIN.into()), ListenerReach::Network, None).unwrap();
+        let ctx = connection_context(
+            &token,
+            &Some(ADMIN.into()),
+            ListenerReach::Network,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(ctx.session.check().is_ok());
         revoke(&token);
         assert_eq!(
@@ -1238,8 +1257,14 @@ mod connection_context_tests {
             crate::agent::AgentContext::managed(user_did),
         ];
         for (token, expected) in tokens.iter().zip(expected) {
-            let ctx = connection_context(token, &Some(ADMIN.into()), ListenerReach::Network, None)
-                .unwrap_or_else(|e| panic!("token {token:.20}… opens a session: {e}"));
+            let ctx = connection_context(
+                token,
+                &Some(ADMIN.into()),
+                ListenerReach::Network,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("token {token:.20}… opens a session: {e}"));
             assert_eq!(ctx.acts_as(), expected, "token {token:.20}…");
         }
     }
