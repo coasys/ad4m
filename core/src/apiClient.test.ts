@@ -2194,6 +2194,18 @@ describe('ApiClient when the executor refuses the token', () => {
         expect(TestSocket.instances).toHaveLength(1)
     })
 
+    it('keeps the refusal through closeAll() during a drain: a later call fails with 401 and dials nothing', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        client.closeAll()
+        await expect(call('agent.me')).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
     it('fails a call made while the refused socket drains with 401 and dials no socket', async () => {
         open()
         socket(0).open()

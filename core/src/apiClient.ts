@@ -1322,6 +1322,8 @@ export class ApiClient {
             pending.reject(new RpcError(503, 'Client closed'))
         }
         this._liveWs = null
+        // A refusal still draining stays the token's verdict: a reused client does not dial with it.
+        if (this._refused !== null) this._authFailed = this._refused.reason
         this._closeWs()
         this._reconnectCallbacks.clear()
         this._authFailedCallbacks.clear()
