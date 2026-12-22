@@ -6160,6 +6160,55 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     );
 }
 
+/// A rotation refused with `409` because another event landed on the head first is recorded by
+/// the store as a fork by master n+1 (`log.rs` `append` -> `record_rival`: a validly signed
+/// event at a seq the store holds). The client builds the rotation again, signed by n+1 again,
+/// and it lands, so n+1 is current and forked: the store freezes the identity
+/// (`db::freezing_fork`) and refuses the master-signed record write of the same `rotate` with
+/// `409 forked`. A thief holding master n locks the owner out by one event at that moment.
+#[tokio::test]
+#[ignore = "reproduces the rotate-after-409 fork lock-out; fixed in the branch that stops the second build by a master the store recorded as a fork"]
+async fn a_rotation_that_met_a_409_leaves_the_new_master_frozen_by_a_fork() {
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let host = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 26).await;
+    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+    let d2 = link_app(
+        &a,
+        &vault,
+        &did,
+        &host,
+        entry("host", DeviceKind::CommunityHost),
+        false,
+    )
+    .await;
+    let words = words::from_entropy(&[26; 16]);
+
+    // The thief's event: signed by master #0, it lands on the head just before the rotation.
+    let racing = ViaExecutor::new(Racing {
+        inner: a.rpc(),
+        seed: words::seed(&words),
+        races: RefCell::new(vec![Race::Revoke(d2.clone())]),
+    });
+    let rotated = rotate(&racing, &vault, &did, &words, &[], &SystemClock, &OsRandom)
+        .await
+        .unwrap();
+    // The first rotate got 409 and the rebuilt one landed: success, master #1 is current.
+    assert_eq!((rotated.index, rotated.tries), (1, 2));
+    assert_eq!(vault.master_index(&scid).unwrap(), Some(1));
+
+    // What must hold: the record write of the rotation (signed by master #1) lands. Today the
+    // store refuses it with `409 forked`: the refused first rotate is on its books as a fork by
+    // master #1, which is now current.
+    assert!(
+        rotated.record.is_ok(),
+        "the new master is frozen by the fork its own refused rotate made: {:?}",
+        rotated.record
+    );
+}
+
 /// "Also rotate my master key": a device asks for a revocation with a rotation, which the
 /// holder answers with the words; the holder revokes with a rotation by itself too. Wrong
 /// words, an empty list or an unknown key are refused before anything is published.
