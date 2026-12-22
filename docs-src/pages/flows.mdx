@@ -172,7 +172,7 @@ Facts about this shape:
 - `value` is an ordering key, not a progress percentage. `0, 1, 2` and `0, 10, 20` behave the same. **Every run begins in the lowest-valued state.** Give the entry state a `value` no other state shares. If two states do share the lowest `value`, the run begins in the one whose name sorts first (plain code-point order, the same in TypeScript and Rust), and the parser logs a warning. Both runtimes read the stored `value` with the same grammar: a plain decimal (`-0`, `1.5`, `1e21`) or `inf`/`infinity` with an optional sign. A `value` that fits neither (`NaN`, an empty or garbled literal) sorts last in both runtimes and never becomes the initial state; a state with no `value` at all counts as `0`.
 - The flow's canonical identity is its `flowUri`: `${namespace}${name}Flow`, here `handover://TaskFlowFlow`. Instances store that URI, because bare names collide when two communities share Social DNA.
 - Each state's `interpretationHint` is one English sentence. It is rendered into the prompt an interpreting LLM sees for that state, so an agent reasoning about a transition reads what the group meant, not a guess from the name.
-- A per-state `consensusRule` overrides the flow-level default. Cheap early edges can take one signature while the final one takes two, or a reviewer.
+- A per-state `consensusRule` overrides the flow-level default. Cheap early edges can take one signature while the final one takes two, or a reviewer. The threshold is a fixed `n`, or a [`ratio` of the role's holders](#a-threshold-relative-to-the-role-ratio) (a majority, `2/3`, `every`).
 - `FlowTransition.actions` exists on the type and nothing executes it yet.
 
 Starting a run and rendering it:
@@ -416,6 +416,35 @@ One convention follows for Social DNA authors: **role instances are add-only, an
   [`producedByFlow` to the role query](#producedbyflow-on-a-role-a-role-granted-by-another-flow).
 </Callout>
 
+## A threshold relative to the role: `ratio`
+
+A fixed `n` says "this many signatures". A `ratio` rule says "this fraction **of the role's holders**" — the electorate, not the votes that happen to exist:
+
+```typescript
+consensusRule: {
+  ratio: { num: 1, den: 2, strict: true },   // a strict majority
+  fromRole: {
+    className: "HandoverReviewerRole",
+    where: { domain: "frontend" },
+    didProperty: "agent",
+  },
+}
+```
+
+`num`/`den` of the holders of `fromRole` must sign. `strict: true` asks for strictly more than the fraction rather than at least it, so `{ num: 1, den: 2, strict: true }` is a majority (three of four, not two) and `{ num: 1, den: 2 }` is a half (two of four). `every` is `{ num: 1, den: 1 }`. Exactly one of `n` and `ratio` is set; a rule with both, or neither, is refused.
+
+The population the fraction applies to is the count of distinct DIDs holding the role **as of the proposal's time**, with the same grant dating and revocation rules that decide which votes count. A grant written after the proposal raised the bar changes the role, not the proposal's electorate; a holder tombstoned before it is not counted. A population of zero — or one the evidence cannot determine — never passes, the same fail-closed answer an undecodable rule gets.
+
+`ratio` needs a `fromRole` whose members a single query can enumerate: `didProperty` must be present, at the top level or in an `or` arm, and the per-candidate `$did` form is refused — a rule that cannot count its electorate cannot gate on a fraction of it. An `n`-only rule keeps working with either `fromRole` shape.
+
+```typescript
+// "2/3 of reviewers" and "all reviewers" — the two plain spellings:
+ratio: { num: 2, den: 3 }                  // at least two thirds of holders
+ratio: { num: 1, den: 1 }                  // every holder
+```
+
+*Rust e2e `every_member_of_the_role_must_sign`, `the_electorate_is_counted_as_of_the_proposal`.*
+
 ## Outputs: what a final step names
 
 A run's outputs are the instances the group agrees the run produced — the deliverable a review accepted, the role a grant ceremony granted. The proposer of the final transition names them as `(className, id)` pairs:
@@ -609,6 +638,7 @@ The refusals a developer will meet, what each one means, and what to do:
 | a `fromRole` with `producedByFlow` and a `count` satisfied by zero (e.g. `{ max: 0 }`) | error: refusing to gate | a receipt that fails to verify would make the voter eligible, not ineligible | drop the `count`, or gate on a positive count |
 | a `fromRole` with `producedByFlow` but no `state` | the rule does not decode; the edge is refused | a grant without a named state would also be granted by a run that settled into "rejected" | name the state the granting run must settle into |
 | a `consensusRule` with a key the engine does not know (e.g. `grantedByFlow`, `formRole`, `count: { mxa }`), or a key written twice | `addFlow` rejects and stores nothing, naming the state and the key; a definition that arrived by sync is refused when read: the edge fires for nobody and the executor log names the key | a dropped key would widen the gate or remove it | fix the key named in the error |
+| a `consensusRule` with both `n` and `ratio`, or neither; a `ratio` with `den: 0`, `num: 0`, or `num > den`; a `ratio` without `fromRole`, or with a `fromRole` that names no `didProperty` or uses `$did` | the rule does not decode: `addFlow` rejects, and a synced one is refused when read — the edge fires for nobody | a threshold that cannot be read must not default to "one signature from anybody" | exactly one of `n`/`ratio`; a `ratio` needs an enumerable role (see [A threshold relative to the role](#a-threshold-relative-to-the-role-ratio)) |
 | a malformed `producedByFlow` filter (wrong shape, or nested inside OR/AND/NOT) | error | a filter that cannot be read must not admit everything | fix the filter shape: `{ flow, state? }` at the top level of `where` |
 
 Limits that are absences, not errors — do not go looking for these:

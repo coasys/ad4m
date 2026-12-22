@@ -1,6 +1,6 @@
 # Flows
 
-A **flow** (`SHACLFlow`) is a state machine stored as SDNA: named states with values, transitions, optional **transition guards** (model queries that must match) and a **consensus rule** (how many distinct DIDs, optionally holding a role, must sign). A **flow instance** binds one flow to one **base**. No link stores the instance's current state; every executor **derives** it from the signed **transition proposals** and votes in the perspective.
+A **flow** (`SHACLFlow`) is a state machine stored as SDNA: named states with values, transitions, optional **transition guards** (model queries that must match) and a **consensus rule** (a fixed `n` of distinct DIDs, or a `ratio` of the holders of a role, must sign). A **flow instance** binds one flow to one **base**. No link stores the instance's current state; every executor **derives** it from the signed **transition proposals** and votes in the perspective.
 
 **Why:** A group process, such as a task moving to "done", must reach the same answer on every executor without a coordinator. State derived from signed links is the same for anyone with the same links, also for a verifier outside the neighbourhood.
 
