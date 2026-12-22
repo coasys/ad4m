@@ -715,7 +715,8 @@ pub fn set_config(
     let mut state = load_state(store)?;
     // Slot, config, pause: a write that fails in between leaves fewer payouts due, never more.
     if next.enabled && (!current.enabled || next.times_utc != current.times_utc) {
-        state.last_slot = latest_slot(&next.times_utc, now).map(|s| s.timestamp());
+        // Every slot up to now counts as handled, of the old times and of the new ones.
+        state.last_slot = Some(now.timestamp());
         state.retry_at = None;
         save(store, STATE_KEY, &state)?;
     }

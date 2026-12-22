@@ -822,17 +822,20 @@ fn refuses<'a>(inner: &'a MemStore, key: &'static str, allowed: u32) -> RefusesK
 #[tokio::test]
 async fn a_half_written_schedule_change_runs_no_past_slot() {
     let wallet = FakeWallet::with_balance("10");
-    let now = at("2026-12-18T10:00:00Z");
-    for (key, allowed) in [(STATE_KEY, 0), (CONFIG_KEY, 0), (STATE_KEY, 1)] {
-        let store = MemStore::default();
-        armed(&store, now);
-        let change = SetPayoutConfigParams {
-            times_utc: Some(vec!["09:00".into()]),
-            ..Default::default()
-        };
-        let broken = refuses(&store, key, allowed);
-        assert!(set_config(&broken, change, any_addr, now).is_err());
-        assert_eq!(tick(&store, &wallet, now).await.unwrap(), None);
+    let now = at("2026-12-18T15:00:00Z");
+    // The new times have an earlier last slot than the old ones (14:00), or a later one.
+    for times in ["09:00", "14:30"] {
+        for (key, allowed) in [(STATE_KEY, 0), (CONFIG_KEY, 0), (STATE_KEY, 1)] {
+            let store = MemStore::default();
+            armed(&store, now);
+            let change = SetPayoutConfigParams {
+                times_utc: Some(vec![times.into()]),
+                ..Default::default()
+            };
+            let broken = refuses(&store, key, allowed);
+            assert!(set_config(&broken, change, any_addr, now).is_err());
+            assert_eq!(tick(&store, &wallet, now).await.unwrap(), None, "{times}");
+        }
     }
     assert!(wallet.sent().is_empty());
 }
