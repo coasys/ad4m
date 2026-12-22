@@ -1940,7 +1940,9 @@ pub async fn refresh_master<R: ExecutorRpc>(
             // sharing the vault may have installed a key since (its take, or its promote), the
             // same index included: the forget holds only while the custody epoch read with
             // `kept` is unchanged, so it never takes a key installed after the check.
-            check_used(vault, &scid, &chain, None)?;
+            // Forgets a kept `rotate` to a master the log lists by another event, too: this vault
+            // staged a later key for that rotation, so no promote gets here first.
+            master_log_of(executor, vault, did).await?;
             let id = executor
                 .post_request(&ad4m_ldk::identity::DeviceRequestBody::SendMaster {}, None)
                 .await?;

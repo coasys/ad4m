@@ -6087,7 +6087,8 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     assert_eq!(host.status().await.unwrap().revoked, None);
     assert_eq!(vault.master_index(&scid).unwrap(), Some(2));
 
-    // Another app revoked d3 first: the rebuilt rotation revokes nothing.
+    // Another app revoked d3 first: the rebuilt rotation revokes nothing, and
+    // goes past #3, which the refused one spent.
     let rotated = rotate(
         &racing(vec![Race::Revoke(d3.clone())]),
         &vault,
@@ -6099,7 +6100,7 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     )
     .await
     .unwrap();
-    assert_eq!((rotated.index, rotated.tries), (3, 2));
+    assert_eq!((rotated.index, rotated.tries), (4, 2));
     assert!(rotated.unlinked.is_empty());
     assert_eq!(server.status().await.unwrap().revoked, Some(5));
 
@@ -6109,9 +6110,9 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     let rotated = rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
         .await
         .unwrap();
-    assert_eq!((rotated.index, rotated.tries), (4, 1));
+    assert_eq!((rotated.index, rotated.tries), (5, 1));
     assert_eq!(a.fake().publishes.get(), publishes + 1);
-    assert_eq!(rotated.head.seq, 7);
+    assert_eq!(rotated.head.seq, 8);
 
     // Another app with the same words made the very same rotation first: the store holds
     // this event, so it stands.
@@ -6126,7 +6127,7 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     )
     .await
     .unwrap();
-    assert_eq!((rotated.index, rotated.tries, rotated.head.seq), (5, 1, 8));
+    assert_eq!((rotated.index, rotated.tries, rotated.head.seq), (6, 1, 9));
 
     // Every build meets a 409.
     let d4 = link_app(
@@ -6151,62 +6152,111 @@ async fn a_rotation_that_meets_a_409_is_built_again_on_the_new_head() {
     .await;
     assert!(matches!(busy, Err(ClientError::LogBusy)), "{busy:?}");
     assert_eq!(a.fake().publishes.get(), publishes + 2 * MAX_TRIES);
-    assert_eq!(vault.master_index(&scid).unwrap(), Some(5), "nothing kept");
+    assert_eq!(vault.master_index(&scid).unwrap(), Some(6), "nothing kept");
 
     let events = a.events(&did).await.unwrap();
     assert_eq!(
         assert_words_derive(&events, &words::seed(&words)),
-        5 + MAX_TRIES as u32
+        6 + MAX_TRIES as u32
     );
 }
 
-/// A rotation refused with `409` because another event landed on the head first is recorded by
-/// the store as a fork by master n+1 (`log.rs` `append` -> `record_rival`: a validly signed
-/// event at a seq the store holds). The client builds the rotation again, signed by n+1 again,
-/// and it lands, so n+1 is current and forked: the store freezes the identity
-/// (`db::freezing_fork`) and refuses the master-signed record write of the same `rotate` with
-/// `409 forked`. A thief holding master n locks the owner out by one event at that moment.
+/// An executor over [`Racing`] that fails once more: the answer of its first publish is lost, or
+/// the first log read after it fails, which ends the rotation.
+struct ThenFails<'a> {
+    inner: Racing<'a>,
+    /// `identity.publish` or `identity.log`.
+    fails: Cell<Option<&'static str>>,
+    published: Cell<bool>,
+}
+
+#[async_trait(?Send)]
+impl ExecutorRpc for ThenFails<'_> {
+    fn keys(&self) -> &dyn KeyCalls {
+        self.inner.keys()
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let answer = self.inner.call(method, params).await;
+        self.published
+            .set(self.published.get() || method == "identity.publish");
+        if self.published.get() && self.fails.get() == Some(method) {
+            self.fails.set(None);
+            return Err(RpcError {
+                code: 503,
+                message: "unavailable".into(),
+            });
+        }
+        answer
+    }
+}
+
+/// A thief who holds master #0 lands an event just before the owner's `rotate`. The store answers
+/// `409` and records the refused `rotate` as a fork by master #1 (`record_rival`), which freezes
+/// the identity once #1 is current (`db::freezing_fork`). So the owner goes on to master #2: in the
+/// same call, after a lost answer, and in a later call on a quiet log. The rotation's own
+/// master-signed record write shows that the store takes the new master's requests.
 #[tokio::test]
-#[ignore = "reproduces the rotate-after-409 fork lock-out; fixed in the branch that stops the second build by a master the store recorded as a fork"]
-async fn a_rotation_that_met_a_409_leaves_the_new_master_frozen_by_a_fork() {
-    let store = TestStore::new();
-    let a = custody(&store, 1);
-    let host = custody(&store, 2);
-    let vault = MemoryVault::new();
-    let did = create(&a, &vault, 26).await;
-    let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
-    let d2 = link_app(
-        &a,
-        &vault,
-        &did,
-        &host,
-        entry("host", DeviceKind::CommunityHost),
-        false,
-    )
-    .await;
-    let words = words::from_entropy(&[26; 16]);
+async fn a_refused_rotation_goes_past_the_master_it_spent() {
+    for fails in [None, Some("identity.publish"), Some("identity.log")] {
+        let store = TestStore::new();
+        let a = custody(&store, 1);
+        let host = custody(&store, 2);
+        let vault = MemoryVault::new();
+        let did = create(&a, &vault, 26).await;
+        let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
+        let kind = DeviceKind::CommunityHost;
+        let d2 = link_app(&a, &vault, &did, &host, entry("host", kind), false).await;
+        let words = words::from_entropy(&[26; 16]);
 
-    // The thief's event: signed by master #0, it lands on the head just before the rotation.
-    let racing = ViaExecutor::new(Racing {
-        inner: a.rpc(),
-        seed: words::seed(&words),
-        races: RefCell::new(vec![Race::Revoke(d2.clone())]),
-    });
-    let rotated = rotate(&racing, &vault, &did, &words, &[], &SystemClock, &OsRandom)
-        .await
-        .unwrap();
-    // The first rotate got 409 and the rebuilt one landed: success, master #1 is current.
-    assert_eq!((rotated.index, rotated.tries), (1, 2));
-    assert_eq!(vault.master_index(&scid).unwrap(), Some(1));
+        let executor = ViaExecutor::new(ThenFails {
+            inner: Racing {
+                inner: a.rpc(),
+                seed: words::seed(&words),
+                races: RefCell::new(vec![Race::Revoke(d2)]),
+            },
+            fails: Cell::new(fails),
+            published: Cell::new(false),
+        });
+        let mut rotated = rotate(
+            &executor,
+            &vault,
+            &did,
+            &words,
+            &[],
+            &SystemClock,
+            &OsRandom,
+        )
+        .await;
+        if fails == Some("identity.log") {
+            assert!(rotated.is_err(), "the call ended after the 409");
+            rotated = rotate(
+                &executor,
+                &vault,
+                &did,
+                &words,
+                &[],
+                &SystemClock,
+                &OsRandom,
+            )
+            .await;
+        }
+        let rotated = rotated.unwrap();
+        assert_eq!(rotated.index, 2, "{fails:?}");
+        assert!(rotated.record.is_ok(), "{fails:?}: {:?}", rotated.record);
+        assert_eq!(vault.master_index(&scid).unwrap(), Some(2));
+        assert_eq!(vault.staged_index(&scid).unwrap(), None);
+        assert_eq!(vault.pending_publish(&scid).unwrap(), None);
+        let used = vault.head_used(&scid).unwrap().map(|head| head.seq);
+        assert_eq!(used, Some(rotated.head.seq));
 
-    // What must hold: the record write of the rotation (signed by master #1) lands. Today the
-    // store refuses it with `409 forked`: the refused first rotate is on its books as a fork by
-    // master #1, which is now current.
-    assert!(
-        rotated.record.is_ok(),
-        "the new master is frozen by the fork its own refused rotate made: {:?}",
-        rotated.record
-    );
+        // Nothing is spent any more: the next rotation goes one master on.
+        let next = rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
+            .await
+            .unwrap();
+        assert_eq!(next.index, 3);
+        assert!(next.record.is_ok(), "{:?}", next.record);
+    }
 }
 
 /// "Also rotate my master key": a device asks for a revocation with a rotation, which the
@@ -11144,8 +11194,8 @@ fn theirs_again(shared: &Arc<MemoryVault>) -> SharedVault {
 }
 
 /// From Data's review of #1667: two apps on one computer rotate at once through the shared
-/// vault. Both stage master #1; A's publish is refused for good and A discards what it staged,
-/// which must not be the key B staged after it: B's publish lands and B keeps #1.
+/// vault. A stages master #1 and B, past it, #2; A's publish is refused for good and A discards
+/// what it staged, which must not be the key B staged after it: B's publish lands and B keeps #2.
 #[tokio::test]
 async fn two_apps_rotating_at_once_keep_the_key_of_the_one_that_landed() {
     let store = TestStore::new();
@@ -11203,15 +11253,15 @@ async fn two_apps_rotating_at_once_keep_the_key_of_the_one_that_landed() {
             held_b.rpc().until_held().await;
             assert_eq!(
                 shared.staged_index(&scid).unwrap(),
-                Some(1),
-                "both staged #1"
+                Some(2),
+                "B went past A's #1"
             );
             // A's publish is refused and A discards what it staged; then B's publish goes.
             held_a.rpc().release.set(true);
             wait_until("A to finish", || a_done.get()).await;
             assert_eq!(
                 shared.staged_index(&scid).unwrap(),
-                Some(1),
+                Some(2),
                 "A's discard left B's staged key"
             );
             held_b.rpc().release.set(true);
@@ -11222,12 +11272,12 @@ async fn two_apps_rotating_at_once_keep_the_key_of_the_one_that_landed() {
         "{by_a:?}"
     );
     let by_b = by_b.unwrap();
-    assert_eq!(by_b.index, 1);
+    assert_eq!(by_b.index, 2);
     assert!(by_b.kept.is_ok(), "{:?}", by_b.kept);
-    assert_eq!(shared.master_index(&scid).unwrap(), Some(1));
+    assert_eq!(shared.master_index(&scid).unwrap(), Some(2));
     assert_eq!(shared.staged_index(&scid).unwrap(), None);
     let unlocked = shared.unlock(&scid, MasterUse::Link, 0).unwrap();
-    assert_eq!(unlocked.signer(0).unwrap().index(), 1);
+    assert_eq!(unlocked.signer(0).unwrap().index(), 2);
 }
 
 /// Logout removes the master key from this computer: a key staged at the log's current master
@@ -11402,11 +11452,11 @@ impl ExecutorRpc for GatedPublishes<'_> {
     }
 }
 
-/// Two apps on one computer rotate at once through the shared vault and both stage #1. B's
-/// publish lands; A's (it revokes a host, so it is not B's event) is answered `409`, so A
-/// rebuilds on the new head and stages #2, which replaces B's staged #1 before B promotes it.
-/// B's promote finds nothing staged at #1: B still keeps #1 (from the words, as a restore does)
-/// and leaves A's #2 staged for A to promote.
+/// Two apps on one computer rotate at once through the shared vault. A stages #1; B finds A's
+/// `rotate` kept, so it goes past #1 and stages #2. B's publish lands; A's (it revokes a host, so
+/// it is not B's event) is answered `409`, so A rebuilds on the new head and stages #3, which
+/// replaces B's staged #2 before B promotes it. B's promote finds nothing staged at #2: B still
+/// keeps #2 (from the words, as a restore does) and leaves A's #3 staged for A to promote.
 #[tokio::test]
 async fn a_rotation_whose_staged_key_another_rebuild_replaced_still_keeps_the_landed_key() {
     let store = TestStore::new();
@@ -11470,48 +11520,48 @@ async fn a_rotation_whose_staged_key_another_rebuild_replaced_still_keeps_the_la
             gated_a.rpc().until_reached(1).await;
             held_b.rpc().until_held().await;
             let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
-            assert_eq!(chain.state().masters.len(), 2, "B's rotation to #1 landed");
+            assert_eq!(chain.state().masters.len(), 3, "B's rotation to #2 landed");
             assert_eq!(
                 shared.staged_index(&scid).unwrap(),
-                Some(1),
-                "both staged #1"
+                Some(2),
+                "B went past A's #1"
             );
-            // A's first publish is answered 409; A rebuilds on #1 and stages #2 over B's #1.
+            // A's first publish is answered 409; A rebuilds on #2 and stages #3 over B's #2.
             gated_a.rpc().opened.set(1);
             gated_a.rpc().until_reached(2).await;
             assert_eq!(
                 shared.staged_index(&scid).unwrap(),
-                Some(2),
+                Some(3),
                 "A's rebuild re-staged the slot"
             );
             assert_eq!(shared.master_index(&scid).unwrap(), Some(0));
-            // B's answer comes back and B promotes #1, which is no longer staged.
+            // B's answer comes back and B promotes #2, which is no longer staged.
             held_b.rpc().release.set(true);
             wait_until("B to finish", || b_done.get()).await;
             assert_eq!(
                 shared.master_index(&scid).unwrap(),
-                Some(1),
+                Some(2),
                 "B keeps the key that landed"
             );
             assert_eq!(
                 shared.staged_index(&scid).unwrap(),
-                Some(2),
-                "A's #2 stays staged"
+                Some(3),
+                "A's #3 stays staged"
             );
-            // A's rotation to #2 goes and lands; A promotes it.
+            // A's rotation to #3 goes and lands; A promotes it.
             gated_a.rpc().opened.set(2);
         }
     );
     let by_b = by_b.unwrap();
-    assert_eq!(by_b.index, 1);
+    assert_eq!(by_b.index, 2);
     assert!(by_b.kept.is_ok(), "{:?}", by_b.kept);
     let by_a = by_a.unwrap();
-    assert_eq!((by_a.index, by_a.unlinked.clone()), (2, vec![d3]));
+    assert_eq!((by_a.index, by_a.unlinked.clone()), (3, vec![d3]));
     assert!(by_a.kept.is_ok(), "{:?}", by_a.kept);
-    assert_eq!(shared.master_index(&scid).unwrap(), Some(2));
+    assert_eq!(shared.master_index(&scid).unwrap(), Some(3));
     assert_eq!(shared.staged_index(&scid).unwrap(), None);
     let unlocked = shared.unlock(&scid, MasterUse::Link, 0).unwrap();
-    assert_eq!(unlocked.signer(0).unwrap().index(), 2);
+    assert_eq!(unlocked.signer(0).unwrap().index(), 3);
 }
 
 /// Lal's P2-1 at 7117f0b10: the restore's enrolment claims its offer with `canKeepMaster:
@@ -11557,9 +11607,9 @@ async fn a_restored_device_is_a_keeper_in_the_log() {
 }
 
 /// Lal's P2-2 at 7117f0b10. As `a_rotation_whose_staged_key_another_rebuild_replaced_still_keeps_the_landed_key`,
-/// but B's answer comes back only after A's rotation to #2 landed and A promoted #2. B's promote
-/// of #1 finds nothing staged, and its fallback stores #1 from the words over the kept #2: the
-/// vault goes back a generation while the log is at #2.
+/// but B's answer comes back only after A's rotation to #3 landed and A promoted #3. B's promote
+/// of #2 finds nothing staged, and its fallback stores #2 from the words over the kept #3: the
+/// vault goes back a generation while the log is at #3.
 #[tokio::test]
 async fn a_late_rotation_answer_does_not_overwrite_a_newer_kept_key() {
     let store = TestStore::new();
@@ -11624,37 +11674,38 @@ async fn a_late_rotation_answer_does_not_overwrite_a_newer_kept_key() {
         async {
             gated_a.rpc().until_reached(1).await;
             held_b.rpc().until_held().await;
-            // B's #1 landed; A's first publish is answered 409, A rebuilds and stages #2.
+            // B's #2 landed (A's #1 may be spent); A's first publish is answered 409, A rebuilds and
+            // stages #3.
             gated_a.rpc().opened.set(1);
             gated_a.rpc().until_reached(2).await;
-            assert_eq!(shared.staged_index(&scid).unwrap(), Some(2));
-            // A's #2 lands and A promotes it, all before B hears back.
+            assert_eq!(shared.staged_index(&scid).unwrap(), Some(3));
+            // A's #3 lands and A promotes it, all before B hears back.
             gated_a.rpc().opened.set(2);
             wait_until("A to finish", || a_done.get()).await;
-            assert_eq!(shared.master_index(&scid).unwrap(), Some(2), "A kept #2");
+            assert_eq!(shared.master_index(&scid).unwrap(), Some(3), "A kept #3");
             assert_eq!(shared.staged_index(&scid).unwrap(), None);
             held_b.rpc().release.set(true);
         }
     );
     let by_a = by_a.unwrap();
-    assert_eq!(by_a.index, 2);
+    assert_eq!(by_a.index, 3);
     assert!(by_a.kept.is_ok(), "{:?}", by_a.kept);
     let by_b = by_b.unwrap();
-    assert_eq!(by_b.index, 1);
+    assert_eq!(by_b.index, 2);
     let chain = ad4m_identity_core::fold(&a.events(&did).await.unwrap()).unwrap();
-    assert_eq!(chain.state().masters.len(), 3, "the log is at #2");
+    assert_eq!(chain.state().masters.len(), 4, "the log is at #3");
     assert_eq!(
         shared.master_index(&scid).unwrap(),
-        Some(2),
-        "B's late completion of #1 must not replace the kept #2 (B's kept: {:?})",
+        Some(3),
+        "B's late completion of #2 must not replace the kept #3 (B's kept: {:?})",
         by_b.kept
     );
     let unlocked = shared.unlock(&scid, MasterUse::Link, 0).unwrap();
-    assert_eq!(unlocked.signer(0).unwrap().index(), 2);
-    // B's `kept` names the index the vault keeps (#2), not its own rotation's (#1): the
-    // record entry B would write would mark it holding #2 (its own write fails, master #1
+    assert_eq!(unlocked.signer(0).unwrap().index(), 3);
+    // B's `kept` names the index the vault keeps (#3), not its own rotation's (#2): the
+    // record entry B would write would mark it holding #3 (its own write fails, master #2
     // no longer current).
-    assert_eq!(by_b.kept.as_ref().ok(), Some(&2));
+    assert_eq!(by_b.kept.as_ref().ok(), Some(&3));
     assert!(matches!(&by_b.record, Err(ClientError::Protocol(m)) if m.contains("current master")));
 }
 
@@ -22395,8 +22446,8 @@ fn masters(events: &[Event]) -> usize {
 }
 
 /// A `rotate` no publish of which reached the store stays kept. The next rotation builds its own
-/// (here with another unlink list) and does not send the kept one first, which would rotate the
-/// master twice.
+/// (here with another unlink list) and does not send the kept one first. Nobody can tell that the
+/// store never saw the kept one, so its master #1 is spent and the new one goes on to #2.
 #[tokio::test]
 async fn a_kept_rotate_the_log_never_took_is_built_anew_by_the_next_rotation() {
     let store = TestStore::new();
@@ -22425,10 +22476,10 @@ async fn a_kept_rotate_the_log_never_took_is_built_anew_by_the_next_rotation() {
     )
     .await
     .unwrap();
-    assert_eq!(a.fake().publishes.get(), publishes + 1, "one rotation");
-    assert_eq!((rotated.index, rotated.unlinked), (1, vec![d2]));
+    assert_eq!(a.fake().publishes.get(), publishes + 1, "one append");
+    assert_eq!((rotated.index, rotated.unlinked), (2, vec![d2]));
     let events = a.events(&did).await.unwrap();
-    assert_eq!((events.len(), masters(&events)), (before + 1, 2));
+    assert_eq!((events.len(), masters(&events)), (before + 2, 3));
     assert_eq!(vault.pending_publish(&scid).unwrap(), None);
     assert_eq!(
         vault.head_used(&scid).unwrap().map(|head| head.seq),
@@ -22471,7 +22522,7 @@ async fn a_kept_rotate_whose_seq_was_taken_is_replaced_by_the_next_rotation() {
     let rotated = rotate(&a, &vault, &did, &words, &[], &SystemClock, &OsRandom)
         .await
         .unwrap();
-    assert_eq!(rotated.index, 1);
+    assert_eq!(rotated.index, 2);
     assert_eq!(vault.pending_publish(&scid).unwrap(), None);
     send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
         .await
@@ -22634,6 +22685,12 @@ async fn a_taken_kept_rotate_is_kept_until_the_mark_holds_its_log() {
 /// with another event): the kept one is forgotten and the vault's key is usable again.
 #[tokio::test]
 async fn a_kept_rotate_is_forgotten_once_the_log_rotated_to_its_master() {
+    for cut_off_after_one_try in [true, false] {
+        kept_rotate_after_another_rotation(cut_off_after_one_try).await;
+    }
+}
+
+async fn kept_rotate_after_another_rotation(cut_off_after_one_try: bool) {
     let store = TestStore::new();
     let a = custody(&store, 1);
     let desk = custody(&store, 2);
@@ -22651,16 +22708,28 @@ async fn a_kept_rotate_is_forgotten_once_the_log_rotated_to_its_master() {
     )
     .await;
     rotate_with_failing_publishes(&a, &vault, &did, 74, &[d3], 503, MAX_TRIES).await;
+    if cut_off_after_one_try {
+        vault.discard_staged(&scid, 2, None).unwrap();
+        let key = words::master_key(&words::seed(&words::from_entropy(&[74; 16])), 1).unwrap();
+        let key = ad4m_identity_client::Secret::new(key.to_bytes());
+        let owner = StageToken::new(&OsRandom);
+        vault.stage_master(&scid, 1, key, &owner).unwrap();
+    }
     let other = MemoryVault::new();
     let words = words::from_entropy(&[74; 16]);
     rotate(&a, &other, &did, &words, &[], &SystemClock, &OsRandom)
         .await
         .unwrap();
 
-    // The key the failed rotation staged is the log's current one.
-    refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
+    let refreshed = refresh_master(&a, &vault, &did, &SystemClock, &OsRandom)
         .await
         .unwrap();
+    if !cut_off_after_one_try {
+        // The vault staged #2 only: it asks a holder for #1.
+        assert!(matches!(refreshed, Refreshed::Asked(_)), "{refreshed:?}");
+        assert_eq!(vault.pending_publish(&scid).unwrap(), None);
+        return;
+    }
     send_master(&a, &vault, &did, &d2, &SystemClock, &OsRandom)
         .await
         .unwrap();
@@ -26316,7 +26385,7 @@ async fn a_kept_rotate_is_not_published_again_when_only_a_later_key_is_staged() 
     let (did, d2, before) = with_a_keeper(&a, &desk, &vault, 122).await;
     let scid = ad4m_identity_core::scid_of(&did).unwrap().to_string();
     rotate_with_failing_publishes(&a, &vault, &did, 122, &[], 503, MAX_TRIES).await;
-    assert_eq!(vault.staged_index(&scid).unwrap(), Some(1));
+    assert_eq!(vault.staged_index(&scid).unwrap(), Some(2));
     vault
         .stage_master(
             &scid,

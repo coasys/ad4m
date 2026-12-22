@@ -96,6 +96,17 @@ impl From<WordsError> for Failure {
     }
 }
 
+impl From<crate::rotate_past::RotatePastError> for Failure {
+    fn from(e: crate::rotate_past::RotatePastError) -> Self {
+        use crate::rotate_past::RotatePastError::*;
+        match e {
+            Words(e) => e.into(),
+            Build(e) => e.into(),
+            Log(e) => e.into(),
+        }
+    }
+}
+
 impl From<ad4m_hash_chain::ChainError<FoldError>> for Failure {
     fn from(e: ad4m_hash_chain::ChainError<FoldError>) -> Self {
         failure("log", "Log", crate::error_code(&e))

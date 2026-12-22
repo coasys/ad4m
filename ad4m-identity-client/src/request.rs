@@ -349,7 +349,14 @@ async fn master_log_checked<R: ExecutorRpc>(
             refused = flag == Some(true);
             if flag == Some(false) {
                 if unless_narrowing(holds_named_key(vault, &kept, &chain), narrows)? {
-                    let sent = publish_marking_refusal(executor, vault, &kept, &place).await;
+                    let sent = publish_marking_refusal(
+                        executor,
+                        vault,
+                        &kept.scid,
+                        std::slice::from_ref(&kept),
+                        &place,
+                    )
+                    .await;
                     refused =
                         matches!(&sent, Err(e) if (400..500).contains(&e.code) && e.code != 429);
                     (events, chain) = log_of(executor, did).await?;
@@ -419,7 +426,7 @@ async fn master_log_checked<R: ExecutorRpc>(
     })
 }
 
-/// Sends `event`, kept at `place`, to the executor. A 400 refuses the event itself, so the vault
+/// Sends `events`, the first one kept at `place`, to the executor in one append. A 400 refuses the event itself, so the vault
 /// marks it ([`Vault::mark_publish_refused`]) and no flow sends it again: what was refused once
 /// (a `since` ahead of the store's clock) may pass later and take the seq from what the person
 /// signed instead. It stays kept, since an executor's refusal does not prove the event never
@@ -427,12 +434,13 @@ async fn master_log_checked<R: ExecutorRpc>(
 async fn publish_marking_refusal<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
-    event: &Event,
+    scid: &str,
+    events: &[Event],
     place: &Head,
 ) -> Result<SignedHead, RpcError> {
-    let sent = executor.publish(std::slice::from_ref(event)).await;
+    let sent = executor.publish(events).await;
     if matches!(&sent, Err(e) if e.code == 400) {
-        let _ = vault.mark_publish_refused(&event.scid, place);
+        let _ = vault.mark_publish_refused(scid, place);
     }
     sent
 }
@@ -465,9 +473,51 @@ pub(crate) async fn publish_by_master<R: ExecutorRpc>(
         Err(_) if narrows => {}
         Err(e) => return Err(e.into()),
     }
-    let head = publish_marking_refusal(executor, vault, event, &place).await?;
+    let events = std::slice::from_ref(event);
+    let head = publish_marking_refusal(executor, vault, &event.scid, events, &place).await?;
     mark_published(vault, chain, event);
     Ok(head)
+}
+
+/// [`publish_by_master`] for the `rotates` of one rotation (one, or two in one append:
+/// `ad4m_identity_core::rotate_past`). The vault keeps the first: it names the seq that another
+/// event can take and the master key that is spent then, so a later rotation, in this call or in
+/// another one, knows to go past that key.
+pub(crate) async fn publish_rotates<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    chain: &KelChain,
+    rotates: &[Event],
+    replaces: Option<&Head>,
+) -> Result<SignedHead, ClientError> {
+    let [first, ..] = rotates else {
+        return Err(ClientError::Protocol("a rotation without an event".into()));
+    };
+    if !vault.keep_publish(first, replaces)? {
+        return Err(ClientError::SignedMeanwhile { seq: first.seq });
+    }
+    let place = place_of(first)?;
+    let head = publish_marking_refusal(executor, vault, &first.scid, rotates, &place).await?;
+    mark_rotated(vault, chain, rotates);
+    Ok(head)
+}
+
+/// [`mark_published`] for a rotation in the log: the mark goes to its last event, and the kept
+/// first one is forgotten once the mark is there.
+pub(crate) fn mark_rotated(vault: &dyn Vault, chain: &KelChain, rotates: &[Event]) {
+    let (Some(first), Some(last)) = (rotates.first(), rotates.last()) else {
+        return;
+    };
+    mark_published(vault, chain, first);
+    if rotates.len() > 1 {
+        if let Ok(place) = place_of(last) {
+            // The rotation goes on from `first`, which `chain` may be too old to show.
+            let before = place_of(first).ok();
+            let _ = vault.mark_head_used(&last.scid, &place, &|mark| {
+                shows(chain, mark) || Some(mark) == before.as_ref()
+            });
+        }
+    }
 }
 
 /// `event`, which a master key signed, is in the log: the head mark takes it over from the kept

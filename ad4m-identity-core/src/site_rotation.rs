@@ -20,9 +20,8 @@
 //! nothing after. [`WordsRotation::build`] refuses while the log holds a device the person was not
 //! asked about.
 //!
-//! When another event wins the place, the store records the rotation it refused as a fork by master
-//! key *n*+1, and freezes the identity once that key is current. So the next build takes the
-//! refused [`Pending`] and rotates twice in the same append, to *n*+2, which no fork names.
+//! When another event wins the place, the next build takes the refused [`Pending`] and rotates past
+//! its master key ([`crate::rotate_past`]).
 //!
 //! Like [`crate::holder`]: no I/O, no clock.
 
@@ -31,11 +30,12 @@ use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::build::{revoke, rotate, Signer};
+use crate::build::{revoke, Signer};
 use crate::holder::{at_head, failure, malformed, seed_of, sign_store_request, Failure, MasterKey};
 use crate::inbox::{seal, sign_payload, InboxAddress, InboxBody, MASTER_TTL_S};
 use crate::link::may_keep_master;
 use crate::record::{held_master, DeviceKind, HoldsMaster, PrivateRecord};
+use crate::rotate_past::rotate_past;
 use crate::site_record::{clean_name, Marks};
 use crate::words::{self, Seed};
 use crate::{did_of, event_hash, Event, KelChain, KeyId, KeyLife, KeyState, Op};
@@ -174,16 +174,6 @@ impl WordsRotation {
         Ok(words::master_key(&self.seed, index)?.key())
     }
 
-    /// The `rotate` to master key `index` at the head of `chain`, which takes it.
-    fn rotate(&self, chain: &mut KelChain, index: u32, unlink: &[KeyId]) -> Result<Event, Failure> {
-        let signer = words::master_key(&self.seed, index)?;
-        let salt = bs58::encode(words::salt(&self.seed, index)).into_string();
-        let (next, _) = words::next_commitment(&self.seed, index + 1)?;
-        let event = rotate(chain, &signer, &salt, Some(next), unlink)?;
-        crate::import(chain, std::slice::from_ref(&event))?;
-        Ok(event)
-    }
-
     /// The rotation at the head of `events`, with the new master key. Nothing is public yet: the
     /// page first seals the key beside the one it has, and keeps the [`Pending`].
     ///
@@ -244,11 +234,12 @@ impl WordsRotation {
         let revoked = unrevoked(state, &choice.revoke);
 
         let mut signer = words::master_key(&self.seed, index)?;
-        let mut out = vec![self.rotate(&mut chain, index, &ending)?];
-        if refused.is_some_and(|p| rotates_to(p, &signer.key())) {
+        let spent = refused.is_some_and(|p| rotates_to(p, &signer.key()));
+        let mut out = rotate_past(&chain, &self.seed, index, &ending, spent)?;
+        crate::import(&mut chain, &out)?;
+        if spent {
             index += 1;
             signer = words::master_key(&self.seed, index)?;
-            out.push(self.rotate(&mut chain, index, &[])?);
         }
         if !revoked.is_empty() {
             let event = revoke(&chain, &signer, &revoked, choice.since)?;

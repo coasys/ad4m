@@ -37,6 +37,8 @@ pub mod build;
 #[cfg(all(feature = "build", feature = "words"))]
 pub mod holder;
 #[cfg(all(feature = "build", feature = "words"))]
+pub mod rotate_past;
+#[cfg(all(feature = "build", feature = "words"))]
 pub mod site_key;
 #[cfg(all(feature = "build", feature = "words"))]
 pub mod site_record;

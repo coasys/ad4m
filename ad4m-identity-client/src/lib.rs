@@ -289,6 +289,17 @@ impl From<RpcError> for ClientError {
     }
 }
 
+impl From<ad4m_identity_core::rotate_past::RotatePastError> for ClientError {
+    fn from(e: ad4m_identity_core::rotate_past::RotatePastError) -> Self {
+        use ad4m_identity_core::rotate_past::RotatePastError::*;
+        match e {
+            Words(e) => e.into(),
+            Build(e) => e.into(),
+            Log(e) => ClientError::Fold(ad4m_identity_core::error_code(&e).to_string()),
+        }
+    }
+}
+
 /// `fold` of `events`, as the client checks every log it reads.
 pub(crate) fn fold(
     events: &[ad4m_identity_core::Event],

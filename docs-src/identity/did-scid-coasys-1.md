@@ -699,6 +699,11 @@ Coasys identity store adds these checks:
   someone who holds the 12 words (the recovery secret, and so the committed next key) a freeze
   lasts only until they append that `rotate` themselves; this is inherent to pre-rotation, where
   whoever holds the next key is the owner as far as the log can tell.
+- **A refused rotation spends its master.** A `rotate` that another event beat to its seq is such
+  a fork, by master *n*+1. A wallet that sent a `rotate` which the log does not hold (refused, or
+  its answer lost) must not rotate to *n*+1 alone after it: it sends two `rotate`s in one append,
+  to *n*+1 and on to *n*+2. Else anyone who holds master *n* can freeze the identity with one event
+  at the moment the owner rotates.
 - **Length cap.** The store holds at most 16 384 events per log (seqs 0 to 16 383), the most
   the executor's resolver reads (64 pages of 256 events, section 13), and refuses an append
   whose last event would lie past it (`400 log-full`). A log that reaches the cap can take no
