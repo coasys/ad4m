@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-264 methods: Cap 86, CapAnyPointer 1, Executor 43, Open 9, Operator 50, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 24.
+276 methods: Cap 91, CapAnyPointer 3, Executor 43, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -278,20 +278,32 @@ the guard checked:
 | `ai.updateEndpoint` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateModel` | `Executor(artificial intelligence:UPDATE)` |
 | `ai.updateTask` | `Owns(Task task.taskId, artificial intelligence:CREATE)` |
+| `data.exportChunk` | `CapAnyPointer(perspective:READ)` |
+| `data.exportPrepare` | `CapAnyPointer(perspective:READ)` |
+| `data.importBegin` | `Cap(perspective:CREATE)` |
+| `data.importChunk` | `Cap(perspective:CREATE)` |
+| `data.importCommit` | `Cap(perspective:CREATE)` |
 | `expression.create` | `Cap(expression:CREATE)` |
 | `expression.get` | `Cap(expression:READ)` |
 | `expression.getMany` | `Cap(expression:READ)` |
 | `expression.getRaw` | `Cap(expression:READ)` |
 | `expression.interact` | `Cap(expression:UPDATE)` |
 | `expression.interactions` | `Cap(expression:READ)` |
+| `host.createInvite` | `Operator` |
+| `host.info` | `Open` |
+| `host.join` | `Open` |
+| `host.joinStatus` | `Open` |
+| `host.leave` | `Cap(runtime.hosting:UPDATE)` |
+| `host.listInvites` | `Operator` |
+| `host.policy` | `Operator` |
+| `host.removeTenant` | `Operator` |
+| `host.revokeInvite` | `Operator` |
+| `host.setPolicy` | `Operator` |
+| `host.tenants` | `Operator` |
+| `host.usage` | `Cap(runtime.hosting:READ)` |
 | `hosting.info` | `Cap(runtime.hosting:READ)` |
-| `hosting.payoutConfig` | `Operator` |
-| `hosting.payoutLog` | `Operator` |
-| `hosting.payoutNow` | `Operator`, local only |
-| `hosting.payoutStatus` | `Operator` |
 | `hosting.requestPayment` | `Cap(runtime.hosting:UPDATE)` |
 | `hosting.setHotWallet` | `Cap(agent:UPDATE)` |
-| `hosting.setPayoutConfig` | `Operator`, local only |
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
@@ -594,7 +606,7 @@ them against those two guards.
   the same frame a failed check sends. A grant revoked before the socket starts serving gives an
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
-  `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
+  `user.logout` gets its answer (the SDK rejects only the call a 401 reply answers, and fails auth when the socket closes, or after a 2 s safety timer, so a call that ends its own session still gets its reply); each call's `cancel_token` is a child of the socket's token, so
   calls still running are cancelled (401), except mutations that already attempted a language
   interaction: those finish to retain their result or partial-effects error. A socket whose token opens no session is closed
   by `close_refused` right after the upgrade, which then reads (and ignores) what the client

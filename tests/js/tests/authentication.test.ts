@@ -29,7 +29,7 @@ describe("Authentication integration tests", () => {
         before(() => {
             fs.removeSync(appDataPath);
             fs.mkdirSync(appDataPath, { recursive: true });
-            execFileSync(executorBin, ["init", "--data-path", appDataPath, "--network-bootstrap-seed", bootstrapSeedPath]);
+            execFileSync(executorBin, ["init", "--data-path", appDataPath, "--bootstrap-seed", bootstrapSeedPath]);
         })
 
         after(() => {

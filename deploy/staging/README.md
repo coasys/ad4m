@@ -9,6 +9,9 @@ rollback) is [`docs-src/headless-executor.md`](../../docs-src/headless-executor.
 this file is what is specific to staging: its hosts, paths, the update
 script, its status values and the ways to recover from a failed deploy.
 
+The dev executor on this machine reuses this script through environment
+variables ([`deploy/dev/README.md`](../dev/README.md)).
+
 Every step is one command with the output to expect. Run them as `marvin`,
 from a checkout of this repository. **Never print a secret.** Secrets are
 generated straight into their files; the executor and `agent.mjs` read them
@@ -68,8 +71,8 @@ the build that ran before is started again. A commit that failed to build or
 failed that check is not tried again until `staging` moves on.
 
 The build is the CircleCI build job: `cargo build --release` in `cli`, no
-features. Before it, `node scripts/network-seed.cjs staging` seals the committed
-seed (a development seed) as staging; after it, `network-seed.cjs check` confirms
+features. Before it, `node scripts/universe-seed.cjs staging` seals the committed
+seed (a development seed) as staging; after it, `universe-seed.cjs check` confirms
 the binary compiles in the staging seed. An unsealed build is a development build
 and refuses the staging data folder. The executor runs no models in-process. Its AI goes to model servers
 that run as their own services on the host (Ollama for chat and embeddings, an
@@ -325,7 +328,7 @@ outcome.
 | `rolled_back: <sha> failed the gate; <previous> runs again` | The new build did not get healthy and unlocked in 180 s; the previous build runs on the data from before the deploy |
 | `waiting: origin/staging lacks #1215 PR1 (--config)` | `staging` cannot run this unit yet; nothing deployed |
 | `error: deploying <sha> failed before its check; <old sha> runs again` | A step after the stop failed (the snapshot, for example); the old build was started again; `journalctl --user -u ad4m-staging-update` has the error |
-| `rolled_back: the deploy of <sha> was interrupted; <previous> runs again` | An update was killed during the check of `<sha>` (a reboot, the OOM killer, a stopped update service); the next run rolled it back as if it had failed the check |
+| `rolled_back: the deploy of <sha> was interrupted; <previous> runs again` | An update was killed during the check of `<sha>` (a reboot, the OOM killer, a stopped update service); the next run rolled it back as if it had failed the check. If that rollback was killed while it copied the snapshot back, the run after it keeps the data of `<sha>` in `~/.ad4m-staging.failed` (`restoring` in `status.json` marks the unfinished restore), drops the half-copied data directory and copies the snapshot again |
 | `error: the deploy of <sha> was interrupted while <deployed> was stopped; <deployed> runs again` | An update was killed while the deployed build was stopped: during the snapshot, or after a failed check's rollback had restored the data but before it started the build. The next run started the deployed build again; a `<sha>` that had failed its check stays skipped, one killed during the snapshot is built again |
 | `error: current is <sha>, but status.json names no deployed build (an interrupted first deploy, or a lost status.json); left to the operator` | `status.json` has no `deployed_sha`, but `current` names a build. Nothing was stopped, moved or built, and every run stops here until this is resolved by hand; see "Roll back" |
 | `rolling back by hand from <new sha> to <previous sha>` | A rollback by hand is running |

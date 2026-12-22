@@ -731,6 +731,30 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
+    // The host.
+    (
+        "host.join",
+        || json!({ "didScid": "did:scid:coasys:1:Qm", "offer": "coasys:offer:1:x", "inviteSecret": null }),
+    ),
+    ("host.joinStatus", || json!({ "joinHandle": "h" })),
+    ("host.leave", || json!({ "keepData": true })),
+    (
+        "data.exportChunk",
+        || json!({ "exportId": "e", "index": 0 }),
+    ),
+    ("data.importBegin", || json!({ "size": 1, "sha256": "00" })),
+    (
+        "data.importChunk",
+        || json!({ "importId": "i", "index": 0, "data": "" }),
+    ),
+    ("data.importCommit", || json!({ "importId": "i" })),
+    ("host.setPolicy", || json!({ "signup": "no_one" })),
+    (
+        "host.createInvite",
+        || json!({ "expiresInDays": 7, "note": null }),
+    ),
+    ("host.revokeInvite", || json!({ "inviteId": "i" })),
+    ("host.removeTenant", || json!({ "tenantId": "t" })),
     (
         "identity.signHolderFact",
         || json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
@@ -1395,6 +1419,8 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
 /// with an unrelated narrow capability cannot end the user's logins and apps.
 #[tokio::test]
 async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = context(Caller::UserAppWithout, None);
     let refused = map
@@ -1415,6 +1441,8 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
 /// the admin credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
 #[tokio::test]
 async fn only_the_operator_binds_the_main_agent_to_an_identity() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = RequestContext::app_for_test(vec![
         crate::agent::capabilities::AGENT_SIGN_CAPABILITY.clone(),
@@ -1515,6 +1543,13 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "ai.localRemove",
             "ai.localStart",
             "ai.localStop",
+            "host.createInvite",
+            "host.listInvites",
+            "host.policy",
+            "host.removeTenant",
+            "host.revokeInvite",
+            "host.setPolicy",
+            "host.tenants",
             "hosting.payoutConfig",
             "hosting.payoutLog",
             "hosting.payoutNow",
@@ -1990,6 +2025,9 @@ fn only_methods_whose_guard_checks_no_capability_are_open() {
         open,
         vec![
             "agent.isLocked",
+            "host.info",
+            "host.join",
+            "host.joinStatus",
             "runtime.freeHostingEnabled",
             "runtime.info",
             "runtime.tlsDomain",

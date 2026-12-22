@@ -34,6 +34,8 @@ setup() {
     export EXECUTOR_PUBLISH_DIR="$TMP/publish"
     export COASYS_SPACES_NO_BUILD=1
     unset COASYS_SPACES_FORCE WE_REF
+    # The CI job that runs these tests has its own build number; a run by hand has none.
+    unset CIRCLE_BUILD_NUM PERF_RUN_ID PERF_ARTIFACTS_DIR
     mkdir -p "$EXECUTOR_PUBLISH_DIR"
 }
 
@@ -139,6 +141,7 @@ test_preflight() {
 
     # record notes the WE commit the clone had.
     mkdir -p "$COASYS_SPACES_WORK" && echo "$WE_HEAD" >"$COASYS_SPACES_WORK/we.sha"
+    suite_passed
     bash "$SCRIPT" record >/dev/null || fail "record failed"
     [ "$(cat "$COASYS_SPACES_STATE/last-success")" = "$SHA $WE_HEAD real qwen3.8-27b-48k ctx16384" ] ||
         fail "record wrote the wrong key: $(cat "$COASYS_SPACES_STATE/last-success")"
@@ -166,6 +169,7 @@ test_dirty_checkout_is_not_recorded() {
     make_we
     mkdir -p "$COASYS_SPACES_WORK" && echo "$WE_HEAD" >"$COASYS_SPACES_WORK/we.sha"
     preflight_exits 0
+    suite_passed
     bash "$SCRIPT" record >/dev/null || fail "record failed"
     preflight_exits 10
 
@@ -173,6 +177,7 @@ test_dirty_checkout_is_not_recorded() {
     preflight_exits 0
     grep -qF "will not be recorded" <<<"$out" || fail "preflight does not say the run is not recorded: $out"
     rm "$COASYS_SPACES_STATE/last-success"
+    suite_passed
     out="$(bash "$SCRIPT" record 2>&1)" || fail "record failed on a dirty checkout: $out"
     [ ! -e "$COASYS_SPACES_STATE/last-success" ] || fail "a dirty checkout was recorded as a pass"
 
@@ -182,9 +187,42 @@ test_dirty_checkout_is_not_recorded() {
     grep -qF "will not be recorded" <<<"$out" || fail "an untracked file does not count as a change: $out"
 }
 
+# A step stopped mid-report (a cancel or a timeout sends SIGTERM to its process group) still
+# deletes the recorded calls, so they never reach the upload.
+test_rpc_report_stopped_leaves_no_calls() {
+    local work="$COASYS_SPACES_WORK" art="$COASYS_SPACES_ARTIFACTS" pid
+    mkdir -p "$work/ad4m-devtools/scripts" "$art/rpc"
+    echo '[]' >"$art/rpc/dev-1.json"
+    printf 'import { writeFileSync } from "node:fs";\nwriteFileSync(%s, "");\nsetTimeout(() => {}, 60000);\n' \
+        "'$TMP/report-started'" >"$work/ad4m-devtools/scripts/rpc-report.mjs"
+    setsid bash "$SCRIPT" rpc-report coasys-spaces >/dev/null 2>&1 &
+    pid=$!
+    for _ in $(seq 100); do [ -e "$TMP/report-started" ] && break; sleep 0.1; done
+    [ -e "$TMP/report-started" ] || fail "the report never started"
+    kill -TERM -- "-$pid"
+    wait "$pid" 2>/dev/null || true
+    [ ! -e "$art/rpc" ] || fail "a stopped report left the recorded calls: $(ls -A "$art/rpc")"
+}
+
+suite_passed() {
+    mkdir -p "$COASYS_SPACES_ARTIFACTS" && echo 0 >"$COASYS_SPACES_ARTIFACTS/test.exit"
+}
+
 test_record_needs_we_sha() {
+    suite_passed
     bash "$SCRIPT" record >/dev/null 2>&1 && fail "record passed without a cloned WE commit"
     [ ! -e "$COASYS_SPACES_STATE/last-success" ] || fail "record wrote a pair without a WE commit"
+}
+
+# CI goes on after a failed suite (the history key loads after it); record is the job's verdict.
+test_record_needs_a_passed_suite() {
+    mkdir -p "$COASYS_SPACES_WORK" "$COASYS_SPACES_ARTIFACTS" && echo "$SHA" >"$COASYS_SPACES_WORK/we.sha"
+    out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed with no suite result"
+    grep -qF "test.exit: none" <<<"$out" || fail "record does not name the missing result: $out"
+    echo 3 >"$COASYS_SPACES_ARTIFACTS/test.exit"
+    out="$(bash "$SCRIPT" record 2>&1)" && fail "record passed after a failed suite"
+    grep -qF "test.exit: 3" <<<"$out" || fail "record does not name the suite's status: $out"
+    [ ! -e "$COASYS_SPACES_STATE/last-success" ] || fail "a failed suite was recorded as a pass"
 }
 
 test_we_ref_must_be_a_name() {
@@ -247,6 +285,117 @@ test_test_needs_the_suite() {
     done
 }
 
+# The devtools step never fails the job: a ref that is no commit, or a build that cannot fetch, leaves
+# no devtools-inject (the suite then runs without a trace); a build of the pinned commit is not
+# made twice.
+test_devtools_step_never_fails_and_builds_once() {
+    local ref=0123456789abcdef0123456789abcdef01234567 marker="$COASYS_SPACES_WORK/devtools-inject"
+    out="$(AD4M_DEVTOOLS_REF=main bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed on a ref that is no commit: $out"
+    [ ! -e "$marker" ] || fail "an inject is named for a ref that is no commit"
+    # No network: the fetch fails.
+    out="$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.file:///nonexistent/.insteadOf GIT_CONFIG_VALUE_0=https://github.com/ \
+        AD4M_DEVTOOLS_REF=$ref bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed when the fetch failed: $out"
+    grep -qF "did not build; the suite runs without a trace" <<<"$out" || fail "the failure is not logged: $out"
+    [ ! -e "$marker" ] || fail "an inject is named after a failed build"
+    # The fetch works and the build fails after it wrote the inject: no .built, no partial build
+    # (bash ignores `set -e` in a subshell on the left of `||`).
+    local repo="$TMP/devtools.git" sha bin="$COASYS_SPACES_WORK/pnpm/node_modules/.bin"
+    git init -q "$repo"
+    git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
+    sha="$(git -C "$repo" rev-parse HEAD)"
+    mkdir -p "$COASYS_SPACES_WORK/we" "$bin"
+    echo '{"name":"we","packageManager":"pnpm@1.0.0"}' >"$COASYS_SPACES_WORK/we/package.json"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n--version) echo 1.0.0 ;;\nbuild) mkdir -p packages/extension/dist && : >packages/extension/dist/page-inject.js && exit 1 ;;\nesac\n' >"$bin/pnpm"
+    chmod +x "$bin/pnpm"
+    out="$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$repo.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/coasys/ad4m-devtools.git \
+        AD4M_DEVTOOLS_REF="$sha" bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed when the build failed: $out"
+    grep -qF "did not build; the suite runs without a trace" <<<"$out" || fail "a failed build is not logged: $out"
+    [ ! -e "$marker" ] || fail "an inject is named after a failed build: $out"
+    [ ! -e "$COASYS_SPACES_WORK/ad4m-devtools" ] || fail "a failed build left its checkout: $(ls -A "$COASYS_SPACES_WORK/ad4m-devtools")"
+    rm -rf "$COASYS_SPACES_WORK/we" "$COASYS_SPACES_WORK/pnpm"
+    # Built for this commit: no fetch, no build.
+    mkdir -p "$COASYS_SPACES_WORK/ad4m-devtools/packages/extension/dist"
+    : >"$COASYS_SPACES_WORK/ad4m-devtools/packages/extension/dist/page-inject.js"
+    echo "$ref" >"$COASYS_SPACES_WORK/ad4m-devtools/.built"
+    out="$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.file:///nonexistent/.insteadOf GIT_CONFIG_VALUE_0=https://github.com/ \
+        AD4M_DEVTOOLS_REF=$ref bash "$SCRIPT" devtools 2>&1)" || fail "devtools failed on a built commit: $out"
+    [ "$(cat "$marker")" = "$COASYS_SPACES_WORK/ad4m-devtools/packages/extension/dist/page-inject.js" ] ||
+        fail "the built inject is not named: $(cat "$marker" 2>/dev/null)"
+}
+
+# The test step hands the built inject to the suite, and writes the suite's exit status to test.exit.
+test_test_hands_the_inject_to_the_suite_and_notes_the_exit() {
+    local work="$COASYS_SPACES_WORK" bin="$COASYS_SPACES_WORK/pnpm/node_modules/.bin"
+    mkdir -p "$work/we/apps/we-web" "$bin"
+    echo '{"name":"we","packageManager":"pnpm@1.0.0"}' >"$work/we/package.json"
+    echo '{"name":"@we/app-web","scripts":{"test:spaces":"true"}}' >"$work/we/apps/we-web/package.json"
+    : >"$work/ad4m-executor" && chmod 755 "$work/ad4m-executor"
+    printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo 1.0.0; exit 0; }\necho "${AD4M_DEVTOOLS_INJECT:-none}" >"%s/seen"\nexit "${FAKE_EXIT:-0}"\n' "$TMP" >"$bin/pnpm"
+    chmod +x "$bin/pnpm"
+    bash "$SCRIPT" test >/dev/null 2>&1 || fail "test failed with a passing suite"
+    [ "$(cat "$TMP/seen")" = none ] || fail "the suite got an inject that was not built: $(cat "$TMP/seen")"
+    [ "$(cat "$COASYS_SPACES_ARTIFACTS/test.exit")" = 0 ] || fail "test.exit of a passing suite"
+    : >"$work/inject.js"
+    echo "$work/inject.js" >"$work/devtools-inject"
+    FAKE_EXIT=3 bash "$SCRIPT" test >/dev/null 2>&1 && fail "test passed with a failing suite"
+    [ "$(cat "$TMP/seen")" = "$work/inject.js" ] || fail "the suite did not get the inject: $(cat "$TMP/seen")"
+    [ "$(cat "$COASYS_SPACES_ARTIFACTS/test.exit")" = 3 ] || fail "test.exit of a failing suite: $(cat "$COASYS_SPACES_ARTIFACTS/test.exit")"
+}
+
+# The call report: totals line, metrics for the history under `rpc.*`, a record of a passed or failed
+# run (only a passed one is checked). With no trace: "rpc: no trace" and nothing recorded.
+test_rpc_report_and_perf() {
+    local work="$COASYS_SPACES_WORK" art="$COASYS_SPACES_ARTIFACTS"
+    mkdir -p "$TMP/ad4m/scripts/perf" "$work/ad4m-devtools/scripts" "$art/rpc" "$work/we/apps/we-web/dist"
+    for tool in record check report; do
+        printf '#!/usr/bin/env bash\necho "%s $*" >>"%s/perf-calls"\n' "$tool" "$TMP" >"$TMP/ad4m/scripts/perf/$tool"
+        chmod +x "$TMP/ad4m/scripts/perf/$tool"
+    done
+    out="$(bash "$SCRIPT" rpc-report coasys-spaces 2>&1)" || fail "rpc-report failed: $out"
+    [ "$(tail -1 <<<"$out")" = "rpc: no trace" ] || fail "no 'no trace' without recorded calls: $out"
+    bash "$SCRIPT" perf >/dev/null 2>&1 || fail "perf failed without a trace"
+    [ ! -e "$TMP/perf-calls" ] || fail "recorded without a trace: $(cat "$TMP/perf-calls")"
+    # Recorded calls with no reporter to read them: deleted all the same.
+    mkdir -p "$art/rpc" && echo '[]' >"$art/rpc/dev-1.json"
+    mv "$work/ad4m-devtools/scripts" "$work/ad4m-devtools/scripts.off"
+    out="$(bash "$SCRIPT" rpc-report coasys-spaces 2>&1)" || fail "rpc-report failed with no reporter: $out"
+    [ ! -e "$art/rpc" ] || fail "the recorded calls stayed with no reporter"
+    mv "$work/ad4m-devtools/scripts.off" "$work/ad4m-devtools/scripts"
+    mkdir -p "$art/rpc" && echo '[]' >"$art/rpc/dev-1.json"
+    cat >"$work/ad4m-devtools/scripts/rpc-report.mjs" <<'EOF'
+import { writeFileSync, mkdirSync } from 'node:fs';
+const a = process.argv.slice(2);
+const out = a[a.indexOf('--out') + 1];
+const label = a[a.indexOf('--label') + 1];
+mkdirSync(out, { recursive: true });
+writeFileSync(`${out}/args.txt`, a.join(' '));
+// Two exports and their total, as the report writes them for several files.
+const rec = (exp, calls, peak, p95) => [
+  { metric: 'rpc.calls', value: calls, unit: 'count', better: 'lower', params: { export: exp } },
+  { metric: 'rpc.peak_in_flight', value: peak, unit: 'count', better: 'lower', params: { export: exp } },
+  { metric: 'rpc.p95_ms', value: p95, unit: 'ms', better: 'lower', params: { export: exp } },
+];
+writeFileSync(`${out}/rpc-metrics.json`, JSON.stringify({ metrics: [...rec(`${label}-1`, 100, 50, 900), ...rec(`${label}-2`, 245, 60, 800), ...rec('total', 345, 106, 2213)] }));
+EOF
+    out="$(bash "$SCRIPT" rpc-report coasys-spaces 2>&1)" || fail "rpc-report failed: $out"
+    [ "$(tail -1 <<<"$out")" = "rpc: 345 calls, peak 106 in flight, p95 2213 ms" ] || fail "totals line: $out"
+    # Every request and answer in full: never uploaded with the artifacts.
+    [ ! -e "$art/rpc" ] || fail "the recorded calls stayed after the report: $(ls -A "$art/rpc")"
+    [ "$(cat "$art/rpc-report/args.txt")" = "$art/rpc/dev-1.json --out $art/rpc-report --label coasys-spaces --sourcemaps $work/we/apps/we-web/dist" ] ||
+        fail "report called as: $(cat "$art/rpc-report/args.txt")"
+    [ "$(bash "$SCRIPT" rpc-summary)" = "rpc: 345 calls, peak 106 in flight, p95 2213 ms" ] || fail "rpc-summary"
+    echo 0 >"$art/test.exit"
+    bash "$SCRIPT" perf >/dev/null 2>&1 || fail "perf failed"
+    grep -qE "^record --job coasys-spaces --ad4m-sha $SHA --run-id local-coasys-spaces-[0-9TZ]+ --status passed $art/rpc-report/rpc-metrics.json$" "$TMP/perf-calls" ||
+        fail "record: $(cat "$TMP/perf-calls")"
+    grep -qE '^check --job coasys-spaces --run-id local-coasys-spaces-' "$TMP/perf-calls" || fail "a passed run is not checked"
+    rm "$TMP/perf-calls"
+    echo 3 >"$art/test.exit"
+    bash "$SCRIPT" perf >/dev/null 2>&1 || fail "perf failed on a failed run"
+    grep -q -- '--status failed' "$TMP/perf-calls" || fail "a failed run is not recorded as failed: $(cat "$TMP/perf-calls")"
+    ! grep -q '^check' "$TMP/perf-calls" || fail "a failed run is checked"
+}
+
 # A model server on a free port that lists the given model ids at /v1/models. With OLLAMA=1 it
 # also answers Ollama's /api/version, /api/show (num_ctx $OWN_CTX when set) and /api/create, and
 # writes each create request to $TMP/created.
@@ -283,6 +432,16 @@ serve_models() {
     export COASYS_SPACES_LLM_BASE_URL
 }
 
+# A we-web without @coasys/ad4m fails the install check as missing, not as a wrong resolution.
+test_check_override_missing_package() {
+    local body out
+    body="$(sed -n '/^check_override() {/,/^}/p' "$SOURCE")"
+    [ -n "$body" ] || { fail "check_override not found in the script"; return; }
+    mkdir -p "$TMP/we/apps/we-web/node_modules/@coasys"
+    out="$(WE_DIR="$TMP/we" WORK="$TMP/work" bash -c 'log() { echo "coasys-spaces: $*"; }; die() { echo "coasys-spaces: ERROR: $*" >&2; exit 1; }; '"$body"'; check_override ad4m /nonexistent.tgz' 2>&1)" &&
+        fail "a we-web without @coasys/ad4m passed the check"
+    grep -qF "we-web has no @coasys/ad4m" <<<"$out" || fail "a missing ad4m is not reported: $out"
+}
 test_llm_check() {
     serve_models "llama3:8b" "gemma3:12b"
     COASYS_SPACES_LLM_MODEL=gemma3:12b bash "$SCRIPT" llm-check >/dev/null 2>&1 || fail "llm-check failed with the model served"
@@ -337,10 +496,11 @@ test_llm_context_window() {
 
 for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_executor_checksum_mismatch test_executor_other_commit test_executor_size_mismatch \
-    test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_we_ref_must_be_a_name \
+    test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_record_needs_a_passed_suite test_rpc_report_stopped_leaves_no_calls test_we_ref_must_be_a_name \
     test_sdk_needs_the_checkout_at_ad4m_sha test_chromium_package test_test_records_llm_registration \
-    test_test_needs_the_suite test_llm_check \
-    test_llm_context_window; do
+    test_test_needs_the_suite test_check_override_missing_package test_llm_check \
+    test_llm_context_window test_devtools_step_never_fails_and_builds_once \
+    test_test_hands_the_inject_to_the_suite_and_notes_the_exit test_rpc_report_and_perf; do
     echo "$t"
     setup
     "$t"

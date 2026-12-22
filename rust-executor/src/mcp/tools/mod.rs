@@ -290,6 +290,7 @@ pub(crate) fn request_context(session: Arc<Session>) -> crate::types::RequestCon
         session,
         connection_id: None,
         peer: None,
+        client_ip: None,
         query_slots: None,
     }
 }
@@ -909,13 +910,14 @@ pub(crate) mod test_support {
             use crate::runtime_service::RuntimeService as Service;
             let dir = tempfile::tempdir().expect("a temp dir");
             let seed = dir.path().join("seed.json");
-            let empty = json!({
-                "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-                "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-                "languageLanguageBundle": "",
-            });
+            let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+                universe: crate::runtime_service::selected_universe(),
+                ..Default::default()
+            })
+            .expect("a seed serialises");
             std::fs::write(&seed, empty.to_string()).expect("a seed file");
-            Service::init_global_instance(seed.to_string_lossy().into_owned());
+            Service::init_global_instance(seed.to_string_lossy().into_owned())
+                .expect("the seed loads");
             RuntimeService
         }
     }

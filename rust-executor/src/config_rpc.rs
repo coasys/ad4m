@@ -173,6 +173,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("app_data_path", KeyClass::Machine),
     ("hc_admin_port", KeyClass::Machine),
     ("hc_app_port", KeyClass::Machine),
+    ("host", KeyClass::Machine),
     ("identity", KeyClass::Machine),
     ("local_ai_device", KeyClass::Machine),
     ("local_ai_dir", KeyClass::Machine),
@@ -358,7 +359,8 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     // The credential and the flag that allows none are not in the file: this start's.
     next.admin_credential.clone_from(&start.admin_credential);
     next.insecure_no_admin_credential = start.insecure_no_admin_credential;
-    next.check_admin_credential()
+    next.check_admin_credential()?;
+    next.check_public_service_urls()
 }
 
 /// Writes `values` to `file`: a temporary file in the same folder, mode 0600, `fsync`, then a
@@ -590,6 +592,7 @@ mod tests {
             identity: Some(Default::default()),
             log_dir: Some("a".into()),
             public_origins: Some(vec!["https://a.example".into()]),
+            host: Some(Default::default()),
             ai_endpoints: Some(Vec::new()),
             ai_models: Some(Vec::new()),
             ai_defaults: Some(Default::default()),

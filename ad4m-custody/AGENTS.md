@@ -13,11 +13,11 @@ data-protection keychain requires: an unsigned or ad-hoc-signed build, as a dev 
 writes and deletes a test item once at start: only a write shows the missing entitlement, a read
 finds nothing; then a file holds a new key behind a passphrase). The place is
 decided per identity, not for the whole app: the folder (`host::custody_dir`) is shared by every
-account and every desktop app of the same network on the computer (a production app has its own folder,
+account and every desktop app of the same universe on the computer (a production app has its own folder,
 and its names in the keychain and the Secret Service start with `production:`, `host::secret_namespace`;
 a development build, one nobody sealed, has the folder `coasys-dev` and the prefix `development:`;
-staging keeps the folder and the bare names of the builds made before the networks split, which
-were staging builds, so their keys stay found and a production build never sees them; `host::Network` is `ad4m_ldk::network::Network`), so each key is used wherever it already rests — a
+staging keeps the folder and the bare names of the builds made before the universes split, which
+were staging builds, so their keys stay found and a production build never sees them; `host::Universe` is `ad4m_ldk::universe::Universe`), so each key is used wherever it already rests — a
 `<scid>.bin` stays in the file, opened with its passphrase, while another identity's key in the
 keychain beside it asks for none — and only a new key goes to the keychain or the Secret Service
 when this build can use one. Nothing moves on its own; a key kept on both sides, or a store that
@@ -79,10 +79,10 @@ ended — never a screen. See each app's `DEVELOPMENT.md`.
 
 ## The sidecar
 
-`ad4m-custody --executor-port <port> --network <development|staging|production> [--custody-dir <dir>]`. The
-network is required (exit 2 without it): an app of one network keeps its master keys, pending incepts and
+`ad4m-custody --executor-port <port> --universe <development|staging|production|local> [--custody-dir <dir>]`. The
+universe is required (exit 2 without it): an app of one universe keeps its master keys, pending incepts and
 Secret Service / keychain item names apart from the other two's (see below). A `--custody-dir` override must
-name a different directory for each network, or the two share one file vault. It reaches the executor with the
+name a different directory for each universe, or the two share one file vault. It reaches the executor with the
 **custody credential** — the one the executor's `--custody-channel` admits, distinct from the admin
 credential the app's window gets — and reads it from the **first line of its stdin**, before any
 request. Never an argument (`ps` shows arguments to every user) and never the environment (a process's
@@ -125,7 +125,11 @@ Cancelling a shown code ends it on the executor (`identity.endPrepared`): its ti
 and every claim of it is cancelled, including one whose event has not reached custody yet. A cancel
 that cannot finish answers `{screen, outcome}` instead, and the host shows that screen and keeps the
 window open. That happens when the executor did not answer in 10 seconds, when it refused the call
-or gave an unknown answer before custody saw a claim, or when this computer had already joined.
+or gave an unknown answer before custody saw a claim, when this computer had already joined, or
+when the add of a host was already published (`cloud-added`, with its `note`). The retry of
+pending pushes after an add runs beside that wait: neither the add's reply nor a cancel waits for it.
+The reply goes first, and the retry then runs to its end, so the mark of a push that failed is never
+lost half way. A cancel that comes meanwhile is answered at once (`null`), a state read too, and any other request is refused as busy. A keychain unlock that blocks inside the retry still holds the custody thread.
 When the executor refuses or gives an unknown answer after custody saw a claim, custody cancels that
 claim with `identity.cancelJoin`: the executor stops reading the code after its first claim, so a confirmed
 cancel answers `null`, and an unconfirmed one answers the screen.
@@ -171,15 +175,18 @@ The copies made before the sidecar have no such guarantee, and cannot be given o
 
 ## The identity store
 
-**The network names its identity store, not the app.** The executor's bootstrap seed carries
+**The universe names its identity store, not the app.** The executor's bootstrap seed carries
 `identityStore: { url, keys }` — the store's URL and the keys that sign its heads — and the
 executor uses that store unless it is given another. An app holds no store URL or key of its own; the
 mainnet seed names its store and key (`https://store.coasys.id` in a production release,
-`https://store.ad4m.dev` in every other build, fixed when it is built), so an ordinary build
-makes, links and revokes identities with no configuration. An account set up before seeds carried `identityStore`
-keeps its old `mainnet_seed.seed` (both apps run `init` only when there is none); the executor
-reads a seed without the field as its compiled-in network's store, so that account needs nothing
-either.
+`https://store-staging.coasys.app` in a staging build, fixed when it is built), so an ordinary build
+makes, links and revokes identities with no configuration. Every seed field is required: an account
+set up before seeds carried `identityStore` keeps its old `mainnet_seed.seed` (both apps run `init`
+only when there is none), and an executor built for a release that still defaulted the missing
+fields reads it; a seed that does not parse as the current full shape is refused — `init`
+writes nothing over it. To recover, remove the old `mainnet_seed.seed` and run `init` on the
+folder again: it writes the build's seed (the rest of the folder predates the universes and
+belongs to staging, so a build of another universe's should start on a fresh folder instead).
 
 A staging or dev build on another store passes it to the executor as two settings, named as the executor's own CLI
 names them: `AD4M_IDENTITY_STORE_URL` (where the store is) and `AD4M_IDENTITY_STORE_KEYS` (its
@@ -209,7 +216,7 @@ app and the sidecar alike; it restates no rule of the executor's. Link a device 
 its offer link, which the claiming device publishes through.
 
 **With no store, or one the executor trusts no key for, nothing can make or change an identity, and
-the app says so.** That is a network whose seed names no store, or a build that names a store URL
+the app says so.** That is a universe whose seed names no store, or a build that names a store URL
 without its key: the executor would refuse every publish (`no-store-keys`). So the custody service
 refuses make, add-device, unlink and revoke before anything starts — before any words are made — and
 reports `blocked` in its public state. The first-run screen then draws "Make my identity here"
@@ -307,6 +314,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | ---------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `add-device`     | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                           |
 | `add-bot`        | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                               |
+| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address) as a device: asks for an invite where the host wants one, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts) |
 | `scan-device`    | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer                                                                      |
 | `show-code`      | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                          |
 | `take-master`    | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                              |
@@ -587,6 +595,44 @@ they are not listed. The device list (`deviceRows`) follows the same rule. A `co
 request that also asks to rotate the master key goes on, after the yes, to the 12 words, and the
 answer is the same: a `rotate` that unlinks the targets, then a `revoke` of them signed by the new
 master key.
+
+## Cloud devices and hosts
+
+A host is an executor that takes tenants. The `add-cloud-device` step adds one as a device of the
+identity, and the same identity then signs in to it as a tenant. The step is
+`{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
+`{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. The
+identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
+up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`). The first three carry
+`address`, the URL the person opened, and the window shows it next to the host's own name. The
+service keeps the `joinHandle` of a join that did not end, per person and host, and a retry sends it,
+so the host replaces its own pending record.
+The master key stays on the person's own devices: the host gets a device key only.
+
+`host.info`, `host.join` and `host.joinStatus` go to the host with no credential, because each
+carries its own proof (`src/cloud.rs`). The service reads an invite from a link or from its code
+alone, words every refusal of `host.join` for the person, and follows the join until the host serves
+them (`ACTIVATION_WAIT`, one deadline for the calls and the pauses; the connection has its own,
+`CONNECT_WAIT`, and a cancel ends either wait, as it ends the first `host.joinStatus` look). A host that kept the person's data serves them as
+`host.join` returns, so the step ends there with no code to confirm. The invite's secret goes over
+the socket, so `host_url` refuses a plain `http` or `ws` address unless it is this computer's. If
+the confirm's record write fails, `cloud-added` carries a `note`; the add stands, and a cancel while the host sets up after the confirm ends on `cloud-added` too, with the `note` and `active: false`: the pending step and the `cancel` request both get that screen, so a host that closes the window on `cancel`'s reply still shows the note. **The host's sign-up policy alone decides who joins**: the service asks for
+an invite only where `host.info` says `by_invite`, and checks no email. A host that is closed or not
+a host is refused before the person unlocks anything. `host.info` takes no identity; a full host
+refuses at `host.join`.
+
+**Coasys cloud's address is one value.** `DEFAULT_CLOUD_URL` in `src/cloud.rs` is
+`https://cloud.coasys.app`, and `coasys_url()` is the only place it is read. `WE_COASYS_CLOUD_URL`
+replaces it (a staging host, or one on this computer); a value that is not an address is an error,
+not a fall back to the default. The service passes the address to the app as `cloudUrl` in its public
+state, so the app holds no copy.
+
+**The tenant session is the app's, not the service's.** The app signs in to a host with its own
+executor's `agent.signSessionStatement` under `coasys:session`. The token stays in the page's memory
+and never reaches a store or storage. Usage, leaving, export and import all go through that one
+session. A host that holds a tenant answers every call except reading, exporting, usage, leaving and
+`host.join` (which promotes a held tenant) with `not-admitted`, and the app then shows the held state. The host side is in
+`mental-models/agents/executor/tenants.md`.
 
 ## Known limits
 

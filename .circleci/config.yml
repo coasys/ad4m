@@ -538,10 +538,10 @@ commands:
             # Drop the previous branch's outputs first (cross-branch shared
             # workdir) so nothing stale survives next to this SHA's files.
             rm -rf .turbo bootstrap-languages/*/.turbo bootstrap-languages/*/build \
-                   bootstrap-languages/local/dist ad4m-ldk/js/lib core/lib link-server/dist
+                   ad4m-ldk/js/lib core/lib link-server/dist
             tar -xf "$src"
             echo "restored $(tar -tf "$src" | wc -l) entries from $src"
-            ls -l bootstrap-languages/*/build/bundle.js bootstrap-languages/local/dist/docker_seed.json \
+            ls -l bootstrap-languages/*/build/bundle.js \
                   link-server/dist/index.js .hc-toolchain/bin/
 
   test_artifacts_dir:
@@ -951,9 +951,6 @@ jobs:
           #   link-server/dist                 spawned by tests/js/utils/linkServer.ts
           #   .hc-toolchain/bin + stamps       `hc` and `kitsune2-bootstrap-srv`,
           #                                    needed at test runtime
-          #   bootstrap-languages/local/dist   #918's local-language seed + bundles
-          #                                    (generate-seed.mjs); the tests read
-          #                                    local/*.js from git
           # A branch that adds a language output dir must add it to this list.
           name: Stash integration inputs (bootstrap languages, link-server, core, hc toolchain)
           command: |
@@ -961,7 +958,6 @@ jobs:
             dst="$CI_ARTIFACT_DIR/${CIRCLE_SHA1}/integration-inputs.tar"
             tar -cf "$dst.tmp" \
               bootstrap-languages/*/build \
-              bootstrap-languages/local/dist \
               bootstrap-languages/*/hc-dna/workdir/*.dna \
               bootstrap-languages/*/hc-dna/workdir/*.happ \
               ad4m-ldk/js/lib \
@@ -1667,6 +1663,38 @@ jobs:
           destination: test-logs
       - fail_fast
 
+  # An executor as a host (AR-05): sign-up setting, invites, join, use, leave keeping or
+  # deleting the data, the held tenant, usage, and export on one host with import on another.
+  # No Holochain. The suite builds identity-store and the holder example with cargo.
+  integration-tests-host-tenants:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - setup_integration_test_environment:
+          local: true
+      - run:
+          name: Run host-tenants integration tests (identity-store, a person's executor, hosts)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-host-tenants 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 30m
+      - run:
+          name: Collect logs on failure
+          when: always
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            shopt -s nullglob
+            for ad4m_dir in tests/js/tst-tmp/agents/*/ad4m; do
+              agent_id="$(basename "$(dirname "$ad4m_dir")")"
+              mkdir -p "$TEST_ARTIFACTS/$agent_id"
+              cp -r "$ad4m_dir/logs" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
+            done
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
+
   # Multi-node suites that need Holochain: links syncing between executors
   # through p-diff-sync (tests/js/tests/integration.test.ts).
   integration-tests-multi-node-holochain:
@@ -2062,8 +2090,8 @@ jobs:
   # The shell steps are in scripts/coasys-spaces.sh, which also runs by hand (`all`):
   # - the executor published on this host for the commit (the `build` job's publish step),
   #   checked against its manifest; a build only when there is none;
-  # - core and connect built and packed, and WE's ad4m pin (root pnpm.overrides) pointed at
-  #   the two tarballs; WE installs with its own pnpm (its packageManager, pnpm 10);
+  # - core built and packed, and WE's ad4m pin (root pnpm.overrides) pointed at the
+  #   tarball; WE installs with its own pnpm (its packageManager, pnpm 10);
   # - we-web built with WE_SEED=seeds/coasys.seed.json, then `test:spaces` in the real tier:
   #   Whisper in the executor, extraction on staging's llama-server (127.0.0.1:12460,
   #   model qwen3.8-27b-ud-q4_k_m). This job does not start that server and does not
@@ -2100,6 +2128,8 @@ jobs:
       # Its own directory, which preflight empties; one coasys-spaces runs at a time (serial
       # group nightly-llm).
       COASYS_SPACES_ARTIFACTS: /tmp/coasys-spaces-artifacts
+      # The record's `pipeline` field (scripts/perf/record reads it from here only).
+      PERF_PIPELINE_NUMBER: << pipeline.number >>
     steps:
       - fix_workdir
       - checkout
@@ -2124,7 +2154,7 @@ jobs:
           command: bash scripts/coasys-spaces.sh executor
           no_output_timeout: 30m
       - run:
-          name: Build and pack core and connect
+          name: Build and pack core
           command: bash scripts/coasys-spaces.sh sdk
           no_output_timeout: 20m
       - run:
@@ -2137,6 +2167,11 @@ jobs:
           command: |
             ./tests/js/scripts/install-browser-deps.sh
       - run:
+          # Never fails: without the build the suite runs, and the report says "no trace".
+          name: Build the AD4M DevTools (the RPC trace)
+          command: bash scripts/coasys-spaces.sh devtools
+          no_output_timeout: 20m
+      - run:
           name: Build we-web with the Coasys seed
           command: bash scripts/coasys-spaces.sh build-web
           no_output_timeout: 20m
@@ -2146,16 +2181,38 @@ jobs:
           # each minute, so this bound is silence, not the length of a call.
           # The per-call limit is COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS (900),
           # which the harness sets on the endpoint. The executor default is 600s.
+          # The step goes on after a failed suite: the history key (add_ssh_keys takes
+          # no `when: always`) loads only after the suite, so WE's test dependencies
+          # never run beside it, and a failed run still pushes its record. The suite's
+          # status is in test.exit; the record step below fails the job on it.
           name: Run the coasys-spaces suite (WE test:spaces)
-          command: bash scripts/coasys-spaces.sh test
+          command: bash scripts/coasys-spaces.sh test || true
           no_output_timeout: 60m
       - run:
+          # The AD4M RPC calls of the suite's tabs: rpc-report/ in the artifacts.
+          name: Report the AD4M RPC calls
+          when: always
+          command: bash scripts/coasys-spaces.sh rpc-report coasys-spaces
+      - perf_history_key
+      - run:
+          # A failed run is recorded too (as failed), and only a passed one is judged.
+          name: Record the RPC numbers in the performance history and check them
+          when: always
+          command: bash scripts/coasys-spaces.sh perf
+      - run:
+          # Fails the job unless the suite passed (test.exit 0).
           name: Record this commit pair as passed
           command: bash scripts/coasys-spaces.sh record
       - store_artifacts:
           when: always
           path: /tmp/coasys-spaces-artifacts
           destination: coasys-spaces
+      - perf_history_cleanup:
+          job: coasys-spaces
+      - run:
+          name: Summary
+          when: always
+          command: bash scripts/coasys-spaces.sh rpc-summary
 
   # How the Feed behaves in a space with a million messages, on this commit's executor: WE web
   # opens the space in Chromium, and the job measures the newest page (cold, then warm), the
@@ -2204,7 +2261,7 @@ jobs:
           command: bash scripts/feed-scale.sh executor
           no_output_timeout: 30m
       - run:
-          name: Build and pack core and connect
+          name: Build and pack core
           command: bash scripts/feed-scale.sh sdk
           no_output_timeout: 20m
       - run:
@@ -2216,23 +2273,36 @@ jobs:
           command: |
             ./tests/js/scripts/install-browser-deps.sh
       - run:
+          # Never fails: without the build the suite runs, and the report says "no trace".
+          name: Build the AD4M DevTools (the RPC trace)
+          command: bash scripts/feed-scale.sh devtools
+          no_output_timeout: 20m
+      - run:
           name: Build we-web
           command: bash scripts/feed-scale.sh build-web
           no_output_timeout: 20m
-      # add_ssh_keys takes no `when: always`, so this cannot go between the suite and
-      # perf steps: a failed suite would skip it and the run's record would not push.
-      - perf_history_key
       - run:
           # The seed logs every 1%; one page load at a million may wait several minutes.
+          # The step goes on after a failed suite: the history key (add_ssh_keys takes
+          # no `when: always`) loads only after the suite, so WE's test dependencies
+          # never run beside it, and a failed run still pushes its record. The suite's
+          # status is in test.exit; the record step below fails the job on it.
           name: Run the feed-scale suite (WE test:feed-scale)
-          command: bash scripts/feed-scale.sh test
+          command: bash scripts/feed-scale.sh test || true
           no_output_timeout: 60m
+      - run:
+          # The AD4M RPC calls of the suite's tabs: rpc-report/ in the artifacts, its rpc-metrics.json for perf.
+          name: Report the AD4M RPC calls
+          when: always
+          command: bash scripts/feed-scale.sh rpc-report
+      - perf_history_key
       - run:
           # A failed run is recorded too (as failed), and only a passed one is judged.
           name: Record the numbers in the performance history and check them
           when: always
           command: bash scripts/feed-scale.sh perf
       - run:
+          # Fails the job unless the suite exited 0 with passed results.
           name: Record this commit pair and size as measured
           command: bash scripts/feed-scale.sh record
       - run:
@@ -2440,7 +2510,7 @@ jobs:
     #    outside a temp dir.
     #
     # 3. scripts/release-checksum.test.sh checks the SHA-256 line that the
-    #    release workflows publish beside each executor binary.
+    #    release workflow publishes beside each executor binary.
     machine: true
     resource_class: coasys/marvin-light
     steps:
@@ -2457,6 +2527,7 @@ jobs:
             tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
             # -x follows `source`d files, so a sourced helper is checked too.
             "$dir/shellcheck-v0.10.0/shellcheck" -x deploy/staging/update.sh deploy/staging/test/update.test.sh \
+              deploy/dev/update.sh deploy/dev/test/update.test.sh \
               deploy/services/deploy.sh deploy/services/ssh-command.sh deploy/services/test/deploy.test.sh \
               deploy/services/test/ssh-command.test.sh deploy/services/http-ok.sh deploy/services/test/http-ok.test.sh \
               scripts/release-checksum.sh scripts/release-checksum.test.sh scripts/build-we.sh \
@@ -2469,6 +2540,10 @@ jobs:
           # Stubbed build and systemd; see the job comment above.
           command: deploy/staging/test/update.test.sh
       - run:
+          # The dev entry point sets the dev instance and passes retry and rollback on.
+          name: dev update.sh test
+          command: deploy/dev/test/update.test.sh
+      - run:
           # The deploy key's forced command allows only deploy, rollback and status. No Docker.
           name: ssh-command.sh test
           command: deploy/services/test/ssh-command.test.sh
@@ -2476,7 +2551,7 @@ jobs:
           name: http-ok.sh test
           command: deploy/services/test/http-ok.test.sh
       - run:
-          # The `.sha256` line the release workflows publish beside each executor binary
+          # The `.sha256` line the release workflow publishes beside each executor binary
           # checks a download with `sha256sum -c` and refuses an altered one. No network.
           name: release-checksum.sh test
           command: bash scripts/release-checksum.test.sh
@@ -2485,6 +2560,10 @@ jobs:
           # phone build and to give it its identity store. Node only, no network.
           name: build-we.sh helper tests
           command: node --test scripts/link-we.test.cjs scripts/we-version-code.test.cjs scripts/we-store-config.test.cjs scripts/we-build-info.test.cjs
+      - run:
+          # The bootstrap store gateway answers as the bootstrap languages call it. No network.
+          name: bootstrap-store-gateway test
+          command: node --test bootstrap-store-gateway/src/index.test.mjs
       - run:
           # The packaged executor build-we.sh checks is found in the Linux and the macOS layout.
           name: find-packaged-executor.sh test
@@ -2534,6 +2613,9 @@ workflows:
           requires:
             - build
       - integration-tests-identity:
+          requires:
+            - build
+      - integration-tests-host-tenants:
           requires:
             - build
       - integration-tests-multi-node-holochain:

@@ -312,6 +312,11 @@ pub struct ExecutorConfigFile {
     /// so key login is refused until this is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_origins: Option<Vec<String>>,
+    /// What this executor offers as a host (AR-05 4.3): the sign-up setting, a tenant cap, the
+    /// name and whether Coasys runs it. Written into the stored policy at start; a field the
+    /// file names in `pinned` cannot be changed over RPC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::hosting::policy::HostConfigSection>,
     /// AI endpoints registered at startup, by name. A key comes from the
     /// environment variable an entry's `api_key_env` names.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,7 +348,7 @@ pub struct ExecutorConfigFile {
 #[serde(rename_all = "camelCase")]
 pub struct IdentityFileSettings {
     /// The identity store's base URL, e.g. `https://store.ad4m.dev`. Unset: the store the
-    /// network's seed names (`identityStore`), else none.
+    /// universe's seed names (`identityStore`), else none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_url: Option<String>,
     /// The store's head keys (Ed25519 multikeys, `z6Mk…`). Unset: the seed's store keys when
@@ -715,6 +720,7 @@ impl ExecutorConfigFile {
             local_ai_autostart: self.local_ai_autostart,
             local_ai_device: self.local_ai_device,
             admin_credential: secrets.admin_credential.clone(),
+            host: self.host.clone(),
             ..Ad4mConfig::unprepared()
         })
     }
@@ -736,6 +742,36 @@ mod tests {
             .to_ad4m_config(&ExecutorSecrets::default())
             .unwrap();
         assert_eq!(config.log_dir.as_deref(), Some("/data/adam/logs"));
+    }
+
+    /// The `host` section reaches the executor's config, and the settings file Coasys cloud
+    /// ships (`deploy/coasys-cloud/executor-config.json`) loads with it: by invite, no cap.
+    #[test]
+    fn the_host_section_reaches_the_executor_config() {
+        let shipped = parse(include_str!(
+            "../../deploy/coasys-cloud/executor-config.json"
+        ))
+        .unwrap();
+        let host = shipped
+            .to_ad4m_config(&ExecutorSecrets::default())
+            .unwrap()
+            .host
+            .unwrap();
+        assert_eq!(
+            host.signup,
+            Some(crate::hosting::policy::SignupPolicy::ByInvite)
+        );
+        assert_eq!(host.max_tenants, None);
+        assert_eq!(host.display.unwrap().name, "Coasys cloud");
+        assert!(parse(r#"{"host": {"signups": "anyone"}}"#).is_err());
+        assert_eq!(
+            parse("{}")
+                .unwrap()
+                .to_ad4m_config(&ExecutorSecrets::default())
+                .unwrap()
+                .host,
+            None
+        );
     }
 
     /// `identity.storeUrl` and `identity.storeKeys` reach the executor's config.

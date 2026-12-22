@@ -84,7 +84,7 @@ describe("Executor config file", () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "ad4m-cfg-"));
         const dataPath = path.join(dir, "data");
         execFileSync(executorBinary(), [
-            "init", "--data-path", dataPath, "--network-bootstrap-seed", BOOTSTRAP_SEED,
+            "init", "--data-path", dataPath, "--bootstrap-seed", BOOTSTRAP_SEED,
         ]);
 
         const certFile = path.join(dir, "cert.pem");

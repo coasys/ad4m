@@ -6,13 +6,31 @@
 #   scripts/coasys-spaces.sh preflight   exit 10 when this ad4m commit and this WE commit already
 #                                        passed (the job then halts green); clears the artifacts
 #   scripts/coasys-spaces.sh executor    the executor for the commit: the published one, or a build
-#   scripts/coasys-spaces.sh sdk         build core and connect, and pack them
+#   scripts/coasys-spaces.sh sdk         build core and pack it
 #   scripts/coasys-spaces.sh we          clone WE at WE_REF, override its ad4m pin with the packed
 #                                        SDK, install with WE's pnpm, install Chromium
 #   scripts/coasys-spaces.sh llm-check   the model server answers and has the model (tier `real`)
-#   scripts/coasys-spaces.sh build-web   build we-web with the Coasys seed
-#   scripts/coasys-spaces.sh test        run test:spaces, log into the artifacts
-#   scripts/coasys-spaces.sh record      note this commit pair as passed (for preflight)
+#   scripts/coasys-spaces.sh devtools    build the AD4M DevTools' page-inject.js (pinned commit,
+#                                        AD4M_DEVTOOLS_REF) once per commit and note its path in
+#                                        <work>/devtools-inject, which `test` hands to the suite as
+#                                        AD4M_DEVTOOLS_INJECT: each browser tab then records its AD4M
+#                                        RPC calls. A failure is logged and never fails the step; the
+#                                        suite then runs without a trace
+#   scripts/coasys-spaces.sh build-web   build we-web with the Coasys seed and WE_SOURCEMAP=1 (source
+#                                        maps, so the call report names source files and lines)
+#   scripts/coasys-spaces.sh test        run test:spaces, log into the artifacts; its exit status goes
+#                                        to <artifacts>/test.exit
+#   scripts/coasys-spaces.sh rpc-report LABEL   the DevTools' rpc-report.mjs over <artifacts>/rpc/*.json:
+#                                        <artifacts>/rpc-report/rpc-report.md and rpc-metrics.json (the
+#                                        metrics for scripts/perf/record, as `rpc.*`), then deletes
+#                                        <artifacts>/rpc/ (full requests and answers stay off the upload).
+#                                        Prints the totals line; with no trace it prints "rpc: no trace"
+#   scripts/coasys-spaces.sh rpc-summary         print that totals line (calls, peak in flight, p95)
+#   scripts/coasys-spaces.sh perf        hand rpc-report/rpc-metrics.json to the performance history as job
+#                                        coasys-spaces: scripts/perf/record, report, then
+#                                        scripts/perf/check on a passed run. Nothing without a trace
+#   scripts/coasys-spaces.sh record      note this commit pair as passed (for preflight); fails
+#                                        unless the suite passed (test.exit 0)
 #   scripts/coasys-spaces.sh all         every step above, preflight forced
 #
 # Environment (all optional):
@@ -26,6 +44,10 @@
 #   COASYS_SPACES_STATE         the last passed commit pair (~/.local/state/ad4m-ci/coasys-spaces)
 #   COASYS_SPACES_FORCE=1       preflight never skips
 #   COASYS_SPACES_NO_BUILD=1    fail instead of building an executor that is not published
+#   AD4M_DEVTOOLS_REF           the coasys/ad4m-devtools commit whose page-inject.js and rpc-report.mjs
+#                               the trace uses (a pinned full commit)
+#   PERF_HISTORY_*              where scripts/perf keeps the history (see scripts/perf/perf.mjs).
+#                               PERF_ARTIFACTS_DIR: <artifacts>/perf
 #   EXECUTOR_PUBLISH_DIR        the published executors (/mnt/hdd/executor-artifacts), the layout
 #                               the publish-executor job's "Publish the executor on this host" step writes
 #   COASYS_SPACES_TIER          real (host model, Whisper) or stub; default real
@@ -63,6 +85,10 @@ WE_DIR="$WORK/we"
 SDK_DIR="$WORK/sdk"
 EXECUTOR="$WORK/ad4m-executor"
 WE_PACKAGE="@we/app-web"
+DEVTOOLS_REPO="https://github.com/coasys/ad4m-devtools.git"
+DEVTOOLS_REF="${AD4M_DEVTOOLS_REF:-116f3a50c67bbd9a9fd25ffbb0a885d66b64275d}"
+DEVTOOLS_DIR="$WORK/ad4m-devtools"
+DEVTOOLS_INJECT="$DEVTOOLS_DIR/packages/extension/dist/page-inject.js"
 SKIP=10
 
 log() { echo "coasys-spaces: $*"; }
@@ -221,15 +247,10 @@ cmd_sdk() {
     pnpm install --no-frozen-lockfile
     (cd core && pnpm install --no-frozen-lockfile)
     pnpm --filter @coasys/ad4m run build
-    pnpm --filter @coasys/ad4m-connect run build
     rm -rf "$SDK_DIR"
     mkdir -p "$SDK_DIR"
-    # pnpm pack writes connect's `workspace:` range on @coasys/ad4m as the version; WE's override
-    # sends that to the core tarball as well.
     (cd core && pnpm pack --pack-destination "$SDK_DIR")
-    (cd connect && pnpm pack --pack-destination "$SDK_DIR")
     sdk_tarball ad4m >/dev/null
-    sdk_tarball ad4m-connect >/dev/null
     ls -l "$SDK_DIR"
 }
 
@@ -261,9 +282,8 @@ use_we_pnpm() {
 }
 
 cmd_we() {
-    local core connect
+    local core
     core="$(sdk_tarball ad4m)"
-    connect="$(sdk_tarball ad4m-connect)"
     rm -rf "$WE_DIR"
     mkdir -p "$WE_DIR"
     git -C "$WE_DIR" init -q
@@ -273,16 +293,15 @@ cmd_we() {
     git -C "$WE_DIR" rev-parse HEAD >"$WORK/we.sha"
     log "WE $WE_REF at $(cat "$WORK/we.sha")"
 
-    # The pin is the root pnpm.overrides (WE scripts/ad4m-pin.mjs). Pointing both at this commit's
-    # tarballs makes the client and the executor one commit.
-    CORE_TGZ="$core" CONNECT_TGZ="$connect" node -e '
+    # The pin is the root pnpm.overrides (WE scripts/ad4m-pin.mjs). Pointing it at this commit's
+    # tarball makes the client and the executor one commit.
+    CORE_TGZ="$core" node -e '
       const fs = require("fs");
       const file = process.argv[1];
       const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
       pkg.pnpm = pkg.pnpm || {};
       pkg.pnpm.overrides = pkg.pnpm.overrides || {};
       pkg.pnpm.overrides["@coasys/ad4m"] = "file:" + process.env.CORE_TGZ;
-      pkg.pnpm.overrides["@coasys/ad4m-connect"] = "file:" + process.env.CONNECT_TGZ;
       fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
     ' "$WE_DIR/package.json"
 
@@ -290,7 +309,6 @@ cmd_we() {
     cd "$WE_DIR"
     pnpm install --no-frozen-lockfile
     check_override ad4m "$core"
-    check_override ad4m-connect "$connect"
     # `pnpm exec` only finds a bin of the filtered package. WE dev declares
     # playwright-core on @we/app-web. The e2e harness (coasys/we#468) moves it
     # to @we/e2e, and filtering the app then fails with "playwright-core not found".
@@ -311,8 +329,8 @@ chromium_package() {
 # Fails unless we-web resolves @coasys/<name> to the packed tarball.
 check_override() {
     local resolved
-    # Not require.resolve: connect's exports do not list ./package.json.
-    resolved="$(realpath "$WE_DIR/apps/we-web/node_modules/@coasys/$1")" ||
+    # -e: without it realpath succeeds on a path whose last part is missing.
+    resolved="$(realpath -e "$WE_DIR/apps/we-web/node_modules/@coasys/$1")" ||
         die "we-web has no @coasys/$1"
     case "$resolved" in
         */node_modules/.pnpm/@coasys+$1@file+*) ;;
@@ -391,10 +409,135 @@ served_model() {
     cat "$WORK/llm-model" 2>/dev/null || echo "$LLM_MODEL"
 }
 
+# WE_SOURCEMAP=1 asks WE's we-web Vite build for source maps (apps/we-web/vite.config.ts reads it);
+# a WE that does not read it builds without maps, and the call report names bundle positions.
 cmd_build_web() {
     use_we_pnpm
     cd "$WE_DIR"
-    WE_SEED=seeds/coasys.seed.json pnpm build:web
+    WE_SOURCEMAP=1 WE_SEED=seeds/coasys.seed.json pnpm build:web
+}
+
+# The DevTools build is kept in $WORK/ad4m-devtools with the commit it was built for in .built. A
+# build failure is a log line: the suite still runs, without a trace.
+cmd_devtools() {
+    rm -f "$WORK/devtools-inject"
+    is_sha "$DEVTOOLS_REF" || {
+        log "AD4M_DEVTOOLS_REF '$DEVTOOLS_REF' is not a full commit; no trace"
+        return 0
+    }
+    if [ "$(cat "$DEVTOOLS_DIR/.built" 2>/dev/null || true)" = "$DEVTOOLS_REF" ] && [ -f "$DEVTOOLS_INJECT" ]; then
+        log "ad4m-devtools $DEVTOOLS_REF already built"
+    else
+        # Not on the left of `||` or in an `if`: there bash ignores `set -e` inside the subshell,
+        # and a failed install or build would still write .built.
+        local rc=0
+        set +e
+        (
+            set -e
+            mkdir -p "$WORK"
+            rm -rf "$DEVTOOLS_DIR"
+            mkdir -p "$DEVTOOLS_DIR"
+            git -C "$DEVTOOLS_DIR" init -q
+            git -C "$DEVTOOLS_DIR" remote add origin "$DEVTOOLS_REPO"
+            git -C "$DEVTOOLS_DIR" fetch -q --depth 1 origin "$DEVTOOLS_REF"
+            git -C "$DEVTOOLS_DIR" checkout -q FETCH_HEAD
+            use_we_pnpm
+            cd "$DEVTOOLS_DIR"
+            # The build needs devDependencies, which NODE_ENV=production would skip. Its own
+            # packageManager pin must not make pnpm fetch another pnpm.
+            export npm_config_manage_package_manager_versions=false
+            pnpm install --prod=false --frozen-lockfile
+            pnpm build
+            [ -f "$DEVTOOLS_INJECT" ]
+            printf '%s\n' "$DEVTOOLS_REF" >.built
+        )
+        rc=$?
+        set -e
+        if [ "$rc" != 0 ]; then
+            rm -rf "$DEVTOOLS_DIR"
+            log "ad4m-devtools $DEVTOOLS_REF did not build; the suite runs without a trace"
+            return 0
+        fi
+    fi
+    echo "$DEVTOOLS_INJECT" >"$WORK/devtools-inject"
+    log "the suite records RPC calls with $DEVTOOLS_INJECT"
+}
+
+# AD4M_DEVTOOLS_INJECT for the suite, when the devtools step built the file.
+use_devtools_inject() {
+    local inject
+    inject="$(cat "$WORK/devtools-inject" 2>/dev/null || true)"
+    if [ -n "$inject" ] && [ -f "$inject" ]; then export AD4M_DEVTOOLS_INJECT="$inject"; fi
+}
+
+# The report and the metrics of the calls the suite's tabs recorded (<artifacts>/rpc/*.json).
+# LABEL names the job in the report and in the metrics file.
+cmd_rpc_report() {
+    local label="${1:?rpc-report needs a label}" maps="$WE_DIR/apps/we-web/dist" out="$ARTIFACTS/rpc-report"
+    local script="$DEVTOOLS_DIR/scripts/rpc-report.mjs" files=() map_args=()
+    [ ! -d "$maps" ] || map_args=(--sourcemaps "$maps")
+    # The recorded calls hold every request and answer in full, and the job uploads its artifacts:
+    # they go when this step ends, however it ends. The step runs as its own process (a subshell in
+    # `all`), so EXIT is the step's end; the TERM and INT traps make a stopped step exit through it.
+    trap 'rm -rf "$ARTIFACTS/rpc"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    rm -rf "$out"
+    shopt -s nullglob
+    files=("$ARTIFACTS"/rpc/*.json)
+    shopt -u nullglob
+    if [ "${#files[@]}" = 0 ] || [ ! -f "$script" ]; then
+        log "no trace: no recorded calls in $ARTIFACTS/rpc"
+        echo "rpc: no trace"
+        return 0
+    fi
+    node "$script" "${files[@]}" --out "$out" --label "$label" "${map_args[@]}" || {
+        log "the call report failed"
+        rm -rf "$out"
+        echo "rpc: no trace"
+        return 0
+    }
+    cmd_rpc_summary
+}
+
+cmd_rpc_summary() {
+    node -e '
+      let m = null;
+      try { m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch {}
+      // The report has one record per export, and "total" besides when there are several.
+      const all = (m && m.metrics) || [];
+      const exports = new Set(all.map((r) => r.params && r.params.export));
+      const scope = exports.has("total") ? "total" : [...exports][0];
+      const v = (name) => (all.find((r) => r.metric === name && r.params && r.params.export === scope) || {}).value;
+      console.log(v("rpc.calls") !== undefined
+        ? `rpc: ${v("rpc.calls")} calls, peak ${v("rpc.peak_in_flight")} in flight, p95 ${v("rpc.p95_ms")} ms`
+        : "rpc: no trace");
+    ' "$ARTIFACTS/rpc-report/rpc-metrics.json"
+}
+
+# The suite's verdict is its exit status in test.exit; only a passed run is judged.
+cmd_perf() {
+    local status we_sha run_id
+    [ -x "$REPO/scripts/perf/record" ] && [ -x "$REPO/scripts/perf/check" ] ||
+        die "no scripts/perf/record and scripts/perf/check in this checkout (the performance history tool)"
+    if [ ! -s "$ARTIFACTS/rpc-report/rpc-metrics.json" ] || [ ! -s "$ARTIFACTS/test.exit" ]; then
+        log "no trace or no test result: nothing recorded"
+        return 0
+    fi
+    status=failed
+    if [ "$(cat "$ARTIFACTS/test.exit")" = 0 ]; then status=passed; fi
+    we_sha="$(cat "$WORK/we.sha" 2>/dev/null || true)"
+    run_id="${PERF_RUN_ID:-${CIRCLE_BUILD_NUM:+circleci-$CIRCLE_BUILD_NUM}}"
+    run_id="${run_id:-local-coasys-spaces-$(date -u +%Y%m%dT%H%M%SZ)}"
+    export PERF_ARTIFACTS_DIR="${PERF_ARTIFACTS_DIR:-$ARTIFACTS/perf}"
+    "$REPO/scripts/perf/record" --job coasys-spaces --ad4m-sha "$AD4M_SHA" ${we_sha:+--we-sha "$we_sha"} \
+        --run-id "$run_id" --status "$status" "$ARTIFACTS/rpc-report/rpc-metrics.json"
+    if [ -x "$REPO/scripts/perf/report" ]; then
+        "$REPO/scripts/perf/report" --job coasys-spaces || log "the trend page was not drawn"
+    fi
+    if [ "$status" = passed ]; then
+        "$REPO/scripts/perf/check" --job coasys-spaces --run-id "$run_id"
+    fi
 }
 
 cmd_test() {
@@ -407,6 +550,8 @@ cmd_test() {
     ' "$WE_DIR/apps/we-web/package.json" "$WE_PACKAGE" ||
         die "WE $WE_REF has no $WE_PACKAGE with a test:spaces script at apps/we-web"
     mkdir -p "$ARTIFACTS"
+    # This attempt's calls and verdict only.
+    rm -rf "$ARTIFACTS/rpc" "$ARTIFACTS/rpc-report" "$ARTIFACTS/test.exit"
     {
         echo "ad4m $AD4M_SHA"
         echo "we $(cat "$WORK/we.sha" 2>/dev/null || echo "?") ($WE_REF)"
@@ -419,7 +564,9 @@ cmd_test() {
         echo "social dna ${SOCIAL_DNA_PACKAGE:-fixture}"
     } | tee "$ARTIFACTS/run.txt"
     use_we_pnpm
+    use_devtools_inject
     cd "$WE_DIR"
+    local rc=0
     AD4M_EXECUTOR="$EXECUTOR" \
         COASYS_SPACES_TIER="$TIER" \
         COASYS_SPACES_LLM_BASE_URL="$LLM_BASE_URL" \
@@ -429,11 +576,17 @@ cmd_test() {
         COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS="${COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS:-}" \
         COASYS_SPACES_LLM_MAX_NUM_CTX="${COASYS_SPACES_LLM_MAX_NUM_CTX:-}" \
         COASYS_SPACES_ARTIFACTS="$ARTIFACTS" \
-        pnpm --filter "$WE_PACKAGE" test:spaces 2>&1 | tee "$ARTIFACTS/test-spaces.log"
+        pnpm --filter "$WE_PACKAGE" test:spaces 2>&1 | tee "$ARTIFACTS/test-spaces.log" || rc=$?
+    echo "$rc" >"$ARTIFACTS/test.exit"
+    return "$rc"
 }
 
 cmd_record() {
-    local we_sha
+    local we_sha rc
+    # The suite's status (test.exit): CI lets the job go on after a failed suite so its record
+    # reaches the history, and this step fails the job.
+    rc="$(cat "$ARTIFACTS/test.exit" 2>/dev/null || true)"
+    [ "$rc" = 0 ] || die "the suite did not pass (test.exit: ${rc:-none}): not recorded"
     if [ -e "$WORK/unrecorded" ]; then
         log "not recorded: the checkout had changes at preflight ($(wc -l <"$WORK/unrecorded") paths)"
         return 0
@@ -453,8 +606,12 @@ case "${1:-}" in
     we) cmd_we ;;
     chromium-package) chromium_package ;;
     llm-check) cmd_llm_check ;;
+    devtools) cmd_devtools ;;
     build-web) cmd_build_web ;;
     test) cmd_test ;;
+    rpc-report) cmd_rpc_report "${2:-}" ;;
+    rpc-summary) cmd_rpc_summary ;;
+    perf) cmd_perf ;;
     record) cmd_record ;;
     all)
         COASYS_SPACES_FORCE=1 cmd_preflight
@@ -462,8 +619,13 @@ case "${1:-}" in
         (cmd_sdk)
         (cmd_we)
         (cmd_llm_check)
+        (cmd_devtools)
         (cmd_build_web)
-        (cmd_test)
+        rc=0
+        (cmd_test) || rc=$?
+        (cmd_rpc_report coasys-spaces)
+        (cmd_perf)
+        [ "$rc" = 0 ] || exit "$rc"
         cmd_record
         ;;
     *)
