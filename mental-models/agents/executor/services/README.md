@@ -10,7 +10,7 @@ An **executor service** is a Rust module inside the executor that is not a langu
 - [AI service](ai.md): models on endpoints, one-click local AI, AI tasks, AI sessions and the OpenAI-compatible `/v1` API.
 - [SFU](sfu.md): the WebRTC media server in the executor for neighbourhood calls, and cascades of SFUs.
 - [Holochain service](holochain.md): the embedded conductor that Holochain languages and the Unyt DNA run on.
-- [Billing and hosting](billing-and-hosting.md): compute credits per managed agent, host rates, top-ups through the Unyt DNA.
+- [Billing and hosting](billing-and-hosting.md): compute credits per managed agent, host rates, top-ups through the Unyt DNA, automatic HoloFuel payout to the host owner.
 
 Email and the **runtime service** (bootstrap seed, trust and friend lists, notifications, `runtime.*` calls) have no page of their own; see the table below.
 
@@ -21,7 +21,7 @@ Email and the **runtime service** (bootstrap seed, trust and friend lists, notif
 | AI | `AIService::global_instance()` | `api/ai_ws.rs` (`ai.*`), `api/openai_compat/` (`/v1`) | no |
 | SFU | `get_sfu_service()` | `api/sfu_ws.rs` (`sfu.*`) | no |
 | Holochain | `get_holochain_service()` and two softer accessors | none of its own | yes, 15 ops |
-| Billing / Unyt | free functions in `billing.rs`, `unyt_service.rs` | `api/hosting_ws.rs` (`hosting.*`), `runtime.unyt*`, `runtime.setHostRates` | not directly; the Unyt app through the Holochain ops |
+| Billing / Unyt | free functions in `billing.rs`, `unyt_service.rs`, `hosting_payout.rs` | `api/hosting_ws.rs` (`hosting.*`), `runtime.unyt*`, `runtime.setHostRates` | not directly; the Unyt app through the Holochain ops |
 | Email | `EmailService` | through user signup and login | no |
 | Runtime | `RuntimeService` (seed, trusted agents, known link languages, friends, outbox) | `api/runtime_ws.rs` (`runtime.*`: info, quit, restart, friends, notifications, export and import, link-language templates) | yes: `friends`, `add_message_outbox`, `get_trusted_agents` ops |
 
