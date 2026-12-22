@@ -73,6 +73,8 @@
 //! statementBytes(statement): Uint8Array;  signedStatement(statement, sig): { statement, sig }; // client.kind "web" only
 //! ```
 //!
+//! The private record on the site, and the page's own device key: [`site`].
+//!
 //! A signing step throws `NotMaster` unless `master` is the log's current master key at the head.
 //!
 //! Errors are thrown as a `ChainErrorCode` object. A KEL refusal is
@@ -91,6 +93,8 @@ use crate::holder::{self, Failure, MasterKey};
 use crate::inbox::Accept;
 use crate::record::Seen;
 use crate::{error_code, KelChain as Chain};
+
+pub mod site;
 
 fn to_js(value: &Value) -> Result<JsValue, JsValue> {
     js_sys::JSON::parse(&value.to_string())

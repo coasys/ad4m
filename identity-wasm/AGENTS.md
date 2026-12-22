@@ -6,7 +6,7 @@ log, the cloud-device link (node offer, claim check, `add`), the master-signed w
 "link this browser": a page with the master key (`BrowserLink`, `signRevoke`) gives another
 coasys.id page a device key of its own (the `device` exports).
 There is no Rust and no crypto in this directory: the code is
-`ad4m-identity-core/src/{holder,browser_link,device,wasm}.rs`.
+`ad4m-identity-core/src/{holder,browser_link,device,site_key,site_record,wasm}.rs` and `src/wasm/site.rs`.
 
 ## Build and test
 
@@ -18,7 +18,8 @@ pnpm --filter @coasys/identity-wasm smoke   # loads pkg/ with init() under Node 
 
 `scripts/build.mjs` refuses a wasm-bindgen CLI that differs from the locked crate (set
 `WASM_BINDGEN_BIN` for one outside `PATH`). The behaviour is tested in Rust, on wasm32 under
-Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_device}.rs`.
+Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_device,wasm_site}.rs`; the
+record against a real store and the client library: `ad4m-identity-client/tests/site_record.rs`.
 
 ## Rules
 
@@ -40,6 +41,8 @@ Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_dev
 - A signing function refuses (`NotMaster`) a master key that is not the log's current master key
   at its head. `signWebLogin` signs a `client.kind: "web"` login or renew statement whose key is
   `master`'s, and refuses a native one.
+- Only the page with the master key writes the private record (`SiteRecord.write`); a linked browser
+  reads it. A write never goes over a version that the page cannot open.
 - `pkg/` is build output (git-ignored). Scripts are `.mjs` so the root `*.js` ignore does not
   hide them.
 - Every export is one `holder`, `browser_link`, `device` or `KelChain` function of the core. A new format goes into the
