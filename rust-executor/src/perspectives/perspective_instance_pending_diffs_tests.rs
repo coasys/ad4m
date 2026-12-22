@@ -615,6 +615,22 @@ async fn a_diff_that_times_out_is_not_parked() {
     }
 }
 
+/// The host's two no-answer errors are transport failures, also under the context
+/// a send adds; an answer that refuses the diff is not.
+#[test]
+fn only_a_missing_answer_is_a_transport_failure() {
+    let sent = |message: &str| anyhow!(message.to_string()).context("2 links of pending diff 1");
+    let post = "httpFetch POST https://link.example/rooms/r/commit";
+    assert!(is_transport_failure(&sent(&format!(
+        "{post} timed out after 10000 ms"
+    ))));
+    assert!(is_transport_failure(&sent(&format!(
+        "{post} failed: error sending request"
+    ))));
+    assert!(!is_transport_failure(&sent("commit failed: 403 forbidden")));
+    assert!(!is_transport_failure(&sent("link server refused the diff")));
+}
+
 /// Padding for a large test link: a thousandth of the cap, so a link is about
 /// `MAX_COMMIT_BYTES / 1_000` serialized and a few thousand of them make
 /// several commits at any cap.
