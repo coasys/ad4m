@@ -91,6 +91,7 @@ const save = async (changes) => {
     const body = await res.json();
     if (!recordMoved(res.status, body)) throw body;           // else read both again
   }
+  throw new Error("The record kept moving. Nothing was saved.");
 };
 ```
 
