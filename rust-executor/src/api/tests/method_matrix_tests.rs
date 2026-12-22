@@ -731,12 +731,6 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
-    // Hosting index: the sample config keeps the index off, so nothing leaves the process.
-    ("index.configure", || json!({ "url": "", "enabled": false })),
-    (
-        "index.publish",
-        || json!({ "name": "n", "description": "", "location": "l", "url": "https://h.example" }),
-    ),
     // The host.
     (
         "host.join",
@@ -1571,10 +1565,6 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "identity.resetLog",
             "identity.signHolderFact",
             "identity.unwrapRecordKey",
-            "index.configure",
-            "index.publish",
-            "index.status",
-            "index.withdraw",
             "runtime.config",
             "runtime.grantNotification",
             "runtime.importData",
@@ -2021,8 +2011,6 @@ fn every_registered_method_has_a_guard() {
 /// The methods whose REGISTERED GUARD checks no capability (`Guard::Open`): any caller,
 /// anonymous included, reaches the handler — which may still refuse. `user.sessionChallenge`
 /// is one: its handler asks AGENT_AUTH of a caller with no key-bound grant.
-/// `POST /api/v1/rpc` runs only the part of this list that its allow-list names (pinned in
-/// `http_rpc_tests`).
 #[test]
 fn only_methods_whose_guard_checks_no_capability_are_open() {
     let map = build_handler_map();

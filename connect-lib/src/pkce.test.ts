@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { challengeOf, newState, newVerifier } from './pkce';
+import { challengeOf, newVerifier } from './pkce';
 
 describe('pkce', () => {
   it('derives the RFC 7636 appendix B challenge', async () => {
@@ -8,10 +8,9 @@ describe('pkce', () => {
     );
   });
 
-  it('makes a 43 character verifier and a 22 character state from random bytes', () => {
+  it('makes a 43 character verifier from random bytes', () => {
     const verifier = newVerifier();
     expect(verifier).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(newState()).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(newVerifier()).not.toBe(verifier);
   });
 });

@@ -431,7 +431,7 @@ export class AgentClient {
    * has none, and a call that adds some is refused), keeps the signed origin with the grant
    * (`app_url`) and the signed `appId`, the app's own name for itself, checked for shape only.
    * It answers a one-time code (60 s), never a token: the app's page turns it into the session
-   * with `redeemCode` and the verifier. Used by the auth domain's frame; an app goes through
+   * with `redeemCode` and the verifier. Used by an app's signer; an app goes through
    * `@coasys/connect`.
    */
   async loginWithKeyForWeb(proof: SignedKeyStatement, app: Omit<AuthInfoWire, 'capabilities'>): Promise<WebLoginCode> {

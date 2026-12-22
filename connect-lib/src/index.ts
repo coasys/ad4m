@@ -2,30 +2,25 @@ import { Ad4mClient } from '@coasys/ad4m';
 import Ad4mConnect, { Ad4mConnectOptions } from './core';
 
 export { Ad4mConnect };
-export type { Ad4mConnectOptions, AppEndpoints, AuthStates } from './core';
+export type { Ad4mConnectOptions, AuthStates } from './core';
 export type {
-  ConnectAnswer,
   ConnectApp,
-  ConnectDenied,
-  ConnectReady,
-  ConnectRenew,
-  ConnectRenewed,
+  ConnectGrant,
   ConnectRequest,
-  ConnectSignOut,
-  FromFrame,
-  ToFrame,
-} from './messages';
-export { originOf } from './messages';
+  ConnectSigner,
+  RenewProof,
+  RenewRequest,
+} from './signer';
 export { isEmbedded } from './utils';
 /**
- * Opens the Connect frame and returns the core at once and the client as a promise, so listeners
- * can be attached before the person has signed in.
+ * Asks the app's signer to sign in and returns the core at once and the client as a promise, so
+ * listeners can be attached before the person has signed in.
  *
  * @example
  * ```typescript
  * const { core, client } = getAd4mConnect({
  *   appId: 'coasys-app',
- *   endpoints: { authDomain: 'https://coasys.id' },
+ *   signer, // the app's own ConnectSigner: it holds the browser key
  *   capabilities: [{ with: { domain: '*', pointers: ['*'] }, can: ['*'] }],
  * });
  * core.addEventListener('authstatechange', (e) => console.log((e as CustomEvent).detail));

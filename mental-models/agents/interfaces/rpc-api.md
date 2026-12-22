@@ -20,7 +20,6 @@ Other routes in the same axum server:
 | Route | Purpose |
 |---|---|
 | `GET /` | open executor info: name, version, WebSocket path |
-| `POST /api/v1/rpc` | `{method, params}` over plain HTTP for a caller that cannot hold a socket (the hosting index reading `host.info`). Runs `host.info` only (any web page can call the route, so no method with a side effect is allowed), as an anonymous caller (never the loopback operator) and without reading `X-Forwarded-For`; any other known method answers 403, an unknown one 404 ([http_rpc.rs](../../../rust-executor/src/api/http_rpc.rs)) |
 | `POST /api/v1/ai/transcription/feed` | binary audio feed for a transcription stream |
 | `/v1/*`, `/api/v1/openai/v1/*` | OpenAI-compatible chat, embeddings, audio, realtime over `AIService` |
 | `GET /health` | open health check |

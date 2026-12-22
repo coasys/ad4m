@@ -1,17 +1,31 @@
 # @coasys/connect
 
-Sign a web app in with the person's own browser key. The library opens the Coasys Connect frame
-(`https://coasys.id`, or `https://staging.coasys.id`), where the person picks one of their devices
-and the browser key signs the login. The app gets an authenticated `Ad4mClient`. The token stays
-in memory; the library renews it through the frame.
+Sign a web app in with the person's own browser key. The key lives in the app's own page (its
+origin), held by a **signer** the app passes in. The library makes the PKCE verifier, asks the signer
+to sign the person in, redeems the one-time code at the executor and renews the session. The app
+gets an authenticated `Ad4mClient`. The token stays in memory.
 
 ```ts
-import { getAd4mConnect } from "@coasys/connect";
+import { getAd4mConnect, type ConnectSigner } from "@coasys/connect";
+
+const signer: ConnectSigner = {
+  // Ask the person, sign the login statement with the browser key bound to `codeChallenge`,
+  // post it to the executor (`user.loginWithKey`) and answer its one-time code.
+  async connect({ app, origin, capabilities, codeChallenge, signal }) {
+    return { executor: "https://host.example:12000", code: "…", did: "did:scid:coasys:1:…" };
+  },
+  // Sign a renewal of grant `grantId` for the executor's challenge, without the person.
+  async renew({ executor, challenge, grantId }) {
+    return { proof: signedStatement };
+  },
+  // Optional: the person signed out; forget the session.
+  async signOut(grantId) {},
+};
 
 const { core, client } = getAd4mConnect({
   appId: "my-app", // your app's id, kept with the grant
-  endpoints: { authDomain: "https://coasys.id" },
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
+  signer,
 });
 
 core.addEventListener("authstatechange", (e) => console.log((e as CustomEvent).detail));
@@ -23,26 +37,20 @@ Options:
 | Option | Meaning |
 | --- | --- |
 | `appId` | The app's id (letters, digits, `-`, `_`, `.`; at most 64). The executor keeps it with the grant. A web login never gets the operator role. |
-| `endpoints.authDomain` | Where the Connect frame lives. Required. |
 | `capabilities` | What the app asks for. |
-| `appInfo` | Name, description and icon the frame shows. Default: the page's title. |
+| `appInfo` | Name, description and icon the signer shows the person. Default: the page's title. |
+| `signer` | The `ConnectSigner` the app provides: `connect`, `renew` and optionally `signOut`. Without one, `connect()` refuses; `connectAsGuest` needs none. |
 
-The frame is an iframe on the auth domain inside your page. Browsers partition an iframe's storage
-by the top-level site, so the browser key is per app site: the person links each site separately,
-and the key the frame holds for your site is the one that signs the hourly renewal. There is no
-popup mode: a popup runs as a top-level page of the auth domain, where the key is another one, so
-a session it started could not be renewed through the hidden frame.
+The library never sees the browser key. `signer.connect` receives the PKCE `codeChallenge`, never the
+verifier, so the one-time code the signer returns is useless to it. The signer builds its
+statements with [`@coasys/identity-wasm`](../identity-wasm).
 
-`core.disconnect()` ends the session. `core.connectAsGuest(hostUrl)` connects to a hosted
-multi-user node as a guest, with no frame.
+`core.disconnect()` ends the session: it logs the token out at the executor, calls `signer.signOut`
+and aborts a sign-in still pending (`request.signal`). `core.connectAsGuest(hostUrl)` connects to a
+hosted multi-user node as a guest, with no signer.
 
-Message types for the frame (`ConnectRequest`, `ConnectAnswer`, `ConnectRenew`, `ConnectRenewed`,
-`ConnectDenied`, `ConnectReady`, `ConnectSignOut`) are exported from the package, with
-`originOf(url)`, the origin the frame and the app compare with `event.origin`. `ConnectAnswer`
-carries the executor, the one-time code and the person's DID; the session's role comes from the
-executor's `user.redeemCode` answer, not from the frame.
-
-The frame itself uses [`@coasys/identity-wasm`](../identity-wasm) for the identity formats.
+The types `ConnectSigner`, `ConnectRequest`, `ConnectGrant`, `RenewRequest`, `RenewProof` and
+`ConnectApp` are exported.
 
 This package replaces `@coasys/ad4m-connect`. When it starts it removes the `ad4m-token` keys that
 package left in `localStorage`.

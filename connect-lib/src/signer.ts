@@ -1,0 +1,66 @@
+/**
+ * The signer: what the app passes to the library, because the person's browser key lives in the
+ * app's own page (its origin), not in this library. The library makes the PKCE verifier and
+ * challenge, redeems the one-time code and renews the session; the signer holds the key, asks
+ * the person, and signs the statements the executor checks.
+ *
+ * Nothing the signer returns is secret: the one-time `code` is useless without the PKCE
+ * `codeVerifier`, which never leaves the library.
+ */
+import type { CapabilityInput, SessionChallenge, SignedKeyStatement } from '@coasys/ad4m';
+
+/** What the person is shown of the app. The executor keeps the page's origin with the grant. */
+export type ConnectApp = {
+  appId: string;
+  name: string;
+  description: string;
+  iconPath?: string;
+};
+
+/** What the library asks the signer to sign in: this page, with these capabilities. */
+export type ConnectRequest = {
+  app: ConnectApp;
+  /** The page's own origin. */
+  origin: string;
+  capabilities: CapabilityInput[];
+  /** `base64url(SHA-256(codeVerifier))`, the PKCE S256 challenge the login statement is bound to. */
+  codeChallenge: string;
+  /** Aborted when the app calls `disconnect()` during the sign-in: stop asking the person. */
+  signal: AbortSignal;
+};
+
+/** What the signer answers once the person chose a device and the executor gave a one-time code. */
+export type ConnectGrant = {
+  /** The URL of the executor the code is for (`https://host[:port]`, or `ws(s)://`). */
+  executor: string;
+  code: string;
+  /** The person's `did:scid` identity. */
+  did: string;
+};
+
+/** What the library asks the signer to sign for a renewal of grant `grantId`. */
+export type RenewRequest = {
+  /** The URL of the executor, as `ConnectGrant.executor`. */
+  executor: string;
+  /** The executor's `user.sessionChallenge` answer (its `executor` is the executor's DID). */
+  challenge: SessionChallenge;
+  grantId: string;
+};
+
+/** The `renew` statement, signed with the browser key. The library sends it to the executor. */
+export type RenewProof = {
+  proof: SignedKeyStatement;
+};
+
+/**
+ * The operations the app provides. A refusal (the person cancelled, the key is gone) is a
+ * rejected promise with the reason as its message.
+ */
+export interface ConnectSigner {
+  /** Signs this page in; resolves with the executor, its one-time code and the person's DID. */
+  connect(request: ConnectRequest): Promise<ConnectGrant>;
+  /** Signs a renewal of the session. It must answer without the person. */
+  renew(request: RenewRequest): Promise<RenewProof>;
+  /** The person signed out of this app: forget the session. Optional; its failure is only logged. */
+  signOut?(grantId: string): Promise<void>;
+}

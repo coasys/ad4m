@@ -40,16 +40,16 @@ This flow ensures that:
 
 ### Using @coasys/connect
 
-A web app signs in with `@coasys/connect`. The person does not type a code: the library opens
-the Coasys Connect frame on the auth domain (`https://coasys.id`, or `https://staging.coasys.id`),
-where the person picks one of their own devices and the browser key signs the login.
+A web app signs in with `@coasys/connect`. The person does not type a code: the app passes the
+library a signer that holds the person's browser key in the app's own page. The signer asks the
+person, and the browser key signs the login.
 
 ```js
 import { getAd4mConnect } from "@coasys/connect";
 
 const { core, client } = getAd4mConnect({
   appId: "my-app", // your app's id, kept with the grant
-  endpoints: { authDomain: "https://coasys.id" },
+  signer, // your app's ConnectSigner: connect, renew and optionally signOut
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 });
 
@@ -59,29 +59,22 @@ const ad4m = await client; // an authenticated Ad4mClient
 
 How it works:
 
-1. The library makes a random `state` and a PKCE `codeVerifier`, and sends the frame the
-   `state` and the SHA-256 `codeChallenge` (RFC 7636). The verifier stays in the page.
-2. The frame signs a `user.loginWithKey` statement with the person's browser key. The
+1. The library makes a random PKCE `codeVerifier`, and gives the signer the SHA-256
+   `codeChallenge` (RFC 7636). The verifier stays in the library.
+2. The signer signs a `user.loginWithKey` statement with the person's browser key. The
    statement names the page's origin, the app's id and the capabilities it asks for, and the
-   executor answers the frame with a one-time **code** (60 seconds, one use), not a token.
+   executor answers the signer with a one-time **code** (60 seconds, one use), not a token.
    The executor grants exactly the signed capabilities. It reads no app registry: the app id
-   is the app's own name for itself, and the origin is the one the frame signed.
-3. The frame sends the code to the page. The page calls `user.redeemCode` with the code and
+   is the app's own name for itself, and the origin is the one the signer signed.
+3. The signer hands the code to the library. The library calls `user.redeemCode` with the code and
    the verifier. The executor gives the token only when the verifier matches the challenge
    and the request comes from the origin the code was issued for.
-4. The token (one hour) lives in memory only. The library renews it through the frame before
+4. The token (one hour) lives in memory only. The library renews it through the signer before
    it ends, and `core.disconnect()` ends the session.
-
-The library puts the frame in an iframe inside a closed shadow root and keeps the host
-element over the whole page, so the page cannot query or restyle the frame. The frame refuses
-to sign while the browser reports it as covered or hidden (IntersectionObserver v2, which
-Chromium has). Where a browser lacks that API, nothing checks it: a page there can still
-cover the frame in ways the library cannot see. The iframe is not sandboxed, because the
-frame needs its own origin's storage and WebCrypto.
 
 A web grant is a normal app grant on the agent that speaks for the identity, limited to the
 capabilities the app asked for. A web login never holds the operator role, also not on the
-operator's own identity. A web login needs no service besides the executor and the frame.
+operator's own identity. A web login needs no service besides the executor.
 
 Old versions of the previous Connect package kept the token in `localStorage`. `@coasys/connect`
 removes those keys when it starts.

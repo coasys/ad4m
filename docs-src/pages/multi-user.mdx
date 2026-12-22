@@ -299,16 +299,15 @@ Each user's data is fully isolated within the shared executor:
 
 ## For App Developers
 
-A web app signs in with `@coasys/connect`, which opens the Coasys Connect frame where the
-person signs in with their own browser key (see [Authentication](/auth)). To reach a hosted
-multi-user node without the frame, as a guest, connect to the host by URL:
+A web app signs in with `@coasys/connect`, which asks the app's signer to sign the
+person in with their own browser key (see [Authentication](/auth)). To reach a hosted
+multi-user node without a signer, as a guest, connect to the host by URL:
 
 ```typescript
 import Ad4mConnect from "@coasys/connect/core";
 
 const core = new Ad4mConnect({
   appId: "my-app",
-  endpoints: { authDomain: "https://coasys.id" },
   capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
 });
 

@@ -5,7 +5,7 @@
  * No app registry is read: a web login never gets the operator role.
  *
  * The person's identity is made by the identity-client holder on the executor. The browser key
- * lives here, in JS, as in the Connect frame: it claims the holder's offer at the store with its
+ * lives here, in JS, as in an app's signer: it claims the holder's offer at the store with its
  * own co-signature, the holder confirms it as a `browser` device, and every statement is signed
  * here with that key. Nothing in the test asks the executor to sign.
  *
