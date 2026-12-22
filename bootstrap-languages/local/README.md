@@ -22,7 +22,23 @@ first, so a language published there wins.
 fails when the committed seed is out of date.
 
 `pnpm test` runs the unit tests in `tests/` on Node (22.15 or later). `tests/ad4m-host.mjs`
-stands in for `ad4m:host` with an in-memory store.
+stands in for `ad4m:host` with an in-memory store and a fake `httpFetch`.
+
+## Identity interface: `storeUrl`
+
+`agent-language.js` also serves the agent language's identity interface (`docs-src/language-interface-spec.md`,
+section 5.8), so an executor on the `local` universe can make a key identity and join a host as a
+tenant. Each call is one route of an `identity-store`, sent with `httpFetch` to the `storeUrl`
+language setting. The request and reply shapes, the error mapping and the `wait` handling are those of
+`centralized-agent-language`. The language signs nothing and holds no key.
+
+The executor writes `storeUrl` and `storeKeys` into the language settings. It takes them from
+`AD4M_IDENTITY_STORE_URL` and `AD4M_IDENTITY_STORE_KEYS` (config `identity.storeUrl`,
+`identity.storeKeys`), else from the seed's `identityStore`. Without a `storeUrl`, every identity
+call answers `invalid` (`store-url`). The URL must be `https`, or plain `http` to a loopback address.
+Profiles stay in the KV (or `storagePath`), not in the store.
+
+`tests/agent-identity.test.mjs` pins each call's route, method and body, and the error mapping.
 
 ## Shared mode: `storagePath`
 

@@ -4719,8 +4719,7 @@ mod link_check_tests {
         assert_eq!(judge(), valid_for(None));
     }
 
-    /// An agent language without the key index (a local test language, the server-link suite's
-    /// executors): no store answers through it, so a plain did:key signer is a key no log lists,
+    /// An agent language without the key index (a third-party language): no store answers through it, so a plain did:key signer is a key no log lists,
     /// as with no store. Its links count with no person, past the discovery cap too; nothing
     /// waits for an answer that cannot come. The same signer while the index is merely down
     /// does wait (`CantCheck`).
