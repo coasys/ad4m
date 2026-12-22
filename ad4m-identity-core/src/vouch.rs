@@ -27,7 +27,8 @@ pub struct VouchNote {
     pub method: String,
     /// When, in unix seconds.
     pub time: u64,
-    /// `did:key` of the vouching key.
+    /// `did:key` of the vouching key: the key of the email check service, not a person and not
+    /// an agent.
     pub voucher: String,
     /// The vouching key's signature under [`VOUCH_DOMAIN`] (a proof value).
     pub sig: String,
@@ -75,8 +76,10 @@ pub fn verify_note(note: &VouchNote, trusted: &[Multikey]) -> bool {
     verify_signed(VOUCH_DOMAIN, &note.statement(), key, &sig)
 }
 
-/// A note for `did` checked by `method` at `time`, signed by the vouching key `signer`. The
-/// vouching service signs with it; the core's tests and the store's contract tests too.
+/// A note for `did` checked by `method` at `time`, signed by the vouching key `signer`. Only tests
+/// call it: the core's tests and the store's contract tests. The vouching service does not: it is
+/// TypeScript and signs with its own `src/vouch/note.ts` in coasys/identity-services, which is the
+/// other side of the same bytes ([`VouchNote::signing_bytes`]).
 #[cfg(feature = "build")]
 pub fn sign_note(
     did: &str,
