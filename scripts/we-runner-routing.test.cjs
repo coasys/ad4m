@@ -1,5 +1,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
+const os = require('node:os')
+const { spawnSync } = require('node:child_process')
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 
@@ -42,6 +44,18 @@ const selector = (text, job) => {
 }
 
 const webSource = fs.readFileSync(path.join(__dirname, '../.github/workflows/web.yml'), 'utf8')
+const jobOf = (name) => {
+  const body = webSource.match(new RegExp(`\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  [a-z][a-z-]*:\\s*\\n|$)`))?.[1]
+  assert.ok(body, `web.yml needs a job named ${name}`)
+  return body
+}
+const buildJob = jobOf('build')
+const deployJob = jobOf('deploy')
+const stepOf = (job, name) => {
+  const step = job.match(new RegExp(`- name: ${name}\\n([\\s\\S]*?)(?=\\n      - |$)`))?.[1]
+  assert.ok(step, `missing step ${name}`)
+  return step
+}
 
 test('web: build-apps.yml calls web.yml in a job named web, with the channel and publish', () => {
   const job = source.match(/\n  web:\n([\s\S]*?)(?:\n  \S|$)/)?.[1]
@@ -80,17 +94,20 @@ test('web.yml: a push to dev deploys the development universe; a release call is
     assert.notEqual(conc({ channel }, 1)[0], conc({ channel: '' }, 1)[0])
     assert.equal(conc({ channel }, 1)[1], false)
   }
-  const channel = webSource.match(/\n      CHANNEL: \$\{\{ (.*?) \}\}/)?.[1]
-  const deploy = webSource.match(/\n      DEPLOY: \$\{\{ (.*?) \}\}/)?.[1]
-  assert.ok(channel && deploy, 'web.yml derives channel and deploy')
+  const channel = webSource.match(/\n  CHANNEL: \$\{\{ (.*?) \}\}/)?.[1]
+  const deploy = webSource.match(/\n  DEPLOY: \$\{\{ (.*?) \}\}/)?.[1]
+  assert.ok(channel && deploy, 'web.yml derives channel and deploy in the workflow env')
   const derive = (inputs) => [channel, deploy].map((e) => new Function('inputs', `return (${e})`)(inputs))
   assert.deepEqual(derive({ channel: '', deploy: false }), ['development', true])
   assert.deepEqual(derive({ channel: 'staging', deploy: true }), ['staging', true])
   assert.deepEqual(derive({ channel: 'development', deploy: false }), ['development', false])
+  // One group for both jobs of a run: the concurrency sits on the workflow, not on a job.
+  assert.doesNotMatch(buildJob, /concurrency:/)
+  assert.doesNotMatch(deployJob, /concurrency:/)
 })
 
 test('web.yml: only an unpublished call may use Marvin', () => {
-  const select = selector(webSource, 'web')
+  const select = selector(webSource, 'build')
   const github = { event: { pull_request: null }, repository: 'coasys/ad4m' }
   const run = (inputs) => select(inputs, { USE_SELF_HOSTED: 'true' }, github, JSON.parse)
   assert.deepEqual(run({ channel: 'development', deploy: false }), labels)
@@ -102,12 +119,69 @@ test('web.yml: only an unpublished call may use Marvin', () => {
   assert.equal(select({ channel: 'development', deploy: false }, { USE_SELF_HOSTED: 'true' }, fork, JSON.parse), 'ubuntu-latest')
 })
 
+test('web.yml: the build job holds no secret; the deploy job runs no repository code', () => {
+  assert.doesNotMatch(buildJob, /secrets\./)
+  assert.doesNotMatch(buildJob, /NETLIFY/)
+  assert.match(buildJob, /actions\/upload-artifact@v4/)
+  assert.match(buildJob, /path: we\/apps\/we-web\/dist/)
+  assert.match(buildJob, /retention-days: 1/)
+  assert.match(buildJob, /if-no-files-found: error/)
+  assert.match(buildJob, /git clean -ffdx/)
+  assert.match(deployJob, /needs: build/)
+  assert.match(deployJob, /\n    runs-on: ubuntu-latest\n/)
+  assert.match(deployJob, /\n    if: inputs\.channel == '' \|\| inputs\.deploy\n/)
+  assert.match(deployJob, /permissions:\n      contents: read/)
+  assert.match(deployJob, /actions\/download-artifact@v4/)
+  assert.doesNotMatch(deployJob, /actions\/checkout/)
+  assert.doesNotMatch(deployJob, /uses: \.\//)
+  assert.doesNotMatch(deployJob, /run: scripts\//)
+  assert.doesNotMatch(deployJob, /pnpm/)
+  // The artifact the deploy downloads is the one the build uploaded.
+  const up = buildJob.match(/upload-artifact@v4[\s\S]*?name: (\S+)/)?.[1]
+  const down = deployJob.match(/download-artifact@v4[\s\S]*?name: (\S+)/)?.[1]
+  assert.ok(up && up === down, `artifact names differ: ${up} / ${down}`)
+})
+
+test('web.yml: a dev run deploys only while its commit is the head of dev; a release always deploys', () => {
+  const step = stepOf(deployJob, 'Check that dev has not moved on')
+  assert.match(step, /\n        if: inputs\.channel == ''\n/)
+  assert.match(step, /GH_TOKEN: \$\{\{ github\.token \}\}/)
+  assert.match(step, /SHA: \$\{\{ github\.sha \}\}/)
+  assert.match(step, /branches\/dev/)
+  assert.match(stepOf(deployJob, 'Deploy to Netlify'), /if: steps\.head\.outputs\.stale != 'true'/)
+  assert.match(step, /id: head/)
+  // Run the script with a gh that reports a chosen head.
+  const script = step.match(/run: \|\n([\s\S]*)$/)[1].replace(/^ {10}/gm, '')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-'))
+  fs.writeFileSync(path.join(dir, 'gh'), '#!/bin/sh\necho "$FAKE_HEAD"\n', { mode: 0o755 })
+  const run = (head) => {
+    const out = path.join(dir, 'out')
+    fs.writeFileSync(out, '')
+    const r = spawnSync('bash', ['-e', '-c', script], {
+      env: { PATH: `${dir}:${process.env.PATH}`, FAKE_HEAD: head, SHA: 'aaa', REPO: 'coasys/ad4m', GH_TOKEN: 't', GITHUB_OUTPUT: out },
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 0, r.stderr)
+    return { stdout: r.stdout, output: fs.readFileSync(out, 'utf8') }
+  }
+  const same = run('aaa')
+  assert.doesNotMatch(same.output, /stale=true/)
+  const moved = run('bbb')
+  assert.match(moved.output, /stale=true/)
+  assert.match(moved.stdout, /::notice::/)
+})
+
 test('web.yml: each channel requires and deploys to its own Netlify site, with --prod', () => {
-  const required = webSource.match(/- name: Require the Netlify secrets[\s\S]*?names: NETLIFY_AUTH_TOKEN \$\{\{ (.*?) \}\}/)?.[1]
-  const deploy = webSource.match(/- name: Deploy to Netlify[\s\S]*?NETLIFY_SITE_ID: \$\{\{ (.*?) \}\}[\s\S]*?netlify-cli@[\d.]+ deploy ([^\n]*)/)
+  const requireStep = stepOf(deployJob, 'Require the Netlify secrets')
+  const required = requireStep.match(/NAMES: NETLIFY_AUTH_TOKEN \$\{\{ (.*?) \}\}/)?.[1]
+  const deploy = stepOf(deployJob, 'Deploy to Netlify').match(/NETLIFY_SITE_ID: \$\{\{ (.*?) \}\}[\s\S]*?netlify-cli@[\d.]+ deploy ([^\n]*)/)
   assert.ok(required, 'the require step must name the site secret by channel')
   assert.ok(deploy, 'the deploy step must pick the site id by channel')
-  // The steps read the derived channel from the job env, so the test feeds it the same way.
+  for (const name of ['NETLIFY_AUTH_TOKEN', 'NETLIFY_SITE_ID', 'NETLIFY_STAGING_SITE_ID', 'NETLIFY_DEV_SITE_ID']) {
+    assert.match(requireStep, new RegExp(`${name}: \\$\\{\\{ secrets\\.${name} \\}\\}`))
+  }
+  assert.match(requireStep, /::error::/)
+  // The steps read the derived channel from the workflow env, so the test feeds it the same way.
   const env = (value) => ({ CHANNEL: value })
   const requiredName = new Function('env', `return (${required})`)
   const siteId = new Function('env', 'secrets', `return (${deploy[1]})`)
@@ -123,6 +197,14 @@ test('web.yml: each channel requires and deploys to its own Netlify site, with -
   assert.match(deploy[2], /(?:^|\s)--prod(?:\s|$)/)
   assert.doesNotMatch(deploy[2], /--alias/)
   assert.match(webSource, /production \| staging \| development\) ;;/)
+  // The require step fails, naming the secret, when it is empty.
+  const script = requireStep.match(/run: \|\n([\s\S]*)$/)[1].replace(/^ {10}/gm, '')
+  const check = (vars) => spawnSync('bash', ['-e', '-c', script], { env: { PATH: process.env.PATH, ...vars }, encoding: 'utf8' })
+  const ok = check({ NAMES: 'NETLIFY_AUTH_TOKEN NETLIFY_DEV_SITE_ID', NETLIFY_AUTH_TOKEN: 't', NETLIFY_DEV_SITE_ID: 's' })
+  assert.equal(ok.status, 0)
+  const bad = check({ NAMES: 'NETLIFY_AUTH_TOKEN NETLIFY_DEV_SITE_ID', NETLIFY_AUTH_TOKEN: 't', NETLIFY_DEV_SITE_ID: '' })
+  assert.notEqual(bad.status, 0)
+  assert.match(bad.stdout, /::error::.*NETLIFY_DEV_SITE_ID/)
 })
 
 // A release uses the larger runner named by RELEASE_RUNNER_LINUX / RELEASE_RUNNER_MACOS when the

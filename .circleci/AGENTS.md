@@ -184,10 +184,12 @@ to GitHub Pages without a release. A repository admin sets up once:
   deploys, run `docs.yml` by hand once after the switch;
 - one Netlify site of the Coasys app per universe (not WE's `coasys-we`): production's id as the
   secret `NETLIFY_SITE_ID`, staging's as `NETLIFY_STAGING_SITE_ID`, dev's (`coasys-app-dev`) as
-  `NETLIFY_DEV_SITE_ID`. `web.yml` holds the web steps. `build-apps.yml` calls it to deploy the
-  web app of a release to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`. A push
-  to `dev` runs `web.yml` by itself and deploys the development universe to the dev site; only
-  the newest push deploys. Every build uses the WE commit that `we.ref` pins, not WE's `dev`
+  `NETLIFY_DEV_SITE_ID`. `web.yml` holds the web steps in two jobs. The job `build` runs the
+  repository's code and holds no secret. The job `deploy` runs no repository code: it downloads
+  the build and deploys it to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`.
+  `build-apps.yml` calls `web.yml` for a release. A push to `dev` runs `web.yml` by itself and
+  deploys the development universe to the dev site; only the newest push runs, and a run
+  deploys only when its commit is still the head of `dev` (a re-run of an older push does not). Every build uses the WE commit that `we.ref` pins, not WE's `dev`
   head, so a WE change shows on dev.coasys.app only after a re-pin. Each site carries its universe's custom domain (staging:
   staging.coasys.app, dev: dev.coasys.app) and a DNS-only `CNAME` record to it
   (`dev` to `coasys-app-dev.netlify.app`);
