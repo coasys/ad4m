@@ -36,11 +36,41 @@
 //!                     readonly startedOver: boolean; }
 //! recordMoved(status: number, body: object): boolean;
 //! hostUrl(address: string): string | undefined;
+//!
+//! // Change the master key with the 12 words ([`crate::site_rotation`]):
+//! type Device = { keyId: string, key: string, added: number, life: "device" | "browser" | "bot",
+//!                 mayKeepMaster: boolean, name?: string, kind?: string };
+//! type Pending = { events: object[], revoke: string[], since?: number };   // public: no secret
+//! type Settled = { state: "done" } | { state: "send", events: object[] }
+//!              | { state: "again", current: boolean, left: string[] };
+//! listDevices(events: object[], record?: object): Device[];
+//! class WordsRotation {
+//!   constructor(entropy: Uint8Array); free(): void;             // free() wipes the words' seed
+//!   readonly firstKey: string;                                  // GET /v1/keys/{firstKey}: whose words
+//!   nextKey(events: object[]): string;                          // GET /v1/keys/{nextKey}
+//!   build(marks: object | undefined, events: object[], owner: { did: string } | null,
+//!         choice: { keep: string[], revoke: string[], since?: number }, nowSeconds: number,
+//!         refused?: Pending): { master: Master, pending: Pending };
+//! }
+//! settleRotation(scid: string, marks: object | undefined, master, pending: Pending,
+//!                events: object[]): Settled;
+//! sendMaster(master, events: object[], record: object, store: string, nowSeconds: number):
+//!   { keyId: string, path: string, body: string, header: string }[];
+//! SiteRecord.startOver(…as write): RecordWrite;                 // `withWords` only
+//!
+//! // The key log as a file ([`crate::key_log_file`]):
+//! keyLogFile(scid: string, pages: object[], marks: object | undefined): string;
+//! verifyKeyLogFile(text: string, scid: string | undefined, stores: string[]):
+//!   { scid, did, lines: number, head: { seq, hash }, time: number, store: string,
+//!     storeTrusted: boolean, master?: { keyId, key },
+//!     keys: { keyId: string, key: string, kind: "device" | "browser" | "bot" }[] };
 //! ```
 
 use super::*;
+use crate::key_log_file::{self, KeyLogError};
 use crate::site_key;
 use crate::site_record::{self, Marks, PutAnswer, SiteChange, Stored};
+use crate::site_rotation;
 
 fn now_of(now_seconds: f64) -> Result<u64, JsValue> {
     seq_of(now_seconds).ok_or_else(|| malformed("now must be a safe integer"))
@@ -275,6 +305,31 @@ impl SiteRecordJs {
         Ok(RecordWriteJs { write })
     }
 
+    /// `write` over a version that the words do not open; for `withWords` only.
+    #[wasm_bindgen(js_name = startOver)]
+    pub fn start_over(
+        &mut self,
+        master: JsValue,
+        events: JsValue,
+        stored: JsValue,
+        changes: JsValue,
+        now_seconds: f64,
+    ) -> Result<RecordWriteJs, JsValue> {
+        let changes: Vec<SiteChange> = typed(&changes)?;
+        let write = self
+            .record
+            .start_over(
+                &master_of(&master)?,
+                &events_of(&events)?,
+                stored_of(&stored)?.as_ref(),
+                &changes,
+                now_of(now_seconds)?,
+                &mut rand_core::OsRng,
+            )
+            .map_err(failed)?;
+        Ok(RecordWriteJs { write })
+    }
+
     /// Checks the store's answer to `write` and raises the marks.
     pub fn written(
         &mut self,
@@ -287,4 +342,170 @@ impl SiteRecordJs {
             .written(&write.write, &events_of(&events)?, &answer)
             .map_err(failed)
     }
+}
+
+/// The device keys valid at the log's head, named from an opened `record` if there is one.
+#[wasm_bindgen(js_name = listDevices)]
+pub fn list_devices(events: JsValue, record: JsValue) -> Result<JsValue, JsValue> {
+    let record = if absent(&record) {
+        None
+    } else {
+        Some(typed(&record)?)
+    };
+    json_of(&site_rotation::devices(&events_of(&events)?, record.as_ref()).map_err(failed)?)
+}
+
+/// The 12 words, while the page changes the master key with them
+/// ([`site_rotation::WordsRotation`]). `free()` wipes them.
+#[wasm_bindgen(js_name = WordsRotation)]
+pub struct WordsRotationJs {
+    words: site_rotation::WordsRotation,
+}
+
+#[wasm_bindgen(js_class = WordsRotation)]
+impl WordsRotationJs {
+    /// `entropy` is `masterEntropyFromWords(words)`; the page fills its own copy with zeros.
+    #[wasm_bindgen(constructor)]
+    pub fn new(entropy: &js_sys::Uint8Array) -> Result<WordsRotationJs, JsValue> {
+        // Copied by hand into a wiped buffer: a `&[u8]` argument leaves a copy in WASM memory.
+        if entropy.length() != 16 {
+            return Err(malformed("a master seed is 16 bytes"));
+        }
+        let mut bytes = Zeroizing::new([0u8; 16]);
+        entropy.copy_to(&mut bytes[..]);
+        Ok(WordsRotationJs {
+            words: site_rotation::WordsRotation::new(&bytes[..]).map_err(failed)?,
+        })
+    }
+
+    #[wasm_bindgen(getter, js_name = firstKey)]
+    pub fn first_key(&self) -> Result<String, JsValue> {
+        self.words.first_key().map_err(failed)
+    }
+
+    #[wasm_bindgen(js_name = nextKey)]
+    pub fn next_key(&self, events: JsValue) -> Result<String, JsValue> {
+        self.words.next_key(&events_of(&events)?).map_err(failed)
+    }
+
+    /// `{ master, pending }`. `owner` is the store's answer for `nextKey`, `null` for its `404`;
+    /// `undefined` throws, so that a page cannot leave the question out. `refused` is the pending
+    /// rotation that `settleRotation` answered `again` for, if there is one.
+    pub fn build(
+        &self,
+        marks: JsValue,
+        events: JsValue,
+        owner: JsValue,
+        choice: JsValue,
+        now_seconds: f64,
+        refused: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        if owner.is_undefined() {
+            return Err(malformed(
+                "ask the store who has nextKey; its 404 is null here",
+            ));
+        }
+        let owner = if owner.is_null() {
+            None
+        } else {
+            let did = js_sys::Reflect::get(&owner, &"did".into())?.as_string();
+            Some(did.ok_or_else(|| malformed("the store's answer names a did"))?)
+        };
+        let refused: Option<site_rotation::Pending> = if absent(&refused) {
+            None
+        } else {
+            Some(typed(&refused)?)
+        };
+        let events = events_of(&events)?;
+        let scid = crate::fold_json(&events)
+            .map_err(|e| thrown(error_code(&e)))?
+            .id()
+            .clone();
+        let (master, pending) = self
+            .words
+            .build(
+                &marks_of(&scid, &marks)?,
+                &events,
+                owner.as_deref(),
+                &typed(&choice)?,
+                refused.as_ref(),
+                now_of(now_seconds)?,
+            )
+            .map_err(failed)?;
+        let out = json_of(&json!({ "pending": pending }))?;
+        js_sys::Reflect::set(&out, &"master".into(), &master_to_js(&master)?)?;
+        Ok(out)
+    }
+}
+
+/// What the log says about a pending rotation ([`site_rotation::settle`]).
+#[wasm_bindgen(js_name = settleRotation)]
+pub fn settle_rotation(
+    scid: &str,
+    marks: JsValue,
+    master: JsValue,
+    pending: JsValue,
+    events: JsValue,
+) -> Result<JsValue, JsValue> {
+    let settled = site_rotation::settle(
+        &marks_of(scid, &marks)?,
+        &master_of(&master)?,
+        &typed(&pending)?,
+        &events_of(&events)?,
+    )
+    .map_err(failed)?;
+    json_of(&settled)
+}
+
+/// The current master key for each app that proved it kept the one before
+/// ([`site_rotation::send_master`]).
+#[wasm_bindgen(js_name = sendMaster)]
+pub fn send_master(
+    master: JsValue,
+    events: JsValue,
+    record: JsValue,
+    store: &str,
+    now_seconds: f64,
+) -> Result<JsValue, JsValue> {
+    let sent = site_rotation::send_master(
+        &master_of(&master)?,
+        &events_of(&events)?,
+        &typed(&record)?,
+        store,
+        now_of(now_seconds)?,
+        &mut rand_core::OsRng,
+    )
+    .map_err(failed)?;
+    json_of(&sent)
+}
+
+fn file_refused(e: KeyLogError) -> JsValue {
+    let mut out = json!({ "code": "key-log", "reason": e.name(), "detail": e.to_string() });
+    if let Some(log) = e.log_code() {
+        out["log"] = log;
+    }
+    thrown(out)
+}
+
+/// The text of the file to download, from the store's log pages (`GET /v1/logs/{scid}?from=`) in
+/// the order they were read.
+#[wasm_bindgen(js_name = keyLogFile)]
+pub fn key_log_file(scid: &str, pages: JsValue, marks: JsValue) -> Result<String, JsValue> {
+    let marks = marks_of(scid, &marks)?;
+    key_log_file::write(scid, typed(&pages)?, marks.head.as_ref()).map_err(file_refused)
+}
+
+/// Checks the text of a key log file. `scid` is the identity it should be of, if the page knows
+/// one; `stores` are the store keys the page trusts, as `did:key` or multikey.
+#[wasm_bindgen(js_name = verifyKeyLogFile)]
+pub fn verify_key_log_file(
+    text: &str,
+    scid: Option<String>,
+    stores: Vec<String>,
+) -> Result<JsValue, JsValue> {
+    let stores: Vec<String> = stores
+        .iter()
+        .map(|s| s.strip_prefix("did:key:").unwrap_or(s).to_string())
+        .collect();
+    json_of(&key_log_file::verify(text, scid.as_deref(), &stores).map_err(file_refused)?)
 }
