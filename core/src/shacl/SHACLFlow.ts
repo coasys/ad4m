@@ -168,6 +168,15 @@ export interface ProducedByFlow {
  * - `{ n: 1 }` — any agent's proposal advances (default).
  * - `{ n: 2 }` — two distinct agents must agree.
  * - `{ n, fromRole }` — only agents matching the role query count.
+ * - `{ ratio, fromRole }` — a fraction of the role's members must agree:
+ *   `{ ratio: { num: 1, den: 1 } }` is `every` member,
+ *   `{ ratio: { num: 1, den: 2, strict: true } }` a strict majority.
+ *
+ * Exactly one of `n` and `ratio` is set. `ratio` needs a `fromRole` whose
+ * members the engine can enumerate (`didProperty`, not the per-candidate
+ * `$did` form): the role size is counted as of the proposal's time, a
+ * size of zero never passes, and a size that cannot be determined never
+ * passes.
  *
  * `fromRole` reuses `ModelQuery` (design §7.2) so role definitions live
  * entirely in the ontology — communities can invent roles like
@@ -175,12 +184,22 @@ export interface ProducedByFlow {
  */
 export interface ConsensusRule {
   /** Required count of distinct qualifying DIDs. */
-  n: number;
+  n?: number;
+  /**
+   * Threshold relative to the number of holders of `fromRole`:
+   * `num`/`den` of the role's members must sign (`strict: true` asks for
+   * strictly more than the fraction — `1/2` strict is a majority, not a
+   * half). Mutually exclusive with `n`.
+   */
+  ratio?: ConsensusRatio;
   /**
    * Optional role restriction. When set, only DIDs returned by the role
-   * query are counted. Two evaluation shapes (design §7.2):
+   * query are counted — and for a `ratio` rule, the count of its holders
+   * is the population the fraction applies to. Two evaluation shapes
+   * (design §7.2):
    *   Shape 1 — `didProperty` present: run once, extract DIDs from matches.
    *   Shape 2 — `$did` templated in `where`: run per candidate.
+   * A `ratio` rule admits only shape 1.
    *
    * The executor refuses a rule with a key it does not know, anywhere in
    * the rule (a misspelt `fromRole`, or `grantedByFlow` inside it), and a
@@ -191,6 +210,23 @@ export interface ConsensusRule {
    * gate.
    */
   fromRole?: ModelQuery;
+}
+
+/**
+ * A `ConsensusRule` threshold relative to the size of the role the rule
+ * gates on (`fromRole`): `num`/`den` of its holders must sign. `every` is
+ * `{ num: 1, den: 1 }`; a strict majority is `{ num: 1, den: 2,
+ * strict: true }` — `strict` asks for strictly more than the fraction
+ * rather than at least it.
+ */
+export interface ConsensusRatio {
+  /** Fraction numerator — at least 1, and at most `den`. */
+  num: number;
+  /** Fraction denominator — at least 1. */
+  den: number;
+  /** `true` = strictly more than `num`/`den` (a strict majority of four is
+   * three, not two). Absent reads as `false`. */
+  strict?: boolean;
 }
 
 /**
@@ -350,21 +386,66 @@ function isModelQueryShape(v: unknown): v is ModelQuery {
 }
 
 /**
- * Runtime shape check for a decoded `ConsensusRule`. Enforces the one
- * mandatory field (`n: number` with a sane range) and, when `fromRole`
- * is present, that it's a valid ModelQuery. A malformed literal (e.g.
- * `{ n: "many" }` or `{ n: 1, fromRole: null }`) leaves the field unset
- * rather than becoming corrupt flow metadata that downstream engines
- * would trip over.
+ * `true` when the role query names the field carrying each member's DID —
+ * `didProperty` at this level or in any `or` arm — the check the
+ * executor's `role_names_member_field` makes: it is what makes the
+ * member set enumerable for a `ratio` rule.
+ */
+function roleNamesMemberField(q: ModelQuery): boolean {
+  if (q.didProperty !== undefined) return true;
+  return (q.or ?? []).some(roleNamesMemberField);
+}
+
+/**
+ * Runtime shape check for a decoded `ConsensusRule`. Enforces exactly one
+ * threshold form — `n` (an integer `>= 1`) or `ratio` (`num`/`den` both
+ * integers `>= 1`, `num <= den`, `strict` a boolean when present) — and,
+ * for `ratio`, a `fromRole` whose members can be enumerated
+ * (`didProperty`, no `$did`). The same validation the executor's
+ * `consensus_rule_semantics_ok` applies, so a literal this accepts is one
+ * the executor reads identically. A malformed literal (e.g.
+ * `{ n: "many" }`, `{ n: 1, ratio: {...} }`, or `{ n: 1, fromRole: null }`)
+ * leaves the field unset rather than becoming corrupt flow metadata that
+ * downstream engines would trip over.
  */
 function isConsensusRuleShape(v: unknown): v is ConsensusRule {
   if (typeof v !== "object" || v === null) return false;
   const n = (v as { n?: unknown }).n;
-  if (typeof n !== "number" || !Number.isFinite(n) || n < 1 || !Number.isInteger(n)) {
-    return false;
-  }
+  const ratio = (v as { ratio?: unknown }).ratio;
   const fromRole = (v as { fromRole?: unknown }).fromRole;
   if (fromRole !== undefined && !isModelQueryShape(fromRole)) return false;
+  const nOk =
+    n !== undefined &&
+    typeof n === "number" &&
+    Number.isFinite(n) &&
+    n >= 1 &&
+    Number.isInteger(n);
+  const ratioOk = (() => {
+    if (ratio === undefined) return false;
+    if (typeof ratio !== "object" || ratio === null) return false;
+    const { num, den, strict } = ratio as { num?: unknown; den?: unknown; strict?: unknown };
+    for (const k of [num, den]) {
+      if (typeof k !== "number" || !Number.isFinite(k) || !Number.isInteger(k) || k < 1) {
+        return false;
+      }
+    }
+    if ((num as number) > (den as number)) return false;
+    if (strict !== undefined && typeof strict !== "boolean") return false;
+    return true;
+  })();
+  // Exactly one of `n` and `ratio`.
+  if (n === undefined && ratio === undefined) return false;
+  if (n !== undefined && !nOk) return false;
+  if (ratio !== undefined && !ratioOk) return false;
+  if (n !== undefined && ratio !== undefined) return false;
+  if (ratio !== undefined) {
+    // A ratio is a fraction of the `fromRole` population: it needs a
+    // role whose members a query can enumerate — `didProperty` present,
+    // no per-candidate `$did`.
+    if (fromRole === undefined) return false;
+    if (JSON.stringify(fromRole).includes("$did")) return false;
+    if (!roleNamesMemberField(fromRole as ModelQuery)) return false;
+  }
   return true;
 }
 

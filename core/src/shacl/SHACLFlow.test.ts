@@ -1191,6 +1191,53 @@ describe('SHACLFlow', () => {
       expect(roundTripped.consensusRule?.fromRole?.didProperty).toBeUndefined();
       expect(roundTripped.consensusRule?.fromRole?.where?.agent).toBe('$did');
     });
+
+    it('round-trips a ratio consensusRule via toLinks/fromLinks and toJSON/fromJSON', () => {
+      const flow = new SHACLFlow('Review', 'ns://');
+      const rule: ConsensusRule = {
+        ratio: { num: 1, den: 2, strict: true },
+        fromRole: { className: 'ns://Reviewer', didProperty: 'agent' },
+      };
+      flow.consensusRule = rule;
+
+      const viaLinks = SHACLFlow.fromLinks(flow.toLinks(), flow.flowUri);
+      expect(viaLinks.consensusRule).toEqual(rule);
+
+      const viaJson = SHACLFlow.fromJSON(flow.toJSON() as any);
+      expect(viaJson.consensusRule).toEqual(rule);
+
+      // The wire form TS writes is the JSON the Rust decode accepts:
+      // `{"ratio":{"num":1,"den":2,"strict":true},"fromRole":{...}}`.
+      const ruleLink = flow
+        .toLinks()
+        .find(l => l.predicate === 'ad4m://consensusRule' && l.source === flow.flowUri);
+      expect(ruleLink).toBeDefined();
+      const decoded = JSON.parse(
+        decodeURIComponent(ruleLink!.target.replace(/^literal:string:/, '')),
+      );
+      expect(decoded).toEqual({ ratio: { num: 1, den: 2, strict: true }, fromRole: rule.fromRole });
+    });
+
+    it.each([
+      ['both n and ratio', { n: 1, ratio: { num: 1, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['neither n nor ratio', { fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['denominator 0', { ratio: { num: 1, den: 0 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['numerator 0', { ratio: { num: 0, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['num > den', { ratio: { num: 3, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['non-integer num', { ratio: { num: 0.5, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['ratio without fromRole', { ratio: { num: 1, den: 2 } }],
+      ['ratio role without didProperty', { ratio: { num: 1, den: 2 }, fromRole: { className: 'ns://R' } }],
+      ['ratio role with $did', { ratio: { num: 1, den: 2 }, fromRole: { className: 'ns://R', where: { agent: '$did' } } }],
+      ['ratio not an object', { ratio: 0.5, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+    ])('rejects a malformed ratio consensusRule: %s', (_name, badRule) => {
+      const flow = SHACLFlow.fromJSON({
+        name: 'BadRatio',
+        namespace: 'ns://',
+        states: [{ name: 'Gate', value: 0, consensusRule: badRule }],
+        transitions: [],
+      } as any);
+      expect(flow.states[0].consensusRule).toBeUndefined();
+    });
   });
 
   describe('transition URIs', () => {

@@ -615,7 +615,9 @@ export class FlowInstance {
    * and either writes a new proposal or — when an equivalent one is already
    * open, i.e. another agent pressed the same button first — co-signs that
    * one. When the resulting vote reaches the target state's
-   * `consensusRule.n`, the transition fires in the same call.
+   * `consensusRule` threshold (a fixed `n`, or a fraction of the
+   * `fromRole` holders for a `ratio` rule), the transition fires in the
+   * same call.
    *
    * How to read the result — fired vs. queued vs. no-op vs. stalled — is
    * documented on {@link FlowProposeResult} itself.
