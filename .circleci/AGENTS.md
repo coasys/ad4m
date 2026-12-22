@@ -188,8 +188,8 @@ to GitHub Pages without a release. A repository admin sets up once:
   repository's code and holds no secret. The job `deploy` runs no repository code: it downloads
   the build and deploys it to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`.
   `build-apps.yml` calls `web.yml` for a release. A push to `dev` runs `web.yml` by itself and
-  deploys the development universe to the dev site; only the newest push runs, and a run
-  deploys only when its commit is still the head of `dev` (a re-run of an older push does not). Every build uses the WE commit that `we.ref` pins, not WE's `dev`
+  deploys the development universe to the dev site; dev runs go one at a time and none is
+  cancelled, and a run deploys only when its commit is still the head of `dev` (a re-run of an older push does not). Every build uses the WE commit that `we.ref` pins, not WE's `dev`
   head, so a WE change shows on dev.coasys.app only after a re-pin. Each site carries its universe's custom domain (staging:
   staging.coasys.app, dev: dev.coasys.app) and a DNS-only `CNAME` record to it
   (`dev` to `coasys-app-dev.netlify.app`);

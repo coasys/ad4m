@@ -29,11 +29,13 @@ env:
   CHANNEL: ${{ inputs.channel || 'development' }}
   DEPLOY: ${{ inputs.channel == '' || inputs.deploy }}
 
-# Only the newest push to dev runs. A call from a release or a pull request never cancels, and
-# nothing cancels it. The group covers both jobs of a run.
+# Dev runs share one group: they run one at a time, and a newer waiting run replaces an older
+# waiting one. No run is cancelled, so a re-run of an older push cannot stop a newer one; the
+# dev-head check in `deploy` keeps an older run from deploying. A call from a release or a pull
+# request has a group of its own. The group covers both jobs of a run.
 concurrency:
   group: ${{ inputs.channel == '' && 'web-dev' || format('web-call-{0}', github.run_id) }}
-  cancel-in-progress: ${{ inputs.channel == '' }}
+  cancel-in-progress: false
 
 jobs:
   build:
