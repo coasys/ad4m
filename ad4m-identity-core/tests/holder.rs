@@ -383,3 +383,73 @@ fn an_offer_round_trips_as_the_json_the_site_posts() {
     let back: SignedOffer = serde_json::from_str(&text).unwrap();
     assert_eq!(back, opened.signed_offer);
 }
+
+const VECTOR_WORDS: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+fn vector_words() -> Vec<String> {
+    VECTOR_WORDS.split(' ').map(str::to_string).collect()
+}
+
+#[test]
+fn the_master_of_the_vector_words_is_the_derived_key_and_signs_any_statement() {
+    let derived = ad4m_identity_core::words::master_key(
+        &ad4m_identity_core::words::seed(&ad4m_identity_core::words::parse(VECTOR_WORDS).unwrap()),
+        0,
+    )
+    .unwrap();
+    let held = holder::master_from_words(&vector_words(), 0).unwrap();
+    assert_eq!(held.index, 0);
+    assert_eq!(&held.secret[..], &derived.to_bytes()[..]);
+    assert_ne!(
+        holder::master_from_words(&vector_words(), 1)
+            .unwrap()
+            .secret,
+        held.secret
+    );
+
+    // A native statement without a key: the master's key is added and the signature verifies.
+    let native = json!({ "v": 1, "purpose": "login", "client": { "kind": "native" },
+                         "executor": "did:key:z6MkExecutor", "challenge": "c-1",
+                         "audience": "https://host.example" });
+    let signed = holder::sign_key_statement(&held, &native).unwrap();
+    assert_eq!(signed["statement"]["key"], json!(held.key()));
+    let sig = ad4m_hash_chain::decode_proof_value(signed["sig"].as_str().unwrap()).unwrap();
+    assert!(verify_signed(
+        SESSION_DOMAIN,
+        &signed["statement"],
+        &held.key(),
+        &sig
+    ));
+    // Another key is refused; so is a statement that is not an object.
+    let other = json!({ "key": "z6MkSomeoneElse", "client": { "kind": "native" } });
+    assert_eq!(
+        holder::sign_key_statement(&held, &other)
+            .unwrap_err()
+            .reason,
+        "NotMaster"
+    );
+    assert!(holder::sign_key_statement(&held, &json!([])).is_err());
+}
+
+#[test]
+fn bad_words_fail_without_naming_a_word() {
+    let mut typo = vector_words();
+    typo[3] = "gardan".into();
+    let unknown = holder::master_from_words(&typo, 0).unwrap_err();
+    assert_eq!(unknown.code, "words");
+    assert_eq!(unknown.detail, "word 4 is not a BIP-39 English word");
+    let mut checksum = vector_words();
+    checksum[11] = "abandon".into();
+    let wrong = holder::master_from_words(&checksum, 0).unwrap_err();
+    assert_eq!(wrong.code, "words");
+    let short = holder::master_from_words(&vector_words()[..3], 0).unwrap_err();
+    assert_eq!(short.detail, "3 words, expected 12");
+    for failure in [unknown, wrong, short] {
+        let text = format!("{failure:?} {failure}");
+        assert!(
+            !text.contains("gardan") && !text.contains("abandon"),
+            "{text}"
+        );
+    }
+}

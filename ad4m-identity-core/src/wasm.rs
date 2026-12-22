@@ -30,6 +30,9 @@
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
+//! masterFromWords(words: string[], index?: number): Master;        // index 0 unless given
+//! signKeyStatement(words: string[], statement: object, index?: number):
+//!   { statement: object, sig: string };   // any client; adds `key` when absent; test tool, not for the site
 //! ```
 //!
 //! "Link this browser", on the page that holds the master key (`crate::browser_link`):
@@ -299,6 +302,27 @@ fn master_of(master: &JsValue) -> Result<MasterKey, JsValue> {
     }
     let bytes = Zeroizing::new(js_sys::Uint8Array::from(secret).to_vec());
     MasterKey::from_parts(index, &bytes).map_err(failed)
+}
+
+/// The master key `index` (default 0) of the 12 `words`: `{ index, secret }`, what the site seals.
+/// Throws `{ code: "words", ... }` for a wrong count, an unknown word or a failed checksum; the
+/// error never holds a word.
+#[wasm_bindgen(js_name = masterFromWords)]
+pub fn master_from_words(words: Vec<String>, index: Option<u32>) -> Result<JsValue, JsValue> {
+    master_to_js(&holder::master_from_words(&words, index.unwrap_or(0)).map_err(failed)?)
+}
+
+/// `{ statement, sig }`, a `KeyStatement` of any client signed with master key `index` (default 0)
+/// of the 12 `words`; adds `key` when the statement lacks it, throws `NotMaster` for another key.
+/// For a test that forges what the master key must never sign; use `signWebLogin` otherwise.
+#[wasm_bindgen(js_name = signKeyStatement)]
+pub fn sign_key_statement(
+    words: Vec<String>,
+    statement: JsValue,
+    index: Option<u32>,
+) -> Result<JsValue, JsValue> {
+    let master = holder::master_from_words(&words, index.unwrap_or(0)).map_err(failed)?;
+    to_js(&holder::sign_key_statement(&master, &value_of(&statement)?).map_err(failed)?)
 }
 
 /// The 12 words of `entropy`.

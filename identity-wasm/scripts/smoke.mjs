@@ -50,6 +50,22 @@ const signed = identity.signWebLogin(held, statement);
 assert.ok(signed.sig.length > 0);
 assert.throws(() => identity.signWebLogin(held, { ...statement, client: { kind: "native" } }));
 
+// The 12 words of a fixed test vector (all-zero entropy) give master key 0, and `signKeyStatement`
+// signs a native statement (which `signWebLogin` refuses) without ever naming a word in an error.
+const vector = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".split(" ");
+const fromWords = identity.masterFromWords(vector);
+assert.equal(fromWords.index, 0);
+assert.equal(fromWords.secret.length, 32);
+assert.equal(identity.masterFromWords(vector, 1).index, 1);
+const forged = identity.signKeyStatement(vector, { ...statement, key: undefined, client: { kind: "native" } });
+assert.ok(forged.statement.key.startsWith("z6Mk") && forged.sig.length > 0);
+assert.throws(() => identity.signWebLogin(fromWords, forged.statement));
+assert.throws(() => identity.signKeyStatement(vector, { ...statement, key: "z6MkSomeoneElse" }), (e) => e.reason === "NotMaster");
+assert.throws(
+  () => identity.masterFromWords(["gardan", ...vector.slice(1)]),
+  (e) => e.code === "words" && !JSON.stringify(e).includes("gardan") && !JSON.stringify(e).includes("abandon"),
+);
+
 // "Link this browser", up to the claim: the phone's page opens a link for the computer's code.
 const enc = identity.EncKey.generate();
 const deviceKey = identity.ed25519Multikey(new Uint8Array(32).fill(9));
