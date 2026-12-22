@@ -131,7 +131,7 @@ pub mod rule;
 #[cfg(test)]
 mod test_support;
 
-pub use rule::{quorum, role_size_at, rule_for, ResolvedRule};
+pub use rule::{electorate_at, quorum, rule_for, ResolvedRule};
 
 use super::atom::{TransitionAtom, Vote};
 use super::roles::RoleGrant;
@@ -139,7 +139,7 @@ use super::time::parse_link_timestamp;
 use crate::perspectives::shacl_parser::{ConsensusRule, SHACLFlow};
 use chrono::{DateTime, Utc};
 use reachability::feasibly_reachable;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// An atom whose votes have already been filtered by its rule's `fromRole`,
 /// each as of its own timestamp ([`super::roles::eligible_votes`]). Role
@@ -430,15 +430,17 @@ fn settle_edge(
 /// ([`Vote::voter`]: the person, else the DID), and settle at the n-th —
 /// floored by `after`.
 ///
-/// A `ratio` rule's threshold is a fraction of the `fromRole` population
-/// ([`role_size_at`]) as of the proposal, so a member the role gained or lost
-/// since then does not move the threshold. Two rules keep a back-dated
-/// `proposed_at` from lowering it: the role is measured no earlier than
-/// `after`, and the largest size over the proposals of the votes read so far
-/// counts, so a back-dated twin cannot reuse the votes on an honest one.
-/// Proposals whose votes come after the settling one are not read: a role that
-/// grows later must not undo a settled edge. `population` is
-/// the resolved grants of the role; without it no ratio threshold is reached.
+/// A `ratio` rule's threshold is a fraction of the electorate: the DIDs that
+/// held the `fromRole` when the proposal was written, but no earlier than
+/// `after` ([`electorate_at`]). Only votes from the electorate count, so an
+/// "every" rule needs everybody it counted, and a holder the role gained since
+/// cannot stand in for one of them. Over several proposals the electorate of
+/// the latest one counts, among the proposals of the votes read so far: a
+/// twin dated back to a smaller role cannot reuse the votes on an honest one,
+/// and a new proposal after a revocation is not held to the old role. Votes
+/// after the settling one are not read: a role that changes later must not undo
+/// a settled edge. `population` is the resolved grants of the role; without it
+/// no ratio threshold is reached.
 fn settle_pool(
     from: &str,
     to: &str,
@@ -484,35 +486,40 @@ fn settle_pool(
     // to, else the DID — and a bot's link resolves to the bot's own DID, never its owner.
     // Two devices of one person across two atoms are one voter here, as
     // they are inside one atom; role eligibility was decided per DID before this.
-    let mut voters: Vec<String> = Vec::new();
-    let mut atom_uris: Vec<String> = Vec::new();
+    let mut voters: BTreeSet<&str> = BTreeSet::new();
+    let mut atom_uris: BTreeSet<&str> = BTreeSet::new();
     let mut nth = None;
-    let mut size: Option<usize> = None;
+    let is_ratio = rule.ratio.is_some();
+    let floor = parse_link_timestamp(after);
+    let mut measured: Option<(DateTime<Utc>, BTreeSet<&str>)> = None;
+    let mut read: Vec<(&Vote, &str)> = Vec::new();
     for (instant, vote, uri) in pooled {
-        // Before the duplicate check: a voter's second vote adds no voter, but
-        // the proposal it is on can name a larger role.
-        let proposed = proposed_at[uri];
-        let measured_at = match (parse_link_timestamp(after), parse_link_timestamp(proposed)) {
-            (Some(floor), Some(at)) if floor > at => after,
-            _ => proposed,
-        };
-        size = size.max(role_size_at(rule, population, measured_at));
-        if voters.iter().any(|v| v == vote.voter()) {
-            continue;
+        read.push((vote, uri));
+        let mut uncounted = read.len() - 1;
+        if let Some(at) = parse_link_timestamp(proposed_at[uri])
+            .map(|at| floor.map_or(at, |floor| floor.max(at)))
+            .filter(|at| is_ratio && measured.as_ref().is_none_or(|(latest, _)| at > latest))
+        {
+            measured = electorate_at(rule, population, &at.to_rfc3339()).map(|e| (at, e));
+            // Another electorate: count the votes read so far again.
+            voters.clear();
+            atom_uris.clear();
+            uncounted = 0;
         }
-        voters.push(vote.voter().to_string());
-        if !atom_uris.iter().any(|u| u == uri) {
-            atom_uris.push(uri.to_string());
+        let electorate = measured.as_ref().map(|(_, electorate)| electorate);
+        for (vote, uri) in &read[uncounted..] {
+            let counts = !is_ratio || electorate.is_some_and(|e| e.contains(vote.did.as_str()));
+            if counts && voters.insert(vote.voter()) {
+                atom_uris.insert(uri);
+            }
         }
-        if quorum(rule, voters.len(), size) {
+        if quorum(rule, voters.len(), electorate.map(BTreeSet::len)) {
             nth = Some((instant, vote.at.clone()));
             break;
         }
     }
     let (nth_instant, nth_at) = nth?;
 
-    atom_uris.sort();
-    voters.sort();
     // The floor (`max(nth, after)`) compares instants too: `after` is either
     // the previous edge's settled_at (a parsed vote timestamp) or the ""
     // genesis sentinel, which parses as no instant and floors nothing.
@@ -524,8 +531,8 @@ fn settle_pool(
         from_state: from.to_string(),
         to_state: to.to_string(),
         settled_at,
-        atom_uris,
-        voters,
+        atom_uris: atom_uris.into_iter().map(str::to_string).collect(),
+        voters: voters.into_iter().map(str::to_string).collect(),
     })
 }
 

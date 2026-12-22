@@ -5,6 +5,8 @@ use super::super::roles::RoleGrant;
 use crate::perspectives::shacl_parser::{
     ConsensusRule, ConsensusRuleSlot, ConsensusThreshold, SHACLFlow,
 };
+use std::collections::BTreeSet;
+
 /// What governs entry INTO a state, once the scopes have been resolved.
 #[derive(Debug, Clone)]
 pub enum ResolvedRule {
@@ -78,8 +80,8 @@ pub fn rule_for(flow: &SHACLFlow, to_state: &str) -> ResolvedRule {
 /// Whether enough distinct eligible voters signed. `{n: 0}` is a
 /// misconfigured rule and never satisfies quorum: "nobody set a threshold"
 /// must not read as "everybody passes". A `ratio` rule asks for a fraction
-/// of `role_size` — the `fromRole` population from [`role_size_at`] — so a size of 0, or one the evidence could not
-/// determine, never satisfies quorum either. A malformed rule (both of `n`
+/// of `role_size`, the size of [`electorate_at`], so a size of 0, or one the
+/// evidence could not determine, never satisfies quorum either. A malformed rule (both of `n`
 /// and `ratio` set, or neither) has no threshold and never passes.
 pub fn quorum(rule: &ConsensusRule, distinct_voters: usize, role_size: Option<usize>) -> bool {
     match rule.threshold() {
@@ -91,19 +93,17 @@ pub fn quorum(rule: &ConsensusRule, distinct_voters: usize, role_size: Option<us
     }
 }
 
-/// The electorate a `ratio` rule measures its threshold against: the
-/// distinct DIDs whose grants on the rule's `fromRole` were open at `at`,
-/// the time [`super::settle_pool`] chose from the proposal, under the same dating and revocation rules as
-/// [`super::super::roles::resolve_role_grants`] — a member revoked before
-/// the proposal, or granted after it, is not counted. `None` for a fixed
-/// `n` rule, which consults no population, and for a `ratio` whose
-/// population the read-set did not carry: a size that cannot be determined
-/// never passes.
-pub fn role_size_at(
+/// The electorate of a `ratio` rule: the distinct DIDs whose grants on the
+/// rule's `fromRole` were open at `at`, the time [`super::settle_pool`] chose,
+/// under the same dating and revocation rules as
+/// [`super::super::roles::resolve_role_grants`]. `None` for a fixed `n` rule,
+/// which consults no population, and for a `ratio` whose population the
+/// read-set did not carry: a size that cannot be determined never passes.
+pub fn electorate_at<'a>(
     rule: &ConsensusRule,
-    population: Option<&[RoleGrant]>,
+    population: Option<&'a [RoleGrant]>,
     at: &str,
-) -> Option<usize> {
+) -> Option<BTreeSet<&'a str>> {
     if !matches!(rule.threshold(), Some(ConsensusThreshold::Ratio(_))) {
         return None;
     }
@@ -112,7 +112,8 @@ pub fn role_size_at(
         population?
             .iter()
             .filter(|g| g.eligible_at(at, count))
-            .count(),
+            .map(|g| g.did.as_str())
+            .collect(),
     )
 }
 
@@ -529,6 +530,51 @@ mod tests {
         let newer = vouched("p2", "review", "approved", &[(ALICE, T2)]);
         let derived = fold("review", &flow, &[old, newer], &population);
         assert_eq!(derived.state, "review", "2 of 4 is not a majority");
+    }
+
+    /// `every` needs the holders it counted. Carol, granted after the proposal,
+    /// may vote, but her vote cannot stand in for Bob's.
+    #[test]
+    fn a_later_holder_cannot_vote_in_place_of_one_the_rule_counted() {
+        let flow = ratio_flow(1, 1, false);
+        let population = electorate(vec![
+            member(ALICE, T1, None),
+            member(BOB, T1, None),
+            member(CAROL, T2, None),
+        ]);
+        let with = |second: &'static str| {
+            let mut atom = vouched("p1", "review", "approved", &[(ALICE, T1), (second, T3)]);
+            atom.atom.proposed_at = T1.to_string();
+            fold("review", &flow, &[atom], &population)
+        };
+        assert_eq!(with(CAROL).state, "review", "Bob did not sign");
+        let settled = with(BOB);
+        assert_eq!(settled.state, "approved");
+        assert_eq!(settled.settled[0].voters, [ALICE, BOB]);
+    }
+
+    /// A holder revoked before voting blocks `every` on that proposal only: a
+    /// new proposal is measured on the role as it is then.
+    #[test]
+    fn a_new_proposal_after_a_revocation_is_measured_anew() {
+        let flow = ratio_flow(1, 1, false);
+        let population = electorate(vec![
+            member(ALICE, T1, None),
+            member(BOB, T1, None),
+            member(CAROL, T1, Some(("ns://admin", T2))),
+        ]);
+        let old = vouched("p1", "review", "approved", &[(ALICE, T1), (BOB, T1)]);
+        assert_eq!(
+            fold("review", &flow, &[old.clone()], &population).state,
+            "review",
+            "Carol held the role at T1 and did not sign"
+        );
+        let new = vouched("p2", "review", "approved", &[(ALICE, T3)]);
+        let derived = fold("review", &flow, &[old, new], &population);
+        assert_eq!(
+            derived.state, "approved",
+            "Alice and Bob are every holder at T3"
+        );
     }
 
     /// A later edge measures the role no earlier than the walk's arrival.
