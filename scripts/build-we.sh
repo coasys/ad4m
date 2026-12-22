@@ -32,8 +32,8 @@
 #   AD4M_EXECUTOR    electron, verify: the executor to package or test (default
 #                    target/release/ad4m-executor, from `pnpm build-libs`)
 #   AD4M_CUSTODY     electron: the ad4m-custody to package (default: built here)
-#   WASM_BINDGEN_BIN the wasm-bindgen CLI for @coasys/identity-wasm (default: the one on PATH at
-#                    the version Cargo.lock pins, else that release, fetched into target/)
+#   WASM_BINDGEN_BIN the wasm-bindgen CLI for @coasys/identity-wasm (default: the release that
+#                    Cargo.lock pins, fetched into target/)
 #   WE_VERSION_NAME  the release version of the desktop and Android apps
 #   WE_VERSION_CODE  Android versionCode (default: from WE_VERSION_NAME,
 #                    scripts/we-version-code.cjs)
@@ -169,26 +169,25 @@ echo "── build-we: ad4m client packages"
   CI=true pnpm install --no-frozen-lockfile
   pnpm run build-npm-packages
   # Not in build-npm-packages: it needs the wasm32 target and the wasm-bindgen CLI that Cargo.lock
-  # pins (identity-wasm/scripts/build.mjs), which the other users of that task do not have. A
-  # missing CLI is fetched from the wasm-bindgen release into target/.
+  # pins (identity-wasm/scripts/build.mjs), which the other users of that task do not have. The CLI
+  # is that release, fetched into target/, never the one on PATH: other builds on the same machine
+  # can replace a shared one while this build runs.
   rustup target add wasm32-unknown-unknown
   if [ -z "${WASM_BINDGEN_BIN:-}" ]; then
     version="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')"
     [ -n "$version" ] || fail "Cargo.lock pins no wasm-bindgen"
-    if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
-      case "$(uname -sm)" in
-        "Linux x86_64") triple=x86_64-unknown-linux-musl ;;
-        "Darwin arm64") triple=aarch64-apple-darwin ;;
-        *) fail "no wasm-bindgen $version: cargo install wasm-bindgen-cli --version $version --locked" ;;
-      esac
-      bindgen="$root/target/wasm-bindgen-$version"
-      if [ ! -x "$bindgen/wasm-bindgen" ]; then
-        mkdir -p "$bindgen"
-        curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/wasm-bindgen-$version-$triple.tar.gz" |
-          tar xz -C "$bindgen" --strip-components=1
-      fi
-      export WASM_BINDGEN_BIN="$bindgen/wasm-bindgen"
+    case "$(uname -sm)" in
+      "Linux x86_64") triple=x86_64-unknown-linux-musl ;;
+      "Darwin arm64") triple=aarch64-apple-darwin ;;
+      *) fail "no wasm-bindgen $version: cargo install wasm-bindgen-cli --version $version --locked, then set WASM_BINDGEN_BIN" ;;
+    esac
+    bindgen="$root/target/wasm-bindgen-$version"
+    if [ ! -x "$bindgen/wasm-bindgen" ]; then
+      mkdir -p "$bindgen"
+      curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/wasm-bindgen-$version-$triple.tar.gz" |
+        tar xz -C "$bindgen" --strip-components=1
     fi
+    export WASM_BINDGEN_BIN="$bindgen/wasm-bindgen"
   fi
   pnpm --filter @coasys/identity-wasm run build
 )
