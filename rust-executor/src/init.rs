@@ -29,6 +29,11 @@ pub fn init(
 
     // Nothing is touched before the seed and the data folder are known to be this build's
     // universe: the cleanup below deletes state.
+    let seed_origin = if bootstrap_seed.is_some() {
+        SeedOrigin::Operator
+    } else {
+        SeedOrigin::BuiltIn
+    };
     let seed_file_data = read_seed(bootstrap_seed)?;
     check_seed_universe(&seed_file_data, &app_data_path)?;
 
@@ -64,10 +69,139 @@ pub fn init(
         fs::write(last_seen_file, AD4M_VERSION.to_string())?;
     }
 
-    //Write the mainnet seed to the data directory
+    //Write the mainnet seed to the data directory: the seed first, then the record of where
+    //it came from, bound to that seed's hash. A stop between them leaves a record that names
+    //an older seed — it proves nothing for the newer one, which is kept.
+    let seed_hash = crate::runtime_service::seed_hash(&seed_file_data)
+        .map_err(|e| format!("The bootstrap seed cannot be hashed: {e}"))?;
     write_seed_config(&app_data_path, &seed_file_data)?;
+    write_seed_origin(&app_data_path, seed_origin, &seed_hash)?;
 
     Ok(())
+}
+
+/// Where the data folder's seed came from, recorded by `init` in `SEED_ORIGIN_FILE`,
+/// bound to that seed's hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeedOrigin {
+    /// The compiled-in seed of the selected universe: `run` may replace it with a newer one.
+    BuiltIn,
+    /// A seed the operator gave to `init --bootstrap-seed`: `run` never replaces it.
+    Operator,
+}
+
+/// The record of the seed's origin: `<origin> <seed hash>` — one line, bound to the seed it
+/// was written for. The binding makes the pair's writes recoverable: `init` commits the seed
+/// (a temporary file, then one rename) before the record, so a stop between them leaves a
+/// record that names an older seed — which proves nothing for the newer one, and the newer
+/// seed is kept.
+const SEED_ORIGIN_FILE: &str = "mainnet_seed.origin";
+
+pub(crate) fn write_seed_origin(
+    app_data_path: &Path,
+    origin: SeedOrigin,
+    seed_hash: &str,
+) -> Result<(), Box<dyn Error>> {
+    let word = match origin {
+        SeedOrigin::BuiltIn => "built-in",
+        SeedOrigin::Operator => "operator",
+    };
+    write_file_atomic(
+        app_data_path,
+        SEED_ORIGIN_FILE,
+        &format!("{word} {seed_hash}"),
+    )
+}
+
+/// The provenance the record proves for the seed whose hash is `seed_hash`: `None` when there
+/// is no record, when it cannot be read or parsed, or when it names another seed — a record a
+/// previous `init` left when a stop came between the seed's write and its own. Every one of
+/// those keeps the seed: only a record that names its hash proves it.
+fn proven_seed_origin(app_data_path: &Path, seed_hash: &str) -> Option<SeedOrigin> {
+    let text = fs::read_to_string(app_data_path.join(SEED_ORIGIN_FILE)).ok()?;
+    let (word, hash) = text.trim().split_once(' ')?;
+    if hash.trim() != seed_hash {
+        return None;
+    }
+    match word {
+        "built-in" => Some(SeedOrigin::BuiltIn),
+        "operator" => Some(SeedOrigin::Operator),
+        _ => None,
+    }
+}
+
+/// What [`refresh_stale_seed`] did. `run` calls it before the logger exists, so the text for the
+/// operator is returned, and `run` logs it once logging is up.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeedRefresh {
+    /// The seed is the built-in one, or the checks after the refresh refuse it.
+    Unchanged,
+    /// The seed differs from the built-in one and is not proven built-in, so it stays.
+    Kept(String),
+    /// An older built-in seed was replaced.
+    Replaced(String),
+}
+
+impl SeedRefresh {
+    /// The text to log, if there is anything to tell.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            SeedRefresh::Unchanged => None,
+            SeedRefresh::Kept(text) | SeedRefresh::Replaced(text) => Some(text),
+        }
+    }
+}
+
+/// For `run` without a seed option: replaces the data folder's seed with the compiled-in seed of the
+/// selected universe when the folder's seed is an older built-in seed of the same universe.
+/// `init` writes the seed once, so without this an upgraded executor keeps running on the seed
+/// of the build that ran `init` (for example without the Unyt URLs a later seed adds).
+///
+/// Only a seed the origin record proves built-in is replaced — a record that names the seed's
+/// own hash. Every other seed is kept: one `init --bootstrap-seed` wrote (`operator`), a folder an older
+/// `init` wrote (it has no record), and one whose record names another seed or cannot be read —
+/// it may be an operator's custom seed, so when in doubt it is kept, and the log says how to
+/// adopt the built-in one. Never touched either: a missing seed, a seed of another universe or
+/// one that does not parse (the checks after this refuse them), and a seed equal to the
+/// built-in one.
+///
+pub fn refresh_stale_seed(app_data_path: &Path) -> Result<SeedRefresh, Box<dyn Error>> {
+    let seed_path = app_data_path.join(SEED_FILE);
+    let Ok(text) = fs::read_to_string(&seed_path) else {
+        return Ok(SeedRefresh::Unchanged);
+    };
+    let Ok(folder) = serde_json::from_str::<BootstrapSeed>(&text) else {
+        return Ok(SeedRefresh::Unchanged);
+    };
+    let universe = crate::runtime_service::selected_universe();
+    if folder.universe != universe {
+        return Ok(SeedRefresh::Unchanged);
+    }
+    let built_in_text = crate::runtime_service::embedded_seed(universe);
+    let (Ok(folder_hash), Ok(built_in_hash)) = (
+        crate::runtime_service::seed_hash(&text),
+        crate::runtime_service::seed_hash(built_in_text),
+    ) else {
+        return Ok(SeedRefresh::Unchanged);
+    };
+    if folder_hash == built_in_hash {
+        return Ok(SeedRefresh::Unchanged);
+    }
+    if proven_seed_origin(app_data_path, &folder_hash) != Some(SeedOrigin::BuiltIn) {
+        return Ok(SeedRefresh::Kept(format!(
+            "Keeping the data folder's {universe} seed ({folder_hash}): it differs from this \
+             executor's built-in seed ({built_in_hash}) and no origin record proves it is a \
+             built-in copy — it may be an operator's. To adopt the built-in seed, stop the \
+             executor and run `ad4m-executor init` on this data folder again (it rewrites the \
+             seed and its record); a custom seed stays by giving it to `init --bootstrap-seed`."
+        )));
+    }
+    write_seed_config(app_data_path, built_in_text)?;
+    write_seed_origin(app_data_path, SeedOrigin::BuiltIn, &built_in_hash)?;
+    Ok(SeedRefresh::Replaced(format!(
+        "Refreshed the data folder's stale {universe} seed: {folder_hash} -> {built_in_hash} \
+         (the built-in seed of this executor)"
+    )))
 }
 
 /// The file that alone proves a folder is an executor's data folder: `run`'s
@@ -396,15 +530,19 @@ fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Writes the seed whole or not at all (a temporary file, then one rename): the seed is the
-/// folder's universe stamp, and a write cut short must not leave it unreadable.
-fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
-    // One temporary file per call, created new: two `init`s at once, in one process or two,
-    // never write or rename each other's. A name a dead process left behind is passed over.
+/// Writes `contents` as `name` in `app_data_path`, whole or not at all (a temporary file,
+/// then one rename). One temporary file per call, created new: two writers at once, in one
+/// process or two, never write or rename each other's. A name a dead process left behind is
+/// passed over.
+fn write_file_atomic(
+    app_data_path: &Path,
+    name: &str,
+    contents: &str,
+) -> Result<(), Box<dyn Error>> {
     use std::io::Write;
     let (partial, mut file) = loop {
-        let call = SEED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let partial = partial_seed(app_data_path, call);
+        let call = ATOMIC_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let partial = partial_file(app_data_path, name, call);
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -417,25 +555,33 @@ fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), B
     };
     // Only the file this call created is removed on failure.
     // The handle closes before the rename (Windows renames no open file).
-    let written = file.write_all(seed_file_data.as_bytes());
+    let written = file.write_all(contents.as_bytes());
     drop(file);
-    if let Err(e) = written.and_then(|_| fs::rename(&partial, app_data_path.join(SEED_FILE))) {
+    if let Err(e) = written.and_then(|_| fs::rename(&partial, app_data_path.join(name))) {
         let _ = fs::remove_file(&partial);
         return Err(e.into());
     }
+    Ok(())
+}
+
+/// The atomic file writes of this process so far: each takes the next number for its
+/// temporary file.
+static ATOMIC_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The temporary file of this process's atomic write number `call` for `name`.
+fn partial_file(app_data_path: &Path, name: &str, call: u64) -> PathBuf {
+    app_data_path.join(format!("{name}.{}-{call}.partial", std::process::id()))
+}
+
+/// Writes the seed whole or not at all ([`write_file_atomic`]): the seed is the folder's
+/// universe stamp, and a write cut short must not leave it unreadable.
+fn write_seed_config(app_data_path: &Path, seed_file_data: &str) -> Result<(), Box<dyn Error>> {
+    write_file_atomic(app_data_path, SEED_FILE, seed_file_data)?;
     info!("wrote seed file");
     Ok(())
 }
 
 const SEED_FILE: &str = "mainnet_seed.seed";
-
-/// The seed writes of this process so far: each takes the next number for its temporary file.
-static SEED_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The temporary file of this process's seed write number `call`.
-fn partial_seed(app_data_path: &Path, call: u64) -> PathBuf {
-    app_data_path.join(format!("{SEED_FILE}.{}-{call}.partial", std::process::id()))
-}
 
 /// Selects the universe this process runs on (`init --universe`, `run --universe`), before any data
 /// folder or seed is looked at: the default data folder, the compiled-in seed and every seed check
@@ -702,6 +848,241 @@ mod tests {
         check_data_folder_universe(dir.path()).unwrap();
     }
 
+    fn selected_seed() -> &'static str {
+        crate::runtime_service::embedded_seed(crate::runtime_service::selected_universe())
+    }
+
+    /// The built-in seed of the selected universe without its Unyt URLs and with another relay:
+    /// what an older `init` wrote.
+    fn stale_seed() -> String {
+        let mut seed: serde_json::Value = serde_json::from_str(selected_seed()).unwrap();
+        let obj = seed.as_object_mut().unwrap();
+        obj.remove("unytBootstrapUrl");
+        obj.remove("unytRelayUrl");
+        obj.insert("holochainRelay".into(), "https://old-relay.example".into());
+        seed.to_string()
+    }
+
+    /// The record `init` writes for a seed of `origin`: `<origin> <seed hash>`.
+    fn origin_record(origin: &str, seed_text: &str) -> String {
+        format!(
+            "{origin} {}",
+            crate::runtime_service::seed_hash(seed_text).unwrap()
+        )
+    }
+
+    #[test]
+    fn a_stale_built_in_seed_is_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = stale_seed();
+        fs::write(dir.path().join(SEED_FILE), &stale).unwrap();
+        fs::write(
+            dir.path().join(SEED_ORIGIN_FILE),
+            origin_record("built-in", &stale),
+        )
+        .unwrap();
+        assert!(matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            selected_seed()
+        );
+        // The record is bound to the new seed — and proves nothing for the one
+        // it replaced.
+        let new_hash = crate::runtime_service::seed_hash(selected_seed()).unwrap();
+        assert_eq!(
+            proven_seed_origin(dir.path(), &new_hash),
+            Some(SeedOrigin::BuiltIn)
+        );
+        assert_eq!(
+            proven_seed_origin(
+                dir.path(),
+                &crate::runtime_service::seed_hash(&stale).unwrap()
+            ),
+            None
+        );
+        // A second run finds nothing to do.
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
+    }
+
+    #[test]
+    fn an_operator_seed_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = stale_seed();
+        fs::write(dir.path().join(SEED_FILE), &stale).unwrap();
+        fs::write(
+            dir.path().join(SEED_ORIGIN_FILE),
+            origin_record("operator", &stale),
+        )
+        .unwrap();
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            stale
+        );
+    }
+
+    /// A folder an older `init` wrote has no origin record. Its seed may be an
+    /// operator's — one that kept every bundled language and changed only
+    /// service fields is indistinguishable from a stale built-in copy — so it
+    /// is never replaced, in every universe.
+    #[test]
+    fn an_unrecorded_seed_is_kept() {
+        let mut custom: serde_json::Value = serde_json::from_str(&stale_seed()).unwrap();
+        custom["agentLanguage"] = "QmOperatorAgentLanguage".into();
+        for seed in [stale_seed(), custom.to_string()] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SEED_FILE), &seed).unwrap();
+            let outcome = refresh_stale_seed(dir.path()).unwrap();
+            assert!(matches!(outcome, SeedRefresh::Kept(_)), "{outcome:?}");
+            assert!(outcome.message().unwrap().contains("ad4m-executor init"));
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                seed
+            );
+            assert!(!dir.path().join(SEED_ORIGIN_FILE).exists());
+        }
+    }
+
+    /// The pair's writes are recoverable: a stop between the seed's rename and
+    /// the record's leaves the record of the seed it replaced — bound to that
+    /// seed's hash, it proves nothing for the new one. Here: an interrupted
+    /// `init --bootstrap-seed` left the operator's seed beside the record of
+    /// the built-in seed it replaced; the operator's seed is kept.
+    #[test]
+    fn a_record_written_for_another_seed_proves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let operator_seed = stale_seed();
+        fs::write(dir.path().join(SEED_FILE), &operator_seed).unwrap();
+        fs::write(
+            dir.path().join(SEED_ORIGIN_FILE),
+            origin_record("built-in", selected_seed()),
+        )
+        .unwrap();
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            operator_seed
+        );
+        // The other boundary the same way: the record committed for a seed
+        // that never landed keeps the folder's old seed protected.
+        let dir = tempfile::tempdir().unwrap();
+        let old_seed = stale_seed();
+        fs::write(dir.path().join(SEED_FILE), &old_seed).unwrap();
+        fs::write(
+            dir.path().join(SEED_ORIGIN_FILE),
+            origin_record("built-in", selected_seed()),
+        )
+        .unwrap();
+        assert!(!matches!(
+            refresh_stale_seed(dir.path()).unwrap(),
+            SeedRefresh::Replaced(_)
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            old_seed
+        );
+    }
+
+    /// A record cut short — empty, truncated, or in a form this build does not
+    /// write — is no provenance: the seed is kept.
+    #[test]
+    fn a_partial_or_unknown_record_proves_nothing() {
+        for record in [
+            "",
+            "built-in",
+            "operator",
+            "built-in sha256:0",
+            "built-in\tsha256:0",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let stale = stale_seed();
+            fs::write(dir.path().join(SEED_FILE), &stale).unwrap();
+            fs::write(dir.path().join(SEED_ORIGIN_FILE), record).unwrap();
+            assert!(
+                !matches!(
+                    refresh_stale_seed(dir.path()).unwrap(),
+                    SeedRefresh::Replaced(_)
+                ),
+                "{record:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                stale
+            );
+        }
+    }
+
+    /// `init`'s record proves the seed it wrote: `built-in <hash>` for the
+    /// embedded seed, `operator <hash>` for `--bootstrap-seed`.
+    #[test]
+    fn init_binds_the_record_to_the_seed_it_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        init(Some(dir.path().to_string_lossy().into_owned()), None).unwrap();
+        let hash = crate::runtime_service::seed_hash(MAINNET_JSON).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_ORIGIN_FILE)).unwrap(),
+            format!("built-in {hash}")
+        );
+        assert_eq!(
+            proven_seed_origin(dir.path(), &hash),
+            Some(SeedOrigin::BuiltIn)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let operator_seed = stale_seed();
+        let seed_path = dir.path().join("operator.seed");
+        fs::write(&seed_path, &operator_seed).unwrap();
+        init(
+            Some(dir.path().to_string_lossy().into_owned()),
+            Some(seed_path.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+            operator_seed
+        );
+        let hash = crate::runtime_service::seed_hash(&operator_seed).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(SEED_ORIGIN_FILE)).unwrap(),
+            format!("operator {hash}")
+        );
+    }
+
+    #[test]
+    fn a_seed_of_another_universe_is_not_refreshed_and_still_refused() {
+        for other in other_universes() {
+            let dir = tempfile::tempdir().unwrap();
+            let seed = seed_of(other.as_str());
+            fs::write(dir.path().join(SEED_FILE), &seed).unwrap();
+            fs::write(
+                dir.path().join(SEED_ORIGIN_FILE),
+                origin_record("built-in", &seed),
+            )
+            .unwrap();
+            assert!(!matches!(
+                refresh_stale_seed(dir.path()).unwrap(),
+                SeedRefresh::Replaced(_)
+            ));
+            assert_eq!(
+                fs::read_to_string(dir.path().join(SEED_FILE)).unwrap(),
+                seed
+            );
+            assert!(check_data_folder_universe(dir.path()).is_err());
+        }
+    }
+
     /// A folder whose seed has no `universe` does not parse: its universe is unknown, so every
     /// build refuses it.
     #[test]
@@ -830,9 +1211,9 @@ mod tests {
     #[test]
     fn a_seed_write_passes_over_a_leftover_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
-        let next = SEED_WRITES.load(std::sync::atomic::Ordering::Relaxed);
+        let next = ATOMIC_WRITES.load(std::sync::atomic::Ordering::Relaxed);
         let leftovers: Vec<_> = (next..next + 4)
-            .map(|n| partial_seed(dir.path(), n))
+            .map(|n| partial_file(dir.path(), SEED_FILE, n))
             .collect();
         for leftover in &leftovers {
             fs::write(leftover, "left").unwrap();

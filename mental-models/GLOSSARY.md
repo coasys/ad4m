@@ -62,7 +62,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Capability request** (`agent.requestCapability`, `agent.permitCapability`, `agent.generateJwt`): An app's request for a set of capabilities on one agent. The operator, or a session of that agent with `agent/PERMIT`, approves it, and the app redeems it with a six-digit code. Example: "The app sends a capability request and shows the six-digit code." [App grants](agents/access/app-grants.md)
 
-**Connect** (`@coasys/connect`, `connect-lib/`): The app's side of Coasys Connect on the web. It opens the Connect frame, redeems a one-time code with a PKCE verifier, and keeps the token in memory. Example: "The app gets its `Ad4mClient` from Connect." [Connect](agents/interfaces/typescript-sdk/connect.md)
+**Connect** (`@coasys/connect`, `connect-lib/`): The app's side of Coasys Connect on the web. It asks the app's signer to sign in, redeems a one-time code with a PKCE verifier, and keeps the token in memory. Example: "The app gets its `Ad4mClient` from Connect." [Connect](agents/interfaces/typescript-sdk/connect.md)
 
 **Consensus rule** (`ConsensusRule` in `shacl_parser.rs`, `ConsensusRule.from_role`): The number of different DIDs that must sign a transition proposal before the transition settles. An optional role is a model query that each voter must match at the time of the vote. Example: "The consensus rule needs two DIDs with the role `reviewer`." [Flows](perspectives/social-dna/flows/README.md)
 

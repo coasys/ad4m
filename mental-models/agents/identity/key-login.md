@@ -34,7 +34,7 @@ app                                  executor
 | a local agent speaks for it, with its own valid device key (the main agent first) | a grant on that agent, with the capabilities the app names ([Capabilities](../access/capabilities.md)); a managed agent gets at most the default user set |
 | any other | refused (`not-known`) |
 
-A web statement also names the app (`appId`) and the capabilities it asks for, inside the signed bytes: the grant holds exactly those (a call cannot add to them), and a renewal names no app, so it adds none. The executor cannot tell a browser key from a device key, so the rule that a browser key signs only web statements is the Connect frame's: it signs nothing else, and only for the origin the browser reports for the page.
+A web statement also names the app (`appId`) and the capabilities it asks for, inside the signed bytes: the grant holds exactly those (a call cannot add to them), and a renewal names no app, so it adds none. The executor cannot tell a browser key from a device key, so the rule that a browser key signs only web statements is the app's signer's: it signs nothing else, and only for the origin the browser reports for the page.
 
 5. A renewal sends a new challenge in a statement that names the grant, signed with the same key. Open sockets stay open. While the executor cannot read the log, it renews on the cached log for up to 1 hour after the last successful check.
 6. A key session ends when its grant expires or is revoked (`user.logout`, `user.endAllSessions`), and when:

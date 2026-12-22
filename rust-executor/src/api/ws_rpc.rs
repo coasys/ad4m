@@ -88,7 +88,7 @@ pub async fn ws_rpc(
     let peer = connect.as_ref().map(|info| info.0 .0.ip());
     let remote = match connect {
         Some(axum::extract::Extension(axum::extract::ConnectInfo(peer))) => {
-            resolved_client_ip(peer, &headers)
+            client_ip(peer, &headers, &trusted_proxies_from_env())
         }
         // No socket peer: a forwarding header has nothing to be checked against.
         None => "-".to_string(),
@@ -103,15 +103,6 @@ pub async fn ws_rpc(
             ws.on_upgrade(move |socket| close_refused(socket, code, e.to_string()))
         }
     }
-}
-
-/// The client behind `peer`, as `client_ip` resolves it with the trusted proxies of
-/// `AD4M_TRUSTED_PROXIES`: what `host.join` budgets by on the socket.
-pub(crate) fn resolved_client_ip(
-    peer: std::net::SocketAddr,
-    headers: &axum::http::HeaderMap,
-) -> String {
-    client_ip(peer, headers, &trusted_proxies_from_env())
 }
 
 /// Address for the `ip` field of a socket's open and close lines.
@@ -259,12 +250,6 @@ impl ConnStats {
     }
 }
 
-/// The context a connection keeps for its lifetime. Its session's `check` runs again on
-/// every request and event. The dispatcher clones the context and injects a fresh
-/// `cancel_token` per request.
-///
-/// Fails for a token that opens no session (invalid, expired, revoked, or a user whose DID
-/// does not load): the socket then closes at once with [`CLOSE_TOKEN_ENDED`].
 /// `ctx` with the `Origin` header its connection opened with (`user.redeemCode` checks it).
 fn with_origin(ctx: Arc<RequestContext>, origin: Option<String>) -> Arc<RequestContext> {
     let mut ctx = Arc::unwrap_or_clone(ctx);
@@ -272,6 +257,12 @@ fn with_origin(ctx: Arc<RequestContext>, origin: Option<String>) -> Arc<RequestC
     Arc::new(ctx)
 }
 
+/// The context a connection keeps for its lifetime. Its session's `check` runs again on
+/// every request and event. The dispatcher clones the context and injects a fresh
+/// `cancel_token` per request.
+///
+/// Fails for a token that opens no session (invalid, expired, revoked, or a user whose DID
+/// does not load): the socket then closes at once with [`CLOSE_TOKEN_ENDED`].
 fn connection_context(
     token: &str,
     admin_credential: &Option<Secret>,

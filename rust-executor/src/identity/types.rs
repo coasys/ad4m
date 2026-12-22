@@ -1107,7 +1107,7 @@ pub enum KeyPurpose {
 pub enum SessionClient {
     /// A native app that signed with its own device key (a desktop or phone shell).
     Native,
-    /// A web page that signed through the auth domain with its browser key. The login answers
+    /// A web page that signed with its browser key. The login answers
     /// a one-time code ([`WebLoginCode`]), never a token. `origin` is the page's origin: the
     /// executor reads no registry, it keeps this origin with the grant (`app_url`), and a
     /// renewal must name the same one.

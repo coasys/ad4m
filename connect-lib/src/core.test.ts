@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const AUTH = 'https://coasys.id';
 const EXECUTOR = 'https://executor.example:12000';
 
 // The executor side: every client the library builds is recorded here.
 const clients: FakeClient[] = [];
+// When set, every logout waits for it: the executor is slow to end a grant.
+let logoutGate: Promise<void> | undefined;
+let guestLogin: () => Promise<string>;
 let redeem: (code: string, verifier: string) => Promise<unknown>;
-let renew: (proof: unknown) => Promise<unknown>;
+let renewSession: (proof: unknown) => Promise<unknown>;
 
 class FakeClient {
   token: string | undefined;
@@ -18,14 +20,15 @@ class FakeClient {
   }
   agent = {
     redeemCode: (code: string, verifier: string) => redeem(code, verifier),
-    renewSession: (proof: unknown) => renew(proof),
+    renewSession: (proof: unknown) => renewSession(proof),
     sessionChallenge: async () => ({ nonce: 'n' }),
     logout: async () => {
       this.logouts++;
+      await logoutGate;
       return true;
     },
     createUser: async () => ({ success: true }),
-    loginUser: async () => 'guest-token',
+    loginUser: () => guestLogin(),
   };
   setToken(token: string) {
     this.token = token;
@@ -47,72 +50,70 @@ vi.mock('@coasys/ad4m', () => ({
 
 import Ad4mConnect from './core';
 import { challengeOf } from './pkce';
+import type { ConnectGrant, ConnectRequest, ConnectSigner, RenewProof, RenewRequest } from './signer';
 
-type Posted = { message: any; targetOrigin: string };
+/** The app's signer: records what the library asks and answers from the handlers a test sets. */
+class FakeSigner implements ConnectSigner {
+  connects: ConnectRequest[] = [];
+  renews: RenewRequest[] = [];
+  signOuts: string[] = [];
+  onConnect: (request: ConnectRequest) => Promise<ConnectGrant> = async () => ({
+    executor: EXECUTOR,
+    code: 'code-1',
+    did: 'did:key:a',
+  });
+  onRenew: (request: RenewRequest) => Promise<RenewProof> = async () => ({ proof: { signed: true } as any });
+  onSignOut: (grantId: string) => Promise<void> = async () => {};
 
-/** The Connect frame: a window object the library posts to, and replies from a handler. */
-class FakeFrame {
-  posted: Posted[] = [];
-  handler: (message: any) => void = () => {};
-  window = {
-    postMessage: (message: any, targetOrigin: string) => {
-      this.posted.push({ message, targetOrigin });
-      queueMicrotask(() => this.handler(message));
-    },
-  } as unknown as Window;
-
-  /** Sends `data` to the page as the frame, with the origin and window given. */
-  send(data: unknown, origin = AUTH, source: unknown = this.window) {
-    const event = new MessageEvent('message', { data, origin });
-    Object.defineProperty(event, 'source', { value: source });
-    window.dispatchEvent(event);
+  connect(request: ConnectRequest) {
+    this.connects.push(request);
+    return this.onConnect(request);
+  }
+  renew(request: RenewRequest) {
+    this.renews.push(request);
+    return this.onRenew(request);
+  }
+  signOut(grantId: string) {
+    this.signOuts.push(grantId);
+    return this.onSignOut(grantId);
   }
 }
 
-let frame: FakeFrame;
-let opened: HTMLIFrameElement[];
-/** How many of the next iframes never say `ready`. */
-let silentFrames = 0;
+let signer: FakeSigner;
 
 function options(extra = {}) {
   return {
     appId: 'coasys-app',
-    endpoints: { authDomain: AUTH },
     capabilities: [{ with: { domain: '*', pointers: ['*'] }, can: ['*'] }],
     appInfo: { name: 'Test app', description: 'd' },
+    signer,
     ...extra,
   } as any;
 }
+
+const session = (extra = {}) => ({
+  token: 't1',
+  grantId: 'g1',
+  expiresAt: Date.now() / 1000 + 3600,
+  did: 'did:key:a',
+  scid: 'did:scid:s',
+  ...extra,
+});
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
   localStorage.clear();
   clients.length = 0;
-  frame = new FakeFrame();
-  opened = [];
-  silentFrames = 0;
-  redeem = async () => ({ token: 't1', grantId: 'g1', expiresAt: Date.now() / 1000 + 3600, did: 'did:key:a', scid: 'did:scid:s' });
-  renew = async () => ({ token: 't2', expiresAt: Date.now() / 1000 + 3600 });
-  const create = document.createElement.bind(document);
-  vi.spyOn(document, 'createElement').mockImplementation(((tag: string, o?: any) => {
-    const element = create(tag, o);
-    if (tag === 'iframe') {
-      Object.defineProperty(element, 'contentWindow', { value: frame.window });
-      // The frame is a fake: the element must not load the auth domain.
-      Object.defineProperty(element, 'src', { set() {}, get: () => '' });
-      opened.push(element as HTMLIFrameElement);
-      // A real frame loads, then says it is ready.
-      if (silentFrames > 0) silentFrames--;
-      else setTimeout(() => frame.send({ type: 'ready' }), 0);
-    }
-    return element;
-  }) as any);
+  logoutGate = undefined;
+  guestLogin = async () => 'guest-token';
+  signer = new FakeSigner();
+  redeem = async () => session();
+  renewSession = async () => ({ token: 't2', expiresAt: Date.now() / 1000 + 3600 });
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
-  document.body.innerHTML = '';
 });
 
 /**
@@ -129,45 +130,52 @@ async function pump<T>(promise: Promise<T>): Promise<T> {
   return promise;
 }
 
-/** A frame that answers a `connect` request as the auth domain would. */
-function answerConnect(overrides: Record<string, unknown> = {}) {
-  frame.handler = (message) => {
-    if (message.type === 'connect') {
-      frame.send({ type: 'connected', state: message.state, executor: EXECUTOR, code: 'code-1', did: 'did:key:a', ...overrides });
-    }
-  };
-}
-
 describe('Ad4mConnect.connect', () => {
-  it('sends the request to the auth origin only, with a challenge for a verifier it keeps', async () => {
-    answerConnect();
+  it('asks the signer with a challenge for a verifier it keeps, and redeems the code with it', async () => {
     let verifier = '';
     redeem = async (_code, v) => {
       verifier = v;
-      return { token: 't1', grantId: 'g1', expiresAt: Date.now() / 1000 + 3600, did: 'did:key:a', scid: 'did:scid:s' };
+      return session();
     };
     const connect = new Ad4mConnect(options());
-    const promise = connect.connect();
-    await pump(promise);
+    await pump(connect.connect());
 
-    const request = frame.posted.find((p) => p.message.type === 'connect')!;
-    expect(request.targetOrigin).toBe(AUTH);
-    expect(request.message.appId ?? request.message.app.appId).toBe('coasys-app');
-    expect(request.message.origin).toBe(window.location.origin);
-    expect(request.message.codeChallenge).toBe(await challengeOf(verifier));
-    // The verifier is in no message to the frame.
-    expect(JSON.stringify(frame.posted)).not.toContain(verifier);
+    expect(signer.connects).toHaveLength(1);
+    const request = signer.connects[0];
+    expect(request.app).toEqual({ appId: 'coasys-app', name: 'Test app', description: 'd' });
+    expect(request.origin).toBe(window.location.origin);
+    expect(request.capabilities).toEqual(options().capabilities);
+    expect(request.codeChallenge).toBe(await challengeOf(verifier));
+    // The verifier is in nothing the signer was given.
+    expect(JSON.stringify({ ...request, signal: null })).not.toContain(verifier);
     expect(connect.authState).toBe('authenticated');
     expect(connect.token).toBe('t1');
     expect(connect.baseUrl).toBe(EXECUTOR);
-    expect((document.body.firstElementChild as HTMLElement).style.display).toBe('none');
+    expect(connect.port).toBe(12000);
+  });
+
+  it('names the page title when the app gives no info', async () => {
+    document.title = 'Page title';
+    const connect = new Ad4mConnect(options({ appInfo: undefined }));
+    await pump(connect.connect());
+    expect(signer.connects[0].app).toMatchObject({ appId: 'coasys-app', name: 'Page title', description: '' });
+  });
+
+  it('redeems the code the signer answered, once', async () => {
+    const seen: string[] = [];
+    redeem = async (code) => {
+      seen.push(code);
+      return session();
+    };
+    const connect = new Ad4mConnect(options());
+    await pump(Promise.all([connect.connect(), connect.connect()]));
+    expect(seen).toEqual(['code-1']);
+    expect(signer.connects).toHaveLength(1);
   });
 
   it('keeps the token in memory and in no storage', async () => {
-    answerConnect();
     const connect = new Ad4mConnect(options());
-    const promise = connect.connect();
-    await pump(promise);
+    await pump(connect.connect());
     expect(connect.token).toBe('t1');
     for (let i = 0; i < localStorage.length; i++) {
       expect(localStorage.getItem(localStorage.key(i)!)).not.toContain('t1');
@@ -181,158 +189,152 @@ describe('Ad4mConnect.connect', () => {
     expect(localStorage.getItem('0.13.0/ad4m-token')).toBeNull();
   });
 
-  it('ignores an answer from another origin, another window or for another state', async () => {
-    frame.handler = (message) => {
-      if (message.type !== 'connect') return;
-      const good = { type: 'connected', state: message.state, executor: EXECUTOR, code: 'code-1', did: 'd' };
-      frame.send({ ...good, code: 'from-evil-origin' }, 'https://evil.example');
-      frame.send({ ...good, code: 'from-other-window' }, AUTH, {});
-      frame.send({ ...good, code: 'wrong-state', state: 'other' });
-      frame.send(good);
-    };
-    const seen: string[] = [];
-    redeem = async (code) => {
-      seen.push(code);
-      return { token: 't1', grantId: 'g1', expiresAt: Date.now() / 1000 + 3600, did: 'd', scid: 's' };
-    };
-    const promise = new Ad4mConnect(options()).connect();
-    await pump(promise);
-    expect(seen).toEqual(['code-1']);
+  it('announces authenticated once', async () => {
+    const connect = new Ad4mConnect(options());
+    const events: string[] = [];
+    connect.addEventListener('authstatechange', (e) => events.push((e as CustomEvent).detail));
+    await pump(connect.connect());
+    expect(events).toEqual(['authenticated']);
   });
 
-  it('refuses when the frame denies, and shows no session', async () => {
-    frame.handler = (message) => {
-      if (message.type === 'connect') frame.send({ type: 'denied', state: message.state, reason: 'cancelled' });
+  it('refuses when the signer refuses, and shows no session', async () => {
+    signer.onConnect = async () => {
+      throw new Error('cancelled');
     };
     const connect = new Ad4mConnect(options());
-    const promise = connect.connect();
-    const failed = expect(promise).rejects.toThrow('cancelled');
-    await pump(failed);
+    await pump(expect(connect.connect()).rejects.toThrow('cancelled'));
     expect(connect.authState).toBe('unauthenticated');
     expect(connect.token).toBe('');
-    expect(document.body.children).toHaveLength(0);
-  });
-
-  it('refuses an executor URL that is not http(s) or ws(s)', async () => {
-    answerConnect({ executor: 'javascript:alert(1)' });
-    const promise = new Ad4mConnect(options()).connect();
-    const failed = expect(promise).rejects.toThrow();
-    await pump(failed);
     expect(clients).toHaveLength(0);
   });
 
+  it('refuses without a signer, and still connects as a guest', async () => {
+    const connect = new Ad4mConnect(options({ signer: undefined }));
+    await pump(expect(connect.connect()).rejects.toThrow('needs a signer'));
+    expect(clients).toHaveLength(0);
+    await connect.connectAsGuest('https://host.example');
+    expect(connect.authState).toBe('authenticated');
+  });
+
+  it('refuses an answer without an executor or a code', async () => {
+    signer.onConnect = async () => ({ executor: EXECUTOR, code: '', did: 'd' });
+    await pump(expect(new Ad4mConnect(options()).connect()).rejects.toThrow('without an executor or a code'));
+    expect(clients).toHaveLength(0);
+  });
+
+  it('refuses an executor URL that is not http(s) or ws(s)', async () => {
+    signer.onConnect = async () => ({ executor: 'javascript:alert(1)', code: 'c', did: 'd' });
+    await pump(expect(new Ad4mConnect(options()).connect()).rejects.toThrow('not an executor URL'));
+    expect(clients).toHaveLength(0);
+  });
+
+  it('turns a ws URL into the executor\'s http base', async () => {
+    signer.onConnect = async () => ({ executor: 'wss://executor.example:12000/rpc', code: 'c', did: 'd' });
+    const connect = new Ad4mConnect(options());
+    await pump(connect.connect());
+    expect(connect.baseUrl).toBe('https://executor.example:12000');
+  });
+
   it('does not keep a token when the executor refuses the code', async () => {
-    answerConnect();
     redeem = async () => {
       throw new Error('code');
     };
     const connect = new Ad4mConnect(options());
-    const promise = connect.connect();
-    const failed = expect(promise).rejects.toThrow('code');
-    await pump(failed);
+    await pump(expect(connect.connect()).rejects.toThrow('code'));
     expect(connect.token).toBe('');
     expect(connect.ad4mClient).toBeUndefined();
     expect(clients.every((c) => c.closed)).toBe(true);
   });
-
 });
 
 describe('Ad4mConnect session', () => {
   async function connected() {
-    answerConnect();
     const connect = new Ad4mConnect(options());
-    const promise = connect.connect();
-    await pump(promise);
+    await pump(connect.connect());
     return connect;
   }
 
-  it('renews through the frame before the session ends and keeps the client', async () => {
+  it('renews through the signer before the session ends and keeps the client', async () => {
     const connect = await connected();
     const client = connect.ad4mClient as unknown as FakeClient;
-    frame.handler = (message) => {
-      if (message.type === 'renew') frame.send({ type: 'renewed', state: message.state, proof: { signed: true } });
+    const proofs: unknown[] = [];
+    renewSession = async (proof) => {
+      proofs.push(proof);
+      return { token: 't2', expiresAt: Date.now() / 1000 + 3600 };
     };
+    signer.onRenew = async () => ({ proof: { signed: 'by-signer' } as any });
     await vi.advanceTimersByTimeAsync((3600 - 300) * 1000 + 100);
-    const request = frame.posted.find((p) => p.message.type === 'renew')!;
-    expect(request.message).toMatchObject({ executor: EXECUTOR, grantId: 'g1', challenge: { nonce: 'n' } });
+    expect(signer.renews).toEqual([{ executor: EXECUTOR, grantId: 'g1', challenge: { nonce: 'n' } }]);
+    expect(proofs).toEqual([{ signed: 'by-signer' }]);
     expect(connect.token).toBe('t2');
     expect(connect.ad4mClient).toBe(client);
     expect(client.token).toBe('t2');
   });
 
-  it('opens a new frame for the next renewal when the last one never became ready', async () => {
+  it('renews again an hour after the first renewal', async () => {
     const connect = await connected();
-    // The hidden frame is gone from the page; its replacement never answers `ready` the first time.
-    opened[0].remove();
-    silentFrames = 1;
-    frame.handler = (message) => {
-      if (message.type === 'renew') frame.send({ type: 'renewed', state: message.state, proof: { signed: true } });
-    };
     await vi.advanceTimersByTimeAsync((3600 - 300) * 1000 + 100);
-    // The first renewal waits 30 s for `ready` and fails; the silent frame must not be kept.
-    await vi.advanceTimersByTimeAsync(30_000 + 100);
-    expect(opened).toHaveLength(2);
-    expect(opened[1].isConnected).toBe(false);
-    expect(connect.token).toBe('t1');
-    // The retry opens a new frame, which answers.
-    await vi.advanceTimersByTimeAsync(30_000 + 100);
-    expect(opened).toHaveLength(3);
-    expect(opened[2].isConnected).toBe(true);
-    expect(connect.token).toBe('t2');
+    expect(signer.renews).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync((3600 - 300) * 1000 + 100);
+    expect(signer.renews).toHaveLength(2);
+    expect(connect.authState).toBe('authenticated');
   });
 
-  it('signs out: the executor ends the grant, the frame is told, the token goes', async () => {
+  it('tries the renewal again when the signer fails, and keeps the old token meanwhile', async () => {
+    const connect = await connected();
+    let failures = 1;
+    signer.onRenew = async () => {
+      if (failures-- > 0) throw new Error('key unavailable');
+      return { proof: { signed: true } as any };
+    };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync((3600 - 300) * 1000 + 100);
+    expect(signer.renews).toHaveLength(1);
+    expect(connect.token).toBe('t1');
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    expect(signer.renews).toHaveLength(2);
+    expect(connect.token).toBe('t2');
+    expect(connect.authState).toBe('authenticated');
+  });
+
+  it('ends the session when it could not be renewed before it ends', async () => {
+    const connect = await connected();
+    signer.onRenew = async () => {
+      throw new Error('key unavailable');
+    };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await vi.advanceTimersByTimeAsync(3600 * 1000 + 31_000);
+    expect(connect.authState).toBe('unauthenticated');
+    expect(connect.token).toBe('');
+    expect(connect.ad4mClient).toBeUndefined();
+  });
+
+  it('signs out: the executor ends the grant, the signer is told, the token goes', async () => {
     const connect = await connected();
     const client = connect.ad4mClient as unknown as FakeClient;
     await connect.disconnect();
     expect(client.logouts).toBe(1);
-    expect(frame.posted.some((p) => p.message.type === 'sign-out' && p.targetOrigin === AUTH)).toBe(true);
+    expect(signer.signOuts).toEqual(['g1']);
     expect(connect.token).toBe('');
     expect(connect.authState).toBe('unauthenticated');
-  });
-});
-
-describe('the Connect frame in the page', () => {
-  const shown = async () => {
-    // The frame answers `connect` only after the test has looked at the open dialog.
-    const connect = new Ad4mConnect(options());
-    const promise = connect.connect();
-    promise.catch(() => {});
-    // The key and the verifier come from WebCrypto, which finishes on real time.
-    for (let i = 0; i < 500 && !document.body.firstElementChild; i++) {
-      await vi.advanceTimersByTimeAsync(1);
-      await new Promise((r) => setImmediate(r));
-    }
-    return { connect, promise, host: document.body.firstElementChild as HTMLElement };
-  };
-
-  it('puts the iframe in a closed shadow root the page cannot query', async () => {
-    const { host } = await shown();
-    expect(host.shadowRoot).toBeNull();
-    expect(document.querySelector('iframe')).toBeNull();
-    expect(opened[0].isConnected).toBe(true);
+    // No renewal is left scheduled.
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('keeps the dialog over the whole page when the page restyles it', async () => {
-    const { host } = await shown();
-    const cover = () => [
-      host.style.getPropertyValue('position'),
-      host.style.getPropertyValue('z-index'),
-      host.style.getPropertyValue('display'),
-      host.style.getPropertyValue('opacity'),
-      host.style.getPropertyPriority('display'),
-    ];
-    const expected = ['fixed', '2147483647', 'block', '1', 'important'];
-    expect(cover()).toEqual(expected);
-    host.style.setProperty('display', 'none', 'important');
-    host.style.setProperty('opacity', '0');
-    host.style.setProperty('z-index', '1');
-    host.style.removeProperty('position');
-    host.setAttribute('hidden', '');
-    await vi.advanceTimersByTimeAsync(0);
-    await Promise.resolve();
-    expect(cover()).toEqual(expected);
-    expect(host.hasAttribute('hidden')).toBe(false);
+  it('signs out even when the signer fails or has no sign-out', async () => {
+    const connect = await connected();
+    signer.onSignOut = async () => {
+      throw new Error('gone');
+    };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await connect.disconnect();
+    expect(connect.authState).toBe('unauthenticated');
+
+    const bare = { connect: signer.connect.bind(signer), renew: signer.renew.bind(signer) };
+    const other = new Ad4mConnect(options({ signer: bare }));
+    await pump(other.connect());
+    await other.disconnect();
+    expect(other.authState).toBe('unauthenticated');
   });
 });
 
@@ -344,14 +346,16 @@ describe('Ad4mConnect.connectAsGuest', () => {
     expect(connect.token).toBe('guest-token');
     expect(connect.authState).toBe('authenticated');
     expect(localStorage.length).toBe(0);
+    expect(signer.connects).toHaveLength(0);
   });
 
-  it('revokes the guest grant on disconnect', async () => {
+  it('revokes the guest grant on disconnect, without telling the signer', async () => {
     const connect = new Ad4mConnect(options());
     await connect.connectAsGuest('https://host.example');
     const client = connect.ad4mClient as unknown as FakeClient;
     await connect.disconnect();
     expect(client.logouts).toBe(1);
+    expect(signer.signOuts).toEqual([]);
     expect(connect.token).toBe('');
     expect(connect.authState).toBe('unauthenticated');
   });
@@ -359,7 +363,6 @@ describe('Ad4mConnect.connectAsGuest', () => {
 
 describe('a disconnect while the sign-in is pending', () => {
   it('does not adopt a code redeemed after it, and logs the late token out', async () => {
-    answerConnect();
     let release!: (session: unknown) => void;
     let redeeming!: () => void;
     const started = new Promise<void>((resolve) => (redeeming = resolve));
@@ -371,19 +374,17 @@ describe('a disconnect while the sign-in is pending', () => {
     const connect = new Ad4mConnect(options());
     const events: string[] = [];
     connect.addEventListener('authstatechange', (e) => events.push((e as CustomEvent).detail));
-    const promise = connect.connect();
-    const failed = expect(promise).rejects.toThrow('cancelled');
+    const failed = expect(connect.connect()).rejects.toThrow('cancelled');
     await pump(started);
 
     await connect.disconnect();
-    release({ token: 'late', grantId: 'g9', expiresAt: Date.now() / 1000 + 3600, did: 'd', scid: 's' });
+    release(session({ token: 'late', grantId: 'g9' }));
     await pump(failed);
 
     expect(events).toEqual([]);
     expect(connect.authState).toBe('unauthenticated');
     expect(connect.token).toBe('');
     expect(connect.ad4mClient).toBeUndefined();
-    expect(document.body.children).toHaveLength(0);
     const late = clients.find((c) => c.token === 'late')!;
     expect(late.logouts).toBe(1);
     expect(late.closed).toBe(true);
@@ -391,17 +392,116 @@ describe('a disconnect while the sign-in is pending', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('closes the frame while the person has not answered', async () => {
+  it('aborts the request the signer is answering, and drops its late grant', async () => {
+    let release!: (grant: ConnectGrant) => void;
+    let asked!: () => void;
+    const started = new Promise<void>((resolve) => (asked = resolve));
+    signer.onConnect = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        asked();
+      });
     const connect = new Ad4mConnect(options());
-    const promise = connect.connect();
-    const failed = expect(promise).rejects.toThrow();
-    for (let i = 0; i < 500 && !document.body.firstElementChild; i++) {
-      await vi.advanceTimersByTimeAsync(1);
-      await new Promise((r) => setImmediate(r));
-    }
+    const failed = expect(connect.connect()).rejects.toThrow('cancelled');
+    await pump(started);
+    expect(signer.connects[0].signal.aborted).toBe(false);
+
+    await connect.disconnect();
+    expect(signer.connects[0].signal.aborted).toBe(true);
+    release({ executor: EXECUTOR, code: 'late-code', did: 'd' });
+    await pump(failed);
+    // The late code is never redeemed.
+    expect(clients).toHaveLength(0);
+    expect(connect.authState).toBe('unauthenticated');
+  });
+
+  it('signs in again after the disconnect, when the signer stops at once on the abort', async () => {
+    let asked!: () => void;
+    const started = new Promise<void>((resolve) => (asked = resolve));
+    signer.onConnect = (request) =>
+      new Promise((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(new Error('aborted')));
+        asked();
+      });
+    const connect = new Ad4mConnect(options());
+    // The signer's own refusal comes through.
+    const failed = expect(connect.connect()).rejects.toThrow('aborted');
+    await pump(started);
     await connect.disconnect();
     await pump(failed);
-    expect(document.body.children).toHaveLength(0);
+
+    signer.onConnect = async () => ({ executor: EXECUTOR, code: 'code-2', did: 'did:key:a' });
+    await pump(connect.connect());
+    expect(signer.connects).toHaveLength(2);
+    expect(connect.authState).toBe('authenticated');
+  });
+
+  it('signs in again after the disconnect, while the cancelled request is still open', async () => {
+    let asked!: () => void;
+    const started = new Promise<void>((resolve) => (asked = resolve));
+    signer.onConnect = () =>
+      new Promise(() => {
+        asked();
+      });
+    const connect = new Ad4mConnect(options());
+    void connect.connect().catch(() => {});
+    await pump(started);
+    await connect.disconnect();
+
+    signer.onConnect = async () => ({ executor: EXECUTOR, code: 'code-2', did: 'did:key:a' });
+    await pump(connect.connect());
+    expect(signer.connects).toHaveLength(2);
+    expect(connect.token).toBe('t1');
+  });
+});
+
+describe('a disconnect while a guest sign-in is pending', () => {
+  it('does not adopt the guest token that arrives after it, and logs it out', async () => {
+    let release!: (token: string) => void;
+    let loggingIn!: () => void;
+    const started = new Promise<void>((resolve) => (loggingIn = resolve));
+    guestLogin = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        loggingIn();
+      });
+    const connect = new Ad4mConnect(options());
+    const failed = expect(connect.connectAsGuest(EXECUTOR)).rejects.toThrow('cancelled');
+    await pump(started);
+
+    await connect.disconnect();
+    release('late-guest');
+    await pump(failed);
+
     expect(connect.authState).toBe('unauthenticated');
+    expect(connect.token).toBe('');
+    expect(connect.ad4mClient).toBeUndefined();
+    const late = clients.find((c) => c.token === 'late-guest')!;
+    expect(late.logouts).toBe(1);
+    expect(late.closed).toBe(true);
+  });
+});
+
+describe('a sign-in while the sign-out still runs', () => {
+  it('keeps the new token and client: only the old session ends', async () => {
+    const connect = new Ad4mConnect(options());
+    await pump(connect.connect());
+    const old = connect.ad4mClient as unknown as FakeClient;
+
+    let released!: () => void;
+    logoutGate = new Promise((resolve) => (released = resolve));
+    const signingOut = connect.disconnect();
+    logoutGate = undefined;
+    redeem = async () => session({ token: 'new', grantId: 'g2' });
+    await pump(connect.connect());
+    released();
+    await pump(signingOut);
+
+    expect(connect.token).toBe('new');
+    expect(connect.authState).toBe('authenticated');
+    const fresh = connect.ad4mClient as unknown as FakeClient;
+    expect(fresh).not.toBe(old);
+    expect(fresh.closed).toBe(false);
+    expect(old.closed).toBe(true);
   });
 });

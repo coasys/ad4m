@@ -1,7 +1,7 @@
 # @coasys/identity-wasm
 
-`ad4m-identity-core`'s `wasm` feature built with wasm-bindgen for the `web` target. The Connect
-frame (a browser page) uses it instead of its own TypeScript for HPKE, XChaCha20, JCS, base58,
+`ad4m-identity-core`'s `wasm` feature built with wasm-bindgen for the `web` target. An app's
+signer (in a browser page) uses it instead of its own TypeScript for HPKE, XChaCha20, JCS, base58,
 the record, inbox and claim formats. There is no Rust and no crypto in this directory: the code
 is `ad4m-identity-core/src/{device,wasm}.rs`.
 

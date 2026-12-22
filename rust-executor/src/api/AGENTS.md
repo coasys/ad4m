@@ -1,14 +1,13 @@
 # api/ — agent guide
 
-axum HTTP + WebSocket surface. Three protocols: AD4M WS RPC, `POST /api/v1/rpc` (one
-read-only method over HTTP) and an OpenAI-compatible REST/WS shim. Split plan: spec item 6.
+axum HTTP + WebSocket surface. Two protocols: AD4M WS RPC and an OpenAI-compatible
+REST/WS shim. Split plan: spec item 6.
 
 ## Routes (`mod.rs`)
 
 | Route | Handler | Notes |
 |---|---|---|
 | `GET /api/v1/ws` | `ws_rpc.rs` | JSON-RPC-ish: `{type, id, ...params}` → `HandlerMap::dispatch`. Auth once at upgrade (`auth.rs`). Per-request cancel token (`request.cancel`). An `identity.publish` or `identity.cosignIncept` frame whose event names a member twice, or that repeats `params`, `events` or `event`, is refused from the frame's text (`identity_ws::duplicate_member_refusal`, 400 `invalid: DuplicateMember`): the params `Value` keeps only the last. The refusal comes after `HandlerMap::admit`, so a caller the guard refuses gets the access answer. **Also carries events** (`events_ws::build_event_stream`, filtered by `events.watch`) and the connection's live query updates; the only event socket |
-| `POST /api/v1/rpc` | `http_rpc.rs` | `{method, params}` over HTTP for the hosting index's health check. Allow-list: `host.info` only (`ALLOWED`; it must also be `Guard::Open`). Any other known method 403, an unknown one 404. The global CORS layer lets any web page call it, so a method with a side effect never joins the list. Anonymous on every listener; `X-Forwarded-For` is not read |
 | `GET /health`, `POST /internal/shutdown` | `internal.rs` | `INTERNAL_API_TOKEN` |
 | `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
@@ -213,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-281 methods: Cap 92, CapAnyPointer 3, Executor 43, Open 12, Operator 56, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+277 methods: Cap 92, CapAnyPointer 3, Executor 43, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -337,10 +336,6 @@ the guard checked:
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `identity.unwrapRecordKey` | `Operator`, local only |
-| `index.configure` | `Operator` |
-| `index.publish` | `Operator` |
-| `index.status` | `Operator` |
-| `index.withdraw` | `Operator` |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
 | `language.applyTemplateLocal` | `Cap(language:CREATE)` |
@@ -612,7 +607,7 @@ them against those two guards.
   the same frame a failed check sends. A grant revoked before the socket starts serving gives an
   already-cancelled child, so there is no race to check. Only the socket's own task writes the
   close frame. The RPC socket first delivers in-flight replies for up to `REPLY_GRACE`, so
-  `user.logout` gets its answer; each call's `cancel_token` is a child of the socket's token, so
+  `user.logout` gets its answer (the SDK rejects only the call a 401 reply answers, and fails auth when the socket closes, or after a 2 s safety timer, so a call that ends its own session still gets its reply); each call's `cancel_token` is a child of the socket's token, so
   calls still running are cancelled (401), except mutations that already attempted a language
   interaction: those finish to retain their result or partial-effects error. A socket whose token opens no session is closed
   by `close_refused` right after the upgrade, which then reads (and ignores) what the client

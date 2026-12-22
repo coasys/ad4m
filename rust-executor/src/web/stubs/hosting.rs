@@ -14,10 +14,6 @@ pub mod policy {
     };
 }
 
-pub mod index_client {
-    pub use super::types::{IndexConfig, ListedModel, OwnListing, PricingItem};
-}
-
 pub mod tenants {
     use super::HostRefusal;
 
