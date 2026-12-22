@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS offers (
     scid          TEXT NOT NULL,
     offer_id      TEXT NOT NULL,
     signed        TEXT NOT NULL,
-    kind          TEXT NOT NULL CHECK (kind IN ('device', 'node', 'bot')),
+    kind          TEXT NOT NULL CHECK (kind IN ('device', 'node', 'bot', 'browser')),
     commit_hash   TEXT NOT NULL,
     bound_key     TEXT,
     expires       INTEGER NOT NULL,
@@ -162,6 +162,7 @@ impl Db {
 
     fn from_connection(conn: Connection) -> Result<Db, ApiError> {
         SqliteChainStore::create_tables(&conn)?;
+        drop_offers_without_browser(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Db {
             conn: Mutex::new(conn),
@@ -179,6 +180,27 @@ impl Db {
     pub(crate) fn is_locked(&self) -> bool {
         self.conn.try_lock().is_err()
     }
+}
+
+/// Drops the offers and claims of a file made before offers of kind `browser`, whose column check
+/// refuses them; [`SCHEMA`] makes both tables again. An offer lives minutes, so a person whose link
+/// was open scans again.
+fn drop_offers_without_browser(conn: &Connection) -> Result<(), ApiError> {
+    let made_by: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'offers'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if made_by.is_some_and(|sql| !sql.contains("'browser'")) {
+        // Rolls back when it drops: a statement that fails leaves both tables and no open
+        // transaction on the connection.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("DROP TABLE claims; DROP TABLE offers;")?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn to_sql(n: u64) -> Result<i64, ApiError> {
@@ -590,4 +612,61 @@ pub fn key_entry(conn: &Connection, sign: &str) -> Result<Option<KeyIndexEntry>,
         bot,
         head,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file made before browser offers refuses them by its column check: its offers and claims
+    /// go when it opens, and the rest stays.
+    #[test]
+    fn a_file_without_browser_offers_gets_new_offer_tables_and_keeps_the_rest() {
+        let conn = Connection::open_in_memory().unwrap();
+        let old = SCHEMA.replace(", 'browser'", "");
+        assert_ne!(old, SCHEMA);
+        conn.execute_batch(&old).unwrap();
+        let offer = |kind: &str| {
+            format!(
+                "INSERT INTO offers (scid, offer_id, signed, kind, commit_hash, expires, state, created_at) \
+                 VALUES ('Qm', '{kind}', '', '{kind}', '', 1, 'open', 1)"
+            )
+        };
+        conn.execute_batch(&offer("node")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO records (scid, sealed, version, receipt, stored_at) VALUES ('Qm', '', 1, '', 1)",
+        )
+        .unwrap();
+        assert!(conn.execute_batch(&offer("browser")).is_err());
+
+        let rows = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let db = Db::from_connection(conn).unwrap();
+        let conn = db.conn.into_inner().unwrap();
+        assert_eq!((rows(&conn, "offers"), rows(&conn, "records")), (0, 1));
+        conn.execute_batch(&offer("browser")).unwrap();
+
+        // Opened again, the new file keeps its offers.
+        let db = Db::from_connection(conn).unwrap();
+        assert_eq!(rows(&db.lock().unwrap(), "offers"), 1);
+    }
+
+    /// A drop that fails leaves no transaction open: the connection still begins one.
+    #[test]
+    fn a_failed_drop_of_the_offer_tables_rolls_back() {
+        for missing in ["claims", "neither"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&SCHEMA.replace(", 'browser'", ""))
+                .unwrap();
+            if missing == "claims" {
+                conn.execute_batch("DROP TABLE claims").unwrap();
+            }
+            let dropped = drop_offers_without_browser(&conn);
+            assert_eq!(dropped.is_err(), missing == "claims");
+            assert!(conn.is_autocommit(), "{missing}");
+            conn.execute_batch("BEGIN; COMMIT;").unwrap();
+        }
+    }
 }

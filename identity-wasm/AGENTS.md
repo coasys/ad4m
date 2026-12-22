@@ -2,9 +2,11 @@
 
 `ad4m-identity-core`'s `wasm` feature built with wasm-bindgen for the `web` target. The
 coasys.id site uses it for the master key holder's steps: a new master and its words, the key
-log, the cloud-device link (node offer, claim check, `add`) and the master-signed web login.
+log, the cloud-device link (node offer, claim check, `add`), the master-signed web login, and
+"link this browser": a page with the master key (`BrowserLink`, `signRevoke`) gives another
+coasys.id page a device key of its own (the `device` exports).
 There is no Rust and no crypto in this directory: the code is
-`ad4m-identity-core/src/{holder,wasm}.rs`.
+`ad4m-identity-core/src/{holder,browser_link,device,wasm}.rs`.
 
 ## Build and test
 
@@ -16,21 +18,31 @@ pnpm --filter @coasys/identity-wasm smoke   # loads pkg/ with init() under Node 
 
 `scripts/build.mjs` refuses a wasm-bindgen CLI that differs from the locked crate (set
 `WASM_BINDGEN_BIN` for one outside `PATH`). The behaviour is tested in Rust, on wasm32 under
-Node: `ad4m-identity-core/tests/{holder,wasm_holder}.rs`.
+Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_device}.rs`.
 
 ## Rules
 
 - The only secret is the current derived master key, `{ index, secret }`. The site seals it in the
   browser; the package takes it as an argument and keeps nothing between calls. The 16 bytes of
   entropy of the 12 recovery words are never kept: only `createLog` (event #0 commits to the next
-  master key) and `currentMaster` (a restore from the words) take them. No device key is ever
-  made or held here: a device key lives in an executor.
+  master key) and `currentMaster` (a restore from the words) take them.
+- A linked browser's signing key is a non-exportable WebCrypto Ed25519 key. No export takes or
+  returns its private bytes: a `*Bytes` export answers what to sign, and the export after it
+  takes the signature, checks it and answers the value to send. Only its X25519 key (`EncKey`,
+  which opens sealed messages and signs nothing) lives in WASM memory.
+- `BrowserLink` never answers the match code: the page asks the person to type the code the
+  computer shows. One `approve` per link. `checkClaim` and `signAdd` take a host's `node` offer
+  only, so no path adds a scanned browser without the typed code.
+- A `CodeChain` belongs to one device string and stays in memory: its `commit` is in the QR code,
+  and each claim reveals the next step, so nobody can search for a match code
+  (`ad4m-identity-core/src/link.rs`). Never log or store it.
+- `canKeepMaster` is a parameter, false by default. No export copies the master key.
 - A signing function refuses (`NotMaster`) a master key that is not the log's current master key
   at its head. `signWebLogin` signs a `client.kind: "web"` login or renew statement whose key is
   `master`'s, and refuses a native one.
 - `pkg/` is build output (git-ignored). Scripts are `.mjs` so the root `*.js` ignore does not
   hide them.
-- Every export is one `holder`/`KelChain` function of the core. A new format goes into the
+- Every export is one `holder`, `browser_link`, `device` or `KelChain` function of the core. A new format goes into the
   core first (with its vector), then here.
 - Releases: `setVersion.js` sets this package's version with the others; the snapshot workflow
   (`publish_snapshot.yml`) builds and publishes it to pkg.pr.new.

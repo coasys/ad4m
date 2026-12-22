@@ -60,7 +60,7 @@ impl fmt::Display for Failure {
     }
 }
 
-fn failure(code: &'static str, reason: &str, detail: impl fmt::Display) -> Failure {
+pub(crate) fn failure(code: &'static str, reason: &str, detail: impl fmt::Display) -> Failure {
     Failure {
         code,
         reason: reason.to_string(),
@@ -68,7 +68,7 @@ fn failure(code: &'static str, reason: &str, detail: impl fmt::Display) -> Failu
     }
 }
 
-fn malformed(detail: impl fmt::Display) -> Failure {
+pub(crate) fn malformed(detail: impl fmt::Display) -> Failure {
     failure("malformed", "Malformed", detail)
 }
 
@@ -237,7 +237,7 @@ pub fn current_master(entropy: &[u8], events: &[Value]) -> Result<MasterKey, Fai
 
 /// The log of `events` folded, `master`'s signer, and its position at the log's head; refused
 /// unless `master` is the log's current master key.
-fn at_head(
+pub(crate) fn at_head(
     master: &MasterKey,
     events: &[Value],
 ) -> Result<(KelChain, SigningKey, SignedBy), Failure> {
@@ -350,11 +350,25 @@ pub struct Checked {
     pub hint: Option<String>,
 }
 
+/// Refused unless `offer` is a host's: of kind `node` and bound to no key. A scanned browser's
+/// offer is spent by [`crate::browser_link::BrowserLink::approve`] only, which asks for the code.
+fn for_a_host(offer: &Offer) -> Result<(), Failure> {
+    if offer.kind != OfferKind::Node || offer.device_key.is_some() {
+        return Err(failure(
+            "link",
+            "NotAHostOffer",
+            "this offer is not for a host: a scanned device needs its typed match code",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the claim `view` the store listed against the offer: the device's co-signature covers
 /// the claim as listed, and an offer bound to a key names that key. A node offer carries no `r`,
 /// so the match code covers the claim alone.
 pub fn check_claim(signed_offer: &SignedOffer, view: &ClaimView) -> Result<Checked, Failure> {
     let offer = &signed_offer.offer;
+    for_a_host(offer)?;
     link::verify_claim_view(offer, view)?;
     Ok(Checked {
         match_code: link::match_code(&offer.scid, &offer.offer_id, &view.device_key, None),
@@ -378,6 +392,7 @@ pub fn sign_add(
     if signed_offer.offer.scid != *chain.id() {
         return Err(LinkError::WrongScid.into());
     }
+    for_a_host(&signed_offer.offer)?;
     link::verify_claim_view(&signed_offer.offer, view)?;
     Ok(add_claimed(&chain, &signer, &signed_offer.offer, view)?)
 }

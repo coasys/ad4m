@@ -49,7 +49,7 @@ use ad4m_identity_client::{
     ClientError, Clock, ExecutorRpc, OsRandom, Secret, Standing, SystemClock, VaultError, VaultId,
     ViaExecutor, WithEncKey,
 };
-use ad4m_identity_core::link::{DeviceString, OfferKind, CONFIRM_GRACE_S, OFFER_TTL_S};
+use ad4m_identity_core::link::{DeviceString, OfferKind, ShownBy, CONFIRM_GRACE_S, OFFER_TTL_S};
 use ad4m_identity_core::record::{
     claims_master, DeviceEntry, DeviceKind, HoldsMaster as Holds, Place,
 };
@@ -68,9 +68,9 @@ use crate::vault::{DesktopVault, Unlocking};
 // The steps the phone runs too (`ad4m-identity-steps`): make, restore, rotate with the words.
 pub use ad4m_identity_steps::RestoreDevice;
 use ad4m_identity_steps::{
-    browser_link, enrol_again, finish_restore, joined, linked_entry, listed, lock_out_of,
-    record_note, revoke_again, rotate_with_words as rotate_words, without_denial, words_refused,
-    MakeWords, NewDevice, PublishError, NOT_THESE_WORDS, WRONG_CONFIRM,
+    enrol_again, finish_restore, joined, linked_entry, listed, lock_out_of, record_note,
+    revoke_again, rotate_with_words as rotate_words, without_denial, words_refused, MakeWords,
+    NewDevice, PublishError, NOT_THESE_WORDS, WRONG_CONFIRM,
 };
 
 static CLOCK: SystemClock = SystemClock;
@@ -257,7 +257,7 @@ pub enum Screen {
         #[serde(rename = "ownName")]
         own_name: bool,
         bot: bool,
-        /// The new device is a browser, linked from its link: it is listed as one, and never
+        /// The new device's string says it is a browser: it is listed as one, and never
         /// keeps the master key.
         browser: bool,
     },
@@ -3114,8 +3114,8 @@ fn master_note(vault: &dyn ad4m_identity_client::Vault, key_id: &str) -> &'stati
 /// link also lists this computer, which made the identity before any record existed, under the
 /// name the person gives it then: the Devices page shows every device by name from then on.
 ///
-/// Its kind is a guess: ad4m's claim carries a name hint and whether the device may keep the
-/// master key, never what the device is. A device linked from a browser's link (`browser`) is
+/// Its kind is partly a guess: ad4m's claim carries a name hint and whether the device may keep the
+/// master key, never what the device is. A device whose string says `browser` (`browser`) is
 /// written as a browser, which runs no executor and never keeps the master key. Of the others, one
 /// that may keep it is written as a computer, any other as a server; a phone writes its own entry as a phone app once it reads its devices
 /// (`ad4m-phone-custody`, `PhoneIdentity::devices`).
@@ -3378,7 +3378,7 @@ async fn run_scan(
 
     // The code first: one that cannot link is said before any passphrase is asked for.
     answer(reply, Ok(Screen::EnterCode { error: None }));
-    let (device, browser) = loop {
+    let device = loop {
         let Some(input) = next_input(vault, address, rx, reply).await else {
             return;
         };
@@ -3411,7 +3411,8 @@ async fn run_scan(
             &executor,
             &unlocking,
             &did,
-            OfferKind::Device,
+            // A page's string says so, and its key goes into the log marked as a browser's.
+            device.kind.offer_kind(),
             &device,
             &store_url,
             &CLOCK,
@@ -3443,18 +3444,16 @@ async fn run_scan(
         rx,
         reply,
         false,
-        browser,
+        device.kind == ShownBy::Browser,
     )
     .await
 }
 
 /// The device string in `code`, when it can be linked now through `store_url`; else what to tell
-/// the person. `code` is the bare string a desktop or phone shows, or the link a browser shows
-/// (`https://<auth domain>/link#<device string>`): the second is flagged, since a browser is
-/// listed as one and never keeps the master key.
-fn check_code(code: &str, store_url: &str, now: u64) -> Result<(DeviceString, bool), String> {
-    let (text, browser) = browser_link(code);
-    let device = DeviceString::parse(text).map_err(|_| {
+/// the person. `code` is the string, or the link a browser shows around it
+/// (`https://<auth domain>/link#<device string>`). Its `kind` says what shows it, never the form.
+fn check_code(code: &str, store_url: &str, now: u64) -> Result<DeviceString, String> {
+    let device = DeviceString::parse_link(code).map_err(|_| {
         "That isn't a device code. Copy the whole code from the new device.".to_string()
     })?;
     if now >= device.exp {
@@ -3466,7 +3465,7 @@ fn check_code(code: &str, store_url: &str, now: u64) -> Result<(DeviceString, bo
             device.store
         ));
     }
-    Ok((device, browser))
+    Ok(device)
 }
 
 // ─── show my code (the new device's side) ────────────────────────────────────────
@@ -12135,25 +12134,31 @@ mod tests {
 
     #[test]
     fn a_device_code_is_checked_before_any_unlock() {
-        let device = DeviceString {
+        let mut device = DeviceString {
+            kind: ShownBy::Device,
             sign: Signer::key(&KeySigner::new(&[7u8; 32], 0)),
             enc: ad4m_identity_core::encode_x25519_multikey(&[8u8; 32]),
             r: bs58::encode([1u8; ad4m_identity_core::link::DEVICE_R_LEN]).into_string(),
+            commit: ad4m_identity_core::link::CodeChain::new([1u8; 32]).commit(),
             exp: 1_000,
             hint: None,
             store: "https://store.example/".into(),
         };
         let code = device.encode();
         // The same store with or without its trailing slash, and the code pasted with spaces.
-        let (checked, browser) =
-            check_code(&format!("  {code}\n"), "https://store.example", 999).unwrap();
-        assert_eq!(checked.sign, device.sign);
-        assert!(!browser, "a bare string is a desktop or a phone");
-        // A browser shows a link whose fragment is the string; it is read, and flagged.
-        let link = format!("https://id.coasys.example/link#{code}");
-        let (from_link, browser) = check_code(&link, "https://store.example", 999).unwrap();
-        assert_eq!(from_link.sign, device.sign);
-        assert!(browser);
+        let checked = check_code(&format!("  {code}\n"), "https://store.example", 999).unwrap();
+        assert_eq!(checked, device);
+        // An app shows no link.
+        let link = |code: &str| format!("https://id.coasys.example/link#{code}");
+        assert!(check_code(&link(&code), "https://store.example", 999).is_err());
+        // A browser says so inside the string: it is one as a link and as the bare string.
+        device.kind = ShownBy::Browser;
+        let code = device.encode();
+        let link = link(&code);
+        for shown in [&code, &link] {
+            let checked = check_code(shown, "https://store.example", 999).unwrap();
+            assert_eq!(checked.kind.offer_kind(), OfferKind::Browser);
+        }
         assert!(check_code(&format!("{link}x"), "https://store.example", 999).is_err());
         assert!(check_code(&format!("ftp://x/#{code}"), "https://store.example", 999).is_err());
         assert!(check_code(&code, "https://store.example", 1_000)

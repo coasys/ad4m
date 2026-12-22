@@ -34,7 +34,7 @@ pub mod rpc;
 pub mod words;
 
 pub use epoch::{recover_lost_epoch, words_make_current_master, EpochRecovery};
-pub use linked::{browser_link, linked_entry, NewDevice};
+pub use linked::{linked_entry, NewDevice};
 pub use make::MakeWords;
 pub use notes::{handed_over, joined, key_ids};
 pub use publish::{own_pending, refused_for_good, Held, PublishError, PublishGate, Refused};

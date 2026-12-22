@@ -174,6 +174,7 @@ pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState 
             .revoked_since
             .filter(|_| r.revoked.is_some_and(|at| at < seq)),
         bot: r.bot,
+        browser: r.browser,
     };
     let keys: BTreeMap<_, _> = state
         .keys

@@ -24,8 +24,9 @@
 //! - **`identity.prepareDevice`** makes the main key's device string with a fresh `r` and
 //!   reads the pre-join inbox `Pre(a)` until the string expires (one at a time; a new one
 //!   ends the last). A ticket opens only with the string's `r`, which the device never sends
-//!   to the store. `ClaimService::claim_with_r` claims a valid offer ticket (the
-//!   first-link rule); its match code covers `r`. A claim that needs no accept ends the read;
+//!   to the store. `ClaimService::claim_scanned` claims a valid offer ticket (the
+//!   first-link rule); its match code covers `r` and the next step of the string's
+//!   `link::CodeChain`, which the claim reveals. A string takes `link::CODE_STEPS` offers. A claim that needs no accept ends the read;
 //!   a first-run claim held for `identity.acceptJoin` does not, so a later ticket (the
 //!   person's own, behind one from whoever else saw the QR code) is claimed and announced too,
 //!   while fewer than [`MAX_HELD_TICKETS`] of the read's claims are held. At that many, later
@@ -46,12 +47,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ad4m_identity_core::did_of;
 use ad4m_identity_core::inbox::{
     check_payload, pre_address, sign_pre_auth, Accept, InboxAddress as SealedAt, InboxBody,
     InboxError, InboxPayload,
 };
 use ad4m_identity_core::link::{self, DeviceString};
+use ad4m_identity_core::{device, did_of};
 use ad4m_ldk::identity::{ForbiddenReason, InboxAddress, InboxAuth, InboxMessage, InboxWrite};
 use tokio::sync::{Notify, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -144,6 +145,8 @@ struct Prepared {
     turn: tokio::sync::Mutex<()>,
     /// Every offer the read tried to claim, noted before the claim's row can go in.
     offers: Mutex<Vec<String>>,
+    /// The string's code chain: each offer the read claims opens its next step.
+    codes: Mutex<link::CodeChain>,
     /// The answer of `identity.endPrepared`, once one was decided: every later call gives it.
     ended: tokio::sync::OnceCell<PreparedEnded>,
 }
@@ -433,10 +436,13 @@ pub async fn prepare_device(
     let r = bs58::encode(rand::random::<[u8; link::DEVICE_R_LEN]>()).into_string();
     let expires = now() + DEVICE_STRING_TTL_S;
     let address = pre_address(&sign, &r).map_err(|e| WsRpcError::internal(e.to_string()))?;
+    let codes = device::new_code_chain(&mut rand::rngs::OsRng);
     let device = DeviceString {
+        kind: link::ShownBy::Device,
         sign: sign.clone(),
         enc: enc.clone(),
         r: r.clone(),
+        commit: codes.commit(),
         exp: expires,
         hint: None,
         store: store_url,
@@ -448,6 +454,7 @@ pub async fn prepare_device(
         done: CancellationToken::new(),
         turn: Default::default(),
         offers: Default::default(),
+        codes: Mutex::new(codes),
         ended: Default::default(),
     });
     {
@@ -782,14 +789,32 @@ impl IdentityService {
                 offers.push(ticket.offer_id.clone());
             }
         }
+        let reveal = prepared
+            .codes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reveal_for(&ticket.offer_id);
+        let Some(reveal) = reveal else {
+            offer.s.zeroize();
+            log::warn!(
+                "identity: the device string took its last offer; the ticket for {} is dropped",
+                ticket.offer_id
+            );
+            self.ack_pre(read, &message.id).await;
+            return Taken::Nothing;
+        };
         let claimed = self
             .claims()
-            .claim_with_r(
+            .claim_scanned(
                 &AgentContext::main_agent(),
                 &offer,
                 custody_enc,
                 None,
-                Some(&read.r),
+                Some(link::Scanned {
+                    kind: link::ShownBy::Device,
+                    r: &read.r,
+                    reveal: &reveal,
+                }),
             )
             .await;
         offer.s.zeroize();
@@ -1542,10 +1567,18 @@ mod tests {
         assert_eq!(announced[0].audience, Audience::LocalOperator);
         let event: LinkTicketEvent = serde_json::from_value(announced[0].payload.clone()).unwrap();
         assert_eq!(event.did, did_of(&log.scid()));
-        // The device-string path: the code covers the string's `r` (1635-N1).
+        // The device-string path: the claim opens the string's `commit`, and the code covers
+        // what it reveals and the string's `r` (1635-N1).
+        let reveal = core.reveal.as_deref().unwrap();
+        link::check_reveal(&device.commit, Some(reveal)).unwrap();
+        let scanned = link::Scanned {
+            kind: device.kind,
+            r: &device.r,
+            reveal,
+        };
         assert_eq!(
             event.match_code,
-            link::match_code(&log.scid(), &offer_id, &main_key, Some(&device.r))
+            link::match_code(&log.scid(), &offer_id, &main_key, Some(scanned))
         );
         assert_ne!(
             event.match_code,

@@ -246,7 +246,7 @@ export interface SignedBy {
 }
 
 /** "node" = an executor. */
-export type OfferKind = "device" | "node" | "bot";
+export type OfferKind = "device" | "node" | "bot" | "browser";
 
 export interface Offer {
     scid: string;
@@ -281,6 +281,8 @@ export interface Claim {
     hint?: string;
     /** The device key over signing_bytes("coasys:claim", ClaimBody). */
     coSig: string;
+    /** On the device-string path: opens the string's `commit`, base58btc of 32 bytes. */
+    reveal?: string;
 }
 
 /** What the holder sees for a claim; `s` is gone. */
@@ -291,6 +293,8 @@ export interface ClaimView {
     hint: string | null;
     coSig: string;
     claimedAt: number;
+    /** `Claim.reveal`. */
+    reveal?: string;
 }
 
 export type OfferState =

@@ -92,10 +92,10 @@ pub struct LinkFlow<'a, R: ExecutorRpc> {
     signed: SignedOffer,
     offer_string: OfferString,
     _secret: Secret<[u8; 32]>,
-    /// The `r` of the device string the offer is bound to: the match code covers it, so a
-    /// ticket sender without the QR code cannot grind the code the device shows. `None` on
-    /// the offer-string path.
-    r: Option<zeroize::Zeroizing<String>>,
+    /// The `kind`, the `r` and the `commit` of the device string the offer is bound to: the match
+    /// code covers `kind`, `r` and the claim's `reveal`, which opens `commit`, so nobody can search for an
+    /// offer whose code the device shows. `None` on the offer-string path.
+    scanned: Option<(link::ShownBy, zeroize::Zeroizing<String>, String)>,
     /// `confirm` got past the add and ran the steps after it (the push, the record write).
     followed_up: Cell<bool>,
 }
@@ -116,7 +116,9 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// is at `store_url`, and makes its link. With `device` (a device string the holder scanned)
     /// the offer is bound to its signing key: only that key may claim it, its
     /// [`LinkFlow::ticket`] goes to the device's pre-join inbox ([`LinkFlow::scan`] does both),
-    /// and the match code covers the string's `r`. A `device` string past its `exp` opens no
+    /// and the claim must open the string's `commit`, which the match code covers. A `device` string
+    /// of another kind than the offer's (`kind` is `Browser` for a browser's string, and only for
+    /// one: [`link::ShownBy::offer_kind`]) opens no offer. A `device` string past its `exp` opens no
     /// offer.
     #[allow(clippy::too_many_arguments)]
     pub async fn open(
@@ -135,7 +137,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             did,
             kind,
             device.map(|device| device.sign.as_str()),
-            device.map(|device| device.r.as_str()),
+            device.map(|device| (device.kind, device.r.as_str(), device.commit.as_str())),
             device.map(|device| device.exp),
             None,
             store_url,
@@ -145,10 +147,10 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         .await
     }
 
-    /// [`LinkFlow::open`] with the bound signing key, the match code's `r` and the `exp` of the
+    /// [`LinkFlow::open`] with the bound signing key, the `(kind, r, commit)` and the `exp` of the
     /// device string apart: a flow that knows the device's key without a scanned string (a
     /// restore links the executor it runs against) binds the offer to `device_key` and has no
-    /// `r` and no `expires`. With `words` (the current master key, derived from the 12 words)
+    /// `scanned` and no `expires`. With `words` (the current master key, derived from the 12 words)
     /// the flow signs with it and the vault is not unlocked.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_bound(
@@ -157,13 +159,19 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
         did: &str,
         kind: OfferKind,
         device_key: Option<&str>,
-        r: Option<&str>,
+        scanned: Option<(link::ShownBy, &str, &str)>,
         expires: Option<u64>,
         words: Option<KeySigner>,
         store_url: &str,
         clock: &'a dyn Clock,
         random: &'a dyn Random,
     ) -> Result<LinkFlow<'a, R>, ClientError> {
+        // Before the unlock: a page's string never opens an offer that adds an unmarked key.
+        if scanned.is_some_and(|(shown_by, ..)| !shown_by.takes(kind)) {
+            return Err(ClientError::Protocol(
+                "the device string is for another kind of device than the offer".into(),
+            ));
+        }
         let scid = scid_of(did)?;
         let (_, chain) = master_log_of(executor, vault, did).await?;
         let store = store_of(executor, did).await?;
@@ -222,7 +230,13 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
             offer,
             signed,
             offer_string,
-            r: r.map(|r| zeroize::Zeroizing::new(r.to_string())),
+            scanned: scanned.map(|(kind, r, commit)| {
+                (
+                    kind,
+                    zeroize::Zeroizing::new(r.to_string()),
+                    commit.to_string(),
+                )
+            }),
             _secret: secret,
             followed_up: Cell::new(false),
         })
@@ -374,7 +388,8 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
 
     /// Waits until the offer is claimed; fails when it ends unclaimed (expired, cancelled,
     /// superseded) or expires. A claim whose co-signature does not cover the view the store
-    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`.
+    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`; a browser's
+    /// claim that asks for the master key is `LinkError::KeepMaster`.
     pub async fn wait_for_claim(&self) -> Result<Claimed, ClientError> {
         let (_, mut chain) = master_log_of(self.executor, self.vault, &self.did).await?;
         // The store's wait answers at a change or at its timeout, so the first look takes the
@@ -402,15 +417,26 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
                     // co-signature: check that the device signed this very view (its `encKey`
                     // and `canKeepMaster` too) before the master can sign it into the log.
                     link::verify_claim_view(&self.offer, &view)?;
+                    // Only the device-string path has these: on the offer-string path the
+                    // device scanned this offer, so its id was fixed before the device key
+                    // was known.
+                    let scanned = match &self.scanned {
+                        None => None,
+                        Some((kind, r, commit)) => {
+                            link::check_reveal(commit, view.reveal.as_deref())?;
+                            view.reveal.as_deref().map(|reveal| link::Scanned {
+                                kind: *kind,
+                                r,
+                                reveal,
+                            })
+                        }
+                    };
                     return Ok(Claimed {
-                        // `r` enters the code on the device-string path only: on the
-                        // offer-string path the device scanned this offer, so its id was
-                        // fixed before the device key was known.
                         match_code: link::match_code(
                             &self.offer.scid,
                             &self.offer.offer_id,
                             &view.device_key,
-                            self.r.as_ref().map(|r| r.as_str()),
+                            scanned,
                         ),
                         device_key: view.device_key.clone(),
                         hint: view.hint.clone(),

@@ -151,3 +151,89 @@ fn the_site_creates_a_log_links_a_host_and_signs_a_web_login() {
     let refused = rust(&sign_web_login(held, js(&native)).err().unwrap());
     assert_eq!(refused["reason"], "NotWeb");
 }
+
+/// "Link this browser" through the exports of both pages, with the key of the computer's page
+/// signing bytes only (WebCrypto's part).
+#[wasm_bindgen_test]
+fn a_phone_page_links_a_browser_by_its_typed_code() {
+    let created = create_log(&entropy_of(&new_master().unwrap())).unwrap();
+    let held = js_sys::Reflect::get(&created, &"master".into()).unwrap();
+    let events = rust(&created)["events"].clone();
+    let key = SigningKey::from_bytes(&[55; 32]);
+    let me = key.key();
+    let sign = |bytes: &[u8]| proof_value(&Signer::sign(&key, bytes)).unwrap();
+    let enc = EncKeyJs::generate();
+    let r = new_r();
+    let mut codes = CodeChainJs::new();
+    let string = device_string(
+        &me,
+        &enc.multikey(),
+        &r,
+        &codes.commit(),
+        NOW + 300.0,
+        None,
+        "https://store.example",
+    )
+    .unwrap();
+
+    let mut phone = BrowserLinkJs::open(
+        held.clone(),
+        js(&events),
+        &device_link(&string).unwrap(),
+        "https://store.example",
+        "did:key:z6MkStore",
+        NOW,
+        None,
+    )
+    .unwrap();
+    let requests = rust(&phone.requests().unwrap());
+    assert_eq!(
+        requests["signedOffer"]["offer"]["offerId"],
+        phone.offer_id()
+    );
+    assert_eq!(phone.expires(), NOW + 180.0);
+
+    let address = pre_inbox_address(&me, &r).unwrap();
+    assert_eq!(requests["inboxPath"], format!("/v1/inbox/pre/{address}"));
+    let body: Value = serde_json::from_str(requests["inboxBody"].as_str().unwrap()).unwrap();
+    let payload = open_message(&enc, &address, &r, body["sealed"].as_str().unwrap()).unwrap();
+    let chain = KelChainJs::fold(js(&events)).unwrap();
+    let accept = rust(&check_message(payload, &me, &chain, NOW).unwrap());
+    assert_eq!(accept["kind"], "claim-offer");
+    let ticket = js(&accept["ticket"]);
+    let co_sig = sign(&claim_bytes(ticket.clone(), &me, &enc.multikey(), false).unwrap());
+    let reveal = codes.reveal_for(&phone.offer_id()).unwrap();
+    let claimed = claim(ticket, &me, &enc.multikey(), false, None, &co_sig, &reveal).unwrap();
+    let claimed: link::Claim = serde_json::from_value(rust(&claimed)).unwrap();
+    let view = serde_json::to_value(link::claim_view(&claimed, NOW as u64 + 1)).unwrap();
+    let code = match_code(&chain.id(), &phone.offer_id(), &me, &r, &reveal);
+
+    let seen = rust(&phone.check_claim(js(&view), NOW + 1.0).unwrap());
+    assert_eq!(seen["deviceKey"], me);
+    assert!(seen.get("matchCode").is_none());
+    let add = rust(
+        &phone
+            .approve(
+                held.clone(),
+                js(&events),
+                js(&view),
+                &code.to_lowercase(),
+                NOW + 2.0,
+            )
+            .unwrap(),
+    );
+    let mut grown = events.as_array().unwrap().clone();
+    grown.push(add);
+    let grown = Value::Array(grown);
+    let chain = KelChainJs::fold(js(&grown)).unwrap();
+    assert_eq!(chain.device_key_id(&me).as_deref(), Some("d1"));
+    // One answer per link.
+    let again = phone.approve(held.clone(), js(&events), js(&view), &code, NOW + 3.0);
+    assert_eq!(rust(&again.err().unwrap())["reason"], "Ended");
+
+    let revoke = rust(&sign_revoke(held, js(&grown), vec!["d1".into()]).unwrap());
+    let mut ended = grown.as_array().unwrap().clone();
+    ended.push(revoke);
+    let chain = KelChainJs::fold(js(&Value::Array(ended))).unwrap();
+    assert_eq!(chain.device_key_id(&me), None);
+}

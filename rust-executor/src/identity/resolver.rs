@@ -90,7 +90,7 @@ pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str) -> bool {
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    !state.is_bot(&id) && state.key_valid_at(&id, trusted)
+    state.speaks_for_person(&id) && state.key_valid_at(&id, trusted)
 }
 
 /// The id (`d<n>`) of the device key whose signing multikey is `key`; `None` for a master key
@@ -246,7 +246,7 @@ pub async fn key_valid_at_anchor(cache: &KelCache, did: &str, key: &str, anchor:
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    !state.is_bot(&id) && state.key_valid_at(&id, anchor)
+    state.speaks_for_person(&id) && state.key_valid_at(&id, anchor)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -293,6 +293,9 @@ fn author_in(scid: &str, log: &TrustedLog, key: &str) -> Author {
             owner: did_of(scid),
             key_id: id,
         }
+    } else if state.is_browser(&id) {
+        // It signs web logins only: a link under it is nobody's word.
+        Author::NoLog
     } else {
         Author::Person {
             did: did_of(scid),
@@ -858,6 +861,8 @@ pub struct SessionKey {
     /// a master key signs for the person only in the browser of the site that holds it, never
     /// in a native sign-in (`key_login::admitted_key`).
     pub master: bool,
+    /// The key carries the browser mark: it signs a web login only.
+    pub browser: bool,
     /// The trusted seq the verdict was read at.
     pub head_seq: u64,
     /// When (Unix seconds) the store last answered this log: the last successful check, which
@@ -869,6 +874,12 @@ impl SessionKey {
     /// Whether the key may open or keep a person's session: valid, and not a bot's.
     pub fn admits(&self) -> bool {
         self.verdict == KeyVerdict::Valid && !self.bot
+    }
+
+    /// Whether an agent of this executor whose own device key this is speaks for the person: a
+    /// browser's key opens a web session ([`SessionKey::admits`]) and is no agent's.
+    pub fn is_agents(&self) -> bool {
+        self.admits() && !self.browser && !self.master
     }
 }
 
@@ -915,6 +926,7 @@ pub fn session_key_in(
         scid: scid.to_string(),
         verdict: super::verdict::key_verdict(state, trusted, key),
         bot: state.is_bot(&id),
+        browser: state.is_browser(&id),
         master,
         key_id: id,
         head_seq: trusted,

@@ -5,7 +5,7 @@ use ad4m_hash_chain::{Hash, Multikey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-use crate::event::Kind;
+use crate::event::{KeyLife, Kind};
 use crate::KeyId;
 
 /// The replayed state of one log.
@@ -47,9 +47,21 @@ pub struct KeyRecord {
     pub revoked_since: Option<u64>,
     /// The bot flag: the `add` that listed the key marked it `kind: "bot"`.
     pub bot: bool,
+    /// The browser mark: the `add` that listed the key marked it `kind: "browser"`.
+    #[serde(default)]
+    pub browser: bool,
 }
 
 impl KeyRecord {
+    /// The mark the log gives the key (a master has none).
+    pub fn life(&self) -> KeyLife {
+        match (self.bot, self.browser) {
+            (true, _) => KeyLife::Bot,
+            (_, true) => KeyLife::Browser,
+            _ => KeyLife::Standing,
+        }
+    }
+
     fn valid_at(&self, seq: u64) -> bool {
         self.added <= seq
             && self.revoked.is_none_or(|r| seq < r)
@@ -83,6 +95,19 @@ impl KeyState {
         self.record(key).is_some_and(|r| r.bot)
     }
 
+    /// True when `key` (a key id or a signing multikey) carries the browser mark.
+    pub fn is_browser(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| r.browser)
+    }
+
+    /// Whether what `key` signs counts as the person's word (links, records, native logins): a
+    /// key with neither mark. A bot is not the person, and a browser's key signs web logins only.
+    /// Validity at a seq is `key_valid_at`, and a master is no content signer either
+    /// ([`KeyState::device_key_id_of`]).
+    pub fn speaks_for_person(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| !r.bot && !r.browser)
+    }
+
     /// The master key in force at the head; `None` once the log has ended.
     pub fn current_master(&self) -> Option<&KeyRecord> {
         self.masters.last().filter(|m| m.revoked.is_none())
@@ -104,7 +129,8 @@ impl KeyState {
     /// Use this, not `key_id_of`, to find who signed content (links, records, logins): a master
     /// never signs for the person (spec section 9). It signs log events and offers only, and the
     /// DID document omits it. A content signature under a master key is not the person's. The
-    /// caller still checks validity at its seq (`key_valid_at`) and the bot flag (`is_bot`).
+    /// caller still checks validity at its seq (`key_valid_at`) and the marks
+    /// (`speaks_for_person`).
     pub fn device_key_id_of(&self, sign: &Multikey) -> Option<&KeyId> {
         self.keys.values().find(|r| &r.sign == sign).map(|r| &r.id)
     }

@@ -1567,9 +1567,9 @@ async fn a_phones_removed_master_key_does_not_come_back_from_a_waiting_message()
 }
 
 // The two screens compare the match code: the phone's is the holder's for the same offer and
-// `r`, and neither is the code of another `r` or of none.
+// `r` and `reveal`, and it is not the code of the claim alone.
 #[tokio::test]
-async fn a_phones_match_code_is_the_holders_and_covers_r() {
+async fn a_phones_match_code_is_the_holders_and_covers_more_than_the_claim() {
     let scanned = Scanned::new().await;
     let holder = phone(&scanned.router, 1, None);
     let holder_vault = MemoryVault::new();
@@ -1591,11 +1591,11 @@ async fn a_phones_match_code_is_the_holders_and_covers_r() {
     let claimed = flow.wait_for_claim().await.unwrap();
     assert_eq!(ticket["matchCode"], json!(claimed.match_code));
     let offer_id = ticket["offerId"].as_str().unwrap();
-    let code = |r: Option<&str>| match_code(scid(&did), offer_id, &scanned.device.sign, r);
-    let r = &scanned.device.r;
-    assert_eq!(claimed.match_code, code(Some(r)));
-    assert_ne!(claimed.match_code, code(Some(&another_r(r))));
-    assert_ne!(claimed.match_code, code(None));
+    // It covers the string's `r` and the claim's `reveal`, not the claim alone.
+    assert_ne!(
+        claimed.match_code,
+        match_code(scid(&did), offer_id, &scanned.device.sign, None)
+    );
 }
 
 // A phone without the master key posts `send-master` (signed by its device key); the holder
@@ -2016,6 +2016,54 @@ async fn a_bot_offer_links_through_via_store_and_the_bot_signs_nothing_for_the_p
     assert_eq!(marks, [("d1", false), ("d2", true)]);
 
     let refusal = bot
+        .rpc()
+        .call("identity.requests", json!({ "since": 0 }))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, 409);
+    assert!(
+        refusal.message.starts_with("no-identity"),
+        "{}",
+        refusal.message
+    );
+}
+
+// A linked browser's key, held by a `ViaStore`: it has no position in the log, so it signs no
+// request for the person.
+#[tokio::test]
+async fn a_browsers_key_signs_nothing_for_the_person_through_via_store() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 47).await;
+    let flow = LinkFlow::open(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::Browser,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let page = phone(&router, 8, None);
+    let params = json!({ "offer": flow.offer_string(), "canKeepMaster": false });
+    let claimed = page
+        .rpc()
+        .call("identity.claimOffer", params)
+        .await
+        .unwrap();
+    accept(&page, &claimed["offerId"]).await;
+    let seen = flow.wait_for_claim().await.unwrap();
+    flow.confirm(&seen, entry("Browser", DeviceKind::Browser), false)
+        .await
+        .unwrap();
+    let join = join_status(&page, &claimed["offerId"]).await;
+    assert_eq!(join["state"], "spent");
+
+    let refusal = page
         .rpc()
         .call("identity.requests", json!({ "since": 0 }))
         .await

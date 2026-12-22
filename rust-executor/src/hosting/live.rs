@@ -382,7 +382,7 @@ async fn key_standing_on(
             let Some(id) = state.device_key_id_of(&key).cloned() else {
                 return KeyStanding::Gone;
             };
-            if !state.is_bot(&id) && state.key_valid_at(&id, head) {
+            if state.speaks_for_person(&id) && state.key_valid_at(&id, head) {
                 KeyStanding::Valid
             } else {
                 KeyStanding::Gone

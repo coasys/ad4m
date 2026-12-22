@@ -472,7 +472,8 @@ pub struct DeviceView {
     pub key_id: String,
     pub fingerprint: String,
     pub name: String,
-    /// The record's kind (`phone-app`, `desktop-app`, …); `None` when the record does not list it.
+    /// `browser` for a key the log marks as a browser's; else the record's kind (`phone-app`,
+    /// `desktop-app`, …), `None` when the record does not list it.
     pub kind: Option<String>,
     pub added_seq: u64,
     pub revoked_seq: Option<u64>,
@@ -844,7 +845,12 @@ impl PhoneIdentity {
                     key_id: key.id.clone(),
                     fingerprint: fingerprint(&key.sign),
                     name: device_name(&devices, &key.id),
-                    kind: entry.map(|e| kind_name(e.kind)),
+                    // The log's mark goes before the record's word, which any device writes.
+                    kind: if key.browser {
+                        Some(kind_name(DeviceKind::Browser))
+                    } else {
+                        entry.map(|e| kind_name(e.kind))
+                    },
                     added_seq: key.added,
                     revoked_seq: key.revoked,
                     this_device: Some(&key.id) == status.key_id.as_ref(),
@@ -903,15 +909,14 @@ impl PhoneIdentity {
         }))
     }
 
-    /// Adds the device whose `coasys:device:1:` code (or a browser's link to it) this phone scanned: puts its ticket in the
-    /// device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
+    /// Adds the device whose `coasys:device:1:` code (or a browser's link to it) this phone scanned. The code
+    /// says whether a browser shows it; its key then carries the browser mark. Puts its ticket in the device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
     /// link's own.
     pub fn scan_device(&self, code: String) -> Result<Arc<HolderLink>, PhoneKeyError> {
         let (_, did) = self.parts.member(&self.vault)?;
-        let (string, browser) = ad4m_identity_steps::browser_link(&code);
-        let device = ad4m_identity_core::link::DeviceString::parse(string.trim())
+        let device = ad4m_identity_core::link::DeviceString::parse_link(&code)
             .map_err(|e| crate::invalid(format!("that is not a device code: {e}")))?;
-        HolderLink::start(self.parts.clone(), self.vault.clone(), did, device, browser)
+        HolderLink::start(self.parts.clone(), self.vault.clone(), did, device)
     }
 }
 

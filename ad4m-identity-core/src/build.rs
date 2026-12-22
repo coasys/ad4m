@@ -229,8 +229,8 @@ fn signed_by_master(
 }
 
 /// The `add` that spends `claim` on `offer`, signed by the current master key.
-/// The key takes the next device id. A bot offer adds a key with the bot flag; a device or
-/// node offer gives a standing key.
+/// The key takes the next device id. A bot or browser offer adds a key with that mark; a
+/// device or node offer gives a standing key.
 pub fn add_claimed(
     chain: &KelChain,
     master: &dyn Signer,
@@ -239,6 +239,7 @@ pub fn add_claimed(
 ) -> Result<Event, BuildError> {
     let life = match offer.kind {
         OfferKind::Bot => KeyLife::Bot,
+        OfferKind::Browser => KeyLife::Browser,
         OfferKind::Device | OfferKind::Node => KeyLife::Standing,
     };
     let device = DeviceKey {

@@ -8,7 +8,11 @@
  * out the 12 recovery words. The site's side is `@coasys/identity-wasm` (built from the Rust
  * core): the master key comes back from the words (`masterEntropyFromWords`, then `currentMaster`
  * against the log) and `signWebLogin` signs every web statement here with the derived key, never
- * the entropy. Nothing in the test asks the executor to sign, and no device key is made in JS.
+ * the entropy. Nothing in the test asks the executor to sign.
+ *
+ * "Link this browser" runs both coasys.id pages with the same package: the phone's page holds the
+ * derived master key, the computer's page a WebCrypto Ed25519 key that cannot be exported. They
+ * meet at the real store, and the linked key signs web logins at the real executor.
  *
  * Needs `pnpm run prepare-test-local` first (the centralized agent language) and the built
  * `identity-wasm` package (`pnpm --filter @coasys/identity-wasm build`).
@@ -259,5 +263,233 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
         const own = await statement("renew", APP_ORIGIN, { grant: session.grantId });
         const renewed = await client.agent.renewSession(own);
         expect(renewed.token).to.be.a("string").that.is.not.empty;
+    });
+
+    describe("link this browser: a computer's page gets its own key from a phone's page", () => {
+        const now = () => Math.floor(Date.now() / 1000);
+        const scid = () => did.split(":").pop()!;
+        const page = async () => (await fetch(`${store.url}/v1/logs/${scid()}?from=0`)).json() as any;
+
+        async function send(method: string, path: string, body?: string, headers: Record<string, string> = {}) {
+            const answer = await fetch(`${store.url}${path}`, {
+                method,
+                body,
+                headers: { ...(body ? { "content-type": "application/json" } : {}), ...headers },
+            });
+            const text = await answer.text();
+            return { status: answer.status, body: text ? JSON.parse(text) : null };
+        }
+
+        /** The computer's page: every signature is WebCrypto's, by a key it cannot export. */
+        class Computer {
+            readonly enc = site.EncKey.generate();
+            readonly r: string = site.newR();
+            readonly codes = new site.CodeChain();
+            private constructor(private readonly pair: any, readonly key: string) {}
+
+            static async create() {
+                const { subtle } = crypto.webcrypto as any;
+                const pair = await subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+                const raw = new Uint8Array(await subtle.exportKey("raw", pair.publicKey));
+                expect(await refusal(() => subtle.exportKey("pkcs8", pair.privateKey))).to.not.be.null;
+                return new Computer(pair, site.ed25519Multikey(raw));
+            }
+
+            async sign(bytes: Uint8Array): Promise<string> {
+                const { subtle } = crypto.webcrypto as any;
+                return site.proofValue(new Uint8Array(await subtle.sign("Ed25519", this.pair.privateKey, bytes)));
+            }
+
+            /** What the QR code holds. */
+            qr(exp = now() + 300): string {
+                return site.deviceLink(
+                    site.deviceString(
+                        this.key, this.enc.multikey(), this.r, this.codes.commit, exp, "Firefox on a laptop", store.url,
+                    ),
+                );
+            }
+
+            /** Reads the ticket, claims the offer and answers the code this screen shows. */
+            async claim(canKeepMaster = false): Promise<string> {
+                const address = site.preInboxAddress(this.key, this.r);
+                const path = `/v1/inbox/pre/${address}`;
+                const auth = {
+                    address, sign: this.key, store: (await page()).head.store,
+                    method: "GET", path, nonce: site.newR(), expires: now() + 60,
+                };
+                const header = site.preInboxHeader(auth, await this.sign(site.preInboxBytes(auth)));
+                const read = await send("GET", path, undefined, { "X-Coasys-Inbox": header });
+                expect(read.status, JSON.stringify(read.body)).to.equal(200);
+                const payload = site.openMessage(this.enc, address, this.r, read.body[0].sealed);
+                expect(site.ticketScid(payload)).to.equal(scid());
+                const chain = site.KelChain.fold((await page()).events);
+                const { kind, ticket } = site.checkMessage(payload, this.key, chain, now());
+                expect(kind).to.equal("claim-offer");
+                const encKey = this.enc.multikey();
+                const coSig = await this.sign(site.claimBytes(ticket, this.key, encKey, canKeepMaster));
+                const reveal = this.codes.revealFor(ticket.offerId);
+                const claim = site.claim(ticket, this.key, encKey, canKeepMaster, "Firefox on a laptop", coSig, reveal);
+                const posted = await send("POST", `/v1/offers/${scid()}/${ticket.offerId}/claim`, JSON.stringify(claim));
+                expect(posted.status, JSON.stringify(posted.body)).to.equal(201);
+                return site.matchCode(ticket.scid, ticket.offerId, this.key, this.r, reveal);
+            }
+
+            /** A statement of this key, as the page signs it. */
+            async statement(purpose: "login" | "renew", extra: Record<string, unknown>) {
+                const challenge = await node.client.agent.sessionChallenge();
+                const body = {
+                    v: 1, purpose, scid: did, key: this.key, executor: challenge.executor,
+                    audience: baseUrl(node.ports[0]), challenge: challenge.challenge,
+                    client: { kind: "web", origin: APP_ORIGIN }, ...extra, issuedAt: now(),
+                };
+                return site.signedStatement(body, await this.sign(site.statementBytes(body)));
+            }
+
+            async login() {
+                const { verifier, challenge } = pkce();
+                const proof = await this.statement("login", {
+                    codeChallenge: challenge, app: { appId: APP_ID, capabilities: CAPABILITIES },
+                });
+                const { code } = await node.client.agent.loginWithKeyForWeb(proof, APP);
+                return node.client.agent.redeemCode(code, verifier);
+            }
+        }
+
+        /** The phone's page: a store request signed by the master key. */
+        async function phoneSends(method: string, path: string) {
+            const { events, head } = await page();
+            const header = site.signStoreRequest(master, events, head.store, method, path, new Uint8Array(), now());
+            return send(method, path, undefined, { "X-Coasys-Request": header });
+        }
+
+        /** The phone's page scans `qr`: the link, its offer and ticket at the store. */
+        async function scan(qr: string) {
+            const { events, head } = await page();
+            const link = site.BrowserLink.open(master, events, qr, store.url, head.store, now());
+            const { signedOffer, inboxPath, inboxBody, inboxHeader } = link.requests();
+            const offered = await send("POST", `/v1/offers/${scid()}`, JSON.stringify(signedOffer));
+            expect(offered.status, JSON.stringify(offered.body)).to.be.below(300);
+            const put = await send("PUT", inboxPath, inboxBody, { "X-Coasys-Request": inboxHeader });
+            expect(put.status, JSON.stringify(put.body)).to.be.below(300);
+            return link;
+        }
+
+        async function claimView(link: any) {
+            const { body } = await phoneSends("GET", `/v1/offers/${scid()}`);
+            return body.find((l: any) => l.offer.offer.offerId === link.offerId).state.claim;
+        }
+
+        async function publish(event: unknown) {
+            const answer = await send("POST", `/v1/logs/${scid()}/events`, JSON.stringify({ events: [event] }));
+            expect(answer.status, JSON.stringify(answer.body)).to.be.below(300);
+        }
+
+        const reasonOf = (call: () => unknown): string | undefined => {
+            try {
+                call();
+            } catch (e: any) {
+                return e.reason;
+            }
+            return undefined;
+        };
+
+        let computer: Computer;
+
+        it("adds the computer's key once the phone has the typed code", async () => {
+            computer = await Computer.create();
+            const link = await scan(computer.qr());
+            const code = await computer.claim();
+            const view = await claimView(link);
+            const seen = link.checkClaim(view, now());
+            expect(seen).to.deep.equal({
+                deviceKey: computer.key, encKey: computer.enc.multikey(), canKeepMaster: false, hint: "Firefox on a laptop",
+            });
+            await publish(link.approve(master, (await page()).events, view, code.toLowerCase(), now()));
+            const chain = site.KelChain.fold((await page()).events);
+            expect(chain.deviceKeyId(computer.key)).to.equal("d2");
+            expect(reasonOf(() => link.approve(master, [], view, code, now()))).to.equal("Ended");
+        });
+
+        it("opens and renews a web session with the computer's own key, never the operator's", async () => {
+            const session = await computer.login();
+            expect(session.role).to.equal("app");
+            const client = new Ad4mClient(baseUrl(node.ports[0]), session.token);
+            const info = await client.agent.currentSession();
+            expect(info.keyId).to.equal("d2");
+            expect(info.scid).to.equal(did);
+            const renewed = await client.agent.renewSession(await computer.statement("renew", { grant: session.grantId }));
+            expect(renewed.token).to.be.a("string").that.is.not.empty;
+        });
+
+        it("gives the computer's page no bytes to sign for a native statement", async () => {
+            expect(await refusal(() => computer.statement("login", { client: { kind: "native" } }))).to.not.be.null;
+        });
+
+        // A page that ignores the package signs the bytes itself: `coasys:session` over the
+        // statement, in canonical JSON (the members below are sorted).
+        it("refuses a native login by a browser's key at the executor", async () => {
+            const { challenge, executor } = await node.client.agent.sessionChallenge();
+            const audience = baseUrl(node.ports[0]);
+            const body = {
+                audience, challenge, client: { kind: "native" }, domain: "coasys:session", executor,
+                issuedAt: now(), key: computer.key, purpose: "login", scid: did, v: 1,
+            };
+            const sig = await computer.sign(new TextEncoder().encode(JSON.stringify(body)));
+            const { domain: _, ...statement } = body;
+            const refused = await refusal(() => node.client.agent.loginWithKey(
+                { statement, sig } as any, { ...APP, capabilities: CAPABILITIES } as any,
+            ));
+            expect(refused).to.not.be.null;
+            expect(refused).to.match(/403: key$/);
+        });
+
+        it("adds nothing for a forwarded code, a wrong code or an expired one", async () => {
+            const { events } = await page();
+            const attacker = await Computer.create();
+            expect(reasonOf(() => site.BrowserLink.open(master, events, attacker.qr(now() - 1), store.url, "did:key:z", now())))
+                .to.equal("Expired");
+            const link = await scan(attacker.qr());
+            const code = await attacker.claim();
+            const view = await claimView(link);
+            // The phone's page is told no code: the person has only what the other screen shows.
+            expect(JSON.stringify(link.checkClaim(view, now()))).to.not.contain(code);
+            const wrong = code === "AAA AAA" ? "BBB BBB" : "AAA AAA";
+            expect(reasonOf(() => link.approve(master, events, view, wrong, now()))).to.equal("WrongCode");
+            expect(reasonOf(() => link.approve(master, events, view, code, now()))).to.equal("Ended");
+            const cancelled = await phoneSends("DELETE", `/v1/offers/${scid()}/${link.offerId}`);
+            expect(cancelled.status).to.be.below(300);
+
+            const late = await scan((await Computer.create()).qr());
+            expect(reasonOf(() => late.approve(master, events, view, code, late.expires))).to.equal("Expired");
+            await phoneSends("DELETE", `/v1/offers/${scid()}/${late.offerId}`);
+            expect((await page()).events).to.have.length(events.length);
+        });
+
+        it("refuses a browser that asks to keep the master key", async () => {
+            const asking = await Computer.create();
+            const link = await scan(asking.qr());
+            const code = await asking.claim(true);
+            const view = await claimView(link);
+            expect(reasonOf(() => link.checkClaim(view, now()))).to.equal("AsksForMaster");
+            const { events } = await page();
+            expect(reasonOf(() => link.approve(master, events, view, code, now()))).to.equal("AsksForMaster");
+            await phoneSends("DELETE", `/v1/offers/${scid()}/${link.offerId}`);
+        });
+
+        it("ends the computer's access when the phone revokes its key", async () => {
+            const session = await computer.login();
+            const client = new Ad4mClient(baseUrl(node.ports[0]), session.token);
+            expect((await client.agent.currentSession()).keyId).to.equal("d2");
+            await publish(site.signRevoke(master, (await page()).events, ["d2"]));
+            expect(site.KelChain.fold((await page()).events).deviceKeyId(computer.key)).to.equal(undefined);
+            // The next login makes the executor read the log: it is refused, and the open session ends.
+            expect(await refusal(() => computer.login())).to.not.be.null;
+            let ended: string | null = null;
+            for (let i = 0; i < 50 && ended === null; i++) {
+                ended = await refusal(() => new Ad4mClient(baseUrl(node.ports[0]), session.token).agent.currentSession());
+                if (ended === null) await new Promise((r) => setTimeout(r, 200));
+            }
+            expect(ended).to.not.be.null;
+        });
     });
 });

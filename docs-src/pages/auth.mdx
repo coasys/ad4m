@@ -42,8 +42,10 @@ This flow ensures that:
 
 A web app signs in with `@coasys/connect`. The person does not type a code: the app's click opens
 the coasys.id site in a popup (a redirect when the browser blocks it), which has the person's master
-key sign the login. A web-only person's master key is sealed on that site; no device key is ever in a
-browser. The library talks to the site by `postMessage`, to and from its origin only. The first time, the site also links the host's managed agent as
+key sign the login. A web-only person's master key is sealed on that site. On a computer without the
+master key, the site can get a key of its own: the person scans its QR code with coasys.id open on
+the phone and types the code the computer shows. That key signs the logins there until the person
+revokes it. The app's page never holds a key. The library talks to the site by `postMessage`, to and from its origin only. The first time, the site also links the host's managed agent as
 a device of the identity (the host makes and keeps that key).
 
 ```js
@@ -63,7 +65,8 @@ How it works:
 
 1. The library makes a random PKCE `codeVerifier`, and gives the signer the SHA-256
    `codeChallenge` (RFC 7636). The verifier stays in the library.
-2. The signer signs a `user.loginWithKey` statement with the person's master key. The
+2. The signer signs a `user.loginWithKey` statement with the person's master key, or with the
+   linked browser's own key. The
    statement names the page's origin, the app's id and the capabilities it asks for, and the
    executor answers the signer with a one-time **code** (60 seconds, one use), not a token.
    The executor grants exactly the signed capabilities. It reads no app registry: the app id

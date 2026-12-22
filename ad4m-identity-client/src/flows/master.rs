@@ -417,8 +417,8 @@ impl<'a> Sealer<'a> {
 }
 
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
-/// without the bot mark, with an `enc` key, and let keep it by the log `events` (`chain`'s
-/// events, [`may_keep_master`]). Answers its signing key and `enc` key.
+/// with an `enc` key, and let keep it by the log `events` (`chain`'s events,
+/// [`may_keep_master`], which lets no bot's and no browser's key). Answers its signing key and `enc` key.
 fn keeper<'c>(
     events: &[Event],
     chain: &'c KelChain,
@@ -428,7 +428,7 @@ fn keeper<'c>(
     state
         .keys
         .get(key_id)
-        .filter(|k| !k.bot && state.key_valid_at(key_id, chain.head().seq))
+        .filter(|_| state.key_valid_at(key_id, chain.head().seq))
         .filter(|_| may_keep_master(events, key_id))
         .and_then(|k| Some((k.sign.as_str(), k.enc.as_deref()?)))
         .ok_or_else(|| ClientError::NotAKeeper(key_id.to_string()))
