@@ -62,6 +62,13 @@ connect.version = VERSION
 connect.devDependencies["@coasys/ad4m"] = "workspace:" + VERSION
 fs.writeFileSync('connect-lib/package.json', JSON.stringify(connect, null, 2) + '\n')
 
+// The deprecated @coasys/ad4m-connect keeps its @coasys/ad4m at the published version it was
+// written for: the new SDK no longer has the email calls it makes.
+const legacyConnect = JSON.parse(fs.readFileSync('connect/package.json', 'utf8'))
+console.log("Legacy connect version: " + legacyConnect.version + " -> " + VERSION)
+legacyConnect.version = VERSION
+fs.writeFileSync('connect/package.json', JSON.stringify(legacyConnect, null, 2) + '\n')
+
 const identityWasm = JSON.parse(fs.readFileSync('identity-wasm/package.json', 'utf8'))
 console.log("Identity wasm version: " + identityWasm.version + " -> " + VERSION)
 identityWasm.version = VERSION
