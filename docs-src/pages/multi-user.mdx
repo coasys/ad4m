@@ -231,63 +231,30 @@ under the "Paid Hosting via wHOT" section.
 > you begin index registration. The index will attempt to connect to your URL as part of
 > the verification process.
 
-### 3. Configure Email Verification (Recommended)
-
-If the host configures an **email service via SMTP send settings** (also in the Launcher settings), AD4M will use email-based verification for sign-up and login:
-
-1. A new user registers with their email address
-2. AD4M sends a verification code to that email
-3. The user enters the code to complete registration or login
-
-This provides a secure, familiar authentication flow. If no SMTP service is configured, AD4M falls back to simple **email + password** authentication without email verification.
-
 ## User Registration & Authentication
+
+There is no email or password sign-up and login. A person signs in with a key that sits in their
+**key log**, so they can revoke it without the host. A key no key log holds could not be
+revoked, which would break the person's control of their own identity.
 
 ### Sign-Up Flow
 
-New users register with an email and a password:
+A person joins the host with a device key from their key log (`host.join`). The host's sign-up
+policy (`host.info`) decides who may join: anyone, by invitation only, or no one.
 
 ```typescript
-// An app calls:
-await ad4m.agent.createUser("alice@example.com", "securepassword");
+// The person's DID, the offer from the host's device key, the invite secret if the host asks.
+const { joinHandle } = await ad4m.host.join(didScid, offer, inviteSecret);
+await ad4m.host.joinStatus(joinHandle); // poll until `active`
 ```
 
 Each new user receives their own **Decentralized Identifier (DID)**, giving them a cryptographic identity independent of the host.
 
 ### Login Flow
 
-Returning users authenticate with their credentials:
-
-```typescript
-await ad4m.agent.loginUser("alice@example.com", "securepassword");
-```
-
-When email verification is enabled (SMTP configured), the login flow includes a verification step:
-
-```typescript
-// Describe the app requesting access
-const appInfo = {
-  appName: "My App",
-  appDesc: "An example AD4M application",
-  appDomain: "myapp.example.com",
-};
-
-// Request login—triggers verification email
-const result = await ad4m.agent.requestLoginVerification(
-  "alice@example.com",
-  appInfo,
-);
-// result.isExistingUser, result.requiresPassword, etc.
-
-// User enters the code from their email
-const jwt = await ad4m.agent.verifyEmailCode(
-  "alice@example.com",
-  "123456",
-  "login",
-);
-```
-
-The returned JWT token is scoped to that specific user and used for all subsequent API calls.
+Returning users sign a statement with their key (`user.loginWithKey`; in a browser,
+`@coasys/connect` asks the app's signer to do this, see [Authentication](/auth)). The returned
+JWT token is scoped to that specific user and used for all subsequent API calls.
 
 ## Data Isolation
 
@@ -300,23 +267,8 @@ Each user's data is fully isolated within the shared executor:
 ## For App Developers
 
 A web app signs in with `@coasys/connect`, which asks the app's signer to sign the
-person in with their own browser key (see [Authentication](/auth)). To reach a hosted
-multi-user node without a signer, as a guest, connect to the host by URL:
-
-```typescript
-import Ad4mConnect from "@coasys/connect/core";
-
-const core = new Ad4mConnect({
-  appId: "my-app",
-  capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
-});
-
-// Makes a new random account on each call. The credentials and the token stay in
-// memory, so a reload makes a new guest.
-const client = await core.connectAsGuest("https://ad4m-hosting.example.com:12001");
-```
-
-The client works as it does on a local executor.
+person in with their own browser key (see [Authentication](/auth)). The client works as it
+does on a local executor.
 
 > **For end users**: Your DID (decentralized identity) and all your data belong to you — the
 > host provides infrastructure only. You can export your data and move to another host or your
@@ -351,5 +303,5 @@ const jwt = await ad4m.agent.generateJwtForUser(username, requestId, rand);
 | Data isolation    | Only one user         | Per-user scoping                                      |
 | App compatibility | Standard              | Fully compatible, no changes                          |
 | Connection        | `localhost:12000`     | Remote URL with TLS                                   |
-| Authentication    | Capability handshake  | Email + password (optionally with email verification) |
+| Authentication    | Capability handshake  | A key from the person's key log                       |
 | Configuration     | AD4M Launcher         | AD4M Launcher Settings                                |

@@ -11,7 +11,7 @@ An **agent profile** is a DID, its **public perspective** (signed links that des
 | Agent | Stored in | Published by |
 |---|---|---|
 | Main agent | `ad4m/agent.json` (`AgentStore.agent`); `ad4m/agentProfile.json` is read first if it exists | `spawn_main_agent_publish` after `agent.generate` / `agent.unlock`; `agent.updateProfile` |
-| Managed agent | `ad4m/users/<email>/profile.json` (named by email, because a DID contains `:`; `user_profile_path`) | `user.create`; `agent.updateProfile` in a user session; `publish_managed_profiles` after the main agent unlocks |
+| Managed agent | `ad4m/users/<email>/profile.json` (named by email, because a DID contains `:`; `user_profile_path`) | `agent.updateProfile` in a user session; `publish_managed_profiles` after the main agent unlocks |
 
 1. `agent.updateProfile { publicPerspective?, dmLanguage? }` needs `agent/UPDATE`. A user session updates only its own profile (`update_user_profile`). Any other session updates the main agent's profile.
 2. RPC turns each link into a `DecoratedLinkExpression` with `link_expression_input_to_decorated`. That function drops the caller's `valid` field and verifies the signature on this executor.

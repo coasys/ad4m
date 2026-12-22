@@ -131,10 +131,6 @@ enum Domain {
     Login {
         /// Executor URL (`http://` or `ws://`)
         url: Option<String>,
-
-        /// Email for a multi-user executor
-        #[arg(long)]
-        email: Option<String>,
     },
     /// Forget the stored token and remembered target (no server-side revocation).
     Logout { url: Option<String> },
@@ -255,8 +251,8 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         println!("Logged out of {target}");
         return Ok(());
     }
-    if let Domain::Login { url, email } = &args.domain {
-        if url.is_none() && email.is_none() && args.admin_credential.is_none() {
+    if let Domain::Login { url } = &args.domain {
+        if url.is_none() && args.admin_credential.is_none() {
             let target = match args.executor_url.as_deref() {
                 Some(url) => normalize_base_url(url),
                 None => startup::get_executor_url()?,
@@ -265,7 +261,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
             return Ok(());
         }
         let Some(url) = url.as_deref().or(args.executor_url.as_deref()) else {
-            if email.is_some() || args.admin_credential.is_some() {
+            if args.admin_credential.is_some() {
                 bail!("login with credentials needs an executor URL");
             }
             println!("Current target: {}", startup::get_executor_url()?);
@@ -273,7 +269,6 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         };
         return login::login(
             url,
-            email.clone(),
             args.admin_credential.as_deref(),
             args.allow_insecure_remote,
         )

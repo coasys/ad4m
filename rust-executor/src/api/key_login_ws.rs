@@ -178,9 +178,10 @@ mod tests {
         crate::test_utils::ensure_test_db();
         let map = crate::api::ws_handler::build_handler_map();
         let anonymous = || {
-            RequestContext::for_session(Session::for_test(Principal::Anonymous).with_caps(
-                crate::agent::capabilities::anonymous_capabilities_when(false),
-            ))
+            RequestContext::for_session(
+                Session::for_test(Principal::Anonymous)
+                    .with_caps(crate::agent::capabilities::anonymous_capabilities()),
+            )
         };
         let statement = serde_json::json!({
             "v": 1, "purpose": "login", "scid": "did:scid:coasys:1:QmS", "key": "z6Mk",

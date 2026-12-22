@@ -51,7 +51,7 @@ fi
 # ── Agent auto-generation + auto-unlock ─────────────────────────────────────
 # On first boot, if AGENT_PASSPHRASE is set, auto-generate the agent.
 # On subsequent boots (agent already initialised), auto-unlock with the same
-# passphrase so multi-user signup/login (which requires the wallet's `main`
+# passphrase so multi-user key login (which requires the wallet's `main`
 # secret key to sign JWTs) works without a manual `agent unlock` step.
 # If AGENT_PASSPHRASE is not set and the agent is not yet initialised, the
 # container fails fast so the operator knows they forgot to supply it.

@@ -920,14 +920,6 @@ impl From<crate::types::UserInfo> for UserInfo {
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct UserCreationResult {
-    pub did: String,
-    pub success: bool,
-    pub error: Option<String>,
-}
-
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
 pub struct UserStatistics {
     /// `None` for an account that has no email.
     pub email: Option<String>,
@@ -937,15 +929,6 @@ pub struct UserStatistics {
     pub remaining_credits: String,
     pub free_access: bool,
     pub hot_wallet_address: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct VerificationRequestResult {
-    pub success: bool,
-    pub message: String,
-    pub requires_password: bool,
-    pub is_existing_user: bool,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]

@@ -39,16 +39,15 @@ Options:
 | `appId` | The app's id (letters, digits, `-`, `_`, `.`; at most 64). The executor keeps it with the grant. A web login never gets the operator role. |
 | `capabilities` | What the app asks for. |
 | `appInfo` | Name, description and icon the signer shows the person. Default: the page's title. |
-| `signer` | The `ConnectSigner` the app provides: `connect`, `renew` and optionally `signOut`. Without one, `connect()` refuses; `connectAsGuest` needs none. |
+| `signer` | The `ConnectSigner` the app provides: `connect`, `renew` and optionally `signOut`. Without one, `connect()` refuses. |
 
 The library never sees the browser key. `signer.connect` receives the PKCE `codeChallenge`, never the
 verifier, so the one-time code the signer returns is useless to it. The signer builds its
 statements with [`@coasys/identity-wasm`](../identity-wasm).
 
 `core.disconnect()` ends the session: it logs the token out at the executor, calls `signer.signOut`
-and aborts a sign-in still pending (`request.signal`), a guest's too. A `connect()` after it
-starts a new sign-in. `core.connectAsGuest(hostUrl)` connects to a hosted multi-user node as a
-guest, with no signer.
+and aborts a sign-in still pending (`request.signal`). A `connect()` after it
+starts a new sign-in.
 
 The types `ConnectSigner`, `ConnectRequest`, `ConnectGrant`, `RenewRequest`, `RenewProof` and
 `ConnectApp` are exported.

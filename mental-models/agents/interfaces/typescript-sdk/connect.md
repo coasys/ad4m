@@ -11,14 +11,13 @@
 1. `connect()` makes a PKCE verifier (`newVerifier`). The challenge (`challengeOf`) is the base64url SHA-256 of the verifier.
 2. It calls `signer.connect` with the app, the page's origin, the capabilities and the challenge ([connect-lib/AGENTS.md](../../../../connect-lib/AGENTS.md)). The signer answers the executor URL, the one-time code and the person's DID, or rejects.
 3. It calls `user.redeemCode` with the code and the verifier on an anonymous client at the executor the signer named, then holds the `Ad4mClient` for that token.
-4. Before the session ends it renews through `signer.renew`. `disconnect()` calls `agent.logout` (a guest's grant too), calls `signer.signOut`, and cancels a sign-in still pending, a guest's too (a code or guest token that arrives late is logged out, not adopted). It forgets the old session first, so a `connect()` after it starts a new sign-in.
-5. `connectAsGuest(hostUrl)` is the path with no signer: a new guest account on that host for each call. The credentials and the token stay in memory; a reload makes a new guest.
+4. Before the session ends it renews through `signer.renew`. `disconnect()` calls `agent.logout`, calls `signer.signOut`, and cancels a sign-in still pending (a code that arrives late is logged out, not adopted). It forgets the old session first, so a `connect()` after it starts a new sign-in.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [connect-lib/src/core.ts](../../../../connect-lib/src/core.ts): `Ad4mConnect` (`connect`, `connectAsGuest`, `disconnect`).
+- [connect-lib/src/core.ts](../../../../connect-lib/src/core.ts): `Ad4mConnect` (`connect`, `disconnect`).
 - [connect-lib/src/pkce.ts](../../../../connect-lib/src/pkce.ts): `newVerifier`, `challengeOf`.
 - [connect-lib/src/signer.ts](../../../../connect-lib/src/signer.ts): `ConnectSigner`.
 - [rust-executor/src/identity/connect.rs](../../../../rust-executor/src/identity/connect.rs): the one-time code.

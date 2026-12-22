@@ -5470,9 +5470,8 @@ mod tests {
             "did:key:z6MkNoAuth".into(),
         )))
         .with_caps(vec![]);
-        let anonymous = Session::for_test(Principal::Anonymous).with_caps(
-            crate::agent::capabilities::anonymous_capabilities_when(false),
-        );
+        let anonymous = Session::for_test(Principal::Anonymous)
+            .with_caps(crate::agent::capabilities::anonymous_capabilities());
         assert!(may_ask_challenge(&key_session));
         assert!(!may_ask_challenge(&no_auth));
         assert!(may_ask_challenge(&anonymous));

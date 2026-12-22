@@ -140,16 +140,6 @@ export async function runSetup(
   // ── Options from plugin config ──
   const pluginCfg = openclawConfig?.plugins?.entries?.ad4m?.config ?? {};
   const runHolochain = pluginCfg.runHolochain !== false; // default true
-  // Multi-user external: the assistant provisions its OWN user (distinct DID)
-  // via signup/login rather than a capability against the executor's main agent.
-  const multiUser = pluginCfg.multiUser === true;
-  const agentEmail = pluginCfg.email || `openclaw-${generateRandomPassphrase(8)}@agent.local`;
-  // Password resolves env var → config field → interactive stdin (setup only).
-  // Never generated: a randomly-generated password would be persisted nowhere
-  // and the user could never log in again after the first JWT expires.
-  const agentPassword = multiUser
-    ? await resolveMultiUserPassword(logger, pluginCfg.password)
-    : undefined;
 
   // ── Step 2: Find binary ──
   const binaryPath = findExecutorBinary();
@@ -179,7 +169,7 @@ export async function runSetup(
 
   if (running) {
     // Branch B: Executor already running
-    await setupExternalMode(logger, endpoint, wakeToken, running, executorUrl, multiUser, agentEmail, agentPassword);
+    await setupExternalMode(logger, endpoint, wakeToken, running, executorUrl);
   } else if (binaryPath) {
     // Branch A: No running executor, binary found
     await setupManagedMode(logger, binaryPath, endpoint, executorUrl, wakeToken, runHolochain);
@@ -305,9 +295,6 @@ async function setupExternalMode(
   wakeToken?: string,
   detectedVia: "mcp" | "http" = "mcp",
   executorUrl: string = "http://localhost:12000",
-  multiUser: boolean = false,
-  email?: string,
-  password?: string,
 ): Promise<void> {
   if (detectedVia === "http") {
     // Executor found via HTTP (MCP is disabled / not available).
@@ -352,78 +339,6 @@ async function setupExternalMode(
   try {
     // Initialize MCP session (no auth needed)
     const initResp = await mcpInitialize(endpoint);
-
-    // Multi-user executor: provision the assistant's OWN user identity (distinct DID)
-    // via signup + login, rather than a capability against the executor's main agent.
-    if (multiUser && email && password) {
-      logger.info(`[ad4m-setup] Multi-user executor — provisioning own identity (${email})...`);
-      // mcpCallTool returns a JSON-RPC error as result text rather than throwing,
-      // so inspect the result — the catch alone only sees transport failures.
-      // Did *this* run create the account? If so the executor has just emailed a
-      // `signup`-typed code, and that is the one to verify with.
-      let justSignedUp = false;
-      try {
-        const signupResult = await mcpCallTool(endpoint, "signup", { email, password }, initResp.sessionId);
-        const signupData = extractMcpResultData(signupResult);
-        if (signupData?.error) {
-          logger.info(`[ad4m-setup] signup: ${signupData.error} (user may already exist — continuing to login)`);
-        } else if (signupData?.success) {
-          justSignedUp = true;
-        }
-      } catch (e: any) {
-        logger.info(`[ad4m-setup] signup failed (transport): ${e.message} (continuing to login)`);
-      }
-      const loginResult = await mcpCallTool(
-        endpoint,
-        "login_email",
-        { email, password },
-        initResp.sessionId,
-      );
-      const loginData = extractMcpResultData(loginResult);
-      const userToken = loginData?.token ?? loginData?.jwt;
-      if (userToken) {
-        logger.info(`[ad4m-setup] Logged in as ${email}; own user identity ready.`);
-        printConfigSnippet(logger, "external", {
-          mcpEndpoint: endpoint,
-          token: userToken,
-          email,
-          multiUser: "true",
-          wakeToken,
-        });
-        return;
-      }
-      // login_email returned no token — the executor enforces SMTP-backed email
-      // verification. Fall back to the code-verification flow: get a code to
-      // the inbox, read it (interactive prompt / /dev/tty), exchange it for a
-      // JWT. A brand-new account has to complete *signup* verification first;
-      // only fall back to a login code if that produced nothing.
-      let verifiedToken: string | null = null;
-      if (justSignedUp) {
-        verifiedToken = await loginViaEmailVerification(
-          logger,
-          endpoint,
-          email,
-          initResp.sessionId,
-          undefined,
-          "signup",
-        );
-      }
-      if (!verifiedToken) {
-        verifiedToken = await loginViaEmailVerification(logger, endpoint, email, initResp.sessionId);
-      }
-      if (verifiedToken) {
-        logger.info(`[ad4m-setup] Verified ${email} via email code; own user identity ready.`);
-        printConfigSnippet(logger, "external", {
-          mcpEndpoint: endpoint,
-          token: verifiedToken,
-          email,
-          multiUser: "true",
-          wakeToken,
-        });
-        return;
-      }
-      logger.warn("[ad4m-setup] Multi-user login returned no token; falling back to the capability flow.");
-    }
 
     // Request capabilities
     const capResult = await mcpCallTool(
@@ -508,46 +423,6 @@ function promptUser(question: string): Promise<string> {
 }
 
 /**
- * Resolve the multi-user password without persisting it. Checks, in order:
- *   1. `AD4M_PASSWORD` env var
- *   2. `pluginCfg.password` (backwards-compat escape hatch; warns)
- *   3. Interactive stdin prompt (only when a TTY is attached)
- *
- * Returns `undefined` when no source is available — callers should skip the
- * multi-user login path and fall through to the capability flow.
- */
-async function resolveMultiUserPassword(
-  logger: any,
-  configPassword?: string,
-): Promise<string | undefined> {
-  const envPass = process.env.AD4M_PASSWORD;
-  if (envPass) {
-    logger.info("[ad4m-setup] Using multi-user password from AD4M_PASSWORD env var.");
-    return envPass;
-  }
-  if (configPassword) {
-    logger.warn(
-      "[ad4m-setup] plugin config contains a plaintext `password` — this is discouraged. " +
-        "Prefer the AD4M_PASSWORD env var so the secret is not stored on disk.",
-    );
-    return configPassword;
-  }
-  if (process.stdin.isTTY) {
-    logger.info("[ad4m-setup] No AD4M_PASSWORD env var found; prompting on stdin.");
-    const entered = await promptUser(
-      "[ad4m-setup] Enter password for the multi-user account (blank to skip): ",
-    );
-    return entered || undefined;
-  }
-  logger.warn(
-    "[ad4m-setup] Multi-user mode requested but no password available " +
-      "(AD4M_PASSWORD unset and stdin is not a TTY). " +
-      "Skipping login; falling back to the capability-request flow.",
-  );
-  return undefined;
-}
-
-/**
  * External-mode auth flow using Ad4mClient over HTTP.
  * Used when the executor is detected via HTTP (MCP disabled).
  *
@@ -556,60 +431,6 @@ async function resolveMultiUserPassword(
  * 2. User enters the 6-digit code from the launcher UI
  * 3. generateJwt(requestId, code) → returns JWT
  */
-/**
- * Email-verification fallback for multi-user login. Used when an executor enforces
- * SMTP-backed email verification, so `login_email` alone returns no token: the
- * plugin gets a code to the user's inbox, reads it, and exchanges it for a JWT
- * via `verify_email_code`. `readCode` defaults to an interactive prompt; tests
- * inject a fixed reader. Returns the JWT, or null when no token results.
- *
- * `verificationType` picks which code the user is being asked for, and has to
- * match the one the executor issued — `verify_and_login` looks the code up by
- * (email, type). `signup` already emailed a `signup` code, so that branch must
- * not request a second, `login`-typed one; a plain login does need the
- * `request_login_verification` round-trip first.
- */
-export async function loginViaEmailVerification(
-  logger: any,
-  endpoint: string,
-  email: string,
-  sessionId: string,
-  readCode: () => Promise<string> = () =>
-    promptUser("[ad4m-setup] Enter the 6-digit code from your email (blank to skip): "),
-  verificationType: "signup" | "login" = "login",
-): Promise<string | null> {
-  if (verificationType === "login") {
-    try {
-      // Trigger the verification email (best-effort — the user already signed up).
-      await mcpCallTool(endpoint, "request_login_verification", { email }, sessionId);
-    } catch (e: any) {
-      logger.info(`[ad4m-setup] request_login_verification: ${e.message}`);
-    }
-    logger.info("[ad4m-setup] A verification code has been sent to your email (if the executor has SMTP configured).");
-  } else {
-    logger.info("[ad4m-setup] signup sent a verification code to your email (if the executor has SMTP configured).");
-  }
-  const code = await readCode();
-  if (!code) {
-    logger.info("[ad4m-setup] No code entered — skipping email-verification login.");
-    return null;
-  }
-  // The parameter is `verification_type`; a bare `type` is silently not the
-  // field the tool reads, and the call fails on the missing required field.
-  const verifyResult = await mcpCallTool(
-    endpoint,
-    "verify_email_code",
-    { email, code, verification_type: verificationType },
-    sessionId,
-  );
-  const verifyData = extractMcpResultData(verifyResult);
-  const token = verifyData?.token ?? verifyData?.jwt ?? null;
-  if (!token) {
-    logger.warn(`[ad4m-setup] verify_email_code failed: ${JSON.stringify(verifyData?.error ?? verifyData)}`);
-  }
-  return token;
-}
-
 async function setupExternalModeViaHttp(
   logger: any,
   executorUrl: string,
@@ -787,8 +608,6 @@ function printConfigSnippet(
     if (values.mcpEndpoint) config.mcpEndpoint = values.mcpEndpoint;
     if (values.executorUrl) config.executorUrl = values.executorUrl;
     if (values.token) config.token = values.token;
-    if (values.multiUser) config.multiUser = true;
-    if (values.email) config.email = values.email;
   }
 
   if (values.wakeToken) config.wakeToken = values.wakeToken;
@@ -881,7 +700,6 @@ const TOKEN_PLACEHOLDERS = [
 const CREDENTIAL_KEYS = [
   "token",
   "wakeToken",
-  "password",
   "agentPassphrase",
 ] as const;
 
@@ -919,7 +737,7 @@ export function redactForDisplay(
  * scrollback.
  */
 export function hasLiveCredential(config: Record<string, any>): boolean {
-  if (config.token || config.wakeToken || config.password) return true;
+  if (config.token || config.wakeToken) return true;
   const passphrase = config.agentPassphrase;
   return (
     typeof passphrase === "string" &&

@@ -13,7 +13,7 @@ export type Ad4mConnectOptions = {
   appInfo?: { name?: string; description?: string; iconPath?: string };
   /**
    * Holds the person's browser key and signs. The app provides it. Without one, `connect()`
-   * refuses; `connectAsGuest` needs none.
+   * refuses.
    */
   signer?: ConnectSigner;
 };
@@ -96,7 +96,7 @@ export default class Ad4mConnect extends EventTarget {
     // Forgotten first: a sign-in made while the executor and the signer are told must not be ended here.
     this.ad4mClient = undefined;
     this.endSession();
-    // Every authenticated client revokes its grant, a guest's too; only the signer knows web sessions.
+    // Every authenticated client revokes its grant; only the signer knows web sessions.
     if (client) {
       await client.agent.logout().catch(() => {});
       client.close();
@@ -154,44 +154,6 @@ export default class Ad4mConnect extends EventTarget {
     } finally {
       if (this.attempt === attempt) this.attempt = undefined;
     }
-  }
-
-  /**
-   * Connects to a hosted multi-user node as a guest, with no signer: a new random account on every
-   * call. Its credentials and its token stay in memory, so a reload makes a new guest; a caller
-   * that wants the same guest back keeps the credentials itself.
-   */
-  async connectAsGuest(hostUrl: string): Promise<Ad4mClient> {
-    const base = executorBase(hostUrl);
-    const email = `guest-${crypto.randomUUID()}@flux.demo`;
-    const password = crypto.randomUUID();
-
-    // A disconnect() while the account is made cancels this sign-in, as it cancels `signIn`.
-    const attempt = { cancelled: false, abort: new AbortController() };
-    this.attempt = attempt;
-    const anonymous = new Ad4mClient(base);
-    let token: string;
-    try {
-      const created = await anonymous.agent.createUser(email, password);
-      if (!created.success) throw new Error(created.error || 'Failed to create guest account');
-      token = await anonymous.agent.loginUser(email, password);
-    } finally {
-      anonymous.close();
-      if (this.attempt === attempt) this.attempt = undefined;
-    }
-    if (attempt.cancelled) {
-      // The token was issued after the page signed out: revoke it, do not adopt it.
-      const late = new Ad4mClient(base, token);
-      await late.agent.logout().catch(() => {});
-      late.close();
-      throw new Error('Guest sign-in was cancelled by a disconnect');
-    }
-    this.endSession(false);
-    this.baseUrl = base;
-    this.token = token;
-    this.adopt(new Ad4mClient(base, token));
-    this.setAuth('authenticated');
-    return this.ad4mClient!;
   }
 
   private app(): ConnectApp {

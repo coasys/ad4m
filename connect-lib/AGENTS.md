@@ -17,9 +17,9 @@ app passes in; this library has no frame and no postMessage.
    ws, wss only). Build the `Ad4mClient` with the token.
 4. Renew `RENEW_LEAD_S` before expiry: `agent.sessionChallenge`, `signer.renew` answers the signed
    statement (`RenewProof`), `agent.renewSession`, `client.setToken`. `disconnect()` calls
-   `agent.logout` (a guest's too) and `signer.signOut` when there is a web session. A
-   `disconnect()` during a sign-in (a guest's too) cancels it: `signal` aborts, and a code or
-   guest token that arrives late is logged out, not adopted. `disconnect()` forgets the old
+   `agent.logout` and `signer.signOut` when there is a web session. A
+   `disconnect()` during a sign-in cancels it: `signal` aborts, and a code that arrives late is
+   logged out, not adopted. `disconnect()` forgets the old
    session before it tells the executor and the signer, so a `connect()` after it starts a new
    sign-in, and a sign-in that completes meanwhile keeps its session.
 
@@ -30,8 +30,6 @@ app passes in; this library has no frame and no postMessage.
 - The verifier goes to no signer call: a signer cannot redeem a code it was given.
 - The signer is the app's code, but trust nothing in its answer beyond its shape: the executor URL
   is checked for its scheme, and the executor checks the code, the statement and the origin.
-- `connectAsGuest(hostUrl)` is the one path without a signer (hosted multi-user nodes): a random
-  account per call; its credentials and its token stay in memory, nothing in storage.
 - The signer types (`ConnectSigner`, `ConnectRequest`, `ConnectGrant`, `RenewRequest`,
   `RenewProof`, `ConnectApp`) are the contract with the app's signer (WE `apps/we-web`). Change
   one only together with it.

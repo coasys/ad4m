@@ -81,10 +81,9 @@ removes those keys when it starts.
 
 ### Hosted multi-user nodes
 
-On a hosted multi-user node an app can connect as a guest with `core.connectAsGuest(hostUrl)`.
-The library makes a new random account on each call. The account's password and the token
-stay in memory (nothing goes to `localStorage`), so a reload makes a new guest. See
-[Multi-User Mode](/multi-user) for accounts, DIDs and email verification.
+A hosted multi-user node takes the same web login: the person's browser key must be in their key
+log, and the host's sign-up policy decides who may join. There is no email or password sign-up. See
+[Multi-User Mode](/multi-user).
 
 ### Capability Specification
 

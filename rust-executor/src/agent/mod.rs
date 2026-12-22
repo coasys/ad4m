@@ -35,7 +35,7 @@ fn validate_user_email_for_path(email: &str) -> Result<(), AnyError> {
 /// One of the executor's agents: the main agent (agent #0, owned by the operator), or the
 /// managed agent of a user. An agent is its DID: a managed agent is named by nothing else.
 /// An email is only the login name of the user account that owns a managed agent; it
-/// resolves to the DID where a caller names an address (login, signup, an RPC parameter).
+/// resolves to the DID where a caller names an address (an RPC parameter).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AgentContext {
     /// The main agent (agent #0). Its DID is read from `AgentService` once it exists.

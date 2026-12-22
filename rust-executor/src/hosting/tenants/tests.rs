@@ -25,8 +25,6 @@ struct FakeEnv {
     fail_end: Mutex<bool>,
     /// The one key name whose `end_device` fails.
     fail_end_key: Mutex<Option<String>>,
-    /// Whether the wallet names keys by email (`owns_new_keys` is false).
-    keys_by_email: Mutex<bool>,
     /// Whether `leave_person` never answers.
     pend_leave: Mutex<bool>,
     made: Mutex<u32>,
@@ -85,7 +83,6 @@ impl FakeEnv {
             fail_leave: Mutex::new(false),
             fail_end: Mutex::new(false),
             fail_end_key: Mutex::new(None),
-            keys_by_email: Mutex::new(false),
             pend_leave: Mutex::new(false),
             made: Mutex::new(0),
             fail_undo: Mutex::new(None),
@@ -265,9 +262,6 @@ impl HostEnv for FakeEnv {
     fn guest_device(&self, guest_did: &str) -> Result<(String, String), String> {
         Ok((format!("guest-{guest_did}"), guest_did.to_string()))
     }
-    fn owns_new_keys(&self) -> bool {
-        !*self.keys_by_email.lock().unwrap()
-    }
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String> {
         if *self.fail_leave.lock().unwrap() {
             return Err("store busy".into());
@@ -393,6 +387,15 @@ async fn check_1_multi_user_off_is_not_a_host() {
         join_as(&env, "a", None).await.unwrap_err(),
         HostRefusal::NotAHost
     );
+}
+
+#[test]
+fn the_join_budget_is_ten_an_hour_unless_the_variable_sets_a_number() {
+    assert_eq!(joins_per_hour(None), JOINS_PER_HOUR);
+    assert_eq!(joins_per_hour(Some("500")), 500);
+    assert_eq!(joins_per_hour(Some(" 40 ")), 40);
+    assert_eq!(joins_per_hour(Some("many")), JOINS_PER_HOUR);
+    assert_eq!(joins_per_hour(Some("-3")), JOINS_PER_HOUR);
 }
 
 #[tokio::test]
@@ -1675,11 +1678,6 @@ fn every_refusal_has_its_code_and_status() {
         (HostRefusal::PinnedByConfig, "pinned-by-config", 409),
         (HostRefusal::NotAdmitted, "not-admitted", 403),
         (HostRefusal::NotATenant, "not-a-tenant", 403),
-        (
-            HostRefusal::KeepDataUnavailable,
-            "keep-data-unavailable",
-            409,
-        ),
     ];
     for (refusal, code, status) in table {
         assert_eq!(refusal.code(), code);
@@ -1792,300 +1790,6 @@ async fn an_expired_pending_join_is_replaced_without_its_handle() {
     let second = join_as(&env, "a", None).await.unwrap();
     assert_ne!(first.tenant_id, second.tenant_id);
     assert!(tenant(&first.tenant_id).unwrap().is_none());
-}
-
-// ---- Email sign-up and host.join admit the same people (Data's review 6413946616) ----
-
-#[tokio::test]
-async fn an_email_sign_up_passes_the_setting_host_join_checks() {
-    fresh();
-    open(SignupPolicy::NoOne);
-    assert_eq!(admit_email_signup(), Err(HostRefusal::SignupsClosed));
-    open(SignupPolicy::ByInvite);
-    assert_eq!(admit_email_signup(), Err(HostRefusal::SignupsClosed));
-    open(SignupPolicy::Anyone);
-    assert_eq!(admit_email_signup(), Ok(()));
-}
-
-#[tokio::test]
-async fn an_email_sign_up_counts_against_the_cap_both_ways() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-    let env = FakeEnv::new();
-    admit_email_signup().unwrap();
-    record_email_tenant(&env, "did:key:email-1").unwrap();
-    assert_eq!(
-        row_of_device("did:key:email-1").state,
-        TenantState::Active,
-        "an email sign-up has a tenant record"
-    );
-    // The host is full now, for a second sign-up and for host.join.
-    assert_eq!(admit_email_signup(), Err(HostRefusal::HostFull));
-    env.knows(&did("a"));
-    assert_eq!(
-        join_as(&env, "a", None).await.unwrap_err(),
-        HostRefusal::HostFull
-    );
-    // And a host.join tenant fills it for email.
-    fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-    env.knows(&did("b"));
-    join_as(&env, "b", None).await.unwrap();
-    assert_eq!(admit_email_signup(), Err(HostRefusal::HostFull));
-}
-
-#[tokio::test]
-async fn an_email_tenant_is_admitted_as_a_tenant_and_the_sweep_leaves_it_alone() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    let env = FakeEnv::new();
-    record_email_tenant(&env, "did:key:email-1").unwrap();
-    assert_eq!(
-        admit_call("did:key:email-1", "perspective.add", false),
-        Ok(())
-    );
-    // It has no key log: the full sweep does not ask the store and does not detach it.
-    *env.standing.lock().unwrap() = KeyStanding::Gone;
-    assert_eq!(sweep(&env).await.unwrap(), SweepReport::default());
-    assert_eq!(row_of_device("did:key:email-1").state, TenantState::Active);
-}
-
-fn row_of_device(device: &str) -> Tenant {
-    live_tenant_of_device(device).unwrap().unwrap()
-}
-
-// ---- The leave of an email tenant ------------------------------------------------------------
-
-#[tokio::test]
-async fn an_email_tenants_leave_ends_its_key_and_deletes_its_account() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    let env = FakeEnv::new();
-    record_email_tenant(&env, "did:key:email-9").unwrap();
-    let id = row_of_device("did:key:email-9").row.id;
-    assert_eq!(
-        row_of(&id).row.device_key_name.as_deref(),
-        Some("guest-did:key:email-9"),
-        "the record names the account's wallet key"
-    );
-
-    // Kept data has no way back for an account with no key log: refused before any change.
-    assert_eq!(
-        leave(&env, &id, true).await.unwrap_err(),
-        HostRefusal::KeepDataUnavailable
-    );
-    assert_eq!(row_of(&id).state, TenantState::Active);
-    assert!(env.calls().is_empty(), "{:?}", env.calls());
-
-    leave(&env, &id, false).await.unwrap();
-    assert!(env
-        .calls()
-        .contains(&"end did:key:email-9 guest-did:key:email-9".to_string()));
-    assert!(env.calls().contains(&format!("leave {id} keep=false")));
-    assert_eq!(row_of(&id).state, TenantState::Deleted);
-}
-
-// ---- The email sign-up as one step ------------------------------------------------------------
-
-/// The record of an email sign-up, written alone (the sign-up writes it with its login).
-fn record_email_tenant(env: &FakeEnv, did: &str) -> Result<String, HostRefusal> {
-    let row = email_tenant_row(env, did)?;
-    db_backend().insert_tenant(&row).map_err(db_err)?;
-    Ok(row.id)
-}
-
-/// What `create_local_user` does with the record `record` answered: the record and the login of
-/// the account `did`, written in one transaction.
-fn write_login(did: &str, record: Option<TenantRow>) -> Result<(), String> {
-    match record {
-        Some(row) => db_backend()
-            .add_user_with_tenant(&row, did, &format!("{did}@example.org"), "hash")
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        None => Ok(()),
-    }
-}
-
-/// [`sign_up_email_tenant`] with a `create` that makes the account `did` as `create_local_user`
-/// does: the key, then `record`, then the login with the record (counted in `logins`).
-fn sign_up(
-    env: &FakeEnv,
-    operator: bool,
-    did: &str,
-    published: &std::sync::atomic::AtomicU32,
-    logins: &std::sync::atomic::AtomicU32,
-) -> Result<String, HostRefusal> {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(sign_up_email_tenant(
-            env,
-            operator,
-            || {
-                // The key and the password hash: made before the admission lock is taken.
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                Ok((did.to_string(), ()))
-            },
-            |(), record| {
-                assert!(ADMISSION.try_lock().is_err(), "written without the lock");
-                write_login(did, record(did)?)?;
-                logins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok((did.to_string(), ()))
-            },
-            |_, _| {
-                published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            },
-        ))
-}
-
-#[test]
-fn concurrent_email_sign_ups_do_not_overshoot_the_cap() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(2),
-        ..Default::default()
-    })
-    .unwrap();
-    let env = FakeEnv::new();
-    let published = std::sync::atomic::AtomicU32::new(0);
-    let logins = std::sync::atomic::AtomicU32::new(0);
-    let answers: Vec<_> = std::thread::scope(|s| {
-        let spawned: Vec<_> = (0..6)
-            .map(|i| {
-                let (env, published, logins) = (&env, &published, &logins);
-                s.spawn(move || {
-                    sign_up(
-                        env,
-                        false,
-                        &format!("did:key:email-c{i}"),
-                        published,
-                        logins,
-                    )
-                })
-            })
-            .collect();
-        spawned.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    assert_eq!(
-        answers.iter().filter(|a| a.is_ok()).count(),
-        2,
-        "{answers:?}"
-    );
-    assert!(answers
-        .iter()
-        .filter_map(|a| a.as_ref().err())
-        .all(|e| *e == HostRefusal::HostFull));
-    assert_eq!(db_backend().count_serving_tenants().unwrap(), 2);
-    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-#[test]
-fn the_operator_adds_an_email_account_on_a_full_host() {
-    fresh();
-    open(SignupPolicy::NoOne);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-    let env = FakeEnv::new();
-    let published = std::sync::atomic::AtomicU32::new(0);
-    let logins = std::sync::atomic::AtomicU32::new(0);
-    sign_up(&env, true, "did:key:email-op1", &published, &logins).unwrap();
-    sign_up(&env, true, "did:key:email-op2", &published, &logins).unwrap();
-    assert_eq!(
-        sign_up(&env, false, "did:key:email-op3", &published, &logins).unwrap_err(),
-        HostRefusal::SignupsClosed
-    );
-    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-#[test]
-fn a_sign_up_whose_record_fails_takes_the_account_and_its_key_out_and_publishes_nothing() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    let env = FakeEnv::new();
-    // A live record of this identity exists already: the new record cannot be written.
-    db_backend()
-        .insert_tenant(&TenantRow {
-            id: "t-taken".into(),
-            did_scid: "did:key:email-dup".into(),
-            device_key_name: None,
-            device_did: None,
-            state: TenantState::Active.as_str().into(),
-            joined_via: JoinRoute::Anyone.json(),
-            created_at: T0,
-            activated_at: Some(T0),
-            detached_at: None,
-            pending_expires_at: None,
-            moving_to: None,
-        })
-        .unwrap();
-    let published = std::sync::atomic::AtomicU32::new(0);
-    let logins = std::sync::atomic::AtomicU32::new(0);
-    assert_eq!(
-        sign_up(&env, false, "did:key:email-dup", &published, &logins).unwrap_err(),
-        HostRefusal::AlreadyATenant
-    );
-    assert_eq!(
-        logins.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "no login is written for an account without its record"
-    );
-    assert!(
-        env.calls()
-            .contains(&"undo did:key:email-dup key=true".to_string()),
-        "{:?}",
-        env.calls()
-    );
-    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
-#[test]
-fn a_sign_up_whose_cleanup_fails_too_leaves_no_account_to_sign_in_to() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    let env = FakeEnv::new();
-    db_backend()
-        .insert_tenant(&TenantRow {
-            id: "t-taken".into(),
-            did_scid: "did:key:email-stuck".into(),
-            device_key_name: None,
-            device_did: None,
-            state: TenantState::Active.as_str().into(),
-            joined_via: JoinRoute::Anyone.json(),
-            created_at: T0,
-            activated_at: Some(T0),
-            detached_at: None,
-            pending_expires_at: None,
-            moving_to: None,
-        })
-        .unwrap();
-    // Taking the key back out fails as well.
-    *env.fail_undo.lock().unwrap() = Some("did:key:email-stuck".into());
-    let published = std::sync::atomic::AtomicU32::new(0);
-    let logins = std::sync::atomic::AtomicU32::new(0);
-    assert_eq!(
-        sign_up(&env, false, "did:key:email-stuck", &published, &logins).unwrap_err(),
-        HostRefusal::AlreadyATenant
-    );
-    assert_eq!(
-        logins.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "the login is written only after the record"
-    );
-    assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 // ---- A rejoin moves nothing before the offer is claimed ---------------------------------------
@@ -2484,61 +2188,6 @@ async fn a_rejoin_that_finishes_its_move_clears_the_marker_and_may_activate() {
     );
 }
 
-// ---- The last slot --------------------------------------------------------------------------------
-
-/// An email sign-up and a `host.join` that race for the last slot: exactly one gets it.
-#[test]
-fn an_email_sign_up_and_a_join_that_race_for_the_last_slot_leave_exactly_one_winner() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-    let env = FakeEnv::new();
-    env.knows(&did("racer"));
-    let start = std::sync::Barrier::new(2);
-    let (email, joined) = std::thread::scope(|s| {
-        let email = s.spawn(|| {
-            start.wait();
-            tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(sign_up_email_tenant(
-                    &env,
-                    false,
-                    || Ok(("did:key:email-racer".to_string(), ())),
-                    |(), record| {
-                        write_login("did:key:email-racer", record("did:key:email-racer")?)?;
-                        Ok(("did:key:email-racer".to_string(), ()))
-                    },
-                    |_, _| {},
-                ))
-        });
-        let join = s.spawn(|| {
-            start.wait();
-            tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(join_as(&env, "racer", None))
-        });
-        (email.join().unwrap(), join.join().unwrap())
-    });
-    assert_eq!(
-        email.is_ok() as u32 + joined.is_ok() as u32,
-        1,
-        "{email:?} {joined:?}"
-    );
-    let refusal = match (email, joined) {
-        (Ok(_), Err(e)) => e,
-        (Err(e), Ok(_)) => e,
-        both => panic!("exactly one wins: {both:?}"),
-    };
-    assert_eq!(refusal, HostRefusal::HostFull);
-    assert_eq!(db_backend().count_serving_tenants().unwrap(), 1);
-}
-
 // ---- Review of PR 1759: what an abandoned or failed attempt leaves behind ----------------------
 
 #[tokio::test]
@@ -2838,119 +2487,6 @@ async fn a_move_that_starts_during_the_sweeps_store_call_keeps_the_row_for_the_n
         .any(|c| *c == format!("move {} {}", again.device_did, first.device_did)));
 }
 
-#[test]
-fn a_login_write_that_fails_rolls_back_the_record_written_with_it() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    let env = FakeEnv::new();
-    crate::db::Ad4mDb::with_global_instance(|db| {
-        db.exec_for_test(
-            "CREATE TRIGGER no_logins BEFORE INSERT ON users
-             BEGIN SELECT RAISE(ABORT, 'no login'); END",
-        )
-    })
-    .unwrap();
-    let failed = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(sign_up_email_tenant(
-            &env,
-            false,
-            || Ok(("did:key:email-atomic".to_string(), ())),
-            |(), record| {
-                write_login("did:key:email-atomic", record("did:key:email-atomic")?)?;
-                Ok(("did:key:email-atomic".to_string(), ()))
-            },
-            |_, _: ()| panic!("nothing is published for a failed sign-up"),
-        ));
-    let dropped =
-        crate::db::Ad4mDb::with_global_instance(|db| db.exec_for_test("DROP TRIGGER no_logins"));
-    dropped.unwrap();
-    assert!(failed.is_err());
-    assert!(live_tenant_of_device("did:key:email-atomic")
-        .unwrap()
-        .is_none());
-    assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
-}
-
-#[test]
-fn a_failed_sign_up_on_a_wallet_that_names_keys_by_email_removes_nothing() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    let env = FakeEnv::new();
-    *env.keys_by_email.lock().unwrap() = true;
-    // The wallet handed the sign-up the key of an account that gets its login while the
-    // sign-up fails (adopted from the shared database): the undo leaves that account.
-    let taken = "did:key:email-existing";
-    let failed = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(sign_up_email_tenant(
-            &env,
-            false,
-            || Ok((taken.to_string(), ())),
-            |(), record| {
-                record(taken)?;
-                db_backend()
-                    .add_user_prehashed(taken, Some("taken@example.org"), Some("hash"))
-                    .unwrap();
-                Err("the login did not write".to_string())
-            },
-            |_, _: ()| panic!("nothing is published for a failed sign-up"),
-        ));
-    assert!(failed.is_err());
-    assert!(
-        !env.calls().iter().any(|c| c.starts_with("undo ")),
-        "{:?}",
-        env.calls()
-    );
-    assert!(db_backend().get_user_by_did(taken).unwrap().is_some());
-}
-
-#[test]
-fn a_sign_up_whose_login_write_fails_gives_its_cap_slot_back() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-    let env = FakeEnv::new();
-    let failed = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(sign_up_email_tenant(
-            &env,
-            false,
-            || Ok(("did:key:email-nologin".to_string(), ())),
-            |(), record| {
-                let row = record("did:key:email-nologin")?;
-                // The record is written with the login, not before it: a stop between the two
-                // leaves nothing that holds a slot.
-                assert!(live_tenant_of_device("did:key:email-nologin")
-                    .unwrap()
-                    .is_none());
-                assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
-                assert!(row.is_some());
-                Err("the login did not write".to_string())
-            },
-            |_, _: ()| panic!("nothing is published for a failed sign-up"),
-        ));
-    assert!(failed.is_err());
-    assert!(live_tenant_of_device("did:key:email-nologin")
-        .unwrap()
-        .is_none());
-    assert_eq!(db_backend().count_serving_tenants().unwrap(), 0);
-
-    let published = std::sync::atomic::AtomicU32::new(0);
-    let logins = std::sync::atomic::AtomicU32::new(0);
-    assert_eq!(
-        sign_up(&env, false, "did:key:email-next", &published, &logins).unwrap(),
-        "did:key:email-next"
-    );
-}
-
 #[tokio::test]
 async fn a_claimed_guest_whose_bind_fails_leaves_no_record_and_can_try_again() {
     fresh();
@@ -3150,89 +2686,4 @@ async fn a_rejoin_that_finds_the_mark_taken_is_retryable_and_undone_at_expiry() 
         vec![first.tenant_id.clone()]
     );
     assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
-}
-
-/// An email sign-up makes its key and hash before the admission lock and writes under it; a
-/// sign-up the host is full for makes no key.
-#[tokio::test]
-async fn an_email_sign_up_prepares_outside_the_admission_lock() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-    let env = FakeEnv::new();
-    let did = "did:key:email-outside";
-    let signed = sign_up_email_tenant(
-        &env,
-        false,
-        || {
-            assert!(ADMISSION.try_lock().is_ok(), "prepared under the lock");
-            Ok((did.to_string(), ()))
-        },
-        |(), record| {
-            assert!(ADMISSION.try_lock().is_err(), "written without the lock");
-            write_login(did, record(did)?)?;
-            Ok((did.to_string(), ()))
-        },
-        |_, ()| {},
-    )
-    .await;
-    assert_eq!(signed.unwrap(), did);
-    // Full now: refused before any key is made.
-    let refused = sign_up_email_tenant(
-        &env,
-        false,
-        || -> Result<(String, ()), String> { panic!("a refused sign-up makes no key") },
-        |(), _| Err("unreachable".to_string()),
-        |_, ()| {},
-    )
-    .await;
-    assert_eq!(refused.unwrap_err(), HostRefusal::HostFull);
-}
-
-/// A sign-up that took the last slot between the first check and the lock removes its key.
-#[tokio::test]
-async fn an_email_sign_up_that_loses_the_slot_after_preparing_removes_its_key() {
-    fresh();
-    open(SignupPolicy::Anyone);
-    policy::set(HostPolicyPatch {
-        max_tenants: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
-    let env = FakeEnv::new();
-    let refused = sign_up_email_tenant(
-        &env,
-        false,
-        || {
-            // Another sign-up takes the slot while this one makes its key.
-            db_backend()
-                .insert_tenant(&TenantRow {
-                    id: "t-other".into(),
-                    did_scid: "did:key:other".into(),
-                    device_key_name: None,
-                    device_did: None,
-                    state: TenantState::Active.as_str().into(),
-                    joined_via: JoinRoute::Email.json(),
-                    created_at: T0,
-                    activated_at: Some(T0),
-                    detached_at: None,
-                    pending_expires_at: None,
-                    moving_to: None,
-                })
-                .unwrap();
-            Ok(("did:key:email-late".to_string(), ()))
-        },
-        |(), _| Err("unreachable".to_string()),
-        |_, ()| {},
-    )
-    .await;
-    assert_eq!(refused.unwrap_err(), HostRefusal::HostFull);
-    assert!(env
-        .calls()
-        .iter()
-        .any(|c| c.starts_with("undo did:key:email-late")));
 }

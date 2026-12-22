@@ -152,10 +152,6 @@ pub trait HostEnv: Send + Sync {
     /// The wallet key (`(key name, did:key)`) of the guest's managed agent `guest_did`, which
     /// a claimed guest keeps as its device key.
     fn guest_device(&self, guest_did: &str) -> Result<(String, String), String>;
-    /// Whether the key a new account gets is its own: the wallet names it by its DID. A wallet
-    /// that names keys by email hands out the key an email names, which an account on another
-    /// executor that shares the wallet can hold, and it destroys no key.
-    fn owns_new_keys(&self) -> bool;
     /// The tenant's data, kept or deleted: a deleted tenant loses the perspectives it solely
     /// owns and its name on the ones it shares.
     async fn leave_person(&self, tenant_id: &str, keep_data: bool) -> Result<LeaveResult, String>;

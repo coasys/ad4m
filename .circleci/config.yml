@@ -40,8 +40,8 @@ references:
 # and plugin-ad4m-tests start at once.
 # integration-tests-sfu-e2e halts on a PR only when every file the PR changes is on its skip
 # list (.circleci/sfu-e2e-skip-paths, read by .circleci/scripts/paths-changed.sh).
-# integration-tests-mcp and integration-tests-email-verification run on dev pushes only. On
-# dev, a red run of these three opens the GitHub issue "dev red: <job>"
+# integration-tests-mcp runs on dev pushes only. On
+# dev, a red run of these opens the GitHub issue "dev red: <job>"
 # (.circleci/scripts/dev-red.sh).
 # A test whose pass depends on wall-clock time runs in the nightly only, with its production
 # values: the Rust ones on .config/timing-tests.txt in rust-tests-timing, the sfu-e2e
@@ -1744,20 +1744,6 @@ jobs:
       - fail_fast
 
   # On dev pushes only (the workflow's branch filter).
-  integration-tests-email-verification:
-    machine: true
-    resource_class: coasys/marvin-light
-    steps:
-      - setup_integration_test_environment:
-          local: true
-      - run:
-          name: Run email-verification integration tests (local)
-          command: cd ./tests/js && ./email-verification-test-with-setup.sh --local
-          no_output_timeout: 30m
-      - dev_red_report:
-          workflow: build-and-test
-
-  # On dev pushes only (the workflow's branch filter).
   integration-tests-mcp:
     machine: true
     resource_class: coasys/marvin-light
@@ -2628,12 +2614,6 @@ workflows:
       - integration-tests-multi-user-simple:
           requires:
             - build
-      - integration-tests-email-verification:
-          requires:
-            - build
-          filters:
-            branches:
-              only: dev
       - integration-tests-mcp:
           requires:
             - build

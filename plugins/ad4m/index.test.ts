@@ -50,7 +50,6 @@ import {
   extractMcpResultData,
   buildWakeMessage,
   postWake,
-  loginViaEmailVerification,
   type PluginConfig,
   type WakerSubscription,
   type McpTool,
@@ -1566,82 +1565,6 @@ describe("mcpCallTool", () => {
 // ---------------------------------------------------------------------------
 // extractMcpResultData
 // ---------------------------------------------------------------------------
-
-describe("loginViaEmailVerification (auth-both fallback)", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("exchanges an email code for a JWT via verify_email_code", async () => {
-    let n = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      n++;
-      // 1: request_login_verification, 2: verify_email_code → token
-      const payload = n === 1 ? { success: true } : { token: "jwt-xyz" };
-      return fakeJsonResponse({
-        jsonrpc: "2.0",
-        id: 1,
-        result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
-      });
-    });
-    const token = await loginViaEmailVerification(
-      makeMockLogger(),
-      "http://localhost:3001/mcp",
-      "a@b.c",
-      "sess",
-      async () => "123456",
-    );
-    expect(token).toBe("jwt-xyz");
-    expect(n).toBe(2);
-  });
-
-  it("sends verification_type, not type, and skips the login request for a signup code", async () => {
-    const bodies: any[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init: any) => {
-      bodies.push(JSON.parse(init.body));
-      return fakeJsonResponse({
-        jsonrpc: "2.0",
-        id: 1,
-        result: { content: [{ type: "text", text: JSON.stringify({ token: "jwt-signup" }) }] },
-      });
-    });
-    const token = await loginViaEmailVerification(
-      makeMockLogger(),
-      "http://localhost:3001/mcp",
-      "a@b.c",
-      "sess",
-      async () => "123456",
-      "signup",
-    );
-    expect(token).toBe("jwt-signup");
-    // signup already emailed a signup-typed code — no login code is requested.
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0].params.name).toBe("verify_email_code");
-    expect(bodies[0].params.arguments).toMatchObject({
-      email: "a@b.c",
-      code: "123456",
-      verification_type: "signup",
-    });
-    expect(bodies[0].params.arguments.type).toBeUndefined();
-  });
-
-  it("returns null when no code is entered (does not call verify_email_code)", async () => {
-    let n = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      n++;
-      return fakeJsonResponse({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{}" }] } });
-    });
-    const token = await loginViaEmailVerification(
-      makeMockLogger(),
-      "http://localhost:3001/mcp",
-      "a@b.c",
-      "sess",
-      async () => "",
-    );
-    expect(token).toBeNull();
-    expect(n).toBe(1); // only request_login_verification, not verify_email_code
-  });
-});
 
 describe("extractMcpResultData", () => {
   it("extracts and parses JSON from content[0].text", () => {
@@ -3233,272 +3156,7 @@ describe("ad4mPlugin", () => {
     mcpService!.stop();
   });
 
-  it("obtains JWT via email/password login using AD4M_PASSWORD env var (no plaintext in config)", async () => {
-    const registeredServices: Array<{
-      id: string;
-      start: Function;
-      stop: Function;
-    }> = [];
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, opts) => {
-      const body = JSON.parse((opts as any).body as string);
-      if (body.method === "initialize") {
-        return new Response(
-          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { serverInfo: { name: "ad4m" } } }),
-          { status: 200, headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-env" } },
-        );
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response(null, { status: 200 });
-      }
-      if (body.method === "tools/call" && body.params?.name === "login_email") {
-        return fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: { content: [{ type: "text", text: JSON.stringify({ token: "jwt-from-env" }) }] },
-        });
-      }
-      if (body.method === "tools/list") {
-        return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
-      }
-      return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: {} });
-    });
-
-    const priorEnv = process.env.AD4M_PASSWORD;
-    process.env.AD4M_PASSWORD = "env-secret";
-
-    try {
-      const mockApi = {
-        pluginConfig: {
-          mode: "external",
-          mcpEndpoint: "http://localhost:3001/mcp",
-          email: "bot@agent.local",
-          // NOTE: no `password` field — proves the env var alone is enough
-        },
-        logger: makeMockLogger(),
-        registerTool: vi.fn(),
-        registerService: vi.fn((svc: any) => registeredServices.push(svc)),
-        registerCli: vi.fn(),
-      };
-
-      await ad4mPlugin(mockApi);
-      const mcpService = registeredServices.find((s) => s.id === "ad4m-mcp");
-      await mcpService!.start(makeServiceCtx());
-
-      const loginCall = (globalThis.fetch as any).mock.calls.find((c: any[]) => {
-        const b = JSON.parse(c[1]?.body || "{}");
-        return b.method === "tools/call" && b.params?.name === "login_email";
-      });
-      expect(loginCall).toBeDefined();
-      expect(JSON.parse(loginCall[1].body).params.arguments.password).toBe("env-secret");
-
-      mcpService!.stop();
-    } finally {
-      if (priorEnv === undefined) delete process.env.AD4M_PASSWORD;
-      else process.env.AD4M_PASSWORD = priorEnv;
-    }
-  });
-
-  it("obtains JWT via email/password login when multiUser config has credentials", async () => {
-    const registeredServices: Array<{
-      id: string;
-      start: Function;
-      stop: Function;
-    }> = [];
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, opts) => {
-      const body = JSON.parse((opts as any).body as string);
-      if (body.method === "initialize") {
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: { serverInfo: { name: "ad4m" } },
-          }),
-          {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json",
-              "Mcp-Session-Id": "sess-mu",
-            },
-          },
-        );
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response(null, { status: 200 });
-      }
-      if (
-        body.method === "tools/call" &&
-        body.params?.name === "login_email"
-      ) {
-        return fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            content: [
-              { type: "text", text: JSON.stringify({ token: "jwt-multiuser" }) },
-            ],
-          },
-        });
-      }
-      if (body.method === "tools/list") {
-        return fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: { tools: [] },
-        });
-      }
-      return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: {} });
-    });
-
-    const mockApi = {
-      pluginConfig: {
-        mode: "external",
-        mcpEndpoint: "http://localhost:3001/mcp",
-        // email + password → triggers multi-user login in obtainJwtFromExecutor
-        email: "bot@agent.local",
-        password: "secret-pass",
-        // no token — forces JWT auto-auth
-      },
-      logger: makeMockLogger(),
-      registerTool: vi.fn(),
-      registerService: vi.fn((svc: any) => registeredServices.push(svc)),
-      registerCli: vi.fn(),
-    };
-
-    await ad4mPlugin(mockApi);
-
-    const mcpService = registeredServices.find((s) => s.id === "ad4m-mcp");
-    expect(mcpService).toBeDefined();
-    await mcpService!.start(makeServiceCtx());
-
-    const infoMsgs = mockApi.logger.info.mock.calls.map((c: any[]) => c[0]);
-    expect(infoMsgs.some((m: string) => m.includes("Email/password login successful"))).toBe(true);
-    expect(infoMsgs.some((m: string) => m.includes("Auth token ready"))).toBe(true);
-
-    // Verify login_email was called with the correct credentials
-    const fetchCalls = (globalThis.fetch as any).mock.calls;
-    const loginCall = fetchCalls.find((c: any[]) => {
-      const b = JSON.parse(c[1]?.body || "{}");
-      return b.method === "tools/call" && b.params?.name === "login_email";
-    });
-    expect(loginCall).toBeDefined();
-    const loginBody = JSON.parse(loginCall[1].body);
-    expect(loginBody.params.arguments.email).toBe("bot@agent.local");
-    expect(loginBody.params.arguments.password).toBe("secret-pass");
-
-    // Verify request_capability was NOT called (email/password took priority)
-    const capCall = fetchCalls.find((c: any[]) => {
-      const b = JSON.parse(c[1]?.body || "{}");
-      return b.method === "tools/call" && b.params?.name === "request_capability";
-    });
-    expect(capCall).toBeUndefined();
-
-    mcpService!.stop();
-  });
-
-  /**
-   * Drive the plugin's runtime email/password auth against a fake executor.
-   * `login` answers each login_email call in turn (the last answer repeats);
-   * `signup` answers every signup call. Returns the tool calls made, in order.
-   */
-  async function runEmailAuth(
-    login: Array<Record<string, unknown>>,
-    signup: Record<string, unknown>,
-  ) {
-    const registeredServices: Array<{ id: string; start: Function; stop: Function }> = [];
-    const calls: string[] = [];
-    let loginAttempt = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, opts) => {
-      const body = JSON.parse((opts as any).body as string);
-      if (body.method === "initialize") {
-        return new Response(
-          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { serverInfo: { name: "ad4m" } } }),
-          { status: 200, headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-su" } },
-        );
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response(null, { status: 200 });
-      }
-      const reply = (data: Record<string, unknown>) =>
-        fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: { content: [{ type: "text", text: JSON.stringify(data) }] },
-        });
-      if (body.method === "tools/call" && body.params?.name === "login_email") {
-        calls.push("login_email");
-        return reply(login[Math.min(loginAttempt++, login.length - 1)]);
-      }
-      if (body.method === "tools/call" && body.params?.name === "signup") {
-        calls.push("signup");
-        return reply(signup);
-      }
-      if (body.method === "tools/list") {
-        return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
-      }
-      return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: {} });
-    });
-
-    const mockApi = {
-      pluginConfig: {
-        mode: "external",
-        mcpEndpoint: "http://localhost:3001/mcp",
-        email: "new-bot@agent.local",
-        password: "new-pass",
-      },
-      logger: makeMockLogger(),
-      registerTool: vi.fn(),
-      registerService: vi.fn((svc: any) => registeredServices.push(svc)),
-      registerCli: vi.fn(),
-    };
-    await ad4mPlugin(mockApi);
-    const mcpService = registeredServices.find((s) => s.id === "ad4m-mcp");
-    expect(mcpService).toBeDefined();
-    await mcpService!.start(makeServiceCtx());
-    mcpService!.stop();
-    return {
-      calls,
-      info: mockApi.logger.info.mock.calls.map((c: any[]) => String(c[0])),
-      warn: mockApi.logger.warn.mock.calls.map((c: any[]) => String(c[0])),
-    };
-  }
-
-  it("auto-signs up when login answers 'Invalid credentials' for an unknown user", async () => {
-    // The executor never says "user not found": login answers "Invalid
-    // credentials" whether the user is unknown or the password wrong (#989).
-    // e2e 2026-10-15: the plugin waited for "user not found" and never signed up.
-    const { calls, info } = await runEmailAuth(
-      [{ success: false, error: "Invalid credentials" }, { success: true, token: "jwt-after-signup" }],
-      { success: true, did: "did:key:z6Mk-new" },
-    );
-    expect(calls).toEqual(["login_email", "signup", "login_email"]);
-    expect(info.some((m) => m.includes("Signup successful"))).toBe(true);
-    expect(info.some((m) => m.includes("Login after signup successful"))).toBe(true);
-  });
-
-  it("reports the login error, not the signup one, when the user exists (wrong password)", async () => {
-    const { calls, info, warn } = await runEmailAuth(
-      [{ success: false, error: "Invalid credentials" }],
-      { success: false, error: "User already exists" },
-    );
-    // One signup probe, no second login, no loop.
-    expect(calls).toEqual(["login_email", "signup"]);
-    expect(info.some((m) => m.includes("Login after signup successful"))).toBe(false);
-    const failure = warn.find((m) => m.includes("Email login failed"));
-    expect(failure).toContain("Invalid credentials");
-    expect(failure).not.toContain("already exists");
-  });
-
-  it("does not sign up when login fails for a reason other than credentials", async () => {
-    const { calls } = await runEmailAuth(
-      [{ success: false, error: "Executor is locked" }],
-      { success: true, did: "did:key:z6Mk-new" },
-    );
-    expect(calls).toEqual(["login_email"]);
-  });
-
-  it("setup config snippet does NOT persist the password (security regression guard)", async () => {
+  it("setup config snippet does not log the token or the wake token (security regression guard)", async () => {
     const registeredClis: any[] = [];
     const registeredServices: any[] = [];
 
@@ -3528,14 +3186,14 @@ describe("ad4mPlugin", () => {
       if (body.method === "notifications/initialized") {
         return new Response(null, { status: 200 });
       }
-      if (body.method === "tools/call" && body.params?.name === "signup") {
+      if (body.method === "tools/call" && body.params?.name === "request_capability") {
         return fakeJsonResponse({
           jsonrpc: "2.0",
           id: body.id,
-          result: { content: [{ type: "text", text: JSON.stringify({ did: "did:key:z6Mkxyz" }) }] },
+          result: { content: [{ type: "text", text: JSON.stringify({ request_id: "req-1", code: "123456" }) }] },
         });
       }
-      if (body.method === "tools/call" && body.params?.name === "login_email") {
+      if (body.method === "tools/call" && body.params?.name === "generate_jwt") {
         return fakeJsonResponse({
           jsonrpc: "2.0",
           id: body.id,
@@ -3555,17 +3213,7 @@ describe("ad4mPlugin", () => {
     await runSetup(
       {
         hooks: { token: "wake-tok" },
-        plugins: {
-          entries: {
-            ad4m: {
-              config: {
-                multiUser: true,
-                email: "bot@test.local",
-                password: "super-secret-pass",
-              },
-            },
-          },
-        },
+        plugins: { entries: { ad4m: { config: {} } } },
       },
       setupLogger,
       "http://localhost:3001/mcp",
@@ -3587,25 +3235,13 @@ describe("ad4mPlugin", () => {
     // logging (redactForDisplay) and the log is asserted clean here.
     expect(allMsgs.some((m: string) => m.includes("jwt-secret"))).toBe(false);
     expect(allMsgs.some((m: string) => m.includes("wake-tok"))).toBe(false);
-    // The email is a setting, not a credential — it stays readable, otherwise
-    // the snippet is not useful to the operator.
-    expect(allMsgs.some((m: string) => m.includes("bot@test.local"))).toBe(true);
-
-    // The copyable config goes to a file. The file is the thing a user actually
-    // pastes from, so the password guard has to hold there too.
+    // The copyable config goes to a file: the thing a user actually pastes from.
     const snippetPath = path.join(snippetDir, "ad4m-setup-config.json");
     expect(fs.existsSync(snippetPath)).toBe(true);
     const written = fs.readFileSync(snippetPath, "utf-8");
     expect(written).toContain("jwt-secret");
-    expect(written).toContain("bot@test.local");
-    expect(written).not.toContain("super-secret-pass");
     // Owner-only: it holds a live JWT.
     expect(fs.statSync(snippetPath).mode & 0o777).toBe(0o600);
-
-    // And MUST NOT appear in any logged line either
-    for (const line of allMsgs) {
-      expect(line).not.toContain("super-secret-pass");
-    }
 
     if (prevConfigPath === undefined) {
       delete process.env.OPENCLAW_CONFIG_PATH;
@@ -5081,7 +4717,6 @@ describe("hasLiveCredential", () => {
   it("is true for any live credential, not just a JWT", () => {
     expect(hasLiveCredential({ token: "eyJhbGciOi" })).toBe(true);
     expect(hasLiveCredential({ wakeToken: "ec066fed2525d2654ac9cdbd33eb0ec5" })).toBe(true);
-    expect(hasLiveCredential({ password: "hunter2" })).toBe(true);
     expect(hasLiveCredential({ agentPassphrase: "aRealGeneratedPassphrase" })).toBe(true);
   });
 
@@ -5096,12 +4731,11 @@ describe("hasLiveCredential", () => {
   it("agrees with the manifest about which fields are secret", () => {
     // Two lists answer "what is secret here": hasLiveCredential, which decides
     // whether a snippet may be printed, and uiHints.sensitive, which decides
-    // whether a UI masks the field. They drifted once — `password` was in the
-    // first and missing from the second. This fails if they drift again.
+    // whether a UI masks the field. This fails if they drift.
     const manifest = JSON.parse(
       fs.readFileSync(path.join(__dirname, "openclaw.plugin.json"), "utf8"),
     );
-    for (const field of ["token", "wakeToken", "password", "agentPassphrase"]) {
+    for (const field of ["token", "wakeToken", "agentPassphrase"]) {
       expect(hasLiveCredential({ [field]: "a-real-value" })).toBe(true);
       expect(manifest.uiHints?.[field]?.sensitive, `uiHints.${field}.sensitive`).toBe(true);
     }
@@ -5143,14 +4777,12 @@ describe("redactForDisplay", () => {
     const shown = redactForDisplay({
       token: "eyJhbGciOiJIUzI1NiJ9.real",
       wakeToken: realWakeToken,
-      password: "hunter2",
       agentPassphrase: "aRealGeneratedPassphrase",
     });
     const serialized = JSON.stringify(shown);
     for (const secret of [
       "eyJhbGciOiJIUzI1NiJ9.real",
       realWakeToken,
-      "hunter2",
       "aRealGeneratedPassphrase",
     ]) {
       expect(serialized).not.toContain(secret);

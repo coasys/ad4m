@@ -3,4 +3,4 @@
 /**
  * How the tenant came in, kept as the JSON of the record's `joined_via`.
  */
-export type JoinRoute = { "kind": "anyone" } | { "kind": "invite", inviteId: string, } | { "kind": "rejoin", previousDeviceDid: string, inviteId: string | null, } | { "kind": "guestClaim" } | { "kind": "email" };
+export type JoinRoute = { "kind": "anyone" } | { "kind": "invite", inviteId: string, } | { "kind": "rejoin", previousDeviceDid: string, inviteId: string | null, } | { "kind": "guestClaim" };

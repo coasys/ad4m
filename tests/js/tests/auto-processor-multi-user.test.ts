@@ -41,6 +41,7 @@ import {
 } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { addE2eLlm, E2E_PASS_TIMEOUT_MS, waitUntil } from "../helpers/index";
+import { TenantFactory } from "../helpers/tenants";
 import { ChildProcess } from "node:child_process";
 import { ConversationSubgroup } from "./model/auto-processor-models";
 
@@ -83,6 +84,7 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
   let bob: Ad4mClient | null = null;
   let proxyUrl: string | null = null;
   let bootstrapUrl: string | null = null;
+  let tenants: TenantFactory | null = null;
 
   before(async () => {
     [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
@@ -96,6 +98,7 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
     bootstrapUrl = localServices.bootstrapUrl;
     localServicesProcess = localServices.process;
 
+    tenants = await TenantFactory.start("auto-processor-multi-user");
     executorProcess = await startExecutor(
       appDataPath,
       bootstrapSeedPath,
@@ -108,6 +111,13 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
       ADMIN_CREDENTIAL,
       proxyUrl!,
       bootstrapUrl!,
+      undefined,
+      false,
+      undefined,
+      false,
+      true,
+      true,
+      tenants.executorEnv(),
     );
 
     admin = new Ad4mClient(baseUrl(apiPort), ADMIN_CREDENTIAL);
@@ -120,17 +130,17 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
     const modelId = await addE2eLlm(admin, "interpretation-llm");
     await admin.ai.setDefaultModel("LLM", modelId);
 
-    // Two managed users, free-access so billing doesn't gate the LLM call.
-    for (const email of ["alice@apmutest.local", "bob@apmutest.local"]) {
-      const created = await admin.agent.createUser(email, "password");
-      await admin.runtime.setUserFreeAccess(created.did, true);
+    // Two tenants, free-access so billing doesn't gate the LLM call: one session, one client each.
+    const host = { admin, port: apiPort };
+    const [aliceTenant, bobTenant] = await Promise.all([
+      tenants.mint(host, "alice"),
+      tenants.mint(host, "bob"),
+    ]);
+    for (const tenant of [aliceTenant, bobTenant]) {
+      await admin.runtime.setUserFreeAccess(tenant.did, true);
     }
-
-    // Log in both — one JWT per user, one client per user.
-    const aliceToken = await admin.agent.loginUser("alice@apmutest.local", "password");
-    const bobToken = await admin.agent.loginUser("bob@apmutest.local", "password");
-    alice = new Ad4mClient(baseUrl(apiPort), aliceToken);
-    bob = new Ad4mClient(baseUrl(apiPort), bobToken);
+    alice = aliceTenant.client;
+    bob = bobTenant.client;
 
     // Trigger last_seen updates for both — the supervisor's freshness filter
     // is what decides whether to spawn a loop per user, and last_seen is set
@@ -151,6 +161,7 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
     } catch {}
     await gracefulShutdown(executorProcess, "executor");
     await gracefulShutdown(localServicesProcess, "local services");
+    await tenants?.stop();
     deregisterPorts([apiPort, hcAdminPort, hcAppPort]);
   });
 
