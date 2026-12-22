@@ -1177,7 +1177,7 @@ impl ViaStore {
                 .as_array()
                 .cloned()
                 .unwrap_or_default(),
-            vouch: None,
+            vouch: params["vouchToken"].as_str().map(str::to_string),
             pow: None,
         };
         let (status, body) = self

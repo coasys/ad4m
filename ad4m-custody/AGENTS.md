@@ -227,6 +227,17 @@ The executor's agent language has to serve identity: the default mainnet agent l
 publish with "the agent language does not serve identity-append". ad4m's identity suite, and
 `tests/live.rs`, run the executor with the centralized agent language for that reason.
 
+## The email check
+
+`create` checks an email address before it makes the identity, when the executor's universe sets
+`identityServices` (`runtime.info`; `Platform` in `src/platform.rs` calls its
+`/api/vouch/email/start` and `/verify`). The check follows the confirmed words, because the DID is
+known from them and the executor's device key, and the vouching token is bound to the DID. Screens
+`enter-email` and `enter-email-code` take the inputs `email`, `email-code`, `new-code` and
+`change-email`. The one-use token goes with event #0 as `identity.publish`'s `vouchToken`. A
+universe without `identityServices` (`local`) asks for no email. A kept incept that is published
+again (see below) goes without a token.
+
 ## Pending identities
 
 `create` keeps the identity's incept in `<custody dir>/pending-incepts.json` until its publish is

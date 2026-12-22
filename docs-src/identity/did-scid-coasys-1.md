@@ -682,7 +682,32 @@ Coasys identity store adds these checks:
   first event's proof against the key that signs at its seq, from its key index at the head
   (the master current there; for a `rotate`, the key the stored next-key commitment names).
   Someone without a master key of the log cannot make the store replay it.
-- **Proof of work for a log with no vouching note**, below.
+- **A vouching note for a new log**, below, or a proof of work when the host does not require
+  a note.
+
+### Vouching notes
+
+A vouching note says that a service checked an email address for one identity:
+`{ did, method: "email", time, voucher: "did:key:<multikey>", sig }`. `sig` is an Ed25519
+signature of `JCS({did, method, time, voucher})` in the signing domain `coasys:vouch`, by the
+key `voucher` names. A note verifies for a log when `did` is the log's `did:scid` and `voucher`
+is a key the host trusts.
+
+A client that holds a one-use token from the vouching service sends it as `vouch` with event #0
+(`AppendRequest`), and never together with `pow` (`400 vouch-and-pow`). The host redeems the
+token with the service (`POST /redeem {token, did}`, bound to the log's DID), checks the note,
+and stores it beside the log in the same commit; it spends the token only for an append that
+would otherwise be taken. A token the service refuses is `403 vouch`; a service that is down, or
+answers a note that does not verify, is `503 vouch-unavailable`. A host trusts the service's
+key from its configuration, or fetches it from the service (`GET /key`).
+
+A host may require a note for every new log: without a `vouch`, a new log is `403
+vouch-required`, a proof of work included. `POST /notes/{scid} {token}`, signed by a device key
+without the bot mark valid at the head or by the current master, attaches a note to a log the
+host holds (`201` and the note; `409 already-vouched` when the log has one, checked before the
+token is redeemed). A log page that holds the head carries `note` and `vouched` (true when the
+note verifies under a trusted key); a page below the head carries neither, since pages below
+the head are cached for good.
 
 ### Proof of work for a log with no vouching note
 

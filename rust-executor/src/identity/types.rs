@@ -193,13 +193,19 @@ pub struct CosignInceptParams {
     pub event: Value,
 }
 
-/// `identity.publish` params. No vouching token or proof of work: the store has no brake yet
-/// and admits a new log without one.
+/// `identity.publish` params. A vouching token comes only with event #0 of a new log: the store
+/// redeems it at the vouching service and admits the log on the note it answers. There is no
+/// proof of work.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishParams {
     /// Signed events that continue the log's head (or start a log), as JSON.
     pub events: Vec<Value>,
+    /// The one-use token the vouching service gave after it checked an email address, bound to
+    /// the log's DID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub vouch_token: Option<String>,
 }
 
 /// What an offer is for: `node` is an executor.

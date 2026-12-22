@@ -159,6 +159,9 @@ pub struct UniverseDescriptor {
     pub identity_store: Option<UniverseIdentityStore>,
     pub link_server: String,
     pub bootstrap_store_gateway: String,
+    /// The base URL (no path) of the universe's identity services, when it has them.
+    #[serde(default)]
+    pub identity_services: Option<String>,
     pub unyt_trusted_signers: Vec<String>,
     #[serde(default)]
     pub unyt_bootstrap_url: Option<String>,
