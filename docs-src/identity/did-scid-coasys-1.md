@@ -704,6 +704,9 @@ Coasys identity store adds these checks:
   its answer lost) must not rotate to *n*+1 alone after it: it sends two `rotate`s in one append,
   to *n*+1 and on to *n*+2. Else anyone who holds master *n* can freeze the identity with one event
   at the moment the owner rotates.
+  A second device with the same 12 words does not know about a refused `rotate` of the first. When
+  it rotates to that spent master, the identity is frozen until one more `rotate`. To prevent this,
+  the store would have to tell a client which masters are spent; it does not yet.
 - **Length cap.** The store holds at most 16 384 events per log (seqs 0 to 16 383), the most
   the executor's resolver reads (64 pages of 256 events, section 13), and refuses an append
   whose last event would lie past it (`400 log-full`). A log that reaches the cap can take no

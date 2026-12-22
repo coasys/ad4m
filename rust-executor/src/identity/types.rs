@@ -315,7 +315,8 @@ pub struct ClaimView {
     pub co_sig: String,
     #[ts(type = "number")]
     pub claimed_at: u64,
-    /// On the device-string path: opens the string's `commit`. The holder checks it.
+    /// On the device-string path: opens the scanned string's `commit`. Without it the holder
+    /// refuses the claim.
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal: Option<String>,
@@ -1362,7 +1363,6 @@ pub struct SignSessionStatementParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// The mirrors read and write the agent language's JSON unchanged.
     #[test]
@@ -1395,38 +1395,23 @@ mod tests {
         let back: ad4m_ldk::identity::SignedOffer = convert(&mirror).unwrap();
         assert_eq!(back, offer);
 
-        let state: OfferState = serde_json::from_value(json!({
-            "state": "claimed",
-            "claim": {"deviceKey": "z6Mk", "encKey": "z6LS", "canKeepMaster": false,
-                      "hint": null, "coSig": "z", "claimedAt": 3}
-        }))
-        .unwrap();
-        let ldk: ad4m_ldk::identity::OfferState = convert(&state).unwrap();
-        assert!(matches!(
-            ldk,
-            ad4m_ldk::identity::OfferState::Claimed { .. }
-        ));
-
-        // A claim on the device-string path keeps its `reveal` through `identity.offers`: the
-        // holder checks it against the scanned string's `commit`.
+        // Every field of a claim reaches the holder through this executor.
         let claimed = ad4m_ldk::identity::OfferState::Claimed {
             claim: ad4m_ldk::identity::ClaimView {
                 device_key: "z6Mk".into(),
                 enc_key: "z6LS".into(),
-                can_keep_master: false,
-                hint: None,
+                can_keep_master: true,
+                hint: Some("Pixel 8".into()),
                 co_sig: "z".into(),
                 claimed_at: 3,
-                reveal: Some("Reveal".into()),
+                reveal: Some("zReveal".into()),
             },
         };
         let mirror: OfferState = convert(&claimed).unwrap();
-        assert_eq!(
-            serde_json::to_value(&mirror).unwrap(),
-            serde_json::to_value(&claimed).unwrap()
-        );
+        let back: ad4m_ldk::identity::OfferState = convert(&mirror).unwrap();
+        assert_eq!(back, claimed);
         // An identity's browser offer is listed too: an unknown kind fails the whole list.
         let browser: OfferKind = convert(&ad4m_ldk::identity::OfferKind::Browser).unwrap();
-        assert_eq!(serde_json::to_value(browser).unwrap(), json!("browser"));
+        assert_eq!(serde_json::to_value(browser).unwrap(), "browser");
     }
 }

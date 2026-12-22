@@ -5,6 +5,7 @@
  */
 export type ClaimView = { deviceKey: string, encKey: string, canKeepMaster: boolean, hint: string | null, coSig: string, claimedAt: number, 
 /**
- * On the device-string path: opens the string's `commit`. The holder checks it.
+ * On the device-string path: opens the scanned string's `commit`. Without it the holder
+ * refuses the claim.
  */
 reveal?: string, };
