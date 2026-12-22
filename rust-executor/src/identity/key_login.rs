@@ -727,7 +727,7 @@ async fn role_for(
             .resolver
             .cached_session_key(&key.scid, agent_key)
             .await
-            .is_ok_and(|k| k.admits());
+            .is_ok_and(|k| k.is_agents());
         if !speaks {
             continue;
         }
@@ -775,7 +775,7 @@ async fn agent_speaks(service: &IdentityService, grant: &LiveGrant, scid: &str) 
     }
     match multikey_of(&agent_did) {
         Some(agent_key) => match service.resolver.cached_session_key(scid, agent_key).await {
-            Ok(key) => key.admits(),
+            Ok(key) => key.is_agents(),
             Err(SessionKeyError::NotListed) => false,
             Err(SessionKeyError::StoreUnavailable) => true,
         },
@@ -926,7 +926,7 @@ pub async fn login(
                 .resolver
                 .cached_session_key(&statement.scid, agent_key)
                 .await
-                .is_ok_and(|k| k.admits()),
+                .is_ok_and(|k| k.is_agents()),
             None => false,
         };
         if !speaks {
@@ -2622,6 +2622,16 @@ mod tests {
         };
         assert!(speaks(world.phone.key()).await);
         assert!(!speaks(browser.key()).await);
+        // Nor would an agent of this executor whose own key carried the mark.
+        for (key, agents) in [(world.phone.key(), true), (browser.key(), false)] {
+            let found = world
+                .service
+                .resolver
+                .cached_session_key(&world.did, &key)
+                .await
+                .unwrap();
+            assert_eq!((found.admits(), found.is_agents()), (true, agents));
+        }
         no_operator();
     }
 

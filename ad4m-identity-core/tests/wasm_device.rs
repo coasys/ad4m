@@ -108,8 +108,8 @@ fn the_claim_and_the_match_code_match_the_vector() {
         rust(&claim(js(&ticket), device_key, enc_key, true, None, &wrong, reveal).unwrap_err());
     assert_eq!(err["code"], "link");
 
-    // The device-string path: the code covers the device string's `r` and the claim's `reveal`.
-    let m = &l["matchDeviceString"];
+    // The device-string path: the code covers the string's `kind` (these exports are a browser's), its `r` and the claim's `reveal`.
+    let m = &l["matchBrowserString"];
     assert_eq!(
         match_code(
             m["scid"].as_str().unwrap(),
@@ -128,7 +128,7 @@ fn the_record_vector_opens_through_the_log_and_the_receipt() {
     let chain = KelChainJs::fold(js(&d["log"])).unwrap();
     let r = &d["record"];
     let secret = hex_bytes(d["seal"]["recipientSecret"].as_str().unwrap());
-    let enc = EncKeyJs::from_secret(&secret).unwrap();
+    let enc = EncKeyJs::from_secret(&secret.as_slice().into()).unwrap();
     assert_eq!(enc.multikey(), d["seal"]["to"].as_str().unwrap());
     let stores = vec![r["receipt"]["value"]["store"].as_str().unwrap().to_string()];
     let opened = rust(
@@ -166,7 +166,8 @@ fn the_record_vector_opens_through_the_log_and_the_receipt() {
         .unwrap_err(),
     );
     assert_eq!(err["code"], "record");
-    let other = EncKeyJs::from_secret(&[7; 32]).unwrap();
+    let other = EncKeyJs::from_secret(&[7u8; 32][..].into()).unwrap();
+    assert!(EncKeyJs::from_secret(&[7u8; 31][..].into()).is_err());
     assert!(open_record(
         js(&r["sealed"]),
         js(&r["receipt"]["value"]),

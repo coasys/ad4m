@@ -12,9 +12,10 @@ use ad4m_identity_core::browser_link::{sign_revoke, BrowserLink, Requests, BROWS
 use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::device::{self, EncKey};
 use ad4m_identity_core::holder::{self, MasterKey};
-use ad4m_identity_core::inbox::Accept;
+use ad4m_identity_core::inbox::{sign_payload, Accept, InboxBody};
 use ad4m_identity_core::link::{
-    claim_view, may_keep_master, verify_offer, ClaimView, CodeChain, OfferKind,
+    claim_view, may_keep_master, sign_offer, verify_offer, ClaimView, CodeChain, DeviceString,
+    OfferKind, ShownBy,
 };
 use ad4m_identity_core::{fold_json, Event, Op};
 use ed25519_dalek::SigningKey;
@@ -247,7 +248,7 @@ fn an_expired_string_or_link_is_refused() {
 }
 
 #[test]
-fn a_browser_that_asks_for_the_master_key_is_refused_unless_the_holder_lets_it() {
+fn a_browser_that_asks_for_the_master_key_is_refused() {
     let (master, events) = phone();
     let computer = Computer::new(5);
     let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
@@ -267,11 +268,9 @@ fn a_browser_that_asks_for_the_master_key_is_refused_unless_the_holder_lets_it()
         "cosig"
     );
 
-    let (mut link, requests) = open(&master, &events, &computer.string(NOW + 300), true).unwrap();
-    let (view, code) = computer.claim(&requests, &events, true);
-    assert!(link.check_claim(&view, NOW + 1).unwrap().can_keep_master);
-    link.approve(&master, &events, &view, &code, NOW + 1)
-        .unwrap();
+    // No opt-in exists yet: a page that asks for one opens no offer.
+    let opted_in = open(&master, &events, &computer.string(NOW + 300), true);
+    assert_eq!(opted_in.err().unwrap().reason, "MasterNotAllowed");
 }
 
 #[test]
@@ -304,6 +303,51 @@ fn a_store_cannot_swap_the_key_or_skip_the_code() {
     ] {
         assert_eq!(refused.unwrap().reason, "NotAHostOffer");
     }
+}
+
+/// The page that adds browsers takes an app's string for none, and a browser claims no offer that
+/// would give it a key without the mark.
+#[test]
+fn an_unmarked_key_has_no_way_through_this_link() {
+    let (master, events) = phone();
+    let computer = Computer::new(11);
+    let mut string = DeviceString::parse(&computer.string(NOW + 300)).unwrap();
+    assert_eq!(string.kind, ShownBy::Browser);
+    string.kind = ShownBy::Device;
+    let refused = open(&master, &events, &string.encode(), false)
+        .err()
+        .unwrap();
+    assert_eq!(refused.reason, "NotABrowser");
+
+    let (_, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
+    let chain = fold_json(&events).unwrap();
+    let address = device::pre_address(&computer.key.key(), &computer.r).unwrap();
+    let body: Value = serde_json::from_str(&requests.inbox_body).unwrap();
+    let sealed = body["sealed"].as_str().unwrap();
+    let mut payload = device::open_message(&computer.enc, &address, &computer.r, sealed).unwrap();
+    let me = computer.key.key();
+    assert!(device::check_message(&payload, &me, &chain, NOW).is_ok());
+    // The same ticket for an unmarked key, signed anew by the master.
+    let signer = SigningKey::from_bytes(&master.secret);
+    let InboxBody::OfferTicket(ticket) = &mut payload.body else {
+        panic!("a ticket");
+    };
+    ticket.signed_offer.offer.kind = OfferKind::Device;
+    ticket.signed_offer = sign_offer(
+        ticket.signed_offer.offer.clone(),
+        ticket.signed_offer.by.clone(),
+        &signer,
+    )
+    .unwrap();
+    let payload = sign_payload(
+        me.clone(),
+        payload.body.clone(),
+        NOW,
+        payload.by.clone(),
+        &signer,
+    );
+    let refused = device::check_message(&payload.unwrap(), &me, &chain, NOW).unwrap_err();
+    assert_eq!(refused.reason, "NotABrowserOffer");
 }
 
 /// An attacker reads the real QR code and shows the phone its own. It needs the real computer to

@@ -438,6 +438,7 @@ pub async fn prepare_device(
     let address = pre_address(&sign, &r).map_err(|e| WsRpcError::internal(e.to_string()))?;
     let codes = device::new_code_chain(&mut rand::rngs::OsRng);
     let device = DeviceString {
+        kind: link::ShownBy::Device,
         sign: sign.clone(),
         enc: enc.clone(),
         r: r.clone(),
@@ -810,6 +811,7 @@ impl IdentityService {
                 custody_enc,
                 None,
                 Some(link::Scanned {
+                    kind: link::ShownBy::Device,
                     r: &read.r,
                     reveal: &reveal,
                 }),
@@ -1570,6 +1572,7 @@ mod tests {
         let reveal = core.reveal.as_deref().unwrap();
         link::check_reveal(&device.commit, Some(reveal)).unwrap();
         let scanned = link::Scanned {
+            kind: device.kind,
             r: &device.r,
             reveal,
         };

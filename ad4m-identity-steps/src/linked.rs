@@ -1,35 +1,19 @@
-//! A device the holder links: what the person scanned or pasted for it, and the entry it gets in
-//! the private record. The desktop (`ad4m-custody`) and the phone (`ad4m-phone-custody`) take
-//! both decisions here, so a browser is listed as one whichever of them linked it.
+//! A device the holder links: the entry it gets in the private record. The desktop
+//! (`ad4m-custody`) and the phone (`ad4m-phone-custody`) decide it here, so a browser is listed as one whichever of them linked it.
 
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster, Place};
 
-/// What the new device is, as far as the holder can tell. ad4m's claim carries a name hint and
-/// whether the device may keep the master key, never what the device is, so this is a guess made
-/// from how the link began.
+/// What the new device is, as far as the holder can tell: the kind its device string names
+/// (`ad4m_identity_core::link::ShownBy`), or the kind of the offer it claimed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewDevice {
     /// Linked from an offer of kind bot: it runs no executor and keeps no master key.
     Bot,
-    /// Linked from a browser's link: it is listed as a browser, which runs no executor and never
+    /// Its device string says it is a browser: it is listed as a browser, which runs no executor and never
     /// keeps the master key.
     Browser,
     /// Any other device: a computer when it may keep the master key, else a server.
     Other,
-}
-
-/// The device string in what the person scanned or pasted, and whether it came from a browser's
-/// link (`https://<auth domain>/link#<device string>`) rather than as the bare string a computer
-/// or a phone shows. A fragment on anything that is not a web address is no browser's link.
-pub fn browser_link(code: &str) -> (&str, bool) {
-    match code.trim().split_once('#') {
-        Some((origin, string))
-            if origin.starts_with("https://") || origin.starts_with("http://") =>
-        {
-            (string, true)
-        }
-        _ => (code, false),
-    }
 }
 
 /// The entry the record gets for a device just linked. `name` is the one the person gave, else
@@ -70,24 +54,6 @@ pub fn linked_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_browsers_link_is_read_and_flagged() {
-        assert_eq!(
-            browser_link("  coasys:device:1:abc\n"),
-            ("  coasys:device:1:abc\n", false)
-        );
-        assert_eq!(
-            browser_link("https://id.coasys.example/link#coasys:device:1:abc"),
-            ("coasys:device:1:abc", true)
-        );
-        assert_eq!(
-            browser_link("  http://localhost:5173/link#coasys:device:1:abc\n"),
-            ("coasys:device:1:abc", true)
-        );
-        // A fragment on something that is not a web address is no browser's link.
-        assert!(!browser_link("ftp://x/#coasys:device:1:abc").1);
-    }
 
     #[test]
     fn a_browser_is_listed_as_one_and_never_keeps_the_master_key() {

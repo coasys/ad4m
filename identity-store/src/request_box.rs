@@ -1,6 +1,7 @@
 //! The request box: short requests between a person's own devices. Any device key of the
-//! identity without the bot mark, valid at the head, posts (`403 signer` for a master key);
-//! the same keys and the current master key read; the poster or the current master key
+//! identity without the bot or the browser mark, valid at the head, posts (`403 signer` for a
+//! master key too): a web page asks for no master key and no revoke. Those keys, a browser's key and
+//! the current master key read; the poster or the current master key
 //! deletes. A request lives at most 7 days, an identity holds at most 16 and one posting key
 //! at most 4 of them (so one device cannot keep the others out), and a new `send-master` from
 //! a key replaces its older one. A post's bytes must be `JCS({body, expires})`, the bytes its
@@ -58,15 +59,15 @@ impl Store {
         // The key is a device key valid at the head and at the position the request is signed
         // for, so a key revoked since cannot post on an old position and one added since cannot
         // post on a position before it existed.
-        let device = state.keys.get(by).is_some_and(|r| {
-            !r.bot
+        let device = state.keys.contains_key(by) && {
+            state.speaks_for_person(by)
                 && state.key_valid_at(by, chain.head().seq)
                 && state.key_valid_at(by, signed.req.kel_seq)
-        });
+        };
         if !device {
             return Err(ApiError::forbidden(
                 "signer",
-                "only a device key without the bot mark posts a request",
+                "only a device key without the bot or the browser mark posts a request",
             ));
         }
         check_post(post, state, chain.head().seq, now)

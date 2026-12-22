@@ -5,7 +5,7 @@ use ad4m_hash_chain::{Hash, Multikey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-use crate::event::Kind;
+use crate::event::{KeyLife, Kind};
 use crate::KeyId;
 
 /// The replayed state of one log.
@@ -53,6 +53,15 @@ pub struct KeyRecord {
 }
 
 impl KeyRecord {
+    /// The mark the log gives the key (a master has none).
+    pub fn life(&self) -> KeyLife {
+        match (self.bot, self.browser) {
+            (true, _) => KeyLife::Bot,
+            (_, true) => KeyLife::Browser,
+            _ => KeyLife::Standing,
+        }
+    }
+
     fn valid_at(&self, seq: u64) -> bool {
         self.added <= seq
             && self.revoked.is_none_or(|r| seq < r)

@@ -81,7 +81,7 @@ The identity store keeps three things for a person's devices. None of them chang
 
 A browser can have a device key of its own, without the master key. The coasys.id page on the computer makes the key in the browser, where it cannot be exported, and shows a QR code. The person scans it with coasys.id open on the phone and types the code the computer shows. One wrong code ends the attempt, and so do three minutes. The person can revoke the key like any other.
 
-Scan only a code on a screen in front of you, and never type a code that someone sends you. The key counts as one of the person's devices, but it signs web logins only: it cannot log in as the operator of an executor, and nothing else it signs counts as the person's.
+Scan only a code on a screen in front of you, and never type a code that someone sends you. The code says that a browser shows it. If the app asks to add a computer or a phone and you scanned a web page, stop: that device could act as you. The key counts as one of the person's devices, but it signs web logins only: it cannot log in as the operator of an executor, and nothing else it signs counts as the person's.
 
 ### Giving a second device the master key
 

@@ -32,7 +32,7 @@ use crate::inbox::{
     self, Accept, InboxAddress, InboxError, InboxPayload, OfferTicket, PreInboxAuth,
 };
 use crate::keys::{x25519_multikey_of, X25519Secret};
-use crate::link::{self, Claim, DeviceString, LinkError, CLAIM_DOMAIN};
+use crate::link::{self, Claim, DeviceString, LinkError, OfferKind, ShownBy, CLAIM_DOMAIN};
 use crate::record::{self, PrivateRecord, RecordError, RecordReceipt, SealedRecord, Seen};
 use crate::requests::{SignedStoreRequest, StoreRequest};
 use crate::KelChain;
@@ -143,7 +143,7 @@ pub fn new_code_chain<R: CryptoRng + RngCore>(rng: &mut R) -> link::CodeChain {
     link::CodeChain::new(seed)
 }
 
-/// The device string the holder scans: `coasys:device:1:…`. `commit` is [`link::CodeChain::commit`]
+/// The device string the holder scans: `coasys:device:1:…`. It says `kind: "browser"`. `commit` is [`link::CodeChain::commit`]
 /// of the chain the device keeps for this string. `hint` is cut to 64 characters.
 #[allow(clippy::too_many_arguments)]
 pub fn device_string(
@@ -156,6 +156,7 @@ pub fn device_string(
     store: &str,
 ) -> Result<String, Failure> {
     let string = DeviceString {
+        kind: ShownBy::Browser,
         sign: sign.to_string(),
         enc: enc.to_string(),
         r: r.to_string(),
@@ -250,14 +251,25 @@ pub fn open_message(
 
 /// What `payload` asks of the device `me` (its signing multikey), checked against the log `chain`
 /// of the identity the payload names, at `now`: the sender is a master key of the log and its
-/// signature verifies, and a ticket's signed offer holds and is bound to `me`.
+/// signature verifies, and a ticket's signed offer holds, is bound to `me` and adds a browser's key
+/// (`NotABrowserOffer`): a page takes no key that acts as the person.
 pub fn check_message(
     payload: &InboxPayload,
     me: &str,
     chain: &KelChain,
     now: u64,
 ) -> Result<Accept, Failure> {
-    Ok(inbox::check_payload(payload, me, chain, now)?)
+    let accept = inbox::check_payload(payload, me, chain, now)?;
+    if let Accept::ClaimOffer(ticket) = &accept {
+        if ticket.signed_offer.offer.kind != OfferKind::Browser {
+            return Err(Failure {
+                code: "link",
+                reason: "NotABrowserOffer".into(),
+                detail: "the offer adds a key that is not marked as a browser's".into(),
+            });
+        }
+    }
+    Ok(accept)
 }
 
 /// The identity a payload's ticket is for: the log to fetch and fold before [`check_message`].
@@ -328,7 +340,11 @@ pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str, reveal:
         scid,
         offer_id,
         device_key,
-        Some(link::Scanned { r, reveal }),
+        Some(link::Scanned {
+            kind: ShownBy::Browser,
+            r,
+            reveal,
+        }),
     )
 }
 

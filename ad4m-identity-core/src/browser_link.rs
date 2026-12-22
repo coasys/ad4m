@@ -36,8 +36,10 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::build::{add_claimed, revoke};
 use crate::holder::{at_head, failure, malformed, sign_store_request, Failure, MasterKey};
 use crate::inbox::{pre_address, seal, sign_payload, InboxAddress, InboxBody, OfferTicket};
-use crate::link::{self, ClaimView, DeviceString, LinkError, Offer, OfferKind, SignedOffer};
-use crate::{Event, KeyId};
+use crate::link::{
+    self, ClaimView, DeviceString, LinkError, Offer, OfferKind, ShownBy, SignedOffer,
+};
+use crate::{Event, KeyId, KeyLife};
 
 /// How long the phone takes an answer after the scan. An offer may live [`link::OFFER_TTL_S`];
 /// this link needs one claim and one typed code, both within reach of one person.
@@ -86,7 +88,8 @@ impl BrowserLink {
     /// The person scanned `text` (a device string or a device link): an offer bound to that
     /// browser's key, signed by the log's current master key, and its ticket sealed to the
     /// browser. `store_url` is the store's address, `store` its `did:key`. A claim that asks to
-    /// keep the master key is refused unless `allow_keep_master`.
+    /// keep the master key is refused. `allow_keep_master` is the person's opt-in: refused
+    /// (`MasterNotAllowed`) while [`link::life_may_keep_master`] refuses browsers.
     #[allow(clippy::too_many_arguments)]
     pub fn open<R: CryptoRng + RngCore>(
         master: &MasterKey,
@@ -98,7 +101,19 @@ impl BrowserLink {
         now: u64,
         rng: &mut R,
     ) -> Result<(BrowserLink, Requests), Failure> {
+        if allow_keep_master && !link::life_may_keep_master(KeyLife::Browser) {
+            return Err(refused(
+                "MasterNotAllowed",
+                "a browser may not keep the master key",
+            ));
+        }
         let device = DeviceString::parse_link(text)?;
+        if device.kind != ShownBy::Browser {
+            return Err(refused(
+                "NotABrowser",
+                "that code is an app's: add it with the app that holds the master key",
+            ));
+        }
         if now >= device.exp {
             return Err(refused("Expired", "the code on the other screen expired"));
         }
@@ -207,14 +222,14 @@ impl BrowserLink {
     /// co-signature covers the claim, its `reveal` opens the string's `commit`, and it asks for the master key only where this link lets it.
     pub fn check_claim(&self, view: &ClaimView, now: u64) -> Result<Claimant, Failure> {
         self.live(now)?;
-        link::verify_claim_view(&self.offer, view)?;
-        link::check_reveal(&self.commit, view.reveal.as_deref())?;
         if view.can_keep_master && !self.allow_keep_master {
             return Err(refused(
                 "AsksForMaster",
                 "the other browser asks to keep the master key",
             ));
         }
+        link::verify_claim_view(&self.offer, view)?;
+        link::check_reveal(&self.commit, view.reveal.as_deref())?;
         Ok(Claimant {
             device_key: view.device_key.clone(),
             enc_key: view.enc_key.clone(),
@@ -243,6 +258,7 @@ impl BrowserLink {
             &self.offer.offer_id,
             &view.device_key,
             Some(link::Scanned {
+                kind: ShownBy::Browser,
                 r: &self.r,
                 reveal: view.reveal.as_deref().unwrap_or_default(),
             }),

@@ -56,9 +56,9 @@ pub const DEVICE_R_LEN: usize = 16;
 /// Characters of a claim's or device string's hint.
 pub const HINT_MAX_CHARS: usize = 64;
 /// Bytes of the JSON an offer string or a device string holds, at most. The largest legitimate
-/// one is a device string: two multikeys (48 characters each), `r` (22), `commit` (44), `exp` (16 digits), a
+/// one is a device string: its `kind`, two multikeys (48 characters each), `r` (22), `commit` (44), `exp` (16 digits), a
 /// 64-character hint (at most 384 bytes as JSON, every character escaped as `\u00XX`) and the
-/// field names come to under 660 bytes, which leaves over 1350 bytes for the store's URL.
+/// field names come to under 680 bytes, which leaves over 1350 bytes for the store's URL.
 pub const ENVELOPE_JSON_MAX: usize = 2048;
 
 // Base58 decoding costs time quadratic in the text length, so every decoder refuses text longer
@@ -232,6 +232,8 @@ pub enum LinkError {
     CoSig,
     #[error("the claim does not open the commitment of the scanned device string")]
     Reveal,
+    #[error("the claim asks to keep the master key, which a browser may not")]
+    KeepMaster,
     #[error("the add does not spend the claim: {0}")]
     Claim(&'static str),
     #[error("{0}")]
@@ -253,6 +255,7 @@ impl LinkError {
             LinkError::Bound => "bound",
             LinkError::CoSig => "cosig",
             LinkError::Reveal => "reveal",
+            LinkError::KeepMaster => "keep-master",
             LinkError::Claim(_) => "claim",
             LinkError::Domain(_) => "domain",
         }
@@ -452,7 +455,8 @@ pub fn verify_claim(scid: &str, c: &Claim) -> Result<(), LinkError> {
 
 /// The holder's check of a [`ClaimView`] the store answered for `offer`: the keys are well
 /// formed, the hint is short, and the co-signature by `device_key` covers `scid`, `offer_id`,
-/// `device_key`, `enc_key` and `can_keep_master`. The match code covers `device_key` only, so
+/// `device_key`, `enc_key` and `can_keep_master`, and a browser's claim does not ask for the
+/// master key ([`check_keep_master`]). The match code covers `device_key` only, so
 /// without this check a store could answer a view with another `enc_key` (where the device's
 /// messages, and later the master key, are sealed to) or another `can_keep_master`, and the
 /// master would sign it into the log. The co-signature cannot stop a store that swaps the whole
@@ -491,12 +495,35 @@ pub fn verify_claim_view(offer: &Offer, view: &ClaimView) -> Result<(), LinkErro
     if !verify_signed(CLAIM_DOMAIN, &body, &view.device_key, &sig) {
         return Err(LinkError::CoSig);
     }
+    check_keep_master(offer.kind, view.can_keep_master)
+}
+
+/// The kinds of key that may ever hold the master key: a standing key only. Every rule on who
+/// keeps it, or is sent it, asks here ([`may_keep_master`], [`check_keep_master`],
+/// `record::own_fact`, the store's joined inbox). To let a person opt in for a browser one day,
+/// change this rule: the formats already carry what it needs (the key's mark in the log, and
+/// `canKeepMaster` under the claim's co-signature).
+pub fn life_may_keep_master(life: KeyLife) -> bool {
+    match life {
+        KeyLife::Standing => true,
+        KeyLife::Bot | KeyLife::Browser => false,
+    }
+}
+
+/// Refuses a claim that says `canKeepMaster` on a browser's offer while
+/// [`life_may_keep_master`] refuses browsers. The holder checks it before it signs and the store
+/// before it takes the `add`, so the log holds no such claim for a later rule to honour. A bot's
+/// claim may say it (the claiming executor does not know the offer's kind); its key gets nothing.
+pub fn check_keep_master(kind: OfferKind, can_keep_master: bool) -> Result<(), LinkError> {
+    if can_keep_master && kind == OfferKind::Browser && !life_may_keep_master(KeyLife::Browser) {
+        return Err(LinkError::KeepMaster);
+    }
     Ok(())
 }
 
 /// Whether the log `events` (the identity's log from #0) lets device key `key_id` keep the
-/// master key: a standing key of the `incept` (a device that made the identity), or a key that
-/// is no bot's whose `add` carries the device's co-signature over a claim that said
+/// master key: a standing key of the `incept` (a device that made the identity), or a key of a
+/// kind that may ([`life_may_keep_master`]) whose `add` carries the device's co-signature over a claim that said
 /// `canKeepMaster: true` (the co-signature covers the flag, so the log proves it). A key the log
 /// does not list is not let. Whether the key is still valid is the caller's check.
 ///
@@ -505,10 +532,10 @@ pub fn may_keep_master(events: &[Event], key_id: &str) -> bool {
     events.iter().any(|event| match &event.op {
         Op::Incept { add, .. } => add
             .iter()
-            .any(|k| k.id == key_id && k.life == KeyLife::Standing),
+            .any(|k| k.id == key_id && life_may_keep_master(k.life)),
         Op::Add { add, offer, co_sig } => add.iter().any(|k| {
             k.id == key_id
-                && k.life != KeyLife::Bot
+                && life_may_keep_master(k.life)
                 && claimed_can_keep_master(&event.scid, offer, &k.sign, &k.enc, co_sig)
         }),
         _ => false,
@@ -622,6 +649,9 @@ pub fn check_reveal(commit: &str, reveal: Option<&str>) -> Result<(), LinkError>
 /// What the match code covers beside the claim on the device-string path.
 #[derive(Clone, Copy)]
 pub struct Scanned<'a> {
+    /// The device string's `kind`: the holder takes it from the string it scanned, the device
+    /// from what it is.
+    pub kind: ShownBy,
     /// The device string's `r`, which the store never sees.
     pub r: &'a str,
     /// The claim's `reveal`, checked against the string's `commit` ([`check_reveal`]).
@@ -629,7 +659,8 @@ pub struct Scanned<'a> {
 }
 
 /// The bytes the match code hashes: `JCS({scid, offerId, deviceKey, domain: "coasys:match"})`,
-/// with `r` and `reveal` added on the device-string path. On that path the sender of a ticket
+/// with `kind`, `r` and `reveal` added on the device-string path. `kind` keeps the two sides from
+/// agreeing on a code when the string's kind was changed on its way. On that path the sender of a ticket
 /// picks `scid` and `offerId` after it has seen the device key: `r`, from the QR code, keeps the
 /// store from computing the code, and `reveal`, unknown until the device claims, keeps one who
 /// read the QR code from searching for an offer with a chosen code ([`CodeChain`]). The
@@ -647,6 +678,7 @@ pub fn match_input(
         "domain": MATCH_LABEL,
     });
     if let Some(scanned) = scanned {
+        value["kind"] = json!(scanned.kind);
         value["r"] = json!(scanned.r);
         value["reveal"] = json!(scanned.reveal);
     }
@@ -728,6 +760,7 @@ pub fn check_add(
     if key.sign != claim.device_key || key.enc != claim.enc_key || co_sig != &claim.co_sig {
         return Err(LinkError::Claim("the key is not the claimed key"));
     }
+    check_keep_master(offer.offer.kind, claim.can_keep_master)?;
     match (offer.offer.kind, key.life) {
         (OfferKind::Bot, KeyLife::Bot)
         | (OfferKind::Browser, KeyLife::Browser)
@@ -833,11 +866,43 @@ impl OfferString {
     }
 }
 
-/// What a device string carries: the device's public keys, a fresh `r` and `commit`, its expiry, a hint and
+/// What shows a device string. It says so itself, inside the string, and the match code covers it.
+///
+/// It is the showing side's own word. It stops a mix-up and a change on the way: a string whose
+/// kind another party changed gives another code on each screen. It cannot stop a hostile page
+/// that says `device`. Against that stands the person alone, so a holder names a `device` for what
+/// it is (an app that acts as the person) and asks before it adds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShownBy {
+    /// The app on a computer or a phone, or an executor: it gets a standing key.
+    Device,
+    /// A web page: it gets a key with the browser mark.
+    Browser,
+}
+
+impl ShownBy {
+    /// The kind of offer the holder opens for the string.
+    pub fn offer_kind(self) -> OfferKind {
+        match self {
+            ShownBy::Device => OfferKind::Device,
+            ShownBy::Browser => OfferKind::Browser,
+        }
+    }
+
+    /// Whether an offer of `kind` is for what shows the string: a browser's offer for a browser's
+    /// string, and no other.
+    pub fn takes(self, kind: OfferKind) -> bool {
+        (self == ShownBy::Browser) == (kind == OfferKind::Browser)
+    }
+}
+
+/// What a device string carries: what shows it, the device's public keys, a fresh `r` and `commit`, its expiry, a hint and
 /// the store. No secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceString {
+    pub kind: ShownBy,
     pub sign: Multikey,
     pub enc: Multikey,
     /// 16 bytes, base58btc.
@@ -852,7 +917,7 @@ pub struct DeviceString {
 }
 
 impl DeviceString {
-    /// `coasys:device:1:<base58btc(JCS({sign, enc, r, commit, exp, hint, store}))>`.
+    /// `coasys:device:1:<base58btc(JCS({kind, sign, enc, r, commit, exp, hint, store}))>`.
     pub fn encode(&self) -> String {
         encode_string(
             DEVICE_STRING_PREFIX,
@@ -866,8 +931,9 @@ impl DeviceString {
         format!("{DEVICE_LINK_PAGE}#{}", self.encode())
     }
 
-    /// Parses a device string, or a device link that holds the string in its fragment. A link
-    /// with a query, or with the string anywhere but the fragment, is refused.
+    /// Parses a device string, or a device link (`https://<page>#<device string>`) that holds the
+    /// string in its fragment. A link with a query, or with the string anywhere but the fragment,
+    /// is refused. So is a link around a string that says `device`: only a browser shows a link.
     pub fn parse_link(text: &str) -> Result<DeviceString, LinkError> {
         let text = text.trim();
         if text.starts_with(DEVICE_STRING_PREFIX) {
@@ -876,10 +942,19 @@ impl DeviceString {
         let (page, fragment) = text
             .split_once('#')
             .ok_or_else(|| malformed("a device link holds the device string in its fragment"))?;
+        if !(page.starts_with("https://") || page.starts_with("http://")) {
+            return Err(malformed("a device link is a web address"));
+        }
         if page.contains('?') || page.contains(DEVICE_STRING_PREFIX) {
             return Err(malformed("the device string sits only in the fragment"));
         }
-        DeviceString::parse(fragment)
+        let device = DeviceString::parse(fragment)?;
+        if device.kind != ShownBy::Browser {
+            return Err(malformed(
+                "only a browser shows its device string as a link",
+            ));
+        }
+        Ok(device)
     }
 
     /// Parses a device string. Refuses any other prefix, any extra field and malformed keys.

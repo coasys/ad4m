@@ -1613,9 +1613,18 @@ mod tests {
     /// that agent's alone.
     #[tokio::test]
     async fn a_managed_agent_claims_a_bot_offer_and_binds_without_speaking_as_the_person() {
+        joins_and_speaks_for_no_one(63, ad4m_identity_core::KeyLife::Bot).await;
+    }
+
+    /// An agent whose own key a holder added as a browser's signs no store request either.
+    #[tokio::test]
+    async fn an_agent_with_a_browsers_key_speaks_for_no_one() {
+        joins_and_speaks_for_no_one(65, ad4m_identity_core::KeyLife::Browser).await;
+    }
+
+    async fn joins_and_speaks_for_no_one(seed: u8, life: ad4m_identity_core::KeyLife) {
         let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::KeyLife;
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
         let user = crate::test_utils::create_test_user(&format!(
@@ -1625,14 +1634,14 @@ mod tests {
         let agent = AgentContext::managed(user);
         let (agent_did, key) = device_key(&agent).unwrap();
 
-        let mut log = TestLog::new(63);
+        let mut log = TestLog::new(seed);
         let scid = log.scid();
         let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
         let service = service_on(backend.clone());
         let offer = ad4m_identity_core::link::OfferString {
             store: "https://store.example".into(),
             scid: scid.clone(),
-            offer_id: bs58::encode([63u8; 16]).into_string(),
+            offer_id: bs58::encode([seed; 16]).into_string(),
             s: bs58::encode([1u8; 32]).into_string(),
         };
         let claimed = service
@@ -1654,7 +1663,7 @@ mod tests {
             id: chain.state().next_device_id(),
             enc: enc_key_of(&key).unwrap(),
             sign: key,
-            life: KeyLife::Bot,
+            life,
         };
         let mut add = add_unsigned(&chain, device, &offer.offer_id, "co-sig").unwrap();
         cosign(&mut add, "m0", &log.master).unwrap();

@@ -726,3 +726,90 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
         kept,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad4m_identity_core::build::{add_claimed, cosign, incept_human};
+    use ad4m_identity_core::link::{claim_view, make_claim, Offer, OfferKind};
+    use ad4m_identity_core::record::{DeviceKind, HolderFact, VaultId};
+    use ad4m_identity_core::{DeviceKey, KeyLife};
+    use ed25519_dalek::SigningKey;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// The log of an identity with `d1`, and `d2` added from an offer of `kind` by a claim that
+    /// said `canKeepMaster`, as a store without the claim check would take it.
+    fn log_with(kind: OfferKind) -> (Vec<Event>, KelChain) {
+        let enc = |seed| ad4m_identity_core::encode_x25519_multikey(&[seed; 32]);
+        let d1 = DeviceKey {
+            id: "d1".into(),
+            sign: Signer::key(&key(1)),
+            enc: enc(1),
+            life: KeyLife::Standing,
+        };
+        let next = ad4m_identity_core::commitment(&Signer::key(&key(8)), "salt");
+        let mut incept = incept_human(&key(9), next, vec![d1]).unwrap();
+        cosign(&mut incept, "d1", &key(1)).unwrap();
+        let chain = fold(std::slice::from_ref(&incept)).unwrap();
+        let offer = Offer {
+            scid: chain.id().clone(),
+            offer_id: bs58::encode([3u8; 16]).into_string(),
+            kind,
+            commit: ad4m_identity_core::link::offer_commit(&[4; 32]),
+            expires: 0,
+            device_key: None,
+        };
+        let claim = make_claim(
+            &offer.scid,
+            &offer.offer_id,
+            [4; 32],
+            &key(2),
+            enc(2),
+            true,
+            None,
+        )
+        .unwrap();
+        let add = add_claimed(&chain, &key(9), &offer, &claim_view(&claim, 0)).unwrap();
+        let events = vec![incept, add];
+        let chain = fold(&events).unwrap();
+        (events, chain)
+    }
+
+    /// The record says `d2` keeps master #0, and `d2` signed that itself with the master's proof:
+    /// everything a holder shows. A rotation hands the new master to a standing key and never to
+    /// a browser's.
+    #[test]
+    fn a_rotation_sends_nothing_to_a_browser_key() {
+        for (kind, sent) in [(OfferKind::Device, true), (OfferKind::Browser, false)] {
+            let (events, chain) = log_with(kind);
+            let mut fact = HolderFact::unsigned(chain.id(), "d2", Some((0, VaultId([5; 16]))), 1);
+            let bytes = fact.signing_bytes().unwrap();
+            fact.sig = ad4m_hash_chain::encode_proof_value(&Signer::sign(&key(2), &bytes));
+            fact.prove(&key(9)).unwrap();
+            let entry = DeviceEntry {
+                name: "d2".into(),
+                kind: DeviceKind::DesktopApp,
+                place: None,
+                address: None,
+                runs_executor: true,
+                holds_master: HoldsMaster::Yes,
+                master_index: Some(0),
+                vault: Some(VaultId([5; 16])),
+                operator: None,
+                holder_fact: Some(fact),
+            };
+            let record = PrivateRecord {
+                devices: [("d2".to_string(), entry)].into(),
+                ..Default::default()
+            };
+            let holders = kept_holders(&record, &events, &chain, Some("d1"), &[]);
+            assert_eq!(!holders.is_empty(), sent, "{kind:?}");
+            // The push itself refuses the key too, whoever asks for it.
+            let pushed = master::check_keeper(&events, &chain, "d2");
+            assert_eq!(pushed.is_ok(), sent, "{kind:?}");
+        }
+    }
+}

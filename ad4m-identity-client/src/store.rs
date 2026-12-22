@@ -95,7 +95,7 @@ use ad4m_identity_core::inbox::{
     InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
-    decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned,
+    decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned, ShownBy,
     CONFIRM_GRACE_S, OFFER_TTL_S,
 };
 use ad4m_identity_core::record::{
@@ -972,7 +972,7 @@ impl ViaStore {
 
     /// This device key's position in its identity's log: `scid`, `key_id` and the verified
     /// head a signed request names. `409 no-identity` when the key speaks for no log's
-    /// identity, or is no longer valid without the bot mark at its head — as the executor's
+    /// identity, or is no longer valid without the bot or the browser mark at its head — as the executor's
     /// `bound_position`.
     async fn position(&self) -> Result<Position, RpcError> {
         if !self.trusted() {
@@ -985,7 +985,7 @@ impl ViaStore {
         let state = chain.state();
         let Some(key_id) = state
             .device_key_id_of(&self.device.key())
-            .filter(|id| !state.is_bot(id) && state.key_valid_at(id, chain.head().seq))
+            .filter(|id| state.speaks_for_person(id) && state.key_valid_at(id, chain.head().seq))
             .cloned()
         else {
             return Err(no_identity());
@@ -1544,6 +1544,7 @@ impl ViaStore {
         self.random.fill(&mut seed);
         let codes = CodeChain::new(seed);
         let device = DeviceString {
+            kind: ShownBy::Device,
             sign: sign.clone(),
             enc: enc.clone(),
             r: r.clone(),
@@ -1776,6 +1777,7 @@ impl ViaStore {
                 None,
                 &json!({ "canKeepMaster": self.can_keep_master }),
                 Some(Scanned {
+                    kind: ShownBy::Device,
                     r: &pre.r,
                     reveal: &reveal,
                 }),

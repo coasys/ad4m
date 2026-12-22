@@ -37,7 +37,7 @@ fn sealed_ticket(log: &Log) -> (String, String) {
         log,
         ad4m_identity_core::link::Offer {
             device_key: Some(mk(&browser())),
-            ..link_offer(log, OfferKind::Device)
+            ..link_offer(log, OfferKind::Browser)
         },
     );
     let body = InboxBody::OfferTicket(Box::new(OfferTicket {

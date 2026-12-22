@@ -875,6 +875,12 @@ impl SessionKey {
     pub fn admits(&self) -> bool {
         self.verdict == KeyVerdict::Valid && !self.bot
     }
+
+    /// Whether an agent of this executor whose own device key this is speaks for the person: a
+    /// browser's key opens a web session ([`SessionKey::admits`]) and is no agent's.
+    pub fn is_agents(&self) -> bool {
+        self.admits() && !self.browser && !self.master
+    }
 }
 
 /// Why no verdict of a session's key could be read.
