@@ -49,7 +49,7 @@ impl Hf {
     /// (rounded down, never up). A leading `-` gives zero: a negative balance has nothing
     /// to spend. A trailing unit (`10 HF`) is ignored.
     pub fn parse(s: &str) -> Option<Hf> {
-        let token = s.trim().split_whitespace().next()?;
+        let token = s.split_whitespace().next()?;
         let (negative, token) = match token.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, token.strip_prefix('+').unwrap_or(token)),
