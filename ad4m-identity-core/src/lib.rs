@@ -23,6 +23,7 @@ pub mod device;
 pub mod document;
 pub mod domain;
 pub mod inbox;
+pub mod key_log_file;
 pub mod link;
 pub mod pow;
 pub mod record;
@@ -39,6 +40,8 @@ pub mod holder;
 pub mod site_key;
 #[cfg(all(feature = "build", feature = "words"))]
 pub mod site_record;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_rotation;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 #[cfg(feature = "words")]

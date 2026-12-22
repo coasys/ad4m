@@ -106,7 +106,7 @@ a linked browser with `requestBytes` / `requestHeader`.
 | Revoke | publish `signRevoke` → `noteLog` → `save([])` |
 | List hosts (computer) | `SiteRecord.withKey(scid, store, marks, enc, "Firefox")` → `record.read(await log(), await get())` → `hosts` |
 | Identity without a record | own key if `deviceKeyId(me)` is `undefined` → `read` answers `undefined` → `save([])` → `read` → name each `unlisted` host with `save([{ type: "host", … }])` |
-| Restore | `currentMaster` → own key (new) → `SiteRecord.withWords(scid, store, marks, entropy)` → its `save([{ type: "browser", keyId, name }])`, or, for a `404`, `withKey` and `save([])` → go on with `withKey` and its `marks()` |
+| Restore without a rotation (the lost phone keeps its master key: prefer the next section) | `currentMaster` → own key (new) → `SiteRecord.withWords(scid, store, marks, entropy)` → its `save([{ type: "browser", keyId, name }])`, or, for a `404`, `withKey` and `save([])` → go on with `withKey` and its `marks()` |
 
 - On each visit the phone's page calls `read` and, when `stale`, `save([])`. That finishes a step
   that a closed page left between the log and the record.
@@ -119,11 +119,108 @@ a linked browser with `requestBytes` / `requestHeader`.
 - `hosts[].url` is https, or http on loopback (`loopback: true`: the host's own computer only).
   Show the name as text, with the url beside it. The texts in `record` itself are not cleaned.
 
+## Change the master key with the 12 words
+
+One procedure for two pages: a restore after a lost phone, and "change my key" on a phone that is
+still there. Only the words make the next master key, so the lost phone cannot do this.
+
+```ts
+const entropy = masterEntropyFromWords(typed);
+const words = new WordsRotation(entropy);                       // free() in a `finally`, entropy.fill(0) too
+const did = (await get(`/v1/keys/${words.firstKey}`))?.did;     // 404: no identity has these words
+const scid = did.split(":").pop();
+
+// 1. What stays? Every device starts as locked out.
+let events = await log(), old = currentMaster(entropy, events);
+const record = SiteRecord.withWords(scid, store, marks, entropy);
+const listed = record.read(events, await getRecord(old, events)); // may throw: go on without names
+const devices = listDevices(events, listed?.record);
+const choice = { keep, revoke };                                // key ids; each device in one of the two
+
+// 2. Rotate. `pending` holds no secret.
+let refused, master, pending;
+for (let i = 0; ; i++) {
+  if (i === 4) throw new Error("busy");
+  events = await log();
+  const owner = await get(`/v1/keys/${words.nextKey(events)}`);  // null for a 404
+  ({ master, pending } = words.build(record.marks(), events, owner, choice, now(), refused));
+  await sealNext(master, pending);                              // beside the old key, BEFORE the publish
+  if (await finish()) break;
+  refused = pending;
+}
+
+// Also at the next visit while a `pending` is there: it needs no words.
+async function finish() {
+  for (let i = 0; i < 4; i++) {
+    const events = await log(), end = settleRotation(scid, record.marks(), master, pending, events);
+    if (end.state === "done") { await keepNext(); record.noteLog(events); return true; }
+    if (end.state === "again") return false;
+    await publish(end.events).catch(() => {});                  // one POST; the log says what happened
+  }
+  throw new Error("no answer");                                 // keep `pending`, try again later
+}
+```
+
+3. A new phone adds its own key: `OwnKeyLink`, as in "Own key" above. Keep that key before you publish.
+4. Seal the record with the words, in the `save` loop above: `record.write(master, …)` with
+   `[{ type: "browser", keyId, name }]`. This also attests the recovery key again. Until it lands,
+   no device that stays can write the record.
+5. `sendMaster(master, await log(), listed.record, store, now())` with `listed` read after step 4:
+   `PUT` each `path` with exactly `body` and `X-Coasys-Request: header`. These are the apps (a
+   desktop) that proved they kept the old master key. Without it, such an app asks for the words. No
+   browser and no revoked device is in the list. A failure here changes nothing else.
+6. `words.free()`, `entropy.fill(0)`. Go on with `SiteRecord.withKey` and `record.marks()`.
+
+- Call `log()` with `cache: "no-store"`: the store's last page may be cached for 10 seconds.
+- `keepNext()` replaces the old key by the new one and drops `pending`, in one storage transaction.
+- `NewDevices`: the log has a device the person was not asked about. The lost phone may have added it.
+  Show the list again. The page's own key, when the log has it, goes in `keep`.
+- `LogBehind`, `OlderLog`: the log read is old. Read it again.
+- `NotTheseWords`: the words are of another identity.
+- `again`: another event took the place. Build again and pass that `pending` as `refused`: the
+  store has noted a fork for its key, so the next build goes one key further. At a later visit the
+  words are gone. Then ask for them. If `current` is true, keep the new key until then, and tell the
+  person that the devices in `left` are not locked out yet.
+- The store answers a later request with `409 forked`: the identity is frozen. Do step 2 once more.
+- The store refuses the publish with `400`: nothing landed. Drop `pending` and show the reason.
+  `log-too-large`: publish `[pending.events[0]]` alone. It stops the devices, without a revoke.
+- `choice.since` (Unix milliseconds) says from when the locked-out devices are not trusted. It also
+  drops a record version that such a device wrote after that time (`startedOver`).
+- `listed.writer` is the key id that wrote the record. If it is the old master key or a locked-out
+  device, ask the person to check the hosts' addresses before they are used.
+- The words do not open the record (`open`, `NotAReader`): the old master key's holder may have
+  closed it. `record.startOver(…)`, with the arguments of `write`, begins an empty one. Ask first:
+  all names and hosts are lost.
+
+## Save the key log
+
+```ts
+const pages = [];                                               // the answers of the store, unchanged
+for (let from = 0; ; ) {
+  const page = await getJson(`/v1/logs/${scid}?from=${from}`);  // cache: "no-store"
+  pages.push(page); from += page.events.length;
+  if (from > page.head.seq) break;
+}
+const text = keyLogFile(scid, pages, record.marks());           // checked; name it `coasys-key-log-<scid>.json`
+const info = verifyKeyLogFile(text, scid, [store]);             // info.lines, info.keys, info.master, info.time
+```
+
+The file is the store's `LogPage` with the whole log in it and `"keyLogFile": 1`
+(`ad4m-identity-core/src/key_log_file.rs`). It holds what the store tells everyone: the signed
+events, the times the store took them, and the store's signed head with the store's `did:key`. It
+holds no secret, no words, no names and no private record.
+
+`verifyKeyLogFile` throws `{ code: "key-log", reason, detail, log? }` with the reason `Malformed`,
+`NotAKeyLogFile`, `Version`, `Log` (an event was changed, moved, taken out or is foreign; `log`
+says which rule), `OtherIdentity`, `Truncated`, `Head` or `HeadSignature`. `storeTrusted` is false when
+the head is signed by a store that is not in the list; the events hold all the same. An old file
+still checks: it shows the log up to `info.time`, and cannot show that the log goes on.
+
 ## Exports
 
 See `pkg/identity.d.ts`: `newMaster`, `masterWords`, `masterEntropyFromWords`, `createLog`,
 `currentMaster`, `openNodeOffer`, `signStoreRequest` (the `X-Coasys-Request` header value for the store, signed by the
-master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `BrowserLink`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `KelChain` / `KelHandle` (replay
+master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `BrowserLink`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
 and read a log), `ed25519Multikey`. A failure throws `{ code, reason, detail }`. A signing step
 throws `NotMaster` unless `master` is the log's current master key at its head.
 

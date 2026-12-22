@@ -644,6 +644,9 @@ GET /v1/logs/<scid>?from=<n>
     and no part of the verifiable history.
 
   A host may add members; a resolver ignores members it does not know.
+- A person can save the log as a file: a `LogPage` with the whole log, also above 256 events, and
+  the member `keyLogFile: 1` (`ad4m-identity-core/src/key_log_file.rs`). A reader folds its events as
+  in section 8 and trusts nothing else in it.
 - The route allows cross-origin reads, so a browser resolves with no server of its own.
 - A full page (256 events) that ends below the head never changes, because a host never
   replaces a stored event: it may be cached as immutable. The page that holds the head changes

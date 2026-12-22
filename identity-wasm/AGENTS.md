@@ -6,7 +6,7 @@ log, the cloud-device link (node offer, claim check, `add`), the master-signed w
 "link this browser": a page with the master key (`BrowserLink`, `signRevoke`) gives another
 coasys.id page a device key of its own (the `device` exports).
 There is no Rust and no crypto in this directory: the code is
-`ad4m-identity-core/src/{holder,browser_link,device,site_key,site_record,wasm}.rs` and `src/wasm/site.rs`.
+`ad4m-identity-core/src/{holder,browser_link,device,site_key,site_record,site_rotation,key_log_file,wasm}.rs` and `src/wasm/site.rs`.
 
 ## Build and test
 
@@ -19,14 +19,16 @@ pnpm --filter @coasys/identity-wasm smoke   # loads pkg/ with init() under Node 
 `scripts/build.mjs` refuses a wasm-bindgen CLI that differs from the locked crate (set
 `WASM_BINDGEN_BIN` for one outside `PATH`). The behaviour is tested in Rust, on wasm32 under
 Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_device,wasm_site}.rs`; the
-record against a real store and the client library: `ad4m-identity-client/tests/site_record.rs`.
+record, the rotation and the key log file against a real store and the client library:
+`ad4m-identity-client/tests/site_record.rs` and `tests/site_record/rotation.rs`.
 
 ## Rules
 
 - The only secret is the current derived master key, `{ index, secret }`. The site seals it in the
   browser; the package takes it as an argument and keeps nothing between calls. The 16 bytes of
-  entropy of the 12 recovery words are never kept: only `createLog` (event #0 commits to the next
-  master key) and `currentMaster` (a restore from the words) take them.
+  entropy of the 12 recovery words are never kept: `createLog` (event #0 commits to the next
+  master key), `currentMaster`, `recoveryKey` and `SiteRecord.withWords` take them, and
+  `WordsRotation` holds their seed until `free()`.
 - A linked browser's signing key is a non-exportable WebCrypto Ed25519 key. No export takes or
   returns its private bytes: a `*Bytes` export answers what to sign, and the export after it
   takes the signature, checks it and answers the value to send. Only its X25519 key (`EncKey`,
@@ -41,6 +43,8 @@ record against a real store and the client library: `ad4m-identity-client/tests/
 - A signing function refuses (`NotMaster`) a master key that is not the log's current master key
   at its head. `signWebLogin` signs a `client.kind: "web"` login or renew statement whose key is
   `master`'s, and refuses a native one.
+- A new master key is sealed before its `rotate` is published, and the log decides if it counts
+  (`settleRotation`), never the store's answer.
 - Only the page with the master key writes the private record (`SiteRecord.write`); a linked browser
   reads it. A write never goes over a version that the page cannot open.
 - `pkg/` is build output (git-ignored). Scripts are `.mjs` so the root `*.js` ignore does not

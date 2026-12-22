@@ -35,6 +35,9 @@ use rand_core::OsRng;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "site_record/rotation.rs"]
+mod rotation;
+
 const STORE_URL: &str = "http://store.test";
 const STORE_SECRET: [u8; 32] = [7; 32];
 

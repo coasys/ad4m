@@ -2666,6 +2666,54 @@ mod tests {
         no_operator();
     }
 
+    // A restore on the coasys.id site puts the `rotate` and the `revoke` of the lost phone in one
+    // append, so this executor reads both at once: the sessions of the old master key and of the
+    // phone's browser key end, and a browser that stays keeps its session.
+    #[tokio::test]
+    async fn a_restore_ends_the_lost_phones_sessions_and_no_other() {
+        let (mut world, _bound) = main_agent_world(170).await;
+        let (lost, stays) = (signing_key(175), signing_key(176));
+        for key in [&lost, &stays] {
+            let enc = crate::identity::device::enc_key_of(&key.key()).unwrap();
+            add_key(&mut world.log, key.key(), enc, KeyLife::Browser);
+        }
+        accept_signed(&world.service.cache, &world.log.events).await;
+        let mut world = world.with_store();
+        let old = world.log.master.clone();
+        for key in [&old, &lost, &stays] {
+            let code = match world.web_login_by(key, Some(web_app())).await.unwrap() {
+                LoginWithKeyResult::Code(code) => code,
+                LoginWithKeyResult::Session(_) => panic!("a web login answered a token"),
+            };
+            redeem(&world, &code.code, VERIFIER, now()).unwrap();
+            assert_eq!(live_grants_of(key), 1);
+        }
+
+        let lost_id = {
+            let chain = world.log.chain();
+            let id = chain.state().device_key_id_of(&lost.key());
+            id.unwrap().clone()
+        };
+        world.log.rotate_master();
+        let new = world.log.next_master.clone();
+        let revoke =
+            ad4m_identity_core::build::revoke(&world.log.chain(), &new, &[lost_id], None).unwrap();
+        world.log.events.push(revoke);
+        world.store_takes().await;
+        recheck_key_grants(&world.service, now(), &RecheckAttempts::default()).await;
+
+        for key in [&old, &lost] {
+            assert_eq!(live_grants_of(key), 0);
+            assert_eq!(
+                world.web_login_by(key, Some(web_app())).await.unwrap_err(),
+                KeyLoginError::Key
+            );
+        }
+        assert_eq!(live_grants_of(&stays), 1);
+        assert!(world.web_login_by(&new, Some(web_app())).await.is_ok());
+        no_operator();
+    }
+
     #[tokio::test]
     async fn a_web_login_never_gets_the_operator_role() {
         // The operator record's identity: a native login is the operator, a web one is not.
