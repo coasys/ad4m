@@ -946,7 +946,7 @@ async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
             "'recipient' is not a Holochain agent key (uhCAk…)",
         ));
     }
-    let hash = crate::unyt_service::send_hot(&body.recipient, &body.amount, None)
+    let hash = crate::hosting_payout::send_one(body.recipient, body.amount)
         .await
         .map_err(unyt_err)?;
     Ok(Value::String(hash))

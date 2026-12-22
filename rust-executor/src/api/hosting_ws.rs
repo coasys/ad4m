@@ -310,7 +310,7 @@ async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 
 // ── Automatic payout ───────────────────────────────────────────────────────
 
-use crate::hosting_payout::{self as payout, DbStore, UnytWallet};
+use crate::hosting_payout::{self as payout, DbStore};
 
 fn payout_err(e: String) -> WsRpcError {
     WsRpcError::bad_request(e)
@@ -363,14 +363,7 @@ async fn payout_now(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     if payout::load_config(&DbStore).address.is_none() {
         return Err(WsRpcError::bad_request("Set a payout address first."));
     }
-    let entry = payout::run_payout(
-        &DbStore,
-        &UnytWallet,
-        payout::PayoutTrigger::Manual,
-        chrono::Utc::now(),
-    )
-    .await
-    .map_err(WsRpcError::internal)?;
+    let entry = payout::pay_now().await.map_err(WsRpcError::internal)?;
     Ok(serde_json::to_value(entry)?)
 }
 

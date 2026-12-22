@@ -20,7 +20,7 @@ impl Store for MemStore {
 
 struct FakeWallet {
     balance: Mutex<Result<Hf, String>>,
-    send_result: Mutex<Result<String, String>>,
+    send_result: Mutex<Result<String, SendError>>,
     sent: Mutex<Vec<(String, String)>>,
     pending: Mutex<Vec<(String, String, String)>>,
     pending_error: Option<String>,
@@ -46,7 +46,7 @@ impl Wallet for FakeWallet {
     async fn spendable(&self) -> Result<Hf, String> {
         self.balance.lock().unwrap().clone()
     }
-    async fn send(&self, address: &str, amount: &str, _note: &str) -> Result<String, String> {
+    async fn send(&self, address: &str, amount: &str, _note: &str) -> Result<String, SendError> {
         let r = self.send_result.lock().unwrap().clone();
         if r.is_ok() {
             self.sent
@@ -61,6 +61,13 @@ impl Wallet for FakeWallet {
             Some(e) => Err(e.clone()),
             None => Ok(self.pending.lock().unwrap().clone()),
         }
+    }
+}
+
+fn refused(reason: &str) -> SendError {
+    SendError {
+        reason: reason.into(),
+        nothing_sent: true,
     }
 }
 
@@ -134,6 +141,23 @@ fn ledger_balance_is_the_hf_entry_less_fees() {
     );
     // A new wallet has no entry yet: nothing to pay out, not an error.
     assert_eq!(read(json!({}), json!({})).as_deref(), Some("0"));
+    // What open proposals reserve, fee included, is still in the balance.
+    let reserving = |proposed: Value| {
+        hf(json!({"balance": {"0": "10"}, "fees_owed": {"0": "0.5"}, "proposed_balance": proposed}))
+    };
+    assert_eq!(reserving(json!({"0": "-4.04"})).as_deref(), Some("5.46"));
+    assert_eq!(reserving(json!({"0": "-20"})).as_deref(), Some("0"));
+    assert_eq!(reserving(json!({"3": "-4"})).as_deref(), Some("9.5"));
+    // A debit rounds up, the balance down.
+    assert_eq!(
+        reserving(json!({"0": "-4.0000001"})).as_deref(),
+        Some("5.499999")
+    );
+    // A reservation is a debit; anything else, or none at all, is not guessed at.
+    assert_eq!(reserving(json!({"0": "4"})), None);
+    assert_eq!(reserving(json!(null)), None);
+    assert_eq!(hf(json!({"balance": {"0": "10"}})), None);
+    assert_eq!(hf(json!({"balance": {}})).as_deref(), Some("0"));
     // Another unit's number is never read as HoloFuel.
     assert_eq!(read(json!({"3": "70"}), json!({})).as_deref(), Some("0"));
     // Unknown shapes are refused.
@@ -354,7 +378,7 @@ async fn disarmed_states_do_not_send() {
 async fn failures_retry_with_backoff_then_pause() {
     let store = MemStore::default();
     let wallet = FakeWallet::with_balance("10");
-    *wallet.send_result.lock().unwrap() = Err("network down".into());
+    *wallet.send_result.lock().unwrap() = Err(refused("network down"));
     armed(&store, at("2026-12-18T10:00:00Z"));
     let t0 = at("2026-12-18T14:00:00Z");
     let e = tick(&store, &wallet, t0).await.unwrap().unwrap();
@@ -521,17 +545,96 @@ fn log_is_capped_newest_first() {
     assert_eq!(log[0].id, (LOG_CAP + 4).to_string());
 }
 
+/// A transfer to another address does not stop a payout, and `spendable` (the ledger) has its
+/// reservation off already: it is not subtracted twice.
 #[tokio::test]
-async fn unsettled_transfers_to_others_are_not_paid_out() {
+async fn unsettled_transfers_to_others_do_not_block_a_payout() {
     let store = MemStore::default();
     let now = at("2026-12-18T10:00:00Z");
     armed(&store, now);
-    let wallet = FakeWallet::with_balance("10");
+    let wallet = FakeWallet::with_balance("6");
     *wallet.pending.lock().unwrap() = vec![("uhCAkOther".into(), "4".into(), "uhCkkA".into())];
     run_payout(&store, &wallet, PayoutTrigger::Manual, now)
         .await
         .unwrap();
     assert_eq!(wallet.sent(), vec![(ADDR.to_string(), "5.5".to_string())]);
+}
+
+/// A timeout can follow a written proposal: nothing sends again until the owner looked.
+#[tokio::test]
+async fn a_send_with_an_unknown_result_pauses_at_once() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("10");
+    *wallet.send_result.lock().unwrap() = Err(SendError {
+        reason: "timed out".into(),
+        nothing_sent: false,
+    });
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let t0 = at("2026-12-18T14:00:00Z");
+    let e = tick(&store, &wallet, t0).await.unwrap().unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Failed);
+    assert!(e.reason.unwrap().contains("timed out"));
+    let state = load_state(&store);
+    assert_eq!((state.retry_at, state.in_flight), (None, None));
+    assert_eq!(status(&store, t0).phase, PayoutPhase::Failed);
+    *wallet.send_result.lock().unwrap() = Ok("uhCkkTx".into());
+    for later in [t0 + Duration::seconds(300), at("2026-12-19T02:00:00Z")] {
+        assert!(tick(&store, &wallet, later).await.unwrap().is_none());
+    }
+    assert!(wallet.sent().is_empty());
+}
+
+/// An owner whose wallet never settles gets a pause, not a payout that skips for ever.
+#[tokio::test]
+async fn three_slots_behind_an_unsettled_payout_pause() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("10");
+    *wallet.pending.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkOld".into())];
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let slots = [
+        "2026-12-18T14:00:00Z",
+        "2026-12-19T02:00:00Z",
+        "2026-12-19T14:00:00Z",
+    ];
+    for (i, slot) in slots.iter().enumerate() {
+        assert_eq!(status(&store, at(slot)).phase, PayoutPhase::Armed);
+        let e = tick(&store, &wallet, at(slot)).await.unwrap().unwrap();
+        assert_eq!(e.outcome, PayoutOutcome::Skipped);
+        assert_eq!(load_state(&store).consecutive_failures, i as u32 + 1);
+    }
+    let st = status(&store, at(slots[2]));
+    assert_eq!(st.phase, PayoutPhase::Failed);
+    assert!(st.paused_reason.unwrap().contains("waits for settlement"));
+}
+
+/// A store that loses its writes from the first one on, as a stop at that point does.
+struct StopsBeforeWrite<'a>(&'a MemStore);
+
+impl Store for StopsBeforeWrite<'_> {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.get(key)
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("stopped".into())
+    }
+}
+
+#[tokio::test]
+async fn a_stop_before_the_marker_leaves_the_slot_due() {
+    let store = MemStore::default();
+    let wallet = FakeWallet::with_balance("10");
+    armed(&store, at("2026-12-18T10:00:00Z"));
+    let slot = at("2026-12-18T14:00:00Z");
+    assert!(tick(&StopsBeforeWrite(&store), &wallet, slot)
+        .await
+        .is_err());
+    assert!(wallet.sent().is_empty(), "no marker, no transfer");
+    let e = tick(&store, &wallet, slot + Duration::seconds(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Sent);
+    assert_eq!(wallet.sent().len(), 1);
 }
 
 #[tokio::test]
