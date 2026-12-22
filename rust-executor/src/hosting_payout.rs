@@ -17,13 +17,14 @@
 //! - A send whose result is unknown (a timeout can follow a written proposal) pauses automatic
 //!   payouts at once. Only a send that surely wrote nothing is retried.
 //! - Before the transfer, an in-flight marker is written. After a restart, the marker is
-//!   resolved against the `pending_sends` table: a recorded proposal counts as sent, else the
+//!   resolved against the `pending_sends` table: a proposal recorded with the payout's id counts as sent, else the
 //!   attempt is logged as `interrupted` and automatic payouts pause. A payout never starts
 //!   while an earlier transfer to the address still waits for settlement. A transfer that was
 //!   dispatched but not recorded never settles, because the executor accepts commitments on
 //!   recorded proposals only. So neither a restart nor a retry can pay twice.
 //! - HoloFuel reserved by an open proposal is not paid out, recorded here or not: the ledger's
-//!   `proposed_balance` holds it, fees included.
+//!   `proposed_balance` holds it, fees included. The fee of the payout itself comes off the
+//!   amount, so the reserve stays whole.
 
 use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,65 @@ pub fn spendable_from_ledger(ledger: &Value, hf_index: &str) -> Option<Hf> {
         Hf::parse_debit(s, true)
     })?;
     Some(balance.saturating_sub(fees).saturating_sub(reserved))
+}
+
+/// What the network charges the payer of a HoloFuel transfer, on top of the amount: a share
+/// rounded up to a millionth, at most `cap`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fee {
+    numerator: i128,
+    denominator: i128,
+    cap: Option<Hf>,
+}
+
+impl Fee {
+    pub const FREE: Fee = Fee {
+        numerator: 0,
+        denominator: 1,
+        cap: None,
+    };
+
+    /// The fee `payer` bears by a Unyt global definition: the `unit_fees` entry of the HF unit.
+    /// No entry, or `payer` among its `exempt_agents`, is no fee. `None` for another shape: a
+    /// guess could spend the reserve.
+    pub fn from_definition(definition: &Value, hf_index: &str, payer: &str) -> Option<Fee> {
+        let fees = definition.pointer("/system_rave_agreements/compute_transaction_fee/unit_fees");
+        for fee in fees?.as_array()? {
+            if fee.get("unit_index")?.as_u64()?.to_string() != hf_index {
+                continue;
+            }
+            let exempt = fee.get("exempt_agents")?.as_array()?;
+            if exempt.iter().any(|agent| agent.as_str() == Some(payer)) {
+                return Some(Fee::FREE);
+            }
+            let share = fee.get("spender_pay_percent")?;
+            let numerator = share.get("numerator")?.as_i64()?;
+            let denominator = share.get("denominator")?.as_i64()?;
+            if numerator < 0 || denominator <= 0 {
+                return None;
+            }
+            let cap = match fee.get("fee_cap")? {
+                Value::Null => None,
+                Value::String(cap) => Some(Hf::parse(cap)?),
+                Value::Number(cap) => Some(Hf::parse(&cap.to_string())?),
+                _ => return None,
+            };
+            return Some(Fee {
+                numerator: numerator.into(),
+                denominator: denominator.into(),
+                cap,
+            });
+        }
+        Some(Fee::FREE)
+    }
+
+    /// The largest amount that fits into `budget` together with its own fee.
+    pub fn largest_within(&self, budget: Hf) -> Option<Hf> {
+        let shared = budget.0.checked_mul(self.denominator)? / (self.numerator + self.denominator);
+        // From the cap on, the fee stays the same.
+        let capped = self.cap.map_or(0, |cap| budget.saturating_sub(cap).0);
+        Some(Hf(shared.max(capped)))
+    }
 }
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -476,24 +536,33 @@ pub struct SendError {
     pub nothing_sent: bool,
 }
 
+/// What the wallet can spend.
+#[derive(Debug, Clone)]
+pub struct Funds {
+    pub spendable: Hf,
+    /// The fee a transfer adds.
+    pub fee: Fee,
+    /// The network both were read on.
+    pub network: Network,
+}
+
 /// The node's wallet.
 #[async_trait::async_trait]
 pub trait Wallet: Send + Sync {
-    /// The spendable amount, and the network it was read on.
-    async fn spendable(&self) -> Result<(Hf, Network), String>;
-    /// Creates the transfer on `network` and refuses when the wallet changed networks since;
-    /// returns the proposal hash.
+    async fn funds(&self) -> Result<Funds, String>;
+    /// Creates the transfer of payout `id` on `network` and refuses when the wallet changed
+    /// networks since; returns the proposal hash.
     async fn send(
         &self,
         network: Network,
         address: &str,
         amount: &str,
-        note: &str,
+        id: &str,
     ) -> Result<String, SendError>;
     /// Transfers that wait for settlement: `(recipient, amount, proposal hash)`.
     fn pending_sends(&self) -> Result<Vec<(String, String, String)>, String>;
-    /// Transfers recorded at or after `since` (unix seconds), settled ones too.
-    fn sends_since(&self, since: i64) -> Result<Vec<(String, String, String)>, String>;
+    /// The proposal hash recorded for payout `id`, settled or not.
+    fn sent_for(&self, id: &str) -> Result<Option<String>, String>;
 }
 
 pub struct DbStore;
@@ -515,8 +584,8 @@ pub struct UnytWallet;
 
 #[async_trait::async_trait]
 impl Wallet for UnytWallet {
-    async fn spendable(&self) -> Result<(Hf, Network), String> {
-        // One cell for the balance, the unit and the transfer: a network change in between must
+    async fn funds(&self) -> Result<Funds, String> {
+        // One cell for the balance, the unit, the fee and the transfer: a network change in between must
         // not send one network's balance on another.
         let unreadable = |e| format!("reading the wallet failed: {e}");
         crate::unyt_service::ensure_installed()
@@ -534,16 +603,27 @@ impl Wallet for UnytWallet {
         // The ledger itself stays out of the message: it goes into the log a remote operator reads.
         let spendable = spendable_from_ledger(&ledger, &index)
             .ok_or_else(|| "the wallet answer has no readable HoloFuel balance".to_string())?;
-        Ok((spendable, Some(cell)))
+        let definition = crate::unyt_service::global_definition_of(cell.clone())
+            .await
+            .map_err(|e| format!("reading the transfer fee failed: {e}"))?;
+        let payer = cell.agent_pubkey().to_string();
+        let fee = Fee::from_definition(&definition, &index, &payer)
+            .ok_or_else(|| "the network's transfer fee is not readable".to_string())?;
+        Ok(Funds {
+            spendable,
+            fee,
+            network: Some(cell),
+        })
     }
     async fn send(
         &self,
         network: Network,
         address: &str,
         amount: &str,
-        note: &str,
+        id: &str,
     ) -> Result<String, SendError> {
-        crate::unyt_service::send_hot_on(network, address, amount, Some(note))
+        let note = format!("AD4M host payout {id}");
+        crate::unyt_service::send_hot_on(network, address, amount, Some(&note), Some(id))
             .await
             .map_err(|e| SendError {
                 nothing_sent: crate::unyt_service::proposal_definitely_rejected(&e),
@@ -555,9 +635,9 @@ impl Wallet for UnytWallet {
             .get_pending_sends()
             .map_err(|e| e.to_string())
     }
-    fn sends_since(&self, since: i64) -> Result<Vec<(String, String, String)>, String> {
+    fn sent_for(&self, id: &str) -> Result<Option<String>, String> {
         crate::db_backend::db_backend()
-            .get_sends_since(since)
+            .get_payout_send(id)
             .map_err(|e| e.to_string())
     }
 }
@@ -685,11 +765,10 @@ pub fn status(store: &dyn Store, now: DateTime<Utc>) -> Result<PayoutStatus, Str
     })
 }
 
-/// Resolves an in-flight marker left by a stopped executor: a proposal recorded since then to the
-/// address with that amount counts as sent, settled or not; else the attempt is `interrupted`
+/// Resolves an in-flight marker left by a stopped executor: a proposal recorded with the payout's
+/// id counts as sent, settled or not; else the attempt is `interrupted`
 /// and automatic payouts pause, as after any send with an unknown result. When the transfers
-/// cannot be read, the marker stays for the next step. The caller holds [`PAYOUT_LOCK`], and
-/// every holder that sends or changes the config calls this first: no other transfer can match.
+/// cannot be read, the marker stays for the next step. The caller holds [`PAYOUT_LOCK`].
 pub fn recover(
     store: &dyn Store,
     wallet: &dyn Wallet,
@@ -700,10 +779,7 @@ pub fn recover(
         return Ok(None);
     };
     let log = load_log(store)?;
-    let found = wallet
-        .sends_since(flight.started_at)?
-        .into_iter()
-        .find(|(to, amount, _)| *to == flight.address && *amount == flight.amount);
+    let found = wallet.sent_for(&flight.id)?;
     let entry = PayoutLogEntry {
         id: flight.id.clone(),
         at: now.timestamp(),
@@ -715,7 +791,7 @@ pub fn recover(
         },
         amount: Some(flight.amount.clone()),
         address: Some(flight.address.clone()),
-        tx: found.map(|(_, _, hash)| hash),
+        tx: found,
         reason: None,
     };
     let entry = if entry.outcome == PayoutOutcome::Interrupted {
@@ -798,66 +874,87 @@ fn record(state: &mut PayoutState, entry: &PayoutLogEntry, now: DateTime<Utc>) {
     }
 }
 
-/// Runs one manual payout under [`PAYOUT_LOCK`]. `asked` is the config the owner asked with: a
-/// change of the address or the reserve while this waited for the lock refuses the payout.
+/// What the owner saw when asking for a manual payout.
+pub struct Asked {
+    pub config: PayoutConfig,
+    pub network: Network,
+}
+
+/// Runs one manual payout under [`PAYOUT_LOCK`]. A change of the address, the reserve or the
+/// wallet since the owner `asked`, while this waited for the lock, refuses the payout.
 pub async fn run_manual_payout(
     store: &dyn Store,
     wallet: &dyn Wallet,
-    asked: &PayoutConfig,
+    asked: Asked,
     now: DateTime<Utc>,
 ) -> Result<PayoutLogEntry, String> {
     let _guard = PAYOUT_LOCK.lock().await;
     recover(store, wallet, now)?;
     let config = load_config(store)?;
-    if config.address != asked.address || config.keep_balance != asked.keep_balance {
+    if config.address != asked.config.address || config.keep_balance != asked.config.keep_balance {
         return Err("The payout settings changed. Check them and pay out again.".into());
     }
-    run_payout_locked(store, wallet, PayoutTrigger::Manual, None, now).await
+    let run = Run::Manual(asked.network);
+    run_payout_locked(store, wallet, run, now).await
 }
 
 /// `hosting.payoutNow`: one manual payout. It runs in its own task, so it holds the lock to its
 /// end when the caller goes away.
-pub async fn pay_now(asked: PayoutConfig) -> Result<PayoutLogEntry, String> {
-    tokio::spawn(async move { run_manual_payout(&DbStore, &UnytWallet, &asked, Utc::now()).await })
+pub async fn pay_now(config: PayoutConfig) -> Result<PayoutLogEntry, String> {
+    let network = Some(running_wallet().await.map_err(|e| e.to_string())?);
+    let asked = Asked { config, network };
+    tokio::spawn(async move { run_manual_payout(&DbStore, &UnytWallet, asked, Utc::now()).await })
         .await
         .map_err(|e| format!("the payout task ended: {e}"))?
 }
 
+async fn running_wallet() -> Result<holochain::prelude::CellId, deno_core::anyhow::Error> {
+    crate::unyt_service::ensure_installed().await?;
+    crate::unyt_service::live_alliance_cell().await
+}
+
 /// `runtime.unytSendHot`: a transfer the operator asks for, one at a time with the payouts. Its
 /// own task, as [`pay_now`]. It sends from the wallet that runs when it is asked, not from one
-/// that replaced it while this waited. A payout marker is resolved first, so this transfer is
-/// never taken for that payout.
+/// that replaced it while this waited.
 pub async fn send_one(
     recipient: String,
     amount: String,
 ) -> Result<String, deno_core::anyhow::Error> {
-    crate::unyt_service::ensure_installed().await?;
-    let cell = crate::unyt_service::live_alliance_cell().await?;
+    let cell = running_wallet().await?;
     tokio::spawn(async move {
         let _guard = PAYOUT_LOCK.lock().await;
-        recover(&DbStore, &UnytWallet, Utc::now()).map_err(deno_core::anyhow::Error::msg)?;
-        crate::unyt_service::send_hot_on(Some(cell), &recipient, &amount, None).await
+        crate::unyt_service::send_hot_on(Some(cell), &recipient, &amount, None, None).await
     })
     .await?
 }
 
+/// What starts a payout.
+enum Run {
+    /// The owner, on this wallet.
+    Manual(Network),
+    /// The timer. The slot it handles, if any, is saved with the in-flight marker or the result,
+    /// so a stop before either leaves the slot due.
+    Scheduled(Option<i64>),
+}
+
 /// Runs one payout. The caller holds [`PAYOUT_LOCK`]. A manual payout ignores `minAmount` and
-/// `maxAmount` (the owner asked for it) and confirms a new address when it succeeds. `slot`: the
-/// slot this run handles; it is saved with the in-flight marker or the result, so a stop before
-/// either leaves the slot due.
+/// `maxAmount` (the owner asked for it) and confirms a new address when it succeeds.
 async fn run_payout_locked(
     store: &dyn Store,
     wallet: &dyn Wallet,
-    trigger: PayoutTrigger,
-    slot: Option<i64>,
+    run: Run,
     now: DateTime<Utc>,
 ) -> Result<PayoutLogEntry, String> {
+    let trigger = match run {
+        Run::Manual(_) => PayoutTrigger::Manual,
+        Run::Scheduled(_) => PayoutTrigger::Scheduled,
+    };
     let mut config = load_config(store)?;
     let mut state = load_state(store)?;
     let log = load_log(store)?;
-    if slot.is_some() {
+    if let Run::Scheduled(Some(slot)) = run {
         // A new slot replaces an outstanding retry.
-        state.last_slot = slot;
+        state.last_slot = Some(slot);
         state.retry_at = None;
     }
     let id = uuid::Uuid::new_v4().to_string();
@@ -873,7 +970,7 @@ async fn run_payout_locked(
     };
 
     let mut paused = false;
-    let outcome = attempt(&config, &mut state, wallet, trigger, &id, now, store).await;
+    let outcome = attempt(&config, &mut state, wallet, run, &id, now, store).await;
     match outcome {
         Ok(Attempt::Sent { amount, tx, wallet }) => {
             entry.outcome = PayoutOutcome::Sent;
@@ -959,7 +1056,7 @@ async fn attempt(
     config: &PayoutConfig,
     state: &mut PayoutState,
     wallet: &dyn Wallet,
-    trigger: PayoutTrigger,
+    run: Run,
     id: &str,
     now: DateTime<Utc>,
     store: &dyn Store,
@@ -976,13 +1073,27 @@ async fn attempt(
         });
     }
     // What open transfers to other addresses reserve is off already.
-    let (spendable, network) = wallet.spendable().await.map_err(|e| (None, e))?;
+    let Funds {
+        spendable,
+        fee,
+        network,
+    } = wallet.funds().await.map_err(|e| (None, e))?;
     let wallet_now = wallet_key(&network);
-    if trigger == PayoutTrigger::Scheduled && wallet_now != state.confirmed_wallet {
-        return Ok(Attempt::OtherWallet);
-    }
+    let trigger = match run {
+        Run::Manual(asked) if asked != network => {
+            let changed = "the wallet changed since you asked for the payout; ask again";
+            return Err((None, changed.to_string()));
+        }
+        Run::Manual(_) => PayoutTrigger::Manual,
+        Run::Scheduled(_) if wallet_now != state.confirmed_wallet => {
+            return Ok(Attempt::OtherWallet);
+        }
+        Run::Scheduled(_) => PayoutTrigger::Scheduled,
+    };
     let keep = Hf::parse(&config.keep_balance).unwrap_or(Hf::ZERO);
-    let amount = spendable.saturating_sub(keep);
+    let amount = fee
+        .largest_within(spendable.saturating_sub(keep))
+        .ok_or((None, "the transfer fee is out of range".to_string()))?;
     let amount_str = amount.to_string();
     let min = Hf::parse(&config.min_amount).unwrap_or(Hf::ZERO);
     if amount.is_zero() || (trigger == PayoutTrigger::Scheduled && amount < min) {
@@ -1007,8 +1118,7 @@ async fn attempt(
         wallet: wallet_now.clone(),
     });
     save(store, STATE_KEY, state).map_err(|e| (Some(amount_str.clone()), e))?;
-    let note = format!("AD4M host payout {id}");
-    match wallet.send(network, &address, &amount_str, &note).await {
+    match wallet.send(network, &address, &amount_str, id).await {
         Ok(tx) => Ok(Attempt::Sent {
             amount: amount_str,
             tx,
@@ -1054,7 +1164,7 @@ pub async fn tick(
         return Ok(None);
     }
     let slot = due.map(|slot| slot.timestamp());
-    run_payout_locked(store, wallet, PayoutTrigger::Scheduled, slot, now)
+    run_payout_locked(store, wallet, Run::Scheduled(slot), now)
         .await
         .map(Some)
 }

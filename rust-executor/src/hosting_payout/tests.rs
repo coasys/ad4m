@@ -23,9 +23,11 @@ struct FakeWallet {
     send_result: Mutex<Result<String, SendError>>,
     sent: Mutex<Vec<(String, String)>>,
     pending: Mutex<Vec<(String, String, String)>>,
-    settled: Mutex<Vec<(String, String, String)>>,
+    /// Payout id to proposal hash.
+    recorded: Mutex<HashMap<String, String>>,
     pending_error: Option<String>,
     network: Mutex<Network>,
+    fee: Fee,
 }
 
 impl FakeWallet {
@@ -35,10 +37,14 @@ impl FakeWallet {
             send_result: Mutex::new(Ok("uhCkkTx".into())),
             sent: Mutex::new(vec![]),
             pending: Mutex::new(vec![]),
-            settled: Mutex::new(vec![]),
+            recorded: Mutex::default(),
             pending_error: None,
             network: Mutex::new(None),
+            fee: Fee::FREE,
         }
+    }
+    fn record(&self, id: &str, tx: &str) {
+        self.recorded.lock().unwrap().insert(id.into(), tx.into());
     }
     fn sent(&self) -> Vec<(String, String)> {
         self.sent.lock().unwrap().clone()
@@ -47,22 +53,24 @@ impl FakeWallet {
 
 #[async_trait::async_trait]
 impl Wallet for FakeWallet {
-    async fn spendable(&self) -> Result<(Hf, Network), String> {
-        self.balance
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|hf| (hf, self.network.lock().unwrap().clone()))
+    async fn funds(&self) -> Result<Funds, String> {
+        Ok(Funds {
+            spendable: self.balance.lock().unwrap().clone()?,
+            fee: self.fee,
+            network: self.network.lock().unwrap().clone(),
+        })
     }
     async fn send(
         &self,
         _network: Network,
         address: &str,
         amount: &str,
-        _note: &str,
+        id: &str,
     ) -> Result<String, SendError> {
         let r = self.send_result.lock().unwrap().clone();
-        if r.is_ok() {
+        if let Ok(tx) = &r {
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.insert(id.into(), tx.clone());
             self.sent
                 .lock()
                 .unwrap()
@@ -76,10 +84,10 @@ impl Wallet for FakeWallet {
             None => Ok(self.pending.lock().unwrap().clone()),
         }
     }
-    fn sends_since(&self, _since: i64) -> Result<Vec<(String, String, String)>, String> {
-        let mut all = self.pending_sends()?;
-        all.extend(self.settled.lock().unwrap().clone());
-        Ok(all)
+    fn sent_for(&self, id: &str) -> Result<Option<String>, String> {
+        self.pending_sends()?;
+        let recorded = self.recorded.lock().unwrap();
+        Ok(recorded.get(id).cloned())
     }
 }
 
@@ -103,7 +111,11 @@ async fn manual(
     wallet: &dyn Wallet,
     now: DateTime<Utc>,
 ) -> Result<PayoutLogEntry, String> {
-    run_manual_payout(store, wallet, &load_config(store)?, now).await
+    let asked = Asked {
+        config: load_config(store)?,
+        network: wallet.funds().await?.network,
+    };
+    run_manual_payout(store, wallet, asked, now).await
 }
 
 /// An armed config (address confirmed), times 02:00 and 14:00, set at `now`.
@@ -500,11 +512,7 @@ fn restart_mid_payout_is_resolved() {
     // The proposal was recorded before the stop: it counts as sent.
     let store = MemStore::default();
     let wallet = FakeWallet::with_balance("0.5");
-    wallet
-        .pending
-        .lock()
-        .unwrap()
-        .push((ADDR.into(), "9.5".into(), "uhCkkDone".into()));
+    wallet.record("p1", "uhCkkDone");
     save(
         &store,
         STATE_KEY,
@@ -705,7 +713,7 @@ async fn a_marker_stays_until_the_transfers_can_be_read() {
     assert_eq!(load_state(&store).unwrap().in_flight, state.in_flight);
 
     wallet.pending_error = None;
-    *wallet.pending.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkA".into())];
+    wallet.record("a", "uhCkkA");
     assert_eq!(tick(&store, &wallet, now).await.unwrap(), None);
     assert_eq!(load_state(&store).unwrap().in_flight, None);
     let last = load_log(&store).unwrap().remove(0);
@@ -741,7 +749,7 @@ async fn a_recovered_manual_payout_confirms_its_address() {
         };
         save(&store, STATE_KEY, &state).unwrap();
         let wallet = FakeWallet::with_balance("0.5");
-        *wallet.settled.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkA".into())];
+        wallet.record("a", "uhCkkA");
         tick(&store, &wallet, now).await.unwrap();
         let last = load_log(&store).unwrap().remove(0);
         assert_eq!(last.outcome, PayoutOutcome::Sent);
@@ -829,16 +837,20 @@ async fn a_half_written_schedule_change_runs_no_past_slot() {
     assert!(wallet.sent().is_empty());
 }
 
+fn a_network() -> Network {
+    use holochain::prelude::{AgentPubKey, CellId, DnaHash};
+    Some(CellId::new(
+        DnaHash::from_raw_36(vec![1; 36]),
+        AgentPubKey::from_raw_36(vec![2; 36]),
+    ))
+}
+
 #[tokio::test]
 async fn another_wallet_needs_its_own_confirmation() {
-    use holochain::prelude::{AgentPubKey, CellId, DnaHash};
     let store = MemStore::default();
     let wallet = FakeWallet::with_balance("10");
     armed(&store, at("2026-12-18T10:00:00Z"));
-    *wallet.network.lock().unwrap() = Some(CellId::new(
-        DnaHash::from_raw_36(vec![1; 36]),
-        AgentPubKey::from_raw_36(vec![2; 36]),
-    ));
+    *wallet.network.lock().unwrap() = a_network();
     let slot = at("2026-12-18T14:00:00Z");
     let e = tick(&store, &wallet, slot).await.unwrap().unwrap();
     assert_eq!(e.outcome, PayoutOutcome::Skipped);
@@ -867,7 +879,6 @@ async fn a_failed_write_after_the_send_keeps_one_log_entry() {
             .await
             .is_err());
         assert_eq!(wallet.sent().len(), 1);
-        *wallet.pending.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkTx".into())];
         tick(&store, &wallet, now).await.unwrap();
         let log = load_log(&store).unwrap();
         assert_eq!(log.len(), 1);
@@ -882,13 +893,16 @@ async fn a_manual_payout_with_old_settings_is_refused() {
     let store = MemStore::default();
     armed(&store, now);
     let wallet = FakeWallet::with_balance("10");
-    let asked = load_config(&store).unwrap();
+    let asked = Asked {
+        config: load_config(&store).unwrap(),
+        network: None,
+    };
     let change = SetPayoutConfigParams {
         address: Some("uhCAkOther".into()),
         ..Default::default()
     };
     set_config(&store, change, any_addr, now).unwrap();
-    assert!(run_manual_payout(&store, &wallet, &asked, now)
+    assert!(run_manual_payout(&store, &wallet, asked, now)
         .await
         .is_err());
     assert!(wallet.sent().is_empty());
@@ -939,7 +953,7 @@ async fn an_earlier_payout_does_not_confirm_later_settings() {
     };
     save(&store, STATE_KEY, &state).unwrap();
     let wallet = FakeWallet::with_balance("0.5");
-    *wallet.settled.lock().unwrap() = vec![(ADDR.into(), "9.5".into(), "uhCkkA".into())];
+    wallet.record("a", "uhCkkA");
     for address in ["uhCAkOther", ADDR] {
         let params = || SetPayoutConfigParams {
             address: Some(address.into()),
@@ -952,4 +966,135 @@ async fn an_earlier_payout_does_not_confirm_later_settings() {
     }
     tick(&store, &wallet, now).await.unwrap();
     assert!(!load_config(&store).unwrap().address_confirmed);
+}
+
+/// The owner asks on one wallet; another one runs when the payout gets the lock.
+#[tokio::test]
+async fn a_manual_payout_asked_on_another_wallet_is_refused() {
+    let now = at("2026-12-18T10:00:00Z");
+    let store = MemStore::default();
+    armed(&store, now);
+    let mut config = load_config(&store).unwrap();
+    config.address_confirmed = false;
+    save(&store, CONFIG_KEY, &config).unwrap();
+    let wallet = FakeWallet::with_balance("10");
+    let asked = Asked {
+        config,
+        network: None,
+    };
+    let running = PAYOUT_LOCK.lock().await;
+    let payout = run_manual_payout(&store, &wallet, asked, now);
+    tokio::pin!(payout);
+    assert!(futures::poll!(payout.as_mut()).is_pending());
+    *wallet.network.lock().unwrap() = a_network();
+    drop(running);
+    let e = payout.await.unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Failed);
+    assert!(e.reason.unwrap().contains("the wallet changed"));
+    assert!(wallet.sent().is_empty());
+    assert!(!load_config(&store).unwrap().address_confirmed);
+    assert_eq!(load_state(&store).unwrap().confirmed_wallet, None);
+}
+
+/// A settled transfer of the same amount to the same address, recorded just before the marker, is
+/// not the payout that stopped before its own transfer.
+#[tokio::test]
+async fn an_equal_transfer_is_not_taken_for_the_interrupted_payout() {
+    let now = at("2026-12-18T10:00:00Z");
+    let store = MemStore::default();
+    let config = PayoutConfig {
+        enabled: true,
+        address: Some(ADDR.into()),
+        ..Default::default()
+    };
+    save(&store, CONFIG_KEY, &config).unwrap();
+    let state = PayoutState {
+        in_flight: Some(PayoutInFlight {
+            id: "a".into(),
+            started_at: now.timestamp(),
+            amount: "9.5".into(),
+            address: ADDR.into(),
+            trigger: PayoutTrigger::Manual,
+            wallet: None,
+        }),
+        ..Default::default()
+    };
+    save(&store, STATE_KEY, &state).unwrap();
+    let wallet = FakeWallet::with_balance("10");
+    wallet.record("earlier", "uhCkkEarlier");
+    let e = recover(&store, &wallet, now).unwrap().unwrap();
+    assert_eq!(e.outcome, PayoutOutcome::Interrupted);
+    assert!(load_state(&store).unwrap().paused_reason.is_some());
+    assert!(!load_config(&store).unwrap().address_confirmed);
+}
+
+/// The definition's shape is that of the alliance DNA (`UnitFee`, `Fraction`).
+fn fee_of(percent: (i64, i64), cap: Value) -> Fee {
+    let definition = json!({"system_rave_agreements": {"compute_transaction_fee": {
+        "agreement": "uhCkkFee",
+        "unit_fees": [
+            {"unit_index": 3, "spender_pay_percent": {"numerator": 9, "denominator": 10},
+             "fee_cap": null, "fee_trigger": "1", "exempt_agents": []},
+            {"unit_index": 0,
+             "spender_pay_percent": {"numerator": percent.0, "denominator": percent.1},
+             "fee_cap": cap, "fee_trigger": "100", "exempt_agents": ["uhCAkFree"]},
+        ],
+    }}});
+    let free = Fee::from_definition(&definition, "0", "uhCAkFree");
+    assert_eq!(free, Some(Fee::FREE));
+    assert_eq!(
+        Fee::from_definition(&definition, "1", "uhCAkMe"),
+        Some(Fee::FREE)
+    );
+    Fee::from_definition(&definition, "0", "uhCAkMe").unwrap()
+}
+
+#[test]
+fn the_amount_and_its_fee_fit_the_budget_and_one_more_does_not() {
+    let charge = |amount: i128, (n, d): (i64, i64), cap: Option<i128>| {
+        let fee = (amount * i128::from(n) + i128::from(d) - 1) / i128::from(d);
+        cap.map_or(fee, |cap| fee.min(cap))
+    };
+    for percent in [(0, 1), (1, 100), (3, 200), (1, 3), (1, 1), (7, 2)] {
+        for cap in [None, Some("0"), Some("0.04"), Some("2")] {
+            let fee = fee_of(percent, cap.map_or(json!(null), |c| json!(c)));
+            let cap = cap.map(|c| Hf::parse(c).unwrap().0);
+            for budget in [0, 1, 2, 99, 101, 39_999, 40_001, 4_040_000, 9_500_000] {
+                let Hf(amount) = fee.largest_within(Hf(budget)).unwrap();
+                let total = |a| a + charge(a, percent, cap);
+                assert!(total(amount) <= budget, "{percent:?} {cap:?} {budget}");
+                assert!(total(amount + 1) > budget, "{percent:?} {cap:?} {budget}");
+            }
+        }
+    }
+    let empty = json!({"system_rave_agreements": {"compute_transaction_fee": {"unit_fees": []}}});
+    assert_eq!(
+        Fee::from_definition(&empty, "0", "uhCAkMe"),
+        Some(Fee::FREE)
+    );
+    // An unknown shape is not read as "no fee".
+    for unknown in [
+        json!({}),
+        json!({"system_rave_agreements": {"compute_transaction_fee": {"unit_fees": [{"x": 1}]}}}),
+    ] {
+        assert_eq!(Fee::from_definition(&unknown, "0", "uhCAkMe"), None);
+    }
+}
+
+#[tokio::test]
+async fn the_payout_fee_does_not_touch_the_reserve() {
+    let now = at("2026-12-18T10:00:00Z");
+    for (keep, sent) in [("0", "10"), ("0.1", "9.90099")] {
+        let store = MemStore::default();
+        armed(&store, now);
+        let params = SetPayoutConfigParams {
+            keep_balance: Some(keep.into()),
+            ..Default::default()
+        };
+        set_config(&store, params, any_addr, now).unwrap();
+        let mut wallet = FakeWallet::with_balance("10.1");
+        wallet.fee = fee_of((1, 100), json!(null));
+        manual(&store, &wallet, now).await.unwrap();
+        assert_eq!(wallet.sent(), vec![(ADDR.to_string(), sent.to_string())]);
+    }
 }
