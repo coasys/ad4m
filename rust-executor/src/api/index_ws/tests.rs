@@ -661,7 +661,11 @@ async fn a_withdrawal_without_a_record_that_fails_is_not_renewed() {
     .unwrap_err();
     let marker = load_local().unwrap().unwrap();
     assert_eq!(
-        (marker.index_url.as_str(), marker.listing_id.as_str(), marker.state.as_str()),
+        (
+            marker.index_url.as_str(),
+            marker.listing_id.as_str(),
+            marker.state.as_str()
+        ),
         ("http://127.0.0.1:1/v1/index", "", "withdrawing")
     );
     assert!(!observe(
