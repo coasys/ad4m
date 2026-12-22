@@ -1,7 +1,7 @@
 # @coasys/connect
 
-Sign a web app in with the person's own browser key. The key lives in the app's own page (its
-origin), held by a **signer** the app passes in. The library makes the PKCE verifier, asks the signer
+Sign a web app in with the person's master key. The key is sealed in the browser on the coasys.id
+site, behind a **signer** the app passes in (no device key is ever in a browser). The library makes the PKCE verifier, asks the signer
 to sign the person in, redeems the one-time code at the executor and renews the session. The app
 gets an authenticated `Ad4mClient`. The token stays in memory.
 
@@ -9,7 +9,7 @@ gets an authenticated `Ad4mClient`. The token stays in memory.
 import { getAd4mConnect, type ConnectSigner } from "@coasys/connect";
 
 const signer: ConnectSigner = {
-  // Ask the person, sign the login statement with the browser key bound to `codeChallenge`,
+  // Ask the person, have the master key sign the web login statement bound to `codeChallenge`,
   // post it to the executor (`user.loginWithKey`) and answer its one-time code.
   async connect({ app, origin, capabilities, codeChallenge, signal }) {
     return { executor: "https://host.example:12000", code: "…", did: "did:scid:coasys:1:…" };
@@ -41,7 +41,7 @@ Options:
 | `appInfo` | Name, description and icon the signer shows the person. Default: the page's title. |
 | `signer` | The `ConnectSigner` the app provides: `connect`, `renew` and optionally `signOut`. Without one, `connect()` refuses; `connectAsGuest` needs none. |
 
-The library never sees the browser key. `signer.connect` receives the PKCE `codeChallenge`, never the
+The library never sees the master key. `signer.connect` receives the PKCE `codeChallenge`, never the
 verifier, so the one-time code the signer returns is useless to it. The signer builds its
 statements with [`@coasys/identity-wasm`](../identity-wasm).
 

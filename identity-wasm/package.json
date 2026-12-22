@@ -1,6 +1,6 @@
 {
   "name": "@coasys/identity-wasm",
-  "description": "The new device's side of did:scid:coasys:1 for the browser: key log replay, the device link steps, the private record, signing inputs. WASM; it never holds a signing key",
+  "description": "The master key holder's side of did:scid:coasys:1 for the coasys.id site: a new master and its words, the key log, the cloud-device link steps, the master-signed web login. WASM, built from the Rust core",
   "license": "CAL-1.0",
   "type": "module",
   "main": "pkg/identity.js",

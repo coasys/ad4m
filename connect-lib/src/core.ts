@@ -12,7 +12,7 @@ export type Ad4mConnectOptions = {
   /** What the person is shown of the app. Default: the page's title. */
   appInfo?: { name?: string; description?: string; iconPath?: string };
   /**
-   * Holds the person's browser key and signs. The app provides it. Without one, `connect()`
+   * Has the person's master key sign the web login. The app provides it. Without one, `connect()`
    * refuses; `connectAsGuest` needs none.
    */
   signer?: ConnectSigner;
@@ -36,8 +36,8 @@ function executorBase(url: string): string {
 type Session = { grantId: string; expiresAt: number };
 
 /**
- * The app's side of Coasys Connect: it asks the app's signer to sign the person in with the
- * browser key, redeems the one-time code the signer answers with the PKCE verifier that never left
+ * The app's side of Coasys Connect: it asks the app's signer to sign the person in
+ * (a master-signed web login), redeems the one-time code the signer answers with the PKCE verifier that never left
  * this object, and keeps the session (one hour) fresh through the signer. The token lives in this
  * object's memory, never in storage.
  *

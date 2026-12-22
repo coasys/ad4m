@@ -92,7 +92,7 @@ members, and no others:
 
 | `op` | Members | Signed by |
 |---|---|---|
-| `incept` | `kind: "human"`, `master` (signing multikey), `next` (commitment), `add` (one or more device keys, no bot key) | master #0 and each listed device key |
+| `incept` | `kind: "human"`, `master` (signing multikey), `next` (commitment), `add` (the device keys the person starts with, none or more, no bot key) | master #0 and each listed device key |
 | `add` | `add` (exactly one device key), `offer` (offer id), `coSig` (the claim co-signature of device linking) | the current master key |
 | `revoke` | `revoke` (one or more device key ids), `since` (integer ms since the epoch; left out when absent) | the current master key |
 | `unlink` | `unlink` (one device key id) | the current master key, or the named key itself |
@@ -168,7 +168,8 @@ rule. Each rule names the error that the reference implementation returns
 - **K1** It is an `incept` (`Format(NotIncept)`), and its `scid` is the SCID of section 4
   (`Format(Scid)`).
 - **K2** `master` is an Ed25519 signing key (`UnsupportedKeyType`); `next` is a SHA-256
-  multihash (`Format(BadHash)`); `add` lists at least one key (`Format(EmptyAdd)`).
+  multihash (`Format(BadHash)`). `add` may list no key: a person who starts at the coasys.id site
+  has no device key until a host makes one.
 - **K3** No listed key carries the bot mark (`BotInIncept`).
 - **K4** It carries one proof by `m0` and one by each listed key, and no other
   (`MissingProof`, `BadProof`).

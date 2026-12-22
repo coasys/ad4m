@@ -1,8 +1,8 @@
 # Connect
 
-`@coasys/connect` (directory `connect-lib/`) is the app's side of Coasys Connect on the web. `Ad4mConnect.connect()` asks the app's signer (the app's own page holds the browser key) to sign the person in, redeems the one-time code with a PKCE verifier, and builds an `Ad4mClient` with the token. The token stays in the object's memory.
+`@coasys/connect` (directory `connect-lib/`) is the app's side of Coasys Connect on the web. `Ad4mConnect.connect()` asks the app's signer (the coasys.id site has the person's master key sign a web login) to sign the person in, redeems the one-time code with a PKCE verifier, and builds an `Ad4mClient` with the token. The token stays in the object's memory.
 
-**Why:** The browser key stays in the app's own page, behind the signer. The app redeems the code with a verifier the signer never sees.
+**Why:** The master key stays on the coasys.id site, behind the signer; no device key is ever in a browser. The app redeems the code with a verifier the signer never sees.
 
 **Parent:** [TypeScript SDK](README.md)
 

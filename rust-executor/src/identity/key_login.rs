@@ -1,11 +1,13 @@
-//! Login with a device key, and the end of the sessions of a key that stops being valid.
+//! Login with a device key or, for the web, the master key, and the end of the sessions of a key
+//! that stops being valid.
 //!
-//! A native app asks `user.sessionChallenge` for a one-use challenge, signs a [`KeyStatement`]
-//! with one of its person's device keys under `coasys:session`, and sends it to
+//! An app asks `user.sessionChallenge` for a one-use challenge, signs a [`KeyStatement`]
+//! with one of its person's device keys (the master key too, when the statement is a web
+//! login: it never signs a native one) under `coasys:session`, and sends it to
 //! `user.loginWithKey`. The executor checks, in order: the challenge (consumed whatever
 //! follows), the audience (its own DID, an `audience` origin it answers at ([`Audiences`]),
 //! `issuedAt` within [`CLOCK_SKEW`] of its clock), the signature, the key (a device key of the
-//! named log, valid at the log's trusted seq, without the bot mark, read at most [`LOGIN_MAX_AGE`] ago,
+//! named log (a master key of it, for a web login), valid at the log's trusted seq, without the bot mark, read at most [`LOGIN_MAX_AGE`] ago,
 //! or read again when that read does not list it), then the role:
 //!
 //! - the identity is the operator record's: the operator role ([`KeyGrant::Operator`]);
@@ -110,7 +112,8 @@ pub enum KeyLoginError {
     NoAudience,
     /// The signature does not hold under the statement's key.
     Signature,
-    /// The key is not a valid device key of the named log at its trusted seq, or a bot's.
+    /// The key is not a valid device key of the named log at its trusted seq (nor its current
+    /// master key, for a web login), or a bot's, or a master key signing a native statement.
     Key,
     /// The identity has no role on this executor.
     NotKnown,
@@ -646,6 +649,14 @@ pub fn signature_holds(proof: &SignedKeyStatement) -> bool {
     ad4m_identity_core::verify_signed(SESSION_DOMAIN, &proof.statement, &proof.statement.key, &sig)
 }
 
+/// Whether `key` may sign a statement for `client`: a device key either way, a master key only
+/// for a web page. The person's master key lives in the apps that hold it (the desktop, the
+/// phone, the sign-in site); it signs a web login, never a native one, and never holds the
+/// operator role.
+fn may_sign_for(key: &SessionKey, client: &SessionClient) -> bool {
+    !key.master || matches!(client, SessionClient::Web { .. })
+}
+
 /// The verdict of the statement's key in the statement's log, at most [`LOGIN_MAX_AGE`] old, or
 /// read now when that log does not list the key.
 async fn admitted_key(
@@ -675,7 +686,7 @@ async fn admitted_key(
         SessionKeyError::NotListed => KeyLoginError::Key,
         SessionKeyError::StoreUnavailable => KeyLoginError::StoreUnavailable,
     })?;
-    if !found.admits() {
+    if !found.admits() || !may_sign_for(&found, &statement.client) {
         return Err(KeyLoginError::Key);
     }
     Ok(found)
@@ -1055,7 +1066,7 @@ pub async fn renew(
         now
     };
     let key = match read {
-        Ok(key) if key.admits() => key,
+        Ok(key) if key.admits() && may_sign_for(&key, &statement.client) => key,
         Ok(_) | Err(SessionKeyError::NotListed) => {
             end(&grant);
             return Err(KeyLoginError::Key);
@@ -2140,12 +2151,28 @@ mod tests {
             &self,
             app: Option<StatementApp>,
         ) -> Result<LoginWithKeyResult, KeyLoginError> {
-            let mut statement = self.web_statement(&self.phone, WEB_ORIGIN);
+            self.web_login_by(&self.phone, app).await
+        }
+
+        /// [`World::web_login`] signed by `key`.
+        async fn web_login_by(
+            &self,
+            key: &SigningKey,
+            app: Option<StatementApp>,
+        ) -> Result<LoginWithKeyResult, KeyLoginError> {
+            let mut statement = self.web_statement(key, WEB_ORIGIN);
             statement.app = app;
-            let mut params = params(signed(statement, &self.phone));
+            let mut params = params(signed(statement, key));
             // A web login's capabilities are the statement's.
             params.app.capabilities = None;
             super::login(&self.service, params, now()).await
+        }
+
+        /// The log `events` the store serves and the cache has accepted, as after the store
+        /// takes them in.
+        async fn store_takes(&self) {
+            *self.store.events.lock().unwrap() = self.log.events.clone();
+            accept_signed(&self.service.cache, &self.log.events).await;
         }
 
         /// A web login that must answer a code.
@@ -2509,6 +2536,81 @@ mod tests {
             "an origin that is not normalised"
         );
         assert_eq!(live_grants_of(&world.phone), 0);
+        no_operator();
+    }
+
+    // The identity's master key signs a web login (the sign-in site holds it): the grant is the
+    // local agent's, bound to the master key, and the code redeems as any web login's does.
+    #[tokio::test]
+    async fn a_master_key_signs_a_web_login() {
+        let (world, _bound) = main_agent_world(160).await;
+        let master = world.log.master.clone();
+        let code = match world.web_login_by(&master, Some(web_app())).await.unwrap() {
+            LoginWithKeyResult::Code(code) => code,
+            LoginWithKeyResult::Session(_) => panic!("a web login answered a token"),
+        };
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        assert_eq!(session.role, SessionRole::App);
+        assert_eq!(session.scid, world.did);
+        let opened = open(&session.token).unwrap();
+        assert!(!opened.is_operator());
+        assert_eq!(
+            opened.principal,
+            Principal::Agent(AgentContext::main_agent())
+        );
+        assert_eq!(
+            live_grants_of(&master),
+            1,
+            "the grant is bound to the master key"
+        );
+        no_operator();
+    }
+
+    // A master key never signs a native login, whether or not the log is read fresh, and a web
+    // login by a device key still works beside it.
+    #[tokio::test]
+    async fn a_master_key_never_signs_a_native_login_and_a_device_key_still_signs_a_web_one() {
+        let (world, _bound) = main_agent_world(162).await;
+        let master = world.log.master.clone();
+        assert_eq!(
+            world.login_as(&master).await.unwrap_err(),
+            KeyLoginError::Key
+        );
+        assert_eq!(live_grants_of(&master), 0);
+        // The device key's web login answers a code that redeems.
+        let web = world.web_code().await;
+        assert!(redeem(&world, &web.code, VERIFIER, now()).is_ok());
+        no_operator();
+    }
+
+    // A master key rotated away ends the grants it signed, as a revoked device key does, and
+    // signs no new login; the master that took its place does.
+    #[tokio::test]
+    async fn a_rotated_master_key_signs_no_login_and_its_grants_end() {
+        let (mut world, _bound) = main_agent_world(164).await;
+        let old = world.log.master.clone();
+        let code = match world.web_login_by(&old, Some(web_app())).await.unwrap() {
+            LoginWithKeyResult::Code(code) => code,
+            LoginWithKeyResult::Session(_) => panic!("a web login answered a token"),
+        };
+        let session = redeem(&world, &code.code, VERIFIER, now()).unwrap();
+        let opened = open(&session.token).unwrap();
+        assert!(opened.check().is_ok());
+        assert_eq!(live_grants_of(&old), 1);
+
+        world.log.rotate_master();
+        let new = world.log.next_master.clone();
+        world.store_takes().await;
+        // The cache's change may already have ended the grant; the re-check ends it in any case.
+        recheck_key_grants(&world.service, now(), &RecheckAttempts::default()).await;
+        assert_eq!(live_grants_of(&old), 0, "the rotated master's grant ended");
+        assert!(opened.check().is_err());
+        assert_eq!(
+            world.web_login_by(&old, Some(web_app())).await.unwrap_err(),
+            KeyLoginError::Key,
+            "the old master signs no login"
+        );
+        assert!(world.web_login_by(&new, Some(web_app())).await.is_ok());
         no_operator();
     }
 
@@ -2980,7 +3082,7 @@ mod tests {
             world.login_as(&stranger).await.unwrap_err(),
             KeyLoginError::Key
         );
-        // The master key: it signs the log, never for the person.
+        // The master key signs a web login only: a native statement of it is refused.
         let master = world.log.master.clone();
         assert_eq!(
             world.login_as(&master).await.unwrap_err(),

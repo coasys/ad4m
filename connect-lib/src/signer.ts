@@ -1,8 +1,9 @@
 /**
- * The signer: what the app passes to the library, because the person's browser key lives in the
- * app's own page (its origin), not in this library. The library makes the PKCE verifier and
- * challenge, redeems the one-time code and renews the session; the signer holds the key, asks
- * the person, and signs the statements the executor checks.
+ * The signer: what the app passes to the library, because the person's master key (sealed in
+ * the browser, on the coasys.id site) is not in this library and no device key is ever in a
+ * browser. The library makes the PKCE verifier and challenge, redeems the one-time code and
+ * renews the session; the signer asks the person and has the master key sign the web login
+ * statements the executor checks.
  *
  * Nothing the signer returns is secret: the one-time `code` is useless without the PKCE
  * `codeVerifier`, which never leaves the library.
@@ -47,7 +48,7 @@ export type RenewRequest = {
   grantId: string;
 };
 
-/** The `renew` statement, signed with the browser key. The library sends it to the executor. */
+/** The `renew` statement, signed by the master key. The library sends it to the executor. */
 export type RenewProof = {
   proof: SignedKeyStatement;
 };

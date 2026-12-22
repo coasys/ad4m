@@ -1620,7 +1620,7 @@ jobs:
 
   # Identity end to end: a real identity-store and three executors (create, link,
   # first-link refusal, revoke, a store restored behind the cache, cache after restart), then
-  # the web login suite (a browser key held in JS, a fake app registry, the code and PKCE) and
+  # the web login suite (a master-signed login from identity-wasm, the code and PKCE) and
   # the custody service's live tests against the same binaries.
   # No Holochain. The suite builds identity-store and the holder example with cargo.
   integration-tests-identity:

@@ -1,8 +1,8 @@
 # @coasys/connect
 
 The app's side of Coasys Connect on the web. It replaces `@coasys/ad4m-connect`: no dialog, no
-host browser, no token in storage. The browser key is in the app's own page, behind a signer the
-app passes in; this library has no frame and no postMessage.
+host browser, no token in storage. The master key is sealed in the browser on coasys.id, behind a
+signer the app passes in (no device key is ever in a browser); this library has no frame and no postMessage.
 
 ## Flow (`src/core.ts`)
 
@@ -11,7 +11,7 @@ app passes in; this library has no frame and no postMessage.
 1. Make `codeVerifier` (32 random bytes, `src/pkce.ts`); `codeChallenge` = base64url SHA-256 of
    the verifier (RFC 7636 S256).
 2. `signer.connect({app, origin, capabilities, codeChallenge, signal})` (types in
-   `src/signer.ts`). The signer asks the person, signs the login with the browser key and answers
+   `src/signer.ts`). The signer asks the person, has the master key sign the web login and answers
    a `ConnectGrant`: the executor URL, the one-time code and the person's DID.
 3. `user.redeemCode {code, codeVerifier}` on an anonymous client at that executor (http, https,
    ws, wss only). Build the `Ad4mClient` with the token.

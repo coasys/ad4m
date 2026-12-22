@@ -20,7 +20,7 @@ export { isEmbedded } from './utils';
  * ```typescript
  * const { core, client } = getAd4mConnect({
  *   appId: 'coasys-app',
- *   signer, // the app's own ConnectSigner: it holds the browser key
+ *   signer, // the app's own ConnectSigner: it has the master key sign the web login
  *   capabilities: [{ with: { domain: '*', pointers: ['*'] }, can: ['*'] }],
  * });
  * core.addEventListener('authstatechange', (e) => console.log((e as CustomEvent).detail));

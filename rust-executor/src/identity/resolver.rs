@@ -854,6 +854,10 @@ pub struct SessionKey {
     pub verdict: KeyVerdict,
     /// The key carries the bot mark at the trusted seq.
     pub bot: bool,
+    /// The key is a master key of the log (`m1`), not a device key. Only a web login admits it:
+    /// a master key signs for the person only in the browser of the site that holds it, never
+    /// in a native sign-in (`key_login::admitted_key`).
+    pub master: bool,
     /// The trusted seq the verdict was read at.
     pub head_seq: u64,
     /// When (Unix seconds) the store last answered this log: the last successful check, which
@@ -881,7 +885,10 @@ pub enum SessionKeyError {
     StoreUnavailable,
 }
 
-/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`. A master key is not a device key and is never listed here.
+/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`: a device
+/// key, or a master key of the log (`master` set, for the caller to admit or refuse by what the
+/// statement is for). A master rotated out or past the end of the log reads as revoked, as a
+/// revoked device key does.
 pub fn session_key_in(
     scid: &str,
     state: &ad4m_identity_core::KeyState,
@@ -889,14 +896,26 @@ pub fn session_key_in(
     key: &str,
     checked_at: u64,
 ) -> Result<SessionKey, SessionKeyError> {
-    let id = device_key_id(state, key).ok_or(SessionKeyError::NotListed)?;
-    if state.keys.get(&id).is_none_or(|r| r.added > trusted) {
+    let (id, master) = match device_key_id(state, key) {
+        Some(id) => (id, false),
+        None => match state.masters.iter().find(|m| m.sign == key) {
+            Some(m) => (m.id.clone(), true),
+            None => return Err(SessionKeyError::NotListed),
+        },
+    };
+    let added = if master {
+        state.masters.iter().find(|m| m.id == id).map(|r| r.added)
+    } else {
+        state.keys.get(&id).map(|r| r.added)
+    };
+    if added.is_none_or(|added| added > trusted) {
         return Err(SessionKeyError::NotListed);
     }
     Ok(SessionKey {
         scid: scid.to_string(),
         verdict: super::verdict::key_verdict(state, trusted, key),
         bot: state.is_bot(&id),
+        master,
         key_id: id,
         head_seq: trusted,
         checked_at,

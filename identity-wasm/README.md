@@ -1,34 +1,30 @@
 # @coasys/identity-wasm
 
-The new device's side of `did:scid:coasys:1` for the browser, as WebAssembly: replay a key log
-(signatures, receipts), take the link steps of a new device, open the private record and list
-the devices that can answer a sign-in. It never holds a signing key: it returns the bytes to
-sign, and WebCrypto signs them with a key that cannot be exported.
+The master key holder's side of `did:scid:coasys:1` for the coasys.id site, as WebAssembly, built
+from `ad4m-identity-core`: make a master key and its 12 recovery words, create the key log, link a
+host's managed agent as a cloud device (open a node offer, check the host's claim, sign the `add`)
+and sign a web login. The master key is the 16-byte seed of the words; it is the only secret, and the
+site seals it in the browser. No device key is ever in a browser.
 
 ```ts
-import init, { EncKey, KelChain, deviceString, newR, preInboxAddress, preInboxBytes,
-  preInboxHeader, openMessage, ticketScid, checkMessage, claimBytes, claim, matchCode,
-  openRecord, pickerDevices, proofValue } from "@coasys/identity-wasm";
+import init, { newMaster, masterWords, masterSeedFromWords, createLog, openNodeOffer,
+  checkClaim, signAdd, signStoreRequest, signWebLogin, KelChain } from "@coasys/identity-wasm";
 
 await init(); // loads identity_bg.wasm next to the module
 
-const enc = EncKey.generate();               // X25519; the only secret held in WASM memory
-const text = deviceString(signMultikey, enc.multikey(), newR(), exp, hint, storeUrl);
-
-const address = preInboxAddress(signMultikey, r);
-const auth = { address, sign: signMultikey, r, store, method: "GET", path, nonce, expires };
-const sig = proofValue(new Uint8Array(await crypto.subtle.sign("Ed25519", key, preInboxBytes(auth))));
-const header = preInboxHeader(auth, sig);    // X-Coasys-Inbox
+const { seed, publicKeyMultibase } = newMaster();     // seed: Uint8Array (16 bytes)
+const words = masterWords(seed);                      // string[] (12)
+const { scid, did, events } = createLog(seed);        // event 0, no devices yet
+const { signedOffer, offerString } = openNodeOffer(seed, events, storeUrl, nowSeconds);
+const checked = checkClaim(signedOffer, claimView);   // { matchCode, deviceKey, encKey, canKeepMaster, hint? }
+const add = signAdd(seed, events, signedOffer, claimView);
+const { statement, sig } = signWebLogin(seed, unsignedStatement); // client.kind "web" only
 ```
 
-Exports (see `pkg/identity.d.ts`): `EncKey`, `KelChain` / `KelHandle` (`deviceKeyId`),
-`deviceString`, `newR`, `preInboxAddress`, `preInboxBytes`, `preInboxHeader`, `openMessage`,
-`ticketScid`, `checkMessage`, `claimBytes`, `claim`, `matchCode`, `bodyHash`, `requestBytes`,
-`requestHeader`, `openRecord`, `pickerDevices`, `statementBytes`, `signedStatement`,
-`ed25519Multikey`, `x25519Multikey`, `proofValue`. `openMessage` and `matchCode` take the device
-string's `r`; `openRecord` takes what the device has accepted of the record so far (`seen`, or
-`undefined` for a first read) and returns `{ record, seen }`: keep `seen` for the next read, which
-refuses an older record. A failure throws `{ code, reason, detail }`.
+Exports (see `pkg/identity.d.ts`): `newMaster`, `masterWords`, `masterSeedFromWords`, `createLog`,
+`openNodeOffer`, `signStoreRequest` (the `X-Coasys-Request` header value for the store, signed by the
+master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `KelChain` / `KelHandle` (replay
+and read a log), `ed25519Multikey`. A failure throws `{ code, reason, detail }`.
 
 Build: `pnpm --filter @coasys/identity-wasm build` (Rust, the `wasm32-unknown-unknown` target and
 the `wasm-bindgen` CLI at the version `Cargo.lock` pins).

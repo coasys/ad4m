@@ -41,8 +41,10 @@ This flow ensures that:
 ### Using @coasys/connect
 
 A web app signs in with `@coasys/connect`. The person does not type a code: the app passes the
-library a signer that holds the person's browser key in the app's own page. The signer asks the
-person, and the browser key signs the login.
+library a signer that has the person's master key sign the login. The master key is sealed in the
+browser on the coasys.id site; no device key is ever in a browser. The signer asks the person, and
+the master key signs a web login. The first time, the site also links the host's managed agent as
+a device of the identity (the host makes and keeps that key).
 
 ```js
 import { getAd4mConnect } from "@coasys/connect";
@@ -61,7 +63,7 @@ How it works:
 
 1. The library makes a random PKCE `codeVerifier`, and gives the signer the SHA-256
    `codeChallenge` (RFC 7636). The verifier stays in the library.
-2. The signer signs a `user.loginWithKey` statement with the person's browser key. The
+2. The signer signs a `user.loginWithKey` statement with the person's master key. The
    statement names the page's origin, the app's id and the capabilities it asks for, and the
    executor answers the signer with a one-time **code** (60 seconds, one use), not a token.
    The executor grants exactly the signed capabilities. It reads no app registry: the app id
@@ -74,7 +76,8 @@ How it works:
 
 A web grant is a normal app grant on the agent that speaks for the identity, limited to the
 capabilities the app asked for. A web login never holds the operator role, also not on the
-operator's own identity. A web login needs no service besides the executor.
+operator's own identity, and a master key signs no native login. A web login needs no service
+besides the executor. When the person rotates the master key, the old master's web sessions end.
 
 Old versions of the previous Connect package kept the token in `localStorage`. `@coasys/connect`
 removes those keys when it starts.

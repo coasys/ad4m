@@ -19,6 +19,9 @@ pub const MAX_CLOCK_SKEW_S: u64 = 300;
 /// The lifetime a poster gives a request it posts: [`REQUEST_TTL_S`] less [`MAX_CLOCK_SKEW_S`],
 /// so a store whose clock is behind the poster's still accepts it.
 pub const REQUEST_POST_TTL_S: u64 = REQUEST_TTL_S - MAX_CLOCK_SKEW_S;
+/// How long a store request a master key signs for a read or a publish stays valid (the store
+/// takes at most 300 s).
+pub const STORE_REQUEST_TTL_S: u64 = 60;
 /// Open requests per identity.
 pub const MAX_OPEN_REQUESTS: usize = 16;
 /// Open requests per posting device key. A device needs few at once: one `send-master` (a new
@@ -151,6 +154,42 @@ pub struct StoreRequest {
 pub struct SignedStoreRequest {
     pub req: StoreRequest,
     pub sig: String,
+}
+
+/// A store request for `method path` with `body` (empty for a read or a deletion) by the key
+/// `by` names, signed by `signer`, valid from `now` for `ttl_s`. `nonce` is a fresh
+/// random text; `store` is the `did:key` of the store the request is for. The holder side of the
+/// master key signs its list and publish requests with this.
+#[cfg(feature = "build")]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request(
+    signer: &dyn crate::build::Signer,
+    did: &str,
+    store: &str,
+    by: &crate::link::SignedBy,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    nonce: String,
+    now: u64,
+    ttl_s: u64,
+) -> Result<SignedStoreRequest, crate::DomainError> {
+    let req = StoreRequest {
+        did: did.to_string(),
+        store: store.to_string(),
+        key_id: by.key_id.clone(),
+        kel_seq: by.kel_seq,
+        kel_hash: by.kel_hash.clone(),
+        method: method.to_string(),
+        path: path.to_string(),
+        body_hash: hash_bytes(body),
+        nonce,
+        expires: now + ttl_s,
+    };
+    let sig = ad4m_hash_chain::encode_proof_value(
+        &signer.sign(&crate::signing_bytes(REQUEST_DOMAIN, &req)?),
+    );
+    Ok(SignedStoreRequest { req, sig })
 }
 
 /// One request of the box as a store lists it (`GET /v1/requests/{scid}`): the posted body and

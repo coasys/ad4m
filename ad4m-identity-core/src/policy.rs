@@ -48,8 +48,6 @@ pub enum FormatError {
     NotIncept,
     #[error("an incept may only open a log")]
     InceptAfterGenesis,
-    #[error("an incept must list at least one device key")]
-    EmptyAdd,
     #[error("a revoke must name at least one key")]
     EmptyRevoke,
     #[error(
@@ -140,7 +138,6 @@ impl FormatError {
             FormatError::Scid { .. } => "Scid",
             FormatError::NotIncept => "NotIncept",
             FormatError::InceptAfterGenesis => "InceptAfterGenesis",
-            FormatError::EmptyAdd => "EmptyAdd",
             FormatError::EmptyRevoke => "EmptyRevoke",
             FormatError::TooLarge(_) => "TooLarge",
         }
@@ -248,9 +245,6 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         return Err(FoldError::UnsupportedKeyType);
     }
     check_hash(next)?;
-    if add.is_empty() {
-        return Err(FormatError::EmptyAdd.into());
-    }
     let mut state = KeyState {
         did: format!("{DID_PREFIX}{}", event.scid),
         scid: event.scid.clone(),

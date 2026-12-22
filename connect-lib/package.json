@@ -1,6 +1,6 @@
 {
   "name": "@coasys/connect",
-  "description": "Sign a web app in with the person's own browser key: asks the app's signer to sign in, redeems its one-time code and keeps the session fresh",
+  "description": "Sign a web app in with the person's master key (held by the app's signer): asks the app's signer to sign in, redeems its one-time code and keeps the session fresh",
   "license": "CAL-1.0",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

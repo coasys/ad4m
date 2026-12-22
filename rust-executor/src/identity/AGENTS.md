@@ -75,13 +75,13 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   lives in the pending entry); a wrong try spends the code. **A web login never holds the
   operator role**, also on the operator record's identity: it gets the grant of the agent that
   speaks for the identity, within the capabilities it asked for (`not-known` when none does).
-  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. The executor cannot tell a browser key from a device key (`KeyRecord` has no such mark), so a browser key's signing only web statements is the app's signer's rule: a native statement from it would get the operator role on the operator identity. A web renewal statement
+  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. A web statement is signed by a master key (`SessionKey::master`): `may_sign_for` admits a master only for a web statement, so a native statement from it is refused and a master never gets the operator role. A rotated-away master reads as revoked and ends its grants. A web renewal statement
   must name that origin (`grant`; a native statement never renews a web grant).
   A login for a key the cached log does not list reads the store once more, at most once per
   identity per `UNLISTED_READ_FLOOR` (`Resolver::unlisted_read_due`). `agent.signSessionStatement`
   stays native-only. `tests/js/tests/identity-web-login.test.ts` runs it against a real
-  executor: a browser key held in
-  JS that claims the holder's offer and signs every statement itself (nothing asks the
+  executor: the master seed comes back from the
+  holder's 12 words, `@coasys/identity-wasm` signs every web statement (nothing asks the
   executor to sign).
 - The cache only extends a log. A different event at a held seq that holds (below) records a
   fork, appends nothing and fires `identity-fork` once per fork, to the sessions of the

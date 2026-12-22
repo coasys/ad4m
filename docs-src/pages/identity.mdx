@@ -102,7 +102,7 @@ A device key can open a session on an executor. The app needs no password and no
 3. The executor checks the signature, and checks in the log that the key is a valid device key.
 4. The executor answers with a **grant** and a token. The grant lasts one hour. The app **renews** it with a new challenge.
 
-The identity of the key decides the session. The operator's identity gets the operator's session. An identity that has an agent on the executor gets a session as that agent, with the capabilities the app asks for. Any other identity is refused.
+A web page logs in the same way, but its statement is signed by the master key (on the coasys.id site) and the executor admits that for a web statement only: a master key never signs a native login and never gets the operator's session. The identity of the key decides the session. The operator's identity gets the operator's session. An identity that has an agent on the executor gets a session as that agent, with the capabilities the app asks for. Any other identity is refused.
 
 The session ends with its grant, at logout, or when the key stops being valid. After a revoke, an unlink or a lock-out, the executor ends the session as soon as it learns of it. It also checks each session every few minutes. An app that the person approves in such a session loses its access with the same key. The person can also end all sessions of the identity on that executor. A session also ends when the executor cannot read the log for an hour. A bot key cannot log in. An executor that is reachable over a network needs configured public origins before it accepts key logins.
 

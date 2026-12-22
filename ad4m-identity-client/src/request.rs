@@ -2,18 +2,17 @@
 //! executor accepted its head from, the master key's position at the head, and a store request
 //! signed by the master key there.
 
-use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes, Head};
+use ad4m_hash_chain::{canonical_json, Head};
 use ad4m_identity_core::link::SignedBy;
-use ad4m_identity_core::{event_hash, signing_bytes, Event, KelChain, KeyId, Op, REQUEST_DOMAIN};
-use ad4m_ldk::identity::{RequestBody, SignedHead, SignedRequest};
+use ad4m_identity_core::{event_hash, Event, KelChain, KeyId, Op};
+use ad4m_ldk::identity::{SignedHead, SignedRequest};
 use serde::Serialize;
 
 use crate::executor::{ExecutorRpc, RpcError, ViaExecutor};
 use crate::vault::{MasterSigner, Vault, VaultError};
 use crate::{fold, ClientError, Random};
 
-/// How long a signed store request stays valid (the store takes at most 300 s).
-pub(crate) const REQUEST_TTL_S: u64 = 60;
+pub(crate) use ad4m_identity_core::requests::STORE_REQUEST_TTL_S as REQUEST_TTL_S;
 
 /// `len` random bytes, base58btc.
 pub(crate) fn b58_random(random: &dyn Random, len: usize) -> String {
@@ -562,20 +561,20 @@ pub(crate) fn master_request(
     random: &dyn Random,
     now: u64,
 ) -> Result<SignedRequest, ClientError> {
-    let req = RequestBody {
-        did: at.did.to_string(),
-        store: at.store.to_string(),
-        key_id: at.by.key_id.clone(),
-        kel_seq: at.by.kel_seq,
-        kel_hash: at.by.kel_hash.clone(),
-        method: method.into(),
-        path: path.into(),
-        body_hash: hash_bytes(body),
-        nonce: b58_random(random, 16),
-        expires: now + REQUEST_TTL_S,
-    };
-    let bytes =
-        signing_bytes(REQUEST_DOMAIN, &req).map_err(|e| ClientError::Protocol(e.to_string()))?;
-    let sig = encode_proof_value(&signer.sign(&bytes));
-    Ok(SignedRequest { req, sig })
+    let signed = ad4m_identity_core::requests::sign_request(
+        signer,
+        at.did,
+        at.store,
+        at.by,
+        method,
+        path,
+        body,
+        b58_random(random, 16),
+        now,
+        REQUEST_TTL_S,
+    )
+    .map_err(|e| ClientError::Protocol(e.to_string()))?;
+    // The same members: the wire type is the core's signed store request.
+    let signed = serde_json::to_value(&signed).map_err(|e| ClientError::Protocol(e.to_string()))?;
+    serde_json::from_value(signed).map_err(|e| ClientError::Protocol(e.to_string()))
 }

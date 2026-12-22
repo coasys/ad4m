@@ -1,15 +1,16 @@
 /**
- * A web login end to end (Coasys Connect): a page signs in with the person's browser key, the
- * executor answers a one-time code, and the page redeems it with its PKCE verifier. One executor
- * with no Holochain, a real identity-store this suite starts, and the centralized agent language.
- * No app registry is read: a web login never gets the operator role.
+ * A web login end to end (Coasys Connect): the coasys.id site signs a page in with the person's
+ * master key, the executor answers a one-time code, and the page redeems it with its PKCE
+ * verifier. One executor with no Holochain, a real identity-store this suite starts, and the
+ * centralized agent language. No app registry is read: a web login never gets the operator role.
  *
- * The person's identity is made by the identity-client holder on the executor. The browser key
- * lives here, in JS, as in an app's signer: it claims the holder's offer at the store with its
- * own co-signature, the holder confirms it as a `browser` device, and every statement is signed
- * here with that key. Nothing in the test asks the executor to sign.
+ * The person's identity is made by the identity-client holder on the executor, which also hands
+ * out the 12 recovery words. The site's side is `@coasys/identity-wasm` (built from the Rust
+ * core): the master seed comes back from the words and `signWebLogin` signs every web statement
+ * here. Nothing in the test asks the executor to sign, and no device key is made in JS.
  *
- * Needs `pnpm run prepare-test-local` first (the centralized agent language).
+ * Needs `pnpm run prepare-test-local` first (the centralized agent language) and the built
+ * `identity-wasm` package (`pnpm --filter @coasys/identity-wasm build`).
  */
 import WS from "ws";
 import { expect } from "chai";
@@ -26,76 +27,18 @@ import { buildIdentityTools, Holder, IdentityStore } from "../helpers/identity";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
 const SEED_PATH = path.join(TEST_DIR, "identityWebLoginBootstrapSeed.json");
+const IDENTITY_WASM = path.join(__dirname, "..", "..", "..", "identity-wasm", "pkg");
 
 const APP_ID = "web-login-test-app";
 const APP_ORIGIN = "https://app.example";
 const OTHER_ORIGIN = "https://other.example";
 const APP = {
     appName: "web login test",
-    appDesc: "a page signed in with its browser key",
+    appDesc: "a page signed in by the master key on the site",
     appDomain: "app.example",
 };
 /** What the page asks for: signed inside the statement, the grant is exactly this. */
 const CAPABILITIES = [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }];
-
-const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-
-function b58encode(bytes: Uint8Array): string {
-    let n = BigInt("0x" + Buffer.from(bytes).toString("hex") || "0");
-    let out = "";
-    while (n > 0n) {
-        out = B58[Number(n % 58n)] + out;
-        n /= 58n;
-    }
-    for (const byte of bytes) {
-        if (byte !== 0) break;
-        out = "1" + out;
-    }
-    return out;
-}
-
-function b58decode(text: string): Buffer {
-    let n = 0n;
-    for (const c of text) n = n * 58n + BigInt(B58.indexOf(c));
-    let hex = n.toString(16);
-    if (hex.length % 2) hex = "0" + hex;
-    const zeros = text.length - text.replace(/^1+/, "").length;
-    return Buffer.concat([Buffer.alloc(zeros), n === 0n ? Buffer.alloc(0) : Buffer.from(hex, "hex")]);
-}
-
-/** JSON Canonicalization Scheme for what this suite signs: objects, arrays, strings, integers, booleans. */
-function jcs(value: unknown): string {
-    if (Array.isArray(value)) return `[${value.map(jcs).join(",")}]`;
-    if (value && typeof value === "object") {
-        const entries = Object.entries(value as Record<string, unknown>)
-            .filter(([, v]) => v !== undefined)
-            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-        return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${jcs(v)}`).join(",")}}`;
-    }
-    return JSON.stringify(value);
-}
-
-function rawPublic(key: crypto.KeyObject): Buffer {
-    return Buffer.from(key.export({ format: "jwk" }).x!, "base64url");
-}
-
-function multikey(prefix: number[], key: crypto.KeyObject): string {
-    return "z" + b58encode(Buffer.concat([Buffer.from(prefix), rawPublic(key)]));
-}
-
-/** A browser's device key: Ed25519 to sign, X25519 for the identity's sealed messages. */
-class BrowserKey {
-    private readonly signer = crypto.generateKeyPairSync("ed25519");
-    private readonly enc = crypto.generateKeyPairSync("x25519");
-    readonly key = multikey([0xed, 0x01], this.signer.publicKey);
-    readonly encKey = multikey([0xec, 0x01], this.enc.publicKey);
-
-    /** `signing_bytes(domain, value)`: JCS of the value with the domain member, signed as a proof value. */
-    sign(domain: string, value: Record<string, unknown>): string {
-        const bytes = Buffer.from(jcs({ ...value, domain }));
-        return "z" + b58encode(crypto.sign(null, bytes, this.signer.privateKey));
-    }
-}
 
 /** The message of the refusal `call` ends in, or null when it succeeds. */
 async function refusal(call: () => Promise<unknown>): Promise<string | null> {
@@ -110,35 +53,40 @@ function pkce() {
     return { verifier, challenge: crypto.createHash("sha256").update(verifier).digest("base64url") };
 }
 
-describe("Identity: web login with the browser key (code, PKCE verifier, origin)", function () {
+describe("Identity: web login with the master key (code, PKCE verifier, origin)", function () {
     this.timeout(600_000);
 
     let store: IdentityStore;
     let holder: Holder;
     let node: { dataPath: string; ports: number[]; process: ChildProcess | null; client: Ad4mClient };
     let did = "";
-    const browser = new BrowserKey();
+    /** `@coasys/identity-wasm`, the site's code. */
+    let site: any;
+    /** The master seed the site rebuilds from the words, and its public key from the log. */
+    let seed: Uint8Array;
+    let masterKey = "";
 
-    /** The browser key's statement of `purpose` for a page at `origin`, signed here. */
+    /** The master key's statement of `purpose` for a page at `origin`, signed by the site's code. */
     async function statement(
         purpose: "login" | "renew",
         origin: string,
         extra: { codeChallenge?: string; grant?: string; app?: { appId: string; capabilities: unknown[] } },
+        client: Record<string, unknown> = { kind: "web", origin },
     ) {
         const challenge = await node.client.agent.sessionChallenge();
         const body = {
             v: 1,
             purpose,
             scid: did,
-            key: browser.key,
+            key: masterKey,
             executor: challenge.executor,
             audience: baseUrl(node.ports[0]),
             challenge: challenge.challenge,
-            client: { kind: "web", origin },
+            client,
             ...extra,
             issuedAt: Math.floor(Date.now() / 1000),
         };
-        return { statement: body, sig: browser.sign("coasys:session", body) } as any;
+        return site.signWebLogin(seed, body) as any;
     }
 
     /** A web login for a page at `origin` of the app `appId`: the code and the verifier. */
@@ -154,12 +102,18 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
 
     before(async () => {
         if (!fs.existsSync(TEST_DIR)) throw Error("run prepare-test-local before the web login suite");
-        const seed = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bootstrapSeed.json"), "utf8"));
-        seed.agentLanguage = fs
+        if (!fs.existsSync(path.join(IDENTITY_WASM, "identity_bg.wasm"))) {
+            throw Error("build the identity-wasm package before the web login suite");
+        }
+        site = await import(path.join(IDENTITY_WASM, "identity.js"));
+        await site.default({ module_or_path: fs.readFileSync(path.join(IDENTITY_WASM, "identity_bg.wasm")) });
+
+        const bootstrap = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bootstrapSeed.json"), "utf8"));
+        bootstrap.agentLanguage = fs
             .readFileSync(path.join(__dirname, "..", "scripts", "centralized-agent-language-hash"), "utf8")
             .trim();
-        if (!seed.agentLanguage) throw new Error("run prepare-test-local first: no centralized agent language");
-        fs.writeFileSync(SEED_PATH, JSON.stringify(seed));
+        if (!bootstrap.agentLanguage) throw new Error("run prepare-test-local first: no centralized agent language");
+        fs.writeFileSync(SEED_PATH, JSON.stringify(bootstrap));
         buildIdentityTools();
 
         const [storePort] = await getFreePorts(1);
@@ -183,7 +137,11 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
 
         holder = new Holder();
         await holder.send({ cmd: "connect", url: baseUrl(ports[0]), token: "" });
-        did = (await holder.send({ cmd: "create" })).did;
+        const created = await holder.send({ cmd: "create" });
+        did = created.did;
+        seed = site.masterSeedFromWords(String(created.words).split(" "));
+        const page = await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json();
+        masterKey = page.events[0].master;
     });
 
     after(async () => {
@@ -194,41 +152,17 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         if (store) deregisterPorts([store.port]);
     });
 
-    it("links a browser key held in JS: it claims the holder's offer, the holder lists it as a browser", async () => {
-        const opened = await holder.send({ cmd: "open", did, store: store.url });
-        const offer = JSON.parse(
-            b58decode(opened.offerString.slice(opened.offerString.indexOf("coasys:offer:1:") + "coasys:offer:1:".length)).toString(),
-        );
-        const claim = {
-            offerId: offer.offerId,
-            s: offer.s,
-            deviceKey: browser.key,
-            encKey: browser.encKey,
-            coSig: "",
-        };
-        claim.coSig = browser.sign("coasys:claim", {
-            scid: offer.scid,
-            offerId: offer.offerId,
-            deviceKey: browser.key,
-            encKey: browser.encKey,
-            canKeepMaster: false,
-        });
-        const claimed = await fetch(`${offer.store}/v1/offers/${offer.scid}/${offer.offerId}/claim`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(claim),
-        });
-        expect(claimed.status, await claimed.clone().text()).to.be.below(300);
-
-        const seen = await holder.send({ cmd: "waitClaim" });
-        expect(seen.deviceKey).to.equal(browser.key);
-        const confirmed = await holder.send({ cmd: "confirm", name: "Browser", kind: "browser" });
-        expect(confirmed.seq).to.equal(1);
-        const page = await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json();
-        expect(page.events).to.have.length(2);
+    it("rebuilds the master key from the 12 words: the site's key is the log's master", async () => {
+        expect(seed).to.have.length(16);
+        const chain = site.KelChain.fold((await (await fetch(`${store.url}/v1/logs/${did.split(":").pop()}`)).json()).events);
+        expect(chain.id()).to.equal(did.split(":").pop());
+        // A statement for a key the seed does not hold is refused before it is signed.
+        const foreign = site.newMaster();
+        expect(() => site.signWebLogin(seed, { v: 1, purpose: "login", key: foreign.publicKeyMultibase, client: { kind: "web", origin: APP_ORIGIN } }))
+            .to.throw();
     });
 
-    it("answers a code, not a token, to a web statement", async () => {
+    it("answers a code, not a token, to a master-signed web statement", async () => {
         const answer = await login();
         expect(answer.code).to.be.a("string").that.is.not.empty;
         expect(answer).to.not.have.property("token");
@@ -236,7 +170,7 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
         expect(answer.expiresAt).to.be.within(now, now + 61);
     });
 
-    it("redeems the code with the verifier: a working session of the browser key, once", async () => {
+    it("redeems the code with the verifier: an app session of the master key, once, never the operator", async () => {
         const { code, verifier } = await login();
         const session = await node.client.agent.redeemCode(code, verifier);
         expect(session.token).to.be.a("string").that.is.not.empty;
@@ -245,13 +179,33 @@ describe("Identity: web login with the browser key (code, PKCE verifier, origin)
 
         const client = new Ad4mClient(baseUrl(node.ports[0]), session.token);
         const info = await client.agent.currentSession();
-        expect(info.keyId).to.equal("d2");
+        expect(info.keyId).to.equal("m0");
         expect(info.scid).to.equal(did);
         expect(info.grantId).to.equal(session.grantId);
         expect((await client.identity.status()).did).to.equal(did);
 
         // The code is spent: a second redeem with the right verifier is refused.
         expect(await refusal(() => node.client.agent.redeemCode(code, verifier))).to.contain("code");
+    });
+
+    it("never takes the master key's signature on a native statement", async () => {
+        // The site's code refuses to sign one; a hand-made one, signed by the same master over the
+        // same bytes, is refused by the executor.
+        const challenge = await node.client.agent.sessionChallenge();
+        const native = {
+            v: 1, purpose: "login", scid: did, key: masterKey, executor: challenge.executor,
+            audience: baseUrl(node.ports[0]), challenge: challenge.challenge,
+            client: { kind: "native" }, issuedAt: Math.floor(Date.now() / 1000),
+        };
+        expect(() => site.signWebLogin(seed, native)).to.throw();
+        const web = await statement("login", APP_ORIGIN, {
+            codeChallenge: pkce().challenge,
+            app: { appId: APP_ID, capabilities: CAPABILITIES },
+        });
+        // The web signature does not cover a native statement.
+        const swapped = { statement: native, sig: web.sig };
+        expect(await refusal(() => node.client.agent.loginWithKey(swapped as any, { ...APP, capabilities: CAPABILITIES } as any)))
+            .to.not.be.null;
     });
 
     it("refuses capabilities beside a web statement, and a web statement that names no app", async () => {
