@@ -2362,7 +2362,9 @@ jobs:
   # host and a payer executor, a kitsune2 bootstrap server, a stub of the joining service's
   # `/now` and a signer of our own, the bundled alliance DNA. The progenitor sets the network up
   # (global definition, HF unit), a hosted user is refused with no credits, the host proposes a
-  # payment, the payer commits, the host settles and credits once. No model and no GPU; a real
+  # payment, the payer commits, the host settles and credits once, also across a crash or restart
+  # of either executor and with a payer that commits twice, to the wrong transaction, late or
+  # never. No model and no GPU; a real
   # DHT on loopback. Nightly only, in `nightly-llm-e2e`, in a serial group of its own. It builds
   # its own binaries: that pipeline has no `build` job.
   unyt-billing:

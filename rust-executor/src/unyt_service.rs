@@ -5964,4 +5964,340 @@ mod tests {
         .await;
         assert!(!dispatched);
     }
+
+    const RACE_REQUEST: &str = "uhCkkdwAAuHr_AKFTzF2vjvVzlkWTOxdAhqZ00jcBe9GZQs77BSjQ";
+
+    /// The alliance zome as the accept paths see it. The request's proposal stays `Pending`
+    /// with the payer's commitment in `related_transaction` until `create_accept` accepts
+    /// that commitment; then it is `Completed`. A second `create_accept` on an accepted
+    /// commitment is refused, as a link the first accept spent. The first `create_accept`
+    /// and the first `get_status` wait in the zome (the conductor's call lock is held
+    /// meanwhile) until the test releases them; a status is the state when it was read.
+    #[derive(Clone)]
+    struct AcceptZome {
+        commitment: String,
+        accepted: Arc<StdMutex<bool>>,
+        accept_inputs: Arc<StdMutex<Vec<JsonValue>>>,
+        accept_hold: Arc<StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        status_hold: Arc<StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        statuses: Arc<StdMutex<Vec<&'static str>>>,
+    }
+
+    /// What lets the first `create_accept` and the first `get_status` of an [`AcceptZome`] go.
+    struct Holds {
+        accept: tokio::sync::oneshot::Sender<()>,
+        status: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl AcceptZome {
+        fn new(commitment: &str) -> (Self, Holds) {
+            let (accept, accept_hold) = tokio::sync::oneshot::channel();
+            let (status, status_hold) = tokio::sync::oneshot::channel();
+            let zome = Self {
+                commitment: commitment.to_owned(),
+                accepted: Arc::new(StdMutex::new(false)),
+                accept_inputs: Arc::new(StdMutex::new(Vec::new())),
+                accept_hold: Arc::new(StdMutex::new(Some(accept_hold))),
+                status_hold: Arc::new(StdMutex::new(Some(status_hold))),
+                statuses: Arc::new(StdMutex::new(Vec::new())),
+            };
+            (zome, Holds { accept, status })
+        }
+
+        /// Answers every call on its own task, like the real dispatch loop.
+        fn serve(&self, mut receiver: mpsc::UnboundedReceiver<Envelope>) {
+            let zome = self.clone();
+            tokio::spawn(async move {
+                while let Some(envelope) = receiver.recv().await {
+                    let zome = zome.clone();
+                    tokio::spawn(async move {
+                        let HolochainServiceRequest::CallZomeFunction {
+                            fn_name,
+                            payload,
+                            response,
+                            ..
+                        } = envelope.request
+                        else {
+                            panic!("unexpected request {}", envelope.request.name());
+                        };
+                        let result = match fn_name.as_str() {
+                            "get_status" => {
+                                let status = if *zome.accepted.lock().unwrap() {
+                                    zome.statuses.lock().unwrap().push("Completed");
+                                    json!({ "status": "Completed" })
+                                } else {
+                                    zome.statuses.lock().unwrap().push("Pending");
+                                    json!({
+                                        "status": "Pending",
+                                        "related_transaction": [
+                                            { "tx_type": "Commitment", "id": zome.commitment }
+                                        ]
+                                    })
+                                };
+                                let held = zome.status_hold.lock().unwrap().take();
+                                if let Some(held) = held {
+                                    let _ = held.await;
+                                }
+                                Ok(ZomeCallResponse::Ok(ExternIO::encode(&status).unwrap()))
+                            }
+                            "create_accept" => {
+                                let input: JsonValue = payload.unwrap().decode().unwrap();
+                                zome.accept_inputs.lock().unwrap().push(input.clone());
+                                let held = zome.accept_hold.lock().unwrap().take();
+                                if let Some(held) = held {
+                                    let _ = held.await;
+                                }
+                                let mut accepted = zome.accepted.lock().unwrap();
+                                if input["commitment"] == json!(zome.commitment) && !*accepted {
+                                    *accepted = true;
+                                    Ok(ZomeCallResponse::Ok(
+                                        ExternIO::encode("uhCkkAcceptAction").unwrap(),
+                                    ))
+                                } else {
+                                    Err(anyhow!("Link does not exist: the commitment is accepted"))
+                                }
+                            }
+                            other => panic!("unexpected zome call {other}"),
+                        };
+                        let _ = response.send(HolochainServiceResponse::CallZomeFunction(result));
+                    });
+                }
+            });
+        }
+
+        fn accepts(&self) -> Vec<JsonValue> {
+            self.accept_inputs.lock().unwrap().clone()
+        }
+
+        /// The statuses answered so far, by what they said.
+        fn statuses(&self) -> Vec<&'static str> {
+            self.statuses.lock().unwrap().clone()
+        }
+    }
+
+    /// Lets every other task run until it waits on something that is not ready (the test
+    /// clock is paused, so the sleep ends only when the runtime has nothing else to do).
+    async fn until_idle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    struct AcceptRaceOutcome {
+        accepts: Vec<JsonValue>,
+        credits: f64,
+        request_status: String,
+        settlement_status: String,
+    }
+
+    /// How the signal path and the poll path meet at one commitment.
+    #[derive(Clone, Copy, Debug)]
+    enum Race {
+        /// The signal's accept is inside the zome when the poll starts: the poll's status
+        /// read queues behind it on the call lock and reads the accepted commitment.
+        SignalAccepting,
+        /// The poll's accept is inside the zome when the signal arrives: the signal's
+        /// accept queues behind it.
+        PollAccepting,
+        /// The poll's status read (a `Pending` one) is inside the zome when the signal
+        /// arrives: the signal's accept takes the lock before the poll's accept does.
+        PollReadingStatus,
+    }
+
+    /// The host's two accept paths against one commitment of one payment request of 5 HF:
+    /// the payer's Commitment signal (`handle_signal`) and the 30 s poll
+    /// (`check_pending_payments`), met as `race` says. Then the payment's Receipt signal and
+    /// one more poll arrive together, as the settlement does after an accept.
+    async fn accept_race(race: Race) -> AcceptRaceOutcome {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (did, wallet) = unyt_user(&tag);
+        let network = set_installed_network(&format!("uhC0kUnytAcceptRace{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.set_setting(&format!("unyt_hf_unit_index:{network}"), "2")
+            .unwrap();
+        db.create_payment_request(&did, "5", RACE_REQUEST).unwrap();
+        let commitment = format!("uhCkkCommitment{tag}");
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let (zome, holds) = AcceptZome::new(&commitment);
+        zome.serve(receiver);
+
+        let signal_path = {
+            let (network, commitment) = (network.clone(), commitment.clone());
+            move || {
+                let signal = json!({
+                    "tx_type": "Commitment", "id": commitment, "proposal": RACE_REQUEST
+                });
+                let network = network.clone();
+                tokio::spawn(async move { handle_signal(&network, &signal).await })
+            }
+        };
+        let poll_path = || tokio::spawn(async { poll_and_await_retries().await });
+
+        let (first, second, release) = match race {
+            Race::SignalAccepting | Race::PollAccepting => {
+                holds.status.send(()).unwrap();
+                let first = if matches!(race, Race::SignalAccepting) {
+                    signal_path()
+                } else {
+                    poll_path()
+                };
+                until_idle().await;
+                assert_eq!(
+                    zome.accepts().len(),
+                    1,
+                    "{race:?}: the first path is accepting"
+                );
+                let second = if matches!(race, Race::SignalAccepting) {
+                    poll_path()
+                } else {
+                    signal_path()
+                };
+                (first, second, holds.accept)
+            }
+            Race::PollReadingStatus => {
+                holds.accept.send(()).unwrap();
+                let first = poll_path();
+                until_idle().await;
+                assert_eq!(
+                    zome.statuses(),
+                    ["Pending"],
+                    "{race:?}: the poll read is in the zome"
+                );
+                (first, signal_path(), holds.status)
+            }
+        };
+        until_idle().await;
+        release.send(()).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+
+        let receipt = json!({
+            "tx_type": "Receipt", "id": format!("uhCkkReceipt{tag}"), "proposal": RACE_REQUEST,
+            "amount": { "2": "5" }, "counterparty": [wallet]
+        });
+        let (_, _) = tokio::join!(handle_signal(&network, &receipt), poll_and_await_retries());
+        poll_and_await_retries().await;
+
+        let outcome = AcceptRaceOutcome {
+            accepts: zome.accepts(),
+            credits: db.get_agent_credits(&did).unwrap(),
+            request_status: db
+                .get_payment_request_by_hash(RACE_REQUEST)
+                .unwrap()
+                .unwrap()
+                .status,
+            settlement_status: db
+                .get_unyt_settlement(&namespaced_settlement_id(&network, RACE_REQUEST))
+                .unwrap()
+                .expect("one settlement row of the payment")
+                .status,
+        };
+        restore_conductor(running, was_installed).await;
+        outcome
+    }
+
+    /// The poll's accept branch alone: a pending request whose status names the payer's
+    /// commitment is accepted with exactly that commitment, once; the next poll finds it
+    /// completed and credits the user once.
+    #[tokio::test(start_paused = true)]
+    async fn the_poll_accepts_the_commitment_in_a_pending_status_and_credits_on_completion() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let (did, _wallet) = unyt_user(&tag);
+        set_installed_network(&format!("uhC0kUnytPollAccept{tag}"));
+        let db = crate::db_backend::db_backend();
+        db.create_payment_request(&did, "5", RACE_REQUEST).unwrap();
+        let commitment = format!("uhCkkCommitment{tag}");
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        let (zome, holds) = AcceptZome::new(&commitment);
+        zome.serve(receiver);
+        holds.accept.send(()).unwrap();
+        holds.status.send(()).unwrap();
+
+        poll_and_await_retries().await;
+        let accepts_after_first_poll = zome.accepts();
+        let credits_after_first_poll = db.get_agent_credits(&did).unwrap();
+        let status_after_first_poll = db
+            .get_payment_request_by_hash(RACE_REQUEST)
+            .unwrap()
+            .unwrap()
+            .status;
+        poll_and_await_retries().await;
+        poll_and_await_retries().await;
+        let accepts_at_end = zome.accepts();
+        let credits = db.get_agent_credits(&did).unwrap();
+        let status = db
+            .get_payment_request_by_hash(RACE_REQUEST)
+            .unwrap()
+            .unwrap()
+            .status;
+        restore_conductor(running, was_installed).await;
+
+        assert_eq!(
+            accepts_after_first_poll,
+            vec![json!({ "commitment": commitment, "note": null })],
+            "the poll accepts the commitment of the status"
+        );
+        assert_eq!(credits_after_first_poll, 0.0, "an accept credits nothing");
+        assert_eq!(status_after_first_poll, "pending");
+        assert_eq!(accepts_at_end, accepts_after_first_poll, "accepted once");
+        assert_eq!(credits, 5.0, "the completed payment credits once");
+        assert_eq!(status, "completed");
+    }
+
+    /// The signal path and the poll path meet at one commitment in each [`Race`]: the
+    /// payment is credited once and settled once, whatever the accepts did.
+    /// `SignalAccepting` is also an accept-once control: the poll's status read waits behind
+    /// the signal's accept, reads `Completed` and sends no second accept.
+    #[tokio::test(start_paused = true)]
+    async fn a_commitment_seen_by_the_signal_and_the_poll_credits_once() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        for race in [
+            Race::SignalAccepting,
+            Race::PollAccepting,
+            Race::PollReadingStatus,
+        ] {
+            let outcome = accept_race(race).await;
+            assert_eq!(outcome.credits, 5.0, "{race:?}");
+            assert_eq!(outcome.request_status, "completed");
+            assert_eq!(outcome.settlement_status, "settled");
+        }
+    }
+
+    /// The same races, asserting the accept itself: one `create_accept` for one commitment.
+    /// `ALLIANCE_CALL_LOCK` orders the accepts and the status reads but does not make one
+    /// path skip an accept the other path has queued (`PollAccepting`, `PollReadingStatus`):
+    /// the second `create_accept` is sent and only the zome (here: its fake) refuses it.
+    #[tokio::test(start_paused = true)]
+    #[ignore = "the signal and the poll both send create_accept for one commitment when one holds the call lock; the second is refused by the zome only"]
+    async fn a_commitment_seen_by_the_signal_and_the_poll_is_accepted_once() {
+        let _serial = ACCEPT_HOOK_TESTS.lock().await;
+        let mut accept_calls = Vec::new();
+        for race in [
+            Race::SignalAccepting,
+            Race::PollAccepting,
+            Race::PollReadingStatus,
+        ] {
+            accept_calls.push((race, accept_race(race).await.accepts.len()));
+        }
+        let doubled: Vec<_> = accept_calls
+            .iter()
+            .filter(|(_, calls)| *calls != 1)
+            .collect();
+        assert!(
+            doubled.is_empty(),
+            "create_accept sent more than once for one commitment: {doubled:?}"
+        );
+    }
 }

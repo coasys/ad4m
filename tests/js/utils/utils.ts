@@ -325,19 +325,45 @@ export async function startExecutor(dataPath: string,
     // (no shell wrapper). This is critical: exec() spawns `sh -c "..."` and
     // kill() only kills the shell, leaving the actual executor running.
     // spawn() runs the binary directly, so kill() / SIGKILL actually reach it.
+    const args = executorRunArgs(effectiveDataPath, apiPort, hcAdminPort, hcAppPort, {
+        languageLanguageOnly, adminCredential, proxyUrl, bootstrapUrl, relayUrl, enableMcp, mcpPort,
+        dynamicClassTools, runHolochain,
+    });
+
+    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine, logPath });
+}
+
+/** The arguments of `ad4m-executor run` that `startExecutor` and `resumeExecutor` share. */
+function executorRunArgs(
+    effectiveDataPath: string,
+    apiPort: number,
+    hcAdminPort: number,
+    hcAppPort: number,
+    o: {
+        languageLanguageOnly: boolean;
+        adminCredential?: string;
+        proxyUrl?: string;
+        bootstrapUrl?: string;
+        relayUrl?: string;
+        enableMcp: boolean;
+        mcpPort?: number;
+        dynamicClassTools: boolean;
+        runHolochain: boolean;
+    },
+): string[] {
     const args = [
         'run',
         '--app-data-path', effectiveDataPath,
         '--port', String(apiPort),
-        '--language-language-only', String(languageLanguageOnly),
+        '--language-language-only', String(o.languageLanguageOnly),
         '--run-dapp-server', 'false',
     ];
-    if (runHolochain) {
+    if (o.runHolochain) {
         args.push(
             '--hc-admin-port', String(hcAdminPort),
             '--hc-app-port', String(hcAppPort),
-            '--hc-proxy-url', proxyUrl!,
-            '--hc-bootstrap-url', bootstrapUrl!,
+            '--hc-proxy-url', o.proxyUrl!,
+            '--hc-bootstrap-url', o.bootstrapUrl!,
             '--hc-use-bootstrap', 'true',
             '--hc-use-proxy', 'true',
             '--hc-use-local-proxy', 'true',
@@ -346,16 +372,39 @@ export async function startExecutor(dataPath: string,
     } else {
         args.push('--run-holochain', 'false');
     }
-    if (relayUrl) { args.push('--hc-relay-url', relayUrl); }
-    if (enableMcp) { args.push('--enable-mcp', 'true'); }
-    if (mcpPort) { args.push('--mcp-port', String(mcpPort)); }
-    if (dynamicClassTools) { args.push('--dynamic-class-tools', 'true'); }
+    if (o.relayUrl) { args.push('--hc-relay-url', o.relayUrl); }
+    if (o.enableMcp) { args.push('--enable-mcp', 'true'); }
+    if (o.mcpPort) { args.push('--mcp-port', String(o.mcpPort)); }
+    if (o.dynamicClassTools) { args.push('--dynamic-class-tools', 'true'); }
     // Without a credential the executor refuses to start unless it is told
     // that this is a test run; the empty token is then the operator.
-    if (adminCredential) { args.push('--admin-credential', adminCredential); }
+    if (o.adminCredential) { args.push('--admin-credential', o.adminCredential); }
     else { args.push('--insecure-no-admin-credential'); }
+    return args;
+}
 
-    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine, logPath });
+/**
+ * Starts the executor again on the data `startExecutor` made at `dataPath`: no init and no wipe,
+ * so the database, the keys and the Holochain conductor are those the stopped process left.
+ * The agent is locked again: unlock it before use.
+ */
+export async function resumeExecutor(
+    dataPath: string,
+    apiPort: number,
+    hcAdminPort: number,
+    hcAppPort: number,
+    adminCredential: string,
+    proxyUrl: string,
+    bootstrapUrl: string,
+    relayUrl: string | undefined,
+    env: Record<string, string>,
+    logPath: string,
+): Promise<ChildProcess> {
+    const args = executorRunArgs(executorDataPath(dataPath), apiPort, hcAdminPort, hcAppPort, {
+        languageLanguageOnly: false, adminCredential, proxyUrl, bootstrapUrl, relayUrl,
+        enableMcp: false, dynamicClassTools: false, runHolochain: true,
+    });
+    return spawnExecutor(args, apiPort, { env, logPath });
 }
 
 /** The `ad4m-executor` binary the suites run: `EXECUTOR_PATH` if set (as in

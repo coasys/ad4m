@@ -393,7 +393,27 @@ hosting-and-HoloFuel path on a private network, with no model and no GPU: a
 the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
 a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and
 `runtime.unytCommit` on the payer, the host's settlement within its 30 s poll, one credit
-only. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH` overrides) and starts
+only. Then it stops executors on a payment: the host killed (SIGKILL) with the proposal open
+while the payer commits, the host stopped and started again, the payer stopped and started
+between proposal and commitment (`resumeExecutor` starts one on its data); each credits once,
+one settlement row. Last, the payer's wrong commits: a second commit to the same proposal, one
+to an accepted proposal, one to a transaction that is no proposal (all refused by the zome, as
+a 500 with its text, no second credit), and a payer that never commits (the open proposal is
+credited nothing, then once when the payer commits late). Two more groups: a payment above the
+network's credit limit (the fixed `CREDIT_LIMIT`, 1,000,000 HF) is refused at the payer's
+commit by the zome ("exceeds credit limit", a 500), with no credit and no settlement row; and
+payments requested at the same time: two different amounts of one user, two identical
+requests (one proposal, no second), and two users each paying from their own executor (a
+wallet address belongs to one hosted user, so the suite starts a third executor), each
+proposed once and credited once to the right user. The race of the host's poll against the
+payer's commitment signal needs a fixed interleaving, so it is a Rust test: the
+`unyt_service` tests drive both accept paths against one commitment on a fake zome and
+assert one settlement and one credit; the test of one `create_accept` per commitment is
+`#[ignore]`d because the poll and the signal path both send it. The two-user and
+identical-request cases also have Rust tests in `api/hosting_ws.rs`. The proposal has no expiry of its
+own: only the lane definition expires, and `initialize_network` sets it 30 days out, so no
+test can expire a proposal. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH`
+overrides) and starts
 `ad4m-executor` through `startExecutor` (`EXECUTOR_PATH` overrides); to test another build, set both. The executor logs are in
 `tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
 `mental-models/agents/executor/services/billing-and-hosting.md`.
