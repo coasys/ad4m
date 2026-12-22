@@ -314,6 +314,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **ViaStore** (`ad4m-identity-client/src/store.rs`): The part of the client library that answers the `identity.*` calls from the identity store, for a device without an executor. Example: "The phone runs the take flow through ViaStore." [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
 
+**Vouch note** (`VouchNote`, table `notes`, `vouched` on a log page): The statement that the identity services signed after they checked one email address for one identity. The identity store keeps at most one beside a log, and a reader checks it under the service key. Example: "The log page has a vouch note, so `vouched` is true." [Admission](agents/identity/person-identity/admission.md)
+
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
 
 **Web executor** (`lib_wasm.rs`, `web-executor/`, `target_arch = "wasm32"`): The wasm32 build of the executor crate, with in-process JS entry points. On that target `lib.rs` includes `lib_wasm.rs`. It compiles the agent, the perspectives, the database and the wallet from their native source, and stubs the modules that do not build for wasm32. The database, the link stores and the agent file stay in memory. `boot` opens an operator session with an empty token on a loopback listener. Example: "The web executor spawns tasks on the JS event loop." [Web executor](agents/executor/web/README.md)

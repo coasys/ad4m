@@ -1,0 +1,47 @@
+# Admission
+
+The identity store admits a new log (event #0) in one of two ways. With a **vouch token**, it redeems the token at the identity services and keeps the signed **vouch note** beside the log. With a **proof of work**, it checks the nonce against the SCID. A store with `VOUCH_REQUIRED` admits only by token.
+
+**Why:** One identity per email address limits fake identities, and the store never sees the address: the identity services check it and sign a note. The store keeps the note, so any reader can check it under the service key. A proof of work needs no service, so a store without identity services can still admit a log.
+
+**Parent:** [Person identity](README.md)
+
+<details><summary>How it works</summary>
+
+The **identity services** are an external Worker. `POST /api/vouch/email/start {email, did}` mails a 6-digit code. `POST /api/vouch/email/verify {email, did, code}` answers a one-use token for that DID (valid 30 minutes). `GET /api/vouch/key` answers the key that signs notes. One address vouches one identity.
+
+1. The custody service runs the email check for the new DID ([Master key](master-key/README.md)), and the client flow `CreateFlow::vouched_by` keeps the token. `finish` sends it with event #0 as `identity.publish`'s `vouchToken`; the executor puts it in `AppendRequest.vouch`. The executor never sends `AppendRequest.pow`.
+2. `Store::append` runs every check of the append first (`Admission::VouchCheck`, nothing committed). A refused append spends no token.
+3. `Store::redeem` posts `{token, did}` to `{IDENTITY_SERVICES}/api/vouch/redeem` with `Authorization: Bearer {VOUCH_CREDENTIAL}`. The note must verify (`note_vouches`) under `VOUCH_KEYS`, or else under the key fetched from `/api/vouch/key`. If a fetched key fails, the store fetches it once more before it refuses the note.
+4. `append_admitted` commits the log and the note together (`Admission::Vouched`, `admitted_by = 'vouch'`). The `notes` table holds at most one note per log.
+5. A log page carries `note` and `vouched`: `vouched` is true when the note verifies under a key the store knows.
+
+| Case | Answer |
+|---|---|
+| The service says `409` (address used) or `410` (token spent, expired, other DID) | `403 {error:"vouch"}` |
+| No `IDENTITY_SERVICES`, service down, `5xx`, `401`, or a note that does not verify | `503 {error:"vouch-unavailable"}` |
+| No token and `VOUCH_REQUIRED` | `403 vouch-required` |
+| No token, no `VOUCH_REQUIRED`, a `pow` that fails `POW_BITS` | `403 pow` |
+| No token, no `VOUCH_REQUIRED`, no `pow` | admitted |
+| Token and `pow` together | `400 vouch-and-pow` |
+| Token or `pow` on an event that is not #0 | `400 malformed` |
+| Event #0 that the store holds, sent again with a token or `pow` | `409` with the stored head; the token is not redeemed again |
+
+- A log that has no note can get one later: `POST /v1/notes/{scid} {token}`, signed by a device key without the bot or browser mark, or by the current master key (`Store::attach_note`). A log with a note answers `409 already-vouched` before the redeem.
+- A proof of work is a 16-byte `nonce` where `sha256("coasys:pow" ‖ scid ‖ nonce)` has `POW_BITS` leading zero bits. It binds to one SCID. `GET /v1/pow` tells the bits.
+- `export` writes the note with the log. `import` keeps it only when it verifies under `VOUCH_KEYS`; it never fetches the service key. Without a match, the log is imported with `vouched` false.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [vouch.rs](../../../../identity-store/src/vouch.rs): `Store::redeem`, `Store::attach_note`, `fetch_service_key`, `note_vouches`, `put_note`, `log_page_vouched`.
+- [log.rs](../../../../identity-store/src/log.rs): `Store::append`, `Admission`, `admit_new_log`.
+- [transfer.rs](../../../../identity-store/src/transfer.rs): notes in export and import.
+- [lib.rs](../../../../identity-store/src/lib.rs) and [main.rs](../../../../identity-store/src/main.rs): `Settings` and the env vars `IDENTITY_SERVICES`, `VOUCH_CREDENTIAL`, `VOUCH_KEYS`, `VOUCH_REQUIRED`, `POW_BITS`.
+- [vouch.rs](../../../../ad4m-identity-core/src/vouch.rs), [pow.rs](../../../../ad4m-identity-core/src/pow.rs): the note signature and the proof of work.
+- [platform.rs](../../../../ad4m-custody/src/platform.rs): the calls to `/api/vouch/email/start` and `/verify`.
+- [create.rs](../../../../ad4m-identity-client/src/flows/create.rs): `CreateFlow::vouched_by`.
+- [types.rs](../../../../rust-executor/src/identity/types.rs): `PublishParams.vouch_token`.
+
+</details>
