@@ -14,8 +14,8 @@
 //! - [`service`] runs the identity client's flows — create, add a device, unlink or revoke one — for the identity
 //!   window, and reaches the executor only over its RPC with the custody credential, behind
 //!   [`enc::CustodyEncKey`]'s adapter.
-//! - [`platform`] calls the vouching service's email check, which a create uses to get the token
-//!   that vouches for the new identity.
+//! - [`email_page`] opens the identity services' email page in the system browser and listens on
+//!   the loopback for the page's answer, the token that vouches for a new identity.
 //! - [`window`] says which Tauri window may call which command.
 //! - [`host`] is what every desktop host starts the service with: the custody folder. Which
 //!   identity store the executor uses, and whether it trusts it, the service asks the executor.
@@ -26,11 +26,11 @@
 //! `tests/boundary.rs` keeps it so.
 
 pub mod cloud;
+pub mod email_page;
 pub mod enc;
 pub mod host;
 pub mod keylog;
 pub mod pending;
-pub mod platform;
 pub mod seal;
 pub mod service;
 pub mod sidecar;

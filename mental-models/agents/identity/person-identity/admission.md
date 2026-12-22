@@ -8,9 +8,9 @@ The identity store admits a new log (event #0) in one of two ways. With a **vouc
 
 <details><summary>How it works</summary>
 
-The **identity services** are an external Worker. `POST /api/vouch/email/start {email, did}` mails a 6-digit code. `POST /api/vouch/email/verify {email, did, code}` answers a one-use token for that DID (valid 30 minutes). `GET /api/vouch/key` answers the key that signs notes. One address vouches one identity.
+The **identity services** are an external Worker. Its page `/email?did=…&state=…&return=…` takes the address, a captcha and the mailed code, and sends a one-use token for that DID (valid 30 minutes) to `return`, a loopback address of the custody service. `GET /api/vouch/key` answers the key that signs notes. One address vouches one identity.
 
-1. The custody service runs the email check for the new DID ([Master key](master-key/README.md)), and the client flow `CreateFlow::vouched_by` keeps the token. `finish` sends it with event #0 as `identity.publish`'s `vouchToken`; the executor puts it in `AppendRequest.vouch`. The executor never sends `AppendRequest.pow`.
+1. The custody service opens the services' email page in the system browser for the new DID and takes the token on its loopback ([Master key](master-key/README.md)); a token the store refuses starts the check again for the same DID. `CreateFlow::vouched_by` keeps the token. `finish` sends it with event #0 as `identity.publish`'s `vouchToken`; the executor puts it in `AppendRequest.vouch`. The executor never sends `AppendRequest.pow`.
 2. `Store::append` runs every check of the append first (`Admission::VouchCheck`, nothing committed). A refused append spends no token.
 3. `Store::redeem` posts `{token, did}` to `{IDENTITY_SERVICES}/api/vouch/redeem` with `Authorization: Bearer {VOUCH_CREDENTIAL}`. The note must verify (`note_vouches`) under `VOUCH_KEYS`, or else under the key fetched from `/api/vouch/key`. If a fetched key fails, the store fetches it once more before it refuses the note.
 4. `append_admitted` commits the log and the note together (`Admission::Vouched`, `admitted_by = 'vouch'`). The `notes` table holds at most one note per log.
@@ -40,7 +40,7 @@ The **identity services** are an external Worker. `POST /api/vouch/email/start {
 - [transfer.rs](../../../../identity-store/src/transfer.rs): notes in export and import.
 - [lib.rs](../../../../identity-store/src/lib.rs) and [main.rs](../../../../identity-store/src/main.rs): `Settings` and the env vars `IDENTITY_SERVICES`, `VOUCH_CREDENTIAL`, `VOUCH_KEYS`, `VOUCH_REQUIRED`, `POW_BITS`.
 - [vouch.rs](../../../../ad4m-identity-core/src/vouch.rs), [pow.rs](../../../../ad4m-identity-core/src/pow.rs): the note signature and the proof of work.
-- [platform.rs](../../../../ad4m-custody/src/platform.rs): the calls to `/api/vouch/email/start` and `/verify`.
+- [email_page.rs](../../../../ad4m-custody/src/email_page.rs): the email page's URL and the loopback listener for its answer.
 - [create.rs](../../../../ad4m-identity-client/src/flows/create.rs): `CreateFlow::vouched_by`.
 - [types.rs](../../../../rust-executor/src/identity/types.rs): `PublishParams.vouch_token`.
 

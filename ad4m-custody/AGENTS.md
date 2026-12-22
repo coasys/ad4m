@@ -230,13 +230,29 @@ publish with "the agent language does not serve identity-append". ad4m's identit
 ## The email check
 
 `create` checks an email address before it makes the identity, when the executor's universe sets
-`identityServices` (`runtime.info`; `Platform` in `src/platform.rs` calls its
-`/api/vouch/email/start` and `/verify`). The check follows the confirmed words, because the DID is
-known from them and the executor's device key, and the vouching token is bound to the DID. Screens
-`enter-email` and `enter-email-code` take the inputs `email`, `email-code`, `new-code` and
-`change-email`. The one-use token goes with event #0 as `identity.publish`'s `vouchToken`. A
-universe without `identityServices` (`local`) asks for no email. A kept incept that is published
-again (see below) goes without a token.
+`identityServices` (`runtime.info`). The check runs on that host's page, `<identityServices>/email`
+(the site and its API are one host, so no second setting). The check follows the confirmed words,
+because the DID is known from them and the executor's device key, and the vouching token is bound
+to the DID. Custody never sees the address or the code.
+
+`src/email_page.rs` binds `127.0.0.1:0` (a port of 1024 or more), makes a 32-character `state` of
+`A-Za-z0-9_-`, and opens `<site>/email?did=…&state=…&return=http://127.0.0.1:<port>/email` in the
+system browser (`open`). It takes one `GET /email?state=…&token=…` or `…&error=cancelled`, only
+when `state` matches (constant-time) and the `Host` is its own; every other request is `404` and
+ignored. It answers the browser with a static page that loads nothing (CSP `default-src 'none'`),
+then closes the port. It stops after 30 minutes (`LIFETIME`). Neither the token, the state nor the
+address is logged, and no `Debug` prints them.
+
+Screen `check-email-in-browser` (`urlOpened`, `note`) is drawn while the window holds a
+`wait-email-check` input, which is answered with the screen after the check; `open-email-page`
+opens the same page again; the window's Cancel ends the step. A cancel on the page ends it too
+(`failed`). After 30 minutes `email-check-timed-out` answers the wait, and `open-email-page` starts
+the check again with a new listener and state. When the store refuses event #0's token (`403
+forbidden: "vouch"`: spent or expired) the check starts again for the same DID, with a `note`.
+The one-use token goes with event #0 as `identity.publish`'s `vouchToken`; a kept incept published
+again by that retry (`CreateFlow` `finish`) carries the new token. A universe without
+`identityServices` (`local`) asks for no email. A kept incept that `resume` publishes goes without a
+token.
 
 ## Pending identities
 
