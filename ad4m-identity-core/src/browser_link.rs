@@ -16,10 +16,15 @@
 //! [`BROWSER_LINK_TTL_S`] has passed. It lives in memory only: after a reload the person scans
 //! again.
 //!
-//! The code hashes the offer id, which [`BrowserLink::open`] draws after the scan, and the device
-//! string's `r`, which the store never sees. So the asking browser cannot know the code before the
-//! phone scanned, and has nothing left to vary after; the store cannot compute it. What the code
+//! The code hashes the offer id, which [`BrowserLink::open`] draws after the scan, the device
+//! string's `r`, which the store never sees, and the claim's `reveal`, which the string committed
+//! to ([`link::CodeChain`]). So the asking browser cannot know the code before the phone scanned,
+//! and has nothing left to vary after; the store cannot compute it; and one who swapped the QR
+//! code cannot search for an offer that makes the real browser show the same code. What the code
 //! does not stop is in the spec, section 11.
+//!
+//! The key goes into the log with the browser mark, signed by the master key: it signs web logins,
+//! never a native one.
 //!
 //! Like [`crate::holder`]: no I/O, no clock.
 
@@ -72,6 +77,7 @@ pub struct Claimant {
 pub struct BrowserLink {
     offer: Offer,
     r: Zeroizing<String>,
+    commit: String,
     allow_keep_master: bool,
     ended: bool,
 }
@@ -116,7 +122,7 @@ impl BrowserLink {
         let offer = Offer {
             scid: chain.id().clone(),
             offer_id: bs58::encode(id).into_string(),
-            kind: OfferKind::Device,
+            kind: OfferKind::Browser,
             commit: link::offer_commit(&s),
             expires: now + BROWSER_LINK_TTL_S,
             device_key: Some(device.sign.clone()),
@@ -164,6 +170,7 @@ impl BrowserLink {
             BrowserLink {
                 offer,
                 r: Zeroizing::new(device.r),
+                commit: device.commit,
                 allow_keep_master,
                 ended: false,
             },
@@ -197,10 +204,11 @@ impl BrowserLink {
     }
 
     /// Checks the claim the store lists for this offer: it is the scanned browser's own key, its
-    /// co-signature covers the claim, and it asks for the master key only where this link lets it.
+    /// co-signature covers the claim, its `reveal` opens the string's `commit`, and it asks for the master key only where this link lets it.
     pub fn check_claim(&self, view: &ClaimView, now: u64) -> Result<Claimant, Failure> {
         self.live(now)?;
         link::verify_claim_view(&self.offer, view)?;
+        link::check_reveal(&self.commit, view.reveal.as_deref())?;
         if view.can_keep_master && !self.allow_keep_master {
             return Err(refused(
                 "AsksForMaster",
@@ -234,7 +242,10 @@ impl BrowserLink {
             &self.offer.scid,
             &self.offer.offer_id,
             &view.device_key,
-            Some(&self.r),
+            Some(link::Scanned {
+                r: &self.r,
+                reveal: view.reveal.as_deref().unwrap_or_default(),
+            }),
         );
         if plain(typed) != plain(&code) {
             return Err(refused(

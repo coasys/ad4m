@@ -284,6 +284,7 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
         class Computer {
             readonly enc = site.EncKey.generate();
             readonly r: string = site.newR();
+            readonly codes = new site.CodeChain();
             private constructor(private readonly pair: any, readonly key: string) {}
 
             static async create() {
@@ -302,7 +303,9 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
             /** What the QR code holds. */
             qr(exp = now() + 300): string {
                 return site.deviceLink(
-                    site.deviceString(this.key, this.enc.multikey(), this.r, exp, "Firefox on a laptop", store.url),
+                    site.deviceString(
+                        this.key, this.enc.multikey(), this.r, this.codes.commit, exp, "Firefox on a laptop", store.url,
+                    ),
                 );
             }
 
@@ -324,10 +327,11 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
                 expect(kind).to.equal("claim-offer");
                 const encKey = this.enc.multikey();
                 const coSig = await this.sign(site.claimBytes(ticket, this.key, encKey, canKeepMaster));
-                const claim = site.claim(ticket, this.key, encKey, canKeepMaster, "Firefox on a laptop", coSig);
+                const reveal = this.codes.revealFor(ticket.offerId);
+                const claim = site.claim(ticket, this.key, encKey, canKeepMaster, "Firefox on a laptop", coSig, reveal);
                 const posted = await send("POST", `/v1/offers/${scid()}/${ticket.offerId}/claim`, JSON.stringify(claim));
                 expect(posted.status, JSON.stringify(posted.body)).to.equal(201);
-                return site.matchCode(ticket.scid, ticket.offerId, this.key, this.r);
+                return site.matchCode(ticket.scid, ticket.offerId, this.key, this.r, reveal);
             }
 
             /** A statement of this key, as the page signs it. */
@@ -421,8 +425,23 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
             expect(await refusal(() => computer.statement("login", { client: { kind: "native" } }))).to.not.be.null;
         });
 
-        // The log does not mark a browser's key, so the executor cannot tell it from an app's.
-        it("refuses a native login by a browser's key at the executor (needs the mark in the key log)");
+        // A page that ignores the package signs the bytes itself: `coasys:session` over the
+        // statement, in canonical JSON (the members below are sorted).
+        it("refuses a native login by a browser's key at the executor", async () => {
+            const { challenge, executor } = await node.client.agent.sessionChallenge();
+            const audience = baseUrl(node.ports[0]);
+            const body = {
+                audience, challenge, client: { kind: "native" }, domain: "coasys:session", executor,
+                issuedAt: now(), key: computer.key, purpose: "login", scid: did, v: 1,
+            };
+            const sig = await computer.sign(new TextEncoder().encode(JSON.stringify(body)));
+            const { domain: _, ...statement } = body;
+            const refused = await refusal(() => node.client.agent.loginWithKey(
+                { statement, sig } as any, { ...APP, capabilities: CAPABILITIES } as any,
+            ));
+            expect(refused).to.not.be.null;
+            expect(refused).to.match(/403: key$/);
+        });
 
         it("adds nothing for a forwarded code, a wrong code or an expired one", async () => {
             const { events } = await page();

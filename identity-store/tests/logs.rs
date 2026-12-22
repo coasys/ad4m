@@ -1052,6 +1052,24 @@ async fn a_did_scid_record_signed_by_a_bot_key_is_refused() {
 }
 
 #[tokio::test]
+async fn a_did_scid_record_signed_by_a_browsers_key_is_refused() {
+    let t = TestStore::new();
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let bot = Device::new("alice browser");
+    t.link(&mut alice, &bot, OfferKind::Browser).await;
+    let d1 = alice.device_key(1);
+    let path = format!("/v1/agents/{}", alice.did());
+    // The person's own request carries it; the record is the browser's, valid at its anchor.
+    let record = alice.agent_record(&bot.key, json!({ "perspective": { "links": [] } }), 1);
+    let body = serde_json::to_vec(&record).unwrap();
+    let header = alice.request("d1", &d1, "PUT", &path, &body, t.now() + 60);
+    let reply = t.send("PUT", &path, Some(body), Some(header)).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(reply.body["error"], "signer");
+}
+
+#[tokio::test]
 async fn a_did_scid_record_signed_by_the_master_is_refused() {
     let t = TestStore::new();
     let alice = Person::new("alice");

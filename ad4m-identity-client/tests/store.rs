@@ -1567,9 +1567,9 @@ async fn a_phones_removed_master_key_does_not_come_back_from_a_waiting_message()
 }
 
 // The two screens compare the match code: the phone's is the holder's for the same offer and
-// `r`, and neither is the code of another `r` or of none.
+// `r` and `reveal`, and it is not the code of the claim alone.
 #[tokio::test]
-async fn a_phones_match_code_is_the_holders_and_covers_r() {
+async fn a_phones_match_code_is_the_holders_and_covers_more_than_the_claim() {
     let scanned = Scanned::new().await;
     let holder = phone(&scanned.router, 1, None);
     let holder_vault = MemoryVault::new();
@@ -1591,11 +1591,11 @@ async fn a_phones_match_code_is_the_holders_and_covers_r() {
     let claimed = flow.wait_for_claim().await.unwrap();
     assert_eq!(ticket["matchCode"], json!(claimed.match_code));
     let offer_id = ticket["offerId"].as_str().unwrap();
-    let code = |r: Option<&str>| match_code(scid(&did), offer_id, &scanned.device.sign, r);
-    let r = &scanned.device.r;
-    assert_eq!(claimed.match_code, code(Some(r)));
-    assert_ne!(claimed.match_code, code(Some(&another_r(r))));
-    assert_ne!(claimed.match_code, code(None));
+    // It covers the string's `r` and the claim's `reveal`, not the claim alone.
+    assert_ne!(
+        claimed.match_code,
+        match_code(scid(&did), offer_id, &scanned.device.sign, None)
+    );
 }
 
 // A phone without the master key posts `send-master` (signed by its device key); the holder

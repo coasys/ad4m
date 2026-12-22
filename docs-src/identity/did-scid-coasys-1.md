@@ -98,15 +98,17 @@ members, and no others:
 | `unlink` | `unlink` (one device key id) | the current master key, or the named key itself |
 | `rotate` | `master` (the revealed key), `salt`, `next` (commitment or `null`), `unlink` (device key ids; left out when empty) | the revealed key |
 
-A device key has one of two flat forms, and no other member:
+A device key has one of three flat forms, and no other member:
 
 ```json
 { "id": "d1", "sign": "z6Mk…", "enc": "z6LS…" }
 { "id": "d2", "sign": "z6Mk…", "enc": "z6LS…", "kind": "bot" }
+{ "id": "d3", "sign": "z6Mk…", "enc": "z6LS…", "kind": "browser" }
 ```
 
-The first is a standing key, the second a bot key: a device key with the bot mark. Both are
-valid until an event ends them: a key's validity over time comes from the log's ordered
+The first is a standing key, the second a bot key: a device key with the bot mark. The third is
+a browser key: the key of a web page, with the browser mark. It signs web logins and requests to
+the store, and nothing it signs besides counts as the person's word. All are valid until an event ends them: a key's validity over time comes from the log's ordered
 events, never from a reader's clock. A log holds nothing else: no names, device
 models, addresses, endpoints, emails or free text. The private record, kept outside the log,
 holds names. `fold` does not read `offer` or
@@ -144,7 +146,7 @@ rule. Each rule names the error that the reference implementation returns
   for its op (`Format(UnknownField)`); each member has its type (`Format(Missing)`,
   `Format(Type)`).
 - **P4** A device key holds only `id`, `sign`, `enc`, `kind` (`Format(UnknownField)`);
-  `kind` is `bot` or absent (`Format(UnsupportedKind)`).
+  `kind` is `bot`, `browser` or absent (`Format(UnsupportedKind)`).
 - **P5** `kind` of an `incept` is `human`; `group` is reserved (`Format(UnsupportedKind)`).
 - **P6** The event serialises back to exactly the JSON it came from: an empty `proof` or an
   empty `unlink` on `rotate` is left out, never written as `[]` (`Format(NotCanonical)`).
@@ -170,7 +172,8 @@ rule. Each rule names the error that the reference implementation returns
 - **K2** `master` is an Ed25519 signing key (`UnsupportedKeyType`); `next` is a SHA-256
   multihash (`Format(BadHash)`). `add` may list no key: a person who starts at the coasys.id site
   has no device key until a host makes one.
-- **K3** No listed key carries the bot mark (`BotInIncept`).
+- **K3** No listed key carries the bot mark (`BotInIncept`) or the browser mark
+  (`BrowserInIncept`).
 - **K4** It carries one proof by `m0` and one by each listed key, and no other
   (`MissingProof`, `BadProof`).
 
@@ -253,7 +256,7 @@ events of format 1; a later format defines its own for its events.
 ## 6. Key validity
 
 `fold` gives the state after the head: every master and device key with the seq that added it
-and the seq that ended it, whether a key carries the bot mark, `next`, and `ended`.
+and the seq that ended it, whether a key carries the bot or the browser mark, `next`, and `ended`.
 
 - `key_valid_at(k, s)`: `k` (a key id or a signing multikey) was added at or before `s` and not
   revoked, rotated out, unlinked or ended at or before `s`. A key revoked or unlinked at *N* stays
@@ -344,7 +347,8 @@ reference is `ad4m_identity_core::did_document`.
 |---|---|---|
 | Standing device key `dN` valid at *s* (`key_valid_at`) | `verificationMethod` `#dN`: `Multikey`, `publicKeyMultibase` = its `sign`. Listed in `authentication` and `assertionMethod` | devices sign as the person: links, records, logins |
 | Bot key valid at *s* | `verificationMethod` `#dN` with `"coasys:bot": true`. Listed only in `capabilityInvocation`, never in `authentication` or `assertionMethod` | a bot is not the person: a generic verifier must not take a bot's statement as the person's |
-| The `enc` key of each standing key | `verificationMethod` `#dN-enc`: `Multikey`, `publicKeyMultibase` = its `enc`. Listed in `keyAgreement` | where messages to the person are sealed. A bot's `enc` key is absent: a bot has no inbox, and a message to the person must not reach one |
+| Browser key valid at *s* | `verificationMethod` `#dN` with `"coasys:browser": true`. Listed only in `authentication` | it logs the person in on a page; it asserts nothing for them |
+| The `enc` key of each standing key and each browser key | `verificationMethod` `#dN-enc`: `Multikey`, `publicKeyMultibase` = its `enc`. Listed in `keyAgreement` | where messages to the person are sealed. A bot's `enc` key is absent: a bot has no inbox, and a message to the person must not reach one |
 | A key revoked, rotated out, unlinked or ended at or before *s* | absent | a document describes one state; a document of an earlier version lists it |
 | Masters `mN` | absent | masters control the log, not the subject's statements; the log never lets them sign for the person |
 | Next-key commitment | absent | a log parameter, not a key |
@@ -352,7 +356,8 @@ reference is `ad4m_identity_core::did_document`.
 | `id`, `controller`, each method's `controller` | the DID | self-controlled |
 | `alsoKnownAs` | the DID URLs with `src` the caller gives (other hosts of this DID) | where else to look |
 
-A content signature by the person (a link, a record, a login) is valid only under a device key.
+A content signature by the person (a link, a record, a native login) is valid only under a
+standing device key (`KeyState::speaks_for_person`).
 A master key signs log events and offers only, so a verifier that finds the signer of content
 must not accept a master key (`KeyState::device_key_id_of`, not `key_id_of`).
 
@@ -361,7 +366,7 @@ its `-enc` method. Method ids are relative DID URLs (`#d1`), resolved against `i
 JSON-LD form has `@context` first, then `id`, `controller`, `verificationMethod`,
 `authentication`, `assertionMethod`, `keyAgreement`, `capabilityInvocation` (each written even
 when empty) and `alsoKnownAs` (left out when empty). A method has `id`, `type`, `controller`,
-`publicKeyMultibase`, then `coasys:bot` on a bot key.
+`publicKeyMultibase`, then `coasys:bot` on a bot key or `coasys:browser` on a browser key.
 
 Example: the log of `vectors/log.json` at `versionId=3` (`vectors/document.json`):
 
@@ -408,7 +413,7 @@ Example: the log of `vectors/log.json` at `versionId=3` (`vectors/document.json`
 Its metadata: `{"versionId": "3", "nextVersionId": "4", "deactivated": true}` (the log of
 the vectors ends at seq 6).
 
-The context `https://coasys.id/ns/did-scid-coasys/v1` defines the extension property. The
+The context `https://coasys.id/ns/did-scid-coasys/v1` defines the extension properties. The
 identity site serves the file `docs-src/identity/did-scid-coasys-v1.jsonld` of the AD4M
 repository, unchanged, at that URL (media type `application/ld+json`):
 
@@ -421,12 +426,16 @@ repository, unchanged, at that URL (media type `application/ld+json`):
     "coasys:bot": {
       "@id": "coasys:bot",
       "@type": "http://www.w3.org/2001/XMLSchema#boolean"
+    },
+    "coasys:browser": {
+      "@id": "coasys:browser",
+      "@type": "http://www.w3.org/2001/XMLSchema#boolean"
     }
   }
 }
 ```
 
-`coasys:bot` marks a bot key. No other method carries it.
+`coasys:bot` marks a bot key, `coasys:browser` a browser key. No other method carries them.
 
 ## 10. Where `src` goes
 
@@ -528,14 +537,25 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   forwarded the QR code must also get the person to type a code. One typed code per scan, within
   180 seconds. The asking browser cannot know the code before the scan (the phone draws the
   offer id after it) and can change nothing in it afterwards; the host never sees `r`, so it
-  cannot compute the code. Two attacks stay. An attacker who talks to the person live can pass on
-  both the QR code and the code. An attacker who replaces the QR code on its way, and has read the
-  real one, can grind an offer of its own identity (2^30 hashes, seconds) until the real browser
-  shows the code the phone expects. So the computer's page names the identity it is about to
-  join before it shows the code.
-- The log does not mark a browser's key. It is a standing key: a verifier counts its
-  signatures as the person's, like any app's. Only `canKeepMaster` in the claim, which the key's
-  co-signature in the `add` covers, sets apart a key that may be sent the master key.
+  cannot compute the code. One attack stays: an attacker who talks to the person live can pass on
+  both the QR code and the code. So the computer's page names the identity it is about to join
+  before it shows the code.
+- **The device string commits to its codes.** An attacker who replaces the QR code on its way,
+  and has read the real one, needs the real device to show the code the holder expects. Without
+  more it could try offers of its own identity until one gives that code (2^30 hashes, seconds).
+  So the device string's `commit` ends a hash chain of 16 steps
+  (`x -> sha256("coasys:code-step" ‖ x)`) over 32 random bytes that stay on the device. The claim
+  on an offer carries the next step (`reveal`), a new one for each offer, and the match code
+  covers it. The sender of an offer learns the step only after the device claimed, and the next
+  step does not follow from it. The holder refuses a claim whose `reveal` does not lead to the
+  scanned `commit`, so a claimant cannot choose its step after it saw the offer. This holds for
+  every device that shows a device string: a computer, a phone and a browser. An offer string (the
+  device scans the holder's code) has no such step.
+- The master key signs the browser mark: the holder's offer is of kind `browser`, and a host
+  refuses the `add` of a key without the mark for it. An executor refuses a native login, and so
+  the operator role, to a marked key, and no verifier counts a link or a record under it as the
+  person's. Only `canKeepMaster` in the claim, which the key's co-signature in the `add` covers,
+  sets apart a key that may be sent the master key.
 - The core reads no clock. Expiries are compared with the caller's trusted time.
 - A generic DID Core verifier ignores `coasys:bot`. Bot keys sit outside `authentication` and
   `assertionMethod`, so such a verifier never takes a bot's signature as the person's.
@@ -761,7 +781,7 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
 `coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
-`coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:wrap:1`, `coasys:auth:1`,
+`coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
 prefix: `coasys:offer` (the offer commit) and `coasys:inbox` (the inbox seal, section 17).
 
@@ -785,7 +805,8 @@ binds the recipient's bytes, so its holder could not open a seal to another enco
 `pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot mark has no
 inbox. The device string's `r` (16 random bytes) is the secret that the QR code carries from the
 device to the holder that scans it: it enters the pre-join seal (below) and, on this path, the match code
-both devices show (`match_input` adds `"r"`; vector `link.json` `matchDeviceString`), and a
+both devices show (`match_input` adds `"r"` and the claim's `"reveal"`, section 11; vector
+`link.json` `matchDeviceString`), and a
 device never sends it to a host.
 
 **Inbox payloads.** The plaintext of a message is `JCS(InboxPayload)`:

@@ -95,7 +95,8 @@ use ad4m_identity_core::inbox::{
     InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
-    decode_secret, make_claim, match_code, DeviceString, OfferString, CONFIRM_GRACE_S, OFFER_TTL_S,
+    decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned,
+    CONFIRM_GRACE_S, OFFER_TTL_S,
 };
 use ad4m_identity_core::record::{
     envelope_signing_bytes, HolderFact, SealedRecord, VaultId, RECORD_KEY_LEN,
@@ -533,6 +534,8 @@ impl LogCheckpoints for MemoryCheckpoints {
 #[derive(Clone)]
 struct Prepared {
     r: String,
+    /// The string's code chain, shared by the copies one read works on.
+    codes: Rc<RefCell<CodeChain>>,
     address: String,
     /// The did:keys of the trusted store keys. A `PreInboxAuth` names the first as its
     /// `store`; a read that the store refuses under it moves to the next.
@@ -1313,15 +1316,15 @@ impl ViaStore {
     }
 
     /// The claim of `offer` with this device's keys — `identity.claimOffer`, and a ticket
-    /// claimed through `identity.inbox` (which carries `can_keep_master`, not a param). `r` is
-    /// the device string's `r` the match code covers on the device-string path, else `None`;
-    /// it is never sent.
+    /// claimed through `identity.inbox` (which carries `can_keep_master`, not a param).
+    /// `scanned` is what the match code covers on the device-string path, else `None`; the
+    /// claim carries its `reveal`, and its `r` is never sent.
     async fn claim(
         &self,
         offer: &OfferString,
         hint: Option<String>,
         params: &Value,
-        r: Option<&str>,
+        scanned: Option<Scanned<'_>>,
     ) -> Result<Value, RpcError> {
         if offer.store.trim_end_matches('/') != self.endpoint.url.trim_end_matches('/') {
             return Err(error(
@@ -1351,7 +1354,7 @@ impl ViaStore {
         let can_keep_master = params["canKeepMaster"]
             .as_bool()
             .unwrap_or(self.can_keep_master);
-        let claim = make_claim(
+        let mut claim = make_claim(
             &offer.scid,
             &offer.offer_id,
             *secret,
@@ -1361,6 +1364,7 @@ impl ViaStore {
             hint,
         )
         .map_err(|e| bad_request(e.to_string()))?;
+        claim.reveal = scanned.map(|scanned| scanned.reveal.to_string());
         let receipt = self
             .fetch(
                 "POST",
@@ -1383,7 +1387,7 @@ impl ViaStore {
         Ok(json!({
             "did": did_of(&offer.scid),
             "offerId": offer.offer_id,
-            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key(), r),
+            "matchCode": match_code(&offer.scid, &offer.offer_id, &self.device.key(), scanned),
             "kind": receipt["kind"],
             "expires": receipt["expires"],
             "needsAccept": !accepted,
@@ -1536,10 +1540,14 @@ impl ViaStore {
         self.random.fill(&mut r);
         let r = bs58::encode(r).into_string();
         let expires = self.clock.now().saturating_add(DEVICE_STRING_TTL_S);
+        let mut seed = [0u8; 32];
+        self.random.fill(&mut seed);
+        let codes = CodeChain::new(seed);
         let device = DeviceString {
             sign: sign.clone(),
             enc: enc.clone(),
             r: r.clone(),
+            commit: codes.commit(),
             exp: expires,
             hint: None,
             store: self.endpoint.url.clone(),
@@ -1548,6 +1556,7 @@ impl ViaStore {
         let address = pre_address(&sign, &r).map_err(|e| internal(e.to_string()))?;
         *self.prepared.borrow_mut() = Some(Prepared {
             r,
+            codes: Rc::new(RefCell::new(codes)),
             address,
             stores: self
                 .endpoint
@@ -1755,12 +1764,21 @@ impl ViaStore {
         drop(payload);
         let offer = HeldOffer(ticket.offer_string());
         ticket.s.zeroize();
+        let reveal = pre.codes.borrow_mut().reveal_for(&offer.0.offer_id);
+        let Some(reveal) = reveal else {
+            // The string took its last offer: the person shows a new one.
+            self.ack_pre(pre, &id).await;
+            return Ok(None);
+        };
         let claimed = self
             .claim(
                 &offer.0,
                 None,
                 &json!({ "canKeepMaster": self.can_keep_master }),
-                Some(&pre.r),
+                Some(Scanned {
+                    r: &pre.r,
+                    reveal: &reveal,
+                }),
             )
             .await;
         drop(offer);

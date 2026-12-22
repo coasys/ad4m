@@ -235,6 +235,18 @@ fn the_json_ld_form_has_a_fixed_member_order() {
     );
 }
 
+#[test]
+fn a_browsers_key_authenticates_and_asserts_nothing() {
+    let mut log = Log::new();
+    log.add(KeyLife::Browser);
+    let (doc, _) = did_document(&log.chain, None, &[]).unwrap();
+    let id = format!("#d{}", log.chain.state().keys.len());
+    let marked = serde_json::to_value(method(&doc, &id)).unwrap();
+    assert_eq!(marked["coasys:browser"], json!(true));
+    assert!(doc.authentication.contains(&id));
+    assert!(!doc.assertion_method.contains(&id) && !doc.capability_invocation.contains(&id));
+}
+
 /// The context file the identity site serves at `COASYS_CONTEXT`.
 const CONTEXT_FILE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -256,12 +268,14 @@ fn the_context_file_defines_every_extension_term_under_the_context_url() {
     assert_eq!(context["coasys"], json!(format!("{COASYS_CONTEXT}#")));
 
     // Every member a method carries beyond the DID Core and Multikey contexts is defined.
-    let term = &context["coasys:bot"];
-    assert_eq!(term["@id"], json!("coasys:bot"));
-    assert_eq!(
-        term["@type"],
-        json!("http://www.w3.org/2001/XMLSchema#boolean")
-    );
+    for name in ["coasys:bot", "coasys:browser"] {
+        let term = &context[name];
+        assert_eq!(term["@id"], json!(name));
+        assert_eq!(
+            term["@type"],
+            json!("http://www.w3.org/2001/XMLSchema#boolean")
+        );
+    }
 }
 
 #[test]

@@ -26,7 +26,7 @@ use crate::link::{self, Claim, LinkError, Offer, OfferKind, SignedOffer, CLAIM_D
 use crate::Event;
 
 /// The kind of offer that adds the page's key: the one a scanned browser's offer has.
-const OWN_KEY_OFFER: OfferKind = OfferKind::Device;
+const OWN_KEY_OFFER: OfferKind = OfferKind::Browser;
 
 /// The page's own key on its way into the log. In memory only: after a reload the page starts
 /// again, with the same key when the log does not list it yet.
@@ -83,6 +83,7 @@ impl OwnKeyLink {
             enc_key: self.enc_key.clone(),
             can_keep_master: false,
             hint: None,
+            reveal: None,
             co_sig: String::new(),
         }
     }
