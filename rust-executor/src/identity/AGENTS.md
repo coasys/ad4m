@@ -397,6 +397,10 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   I/O, so it runs the same in the store, in flows and in every recompute.
   `identity::prepare_link_signers` fills the key map first (`persist_link_diff`, the
   re-check). A telepresence signal is judged the same way: `handle_telepresence_signal_from_link_language`
+  first checks the signal's own signature with no key log (`PerspectiveExpression::signature_holds`):
+  one that fails never joins a queue (the queue key is the author the signal names, so
+  a forger would fill the victim's 64 places) and is published at once as invalid, on the
+  cached handle or through the perspective lookup. Then it
   verifies on the key map at once, and a signal whose signature holds but is not `valid`
   (`PerspectiveExpression::awaits_signer_logs`) is judged again after
   `identity::prepare_signers` read its signers' logs. That happens in

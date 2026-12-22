@@ -626,6 +626,20 @@ impl From<Expression<Perspective>> for PerspectiveExpression {
 }
 
 impl PerspectiveExpression {
+    /// Whether the signal's own signature (author and proof over its data, not its links)
+    /// holds under the author's `did:key`. Reads no key log, so it costs no I/O: a signal that
+    /// fails it is `invalid` whatever any log says, and must not join the queue of the person
+    /// it names ([`crate::perspectives::signal_queue`]).
+    pub fn signature_holds(&self) -> bool {
+        let envelope = Expression::<Perspective> {
+            author: self.author.clone(),
+            data: self.data.clone(),
+            proof: self.proof.plain(),
+            timestamp: self.timestamp.clone(),
+        };
+        crate::agent::signatures::signature_holds(&envelope)
+    }
+
     /// The `(did:key, anchor)` signers of the signal and of its links whose signature holds:
     /// the ones whose verdict only waits for a key log the key map may not hold yet
     /// ([`crate::identity::prepare_signers`]). A signature that fails is `invalid` whatever any
@@ -634,13 +648,7 @@ impl PerspectiveExpression {
         let links: Vec<crate::types::LinkExpression> =
             self.data.links.iter().cloned().map(Into::into).collect();
         let mut signers = crate::identity::signers_to_prepare(&links);
-        let envelope = Expression::<Perspective> {
-            author: self.author.clone(),
-            data: self.data.clone(),
-            proof: self.proof.plain(),
-            timestamp: self.timestamp.clone(),
-        };
-        if crate::agent::signatures::signature_holds(&envelope) {
+        if self.signature_holds() {
             signers.push((self.author.clone(), self.proof.anchor));
         }
         signers
