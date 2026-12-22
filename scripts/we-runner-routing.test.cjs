@@ -80,21 +80,12 @@ test('web: build-apps.yml calls web.yml in a job named web, with the channel and
 test('web.yml: a push to dev deploys the development universe; no run cancels another', () => {
   assert.match(webSource, /\n  push:\n    branches: \[dev\]\n/)
   assert.doesNotMatch(webSource.match(/\n  push:[\s\S]*?\n(?=\S|  workflow_call)/)?.[0] ?? '', /paths/)
+  // No concurrency group: in a shared group a re-run of an older dev push could cancel or replace
+  // the run of the newest commit. Each run goes on its own; the dev-head check in `deploy` keeps
+  // every run but the newest commit's from deploying.
+  assert.doesNotMatch(webSource, /\nconcurrency:|\n    concurrency:/)
   // In a called workflow `github.event_name` is the caller's, so a release (a push to staging)
   // looks like a push. Only a direct run has no `inputs.channel`.
-  const group = webSource.match(/group: \$\{\{ (.*?) \}\}/)?.[1]
-  assert.ok(group, 'concurrency needs an expression for its group')
-  // No run is ever cancelled: a re-run of an older dev push must not cancel a newer one. Dev runs
-  // share one group, so a newer waiting run replaces an older waiting one, and the dev-head check
-  // keeps an older run from deploying.
-  assert.match(webSource, /\n  cancel-in-progress: false\n/)
-  const conc = (inputs, run_id) =>
-    new Function('inputs', 'github', 'format', `return (${group})`)(inputs, { run_id }, (f, ...a) => f.replace(/\{(\d)\}/g, (_, i) => a[i]))
-  assert.equal(conc({ channel: '' }, 1), conc({ channel: '' }, 2))
-  for (const channel of ['staging', 'production', 'development']) {
-    assert.notEqual(conc({ channel }, 1), conc({ channel }, 2))
-    assert.notEqual(conc({ channel }, 1), conc({ channel: '' }, 1))
-  }
   const channel = webSource.match(/\n  CHANNEL: \$\{\{ (.*?) \}\}/)?.[1]
   const deploy = webSource.match(/\n  DEPLOY: \$\{\{ (.*?) \}\}/)?.[1]
   assert.ok(channel && deploy, 'web.yml derives channel and deploy in the workflow env')
