@@ -187,7 +187,8 @@ to GitHub Pages without a release. A repository admin sets up once:
   `NETLIFY_DEV_SITE_ID`. `web.yml` holds the web steps. `build-apps.yml` calls it to deploy the
   web app of a release to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`. A push
   to `dev` runs `web.yml` by itself and deploys the development universe to the dev site; only
-  the newest push deploys. Each site carries its universe's custom domain (staging:
+  the newest push deploys. Every build uses the WE commit that `we.ref` pins, not WE's `dev`
+  head, so a WE change shows on dev.coasys.app only after a re-pin. Each site carries its universe's custom domain (staging:
   staging.coasys.app, dev: dev.coasys.app) and a DNS-only `CNAME` record to it
   (`dev` to `coasys-app-dev.netlify.app`);
 - a Netlify site for staging, its id as the secret `NETLIFY_DOCS_STAGING_SITE_ID`
