@@ -140,16 +140,14 @@ pub(crate) fn earliest_first(links: &mut Vec<LinkExpression>, cap: usize) {
     links.truncate(cap);
 }
 
-/// The `where` fields a member's [`GrantDating`] can count as a DID field
-/// because the rule names a fixed DID there (`sponsor: "did:…"`): the member
-/// who is that DID reads their grant links on it too. A query for all members
-/// asks for the links of each.
-pub(crate) fn fixed_did_fields(translated_query: &Value) -> Vec<String> {
+/// Whether the rule's `where` names a fixed DID (`sponsor: "did:…"`). For the
+/// member who is that DID the field is a DID field too ([`GrantDating::fields`]).
+pub(crate) fn names_a_fixed_did(translated_query: &Value) -> bool {
     let mut fields = Vec::new();
     if let Some(Value::Object(where_clause)) = translated_query.get("where") {
         did_fields(where_clause, &|v| v.starts_with("did:"), &mut fields);
     }
-    fields
+    !fields.is_empty()
 }
 
 /// The `where` fields, at this level and in its `OR` arms, whose condition is

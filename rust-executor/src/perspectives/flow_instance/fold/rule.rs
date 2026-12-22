@@ -513,6 +513,24 @@ mod tests {
         assert_eq!(derived.state, "review", "2 of 4 is not a majority");
     }
 
+    /// A second vote by the same voter still brings its proposal's role size.
+    #[test]
+    fn a_duplicate_vote_still_raises_the_role_size() {
+        let flow = ratio_flow(1, 2, true);
+        let population = electorate(vec![
+            member(ALICE, T1, None),
+            member(BOB, T1, None),
+            member(CAROL, T2, None),
+            member(DAVE, T2, None),
+        ]);
+        // The old proposal (2 holders) has Alice's first vote and Bob's; the
+        // newer one (4 holders) has only Alice's second vote.
+        let old = vouched("p1", "review", "approved", &[(ALICE, T1), (BOB, T3)]);
+        let newer = vouched("p2", "review", "approved", &[(ALICE, T2)]);
+        let derived = fold("review", &flow, &[old, newer], &population);
+        assert_eq!(derived.state, "review", "2 of 4 is not a majority");
+    }
+
     /// A later edge measures the role no earlier than the walk's arrival.
     #[test]
     fn a_later_edge_measures_the_role_from_the_walks_arrival() {

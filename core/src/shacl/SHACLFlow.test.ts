@@ -1220,7 +1220,6 @@ describe('SHACLFlow', () => {
 
     it.each([
       ['both n and ratio', { n: 1, ratio: { num: 1, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
-      ['neither n nor ratio', { fromRole: { className: 'ns://R', didProperty: 'agent' } }],
       ['denominator 0', { ratio: { num: 1, den: 0 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
       ['numerator 0', { ratio: { num: 0, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
       ['num > den', { ratio: { num: 3, den: 2 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
@@ -1235,11 +1234,26 @@ describe('SHACLFlow', () => {
       ['ratio role with count.min 0', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', count: { min: 0 } } }],
       ['ratio role with count.max and no min', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', count: { max: 3 } } }],
       ['ratio not an object', { ratio: 0.5, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
-    ])('rejects a malformed ratio consensusRule: %s', (_name, badRule) => {
+    ])('keeps a ratio consensusRule the executor refuses, so a re-add cannot remove the gate: %s', (_name, badRule) => {
       const flow = SHACLFlow.fromJSON({
         name: 'BadRatio',
         namespace: 'ns://',
+        consensusRule: badRule,
         states: [{ name: 'Gate', value: 0, consensusRule: badRule }],
+        transitions: [],
+      } as any);
+      expect(flow.consensusRule).toEqual(badRule);
+      expect(flow.states[0].consensusRule).toEqual(badRule);
+      const read = SHACLFlow.fromLinks(flow.toLinks(), flow.flowUri);
+      expect(read.consensusRule).toEqual(badRule);
+      expect(read.states[0].consensusRule).toEqual(badRule);
+    });
+
+    it('leaves a rule with neither n nor ratio unset', () => {
+      const flow = SHACLFlow.fromJSON({
+        name: 'NoThreshold',
+        namespace: 'ns://',
+        states: [{ name: 'Gate', value: 0, consensusRule: { fromRole: { className: 'ns://R', didProperty: 'agent' } } }],
         transitions: [],
       } as any);
       expect(flow.states[0].consensusRule).toBeUndefined();

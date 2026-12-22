@@ -76,8 +76,9 @@
  *     `n` is a fixed count. The rule can instead ask for a share of the
  *     role's holders — `ratio: { num, den, strict? }` in place of `n`:
  *     `1/2` with `strict: true` is a majority, `1/1` is `every`. The
- *     holders are counted as of each proposal's time, so a grant written
- *     later does not move its bar (Part 6). A rule that sets both `n` and
+ *     holders are counted as of the proposal's time, or of the run's arrival
+ *     in the state if that is later, so a grant written after both does not
+ *     move the bar (Part 6). A rule that sets both `n` and
  *     `ratio`, or neither, is malformed and refused the same way (Part 7).
  *
  *  7. GRANTING A ROLE IS ITSELF A FLOW  (the fractal stretch)

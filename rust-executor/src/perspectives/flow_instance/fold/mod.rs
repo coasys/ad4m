@@ -82,11 +82,12 @@
 //! **Back-dating cannot manufacture a quorum.** Quorum is a count of distinct
 //! eligible DIDs, determined by deduplication in [`settle_edge`]. Timestamps
 //! affect `settled_at` only; the question "did n distinct eligible voters
-//! sign?" is timestamp-independent. **A `ratio` rule is the exception on the
-//! first edge.** Its threshold is the size of the role at a proposer-claimed
-//! time, so an early holder can date a first-edge proposal back to when the
-//! role was smaller and need fewer votes. Later edges measure the role no
-//! earlier than the walk's arrival (`after`). A fixed `n` is not affected.
+//! sign?" is timestamp-independent. **A `ratio` rule is the exception.** Its
+//! threshold is the size of the role at a proposer-claimed time, so an early
+//! holder can date a first-edge proposal back to when the role was smaller and
+//! need fewer votes. A later edge measures the role no earlier than the walk's
+//! arrival (`after`), which is as honest as the votes of the edge before it.
+//! A fixed `n` is not affected.
 //!
 //! **An irreversible race is refused, not won.** Back-dating cannot *undercut*
 //! the floor — `max` forbids `settled_at < after` — but it can *meet* it, and
@@ -433,8 +434,10 @@ fn settle_edge(
 /// ([`role_size_at`]) as of the proposal, so a member the role gained or lost
 /// since then does not move the threshold. Two rules keep a back-dated
 /// `proposed_at` from lowering it: the role is measured no earlier than
-/// `after`, and over several proposals the largest size counts, so a
-/// back-dated twin cannot reuse the votes on an honest one. `population` is
+/// `after`, and the largest size over the proposals of the votes read so far
+/// counts, so a back-dated twin cannot reuse the votes on an honest one.
+/// Proposals whose votes come after the settling one are not read: a role that
+/// grows later must not undo a settled edge. `population` is
 /// the resolved grants of the role; without it no ratio threshold is reached.
 fn settle_pool(
     from: &str,
@@ -486,6 +489,14 @@ fn settle_pool(
     let mut nth = None;
     let mut size: Option<usize> = None;
     for (instant, vote, uri) in pooled {
+        // Before the duplicate check: a voter's second vote adds no voter, but
+        // the proposal it is on can name a larger role.
+        let proposed = proposed_at[uri];
+        let measured_at = match (parse_link_timestamp(after), parse_link_timestamp(proposed)) {
+            (Some(floor), Some(at)) if floor > at => after,
+            _ => proposed,
+        };
+        size = size.max(role_size_at(rule, population, measured_at));
         if voters.iter().any(|v| v == vote.voter()) {
             continue;
         }
@@ -493,12 +504,6 @@ fn settle_pool(
         if !atom_uris.iter().any(|u| u == uri) {
             atom_uris.push(uri.to_string());
         }
-        let proposed = proposed_at[uri];
-        let measured_at = match (parse_link_timestamp(after), parse_link_timestamp(proposed)) {
-            (Some(floor), Some(at)) if floor > at => after,
-            _ => proposed,
-        };
-        size = size.max(role_size_at(rule, population, measured_at));
         if quorum(rule, voters.len(), size) {
             nth = Some((instant, vote.at.clone()));
             break;

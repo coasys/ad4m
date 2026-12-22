@@ -798,3 +798,59 @@ async fn a_grant_on_another_agents_instance_counts_in_the_electorate() {
     sync_vote_from(&mut f, &other, &proposal).await;
     assert_eq!(f.derived().await.state, "scoped", "2 of 2 holders");
 }
+
+/// `didProperty: "author"`: a holder wrote the instance and the links the
+/// rule filters on. An instance whose filtered link somebody else wrote gives
+/// its author no vote, so it must not count its author in the electorate:
+/// else anybody could raise the threshold with one link.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instances_author_counts_only_when_their_own_vote_would() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let me = acting_did(&f);
+    let (alice, bob) = (TestSigner::generate(), TestSigner::generate());
+    let mut at = chrono::DateTime::UNIX_EPOCH;
+    let title = "ns://title";
+    // Alice wrote her whole instance. Bob's title was written by this agent.
+    f.seed_task("ns://t-mine", "lead").await;
+    for (id, creator, title_by) in [("ns://t-alice", &alice, true), ("ns://t-bob", &bob, false)] {
+        at += chrono::Duration::seconds(1);
+        let mut links = vec![("ns://type".to_string(), "ns://task".to_string())];
+        if title_by {
+            links.push((title.to_string(), literal("lead")));
+        } else {
+            f.link(id, title, &literal("lead"), LinkStatus::Shared)
+                .await;
+        }
+        for (predicate, target) in links {
+            let signed = creator.sign_at(
+                Link {
+                    source: id.to_string(),
+                    predicate: Some(predicate),
+                    target,
+                }
+                .normalize(),
+                at,
+            );
+            f.perspective
+                .add_link_expression(LinkExpression::from(signed), LinkStatus::Shared, None)
+                .await
+                .expect("sync a link");
+        }
+    }
+    set_consensus_rule(
+        &mut f,
+        "delivery://Delivery.scoped",
+        r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"ns://Task","didProperty":"author","where":{"title":"lead"}}}"#,
+    )
+    .await;
+    tick().await;
+    f.mint_one().await;
+    let holders: std::collections::BTreeSet<String> = f
+        .read_set()
+        .await
+        .role_populations
+        .iter()
+        .map(|e| e.did.clone())
+        .collect();
+    assert_eq!(holders, [me, alice.did.clone()].into(), "not Bob");
+}

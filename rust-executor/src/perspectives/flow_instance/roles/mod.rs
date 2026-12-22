@@ -174,14 +174,16 @@ use super::atom::{TransitionAtom, Vote};
 use crate::perspectives::flow_context::FlowInstanceRecord;
 pub use crate::perspectives::flow_evaluator::RoleRevocation;
 use crate::perspectives::flow_evaluator::{
-    population_query_input, requires_query_input, run_query, RequiresQueryable, RoleGrantLinks,
+    cardinality_satisfied, population_query_input, requires_query_input, run_query,
+    RequiresQueryable, RoleGrantLinks,
 };
 use crate::perspectives::model_query::links_rows;
 use crate::perspectives::shacl_parser::{role_names_member_field, ConsensusRule, ModelQuery};
 use crate::types::LinkExpression;
-use dating::{fixed_did_fields, GrantDating};
+use dating::{names_a_fixed_did, GrantDating};
 pub use evidence::{RoleGrantEvidence, RoleInstanceHistory};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 pub use window::{RoleGrant, RoleGrantWindow};
 
 /// Ask a `fromRole` gate about each candidate and collect the links behind
@@ -309,120 +311,94 @@ fn did_named_by_target(target: &str) -> Option<String> {
 /// Every member of a `ratio` rule's `fromRole`, as the same per-member
 /// [`RoleGrantEvidence`] [`resolve_role_grants`] collects — the electorate
 /// the ratio is a fraction of. A ratio threshold divides by the
-/// population's size, so it needs evidence for holders who never vote: one
-/// member-filter-free [`population_query_input`] enumerates the role's
-/// instances, and each instance's grant links name the member each partition
-/// belongs to.
+/// population's size, so it needs evidence for holders who never vote.
 ///
-/// Per member, the per-candidate machinery is reused whole — translated
-/// query, [`GrantDating`], [`RoleGrantLinks::from_instance`] — so a carried
-/// population resolves to exactly the [`RoleGrant`] windows
-/// [`resolve_role_grants`] would produce for that DID. The only thing this
-/// adds is the enumeration itself: which DIDs the instances' DID fields
-/// name, plus the instance's own author under `didProperty: "author"`.
+/// One [`population_query_input`] finds the role's instances, and their links
+/// name the candidates. For a role that is a `didProperty` and plain
+/// conditions, being named by a grant link on a matched instance is all a
+/// member's own query asks, so the evidence is read off the same result.
+/// Other roles ([`one_query_decides_members`]) say more about the member, and
+/// each candidate is put to [`resolve_role_grants`], which costs one query
+/// per candidate. Someone the voter gate would refuse is never a member:
+/// counting them would let anybody raise the threshold.
 ///
 /// Fail-closed like its sibling: a role whose member set cannot be
-/// enumerated (`$did`, or not one `didProperty` — the shapes
-/// `consensus_ratio_ok` already refuses) is an `Err`, and every store error
-/// propagates.
+/// enumerated (the shapes `consensus_ratio_ok` already refuses) is an `Err`,
+/// and every store error propagates.
 pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
     perspective: &Q,
     to_state: &str,
     role: &ModelQuery,
     record: &FlowInstanceRecord,
 ) -> anyhow::Result<Vec<RoleGrantEvidence>> {
-    let by_author = role.did_property.as_deref() == Some("author");
-    // One field for the whole role (`role_names_member_field`).
-    let field = role.did_property.as_deref().filter(|p| *p != "author");
-    if !role_names_member_field(role) {
+    if !role_names_member_field(role) || cardinality_satisfied(role.count.as_ref(), 0) {
         anyhow::bail!(
-            "resolve_role_population: fromRole on `{}` names no enumerable member field — it cannot be counted, so its population is undeterminable; refusing (fail-closed)",
+            "resolve_role_population: fromRole on `{}` names no enumerable member field, or its `count` is satisfied by zero — it cannot be counted, so its population is undeterminable; refusing (fail-closed)",
             role.class_name
         );
     }
-
-    // Same rule as `resolve_role_grants`: the granting run's quorum time is
-    // decided once per role against this replica's own graph.
-    let produced = match &role.produced_by_flow {
-        Some(spec) => {
-            Some(super::grant::produced_at_by_instance(perspective, &role.class_name, spec).await?)
-        }
-        None => None,
-    };
-
-    // `author: "$did"` / `didProperty: "author"` dates the grant by the
-    // member's own links, on every predicate the class declares.
-    let own_link_keys: Vec<String> = if by_author {
-        perspective.class_predicates(&role.class_name).await?
-    } else {
-        Vec::new()
-    };
+    // One field for the whole role (`role_names_member_field`); `author`: the
+    // member is the instance's author.
+    let field = role.did_property.as_deref().filter(|p| *p != "author");
 
     let mut input = population_query_input(role, record)?;
-    let mut link_keys = own_link_keys.clone();
-    link_keys.extend(field.map(str::to_string));
-    link_keys.extend(fixed_did_fields(&input));
+    let one_query = one_query_decides_members(role, &input);
+    let mut link_keys: Vec<String> = field.map(str::to_string).into_iter().collect();
     link_keys.push(super::atom::ROLE_GRANT_REVOKED_PREDICATE.to_string());
-    link_keys.sort();
-    link_keys.dedup();
     input["links"] = Value::from(link_keys);
     let matched = run_query(perspective, &role.class_name, &input).await?;
 
-    // Partition each instance's links into one history per member DID.
     // `BTreeMap`/`BTreeSet`: the carried evidence must not depend on the
     // order the store returns anything in.
-    let mut evidence_by_did: std::collections::BTreeMap<String, Vec<RoleInstanceHistory>> =
-        std::collections::BTreeMap::new();
+    let mut all_candidates = BTreeSet::new();
+    let mut by_did: BTreeMap<String, Vec<RoleInstanceHistory>> = BTreeMap::new();
     for item in &matched {
         let content: Value = serde_json::from_str(&item.content)?;
-        let mut candidates: std::collections::BTreeSet<String> = Default::default();
-        if let Some(field) = field {
-            for link in links_rows::<LinkExpression>(&content, field)? {
-                if let Some(did) = did_named_by_target(&link.data.target) {
-                    candidates.insert(did);
-                }
-            }
-        }
-        if by_author {
-            if let Some(author) = content.get("author").and_then(Value::as_str) {
-                candidates.insert(author.to_string());
-            }
+        let candidates: BTreeSet<String> = match field {
+            Some(field) => links_rows::<LinkExpression>(&content, field)?
+                .iter()
+                .filter_map(|link| did_named_by_target(&link.data.target))
+                .collect(),
+            None => content
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
+        };
+        if !one_query {
+            all_candidates.extend(candidates);
+            continue;
         }
         for did in candidates {
             // The candidate's own translated query and dating rule, so
             // `from_instance` carries exactly the links that would ride for
-            // this member under `resolve_role_grants` — same filters, same
-            // cap, same order.
-            let per_did = requires_query_input(role, record, &did)?;
-            let dating = GrantDating::new(role, &per_did, &did)?;
-            let links = RoleGrantLinks::from_instance(&content, &dating, &own_link_keys)?;
-            let member = if produced.is_some() {
-                produced
-                    .as_ref()
-                    .is_some_and(|by_id| by_id.contains_key(&item.id))
-            } else {
-                dating
-                    .granted_at(&item.id, &links.grant_links, &links.grantees_own_links)
-                    .is_some()
-            };
-            if member {
-                evidence_by_did
-                    .entry(did)
-                    .or_default()
-                    .push(RoleInstanceHistory {
-                        instance_id: item.id.clone(),
-                        grant_links: links.grant_links,
-                        grantees_own_links: links.grantees_own_links,
-                        revocation_links: links.revocation_links,
-                        produced_at: produced
-                            .as_ref()
-                            .and_then(|by_id| by_id.get(&item.id).cloned()),
-                    });
+            // this member under `resolve_role_grants`.
+            let dating = GrantDating::new(role, &requires_query_input(role, record, &did)?, &did)?;
+            let links = RoleGrantLinks::from_instance(&content, &dating, &[])?;
+            if dating
+                .granted_at(&item.id, &links.grant_links, &links.grantees_own_links)
+                .is_some()
+            {
+                by_did.entry(did).or_default().push(RoleInstanceHistory {
+                    instance_id: item.id.clone(),
+                    grant_links: links.grant_links,
+                    grantees_own_links: links.grantees_own_links,
+                    revocation_links: links.revocation_links,
+                    produced_at: None,
+                });
             }
         }
     }
+    if !one_query {
+        let candidates: Vec<String> = all_candidates.into_iter().collect();
+        let mut evidence =
+            resolve_role_grants(perspective, to_state, role, record, &candidates).await?;
+        evidence.retain(|e| !e.instances.is_empty());
+        return Ok(evidence);
+    }
 
-    Ok(evidence_by_did
+    Ok(by_did
         .into_iter()
         .map(|(did, mut instances)| {
             instances.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
@@ -434,6 +410,18 @@ pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
             }
         })
         .collect())
+}
+
+/// Whether the instances of [`population_query_input`] and their grant links
+/// settle who a member is. Not when a condition depends on the member: the
+/// member is the instance's author, an `or` arm may ask something else of
+/// each member, a fixed DID in the `where` is a grant field for the member who
+/// is that DID, and a `producedByFlow` date is not tied to a grant link.
+fn one_query_decides_members(role: &ModelQuery, population_query: &Value) -> bool {
+    role.did_property.as_deref() != Some("author")
+        && role.or.as_ref().is_none_or(Vec::is_empty)
+        && role.produced_by_flow.is_none()
+        && !names_a_fixed_did(population_query)
 }
 
 /// The votes on `atom` that its rule admits — pure, so the fold's inputs can
@@ -620,35 +608,46 @@ mod tests {
         );
     }
 
-    /// A fixed DID in the rule's `where` is a DID field for the member who is
-    /// that DID, so the population query asks for its links too. Without them
-    /// that member's history cannot be read and the whole edge is an error.
+    /// Where the member's own query says more than "a grant link names me",
+    /// each candidate is put to it: the fixed sponsor, and an instance's author.
     #[tokio::test]
-    async fn the_population_reads_the_links_of_a_field_with_a_fixed_did() {
-        let stub = RoleStub {
-            unconditional_instances: Some(2),
-            histories: [
-                ("r0".to_string(), history(ALICE(), Some(T0), &[])),
-                ("r1".to_string(), history(BOB(), Some(T0), &[])),
-            ]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        let role = role(json!({
-            "className": "ns://Reviewer",
-            "didProperty": "agent",
-            "where": { "sponsor": ALICE() },
-        }));
-        let evidence = resolve_role_population(&stub, "approved", &role, &record())
+    async fn the_population_asks_each_candidate_where_one_query_cannot_decide() {
+        for role_json in [
+            json!({ "className": "ns://Reviewer", "didProperty": "agent",
+                    "where": { "sponsor": ALICE() } }),
+            json!({ "className": "ns://Reviewer", "didProperty": "agent",
+                    "or": [{ "className": "ns://Reviewer", "where": { "rank": "lead" } }] }),
+        ] {
+            let stub = RoleStub {
+                unconditional_instances: Some(2),
+                histories: [
+                    ("r0".to_string(), history(ALICE(), Some(T0), &[])),
+                    ("r1".to_string(), history(BOB(), Some(T0), &[])),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let role = role(role_json);
+            let evidence = resolve_role_population(&stub, "approved", &role, &record())
+                .await
+                .expect("the population resolves");
+            let asked = resolve_role_grants(
+                &stub,
+                "approved",
+                &role,
+                &record(),
+                &evidence.iter().map(|e| e.did.clone()).collect::<Vec<_>>(),
+            )
             .await
-            .expect("Alice, who is also the fixed sponsor, resolves");
-        let grants = views(&evidence, &role);
-        let mut holders = eligible_now(&grants, None);
-        holders.sort_unstable();
-        let mut both = vec![ALICE(), BOB()];
-        both.sort_unstable();
-        assert_eq!(holders, both);
+            .unwrap();
+            assert_eq!(evidence.len(), 2);
+            assert_eq!(
+                json!(evidence),
+                json!(asked),
+                "the voter gate's own evidence"
+            );
+        }
     }
 
     /// A role whose members cannot be enumerated — the shapes
@@ -658,6 +657,7 @@ mod tests {
     async fn a_role_with_no_enumerable_member_field_refuses_the_population() {
         for role_json in [
             json!({ "className": "ns://Quorum" }),
+            json!({ "className": "ns://Quorum", "didProperty": "agent", "count": { "min": 0 } }),
             json!({ "className": "ns://Quorum", "where": { "agent": "$did" } }),
         ] {
             let stub = RoleStub {

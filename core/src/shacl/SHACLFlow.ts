@@ -174,10 +174,12 @@ export interface ProducedByFlow {
  *
  * Exactly one of `n` and `ratio` is set. `ratio` needs a `fromRole` whose
  * members the engine can enumerate (`didProperty`, not the per-candidate
- * `$did` form) and whose `count`, when set, has a `min` of at least 1:
- * the role size is counted as of the proposal's time, a
- * size of zero never passes, and a size that cannot be determined never
- * passes.
+ * `$did` form) and whose `count`, when set, has a `min` of at least 1. The
+ * role size is counted as of the proposal's time, but not before the flow
+ * reached the state the transition leaves; over several proposals the largest
+ * size up to the settling vote counts. A size of zero, or one that cannot be
+ * determined, never passes. Holders are counted per DID and voters per
+ * person, so a person who holds the role under two DIDs raises the threshold.
  *
  * `fromRole` reuses `ModelQuery` (design §7.2) so role definitions live
  * entirely in the ontology — communities can invent roles like
@@ -387,77 +389,24 @@ function isModelQueryShape(v: unknown): v is ModelQuery {
 }
 
 /**
- * `true` when one field carries every member's DID: a top-level
- * `didProperty` that no `or` arm replaces. The executor's
- * `role_names_member_field` makes the same check: it is what makes the
- * member set enumerable for a `ratio` rule.
- */
-function roleNamesMemberField(q: ModelQuery): boolean {
-  const field = q.didProperty;
-  if (field === undefined) return false;
-  const armsKeep = (level: ModelQuery): boolean =>
-    (level.or ?? []).every(
-      arm => (arm.didProperty === undefined || arm.didProperty === field) && armsKeep(arm),
-    );
-  return armsKeep(q);
-}
-
-/**
- * Runtime shape check for a decoded `ConsensusRule`. Enforces exactly one
- * threshold form — `n` (an integer `>= 1`) or `ratio` (`num`/`den` both
- * integers `>= 1`, `num <= den`, `strict` a boolean when present) — and,
- * for `ratio`, a `fromRole` whose members can be enumerated
- * (`didProperty`, no `$did`, no `count` that zero satisfies). The same validation the executor's
- * `consensus_rule_semantics_ok` applies, so a literal this accepts is one
- * the executor reads identically. A malformed literal (e.g.
- * `{ n: "many" }`, `{ n: 1, ratio: {...} }`, or `{ n: 1, fromRole: null }`)
- * leaves the field unset rather than becoming corrupt flow metadata that
- * downstream engines would trip over.
+ * Runtime shape check for a decoded `ConsensusRule`: `n` an integer `>= 1`,
+ * and a `fromRole`, when present, with a `className`. A malformed literal
+ * (e.g. `{ n: "many" }` or `{ n: 1, fromRole: null }`) leaves the field unset
+ * rather than becoming corrupt flow metadata that downstream engines would
+ * trip over.
+ *
+ * A rule with a `ratio` is kept as written, also when the executor would
+ * refuse it (`consensus_rule_semantics_ok`). Dropped here, it would read as
+ * "no rule", and `addFlow` of the flow that was read would remove the stored
+ * gate and leave `{ n: 1 }`. Kept, `addFlow` gets the executor's error.
  */
 function isConsensusRuleShape(v: unknown): v is ConsensusRule {
   if (typeof v !== "object" || v === null) return false;
+  if ((v as { ratio?: unknown }).ratio !== undefined) return true;
   const n = (v as { n?: unknown }).n;
-  const ratio = (v as { ratio?: unknown }).ratio;
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 1 || !Number.isInteger(n)) return false;
   const fromRole = (v as { fromRole?: unknown }).fromRole;
   if (fromRole !== undefined && !isModelQueryShape(fromRole)) return false;
-  const nOk =
-    n !== undefined &&
-    typeof n === "number" &&
-    Number.isFinite(n) &&
-    n >= 1 &&
-    Number.isInteger(n);
-  const ratioOk = (() => {
-    if (ratio === undefined) return false;
-    if (typeof ratio !== "object" || ratio === null) return false;
-    const { num, den, strict } = ratio as { num?: unknown; den?: unknown; strict?: unknown };
-    for (const k of [num, den]) {
-      if (typeof k !== "number" || !Number.isFinite(k) || !Number.isInteger(k) || k < 1) {
-        return false;
-      }
-    }
-    if ((num as number) > (den as number)) return false;
-    if (strict !== undefined && typeof strict !== "boolean") return false;
-    // Strictly more than the whole role: no vote count reaches it.
-    if (strict === true && num === den) return false;
-    return true;
-  })();
-  // Exactly one of `n` and `ratio`.
-  if (n === undefined && ratio === undefined) return false;
-  if (n !== undefined && !nOk) return false;
-  if (ratio !== undefined && !ratioOk) return false;
-  if (n !== undefined && ratio !== undefined) return false;
-  if (ratio !== undefined) {
-    // A ratio is a fraction of the `fromRole` population: it needs a
-    // role whose members a query can enumerate — `didProperty` present,
-    // no per-candidate `$did`.
-    if (fromRole === undefined) return false;
-    if (JSON.stringify(fromRole).includes("$did")) return false;
-    if (!roleNamesMemberField(fromRole as ModelQuery)) return false;
-    // A `count` that zero grants satisfy lets agents vote whom no query can
-    // enumerate. An unset `count` means at least one.
-    const count = (fromRole as ModelQuery).count;
-    if (count !== undefined && !((count.min ?? 0) >= 1)) return false;
-  }
   return true;
 }
 
