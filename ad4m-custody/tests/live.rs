@@ -36,6 +36,11 @@
 //! Another makes an identity, asserts that no master key is then waiting on this computer, adds a
 //! bot and renames both devices.
 //!
+//! One adds a cloud device: `AddCloudDevice` against a real multi-user host (invite-only), a bad
+//! invite refused on the same screen, the invite's secret accepted, the claim matched, and the
+//! confirm making the person an active tenant of the host, with the host in the key log and in the
+//! private record under the name the holder gave it.
+//!
 //! The cases run one at a time: each starts its own store and executors.
 
 use std::io::{BufRead, BufReader, Write};
@@ -1390,6 +1395,149 @@ async fn log_ops(node: &Node, did: &str) -> Vec<String> {
         .iter()
         .map(|e| e["op"].as_str().unwrap().to_string())
         .collect()
+}
+
+/// "Add a cloud device" end to end: the custody service of the person's executor A adds a host
+/// executor H (multi-user, sign-up `by_invite`) as a device. The host asks for an invite, claims
+/// the offer with its managed agent, both show the match code, the holder confirms, and the
+/// custody service follows `host.joinStatus` until the host serves the person. The host lists the
+/// tenant active and the invite spent, the identity's key log lists the host's device key, and the
+/// private record names the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn add_a_cloud_device_through_the_custody_service() {
+    let Some((_one, world)) = set_up().await else {
+        return;
+    };
+    let (a_admin, a_custody) = (
+        "custody-cloud-admin-credential",
+        "custody-cloud-custody-credential",
+    );
+    let host_admin = "custody-cloud-host-admin-credential";
+    let a = world
+        .start_node("a", None, Some(a_admin), Some(a_custody))
+        .await;
+    let h = world.start_node("h", None, Some(host_admin), None).await;
+    h.call("user.setMultiUserEnabled", json!({ "enabled": true }))
+        .await;
+    h.call("host.setPolicy", json!({ "signup": "by_invite" }))
+        .await;
+    let invite = h
+        .call(
+            "host.createInvite",
+            json!({ "expiresInDays": 1, "note": "custody live" }),
+        )
+        .await;
+    let secret = invite["secret"].as_str().unwrap().to_string();
+
+    let custody = custody_on(a.url(), a_custody, &world.dir.join("custody"));
+    let (did, _) = make_identity(&custody).await;
+    assert_eq!(log_ops(&a, &did).await, ["incept"]);
+
+    // The person types the host's address; the executor behind it is on this computer.
+    let host = ad4m_custody::cloud::CloudHost::Address { url: h.url() };
+    let mut screen = custody
+        .start(IdentityStep::AddCloudDevice { host })
+        .await
+        .unwrap();
+    if matches!(screen, Screen::EnterPassphrase { error: None }) {
+        screen = custody
+            .step(StepInput::Passphrase {
+                passphrase: PASSPHRASE.into(),
+                confirm: None,
+            })
+            .await
+            .unwrap();
+    }
+    // The host's policy is by invite: the first thing asked is the invite.
+    assert!(
+        matches!(&screen, Screen::CloudInvite { error: None, .. }),
+        "{screen:?}"
+    );
+    // Something that is not an invite is refused on the same screen.
+    let refused = custody
+        .step(StepInput::Invite {
+            code: "not an invite!".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&refused, Screen::CloudInvite { error: Some(_), .. }),
+        "{refused:?}"
+    );
+    let joining = custody
+        .step(StepInput::Invite {
+            code: format!("https://coasys.id/i#{secret}"),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(joining, Screen::CloudJoining { .. }),
+        "{joining:?}"
+    );
+
+    let matched = custody.step(StepInput::WaitClaim).await.unwrap();
+    let Screen::CloudMatch { code, .. } = matched else {
+        panic!("no match code: {matched:?}")
+    };
+    assert!(!code.is_empty());
+    // Nothing is in the key log until the holder confirms the match.
+    assert_eq!(log_ops(&a, &did).await, ["incept"]);
+
+    let added = custody
+        .step(StepInput::Confirm {
+            name: Some("My host".into()),
+            keep_master: false,
+            this_name: Some("Holder".into()),
+        })
+        .await
+        .unwrap();
+    let Screen::CloudAdded { active, note, .. } = added else {
+        panic!("not added: {added:?}")
+    };
+    assert!(active, "the host serves the person once the add returns");
+    assert_eq!(note, None, "the device list was written");
+
+    // The host lists the person as an active tenant, and the invite is spent by it.
+    let tenants = h.call("host.tenants", json!({})).await;
+    let tenants = tenants.as_array().unwrap();
+    assert_eq!(tenants.len(), 1, "{tenants:?}");
+    assert_eq!(tenants[0]["didScid"], json!(did));
+    assert_eq!(
+        tenants[0]["state"].as_str().unwrap().to_lowercase(),
+        "active"
+    );
+    let invites = h.call("host.listInvites", json!({})).await;
+    let invites = invites.as_array().unwrap();
+    assert_eq!(invites.len(), 1);
+    assert!(
+        invites[0]["usedBy"].is_string(),
+        "the invite is spent: {invites:?}"
+    );
+
+    // The key log lists the host's own device key, as a live device that is not this computer.
+    assert_eq!(log_ops(&a, &did).await, ["incept", "add"]);
+    let devices = a.call("identity.devices", json!({})).await;
+    let devices = devices.as_array().unwrap();
+    assert_eq!(devices.len(), 2, "{devices:?}");
+    let listed = devices.iter().find(|d| d["keyId"] == "d2").unwrap();
+    assert_eq!(listed["thisDevice"], json!(false));
+    assert!(listed["revokedSeq"].is_null() && listed["unlinkedSeq"].is_null());
+    assert_eq!(listed["bot"], json!(false));
+    assert!(
+        listed["sign"].as_str().is_some_and(|k| !k.is_empty()),
+        "the log lists the host's device key: {listed:?}"
+    );
+
+    // The private record names the host, by the name the holder gave it.
+    let state = custody.public_state().await.unwrap();
+    let named = serde_json::to_value(&state.devices).unwrap();
+    let record_host = named
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["keyId"] == "d2")
+        .unwrap_or_else(|| panic!("the record lists no d2: {named}"));
+    assert_eq!(record_host["name"], json!("My host"));
 }
 
 /// The holder's side of the phone app's emulator run for the device key: an identity made

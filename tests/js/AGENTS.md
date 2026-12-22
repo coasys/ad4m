@@ -24,6 +24,20 @@ between executors, the server-link suite (and, for p-diff-sync itself, the
 Holochain suite); such suites take a `LinkLangConfig` (`utils/linkLangConfig.ts`)
 so the same file runs on both link languages.
 
+## Identity and host suites
+
+Real identity-store and real executors; no part under test is faked.
+
+- `pnpm run test-identity` (`tests/identity.test.ts`, `tests/identity-web-login.test.ts`): needs
+  `link-server/dist` (`pnpm --filter @coasys/link-server build`). The web-login suite also pins that a
+  web session is an app's and never the operator's (the operator-only calls refuse it with the admin
+  rule), and that removing the browser key ends its session and refuses its renewal and a new login.
+- `pnpm run test-host-tenants` (`tests/host-tenants.test.ts`): sign-up, invites, join, leave keeping
+  or deleting; a join with the invite a deleted tenant spent is refused (`invite-invalid`).
+
+The custody service's live cases (`ad4m-custody/tests/live.rs`, including the cloud device) run in
+`integration-tests-identity` through `pnpm run test-main-custody-live`.
+
 ## AI wind tunnel
 
 `pnpm run ai-wind-tunnel` (in `tests/js`) runs every cell of providers (Ollama,

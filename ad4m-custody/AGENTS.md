@@ -701,8 +701,11 @@ The tests that read the Tauri app's own files (its capabilities, its manifest te
 
 The end-to-end test runs the three flows against a real identity-store and real executors, and a
 desktop executor (`--custody-channel`, the custody credential on stdin, no `--operator`) whose first
-link records its operator, after which another identity's offer is refused `first-link`; see the
-header of `tests/live.rs` for what it needs. The executor is `AD4M_EXECUTOR`, else this
+link records its operator, after which another identity's offer is refused `first-link`; and
+`AddCloudDevice` against a real multi-user host (a bad invite, then a good one, the match code,
+the confirm: the person is an active tenant, the key log lists the host, the private record
+names it); see the header of `tests/live.rs` for what it needs. CI runs this file with
+`CUSTODY_LIVE=1` (`test-main-custody-live`, in `integration-tests-identity`). The executor is `AD4M_EXECUTOR`, else this
 workspace's `target/debug/ad4m-executor`; the identity-store binary and the `tests/js` language
 directories come from this repository (`AD4M_REPO`, default the workspace root):
 
