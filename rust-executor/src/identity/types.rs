@@ -215,6 +215,7 @@ pub enum OfferKind {
     Device,
     Node,
     Bot,
+    Browser,
 }
 
 /// An offer. Absent fields are left out: the signature covers the JCS form.
@@ -314,6 +315,10 @@ pub struct ClaimView {
     pub co_sig: String,
     #[ts(type = "number")]
     pub claimed_at: u64,
+    /// On the device-string path: opens the string's `commit`. The holder checks it.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<String>,
 }
 
 /// An offer's state.
@@ -1401,5 +1406,27 @@ mod tests {
             ldk,
             ad4m_ldk::identity::OfferState::Claimed { .. }
         ));
+
+        // A claim on the device-string path keeps its `reveal` through `identity.offers`: the
+        // holder checks it against the scanned string's `commit`.
+        let claimed = ad4m_ldk::identity::OfferState::Claimed {
+            claim: ad4m_ldk::identity::ClaimView {
+                device_key: "z6Mk".into(),
+                enc_key: "z6LS".into(),
+                can_keep_master: false,
+                hint: None,
+                co_sig: "z".into(),
+                claimed_at: 3,
+                reveal: Some("Reveal".into()),
+            },
+        };
+        let mirror: OfferState = convert(&claimed).unwrap();
+        assert_eq!(
+            serde_json::to_value(&mirror).unwrap(),
+            serde_json::to_value(&claimed).unwrap()
+        );
+        // An identity's browser offer is listed too: an unknown kind fails the whole list.
+        let browser: OfferKind = convert(&ad4m_ldk::identity::OfferKind::Browser).unwrap();
+        assert_eq!(serde_json::to_value(browser).unwrap(), json!("browser"));
     }
 }
