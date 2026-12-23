@@ -422,7 +422,7 @@ fn diff_projects_a_new_item_the_way_its_link_will_read_back() {
 
     // `a` and `b` already have entries. `n` does not. Its timestamp would put
     // it last, which is where hydration would read it — and where a getter
-    // backed read would not. The entry is what makes those two agree (#1304).
+    // backed read would not. The entry is what makes those two agree.
     // A projection that sorted `n` *before* `a` (the old zero-padded stand-in)
     // would also rewrite `a`, so `a` staying out of the diff pins the format.
     let ordering = s().generate_full(&["a".into(), "b".into()], PRED, "did:x", 1_000);

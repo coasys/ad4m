@@ -337,7 +337,7 @@ describe("Ad4mModel — CRDT-ordered collections", function () {
     );
   });
 
-  // ── 5. One member at a time, on a fresh perspective (#1304) ─────────────────
+  // ── 5. One member at a time, on a fresh perspective ──────────────────────────
 
   it("keeps add order and one-at-a-time set order in a new perspective", async () => {
     const fresh = await ad4m.perspective.add("ordering-first-write");

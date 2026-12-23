@@ -231,7 +231,7 @@ impl OrderingStrategy for LinkedListStrategy {
         // sort. The include path that names a target class does not sort by
         // link timestamp: it keeps the getter's own row order, and two links
         // signed in one millisecond tie. Skipping the entry there is how the
-        // first ordered writes in a perspective come back swapped (#1304).
+        // first ordered writes in a perspective come back swapped.
         // Record a position for every desired member that does not have one.
         let winners = latest_per_item(current_ordering);
         let recorded: HashSet<&str> = winners.iter().map(|e| e.item.as_str()).collect();
