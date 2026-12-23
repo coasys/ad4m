@@ -1,0 +1,33 @@
+# Tenant directory
+
+The **tenant directory** (`ad4m-executor directory`) is the one place that says which node agent runs which hosted tenant. It holds a **lease** for each node and an **epoch** for each tenant, places tenants on nodes, and moves them to another node when a lease ends. It runs only when its command runs, as one process with one SQLite file.
+
+**Why:** One process with one file gives one answer to "where is this tenant" without a consensus protocol. The cost is that it is not replicated. The node-side [fence](node-agent.md) makes the move safe without clock sync: a node stops serving before the directory moves its tenants.
+
+**Parent:** [Executor](README.md)
+
+<details><summary>How it works</summary>
+
+1. A node agent started with `--directory-url` sends `NodeHeartbeat` (its `NodeStatus` and its control address) to `POST /directory` every renewal interval. The reply is the lease time and the tenants the directory places on that node. The directory counts the lease from the moment it received the heartbeat. The node counts it from the moment it sent it, so the node's lease ends first.
+2. A tenant has a placement (`unplaced`, `running`, `suspended`, `moving`, `failed_over`), a node and an epoch. Every change of where the tenant is raises the epoch: a placement, a failover and `BeginMove`. The store refuses to lower an epoch.
+3. `Activate` for a tenant that has no live node asks the placer for a node, stores the placement at the next epoch, and calls the node's `ensure` with that epoch. One lock for each tenant makes two `Activate` calls one placement. When the node fails, the tenant goes back to its old state.
+4. The placer takes the node with the most free memory (default) or the first node that fits. A node's free memory is its last heartbeat minus what the directory placed on it since.
+5. A node whose lease ends is taken out, and its tenants get a new epoch. A tenant that ran is placed on another node at once and reported as a `failover` line on stdout with the times of detection, placement and readiness. A tenant that was suspended becomes `unplaced`. A tenant that finds no node is tried again every second. `NodeLeaving` (sent by a node after it stopped its tenants) does the same without the wait.
+6. `BeginMove` raises the epoch and keeps both nodes owned: the tenant stays on its source, and the target may `ensure` it. `FinishMove` with the current epoch makes the target the owner and stores the new data version. `Resolve` answers the source during a move.
+7. Two tokens tell the callers apart: the node token may only send `NodeHeartbeat` and `NodeLeaving`, the gateway token may send the other requests. More requests than `--max-in-flight` get `429 overloaded`. A request with an idempotency key runs once.
+8. After the directory restarts, every node it knew gets one lease time to heartbeat.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [directory/mod.rs](../../../rust-executor/src/directory/mod.rs): `DirectoryRequest`, `DirectoryReply`, `TenantPlacement`.
+- [directory/server.rs](../../../rust-executor/src/directory/server.rs): the socket, `Activate`, moves, failover.
+- [directory/lease.rs](../../../rust-executor/src/directory/lease.rs): leases and reserved memory.
+- [directory/placer.rs](../../../rust-executor/src/directory/placer.rs): the two strategies.
+- [directory/store.rs](../../../rust-executor/src/directory/store.rs) and [db/directory.rs](../../../rust-executor/src/db/directory.rs): the SQLite rows.
+- [directory/client.rs](../../../rust-executor/src/directory/client.rs): the client and the node's heartbeat loop. [directory/node_client.rs](../../../rust-executor/src/directory/node_client.rs): the directory's call to a node.
+- [svc_kit/](../../../rust-executor/src/svc_kit/mod.rs): the call, retry, backoff, admission, idempotency and caller-token parts that the clients and the directory share.
+- [directory_cmd.rs](../../../cli/src/directory_cmd.rs): the `directory` command.
+
+</details>

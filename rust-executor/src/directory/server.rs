@@ -1,0 +1,630 @@
+//! The directory process: its socket, its placements and its failover.
+//!
+//! A tenant's placement changes only under that tenant's lock, one change at a time, so two
+//! callers that activate one tenant get one placement. The lock is held while the node starts
+//! the executor: a second caller waits and then finds the tenant running.
+//!
+//! A node's tenants move only after its lease ran out. By then the node's own lease is over
+//! too (it counts from sending, the directory from receiving), so the node has stopped serving
+//! them ([`crate::node::fence`]) and the new node is the only one that serves.
+
+use super::lease::Leases;
+use super::node_client::NodeClient;
+use super::placer::{self, Strategy};
+use super::store::{DirectoryStore, TenantRecord};
+use super::{
+    DirectoryReply, DirectoryRequest, TenantNeed, TenantPlacement as State, TenantRecordView,
+};
+use crate::node::{valid_tenant_name, NodeStatus};
+use crate::svc_kit::{Admission, Call, Caller, CallerProof, Idempotent};
+use axum::extract::State as AxumState;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex as AsyncMutex;
+
+/// Where the time of a failover went. Times are unix milliseconds. The lease expired at
+/// `lease_expired`, the directory saw it at `detected`, had chosen the node and stored the
+/// placement at `placed`, and the node's executor was ready at `ready`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverEvent {
+    pub tenant: String,
+    pub from: String,
+    pub to: String,
+    pub epoch: u64,
+    pub lease_expired: u64,
+    pub detected: u64,
+    pub placed: u64,
+    pub ready: u64,
+}
+
+/// What a directory runs with. No `Debug`: it holds credentials.
+#[derive(Clone)]
+pub struct DirectoryConfig {
+    pub db_path: String,
+    pub listen: SocketAddr,
+    /// How long a lease lasts from a heartbeat.
+    pub lease: Duration,
+    pub strategy: Strategy,
+    pub proof: CallerProof,
+    /// The control token of the nodes, to call their `ensure`.
+    pub node_control_token: String,
+    /// Requests in flight past this are answered `Overloaded`.
+    pub max_in_flight: usize,
+    /// How often leases are looked at.
+    pub tick: Duration,
+    /// How long a node may take to start a tenant.
+    pub ensure_deadline_ms: u32,
+    /// Called for every failover that placed a tenant.
+    pub on_failover: Arc<dyn Fn(&FailoverEvent) + Send + Sync>,
+}
+
+pub struct Directory {
+    cfg: DirectoryConfig,
+    store: DirectoryStore,
+    leases: Leases,
+    nodes: NodeClient,
+    locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    admission: Admission,
+    idempotent: Idempotent<DirectoryReply>,
+}
+
+/// A running directory.
+pub struct DirectoryServer {
+    pub directory: Arc<Directory>,
+    pub addr: SocketAddr,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl DirectoryServer {
+    pub async fn start(cfg: DirectoryConfig) -> Result<DirectoryServer, String> {
+        let directory = Arc::new(Directory::open(cfg.clone())?);
+        let listener = tokio::net::TcpListener::bind(cfg.listen)
+            .await
+            .map_err(|e| format!("directory socket: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let router = Router::new()
+            .route("/directory", post(directory_request))
+            .with_state(directory.clone());
+        let serve = tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                log::error!("directory socket ended: {e}");
+            }
+        });
+        let weak = Arc::downgrade(&directory);
+        let tick = tokio::spawn(async move { tick_loop(weak).await });
+        Ok(DirectoryServer {
+            directory,
+            addr,
+            tasks: vec![serve, tick],
+        })
+    }
+
+    pub fn stop(self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The unix time of `then`, an instant of this process.
+fn unix_ms_of(then: Instant) -> u64 {
+    let now = Instant::now();
+    if then <= now {
+        now_unix_ms().saturating_sub(now.duration_since(then).as_millis() as u64)
+    } else {
+        now_unix_ms() + then.duration_since(now).as_millis() as u64
+    }
+}
+
+impl Directory {
+    pub fn open(cfg: DirectoryConfig) -> Result<Directory, String> {
+        let store = DirectoryStore::open(&cfg.db_path)?;
+        let leases = Leases::new(cfg.lease);
+        // The nodes the directory knew each get one lease time to heartbeat.
+        for (node, url) in store.nodes()? {
+            leases.assume(&node, &url);
+        }
+        Ok(Directory {
+            nodes: NodeClient::new(&cfg.node_control_token),
+            admission: Admission::new(cfg.max_in_flight),
+            idempotent: Idempotent::new(4096),
+            locks: std::sync::Mutex::new(HashMap::new()),
+            cfg,
+            store,
+            leases,
+        })
+    }
+
+    fn lock_of(&self, tenant: &str) -> Arc<AsyncMutex<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(tenant.to_string())
+            .or_default()
+            .clone()
+    }
+
+    fn refused(text: impl Into<String>) -> DirectoryReply {
+        DirectoryReply::Refused(text.into())
+    }
+
+    pub async fn handle(self: &Arc<Self>, request: DirectoryRequest) -> DirectoryReply {
+        match request {
+            DirectoryRequest::Resolve { tenant } => self.resolve(&tenant),
+            DirectoryRequest::Activate { tenant, need } => self.activate(&tenant, need).await,
+            DirectoryRequest::BeginMove { tenant, to } => self.begin_move(&tenant, to).await,
+            DirectoryRequest::FinishMove {
+                tenant,
+                epoch,
+                data_version,
+            } => self.finish_move(&tenant, epoch, data_version).await,
+            DirectoryRequest::NodeHeartbeat {
+                node,
+                control_url,
+                status,
+            } => self.heartbeat(&node, &control_url, &status),
+            DirectoryRequest::NodeLeaving { node } => self.leaving(&node),
+        }
+    }
+
+    fn resolve(&self, tenant: &str) -> DirectoryReply {
+        if !valid_tenant_name(tenant) {
+            return Self::refused(format!("{tenant:?} is not a tenant name"));
+        }
+        match self.store.tenant(tenant) {
+            Err(e) => Self::refused(e),
+            Ok(None) => DirectoryReply::Placement(
+                TenantRecord::new(tenant, TenantNeed { memory_mb: 0 }).view(),
+            ),
+            Ok(Some(rec)) => {
+                let mut view = rec.view();
+                let lost = rec
+                    .node
+                    .as_deref()
+                    .is_some_and(|node| !self.leases.is_live(node));
+                if lost && matches!(rec.state, State::Running | State::Suspended | State::Moving) {
+                    view.node = None;
+                    view.state = State::FailedOver;
+                }
+                DirectoryReply::Placement(view)
+            }
+        }
+    }
+
+    /// Chooses a node, stores the placement at the next epoch and has the node run the
+    /// tenant. The caller holds the tenant's lock. On failure the record goes back to
+    /// `fallback` with no node (its epoch stays raised) and the text says why.
+    async fn place_and_ensure(
+        &self,
+        mut rec: TenantRecord,
+        fallback: State,
+    ) -> Result<(TenantRecord, u64, u64), String> {
+        let candidates = self.leases.candidates(None);
+        let node = placer::pick(self.cfg.strategy, &candidates, &rec.need).ok_or_else(|| {
+            format!(
+                "no node has {} MiB free for tenant {}",
+                rec.need.memory_mb, rec.tenant
+            )
+        })?;
+        let url = self
+            .leases
+            .control_url(&node)
+            .ok_or_else(|| format!("node {node} has no control address"))?;
+        self.leases.reserve(&node, rec.need.memory_mb);
+        rec.epoch += 1;
+        rec.node = Some(node.clone());
+        rec.moving_to = None;
+        rec.state = State::Suspended;
+        if let Err(e) = self.store.put(&rec) {
+            self.leases.release(&node, rec.need.memory_mb);
+            return Err(e);
+        }
+        let placed = now_unix_ms();
+        match self
+            .nodes
+            .ensure(&url, &rec.tenant, rec.epoch, self.cfg.ensure_deadline_ms)
+            .await
+        {
+            Ok(_) => {
+                rec.state = State::Running;
+                self.store.put(&rec)?;
+                Ok((rec, placed, now_unix_ms()))
+            }
+            Err(e) => {
+                self.leases.release(&node, rec.need.memory_mb);
+                rec.node = None;
+                rec.state = fallback;
+                let _ = self.store.put(&rec);
+                Err(format!("node {node} did not start {}: {e}", rec.tenant))
+            }
+        }
+    }
+
+    async fn activate(self: &Arc<Self>, tenant: &str, need: TenantNeed) -> DirectoryReply {
+        if !valid_tenant_name(tenant) {
+            return Self::refused(format!("{tenant:?} is not a tenant name"));
+        }
+        let lock = self.lock_of(tenant);
+        let _held = lock.lock().await;
+        let mut rec = match self.store.tenant(tenant) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => TenantRecord::new(tenant, need),
+            Err(e) => return Self::refused(e),
+        };
+        let node_live = rec
+            .node
+            .as_deref()
+            .is_some_and(|node| self.leases.is_live(node));
+        match rec.state {
+            State::Moving => Self::refused(format!("tenant {tenant} is moving")),
+            State::Running | State::Suspended if node_live => {
+                // Placed on a live node: have it run the tenant at the epoch it holds.
+                let node = rec.node.clone().expect("a running tenant has a node");
+                let url = self
+                    .leases
+                    .control_url(&node)
+                    .expect("a live node has a lease");
+                match self
+                    .nodes
+                    .ensure(&url, tenant, rec.epoch, self.cfg.ensure_deadline_ms)
+                    .await
+                {
+                    Ok(_) => {
+                        rec.state = State::Running;
+                        match self.store.put(&rec) {
+                            Ok(()) => DirectoryReply::Placed(rec.view()),
+                            Err(e) => Self::refused(e),
+                        }
+                    }
+                    Err(e) => Self::refused(format!("node {node} did not start {tenant}: {e}")),
+                }
+            }
+            _ => {
+                rec.need = need;
+                let fallback = if rec.state == State::FailedOver {
+                    State::FailedOver
+                } else {
+                    State::Unplaced
+                };
+                match self.place_and_ensure(rec, fallback).await {
+                    Ok((rec, _, _)) => DirectoryReply::Placed(rec.view()),
+                    Err(e) => Self::refused(e),
+                }
+            }
+        }
+    }
+
+    async fn begin_move(self: &Arc<Self>, tenant: &str, to: Option<String>) -> DirectoryReply {
+        let lock = self.lock_of(tenant);
+        let _held = lock.lock().await;
+        let mut rec = match self.store.tenant(tenant) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return Self::refused(format!("tenant {tenant} is not placed")),
+            Err(e) => return Self::refused(e),
+        };
+        let Some(from) = rec.node.clone() else {
+            return Self::refused(format!("tenant {tenant} is not placed"));
+        };
+        if !matches!(rec.state, State::Running | State::Suspended) || !self.leases.is_live(&from) {
+            return Self::refused(format!(
+                "tenant {tenant} is {} and cannot begin a move",
+                rec.state.as_str()
+            ));
+        }
+        let candidates = self.leases.candidates(Some(&from));
+        let target = match to {
+            Some(to) if to == from => return Self::refused("the tenant is on that node already"),
+            Some(to) => {
+                let only: Vec<_> = candidates.into_iter().filter(|c| c.node == to).collect();
+                placer::pick(self.cfg.strategy, &only, &rec.need)
+                    .ok_or_else(|| format!("node {to} has no lease or no room for {tenant}"))
+            }
+            None => placer::pick(self.cfg.strategy, &candidates, &rec.need)
+                .ok_or_else(|| format!("no other node has room for {tenant}")),
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(e) => return Self::refused(e),
+        };
+        rec.epoch += 1;
+        rec.state = State::Moving;
+        rec.moving_to = Some(target.clone());
+        if let Err(e) = self.store.put(&rec) {
+            return Self::refused(e);
+        }
+        let mut view = rec.view();
+        view.node = Some(target);
+        DirectoryReply::Placed(view)
+    }
+
+    async fn finish_move(
+        self: &Arc<Self>,
+        tenant: &str,
+        epoch: u64,
+        data_version: u64,
+    ) -> DirectoryReply {
+        let lock = self.lock_of(tenant);
+        let _held = lock.lock().await;
+        let mut rec = match self.store.tenant(tenant) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return Self::refused(format!("tenant {tenant} is not placed")),
+            Err(e) => return Self::refused(e),
+        };
+        if rec.epoch != epoch {
+            return Self::refused(format!(
+                "stale epoch for tenant {tenant}: the directory holds {}, the request has {epoch}",
+                rec.epoch
+            ));
+        }
+        let Some(target) = rec.moving_to.clone().filter(|_| rec.state == State::Moving) else {
+            return Self::refused(format!("tenant {tenant} is not moving"));
+        };
+        if data_version < rec.data_version {
+            return Self::refused(format!(
+                "data version {data_version} is below {}",
+                rec.data_version
+            ));
+        }
+        if !self.leases.is_live(&target) {
+            return Self::refused(format!("node {target} holds no lease"));
+        }
+        rec.node = Some(target);
+        rec.moving_to = None;
+        rec.state = State::Running;
+        rec.data_version = data_version;
+        match self.store.put(&rec) {
+            Ok(()) => DirectoryReply::Placement(rec.view()),
+            Err(e) => Self::refused(e),
+        }
+    }
+
+    fn heartbeat(&self, node: &str, control_url: &str, status: &NodeStatus) -> DirectoryReply {
+        if !valid_tenant_name(node) {
+            return Self::refused(format!("{node:?} is not a node name"));
+        }
+        let received = Instant::now();
+        if let Err(e) = self.store.put_node(node, control_url) {
+            return Self::refused(e);
+        }
+        self.leases.renew(node, control_url, status, received);
+        for t in &status.tenants {
+            let moved = match t.phase.as_str() {
+                "running" => self.store.set_state_if(
+                    &t.tenant,
+                    node,
+                    t.epoch,
+                    &[State::Suspended],
+                    State::Running,
+                ),
+                "suspended" => self.store.set_state_if(
+                    &t.tenant,
+                    node,
+                    t.epoch,
+                    &[State::Running],
+                    State::Suspended,
+                ),
+                _ => Ok(false),
+            };
+            if let Err(e) = moved {
+                return Self::refused(e);
+            }
+        }
+        let owned = match self.store.tenants() {
+            Ok(all) => all
+                .into_iter()
+                .filter(|r| r.node.as_deref() == Some(node) || r.moving_to.as_deref() == Some(node))
+                .map(|r| r.tenant)
+                .collect(),
+            Err(e) => return Self::refused(e),
+        };
+        DirectoryReply::Lease {
+            lease_ms: self.cfg.lease.as_millis() as u32,
+            owned,
+        }
+    }
+
+    fn leaving(self: &Arc<Self>, node: &str) -> DirectoryReply {
+        let now = Instant::now();
+        self.leases.remove(node);
+        let this = self.clone();
+        let node = node.to_string();
+        tokio::spawn(async move { this.fail_over_node(&node, now, now).await });
+        DirectoryReply::Ok
+    }
+
+    /// The lease of `node` ended at `expired` and the directory saw it at `detected`: every
+    /// tenant on it loses it, and the ones that ran are placed again.
+    async fn fail_over_node(self: &Arc<Self>, node: &str, expired: Instant, detected: Instant) {
+        let Ok(all) = self.store.tenants() else {
+            return;
+        };
+        let moves: Vec<_> = all
+            .into_iter()
+            .filter(|r| r.node.as_deref() == Some(node))
+            .map(|r| {
+                let this = self.clone();
+                let node = node.to_string();
+                tokio::spawn(async move {
+                    this.fail_over_tenant(&r.tenant, &node, expired, detected)
+                        .await
+                })
+            })
+            .collect();
+        for m in moves {
+            let _ = m.await;
+        }
+    }
+
+    async fn fail_over_tenant(
+        self: &Arc<Self>,
+        tenant: &str,
+        node: &str,
+        expired: Instant,
+        detected: Instant,
+    ) {
+        let lock = self.lock_of(tenant);
+        let _held = lock.lock().await;
+        let Ok(Some(mut rec)) = self.store.tenant(tenant) else {
+            return;
+        };
+        // Placed elsewhere since (an activate that found the lease over): nothing to do.
+        if rec.node.as_deref() != Some(node) {
+            return;
+        }
+        let ran = matches!(rec.state, State::Running | State::Moving);
+        rec.epoch += 1;
+        rec.node = None;
+        rec.moving_to = None;
+        rec.state = if ran {
+            State::FailedOver
+        } else {
+            State::Unplaced
+        };
+        if let Err(e) = self.store.put(&rec) {
+            log::error!("directory: failing over {tenant}: {e}");
+            return;
+        }
+        if ran {
+            self.replace(rec, node, expired, detected).await;
+        }
+    }
+
+    /// Places a tenant that lost its node. The caller holds the tenant's lock.
+    async fn replace(&self, rec: TenantRecord, from: &str, expired: Instant, detected: Instant) {
+        let tenant = rec.tenant.clone();
+        match self.place_and_ensure(rec, State::FailedOver).await {
+            Ok((rec, placed, ready)) => (self.cfg.on_failover)(&FailoverEvent {
+                tenant,
+                from: from.to_string(),
+                to: rec.node.clone().unwrap_or_default(),
+                epoch: rec.epoch,
+                lease_expired: unix_ms_of(expired),
+                detected: unix_ms_of(detected),
+                placed,
+                ready,
+            }),
+            Err(e) => log::warn!("directory: {tenant} stays failed over: {e}"),
+        }
+    }
+
+    /// Tenants that lost their node and found no room are tried again.
+    async fn retry_failed_over(self: &Arc<Self>) {
+        let Ok(all) = self.store.tenants() else {
+            return;
+        };
+        for r in all.into_iter().filter(|r| r.state == State::FailedOver) {
+            let lock = self.lock_of(&r.tenant);
+            let Ok(_held) = lock.try_lock() else {
+                continue;
+            };
+            let Ok(Some(rec)) = self.store.tenant(&r.tenant) else {
+                continue;
+            };
+            if rec.state == State::FailedOver {
+                let now = Instant::now();
+                self.replace(rec, "", now, now).await;
+            }
+        }
+    }
+}
+
+async fn tick_loop(weak: std::sync::Weak<Directory>) {
+    let mut round = 0u32;
+    loop {
+        let Some(directory) = weak.upgrade() else {
+            return;
+        };
+        let detected = Instant::now();
+        for (node, expired) in directory.leases.take_expired() {
+            let this = directory.clone();
+            tokio::spawn(async move { this.fail_over_node(&node, expired, detected).await });
+        }
+        round += 1;
+        if round % 10 == 0 {
+            directory.retry_failed_over().await;
+        }
+        let tick = directory.cfg.tick;
+        drop(directory);
+        tokio::time::sleep(tick).await;
+    }
+}
+
+/// Which of the directory's requests a caller may send.
+fn allowed(caller: Caller, request: &DirectoryRequest) -> bool {
+    let node_request = matches!(
+        request,
+        DirectoryRequest::NodeHeartbeat { .. } | DirectoryRequest::NodeLeaving { .. }
+    );
+    match caller {
+        Caller::Node => node_request,
+        Caller::Gateway => !node_request,
+    }
+}
+
+fn error_body(kind: &str, message: &str) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "kind": kind, "message": message }))
+}
+
+async fn directory_request(
+    AxumState(directory): AxumState<Arc<Directory>>,
+    headers: HeaderMap,
+    Json(request): Json<DirectoryRequest>,
+) -> Result<Json<DirectoryReply>, (StatusCode, Json<serde_json::Value>)> {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let Some(caller) = directory.cfg.proof.who(authorization) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            error_body("unauthorized", "the token is wrong"),
+        ));
+    };
+    if !allowed(caller, &request) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            error_body(
+                "forbidden",
+                &format!("a {caller:?} may not send this request"),
+            ),
+        ));
+    }
+    let _permit = directory
+        .admission
+        .enter()
+        .map_err(|e| (e.status(), error_body("overloaded", &e.to_string())))?;
+    let call = Call::received(&headers, request);
+    let key = call.idempotency_key.clone();
+    let reply = directory
+        .idempotent
+        .run(key.as_deref(), || async {
+            let reply = directory.handle(call.body).await;
+            // A refusal is given and not remembered: the same request may succeed later.
+            match reply {
+                DirectoryReply::Refused(_) => Err(reply),
+                _ => Ok(reply),
+            }
+        })
+        .await;
+    Ok(Json(reply))
+}
+
+impl TenantRecordView {
+    /// The view of a tenant the directory has not seen.
+    pub fn unplaced(tenant: &str) -> TenantRecordView {
+        TenantRecord::new(tenant, TenantNeed { memory_mb: 0 }).view()
+    }
+}

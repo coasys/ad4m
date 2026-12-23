@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 mod ai_sessions;
 mod commit_batches;
+mod directory;
 mod endpoints;
 pub(crate) mod grants;
 mod hosting;
@@ -31,6 +32,7 @@ mod rekey;
 mod tasks;
 mod unyt_settlements;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
+pub use directory::{DirectoryNodeRow, DirectoryTenantRow};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
 pub use hosting::{InviteRow, Promotion, TenantInsert, TenantRow};
@@ -505,6 +507,8 @@ impl Ad4mDb {
         Self::create_identity_tables(&conn)?;
         // The tenants, invites and AI-run counts of a host: see hosting::.
         hosting::create_hosting_tables(&conn)?;
+        // The placements and nodes of a tenant directory: see directory::.
+        directory::create_directory_tables(&conn)?;
 
         // Add owner_did column to existing perspective_handle table if it doesn't exist
         let _ = conn.execute(

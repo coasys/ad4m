@@ -43,6 +43,7 @@ extern crate regex;
 extern crate rustyline;
 extern crate tokio;
 
+mod directory_cmd;
 mod formatting;
 mod hosting_backend_cmd;
 mod identity;
@@ -180,6 +181,8 @@ enum Domain {
     HostingBackend(hosting_backend_cmd::HostingBackendArgs),
     /// Run the node agent: supervise the tenant executors of this machine (hosted executors)
     Node(node_cmd::NodeArgs),
+    /// Run the tenant directory: which node runs which tenant (hosted executors)
+    Directory(directory_cmd::DirectoryArgs),
     /// Give this executor a new main wallet key (a revoked server links again with it). Runs
     /// only on the executor's own machine: it reaches the executor on a loopback address with
     /// the admin credential from AD4M_ADMIN_CREDENTIAL_FILE (or --admin-credential,
@@ -377,6 +380,14 @@ async fn main() -> Result<()> {
 
     if let Domain::Node(node_args) = args.domain {
         if let Err(e) = node_cmd::run(node_args).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Domain::Directory(directory_args) = args.domain {
+        if let Err(e) = directory_cmd::run(directory_args).await {
             eprintln!("{e}");
             std::process::exit(1);
         }

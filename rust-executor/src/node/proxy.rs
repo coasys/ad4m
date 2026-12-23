@@ -82,6 +82,7 @@ fn refusal(e: &NodeError) -> &'static str {
     match e {
         NodeError::UnknownTenant(_) | NodeError::BadTenantName(_) => "404 Not Found",
         NodeError::Drained(_) => "410 Gone",
+        NodeError::Fenced(_) => "421 Misdirected Request",
         _ => "503 Service Unavailable",
     }
 }
