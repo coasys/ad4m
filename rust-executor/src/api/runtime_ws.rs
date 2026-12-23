@@ -1008,6 +1008,75 @@ async fn unyt_reinstall_dna(_params: Value, ctx: Arc<RequestContext>) -> Result<
     Ok(Value::Bool(true))
 }
 
+/// `unyt_pow` refusals onto wire codes: a malformed, expired or over-limit
+/// challenge is 400, no run for the key is 404, a second run 409, a worker
+/// failure 500.
+fn pow_err(e: crate::unyt_pow::UnytPowError) -> WsRpcError {
+    use crate::unyt_pow::UnytPowError::*;
+    match e {
+        BadRequest(m) => WsRpcError::bad_request(m),
+        NotFound(m) => WsRpcError::not_found(m),
+        Conflict(m) => WsRpcError::conflict(m),
+        Internal(m) => WsRpcError::internal(m),
+    }
+}
+
+/// The agent key a `powStatus`/`powCancel` call acts on: `agentKey` when given
+/// (another key's run stays inspectable), else the executor's stored Unyt key.
+fn pow_agent_key(agent_key: Option<String>) -> Result<Option<String>, WsRpcError> {
+    match agent_key {
+        Some(key) => Ok(Some(key)),
+        None => crate::db_backend::db_backend()
+            .get_setting("unyt_agent_key")
+            .map_err(|e| WsRpcError::internal(format!("reading the unyt key setting: {e}"))),
+    }
+}
+
+/// `runtime.unytPowStart`: check the index's challenge, then solve it for this
+/// executor's Unyt agent key on `unyt_pow`'s worker threads. Only the operator
+/// may spend the machine's CPU on it.
+async fn unyt_pow_start(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let body: UnytPowStartParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    crate::unyt_pow::check_challenge(&body.challenge).map_err(pow_err)?;
+    let agent_key = crate::unyt_service::get_or_create_agent_key()
+        .await
+        .map_err(unyt_err)?;
+    let status = crate::unyt_pow::solvers()
+        .start(&agent_key, body.challenge)
+        .map_err(pow_err)?;
+    Ok(serde_json::to_value(status)?)
+}
+
+/// `runtime.unytPowStatus`: the run the executor is or was solving, `null` when
+/// none was started or the executor has no Unyt key.
+async fn unyt_pow_status(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: UnytPowKeyParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    match pow_agent_key(body.agent_key)? {
+        Some(key) => Ok(serde_json::to_value(
+            crate::unyt_pow::solvers().status(&key),
+        )?),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `runtime.unytPowCancel`: stop the run the executor is solving at every
+/// worker's next nonce.
+async fn unyt_pow_cancel(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let body: UnytPowKeyParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let Some(key) = pow_agent_key(body.agent_key)? else {
+        return Err(WsRpcError::not_found(
+            "the executor has no unyt agent key",
+        ));
+    };
+    let status = crate::unyt_pow::solvers().cancel(&key).map_err(pow_err)?;
+    Ok(serde_json::to_value(status)?)
+}
+
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // Every caller may read it, with or without capabilities.
     map.method::<NoParams, RuntimeInfo>("runtime.info", get_runtime_info)
@@ -1233,6 +1302,28 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .long()
         .local_only()
         .guard(Guard::Operator);
+    // The index's proof of work: A1 too — it spends the machine's CPU and acts
+    // for the wallet's key, so it stays on this machine behind the admin
+    // credential like `runtime.unytJoin`.
+    map.method::<UnytPowStartParams, crate::unyt_pow::UnytPowStatus>(
+        "runtime.unytPowStart",
+        unyt_pow_start,
+    )
+    .long()
+    .local_only()
+    .guard(Guard::Operator);
+    map.method::<UnytPowKeyParams, Option<crate::unyt_pow::UnytPowStatus>>(
+        "runtime.unytPowStatus",
+        unyt_pow_status,
+    )
+    .read()
+    .guard(Guard::Operator);
+    map.method::<UnytPowKeyParams, crate::unyt_pow::UnytPowStatus>(
+        "runtime.unytPowCancel",
+        unyt_pow_cancel,
+    )
+    .local_only()
+    .guard(Guard::Operator);
 }
 
 // ── Contracts ──
@@ -1299,6 +1390,26 @@ pub struct RuntimeUnytCommitParams {
 pub struct RuntimeUnytSendHotParams {
     pub recipient: String,
     pub amount: String,
+}
+
+/// `runtime.unytPowStart` params: the challenge the index's `pow-challenge`
+/// endpoint answered, verbatim.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnytPowStartParams {
+    pub challenge: crate::unyt_pow::UnytPowChallenge,
+}
+
+/// `runtime.unytPowStatus` and `runtime.unytPowCancel` params: the run of the
+/// key `agentKey`, or of the executor's stored Unyt key when it is absent.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnytPowKeyParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub agent_key: Option<String>,
 }
 
 /// `runtime.logTail` params.

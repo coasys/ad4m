@@ -56,6 +56,7 @@ pub(crate) const LONG_METHODS: &[&str] = &[
     "perspective.runInterpretation",
     "perspective.runInterpretationWithHarness",
     "runtime.restartHolochain",
+    "runtime.unytPowStart",
     "runtime.unytReset",
 ];
 

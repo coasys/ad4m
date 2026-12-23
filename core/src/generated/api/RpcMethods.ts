@@ -291,6 +291,9 @@ import type { UnlockAgentRequest } from "./UnlockAgentRequest";
 import type { UnwrapRecordKeyParams } from "./UnwrapRecordKeyParams";
 import type { UnytJoinParams } from "./UnytJoinParams";
 import type { UnytJoinResult } from "./UnytJoinResult";
+import type { UnytPowKeyParams } from "./UnytPowKeyParams";
+import type { UnytPowStartParams } from "./UnytPowStartParams";
+import type { UnytPowStatus } from "./UnytPowStatus";
 import type { UnytStatus } from "./UnytStatus";
 import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
@@ -534,6 +537,9 @@ export interface RpcMethods {
   "runtime.unytIncomingProposals": { params: Record<string, never>; result: Array<JsonValue> };
   "runtime.unytInitializeNetwork": { params: Record<string, never>; result: JsonValue };
   "runtime.unytJoin": { params: UnytJoinParams; result: UnytJoinResult };
+  "runtime.unytPowCancel": { params: UnytPowKeyParams; result: UnytPowStatus };
+  "runtime.unytPowStart": { params: UnytPowStartParams; result: UnytPowStatus };
+  "runtime.unytPowStatus": { params: UnytPowKeyParams; result: UnytPowStatus | null };
   "runtime.unytReinstallDna": { params: Record<string, never>; result: boolean };
   "runtime.unytReset": { params: Record<string, never>; result: string };
   "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: string };
@@ -672,6 +678,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.tlsDomain",
   "runtime.unytHotAgentPubkey",
   "runtime.unytIncomingProposals",
+  "runtime.unytPowStatus",
   "runtime.unytStatus",
   "runtime.unytVersionInfo",
   "runtime.unytWalletBalance",
@@ -722,6 +729,7 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.unytIncomingProposals",
   "runtime.unytInitializeNetwork",
   "runtime.unytJoin",
+  "runtime.unytPowStart",
   "runtime.unytReinstallDna",
   "runtime.unytReset",
   "runtime.unytSendHot",
