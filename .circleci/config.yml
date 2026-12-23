@@ -40,8 +40,8 @@ references:
 # and plugin-ad4m-tests start at once.
 # integration-tests-sfu-e2e halts on a PR only when every file the PR changes is on its skip
 # list (.circleci/sfu-e2e-skip-paths, read by .circleci/scripts/paths-changed.sh).
-# integration-tests-mcp and integration-tests-email-verification run on dev pushes only. On
-# dev, a red run of these three opens the GitHub issue "dev red: <job>"
+# integration-tests-mcp runs on dev pushes only. On
+# dev, a red run of these opens the GitHub issue "dev red: <job>"
 # (.circleci/scripts/dev-red.sh).
 # A test whose pass depends on wall-clock time runs in the nightly only, with its production
 # values: the Rust ones on .config/timing-tests.txt in rust-tests-timing, the sfu-e2e
@@ -1207,6 +1207,9 @@ jobs:
             # The web executor's own tests (link verdicts, JWT, probes) through boot and dispatch.
             CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
               cargo test -p web-executor-link-test --target wasm32-unknown-unknown
+            # The identity core's wasm exports and the new device's link steps (the shared vectors).
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER \
+              cargo test -p ad4m-identity-core --target wasm32-unknown-unknown --features wasm,build
           no_output_timeout: 30m
       - run:
           # ad4m-literal (moved out of ad4m-client, which re-exports it): its tests, and the
@@ -1401,7 +1404,9 @@ jobs:
       - run:
           name: WE live tests
           command: scripts/build-we.sh verify
-          no_output_timeout: 20m
+          # vitest prints nothing while conformance.live.ts runs: 14 min on a quiet runner, over 20 on
+          # a busy one.
+          no_output_timeout: 40m
       - run:
           # The workdir persists across jobs; WE's node_modules would stay on the runner's disk.
           name: Remove the WE checkout
@@ -1617,6 +1622,7 @@ jobs:
 
   # Identity end to end: a real identity-store and three executors (create, link,
   # first-link refusal, revoke, a store restored behind the cache, cache after restart), then
+  # the web login suite (a master-signed login from identity-wasm, the code and PKCE) and
   # the custody service's live tests against the same binaries.
   # No Holochain. The suite builds identity-store and the holder example with cargo.
   integration-tests-identity:
@@ -1630,6 +1636,20 @@ jobs:
           # build's stash); this installs the native better-sqlite3 module its runtime needs.
           name: Install link-server dependencies
           command: pnpm --filter @coasys/link-server install
+      - run:
+          # The web login suite signs with `@coasys/identity-wasm`'s `signWebLogin`, as the
+          # coasys.id site does: Rust built for wasm32 with the wasm-bindgen CLI that Cargo.lock pins.
+          # The CLI goes in a root of this workdir, never ~/.cargo/bin: jobs on one runner share that
+          # folder, and the agent-language build installs another version there.
+          name: Build identity-wasm (wasm32, the pinned wasm-bindgen CLI)
+          command: |
+            rustup target add wasm32-unknown-unknown
+            WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+            export WASM_BINDGEN_BIN=$PWD/target/wasm-tools/bin/wasm-bindgen
+            if ! "$WASM_BINDGEN_BIN" --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
+              cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
+            fi
+            pnpm --filter @coasys/identity-wasm run build
       - run:
           name: Run identity integration tests (identity-store, three executors)
           command: |
@@ -1662,6 +1682,38 @@ jobs:
           path: test-artifacts
           destination: test-logs
       - fail_fast
+
+  # An executor as a host (AR-05): sign-up setting, invites, join, use, leave keeping or
+  # deleting the data, the held tenant, usage, and export on one host with import on another.
+  # No Holochain. The suite builds identity-store and the holder example with cargo.
+  integration-tests-host-tenants:
+    machine: true
+    resource_class: coasys/marvin-light
+    steps:
+      - setup_integration_test_environment:
+          local: true
+      - run:
+          name: Run host-tenants integration tests (identity-store, a person's executor, hosts)
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            cd ./tests/js && pnpm run test-main-host-tenants 2>&1 | tee "$TEST_ARTIFACTS/mocha.log"
+          no_output_timeout: 30m
+      - run:
+          name: Collect logs on failure
+          when: always
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            shopt -s nullglob
+            for ad4m_dir in tests/js/tst-tmp/agents/*/ad4m; do
+              agent_id="$(basename "$(dirname "$ad4m_dir")")"
+              mkdir -p "$TEST_ARTIFACTS/$agent_id"
+              cp -r "$ad4m_dir/logs" "$TEST_ARTIFACTS/$agent_id/" 2>/dev/null || true
+            done
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
 
   # Multi-node suites that need Holochain: links syncing between executors
   # through p-diff-sync (tests/js/tests/integration.test.ts).
@@ -1708,20 +1760,6 @@ jobs:
       - fail_fast
 
   # On dev pushes only (the workflow's branch filter).
-  integration-tests-email-verification:
-    machine: true
-    resource_class: coasys/marvin-light
-    steps:
-      - setup_integration_test_environment:
-          local: true
-      - run:
-          name: Run email-verification integration tests (local)
-          command: cd ./tests/js && ./email-verification-test-with-setup.sh --local
-          no_output_timeout: 30m
-      - dev_red_report:
-          workflow: build-and-test
-
-  # On dev pushes only (the workflow's branch filter).
   integration-tests-mcp:
     machine: true
     resource_class: coasys/marvin-light
@@ -1741,6 +1779,12 @@ jobs:
     steps:
       - setup_integration_test_environment:
           local: true
+      # The model and flow suites mint key tenants, which read the agent language that this
+      # step builds and publishes (scripts/centralized-agent-language-hash, gitignored).
+      # Without it the job takes whatever an earlier job left on the runner.
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
       - run:
           name: Run Ad4mModel unit + integration tests (local)
           command: cd ./tests/js && pnpm run test-model
@@ -2583,18 +2627,15 @@ workflows:
       - integration-tests-identity:
           requires:
             - build
+      - integration-tests-host-tenants:
+          requires:
+            - build
       - integration-tests-multi-node-holochain:
           requires:
             - build
       - integration-tests-multi-user-simple:
           requires:
             - build
-      - integration-tests-email-verification:
-          requires:
-            - build
-          filters:
-            branches:
-              only: dev
       - integration-tests-mcp:
           requires:
             - build

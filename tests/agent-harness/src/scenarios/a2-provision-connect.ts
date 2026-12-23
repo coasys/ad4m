@@ -3,7 +3,7 @@
  *
  * A user instructs an AI agent harness to onboard to ADAM and end up with a
  * working, verified agent. Routes:
- *   - external-native  OpenClaw's native MCP client (signup + login)
+ *   - external-native  OpenClaw's native MCP client (the operator's credential)
  *   - external-plugin  OpenClaw via the @coasys/openclaw-ad4m plugin (ad4m-setup)
  *   - managed          OpenClaw managed mode (fresh executor + agent.generate, no network)
  *   - hermes           Hermes's native MCP client (mcp_servers.ad4m, Bearer JWT)

@@ -2,16 +2,16 @@
 
 CI config (`config.yml`) and its scripts.
 
-`integration-tests-mcp` and `integration-tests-email-verification` run on dev
-pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
-one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every
+`integration-tests-mcp` runs on dev pushes only (a branch filter in
+`build-and-test`), from `build`'s stash. To run it on a PR, run its script
+locally. `integration-tests-sfu-e2e` runs on every
 PR that passes `heavy_gate`, except one whose changed files are all on
 `.circleci/sfu-e2e-skip-paths` (the "Path gate" step,
 `.circleci/scripts/paths-changed.sh`; syntax in its header), and on every dev
 push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
 write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
 
-These three jobs end with the `dev_red_report` command (parameter `workflow`).
+The jobs that end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
 it is open, with the first-parent commits since the job's last green run (from
 CircleCI's v1.1 API, read without a token). A green run comments "Green again"
@@ -115,7 +115,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   whose base is not dev still runs them.
 - `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests against this
   checkout's executor (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
-  `we.ref` (cloned by the script); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
+  `we.ref` (cloned by the script), with the restored `identity-store` and test holder as
+  `AD4M_TARGET_DIR` (the tests sign in as a tenant); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
   is known to fail.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
@@ -153,8 +154,8 @@ release; push to `staging`: a published prerelease) calls
 - the Coasys app: the WE commit that `we.ref` pins, built with WE's Coasys seed
   (`seeds/coasys.seed.json`) against that same ad4m commit (`scripts/build-we.sh`; WE's own
   ad4m pin is ignored): AppImage, signed and notarised dmg, signed APK, and
-  the Coasys web app's deploy to Netlify (`--prod` for `main`, the `staging` alias for
-  `staging`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
+  the Coasys web app's deploy to Netlify (`--prod` to the site of the universe: `main`
+  or `staging`). A push to `dev` deploys the web app too (`web.yml`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
   `@we/agent-tools`) stay in coasys/we and are not built here.
 
 The APK is built with the identity store (`identityStore`: URL and keys) of the
@@ -183,9 +184,16 @@ to GitHub Pages without a release. A repository admin sets up once:
   folder, the deploy fails and the site has no `docs/` to serve. Until the next push to `main`
   deploys, run `docs.yml` by hand once after the switch;
 - one Netlify site of the Coasys app per universe (not WE's `coasys-we`): production's id as the
-  secret `NETLIFY_SITE_ID`, staging's as `NETLIFY_STAGING_SITE_ID`. `build-apps.yml` deploys the
-  web app of a release to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`. Each site
-  carries its universe's custom domain (staging: staging.coasys.app) and a DNS `CNAME` record to it;
+  secret `NETLIFY_SITE_ID`, staging's as `NETLIFY_STAGING_SITE_ID`, dev's (`coasys-app-dev`) as
+  `NETLIFY_DEV_SITE_ID`. `web.yml` holds the web steps in two jobs. The job `build` runs the
+  repository's code and holds no secret. The job `deploy` runs no repository code: it downloads
+  the build and deploys it to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`.
+  `build-apps.yml` calls `web.yml` for a release. A push to `dev` runs `web.yml` by itself and
+  deploys the development universe to the dev site; dev runs have no concurrency group, so
+  none cancels or replaces another, and a run deploys only when its commit is still the head of `dev` (a re-run of an older push does not). Every build uses the WE commit that `we.ref` pins, not WE's `dev`
+  head, so a WE change shows on dev.coasys.app only after a re-pin. Each site carries its universe's custom domain (staging:
+  staging.coasys.app, dev: dev.coasys.app) and a DNS-only `CNAME` record to it
+  (`dev` to `coasys-app-dev.netlify.app`);
 - a Netlify site for staging, its id as the secret `NETLIFY_DOCS_STAGING_SITE_ID`
   (`NETLIFY_AUTH_TOKEN` is the one the Coasys web app uses), the custom domain docs-staging.ad4m.dev on
   that site, and a DNS `CNAME` record for docs-staging.ad4m.dev to it.

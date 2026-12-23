@@ -220,6 +220,8 @@ pub struct IdentityService {
     /// executor's own loopback origins — and none on a network listener without
     /// `public_origins` (`Audiences::None`).
     pub audiences: super::key_login::Audiences,
+    /// Web login: the open codes.
+    pub connect: super::connect::Connect,
     /// The identity the last `agent-status-changed` of the main agent carried (`None`: none
     /// published yet; `Some(None)`: published with no identity). Held while a status is
     /// computed and published, so the events go out in the order of the states they show.
@@ -713,7 +715,7 @@ impl IdentityService {
             .map_err(PublishFailure::refused)?;
         let request = ad4m_ldk::identity::AppendRequest {
             events: params.events.clone(),
-            vouch: None,
+            vouch: params.vouch_token.clone(),
             pow: None,
         };
         let head = match self.backend.append(&did, &request).await {
@@ -1100,6 +1102,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         }
@@ -1159,6 +1162,7 @@ mod tests {
             audiences: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             inbox: Default::default(),
+            connect: Default::default(),
             main_identity: Default::default(),
         });
         assert!(slot.set(service.clone()).is_ok());
@@ -1219,6 +1223,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -1269,6 +1274,7 @@ mod tests {
                 challenges: Default::default(),
                 inbox: Default::default(),
                 audiences: Default::default(),
+                connect: Default::default(),
                 store_keys_source: crate::identity::StoreSource::Config,
                 main_identity: Default::default(),
             }
@@ -1336,6 +1342,7 @@ mod tests {
                 challenges: Default::default(),
                 inbox: Default::default(),
                 audiences: Default::default(),
+                connect: Default::default(),
                 store_keys_source,
                 main_identity: Default::default(),
             }
@@ -1606,9 +1613,18 @@ mod tests {
     /// that agent's alone.
     #[tokio::test]
     async fn a_managed_agent_claims_a_bot_offer_and_binds_without_speaking_as_the_person() {
+        joins_and_speaks_for_no_one(63, ad4m_identity_core::KeyLife::Bot).await;
+    }
+
+    /// An agent whose own key a holder added as a sign-in key signs no store request either.
+    #[tokio::test]
+    async fn an_agent_with_a_sign_in_key_speaks_for_no_one() {
+        joins_and_speaks_for_no_one(65, ad4m_identity_core::KeyLife::SignIn).await;
+    }
+
+    async fn joins_and_speaks_for_no_one(seed: u8, life: ad4m_identity_core::KeyLife) {
         let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         use ad4m_identity_core::build::{add_unsigned, cosign};
-        use ad4m_identity_core::KeyLife;
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
         let user = crate::test_utils::create_test_user(&format!(
@@ -1618,14 +1634,14 @@ mod tests {
         let agent = AgentContext::managed(user);
         let (agent_did, key) = device_key(&agent).unwrap();
 
-        let mut log = TestLog::new(63);
+        let mut log = TestLog::new(seed);
         let scid = log.scid();
         let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
         let service = service_on(backend.clone());
         let offer = ad4m_identity_core::link::OfferString {
             store: "https://store.example".into(),
             scid: scid.clone(),
-            offer_id: bs58::encode([63u8; 16]).into_string(),
+            offer_id: bs58::encode([seed; 16]).into_string(),
             s: bs58::encode([1u8; 32]).into_string(),
         };
         let claimed = service
@@ -1647,7 +1663,7 @@ mod tests {
             id: chain.state().next_device_id(),
             enc: enc_key_of(&key).unwrap(),
             sign: key,
-            life: KeyLife::Bot,
+            life,
         };
         let mut add = add_unsigned(&chain, device, &offer.offer_id, "co-sig").unwrap();
         cosign(&mut add, "m0", &log.master).unwrap();
@@ -1707,6 +1723,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -1774,6 +1791,8 @@ mod tests {
     struct RecordingStore {
         inner: crate::identity::cache::tests::FakeStore,
         appends: std::sync::atomic::AtomicUsize,
+        /// The `vouch` of every append request, in order.
+        vouches: std::sync::Mutex<Vec<Option<String>>>,
         /// Answers every append `409` with the head of the log it holds, appending nothing.
         conflict: bool,
         /// Claims taken (each counts, whether or not its answer arrives).
@@ -1796,6 +1815,7 @@ mod tests {
             RecordingStore {
                 inner: crate::identity::cache::tests::FakeStore::new(events),
                 appends: std::sync::atomic::AtomicUsize::new(0),
+                vouches: std::sync::Mutex::new(Vec::new()),
                 conflict,
                 claims: std::sync::atomic::AtomicUsize::new(0),
                 claim_error: std::sync::Mutex::new(None),
@@ -1824,6 +1844,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         }
@@ -1860,6 +1881,7 @@ mod tests {
         ) -> Result<ad4m_ldk::identity::SignedHead, IdentityError> {
             self.appends
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.vouches.lock().unwrap().push(req.vouch.clone());
             let fault = self.append_fault.lock().unwrap().take();
             if let Some((error, false)) = fault {
                 return Err(error);
@@ -2048,6 +2070,7 @@ mod tests {
             challenges: Default::default(),
             inbox: Default::default(),
             audiences: Default::default(),
+            connect: Default::default(),
             store_keys_source: crate::identity::StoreSource::Config,
             main_identity: Default::default(),
         };
@@ -2058,6 +2081,7 @@ mod tests {
                 &agent,
                 &PublishParams {
                     events: vec![cosigned],
+                    vouch_token: None,
                 },
             )
             .await;
@@ -2115,6 +2139,7 @@ mod tests {
                 &main,
                 &PublishParams {
                     events: vec![cosigned],
+                    vouch_token: None,
                 },
             )
             .await
@@ -2172,6 +2197,7 @@ mod tests {
                 &agent,
                 &PublishParams {
                     events: vec![serde_json::to_value(&incept).unwrap()],
+                    vouch_token: None,
                 },
             )
             .await
@@ -2978,10 +3004,46 @@ mod tests {
                 &AgentContext::main_agent(),
                 &PublishParams {
                     events: vec![serde_json::to_value(add).unwrap()],
+                    vouch_token: None,
                 },
             )
             .await
             .expect("the store holds the add")
+    }
+
+    /// `identity.publish`'s `vouchToken` is the `vouch` of the append request the store gets; no
+    /// token sends none.
+    #[tokio::test]
+    async fn publish_sends_the_vouch_token_to_the_store() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let log = TestLog::new(70);
+        let add = add_of_main(&log, &offer_id(36));
+        let backend = Arc::new(RecordingStore::new(log.events.clone(), false));
+        let service = service_on(backend.clone());
+        service
+            .publish(
+                &AgentContext::main_agent(),
+                &PublishParams {
+                    events: vec![serde_json::to_value(&add).unwrap()],
+                    vouch_token: Some("token-1".into()),
+                },
+            )
+            .await
+            .expect("published");
+        assert_eq!(
+            *backend.vouches.lock().unwrap(),
+            vec![Some("token-1".to_string())]
+        );
+        let wire: PublishParams = serde_json::from_value(serde_json::json!({
+            "events": [], "vouchToken": "t",
+        }))
+        .unwrap();
+        assert_eq!(wire.vouch_token.as_deref(), Some("t"));
+        let bare: PublishParams =
+            serde_json::from_value(serde_json::json!({ "events": [] })).unwrap();
+        assert_eq!(bare.vouch_token, None);
     }
 
     /// A first-run desktop whose claim on an offer is held, or cancelled (accepted first, or
@@ -3158,6 +3220,7 @@ mod tests {
                     &main,
                     &PublishParams {
                         events: vec![incept.clone()],
+                        vouch_token: None,
                     },
                 )
                 .await
@@ -3219,6 +3282,7 @@ mod tests {
                 agent,
                 &PublishParams {
                     events: vec![incept],
+                    vouch_token: None,
                 },
             )
             .await

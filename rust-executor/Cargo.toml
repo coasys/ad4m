@@ -266,7 +266,6 @@ ad4m-client = { path = "../rust-client", version="0.13.1-staging.31" }
 reqwest = { version = "0.11.20", features = ["json", "native-tls", "blocking", "stream", "multipart"] }
 # reqwest 0.11's DNS `Name` (the identity resolver's public-address-only `dns_resolver`).
 hyper_014 = { package = "hyper", version = "0.14.21", default-features = false, features = ["tcp", "client"] }
-lettre = "0.11"  # For sending verification emails via SMTP
 rustls = "0.23"
 tokio-rustls = "0.26"
 # Silero VAD (ONNX, embedded): the speech gate before a transcription request

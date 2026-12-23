@@ -50,6 +50,16 @@ impl Words {
     pub fn words(&self) -> Vec<&str> {
         self.0.split(' ').collect()
     }
+    /// The 16 bytes of entropy the words encode: [`from_entropy`] of it gives these words.
+    pub fn entropy(&self) -> Zeroizing<[u8; 16]> {
+        // `Words` is only made from a checked phrase, so it always parses.
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &self.0)
+            .expect("Words holds a checked phrase");
+        let bytes = Zeroizing::new(mnemonic.to_entropy());
+        let mut out = Zeroizing::new([0u8; 16]);
+        out.copy_from_slice(&bytes);
+        out
+    }
 }
 
 impl fmt::Debug for Words {

@@ -705,7 +705,7 @@ pub(crate) fn finish_pending(
     if pending_did(vault, &keys.sign)?.is_some() {
         parts.keys.check_key_not_promised()?;
     }
-    match block_on(publishing.finish(exec, vault)) {
+    match block_on(publishing.finish(exec, vault, None)) {
         Ok(Some(created)) => {
             parts.keys.record_identity(
                 &created.scid,

@@ -6,7 +6,7 @@
 #   scripts/coasys-spaces.sh preflight   exit 10 when this ad4m commit and this WE commit already
 #                                        passed (the job then halts green); clears the artifacts
 #   scripts/coasys-spaces.sh executor    the executor for the commit: the published one, or a build
-#   scripts/coasys-spaces.sh sdk         build core and pack it
+#   scripts/coasys-spaces.sh sdk         build core and connect-lib, and pack them
 #   scripts/coasys-spaces.sh we          clone WE at WE_REF, override its ad4m pin with the packed
 #                                        SDK, install with WE's pnpm, install Chromium
 #   scripts/coasys-spaces.sh llm-check   the model server answers and has the model (tier `real`)
@@ -247,10 +247,15 @@ cmd_sdk() {
     pnpm install --no-frozen-lockfile
     (cd core && pnpm install --no-frozen-lockfile)
     pnpm --filter @coasys/ad4m run build
+    pnpm --filter @coasys/connect run build
     rm -rf "$SDK_DIR"
     mkdir -p "$SDK_DIR"
+    # pnpm pack writes connect's `workspace:` range on @coasys/ad4m as the version; WE's override
+    # sends that to the core tarball as well.
     (cd core && pnpm pack --pack-destination "$SDK_DIR")
+    (cd connect-lib && pnpm pack --pack-destination "$SDK_DIR")
     sdk_tarball ad4m >/dev/null
+    sdk_tarball connect >/dev/null
     ls -l "$SDK_DIR"
 }
 
@@ -282,8 +287,9 @@ use_we_pnpm() {
 }
 
 cmd_we() {
-    local core
+    local core connect
     core="$(sdk_tarball ad4m)"
+    connect="$(sdk_tarball connect)"
     rm -rf "$WE_DIR"
     mkdir -p "$WE_DIR"
     git -C "$WE_DIR" init -q
@@ -293,15 +299,16 @@ cmd_we() {
     git -C "$WE_DIR" rev-parse HEAD >"$WORK/we.sha"
     log "WE $WE_REF at $(cat "$WORK/we.sha")"
 
-    # The pin is the root pnpm.overrides (WE scripts/ad4m-pin.mjs). Pointing it at this commit's
-    # tarball makes the client and the executor one commit.
-    CORE_TGZ="$core" node -e '
+    # The pin is the root pnpm.overrides (WE scripts/ad4m-pin.mjs). Pointing both at this commit's
+    # tarballs makes the client and the executor one commit.
+    CORE_TGZ="$core" CONNECT_TGZ="$connect" node -e '
       const fs = require("fs");
       const file = process.argv[1];
       const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
       pkg.pnpm = pkg.pnpm || {};
       pkg.pnpm.overrides = pkg.pnpm.overrides || {};
       pkg.pnpm.overrides["@coasys/ad4m"] = "file:" + process.env.CORE_TGZ;
+      pkg.pnpm.overrides["@coasys/connect"] = "file:" + process.env.CONNECT_TGZ;
       fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
     ' "$WE_DIR/package.json"
 
@@ -309,6 +316,7 @@ cmd_we() {
     cd "$WE_DIR"
     pnpm install --no-frozen-lockfile
     check_override ad4m "$core"
+    check_override connect "$connect"
     # `pnpm exec` only finds a bin of the filtered package. WE dev declares
     # playwright-core on @we/app-web. The e2e harness (coasys/we#468) moves it
     # to @we/e2e, and filtering the app then fails with "playwright-core not found".
@@ -329,7 +337,8 @@ chromium_package() {
 # Fails unless we-web resolves @coasys/<name> to the packed tarball.
 check_override() {
     local resolved
-    # -e: without it realpath succeeds on a path whose last part is missing.
+    # Not require.resolve: connect's exports do not list ./package.json. -e: without it realpath
+    # succeeds on a path whose last part is missing.
     resolved="$(realpath -e "$WE_DIR/apps/we-web/node_modules/@coasys/$1")" ||
         die "we-web has no @coasys/$1"
     case "$resolved" in

@@ -198,12 +198,7 @@ async fn a_session_offers_reads_and_only_the_writes_it_was_given() {
             "offers {read}: {offered:?}"
         );
     }
-    for absent in [
-        "instance_update",
-        "instance_create",
-        "generate_jwt",
-        "login_email",
-    ] {
+    for absent in ["instance_update", "instance_create", "generate_jwt"] {
         assert!(
             !offered.contains(&absent.to_string()),
             "does not offer {absent}"

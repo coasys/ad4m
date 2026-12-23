@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Writes seeds/<universe>.json for one or every universe from two sources:
 //   - universes.json: the public inputs of the universe (identity store, Holochain bootstrap and
-//     relay, hosting index, link server, bootstrap store gateway, Unyt trusted signers, web app,
+//     relay, hosting index, link server, bootstrap store gateway, identity services, Unyt trusted signers, web app,
 //     and the agents that sign the universe's languages);
 //   - the universe's own languages: the hashes of its bootstrap languages and its language-language
 //     bundle. Every universe has its own, built with its own URLs (bootstrap-languages/universe-build.ts),
@@ -57,10 +57,11 @@ export const PROFILE_FIELDS = [
 ]
 /**
  * Optional fields a seed takes from universes.json when the universe sets them (written after
- * PROFILE_FIELDS): the Unyt transport URLs for a trusted signer that is not the MainNet signer
+ * PROFILE_FIELDS): `identityServices` (the base URL of the identity services, no path; the local
+ * universe has none) and the Unyt transport URLs for a trusted signer that is not the MainNet signer
  * (that one keeps its URLs pinned in the executor). A provision's own network_config still wins.
  */
-export const OPTIONAL_PROFILE_FIELDS = ['unytBootstrapUrl', 'unytRelayUrl', 'unytAuthUrl']
+export const OPTIONAL_PROFILE_FIELDS = ['identityServices', 'unytBootstrapUrl', 'unytRelayUrl', 'unytAuthUrl']
 const URL_FIELDS = ['holochainBootstrap', 'holochainRelay', 'hostingIndex', 'linkServer', 'bootstrapStoreGateway', 'webApp']
 /** The languages whose address no two universes may share. */
 const ADDRESS_FIELDS = ['agentLanguage', 'perspectiveLanguage', 'neighbourhoodLanguage', 'fileStorageLanguage', 'directMessageLanguage']
@@ -116,6 +117,10 @@ export function checkProfile(universe, profile) {
     }
     if (universe === 'local' && !LOOPBACK.has(url.hostname)) throw new Error(`universes.json: local.${field} is not a loopback URL: ${profile[field]}`)
     if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error(`universes.json: ${universe}.${field} is not http(s): ${profile[field]}`)
+    if (field === 'identityServices') {
+      if (universe !== 'local' && url.protocol !== 'https:') throw new Error(`universes.json: ${universe}.${field} is not https: ${profile[field]}`)
+      if (url.pathname !== '/' || url.search || url.hash) throw new Error(`universes.json: ${universe}.${field} has a path (it is a base URL): ${profile[field]}`)
+    }
   }
   if (!Array.isArray(profile.identityStore.keys)) throw new Error(`universes.json: ${universe}.identityStore.keys is not a list`)
   if (!Array.isArray(profile.unytTrustedSigners) || profile.unytTrustedSigners.length === 0) {

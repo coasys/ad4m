@@ -89,13 +89,15 @@
     "commit": "QmYaNuQLt6Cd2vRiVBqKn3YC9Q9fTuAtRLukhk6GpM4G3p",
     "s": "BhW1AHkQTp8xYHCAVGNdubJwmXEEddiN9ADmXeecSM3c"
   },
-  "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; offer and device strings are prefix + base58btc(JCS(value)).",
+  "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; on the device-string path the hashed object also holds the device string's `kind` (`device` or `browser`) and `r` and the claim's `reveal`, one of the 16 steps x -> sha256(\"coasys:code-step\" || x) that end at the device string's `commit`; offer and device strings are prefix + base58btc(JCS(value)).",
   "deviceString": {
-    "string": "coasys:device:1:4y1g7sGMEGJiZ4EkdPgZnJBurPftuLdfwPEUbkxAENivG8U31GnBusESdQDN9KSiJWzY36fNA7wR7cfEec6B3kVLuakji27YZ2otz6nbo9p8VMMDUxKc5noPPzUFJSZcBjYSNDiFb79u1Kwo5cxyPtMp2nUoDvwt2hZBrPeNe5vfKsa8yZveaFpk49YVvaqVu9rmrzNr85746e7Sez4MbZHaiXvjMttWZ7etdyeyZnnRj6Egs4pk7jdtxeGtFy8zTWuRrhbmMZUGGjcGWPdKdHCGHd9RAp8iTn",
+    "string": "coasys:device:1:Fz8S7Wwkba2SRK1B4ptcdfmrZQBkx84jJTighnqWgVBDwgYYNQizGiBcHcZnpWA6coByAW2fAHTMVcJm3uqjUp1HjJ33DXBkDdVvttK8zAQRKthJLHJGGDUCHasS8SEN5ZnU1VG8EifCy93kTwTe8ap76UwyrsrupeTLuo6cejHc3jnChQqaEd2aYNVnwT1oNKk9bBhjGx1nQsJdGKgMFtvoJ8HV3EwBnpH9yJueq5FRnmM5bswW5G7vaPy7YPEzsorbkJY4wc5no4UWdR57PupRAb1LHBEyUDkTzSZ8m4PY1TQYoMKJkiW6BqZZy15sa11Dp9viwoSUYMVUFWe5RT27kzD1kVBgU4xSdYZ8Hg2ancfpoGkLJ76iHfk4aHtjHin8",
     "value": {
+      "commit": "D8PqGzcnJFMPUZWe9vrWKRqgVpfE148RJntdup1j9JcC",
       "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
       "exp": 1700000300,
       "hint": "Pixel 8",
+      "kind": "device",
       "r": "HEtkUQvb8LqPRpB1jE32Zs",
       "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
       "store": "https://store.ad4m.dev"
@@ -147,11 +149,25 @@
     "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
   },
   "matchDeviceString": {
-    "code": "B3V GLG",
+    "code": "4ST UPI",
+    "commit": "D8PqGzcnJFMPUZWe9vrWKRqgVpfE148RJntdup1j9JcC",
     "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
-    "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
+    "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"kind\":\"device\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"reveal\":\"3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
+    "kind": "device",
     "offerId": "TpTwGZwLZ3MB973zpcsj5V",
     "r": "HEtkUQvb8LqPRpB1jE32Zs",
+    "reveal": "3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18",
+    "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
+  },
+  "matchSignInString": {
+    "code": "K5O RO7",
+    "commit": "D8PqGzcnJFMPUZWe9vrWKRqgVpfE148RJntdup1j9JcC",
+    "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
+    "input": "{\"deviceKey\":\"z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr\",\"domain\":\"coasys:match\",\"kind\":\"sign-in\",\"offerId\":\"TpTwGZwLZ3MB973zpcsj5V\",\"r\":\"HEtkUQvb8LqPRpB1jE32Zs\",\"reveal\":\"3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18\",\"scid\":\"QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p\"}",
+    "kind": "sign-in",
+    "offerId": "TpTwGZwLZ3MB973zpcsj5V",
+    "r": "HEtkUQvb8LqPRpB1jE32Zs",
+    "reveal": "3ate7QgkHAhJHRvs1BGWJVtBH45xgSQsm1L4h7hj5V18",
     "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
   },
   "now": 1700000000,
@@ -165,6 +181,56 @@
       "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
       "store": "https://store.ad4m.dev"
     }
+  },
+  "signInAddClaimed": {
+    "add": [
+      {
+        "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
+        "id": "d2",
+        "kind": "sign-in",
+        "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
+      }
+    ],
+    "coSig": "z4nTjoFr76kXMhhCnksnF2pG2dFqH9xhV9b6a5rVsBwEyfuSkFSNrZ3DffaoGYb3pGNMGSg5EoiWB3DnZH5cjkoV3",
+    "format": "coasys/1",
+    "offer": "TpTwGZwLZ3MB973zpcsj5V",
+    "op": "add",
+    "prev": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
+    "proof": [
+      {
+        "cryptosuite": "eddsa-jcs-2022",
+        "domain": "coasys:kel",
+        "proofPurpose": "assertionMethod",
+        "proofValue": "z4Z1t1SikMqRDcJgT6CdnvFPDrR1va2RJLFxbpM95jKBpyMqdsnB7j8mALqTvD9xVsGysbdEge8uPxqRCGMarmDB3",
+        "type": "DataIntegrityProof",
+        "verificationMethod": "did:scid:coasys:1:QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p#m0"
+      }
+    ],
+    "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p",
+    "seq": 1
+  },
+  "signInClaimView": {
+    "canKeepMaster": false,
+    "claimedAt": 1700000010,
+    "coSig": "z4nTjoFr76kXMhhCnksnF2pG2dFqH9xhV9b6a5rVsBwEyfuSkFSNrZ3DffaoGYb3pGNMGSg5EoiWB3DnZH5cjkoV3",
+    "deviceKey": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
+    "encKey": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
+    "hint": "Pixel 8"
+  },
+  "signInOffer": {
+    "by": {
+      "kelHash": "QmbuhcFbietSm6p3Q99nhBNodQnvyduqNLk68fEjCeKR71",
+      "kelSeq": 0,
+      "keyId": "m0"
+    },
+    "offer": {
+      "commit": "QmYaNuQLt6Cd2vRiVBqKn3YC9Q9fTuAtRLukhk6GpM4G3p",
+      "expires": 1700000300,
+      "kind": "sign-in",
+      "offerId": "TpTwGZwLZ3MB973zpcsj5V",
+      "scid": "QmXkG6CaZsu4Bmhz9jE1E24rtzT4pPyq4kmRVgt2nxU91p"
+    },
+    "sig": "z4ys8qXXJYTpUkANnZyfhZwncNwvPd1Mkhay25cws1wv2NwRHsgXut3Wm2LsKzumZv1mPCnTMD7LrqZWWvXPrKPdm"
   },
   "signedOffer": {
     "by": {
