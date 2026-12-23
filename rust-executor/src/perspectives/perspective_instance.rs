@@ -4137,7 +4137,10 @@ impl PerspectiveInstance {
     ///
     /// For `addLink`, which appends one member and has no array to diff. The
     /// tail is the chain reconstructed *without* `item`: an item that is
-    /// already last would otherwise become its own predecessor.
+    /// already last would otherwise become its own predecessor. A Shared
+    /// append builds that chain from Shared members only, because peers
+    /// receive the entry and never a Local member. A Local append still
+    /// uses every member.
     ///
     /// An item that has never had an entry gets one append entry. An item
     /// that already has one — removed and added again, or added again while
@@ -4152,6 +4155,7 @@ impl PerspectiveInstance {
         predicate: &str,
         item: &str,
         batch_id: Option<&str>,
+        status: &LinkStatus,
     ) -> Result<Vec<Link>, AnyError> {
         let strategy_name = match self
             .ordering_strategy_for(source, predicate, batch_id)
@@ -4186,6 +4190,12 @@ impl PerspectiveInstance {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for link in &members {
             if link.data.target == item {
+                continue;
+            }
+            // Peers never receive a Local member, so a Shared append must
+            // not name one as `after`. Ordering entries stay: a shared
+            // member already hanging past a local one remains reachable.
+            if !ordering_chain_includes(status, link.status.as_ref()) {
                 continue;
             }
             if seen.insert(link.data.target.clone()) {
@@ -5709,8 +5719,14 @@ impl PerspectiveInstance {
                     // every ordering entry, under one status.
                     let order_links = match predicate.as_deref() {
                         Some(pred) => {
-                            self.collection_append_link(&source, pred, &target, batch_id.as_deref())
-                                .await?
+                            self.collection_append_link(
+                                &source,
+                                pred,
+                                &target,
+                                batch_id.as_deref(),
+                                &status,
+                            )
+                            .await?
                         }
                         None => Vec::new(),
                     };
@@ -5935,11 +5951,15 @@ impl PerspectiveInstance {
                     for link in &existing {
                         // Membership is what a model read counts: a link whose
                         // stored verdict does not count cannot keep a member
-                        // from being set.
+                        // from being set. A Local link still counts here, so
+                        // the setter does not write it again as Shared.
                         if link.proof.valid != Some(true) {
                             continue;
                         }
-                        if existing_targets.insert(link.data.target.clone()) {
+                        if !existing_targets.insert(link.data.target.clone()) {
+                            continue;
+                        }
+                        if ordering_chain_includes(&status, link.status.as_ref()) {
                             current_members
                                 .push((link.data.target.clone(), link.timestamp.clone()));
                         }
@@ -5960,11 +5980,27 @@ impl PerspectiveInstance {
                     }
 
                     if let Some(ref pred) = predicate {
+                        // The entries carry `status`. Drop a Local member from
+                        // a Shared desired order, or the diff names it as `after`.
+                        let order_desired: Vec<String> = desired
+                            .iter()
+                            .filter(|target| {
+                                let link_status = existing
+                                    .iter()
+                                    .find(|link| {
+                                        link.proof.valid == Some(true)
+                                            && link.data.target == **target
+                                    })
+                                    .and_then(|link| link.status.as_ref());
+                                ordering_chain_includes(&status, link_status)
+                            })
+                            .cloned()
+                            .collect();
                         self.apply_collection_ordering(
                             &source,
                             pred,
                             &current_members,
-                            &desired,
+                            &order_desired,
                             false,
                             status,
                             batch_id.clone(),
@@ -7904,6 +7940,16 @@ pub fn prolog_result(result: String) -> Value {
         }
         _ => v,
     }
+}
+
+/// Whether a member link may sit in the ordering chain of a write that
+/// stores its entries as `write_status`.
+///
+/// A Shared entry is committed to peers. A Local member is not, so naming
+/// it as `after` hangs the shared chain off an address those peers never
+/// store. A Local write stays on this executor and may chain on every member.
+fn ordering_chain_includes(write_status: &LinkStatus, link_status: Option<&LinkStatus>) -> bool {
+    *write_status != LinkStatus::Shared || link_status != Some(&LinkStatus::Local)
 }
 
 #[cfg(test)]
@@ -14419,6 +14465,171 @@ mod tests {
         );
     }
 
+    /// #1936 review: a Shared append must not name a Local member as `after`.
+    /// Peers receive that entry and never receive the Local link, so the
+    /// shared chain would hang off an address they cannot walk.
+    ///
+    /// A is Shared, B is Local, C is Shared. C's entry follows A. This agent
+    /// still holds all three members. B's place in the local read is the
+    /// fork beside C, so the assertion only requires that B is still there
+    /// and that A stays ahead of C.
+    #[tokio::test]
+    async fn shared_append_leaves_a_local_member_out_of_the_chain() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shared-after-local";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member_as(&mut perspective, parent, "we://a", false).await;
+        add_ordered_member_as(&mut perspective, parent, "we://b", true).await;
+        assert_eq!(
+            member_link_status(&perspective, parent, "we://a").await,
+            Some(LinkStatus::Shared)
+        );
+        assert_eq!(
+            member_link_status(&perspective, parent, "we://b").await,
+            Some(LinkStatus::Local)
+        );
+
+        add_ordered_member_as(&mut perspective, parent, "we://c", false).await;
+
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (entry, status) = winning_order_link(&links, "we://c");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("we://a"),
+            "a Shared append follows the last Shared member"
+        );
+        assert_ne!(
+            entry.after.as_deref(),
+            Some("we://b"),
+            "a Shared append must not name the Local member as after"
+        );
+        assert_eq!(
+            status.clone(),
+            Some(LinkStatus::Shared),
+            "the ordering entry carries the member link's status"
+        );
+        assert_eq!(
+            member_link_status(&perspective, parent, "we://c").await,
+            Some(LinkStatus::Shared)
+        );
+
+        let read = read_ordered_children(&perspective, parent).await;
+        for id in ["we://a", "we://b", "we://c"] {
+            assert!(
+                read.iter().any(|got| got == id),
+                "this agent still reads {id}, got {read:?}"
+            );
+        }
+        let a = read.iter().position(|got| got == "we://a").unwrap();
+        let c = read.iter().position(|got| got == "we://c").unwrap();
+        assert!(
+            a < c,
+            "the shared chain still puts A before C, got {read:?}"
+        );
+    }
+
+    /// A Local append still chains on every member. A is Shared, B is Local,
+    /// C is Local, and C follows B.
+    #[tokio::test]
+    async fn local_append_chains_on_every_member() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/local-after-local";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member_as(&mut perspective, parent, "we://a", false).await;
+        add_ordered_member_as(&mut perspective, parent, "we://b", true).await;
+        add_ordered_member_as(&mut perspective, parent, "we://c", true).await;
+
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (entry, status) = winning_order_link(&links, "we://c");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("we://b"),
+            "a Local append chains on the Local tail"
+        );
+        assert_eq!(status.clone(), Some(LinkStatus::Local));
+        assert_eq!(
+            member_link_status(&perspective, parent, "we://c").await,
+            Some(LinkStatus::Local)
+        );
+        assert_valid_order(&perspective, parent, &["we://a", "we://b", "we://c"]).await;
+    }
+
+    /// The setter lists members and then writes an entry per desired item.
+    /// A Shared `collectionSetter` that still names a Local member must not
+    /// publish an entry whose `item` or `after` is that member. A is Shared,
+    /// B is Local, and the setter adds C as Shared in `[A, B, C]`.
+    #[tokio::test]
+    async fn shared_setter_leaves_a_local_member_out_of_the_chain() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/setter-after-local";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member_as(&mut perspective, parent, "we://a", false).await;
+        add_ordered_member_as(&mut perspective, parent, "we://b", true).await;
+        assert_eq!(
+            member_link_status(&perspective, parent, "we://b").await,
+            Some(LinkStatus::Local)
+        );
+
+        perspective
+            .update_subject_raw(
+                SubjectClassOption {
+                    class_name: Some("Parent".to_string()),
+                    query: None,
+                },
+                parent.to_string(),
+                serde_json::json!({ "children": ["we://a", "we://b", "we://c"] }),
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("collectionSetter");
+
+        let links = ordering_links_with_status(&perspective, parent).await;
+        for (entry, status) in &links {
+            if status == &Some(LinkStatus::Shared) {
+                assert_ne!(
+                    entry.item, "we://b",
+                    "a Shared entry must not place B: {entry:?}"
+                );
+                assert_ne!(
+                    entry.after.as_deref(),
+                    Some("we://b"),
+                    "a Shared entry must not follow B: {entry:?}"
+                );
+            }
+        }
+        let (entry, status) = winning_order_link(&links, "we://c");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("we://a"),
+            "the Shared setter follows the last Shared member"
+        );
+        assert_eq!(status.clone(), Some(LinkStatus::Shared));
+        assert_eq!(
+            member_link_status(&perspective, parent, "we://c").await,
+            Some(LinkStatus::Shared)
+        );
+        assert_eq!(
+            member_link_status(&perspective, parent, "we://b").await,
+            Some(LinkStatus::Local),
+            "the setter keeps B's Local data link"
+        );
+
+        let read = read_ordered_children(&perspective, parent).await;
+        for id in ["we://a", "we://b", "we://c"] {
+            assert!(
+                read.iter().any(|got| got == id),
+                "this agent still reads {id}, got {read:?}"
+            );
+        }
+        let a = read.iter().position(|got| got == "we://a").unwrap();
+        let c = read.iter().position(|got| got == "we://c").unwrap();
+        assert!(
+            a < c,
+            "the shared chain still puts A before C, got {read:?}"
+        );
+    }
+
     async fn add_link_on(
         perspective: &mut PerspectiveInstance,
         source: &str,
@@ -14599,6 +14810,105 @@ mod tests {
 
     async fn add_ordered_member(perspective: &mut PerspectiveInstance, parent: &str, child: &str) {
         run_member_command(perspective, parent, child, Action::AddLink).await;
+    }
+
+    async fn add_ordered_member_as(
+        perspective: &mut PerspectiveInstance,
+        parent: &str,
+        child: &str,
+        local: bool,
+    ) {
+        let kind = if local { "local" } else { "shared" };
+        perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: Some(local),
+                    action: Action::AddLink,
+                }],
+                parent.to_string(),
+                vec![Parameter {
+                    name: "value".to_string(),
+                    value: serde_json::Value::String(child.to_string()),
+                }],
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{kind} addLink {child} on {parent}: {e}"));
+    }
+
+    async fn member_link_status(
+        perspective: &PerspectiveInstance,
+        parent: &str,
+        child: &str,
+    ) -> Option<LinkStatus> {
+        perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                target: Some(child.to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("member link")
+            .into_iter()
+            .find_map(|link| link.status)
+    }
+
+    async fn ordering_links_with_status(
+        perspective: &PerspectiveInstance,
+        parent: &str,
+    ) -> Vec<(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    )> {
+        perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .expect("order links")
+            .into_iter()
+            .filter_map(|link| {
+                let entry = crate::perspectives::ordering::parse_ordering_entries(
+                    std::slice::from_ref(&link.data.target),
+                    "we://children",
+                )
+                .into_iter()
+                .next()?;
+                Some((entry, link.status))
+            })
+            .collect()
+    }
+
+    fn winning_order_link(
+        links: &[(
+            crate::perspectives::ordering::OrderingEntry,
+            Option<LinkStatus>,
+        )],
+        item: &str,
+    ) -> (
+        crate::perspectives::ordering::OrderingEntry,
+        Option<LinkStatus>,
+    ) {
+        use crate::perspectives::ordering::LIST_HEAD;
+        links
+            .iter()
+            .filter(|(entry, _)| entry.item == item)
+            .max_by(|a, b| {
+                let left = (a.0.pid.as_str(), a.0.after.as_deref().unwrap_or(LIST_HEAD));
+                let right = (b.0.pid.as_str(), b.0.after.as_deref().unwrap_or(LIST_HEAD));
+                left.cmp(&right)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no ordering entry for {item}"))
     }
 
     async fn remove_ordered_member(
