@@ -313,6 +313,19 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   pool can fund the extra above 266), measures a typical store
   against the floor budget, and checks the release on drop. Never open a second `SparqlStore`
   on a path that is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
+- **Write-ahead log bound.** `SparqlStore::new` opens the store with
+  `StoreOptions::with_max_total_wal_size(MAX_TOTAL_WAL_BYTES)` (256 MiB, RocksDB
+  `max_total_wal_size`). RocksDB deletes a WAL file only when every column family with data in
+  it has flushed, and its default bound (4 times all write buffers, tens of GiB) lets a family
+  that is rarely written keep every WAL alive; each shape-rule change rewrites all derived
+  quads in one transaction, so the log outgrew the data many times over. Past the
+  bound RocksDB flushes the families that hold the oldest WAL and deletes it. The option also
+  turns on atomic flush: flushed one by one, concurrent flushes left the oldest WAL marked as
+  needed and the bound never freed it. One transaction is never split, so a transaction
+  larger than the bound takes the log above it until the next flush. An existing store needs
+  no step: RocksDB's recovery flushes the old log at open and drops it. Tests:
+  `the_write_ahead_log_stays_bounded_over_link_writes_and_rule_changes`,
+  `reopening_a_store_with_a_large_write_ahead_log_shrinks_it` (`sparql_store.rs`).
 - **Scope index writes.** Every store write path ends in `SparqlStore::commit_indexed`, under
   the writer lock, so the index commits with the quads. `E`/`M`/`F` keys are put only when absent
   and removed only with `aux_single_delete`; `C`/`B`/`V` keys only with `aux_delete` (a single
