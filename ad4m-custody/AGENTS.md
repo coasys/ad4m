@@ -616,11 +616,15 @@ A host is an executor that takes tenants. The `add-cloud-device` step adds one a
 identity, and the same identity then signs in to it as a tenant. The step is
 `{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
 `{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. Either
-takes `invite`, the secret of a pasted invite link. The client reads the link
-(`https://<identity site>/invite#host=<origin>&secret=<secret>`) and sends the host in `host` and the
-secret in `invite`; custody does not parse links. The secret goes with the first `host.join`, and
-the invite screen shows only when the host refuses it (a host that takes anyone gets none); a secret
-that `cloud::invite_secret` refuses ends the step with a `failed` screen. The
+takes `invite`, a pasted invite link or its secret. The link is
+`https://<identity site>/invite#host=<origin>&secret=<secret>`; `cloud::invite_secret` reads the secret
+from it, from the older `https://…#<secret>` or from the secret alone, and `cloud::invite_secret_for`
+also refuses a link whose `host=` is another origin than the host being joined (compared as
+`host_url` reads them), sending no secret. The client may send the host in `host` and the secret or
+the link in `invite`. The secret goes with the first `host.join`, and the invite screen (where the
+person pastes the link or the secret) shows only when the host refuses it (a host that takes anyone
+gets none) and answers "This invite link is for another host." to such a link; an `invite` that holds
+no secret, or a link for another host, ends the step with a `failed` screen. The
 identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
 up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`). The first three carry
 `address`, the URL the person opened, and the window shows it next to the host's own name. The

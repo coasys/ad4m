@@ -139,6 +139,29 @@ fn when(epoch_secs: u64) -> String {
         .unwrap_or_else(|| epoch_secs.to_string())
 }
 
+/// What `invite list` shows of an invite's state at `now` (epoch seconds).
+fn invite_state(i: &InviteView, now: u64) -> String {
+    if i.revoked {
+        "revoked".to_string()
+    } else if let Some(by) = &i.used_by {
+        format!("used by {by}")
+    } else if i.expires_at <= now {
+        format!("expired {}", when(i.expires_at))
+    } else {
+        format!("open until {}", when(i.expires_at))
+    }
+}
+
+/// A `--public-url` that no link can name, as the reason to stop with before an invite is made.
+fn check_public_url(public_url: Option<&str>) -> Result<(), String> {
+    match public_url {
+        Some(url) => public_origin(url).map(|_| ()).map_err(|why| {
+            format!("--public-url {url}: {why}. No invite was made. Pass the https origin of this host.")
+        }),
+        None => Ok(()),
+    }
+}
+
 pub async fn run(ad4m_client: Ad4mClient, command: HostFunctions) -> Result<()> {
     let HostFunctions::Invite { command } = command;
     match command {
@@ -147,6 +170,10 @@ pub async fn run(ad4m_client: Ad4mClient, command: HostFunctions) -> Result<()> 
             note,
             public_url,
         } => {
+            // A typing mistake in the address makes no invite.
+            if let Err(why) = check_public_url(public_url.as_deref()) {
+                bail!(why);
+            }
             let created: CreatedInvite = ad4m_client
                 .ws()
                 .call(
@@ -194,14 +221,9 @@ pub async fn run(ad4m_client: Ad4mClient, command: HostFunctions) -> Result<()> 
             if invites.is_empty() {
                 println!("No invites.");
             }
+            let now = chrono::Utc::now().timestamp().max(0) as u64;
             for i in invites {
-                let state = if i.revoked {
-                    "revoked".to_string()
-                } else if let Some(by) = i.used_by {
-                    format!("used by {by}")
-                } else {
-                    format!("open until {}", when(i.expires_at))
-                };
+                let state = invite_state(&i, now);
                 match i.note {
                     Some(note) => println!("{}  {state}  {note}", i.id),
                     None => println!("{}  {state}", i.id),
@@ -303,6 +325,46 @@ mod tests {
                 Err(LinkRefused::NotAnOrigin),
                 "{host}"
             );
+        }
+    }
+
+    #[test]
+    fn an_invite_past_its_time_shows_as_expired() {
+        let invite = |expires_at, used_by: Option<&str>, revoked| InviteView {
+            id: "i-1".into(),
+            expires_at,
+            used_by: used_by.map(str::to_string),
+            revoked,
+            note: None,
+        };
+        assert_eq!(
+            invite_state(&invite(1_000, None, false), 2_000),
+            "expired 1970-01-01T00:16:40Z"
+        );
+        assert_eq!(
+            invite_state(&invite(1_000, None, false), 1_000),
+            "expired 1970-01-01T00:16:40Z"
+        );
+        assert_eq!(
+            invite_state(&invite(3_000, None, false), 2_000),
+            "open until 1970-01-01T00:50:00Z"
+        );
+        // Used and revoked invites keep their state after the time passes.
+        assert_eq!(
+            invite_state(&invite(1_000, Some("did:x"), false), 2_000),
+            "used by did:x"
+        );
+        assert_eq!(invite_state(&invite(1_000, None, true), 2_000), "revoked");
+    }
+
+    #[test]
+    fn a_bad_public_url_is_refused_before_an_invite_is_made() {
+        assert_eq!(check_public_url(None), Ok(()));
+        assert_eq!(check_public_url(Some("https://h.example")), Ok(()));
+        for bad in ["host.example", "http://h.example", "https://localhost", ""] {
+            let why = check_public_url(Some(bad)).unwrap_err();
+            assert!(why.contains("No invite was made"), "{bad}: {why}");
+            assert!(why.contains("--public-url"), "{bad}: {why}");
         }
     }
 
