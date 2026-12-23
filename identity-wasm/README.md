@@ -221,11 +221,11 @@ still checks: it shows the log up to `info.time`, and cannot show that the log g
 
 See `pkg/identity.d.ts`: `newMaster`, `masterWords`, `masterEntropyFromWords`, `createLog`,
 `currentMaster`, `openNodeOffer`, `signStoreRequest` (the `X-Coasys-Request` header value for the store, signed by the
-master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `masterFromWords` (the words' master key `{ index, secret }`, index 0 unless given), `BrowserLink`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
+master at the log's head), `checkClaim`, `signAdd`, `signWebLogin`, `masterFromWords` (the words' master key `{ index, secret }`, index 0 unless given; an index that is not a whole number in `0..=2**32-1` throws `malformed`), `BrowserLink`, `signRevoke`, the linked browser's exports above and `openRecord`, `SiteRecord`, `RecordWrite`, `OwnKeyLink`, `recoveryKey`, `recordMoved`, `hostUrl`, `listDevices`, `WordsRotation`, `settleRotation`, `sendMaster`, `keyLogFile`, `verifyKeyLogFile`, `KelChain` / `KelHandle` (replay
 and read a log), `ed25519Multikey`. A failure throws `{ code, reason, detail }`. A signing step
 throws `NotMaster` unless `master` is the log's current master key at its head.
 
-`signKeyStatement(words, statement, index?)` (a `KeyStatement` of any client signed by the words' master key, adding `key` when absent: it forges what `signWebLogin` refuses) exists only in the test build, `pnpm --filter @coasys/identity-wasm build:test-forgery` (cargo feature `test-forgery`, written to `pkg-test/`, which is not in `files`), never in the published package; `pnpm smoke` checks that `pkg/` lacks it and `node scripts/smoke.mjs --test-forgery` that `pkg-test/` has it.
+`signKeyStatement(words, statement, index?)` (a `KeyStatement` of any client signed by the words' master key, adding `key` when absent: it forges what `signWebLogin` refuses) exists only in the test build, `pnpm --filter @coasys/identity-wasm build:test-forgery` (cargo feature `test-forgery`, written to `pkg-test/`, which is not in `files`; each mode builds in its own cargo target directory, `target/identity-wasm` and `target/identity-wasm-test-forgery`, so concurrent builds cannot swap inputs), never in the published package; `pnpm smoke` checks that `pkg/` lacks it and `node scripts/smoke.mjs --test-forgery` that `pkg-test/` has it.
 
 Build: `pnpm --filter @coasys/identity-wasm build` (Rust, the `wasm32-unknown-unknown` target and
 the `wasm-bindgen` CLI at the version `Cargo.lock` pins).

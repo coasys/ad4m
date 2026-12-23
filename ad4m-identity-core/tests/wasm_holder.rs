@@ -258,9 +258,35 @@ fn the_master_of_the_vector_words_is_the_key_createlog_keeps() {
     );
     assert_eq!(rust(&master)["index"], 0);
     assert_eq!(
-        rust(&master_from_words(words.clone(), Some(1)).unwrap())["index"],
+        rust(&master_from_words(words.clone(), Some(1.0)).unwrap())["index"],
         1
     );
+}
+
+#[wasm_bindgen_test]
+fn an_index_that_is_not_a_u32_is_refused() {
+    for bad in [
+        1.5,
+        -1.0,
+        4294967296.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let error = rust(&master_from_words(vector_words(), Some(bad)).unwrap_err());
+        assert_eq!(error["code"], "malformed", "index {bad}");
+        assert_eq!(error["reason"], "a master key has an index", "index {bad}");
+        #[cfg(feature = "test-forgery")]
+        assert_eq!(
+            rust(&sign_key_statement(vector_words(), js(&json!({})), Some(bad)).unwrap_err())
+                ["code"],
+            "malformed",
+            "index {bad}"
+        );
+    }
+    // `u32::MAX` passes the index check; the derivation (hardened indexes stop below 2**31) says no.
+    let top = rust(&master_from_words(vector_words(), Some(4294967295.0)).unwrap_err());
+    assert_ne!(top["code"], "malformed");
 }
 
 #[cfg(feature = "test-forgery")]

@@ -291,12 +291,17 @@ fn master_to_js(master: &MasterKey) -> Result<JsValue, JsValue> {
     Ok(out.into())
 }
 
+/// A master key index from a JS number: a whole number in `0..=u32::MAX`; anything else (absent,
+/// `NaN`, infinite, fractional, negative, too large) is malformed.
+fn index_of(n: Option<f64>) -> Result<u32, JsValue> {
+    n.filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64)
+        .map(|n| n as u32)
+        .ok_or_else(|| malformed("a master key has an index"))
+}
+
 /// The derived master key `{ index, secret }` a JS caller passes in.
 fn master_of(master: &JsValue) -> Result<MasterKey, JsValue> {
-    let index = js_sys::Reflect::get(master, &"index".into())?
-        .as_f64()
-        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64)
-        .ok_or_else(|| malformed("a master key has an index"))? as u32;
+    let index = index_of(js_sys::Reflect::get(master, &"index".into())?.as_f64())?;
     let secret = js_sys::Reflect::get(master, &"secret".into())?;
     if !secret.is_instance_of::<js_sys::Uint8Array>() {
         return Err(malformed("a master key's secret is a Uint8Array"));
@@ -309,8 +314,10 @@ fn master_of(master: &JsValue) -> Result<MasterKey, JsValue> {
 /// Throws `{ code: "words", ... }` for a wrong count, an unknown word or a failed checksum; the
 /// error never holds a word.
 #[wasm_bindgen(js_name = masterFromWords)]
-pub fn master_from_words(words: Vec<String>, index: Option<u32>) -> Result<JsValue, JsValue> {
-    master_to_js(&holder::master_from_words(&words, index.unwrap_or(0)).map_err(failed)?)
+pub fn master_from_words(words: Vec<String>, index: Option<f64>) -> Result<JsValue, JsValue> {
+    let words = Zeroizing::new(words);
+    let index = index.map(|n| index_of(Some(n))).transpose()?.unwrap_or(0);
+    master_to_js(&holder::master_from_words(&words, index).map_err(failed)?)
 }
 
 /// `{ statement, sig }`, a `KeyStatement` of any client signed with master key `index` (default 0)
@@ -321,9 +328,11 @@ pub fn master_from_words(words: Vec<String>, index: Option<u32>) -> Result<JsVal
 pub fn sign_key_statement(
     words: Vec<String>,
     statement: JsValue,
-    index: Option<u32>,
+    index: Option<f64>,
 ) -> Result<JsValue, JsValue> {
-    let master = holder::master_from_words(&words, index.unwrap_or(0)).map_err(failed)?;
+    let words = Zeroizing::new(words);
+    let index = index.map(|n| index_of(Some(n))).transpose()?.unwrap_or(0);
+    let master = holder::master_from_words(&words, index).map_err(failed)?;
     to_js(&holder::sign_key_statement(&master, &value_of(&statement)?).map_err(failed)?)
 }
 

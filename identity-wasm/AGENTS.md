@@ -17,7 +17,7 @@ pnpm --filter @coasys/identity-wasm smoke   # loads pkg/ with init() under Node 
 ```
 
 `scripts/build.mjs` refuses a wasm-bindgen CLI that differs from the locked crate (set
-`WASM_BINDGEN_BIN` for one outside `PATH`). The behaviour is tested in Rust, on wasm32 under
+`WASM_BINDGEN_BIN` for one outside `PATH`). Each mode (`pkg/`, `pkg-test/` with `--test-forgery`) builds in its own cargo target directory under the workspace's `target/` (`identity-wasm`, `identity-wasm-test-forgery`), and wasm-bindgen reads from that one. The behaviour is tested in Rust, on wasm32 under
 Node: `ad4m-identity-core/tests/{holder,browser_link,device,wasm_holder,wasm_device,wasm_site}.rs`; the
 record, the rotation and the key log file against a real store and the client library:
 `ad4m-identity-client/tests/site_record.rs` and `tests/site_record/rotation.rs`.

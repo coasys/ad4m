@@ -35,13 +35,18 @@ if (!locked || have !== locked) {
 
 const testForgery = process.argv.includes("--test-forgery");
 const target = "wasm32-unknown-unknown";
+// One cargo target directory per mode, inside the workspace's: the two modes would otherwise both
+// write `ad4m_identity_core.wasm` to the same path, and a build running at the same time could
+// hand wasm-bindgen the other mode's file.
+const workspaceTarget = JSON.parse(output("cargo", ["metadata", "--format-version", "1", "--no-deps"])).target_directory;
+const targetDir = join(workspaceTarget, testForgery ? "identity-wasm-test-forgery" : "identity-wasm");
 // `--crate-type cdylib` here, not in the crate's manifest: a manifest cdylib would make every
 // native consumer (the executor too) link an unused shared library.
 run("cargo", [
   "rustc", "-p", "ad4m-identity-core", "--lib", "--release", "--target", target,
+  "--target-dir", targetDir,
   "--features", testForgery ? "wasm,test-forgery" : "wasm", "--crate-type", "cdylib",
 ]);
-const targetDir = JSON.parse(output("cargo", ["metadata", "--format-version", "1", "--no-deps"])).target_directory;
 
 const out = join(root, "identity-wasm", testForgery ? "pkg-test" : "pkg");
 rmSync(out, { recursive: true, force: true });
