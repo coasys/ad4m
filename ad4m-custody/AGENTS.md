@@ -236,7 +236,10 @@ known from them and the executor's device key, and the vouching token is bound t
 `enter-email` and `enter-email-code` take the inputs `email`, `email-code`, `new-code` and
 `change-email`. The one-use token goes with event #0 as `identity.publish`'s `vouchToken`. A
 universe without `identityServices` (`local`) asks for no email. A kept incept that is published
-again (see below) goes without a token.
+again (see below) goes without a token, until the store answers `vouch-required` or `vouch` (not
+refused for good): `create` then offers the email check again for the pending DID and publishes
+the incept with the new token. The vouching service answers the same note for the same address
+and DID, so this always gets the person out.
 
 ## Pending identities
 

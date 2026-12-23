@@ -1222,9 +1222,9 @@ fn build_link() -> Value {
     let claim = link_claim(&log, 2, true);
     let view = claim_view(&claim, LINK_NOW + 10);
     let add = build::add_claimed(&log.chain, &master(0), &offer.offer, &view).unwrap();
-    // A browser's claim never says `canKeepMaster`.
+    // A sign-in claim never says `canKeepMaster`.
     let browser_view = claim_view(&link_claim(&log, 2, false), LINK_NOW + 10);
-    let browser_offer = signed_offer(&log, link_offer(&log, OfferKind::Browser));
+    let browser_offer = signed_offer(&log, link_offer(&log, OfferKind::SignIn));
     let browser_add =
         build::add_claimed(&log.chain, &master(0), &browser_offer.offer, &browser_view).unwrap();
     let bot_offer = signed_offer(&log, link_offer(&log, OfferKind::Bot));
@@ -1288,13 +1288,13 @@ fn build_link() -> Value {
             "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), None),
         },
         "matchDeviceString": match_vector(ShownBy::Device),
-        "matchBrowserString": match_vector(ShownBy::Browser),
+        "matchSignInString": match_vector(ShownBy::SignIn),
         "addClaimed": json(&add),
         "botOffer": bot_offer,
         "botAddClaimed": json(&bot_add),
-        "browserOffer": browser_offer,
-        "browserClaimView": browser_view,
-        "browserAddClaimed": json(&browser_add),
+        "signInOffer": browser_offer,
+        "signInClaimView": browser_view,
+        "signInAddClaimed": json(&browser_add),
         "offerString": {"value": offer_string, "string": offer_string.encode(), "link": offer_string.link()},
         "deviceString": {"value": device_string, "string": device_string.encode()},
     })
@@ -1345,7 +1345,7 @@ fn check_link(file: &Value) {
         match_code(scid, offer_id, key, None),
         m["code"].as_str().unwrap()
     );
-    for vector in ["matchDeviceString", "matchBrowserString"] {
+    for vector in ["matchDeviceString", "matchSignInString"] {
         let m = &file[vector];
         let (r, reveal) = (m["r"].as_str().unwrap(), m["reveal"].as_str().unwrap());
         check_reveal(m["commit"].as_str().unwrap(), Some(reveal)).unwrap();
@@ -1364,7 +1364,7 @@ fn check_link(file: &Value) {
     for (offer_key, view_key, add_key) in [
         ("signedOffer", "claimView", "addClaimed"),
         ("botOffer", "claimView", "botAddClaimed"),
-        ("browserOffer", "browserClaimView", "browserAddClaimed"),
+        ("signInOffer", "signInClaimView", "signInAddClaimed"),
     ] {
         let view: ClaimView = serde_json::from_value(file[view_key].clone()).unwrap();
         let offer: SignedOffer = serde_json::from_value(file[offer_key].clone()).unwrap();

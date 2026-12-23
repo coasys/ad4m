@@ -500,6 +500,9 @@ export function _resetModuleState(): void {
 // Plugin Export
 // ---------------------------------------------------------------------------
 
+/** Config keys of the removed multi-user login: accepted by the schema, ignored, warned about. */
+export const DEPRECATED_CONFIG_KEYS = ["multiUser", "email", "password"] as const;
+
 export default function ad4mPlugin(api: any) {
   const logger = api.logger;
 
@@ -517,6 +520,17 @@ export default function ad4mPlugin(api: any) {
     providedConfig.allowInsecureHttp === true,
   );
   if (endpointRefusal) logger.error(`[ad4m] ${endpointRefusal}`);
+
+  // The schema still accepts the keys of the removed multi-user login, so a
+  // config that `ad4m-setup` wrote with them does not stop the OpenClaw Gateway.
+  const ignored = DEPRECATED_CONFIG_KEYS.filter(
+    (key) => (providedConfig as Record<string, unknown>)[key] !== undefined,
+  );
+  if (ignored.length > 0) {
+    logger.warn(
+      `[ad4m] The config sets ${ignored.join(", ")}: the multi-user login is removed, so these keys are ignored. Remove them from the config; external mode uses \`token\`.`,
+    );
+  }
 
   // Resolve executorUrl once — used by both ensureAgentReady and waker service
   const executorUrl =

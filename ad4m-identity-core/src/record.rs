@@ -495,7 +495,7 @@ pub fn next_fact_n(key_id: &str, highest: u64) -> Result<u64, RecordError> {
 
 /// The fact in the `entry` of device `key_id` that this device signed: it names this identity
 /// and this key id, and its signature is that of the device key, valid at `chain`'s head and
-/// of a kind that may keep a master key ([`life_may_keep_master`]: no bot's, no browser's). A fact another key signed, or none, is no word of the device.
+/// of a kind that may keep a master key ([`life_may_keep_master`]: no bot's, no sign-in key's). A fact another key signed, or none, is no word of the device.
 pub fn own_fact<'a>(
     chain: &KelChain,
     key_id: &str,
@@ -920,7 +920,7 @@ pub fn verify_receipt(
 }
 
 /// The writer `signer` names and its signing key, when the log at `seq` lets it write: the
-/// master key in force at `seq`, or a device key without the bot or the browser mark valid at `seq`. At the
+/// master key in force at `seq`, or a device key without the bot or the sign-in mark valid at `seq`. At the
 /// head that is the current master or a device key valid at the head.
 fn writer_at<'a>(
     signer: &str,

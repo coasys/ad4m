@@ -538,7 +538,21 @@ impl ExecutorConfigFile {
             path: PathBuf::new(),
             error,
         };
-        let json: serde_json::Value = serde_json::from_str(text).map_err(unlocated)?;
+        let mut json: serde_json::Value = serde_json::from_str(text).map_err(unlocated)?;
+        // Configs from before the executor sent no email carry `"smtp_config": null` (the
+        // deploy configs did). It sets nothing, so it is dropped; a real SMTP block stays an
+        // unknown key.
+        if let Some(multi_user) = json
+            .get_mut("multi_user_config")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if multi_user
+                .get("smtp_config")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                multi_user.remove("smtp_config");
+            }
+        }
         if let Some((_, message)) = INLINE_SECRETS
             .iter()
             .find(|(pointer, _)| json.pointer(pointer).is_some())
@@ -1077,13 +1091,23 @@ mod tests {
                 "multi_user_config.tls_config.tls_prot",
             ),
             (
-                r#"{"multi_user_config": {"enabled": true, "smtp_config": null}}"#,
+                r#"{"multi_user_config": {"enabled": true,
+                    "smtp_config": {"host": "smtp.example.org", "port": 465}}}"#,
                 "multi_user_config.smtp_config",
             ),
         ] {
             let err = parse(json).unwrap_err().to_string();
             assert!(err.contains(&format!("unknown key `{key}`")), "{err}");
         }
+    }
+
+    /// The deploy configs carried `"smtp_config": null` before the executor sent no email.
+    /// A host set up from them must still start: the null sets nothing.
+    #[test]
+    fn a_null_smtp_config_is_accepted() {
+        let file = parse(r#"{"multi_user_config": {"enabled": true, "smtp_config": null}}"#)
+            .expect("a null smtp_config sets nothing");
+        assert!(file.multi_user_config.unwrap().enabled);
     }
 
     /// `"app_data_path": ""` would parse and keep the executor's default

@@ -47,17 +47,17 @@ pub struct KeyRecord {
     pub revoked_since: Option<u64>,
     /// The bot flag: the `add` that listed the key marked it `kind: "bot"`.
     pub bot: bool,
-    /// The browser mark: the `add` that listed the key marked it `kind: "browser"`.
+    /// The sign-in mark: the `add` that listed the key marked it `kind: "sign-in"`.
     #[serde(default)]
-    pub browser: bool,
+    pub sign_in: bool,
 }
 
 impl KeyRecord {
     /// The mark the log gives the key (a master has none).
     pub fn life(&self) -> KeyLife {
-        match (self.bot, self.browser) {
+        match (self.bot, self.sign_in) {
             (true, _) => KeyLife::Bot,
-            (_, true) => KeyLife::Browser,
+            (_, true) => KeyLife::SignIn,
             _ => KeyLife::Standing,
         }
     }
@@ -95,17 +95,17 @@ impl KeyState {
         self.record(key).is_some_and(|r| r.bot)
     }
 
-    /// True when `key` (a key id or a signing multikey) carries the browser mark.
-    pub fn is_browser(&self, key: &str) -> bool {
-        self.record(key).is_some_and(|r| r.browser)
+    /// True when `key` (a key id or a signing multikey) carries the sign-in mark.
+    pub fn is_sign_in(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| r.sign_in)
     }
 
     /// Whether what `key` signs counts as the person's word (links, records, native logins): a
-    /// key with neither mark. A bot is not the person, and a browser's key signs web logins only.
+    /// key with neither mark. A bot is not the person, and a sign-in key only proves the person is here.
     /// Validity at a seq is `key_valid_at`, and a master is no content signer either
     /// ([`KeyState::device_key_id_of`]).
     pub fn speaks_for_person(&self, key: &str) -> bool {
-        self.record(key).is_some_and(|r| !r.bot && !r.browser)
+        self.record(key).is_some_and(|r| !r.bot && !r.sign_in)
     }
 
     /// The master key in force at the head; `None` once the log has ended.

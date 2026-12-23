@@ -60,7 +60,7 @@ assert.ok(identity.deviceLink(deviceText).includes("#coasys:device:1:"));
 const link = identity.BrowserLink.open(held, created.events, identity.deviceLink(deviceText), "https://store.example", "did:key:z6MkStore", 1_800_000_000);
 const requests = link.requests();
 assert.equal(requests.signedOffer.offer.deviceKey, deviceKey);
-assert.equal(requests.signedOffer.offer.kind, "browser");
+assert.equal(requests.signedOffer.offer.kind, "sign-in");
 assert.ok(requests.inboxPath.startsWith("/v1/inbox/pre/"));
 assert.equal(requests.signedOffer.offer.offerId, link.offerId);
 assert.throws(() => identity.checkClaim(requests.signedOffer, {}));

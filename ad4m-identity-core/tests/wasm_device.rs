@@ -109,7 +109,7 @@ fn the_claim_and_the_match_code_match_the_vector() {
     assert_eq!(err["code"], "link");
 
     // The device-string path: the code covers the string's `kind` (these exports are a browser's), its `r` and the claim's `reveal`.
-    let m = &l["matchBrowserString"];
+    let m = &l["matchSignInString"];
     assert_eq!(
         match_code(
             m["scid"].as_str().unwrap(),

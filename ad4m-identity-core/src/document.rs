@@ -65,8 +65,9 @@ pub struct VerificationMethod {
     pub public_key_multibase: String,
     /// `coasys:bot`: the signing key of a bot.
     pub bot: bool,
-    /// `coasys:browser`: the signing key of a web page.
-    pub browser: bool,
+    /// `coasys:signIn`: a key that only proves the person is here (listed under
+    /// `authentication` only).
+    pub sign_in: bool,
 }
 
 /// DID Core document metadata. `versionId` and `nextVersionId` are seqs, written as decimal
@@ -147,14 +148,14 @@ fn document_at(state: &KeyState, seq: u64, also_known_as: &[String]) -> DidDocum
             controller: did.clone(),
             public_key_multibase: record.sign.clone(),
             bot: record.bot,
-            browser: record.browser,
+            sign_in: record.sign_in,
         });
         if record.bot {
             doc.capability_invocation.push(id);
         } else {
             doc.authentication.push(id.clone());
-            // A browser's key logs the person in; it asserts nothing for them.
-            if !record.browser {
+            // A sign-in key logs the person in; it asserts nothing for them.
+            if !record.sign_in {
                 doc.assertion_method.push(id);
             }
         }
@@ -167,7 +168,7 @@ fn document_at(state: &KeyState, seq: u64, also_known_as: &[String]) -> DidDocum
                 controller: did.clone(),
                 public_key_multibase: enc.clone(),
                 bot: false,
-                browser: false,
+                sign_in: false,
             });
             doc.key_agreement.push(enc_id);
         }
@@ -209,8 +210,8 @@ impl Serialize for VerificationMethod {
         if self.bot {
             map.serialize_entry("coasys:bot", &true)?;
         }
-        if self.browser {
-            map.serialize_entry("coasys:browser", &true)?;
+        if self.sign_in {
+            map.serialize_entry("coasys:signIn", &true)?;
         }
         map.end()
     }

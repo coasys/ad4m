@@ -73,15 +73,17 @@ const ID_TEXT_MAX: usize = 22;
 /// 2049 bytes of it take at least 2798 characters: the text bound is the byte bound.
 const ENVELOPE_TEXT_MAX: usize = 2797;
 
-/// What the offer adds: a device (an app), a node (an executor), a bot or a browser.
+/// What the offer adds: a device (an app), a node (an executor), a bot or a sign-in key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OfferKind {
     Device,
     Node,
     Bot,
-    /// The browser of a coasys.id page: the key it adds carries the browser mark.
-    Browser,
+    /// A web page's key that only proves the person is here: the key it adds carries the
+    /// sign-in mark. Serialised `"sign-in"`.
+    #[serde(rename = "sign-in")]
+    SignIn,
 }
 
 /// An offer, as the holder signs it.
@@ -232,7 +234,7 @@ pub enum LinkError {
     CoSig,
     #[error("the claim does not open the commitment of the scanned device string")]
     Reveal,
-    #[error("the claim asks to keep the master key, which a browser may not")]
+    #[error("the claim asks to keep the master key, which a sign-in key may not")]
     KeepMaster,
     #[error("the add does not spend the claim: {0}")]
     Claim(&'static str),
@@ -455,7 +457,7 @@ pub fn verify_claim(scid: &str, c: &Claim) -> Result<(), LinkError> {
 
 /// The holder's check of a [`ClaimView`] the store answered for `offer`: the keys are well
 /// formed, the hint is short, and the co-signature by `device_key` covers `scid`, `offer_id`,
-/// `device_key`, `enc_key` and `can_keep_master`, and a browser's claim does not ask for the
+/// `device_key`, `enc_key` and `can_keep_master`, and a sign-in claim does not ask for the
 /// master key ([`check_keep_master`]). The match code covers `device_key` only, so
 /// without this check a store could answer a view with another `enc_key` (where the device's
 /// messages, and later the master key, are sealed to) or another `can_keep_master`, and the
@@ -500,22 +502,22 @@ pub fn verify_claim_view(offer: &Offer, view: &ClaimView) -> Result<(), LinkErro
 
 /// The kinds of key that may ever hold the master key: a standing key only. Every rule on who
 /// keeps it, or is sent it, asks here ([`may_keep_master`], [`check_keep_master`],
-/// `record::own_fact`, the store's joined inbox). To let a person opt in for a browser one day,
+/// `record::own_fact`, the store's joined inbox). To let a person opt in for a sign-in key one day,
 /// change this rule: the formats already carry what it needs (the key's mark in the log, and
 /// `canKeepMaster` under the claim's co-signature).
 pub fn life_may_keep_master(life: KeyLife) -> bool {
     match life {
         KeyLife::Standing => true,
-        KeyLife::Bot | KeyLife::Browser => false,
+        KeyLife::Bot | KeyLife::SignIn => false,
     }
 }
 
-/// Refuses a claim that says `canKeepMaster` on a browser's offer while
-/// [`life_may_keep_master`] refuses browsers. The holder checks it before it signs and the store
+/// Refuses a claim that says `canKeepMaster` on a sign-in offer while
+/// [`life_may_keep_master`] refuses sign-in keys. The holder checks it before it signs and the store
 /// before it takes the `add`, so the log holds no such claim for a later rule to honour. A bot's
 /// claim may say it (the claiming executor does not know the offer's kind); its key gets nothing.
 pub fn check_keep_master(kind: OfferKind, can_keep_master: bool) -> Result<(), LinkError> {
-    if can_keep_master && kind == OfferKind::Browser && !life_may_keep_master(KeyLife::Browser) {
+    if can_keep_master && kind == OfferKind::SignIn && !life_may_keep_master(KeyLife::SignIn) {
         return Err(LinkError::KeepMaster);
     }
     Ok(())
@@ -763,12 +765,12 @@ pub fn check_add(
     check_keep_master(offer.offer.kind, claim.can_keep_master)?;
     match (offer.offer.kind, key.life) {
         (OfferKind::Bot, KeyLife::Bot)
-        | (OfferKind::Browser, KeyLife::Browser)
+        | (OfferKind::SignIn, KeyLife::SignIn)
         | (OfferKind::Device | OfferKind::Node, KeyLife::Standing) => Ok(()),
         (OfferKind::Bot, _) => Err(LinkError::Claim("a bot offer adds a bot key")),
-        (OfferKind::Browser, _) => Err(LinkError::Claim("a browser offer adds a browser key")),
+        (OfferKind::SignIn, _) => Err(LinkError::Claim("a sign-in offer adds a sign-in key")),
         (_, KeyLife::Bot) => Err(LinkError::Claim("only a bot offer adds a bot key")),
-        (_, _) => Err(LinkError::Claim("only a browser offer adds a browser key")),
+        (_, _) => Err(LinkError::Claim("only a sign-in offer adds a sign-in key")),
     }
 }
 
@@ -877,8 +879,9 @@ impl OfferString {
 pub enum ShownBy {
     /// The app on a computer or a phone, or an executor: it gets a standing key.
     Device,
-    /// A web page: it gets a key with the browser mark.
-    Browser,
+    /// A web page: it gets a key with the sign-in mark. Serialised `"sign-in"`.
+    #[serde(rename = "sign-in")]
+    SignIn,
 }
 
 impl ShownBy {
@@ -886,14 +889,14 @@ impl ShownBy {
     pub fn offer_kind(self) -> OfferKind {
         match self {
             ShownBy::Device => OfferKind::Device,
-            ShownBy::Browser => OfferKind::Browser,
+            ShownBy::SignIn => OfferKind::SignIn,
         }
     }
 
-    /// Whether an offer of `kind` is for what shows the string: a browser's offer for a browser's
+    /// Whether an offer of `kind` is for what shows the string: a sign-in offer for a sign-in
     /// string, and no other.
     pub fn takes(self, kind: OfferKind) -> bool {
-        (self == ShownBy::Browser) == (kind == OfferKind::Browser)
+        (self == ShownBy::SignIn) == (kind == OfferKind::SignIn)
     }
 }
 
@@ -949,7 +952,7 @@ impl DeviceString {
             return Err(malformed("the device string sits only in the fragment"));
         }
         let device = DeviceString::parse(fragment)?;
-        if device.kind != ShownBy::Browser {
+        if device.kind != ShownBy::SignIn {
             return Err(malformed(
                 "only a browser shows its device string as a link",
             ));

@@ -122,9 +122,9 @@ async fn a_restore_locks_out_the_lost_phone_and_nothing_else() {
     assert_eq!(
         names,
         [
-            (Some("Phone browser"), "browser"),
+            (Some("Phone browser"), "sign-in"),
             (Some("Host"), "device"),
-            (Some("Firefox"), "browser"),
+            (Some("Firefox"), "sign-in"),
         ]
     );
 
@@ -541,7 +541,7 @@ async fn a_saved_key_log_checks_and_a_changed_one_does_not() {
     assert!(checked.store_trusted);
     assert_eq!(checked.master.unwrap().key_id, "m1");
     let keys: Vec<_> = checked.keys.iter().map(|k| (&*k.key_id, k.kind)).collect();
-    assert_eq!(keys, [("d1", "browser"), (&*computer_id, "browser")]);
+    assert_eq!(keys, [("d1", "sign-in"), (&*computer_id, "sign-in")]);
     assert!(
         !key_log_file::verify(&text, None, &[])
             .unwrap()

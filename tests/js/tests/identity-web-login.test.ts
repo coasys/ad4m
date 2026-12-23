@@ -427,7 +427,7 @@ describe("Identity: web login with the master key (code, PKCE verifier, origin)"
 
         // A page that ignores the package signs the bytes itself: `coasys:session` over the
         // statement, in canonical JSON (the members below are sorted).
-        it("refuses a native login by a browser's key at the executor", async () => {
+        it("refuses a native login by a sign-in key at the executor", async () => {
             const { challenge, executor } = await node.client.agent.sessionChallenge();
             const audience = baseUrl(node.ports[0]);
             const body = {

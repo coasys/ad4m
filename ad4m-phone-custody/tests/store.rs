@@ -1219,7 +1219,7 @@ fn add_a_browser(bare: bool) {
     let mut string = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
     // An app's string is no browser's link.
     assert!(phone.identity.scan_device(string.link()).is_err());
-    string.kind = ShownBy::Browser;
+    string.kind = ShownBy::SignIn;
     let shown = if bare { string.encode() } else { string.link() };
     let link = phone.identity.scan_device(shown).unwrap();
     assert!(matches!(link.next().unwrap(), LinkStep::TicketSent { .. }));

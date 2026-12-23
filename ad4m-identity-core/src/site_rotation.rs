@@ -77,7 +77,7 @@ pub fn devices(events: &[Value], record: Option<&PrivateRecord>) -> Result<Vec<D
                 added: k.added,
                 life: match state.keys[&k.id].life() {
                     KeyLife::Standing => "device",
-                    KeyLife::Browser => "browser",
+                    KeyLife::SignIn => "sign-in",
                     KeyLife::Bot => "bot",
                 },
                 may_keep_master: may_keep_master(&typed, &k.id),

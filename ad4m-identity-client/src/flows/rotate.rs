@@ -801,10 +801,10 @@ mod tests {
 
     /// The record says `d2` keeps master #0, and `d2` signed that itself with the master's proof:
     /// everything a holder shows. A rotation hands the new master to a standing key and never to
-    /// a browser's.
+    /// a sign-in key.
     #[test]
-    fn a_rotation_sends_nothing_to_a_browser_key() {
-        for (kind, sent) in [(OfferKind::Device, true), (OfferKind::Browser, false)] {
+    fn a_rotation_sends_nothing_to_a_sign_in_key() {
+        for (kind, sent) in [(OfferKind::Device, true), (OfferKind::SignIn, false)] {
             let (events, chain) = log_with(kind);
             let mut fact = HolderFact::unsigned(chain.id(), "d2", Some((0, VaultId([5; 16]))), 1);
             let bytes = fact.signing_bytes().unwrap();

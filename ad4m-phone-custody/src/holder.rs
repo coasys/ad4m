@@ -170,7 +170,7 @@ fn run(
     commands: &Receiver<Command>,
 ) -> Result<(), PhoneKeyError> {
     let exec = parts.executor(Some(cancelled.clone()))?;
-    let browser = device.kind == ShownBy::Browser;
+    let browser = device.kind == ShownBy::SignIn;
     let clock = SystemClock;
     let random = OsRandom;
     block_on(async {
@@ -183,7 +183,7 @@ fn run(
             &exec,
             vault,
             did,
-            // A page's string says so, and its key goes into the log marked as a browser's.
+            // A page's string says so, and its key goes into the log marked as a sign-in key.
             device.kind.offer_kind(),
             device,
             store_url,
