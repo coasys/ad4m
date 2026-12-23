@@ -373,7 +373,7 @@ pub enum Screen {
         /// rotated.
         #[serde(rename = "mayHoldMaster")]
         may_hold_master: bool,
-        /// Whether "Also rotate master key" starts ticked: when the device may hold a copy.
+        /// Whether "Also replace master key" starts ticked: when the device may hold a copy.
         rotate: bool,
         passphrase: bool,
         error: Option<String>,
@@ -749,7 +749,7 @@ pub struct CustodyPublic {
 /// What the person reads when [`CustodyPublic::enc_mismatch`] is set.
 pub const ENC_MISMATCH: &str =
     "This computer has lost the key that opens your master key and your device list, so it can \
-     no longer receive either. On a device that holds your master key, revoke this computer, then \
+     no longer receive either. On a device that holds your master key, lock out this computer, then \
      link it again.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -962,7 +962,7 @@ fn behind<R: ExecutorRpc>(rpc: R, enc: CustodyEncKey) -> ViaExecutor<WithEncKey<
 /// What the person reads when this computer's store cannot keep or read its enc key: every step
 /// stops there, and the main window says so rather than calling the executor offline.
 fn enc_key_unkept(e: &VaultError) -> String {
-    format!("This computer could not keep the key that opens your master key: {e}")
+    format!("This computer couldn't keep the key that opens your master key: {e}")
 }
 
 /// What a step says when the store serves an older interface than this build needs
@@ -987,7 +987,7 @@ fn store_block(status: &IdentityStatus) -> Option<&'static str> {
 /// or it was given a store URL without that store's key — before the step starts and whenever the
 /// executor refuses for that reason (`no-store-keys`).
 pub const NO_STORE: &str =
-    "This universe has no identity store, or a store URL without its key, so this computer cannot \
+    "This universe has no identity store, or a store URL without its key, so this computer can't \
      make or change an identity. Nothing was changed.";
 
 /// The store a step publishes through, which an offer names: the one `identity.status` reports the
@@ -1013,12 +1013,12 @@ fn names_no_store(e: &ClientError) -> bool {
 
 /// A step stopped because this computer lost its count of the changes to the master key it keeps
 /// (`custody-epochs.json`, or an identity's entry in it, gone from the custody folder). The way
-/// back is the words-gated recovery (`ad4m_identity_steps::recover_lost_epoch`): in "Rotate master key"
+/// back is the words-gated recovery (`ad4m_identity_steps::recover_lost_epoch`): in "Replace master key"
 /// ([`rotate_with_words`]) on a linked computer, in "Restore with recovery phrase"
 /// ([`restore_on`]) on one not linked yet.
 const LOST_EPOCH: &str = "This computer lost track of changes to its master key, so it won't \
      change or remove the key. Your master key is still here. To fix this, go to Settings > \
-     Devices and choose Rotate master key, or Restore with recovery phrase if this computer \
+     Devices and choose Replace master key, or Restore with recovery phrase if this computer \
      isn't linked.";
 
 /// A step stopped because the keyring this computer keeps keys in is locked
@@ -1034,7 +1034,7 @@ const ONLY_COPY: &str = "This computer has the only copy of your master key. Sen
 /// Why a key an earlier version kept, with nothing to say which master it is, is neither
 /// removed nor rotated.
 const UNKNOWN_KEY: &str = "The master key saved on this computer doesn't say which key it \
-     is, so it can't be rotated or removed here. Nothing changed. Delete it by hand from your \
+     is, so it can't be replaced or removed here. Nothing changed. Delete it by hand from your \
      keychain or this app's custody folder.";
 
 /// Said on the remove screen when a removal stopped at a call that was not answered.
@@ -1046,7 +1046,7 @@ const STILL_KEPT: &str = "Your master key is still on this computer: it changed 
      being removed. Check Devices and try again.";
 
 const STAGED_NEWER: &str =
-    "Another app on this computer is rotating your master key. Try again in a moment.";
+    "Another app on this computer is replacing your master key. Try again in a moment.";
 
 const CUSTODY_MOVED: &str =
     "What this computer keeps of your master key changed meanwhile. Try again.";
@@ -1059,12 +1059,12 @@ fn failed(e: &ClientError) -> Screen {
             "The unlock was cancelled. Nothing changed.".into()
         }
         ClientError::Vault(VaultError::NotFound) => {
-            "This computer does not keep your master key.".into()
+            "This computer doesn't keep your master key.".into()
         }
         ClientError::Vault(e) if crate::pending::is_lost_epoch(e) => LOST_EPOCH.into(),
         ClientError::Vault(e) if crate::store::is_keyring_locked(e) => KEYRING_LOCKED_WORDS.into(),
         ClientError::Vault(VaultError::Unavailable(why)) => {
-            format!("This computer could not keep your master key: {why}")
+            format!("This computer couldn't keep your master key: {why}")
         }
         // Another app's rotation staged a later key: nothing of this one was written over it.
         ClientError::Vault(VaultError::StagedNewer { .. }) => STAGED_NEWER.into(),
@@ -1076,7 +1076,7 @@ fn failed(e: &ClientError) -> Screen {
              to finish it; no other identity can be made here until it is."
         ),
         ClientError::OfferEnded(state) => {
-            format!("The offer ended ({state}) before it was confirmed. Nothing was added.")
+            format!("The link ended ({state}) before it was confirmed. Nothing was added.")
         }
         ClientError::NotAKeeper(_) => "That device can't have the master key. Only the app on \
                                        a computer or phone can. Nothing was sent."
@@ -1086,31 +1086,31 @@ fn failed(e: &ClientError) -> Screen {
             "This request couldn't be verified. Nothing changed.".into()
         }
         ClientError::NeedsWords => {
-            "This also rotates your master key, which needs your recovery phrase.".into()
+            "This also replaces your master key, which needs your recovery phrase.".into()
         }
         // Never the word itself, nor the list word nearest it: either may be one of the 12.
         ClientError::Words(e) => words_refused(e).0,
         ClientError::NotTheseWords(_) => NOT_THESE_WORDS.into(),
-        ClientError::LogBusy => "Another device kept changing your key log. Nothing \
+        ClientError::LogBusy => "Another device kept changing your identity. Nothing \
                                  changed. Try again in a moment."
             .into(),
         ClientError::OnlyCopy => ONLY_COPY.into(),
         // Both are refused before the master key signs anything.
         ClientError::ServedLog { .. } | ClientError::LogBehind { .. } => {
             log::warn!("custody: the key log served is behind: {e}");
-            "This computer got an old copy of your key log. Nothing was signed. Try again in a \
+            "This computer got an old copy of your identity. Nothing was signed. Try again in a \
              moment."
                 .into()
         }
         ClientError::ForkedLog { .. } => {
             log::warn!("custody: the key log served is another branch: {e}");
-            "Your key log doesn't match the one this computer saw before. Nothing was signed."
+            "Your identity doesn't match the one this computer saw before. Nothing was signed."
                 .into()
         }
         // The store may hold the write: its answer did not prove it.
         ClientError::WriteReceipt(why) => {
             log::warn!("custody: the record write was not confirmed: {why}");
-            "Saved, but this device could not confirm it. Try again.".into()
+            "Saved, but this device couldn't confirm it. Try again.".into()
         }
         ClientError::Record(ad4m_identity_core::record::RecordError::StaleHolderFact {
             ..
@@ -1123,7 +1123,7 @@ fn failed(e: &ClientError) -> Screen {
         ClientError::NewerFormat { .. } => ad4m_identity_steps::NEWER_FORMAT.to_string(),
         ClientError::RotatedNotRevoked { pending, cause } => {
             let rotated = format!(
-                "Your master key was rotated (master #{}), but the devices are not revoked yet.",
+                "Your master key was replaced (master #{}), but the devices aren't locked out yet.",
                 pending.index
             );
             match **cause {
@@ -2050,7 +2050,7 @@ fn unfinished(e: &ClientError) -> Screen {
     }
     Screen::Failed {
         message: format!(
-            "Your identity was made on this computer but is not published yet. {message} \
+            "Your identity was made on this computer but isn't published yet. {message} \
              Trying again finishes the same identity."
         ),
     }
@@ -2151,7 +2151,7 @@ async fn create_on<R: ExecutorRpc>(
         return answer(
             reply,
             Ok(Screen::Failed {
-                message: "The words were not made.".into(),
+                message: "The recovery phrase wasn't made.".into(),
             }),
         );
     };
@@ -2262,7 +2262,7 @@ async fn create_on<R: ExecutorRpc>(
 // ─── the email check ─────────────────────────────────────────────────────────────
 
 /// What the code screen says when the vouching service does not answer as it should.
-const CHECKS_UNAVAILABLE: &str = "Email checks are not available now. Try again later.";
+const CHECKS_UNAVAILABLE: &str = "Email checks aren't available now. Try again later.";
 
 /// Why `email` is not an address to send a code to, or `None`. Only its form: the service says
 /// nothing of whether an address exists.
@@ -2275,7 +2275,7 @@ fn email_problem(email: &str) -> Option<&'static str> {
                 && domain.split('.').count() >= 2
                 && domain.split('.').all(|part| !part.is_empty())
         });
-    (!well_formed).then_some("That is not an email address. Check it and try again.")
+    (!well_formed).then_some("That isn't an email address. Check it and try again.")
 }
 
 /// The code as the person typed it, without spaces or dashes; `None` when it is empty or longer
@@ -2295,11 +2295,10 @@ fn platform_problem(e: &crate::platform::PlatformError) -> String {
     match e {
         PlatformError::Unreachable(why) => {
             log::warn!("custody: the vouching service did not answer: {why}");
-            "Could not reach the email check service. Check your connection and try again.".into()
+            "Couldn't reach the email check service. Check your connection and try again.".into()
         }
         PlatformError::Refused { status: 400, .. } => {
-            "The email check service did not take that email address. Check it and try again."
-                .into()
+            "The email check service didn't take that email address. Check it and try again.".into()
         }
         PlatformError::Refused { status: 429, .. } => {
             "Too many tries. Wait a few minutes and try again.".into()
@@ -2412,7 +2411,7 @@ async fn check_email(
                         return Some(token);
                     }
                     Err(PlatformError::WrongCode { tries_left }) => {
-                        refused(format!("That code is not right. {tries_left} tries left."))
+                        refused(format!("That code isn't right. {tries_left} tries left."))
                     }
                     Err(PlatformError::TooManyTries) => {
                         sent = None;
@@ -2512,8 +2511,8 @@ async fn offer_discard<R: ExecutorRpc>(
                 reply,
                 Ok(Screen::Failed {
                     message: format!(
-                        "{did} is discarded. This computer's key is already in a key log, so the \
-                         identity store would refuse a new identity made with it too."
+                        "{did} is discarded. This computer's key is already used by another identity, so the \
+                         identity service would refuse a new identity made with it too."
                     ),
                 }),
             );
@@ -2908,7 +2907,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
                             answer(
                                 reply,
                                 Ok(ask_invite(Some(
-                                    "That invite does not work. Ask for a new one.",
+                                    "That invite doesn't work. Ask for a new one.",
                                 ))),
                             );
                             continue;
@@ -3172,7 +3171,7 @@ async fn holder_of<R: ExecutorRpc>(
 
 fn wrong_passphrase() -> Screen {
     Screen::EnterPassphrase {
-        error: Some("That passphrase does not open your master key.".into()),
+        error: Some("That passphrase doesn't open your master key.".into()),
     }
 }
 
@@ -4007,8 +4006,8 @@ async fn follow_claim<R: ExecutorRpc>(
                         key_id: key_id.to_string(),
                     },
                     _ => Screen::Failed {
-                        message: "The link was confirmed, but this computer isn't in your key \
-                                  log. Show a new code to try again."
+                        message: "The link was confirmed, but this computer isn't one of your \
+                                  devices yet. Show a new code to try again."
                             .into(),
                     },
                 })
@@ -5091,8 +5090,8 @@ async fn run_answer(
 }
 
 /// A `confirm-revoke` request that names this computer's own key: refused, never answered.
-const OWN_KEY_IN_REQUEST: &str = "This request asks to remove this computer's own key, which this \
-     computer cannot do. Nothing was removed. If you didn't expect this request, a device that \
+const OWN_KEY_IN_REQUEST: &str = "This request asks to lock out this computer, which this \
+     computer can't do. Nothing was locked out. If you didn't expect this request, a device that \
      made it may be in the wrong hands.";
 
 /// [`run_answer`] once the executor answers.
@@ -5167,7 +5166,7 @@ async fn answer_on<R: ExecutorRpc>(
                         reply,
                         Ok(Screen::Failed {
                             message: format!(
-                                "This request asks to remove {key_id}, which isn't in your key log."
+                                "This request asks to lock out {key_id}, which isn't one of your devices."
                             ),
                         }),
                     );
@@ -5187,7 +5186,7 @@ async fn answer_on<R: ExecutorRpc>(
         return answer(
             reply,
             Ok(Screen::Failed {
-                message: "The device asking isn't in your key log.".into(),
+                message: "The device asking isn't one of your devices.".into(),
             }),
         );
     };
@@ -5245,7 +5244,7 @@ async fn answer_on<R: ExecutorRpc>(
             Err(ClientError::NeedsWords) if needs && !opens(&unlocking, &did) => answer(
                 reply,
                 Ok(card(Some(
-                    "That passphrase does not open your master key.".into(),
+                    "That passphrase doesn't open your master key.".into(),
                 ))),
             ),
             Err(ClientError::NeedsWords) => {
@@ -5328,7 +5327,7 @@ async fn answer_on<R: ExecutorRpc>(
             Err(ClientError::Vault(VaultError::Cancelled)) if needs => answer(
                 reply,
                 Ok(card(Some(
-                    "That passphrase does not open your master key.".into(),
+                    "That passphrase doesn't open your master key.".into(),
                 ))),
             ),
             Err(e) => return answer(reply, Ok(failed(&e))),
@@ -5580,7 +5579,7 @@ fn since_sentence(message: &str) -> Option<String> {
         "That is before this device was added. Pick a later time.".into()
     } else {
         log::warn!("custody: the store refused the revoke's time: {message}");
-        "That time was not accepted. Pick a time after the device was linked.".into()
+        "That time wasn't accepted. Pick a time after the device was linked.".into()
     })
 }
 
@@ -5640,7 +5639,7 @@ async fn unlink_on<R: ExecutorRpc>(
         executor,
         vault,
         &key_id,
-        "This computer cannot unlink its own key. Unlink it from another device.",
+        "This computer can't remove itself. Remove it from another device.",
     )
     .await
     {
@@ -5685,7 +5684,7 @@ async fn unlink_on<R: ExecutorRpc>(
                 Ok(Screen::UnlinkConfirm {
                     key_id: key_id.clone(),
                     passphrase: true,
-                    error: Some("That passphrase does not open your master key.".into()),
+                    error: Some("That passphrase doesn't open your master key.".into()),
                 }),
             ),
             Err(e) => return answer(reply, Ok(failed(&e))),
@@ -5707,7 +5706,7 @@ async fn run_revoke(
     revoke_on(&executor, vault, address, rx, reply, key_id).await
 }
 
-/// [`run_revoke`] once the executor answers. With "Also rotate master key" ticked (by
+/// [`run_revoke`] once the executor answers. With "Also replace master key" ticked (by
 /// default when the key log says the device may hold a copy, [`may_hold_master`]), the 12 words
 /// are asked next and the revoke is one rotation to a new master key: the revoked device's copy
 /// stops acting with it.
@@ -5723,7 +5722,7 @@ async fn revoke_on<R: ExecutorRpc>(
         executor,
         vault,
         &key_id,
-        "This computer cannot revoke its own key. Revoke it from another device.",
+        "This computer can't lock itself out. Lock it out from another device.",
     )
     .await
     {
@@ -5765,7 +5764,7 @@ async fn revoke_on<R: ExecutorRpc>(
                 answer(
                     reply,
                     Ok(confirm(Some(
-                        "That passphrase does not open your master key.".into(),
+                        "That passphrase doesn't open your master key.".into(),
                     ))),
                 );
                 continue;
@@ -5857,7 +5856,7 @@ async fn revoke_on<R: ExecutorRpc>(
             Err(ClientError::Vault(VaultError::Cancelled)) if needs => answer(
                 reply,
                 Ok(confirm(Some(
-                    "That passphrase does not open your master key.".into(),
+                    "That passphrase doesn't open your master key.".into(),
                 ))),
             ),
             Err(e) => match since_refusal(&e) {
@@ -5889,14 +5888,14 @@ fn key_names(pending: &PendingRevoke) -> Vec<String> {
 /// not the current master's): the master key stands rotated, so the step never says that nothing
 /// changed.
 fn failed_after_rotation(e: &ClientError) -> Screen {
-    revoke_stopped(e, "Revoke them again from Devices.")
+    revoke_stopped(e, "Lock them out again from Devices.")
 }
 
 /// [`failed_after_rotation`] with what to do `next`.
 fn revoke_stopped(e: &ClientError, next: &str) -> Screen {
     Screen::Failed {
         message: format!(
-            "Your master key was rotated, but the devices are not revoked: {} {next}",
+            "Your master key was replaced, but the devices aren't locked out: {} {next}",
             after_publish(e)
         ),
     }
@@ -5939,7 +5938,7 @@ fn not_revoked_reason(cause: &ClientError) -> String {
     }
     since_refusal(cause).unwrap_or_else(|| {
         log::warn!("custody: the revoke was refused: {cause}");
-        "The revoke was not accepted. Try again.".into()
+        "The lock-out wasn't accepted. Try again.".into()
     })
 }
 
@@ -6159,9 +6158,7 @@ fn rotation_done(
 /// stands.
 fn after_publish(e: &ClientError) -> String {
     match e {
-        e if names_no_store(e) => {
-            "This universe has no identity store this computer can use.".into()
-        }
+        e if names_no_store(e) => "The identity service isn't set up for this computer.".into(),
         ClientError::Vault(VaultError::Cancelled) => "The unlock was cancelled.".into(),
         ClientError::Vault(VaultError::NotFound) => {
             "The new master key went missing on this computer.".into()
@@ -6171,7 +6168,7 @@ fn after_publish(e: &ClientError) -> String {
             "Your keyring is locked. Unlock it when your desktop asks for its password.".into()
         }
         ClientError::Vault(VaultError::Unavailable(why)) => format!("Key storage error: {why}"),
-        ClientError::LogBusy => "Another device kept changing your key log.".into(),
+        ClientError::LogBusy => "Another device kept changing your identity.".into(),
         ClientError::OfferEnded(state) => {
             log::warn!("custody: linking this computer ended unconfirmed ({state})");
             "Linking this computer wasn't confirmed.".into()
@@ -6185,11 +6182,11 @@ fn after_publish(e: &ClientError) -> String {
         // [`failed`] says nothing was signed for these, which is not so after a publish.
         ClientError::ServedLog { .. } | ClientError::LogBehind { .. } => {
             log::warn!("custody: the key log served is behind: {e}");
-            "This computer got an old copy of your key log.".into()
+            "This computer got an old copy of your identity.".into()
         }
         ClientError::ForkedLog { .. } => {
             log::warn!("custody: the key log served is another branch: {e}");
-            "Your key log doesn't match the one this computer saw before.".into()
+            "Your identity doesn't match the one this computer saw before.".into()
         }
         // `failed`'s sentences that say nothing changed hold before a publish only.
         e => match failed(e) {
@@ -6352,7 +6349,7 @@ fn handed_over(
 pub const NOT_HANDED_OVER: &str =
     "Your other devices weren't sent the new master key, because this computer has lost the key \
      that opens your device list. When one of them asks for it, review the request in Settings > \
-     Devices here to send it. Then, on that device, revoke this computer and link it again.";
+     Devices here to send it. Then, on that device, lock out this computer and link it again.";
 
 /// Whether the hand-over of a new master key stopped at the record, before any push, because this
 /// computer cannot open it. ad4m's hand-over reads the record as `Reader::Recovery`:
@@ -6610,7 +6607,7 @@ async fn restore_on<R: ExecutorRpc>(
     let name = entry.name.clone();
     // Before the stage the rotation makes: a custody epoch of this identity this computer lost
     // (a first restore stopped, a file of the custody folder gone) is recovered here, the words
-    // checked first to make the identity's current master. "Rotate master key", the way back
+    // checked first to make the identity's current master. "Replace master key", the way back
     // on a linked computer, refuses this one: it is not linked yet.
     // Read again, last before the rotation: choosing the devices takes a while, and this computer
     // may have joined an identity meanwhile (a link finished in another window or app). The flow
@@ -6656,7 +6653,7 @@ async fn restore_on<R: ExecutorRpc>(
             }
             // This computer is not linked yet, so another restore is what revokes them.
             Err(e) if rotated => {
-                let next = "Restore with your recovery phrase again to revoke them.";
+                let next = "Restore with your recovery phrase again to lock them out.";
                 return answer(reply, Ok(revoke_stopped(&e, next)));
             }
             Err(e) => return answer(reply, Ok(failed(&e))),
@@ -7997,7 +7994,7 @@ mod tests {
         .await;
         assert_eq!(screens[0], Screen::EnterEmail { error: None });
         assert!(
-            matches!(&screens[1], Screen::EnterEmail { error: Some(e) } if e.contains("not an email")),
+            matches!(&screens[1], Screen::EnterEmail { error: Some(e) } if e.contains("isn't an email")),
             "{screens:?}"
         );
         assert_eq!(
@@ -8222,7 +8219,9 @@ mod tests {
             screens[9],
             Screen::EnterEmailCode { error: None, .. }
         ));
-        assert!(code_error(&screens[10]).unwrap().contains("not available"));
+        assert!(code_error(&screens[10])
+            .unwrap()
+            .contains("aren't available"));
         let paths: Vec<String> = taken
             .lock()
             .unwrap()
@@ -8659,7 +8658,7 @@ mod tests {
         let blocked = public.blocked.expect("the person is told");
         assert_eq!(
             blocked,
-            "This computer could not keep the key that opens your master key: the vault is \
+            "This computer couldn't keep the key that opens your master key: the vault is \
              unavailable: Secret Service: the collection would not unlock"
         );
         // The step's own refusal is the same words.
@@ -9104,7 +9103,7 @@ mod tests {
             panic!("{screens:?}");
         };
         assert_eq!(*refused, did);
-        assert!(message.contains("different log"), "{message}");
+        assert!(message.contains("different version"), "{message}");
         // Discarded: the create goes on to new words, and nothing is pending.
         assert!(
             matches!(&screens[1], Screen::ShowWords { words } if words.len() == 12),
@@ -9144,7 +9143,7 @@ mod tests {
             panic!("{screens:?}");
         };
         assert!(
-            message.contains("discarded") && message.contains("key log"),
+            message.contains("discarded") && message.contains("another identity"),
             "{message}"
         );
         assert!(vault.pending_incepts().unwrap().is_empty());
@@ -12005,7 +12004,7 @@ mod tests {
         let screen = first_answer_screen(&executor).await;
         assert!(
             matches!(&screen, Screen::Failed { message } if message.contains("d3")
-                && message.contains("isn't in your key log")),
+                && message.contains("isn't one of your devices")),
             "{screen:?}"
         );
     }
@@ -12096,17 +12095,17 @@ mod tests {
         let said = not_revoked_reason(&raw);
         assert_eq!(
             said,
-            "That time was not accepted. Pick a time after the device was linked."
+            "That time wasn't accepted. Pick a time after the device was linked."
         );
         assert!(said.ends_with('.') && !said.contains("executor"), "{said}");
         assert_eq!(
             not_revoked_reason(&refused(503, "busy")),
-            "The revoke was not accepted. Try again."
+            "The lock-out wasn't accepted. Try again."
         );
         // A plain 409 is not "another device changed it" here.
         assert_eq!(
             not_revoked_reason(&refused(409, "conflict: x")),
-            "The revoke was not accepted. Try again."
+            "The lock-out wasn't accepted. Try again."
         );
         assert_eq!(
             not_revoked_reason(&refused(400, "since is later than now")),
@@ -12146,7 +12145,7 @@ mod tests {
             message
         };
         let upgrade = rotated(newer());
-        assert!(upgrade.contains("rotated (master #2)"), "{upgrade}");
+        assert!(upgrade.contains("replaced (master #2)"), "{upgrade}");
         assert!(
             upgrade.contains(ad4m_identity_steps::NEWER_FORMAT),
             "{upgrade}"
@@ -12156,7 +12155,7 @@ mod tests {
             code: 409,
             message: "conflict: x".into(),
         }));
-        assert!(plain.contains("rotated (master #2)"), "{plain}");
+        assert!(plain.contains("replaced (master #2)"), "{plain}");
         assert!(!plain.contains("another device"), "{plain}");
         assert!(
             !plain.contains(ad4m_identity_steps::NEWER_FORMAT),
@@ -12190,8 +12189,9 @@ mod tests {
                 assert_eq!(
                     screen,
                     Screen::Failed {
-                        message: "This computer cannot unlink its own key. Unlink it from another device."
-                            .into()
+                        message:
+                            "This computer can't remove itself. Remove it from another device."
+                                .into()
                     }
                 );
             } else {
@@ -14089,7 +14089,7 @@ mod tests {
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("not an invite")),
+            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("isn't an invite")),
             "{screens:?}"
         );
         assert!(
@@ -14097,7 +14097,7 @@ mod tests {
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[3], Screen::CloudInvite { error: Some(m), .. } if m.contains("does not work")),
+            matches!(&screens[3], Screen::CloudInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
@@ -14170,7 +14170,7 @@ mod tests {
             "{screens:?}"
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("does not work")),
+            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
@@ -14308,7 +14308,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("does not work")),
+            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("doesn't work")),
             "{screens:?}"
         );
         assert!(
@@ -15047,7 +15047,7 @@ mod tests {
             after_publish(&ClientError::Vault(lost)),
         ] {
             assert_eq!(message, LOST_EPOCH);
-            assert!(message.contains("Rotate master key"), "{message}");
+            assert!(message.contains("Replace master key"), "{message}");
         }
     }
 
@@ -15493,7 +15493,8 @@ mod tests {
             panic!("{:?}", screens[3]);
         };
         assert!(
-            message.starts_with("Your master key was rotated, but the devices are not revoked: "),
+            message
+                .starts_with("Your master key was replaced, but the devices aren't locked out: "),
             "{message}"
         );
         assert_eq!(says_nothing_changed(&screens[3..]), None);
@@ -15586,7 +15587,7 @@ mod tests {
 
     /// On a computer not linked to an identity yet, a lost custody epoch of the identity the words
     /// name is recovered by "Restore with recovery phrase" — the way back the lost-epoch screen
-    /// names there, "Rotate master key" refusing an unlinked computer. The words are checked
+    /// names there, "Replace master key" refusing an unlinked computer. The words are checked
     /// against the log's current master first. Both losses: the whole epochs file, and the
     /// identity's entry in a file that is there. Another identity noted and lost stays lost.
     #[tokio::test]
@@ -15823,17 +15824,17 @@ mod tests {
             screen => panic!("{screen:?}"),
         };
         let behind =
-            "This computer got an old copy of your key log. Nothing was signed. Try again \
+            "This computer got an old copy of your identity. Nothing was signed. Try again \
                       in a moment.";
         assert_eq!(said(ClientError::ServedLog { served: 1, used: 2 }), behind);
         assert_eq!(said(ClientError::LogBehind { index: 2 }), behind);
         assert_eq!(
             said(ClientError::ForkedLog { seq: 2 }),
-            "Your key log doesn't match the one this computer saw before. Nothing was signed."
+            "Your identity doesn't match the one this computer saw before. Nothing was signed."
         );
         assert_eq!(
             said(ClientError::WriteReceipt(RecordError::NoEntry("d1".into()))),
-            "Saved, but this device could not confirm it. Try again."
+            "Saved, but this device couldn't confirm it. Try again."
         );
         assert_eq!(
             said(ClientError::Vault(VaultError::StagedNewer { staged: 2 })),
@@ -15861,7 +15862,7 @@ mod tests {
         ] {
             let said = after_publish(&e);
             assert!(!said.contains("Nothing"), "{said}");
-            assert!(said.contains("key log"), "{said}");
+            assert!(said.contains("identity"), "{said}");
         }
     }
 
@@ -17037,7 +17038,7 @@ mod tests {
         assert_eq!(executor.rpc().rpc().publishes.get(), 0);
     }
 
-    /// Nor by a revoke with "Also rotate master key": refused before a word is asked, with
+    /// Nor by a revoke with "Also replace master key": refused before a word is asked, with
     /// nothing published.
     #[tokio::test]
     async fn a_revoke_that_would_rotate_a_key_of_unknown_index_publishes_nothing() {
@@ -17834,7 +17835,7 @@ mod tests {
         (executor, scid)
     }
 
-    /// "Rotate master key" on a computer whose log lists an enc key it lost: the words sign the
+    /// "Replace master key" on a computer whose log lists an enc key it lost: the words sign the
     /// rotation and this computer keeps the new key. With no `"recovery"` entry in the record, ad4m's
     /// hand-over cannot open it, stops there and pushes to no one, and the screen says so — not that
     /// the device list catches up. The same record with this computer's own key listed opens, `d1` is

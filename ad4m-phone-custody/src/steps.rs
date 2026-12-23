@@ -642,13 +642,13 @@ pub(crate) fn this_phone(name: Option<String>) -> DeviceEntry {
 fn after_publish(e: ClientError) -> String {
     match e {
         ClientError::NotTheseWords(_) => "This recovery phrase doesn't match your identity.".into(),
-        ClientError::LogBusy => "Another device kept changing your key log.".into(),
+        ClientError::LogBusy => "Another device kept changing your identity.".into(),
         // [`phone_error`]'s sentences for these say nothing was signed.
         ClientError::ServedLog { .. } | ClientError::LogBehind { .. } => {
-            "This phone got an old copy of your key log.".into()
+            "This phone got an old copy of your identity.".into()
         }
         ClientError::ForkedLog { .. } => {
-            "Your key log doesn't match the one this phone saw before.".into()
+            "Your identity doesn't match the one this phone saw before.".into()
         }
         // The store's answers (a store behind or a fork included) say nothing was signed or
         // changed, which is the state before a publish.
@@ -1188,7 +1188,7 @@ fn restore(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) 
                     ClientError::NewerFormat { .. } => {
                         ad4m_identity_steps::NEWER_FORMAT.to_string()
                     }
-                    _ => "The revoke was not accepted.".to_string(),
+                    _ => "The lock-out wasn't accepted.".to_string(),
                 }
             }
             Err(e) if unrevoked.is_none() => return Err(phone_error(e)),
@@ -1201,8 +1201,8 @@ fn restore(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) 
             Err(e) => {
                 return Err(PhoneKeyError::Refused {
                     reason: format!(
-                        "Your master key was rotated, but the devices are not revoked: {} \
-                         Restore with your recovery phrase again to revoke them.",
+                        "Your master key was replaced, but the devices aren't locked out: {} \
+                         Restore with your recovery phrase again to lock them out.",
                         sentence(after_publish(e))
                     ),
                 });
@@ -1482,7 +1482,7 @@ mod tests {
         ] {
             let said = format!("{error:?}");
             let reason = after_publish(error);
-            assert!(reason.contains("key log"), "{said}: {reason}");
+            assert!(reason.contains("identity"), "{said}: {reason}");
             assert!(!reason.contains("Nothing"), "{said}: {reason}");
         }
     }
@@ -1519,7 +1519,7 @@ mod tests {
             code: 409,
             message: "store-behind: x".into(),
         }));
-        assert!(behind.contains("old copy of your key log"), "{behind}");
+        assert!(behind.contains("old copy of your identity"), "{behind}");
         assert!(behind.contains("Try again"), "{behind}");
     }
 

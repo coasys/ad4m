@@ -57,7 +57,7 @@ impl CloudHost {
 /// A path, query or fragment is dropped, because the host's RPC is at the origin. A plain `http`
 /// or `ws` address is refused unless it is this computer's own.
 pub fn host_url(typed: &str) -> Result<String, String> {
-    const NOT_AN_ADDRESS: &str = "That is not a host address. Check it and try again.";
+    const NOT_AN_ADDRESS: &str = "That isn't a host address. Check it and try again.";
     let typed = typed.trim();
     if typed.is_empty() {
         return Err("Type the host's address.".into());
@@ -118,10 +118,10 @@ impl HostInfo {
     /// Why the host cannot take this person, in words; `None` when it can.
     pub fn refuses(&self) -> Option<String> {
         if !self.multi_user {
-            return Some(format!("{} does not take other people.", self.name));
+            return Some(format!("{} doesn't take other people.", self.name));
         }
         if self.signup == Signup::NoOne {
-            return Some(format!("{} is not taking new people.", self.name));
+            return Some(format!("{} isn't taking new people.", self.name));
         }
         None
     }
@@ -136,7 +136,7 @@ pub async fn info<H: ExecutorRpc>(rpc: &H) -> Result<HostInfo, String> {
         .map_err(|e| unreachable_host(&e))?;
     serde_json::from_value(answer).map_err(|e| {
         log::warn!("custody: a host answered host.info in a shape this build does not know: {e}");
-        "That address is not a host this app can add.".to_string()
+        "That address isn't a host this app can add.".to_string()
     })
 }
 
@@ -183,7 +183,7 @@ pub fn invite_secret(typed: &str) -> Option<String> {
 pub const INVITE_FOR_ANOTHER_HOST: &str = "This invite link is for another host.";
 
 /// What the person reads when what was pasted holds no invite.
-pub const NOT_AN_INVITE: &str = "That is not an invite. Check it and try again.";
+pub const NOT_AN_INVITE: &str = "That isn't an invite. Check it and try again.";
 
 /// [`invite_secret`] of `typed` for the host at `host` (an origin as [`host_url`] gives it). A
 /// link that names a host (`host=`) must name this one; a secret alone or an older link names
@@ -225,17 +225,17 @@ pub fn join_refused(e: &RpcError) -> JoinRefused {
     let code = e.message.split(':').next().unwrap_or("").trim();
     let words = match code {
         "invite-invalid" => return JoinRefused::Invite,
-        "signups-closed" => "This host is not taking new people.",
+        "signups-closed" => "This host isn't taking new people.",
         "host-full" => "This host is full. Try another host.",
         "already-a-tenant" => "You already use this host.",
         "unknown-identity" => "The host can't find your identity. Try again in a minute.",
-        "offer-invalid" => "The host did not accept the link. Try again.",
+        "offer-invalid" => "The host didn't accept the link. Try again.",
         "rate-limited" => "Too many tries. Wait a few minutes and try again.",
-        "not-a-host" => "That address is not a host that takes people.",
+        "not-a-host" => "That address isn't a host that takes people.",
         "store-unreachable" => "The host can't reach the identity service now. Try again later.",
         _ => {
             log::warn!("custody: host.join was refused: {e}");
-            "The host did not take you. Try again later."
+            "The host didn't take you. Try again later."
         }
     };
     JoinRefused::Stopped(words.into())
@@ -607,11 +607,11 @@ mod tests {
         assert!(info(true, Signup::NoOne)
             .refuses()
             .unwrap()
-            .contains("not taking new people"));
+            .contains("isn't taking new people"));
         assert!(info(false, Signup::Anyone)
             .refuses()
             .unwrap()
-            .contains("does not take other people"));
+            .contains("doesn't take other people"));
 
         let host = FakeHost::new(vec![(
             "host.info",
@@ -637,7 +637,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_that_is_not_host_info_is_not_a_host() {
         let host = FakeHost::new(vec![("host.info", Ok(json!({ "hello": 1 })))]);
-        assert!(info(&host).await.unwrap_err().contains("not a host"));
+        assert!(info(&host).await.unwrap_err().contains("isn't a host"));
         let down = FakeHost::new(vec![(
             "host.info",
             Err(RpcError {
@@ -655,13 +655,13 @@ mod tests {
             JoinRefused::Invite
         );
         for (code, says) in [
-            ("signups-closed", "not taking new people"),
+            ("signups-closed", "isn't taking new people"),
             ("host-full", "full"),
             ("already-a-tenant", "already use"),
             ("unknown-identity", "can't find your identity"),
-            ("offer-invalid", "did not accept"),
+            ("offer-invalid", "didn't accept"),
             ("rate-limited", "Too many"),
-            ("not-a-host", "not a host"),
+            ("not-a-host", "isn't a host"),
             ("store-unreachable", "identity service"),
             ("something-new", "Try again later"),
         ] {

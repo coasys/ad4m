@@ -336,7 +336,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | `ask-master`       | a linked device                | "Ask for master key": posts a `send-master` request for a holder to answer                                                                                                                                                                                                        |
 | `answer-request`   | a computer with the master key | answers another device's `send-master` or `confirm-revoke` request, on the person's yes                                                                                                                                                                                           |
 | `rename`           | a computer with the master key | names a device in the identity's private record                                                                                                                                                                                                                                   |
-| `rotate-master`    | a device of the identity       | "Rotate master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                                                                                                                                                 |
+| `rotate-master`    | a device of the identity       | "Replace master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                                                                                                                                                 |
 | `restore`          | a computer of no identity yet  | "Restore with recovery phrase": finds the identity, ticks its devices to lock out (with the "Missing since" time), rotates, revokes them and adds this computer                                                                                                                   |
 | `remove-master`    | a computer with the master key | on sign out: forgets this computer's copy of the master key; refused when it is the only copy                                                                                                                                                                                     |
 
@@ -344,7 +344,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 and again once the devices to lock out are chosen, right before the rotation. A computer that joined
 one while the choice was open gets "This computer already speaks for …", and nothing is signed.
 
-`revoke` carries `rotate`: "Also rotate master key", ticked by default when the key log says the
+`revoke` carries `rotate`: "Also replace master key", ticked by default when the key log says the
 device revoked may still hold the master key (`mayHoldMaster`, below). A revoke alone leaves that copy valid; with the choice the window takes the 12
 words, publishes a `rotate` to master _n_+1 that names no key (the device to revoke is never sent
 the new master key), then a separate `revoke` signed by _n_+1, so the revoked copy signs nothing
@@ -353,8 +353,8 @@ with that second event, as it does for a plain revoke.
 
 **`rotated-not-revoked`.** The rotation is public once published; when the revoke after it fails
 (the store refuses a `since` before the device's add or after now, or the executor does not answer),
-the step does not say nothing changed. It shows "Device not revoked yet" (or "Devices not revoked
-yet"): the master key was rotated, the devices are not revoked, and why (the store's refusal of the
+the step does not say nothing changed. It shows "Device not locked out yet" (or "Devices not locked
+out yet"): the master key was rotated, the devices are not revoked, and why (the store's refusal of the
 time in words; any other refusal as a plain sentence, never the executor's raw error, which only the
 log keeps). It names each device by the record's name (`names`, parallel to `keyIds`), by key id where
 the record names none. The names are read before the rotation, which rewrites the record without the
@@ -371,7 +371,7 @@ this computer; until it succeeds `enrol` and `finish` refuse). "Close" leaves th
 The pending revoke (`PendingRevoke`) lives only in the running step. Closing the window, or a
 restart of the app, ends the retry and its `since`; nothing resumes it. The devices stay unlinked by
 the rotation, which blocks new links but does not flag the links they already made. The manual way
-is the Devices list: Revoke on the unlinked key, with "Also rotate master key" unticked.
+is the Devices list: Revoke on the unlinked key, with "Also replace master key" unticked.
 
 The retry signs from the words and never stores a key, and when the first call fails after the
 rotation, the client does not say whether this computer kept the new master key. So after a retry
@@ -417,7 +417,7 @@ index was stored with the key answers `null`; it still unlocks, and the log deci
 `publicState` reports `holdsMaster: { index }`.
 
 That index is not worked out afterwards: a key saved without one (by an earlier development build)
-is not rotated ("Also rotate master key" on a revoke included), restored over or removed here. Each
+is not rotated ("Also replace master key" on a revoke included), restored over or removed here. Each
 of those steps says so and changes nothing, and
 "Remove from this computer" reports the key removed only when the vault no longer holds it. To go on,
 delete the item by hand: `coasys.identity/<scid>` in the macOS keychain (service `org.coasys.app`) or
@@ -494,9 +494,9 @@ adds up over many recoveries of one identity. The same holds when the epochs fil
 lost together: the folder then looks as if it never counted, and the next entry is a fresh
 incarnation. Neither is rollback protection against a whole custody folder restored or deleted.
 
-The person reaches that recovery with their 12 words: through **"Rotate master key"** on a
+The person reaches that recovery with their 12 words: through **"Replace master key"** on a
 computer linked to the identity, and through **"Restore with recovery phrase"** on one not linked
-yet (where "Rotate master key" is refused) — before the restore's rotation stages, and again before each
+yet (where "Replace master key" is refused) — before the restore's rotation stages, and again before each
 "Try again" at linking after it. When the identity's epoch is lost, the step first checks that the
 typed words make the log's current master (the check the client's `rotate` makes before it
 publishes), then recovers the epoch, then goes on. Words that are not the identity's recover
@@ -588,7 +588,7 @@ fails is logged, and the next take only acknowledges.
 `holdsMaster`: `true`, `false` or `"offered"`), `requests` (what other devices asked, never their
 signed parts), `masterWaiting`, `recordOwed` (the mark or the device list is still owed, apart from `masterWaiting`; both are defined in `mental-models/agents/identity/person-identity/README.md`), `pending`, `unsent`, `masterLeft`, `blocked` (the store is untrusted or out of date: `identity.status.store.outdated`, said as "The identity service is out of date": while it is set, no step that publishes to or writes the store starts, and the state read skips its automatic refresh of keys and record; its reads and the forgetting of a key kept for an identity this computer no longer speaks for (`forget_unlinked`) still run. `remove-master` does not: its safe removal acknowledges a master key waiting in the inbox and may write the record, so it is refused whole with the same sentence, the kept key staying. One check, `store_block` (which also says `NO_STORE`), is applied by `trusted_store` (create, link, scan, show-code, answer, revoke, unlink, rotate, restore), by `holder_of` (so also retry-send and rename), and by the take-master, ask-master and remove-master steps) and `encMismatch` (the log lists another enc key for this computer
 than the one kept here: a master key sent to it cannot be opened, and `take-master` and `ask-master`
-say to revoke this computer and link it again). Saying no to a request is closing the window: the
+say to lock out this computer and link it again). Saying no to a request is closing the window: the
 request waits until it expires.
 
 What a card or a confirmation says about a device comes from the key log, never from the private
