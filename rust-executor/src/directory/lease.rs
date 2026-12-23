@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 struct NodeLease {
     expires: Instant,
     control_url: String,
+    /// Where the node's proxy listens (`None` until the node's first heartbeat after a restart
+    /// of the directory): a gateway connects clients there.
+    proxy_url: Option<String>,
     /// The memory the last heartbeat said is free.
     free_mb: u32,
     /// What the directory placed on the node since that heartbeat.
@@ -47,18 +50,27 @@ impl Leases {
             .or_insert_with(|| NodeLease {
                 expires: Instant::now() + self.lease,
                 control_url: control_url.to_string(),
+                proxy_url: None,
                 free_mb: 0,
                 placed_since_mb: 0,
             });
     }
 
     /// A heartbeat arrived. The lease runs from `received`.
-    pub fn renew(&self, node: &str, control_url: &str, status: &NodeStatus, received: Instant) {
+    pub fn renew(
+        &self,
+        node: &str,
+        control_url: &str,
+        proxy_url: &str,
+        status: &NodeStatus,
+        received: Instant,
+    ) {
         self.nodes.lock().unwrap().insert(
             node.to_string(),
             NodeLease {
                 expires: received + self.lease,
                 control_url: control_url.to_string(),
+                proxy_url: Some(proxy_url.to_string()),
                 free_mb: status.memory_free_mb,
                 placed_since_mb: 0,
             },
@@ -71,6 +83,14 @@ impl Leases {
             .unwrap()
             .get(node)
             .is_some_and(|l| Instant::now() < l.expires)
+    }
+
+    pub fn proxy_url(&self, node: &str) -> Option<String> {
+        self.nodes
+            .lock()
+            .unwrap()
+            .get(node)
+            .and_then(|l| l.proxy_url.clone())
     }
 
     pub fn control_url(&self, node: &str) -> Option<String> {
@@ -152,10 +172,11 @@ mod tests {
     #[test]
     fn a_lease_runs_from_the_heartbeat_and_a_late_node_is_taken_out_once() {
         let leases = Leases::new(Duration::from_millis(300));
-        leases.renew("a", "http://a", &status(1000), Instant::now());
+        leases.renew("a", "http://a", "http://pa", &status(1000), Instant::now());
         leases.renew(
             "b",
             "http://b",
+            "http://pb",
             &status(500),
             Instant::now() - Duration::from_millis(350),
         );
@@ -175,13 +196,13 @@ mod tests {
     #[test]
     fn what_was_placed_since_the_heartbeat_is_not_free_and_a_heartbeat_resets_it() {
         let leases = Leases::new(Duration::from_secs(10));
-        leases.renew("a", "http://a", &status(1000), Instant::now());
+        leases.renew("a", "http://a", "http://pa", &status(1000), Instant::now());
         leases.reserve("a", 300);
         leases.reserve("a", 300);
         assert_eq!(leases.candidates(None)[0].free_mb, 400);
         leases.release("a", 300);
         assert_eq!(leases.candidates(None)[0].free_mb, 700);
-        leases.renew("a", "http://a", &status(900), Instant::now());
+        leases.renew("a", "http://a", "http://pa", &status(900), Instant::now());
         assert_eq!(leases.candidates(None)[0].free_mb, 900);
         assert!(leases.candidates(Some("a")).is_empty());
     }
@@ -192,6 +213,13 @@ mod tests {
         leases.assume("a", "http://a");
         assert!(leases.is_live("a"));
         assert_eq!(leases.control_url("a").as_deref(), Some("http://a"));
+        assert_eq!(
+            leases.proxy_url("a"),
+            None,
+            "the proxy is known from a heartbeat"
+        );
+        leases.renew("a", "http://a", "http://pa", &status(1), Instant::now());
+        assert_eq!(leases.proxy_url("a").as_deref(), Some("http://pa"));
         std::thread::sleep(Duration::from_millis(220));
         assert_eq!(leases.take_expired().len(), 1);
     }

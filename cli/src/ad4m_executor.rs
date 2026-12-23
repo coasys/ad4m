@@ -45,6 +45,7 @@ extern crate tokio;
 
 mod directory_cmd;
 mod formatting;
+mod gateway_cmd;
 mod hosting_backend_cmd;
 mod identity;
 mod node_cmd;
@@ -183,6 +184,8 @@ enum Domain {
     Node(node_cmd::NodeArgs),
     /// Run the tenant directory: which node runs which tenant (hosted executors)
     Directory(directory_cmd::DirectoryArgs),
+    /// Run the gateway: the front door of hosted executors (platform token in, tenant's node out)
+    Gateway(gateway_cmd::GatewayArgs),
     /// Give this executor a new main wallet key (a revoked server links again with it). Runs
     /// only on the executor's own machine: it reaches the executor on a loopback address with
     /// the admin credential from AD4M_ADMIN_CREDENTIAL_FILE (or --admin-credential,
@@ -380,6 +383,14 @@ async fn main() -> Result<()> {
 
     if let Domain::Node(node_args) = args.domain {
         if let Err(e) = node_cmd::run(node_args).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Domain::Gateway(gateway_args) = args.domain {
+        if let Err(e) = gateway_cmd::run(gateway_args).await {
             eprintln!("{e}");
             std::process::exit(1);
         }

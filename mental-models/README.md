@@ -90,6 +90,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Tenants](agents/executor/tenants.md)
       - [Node agent](agents/executor/node-agent.md)
       - [Tenant directory](agents/executor/directory.md)
+      - [Gateway](agents/executor/gateway.md)
       - [Executor services](agents/executor/services/README.md)
         - [AI service](agents/executor/services/ai.md)
         - [SFU](agents/executor/services/sfu.md)

@@ -55,6 +55,10 @@ qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 mockito = "1"
+# Real client sockets and throwaway signing keys for the gateway tests.
+tokio-tungstenite = "0.29"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+base64 = "0.21"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }

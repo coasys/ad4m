@@ -11,6 +11,7 @@ pub mod entanglement_service;
 pub mod exit;
 #[cfg(unix)]
 pub mod fd_limit;
+pub mod gateway;
 mod globals;
 pub mod helpers;
 pub mod holochain_service;

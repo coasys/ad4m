@@ -110,11 +110,15 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Fold** (`fold`, `fold_read_set`, `ReadSet`, `DerivedState`): The pure function that computes the state of a flow instance. It walks the flow from its first state over the signed proposals, votes, role grants and role revocations. The `fold` of `ad4m-hash-chain` computes chain state and is a different thing. Example: "Every executor runs the fold and gets the same state." [Flow consensus](perspectives/social-dna/flows/consensus.md)
 
+**Gateway** (`ad4m-executor gateway`, `rust-executor/src/gateway/`): The process in front of hosted executors. It checks a client's platform access token once, asks the tenant directory which node runs the token's tenant, and relays the client's HTTP and WebSocket through that node's proxy, keeping the socket open when the tenant moves. Example: "The gateway replayed the client's live query on the new node." [Gateway](agents/executor/gateway.md)
+
 **Grant** (`LiveGrant` in `agent/grants.rs`, table `grants`): The executor's record behind an issued token: the agent it acts as, its capabilities or the operator role, the app that holds it and, from a key login, the bound device key. A token works only while its grant is active and not expired. Example: "The operator revokes the grant, and the token stops working." [App grants](agents/access/app-grants.md)
 
 **Hard-wired class** (`hardwired_class.rs`, `hardwired_sdna/`): A subject class that the executor registers itself from bundled JSON, such as `FlowInstance`, `InterpretationRun` or `AutoProcessor`. Example: "`InterpretationRun` is a hard-wired class." [Social DNA](perspectives/social-dna/README.md)
 
 **Harness** (`ai_service/harness/`, `run_with_tools`): The tool-calling LLM loop that runs agent sessions and AI sessions. Interpretation can use it in place of one prompt. Example: "The harness lets the LLM call MCP tools in a loop." [Interpretation](perspectives/social-dna/interpretation/README.md)
+
+**Hold** (`HoldReason` in `gateway/router.rs`): What the gateway does with a call that finds no node ready (the tenant wakes, moves or failed over): it waits, asking the directory again, until the answer or a deadline, then ends the call `429 overloaded`. Example: "The call was held while the tenant moved." [Gateway](agents/executor/gateway.md)
 
 **Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
 

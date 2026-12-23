@@ -162,7 +162,21 @@ impl Directory {
         DirectoryReply::Refused(text.into())
     }
 
+    /// Answers `request`; a placement that names a node also names the node's proxy.
     pub async fn handle(self: &Arc<Self>, request: DirectoryRequest) -> DirectoryReply {
+        match self.handle_request(request).await {
+            DirectoryReply::Placement(view) => DirectoryReply::Placement(self.with_proxy(view)),
+            DirectoryReply::Placed(view) => DirectoryReply::Placed(self.with_proxy(view)),
+            other => other,
+        }
+    }
+
+    fn with_proxy(&self, mut view: TenantRecordView) -> TenantRecordView {
+        view.proxy_url = view.node.as_deref().and_then(|n| self.leases.proxy_url(n));
+        view
+    }
+
+    async fn handle_request(self: &Arc<Self>, request: DirectoryRequest) -> DirectoryReply {
         match request {
             DirectoryRequest::Resolve { tenant } => self.resolve(&tenant),
             DirectoryRequest::Activate { tenant, need } => self.activate(&tenant, need).await,
@@ -175,8 +189,9 @@ impl Directory {
             DirectoryRequest::NodeHeartbeat {
                 node,
                 control_url,
+                proxy_url,
                 status,
-            } => self.heartbeat(&node, &control_url, &status),
+            } => self.heartbeat(&node, &control_url, &proxy_url, &status),
             DirectoryRequest::NodeLeaving { node } => self.leaving(&node),
         }
     }
@@ -392,7 +407,13 @@ impl Directory {
         }
     }
 
-    fn heartbeat(&self, node: &str, control_url: &str, status: &NodeStatus) -> DirectoryReply {
+    fn heartbeat(
+        &self,
+        node: &str,
+        control_url: &str,
+        proxy_url: &str,
+        status: &NodeStatus,
+    ) -> DirectoryReply {
         if !valid_tenant_name(node) {
             return Self::refused(format!("{node:?} is not a node name"));
         }
@@ -400,7 +421,8 @@ impl Directory {
         if let Err(e) = self.store.put_node(node, control_url) {
             return Self::refused(e);
         }
-        self.leases.renew(node, control_url, status, received);
+        self.leases
+            .renew(node, control_url, proxy_url, status, received);
         for t in &status.tenants {
             let moved = match t.phase.as_str() {
                 "running" => self.store.set_state_if(

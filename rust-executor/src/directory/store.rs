@@ -39,6 +39,7 @@ impl TenantRecord {
             state: self.state,
             epoch: self.epoch,
             data_version: self.data_version,
+            proxy_url: None,
         }
     }
 
