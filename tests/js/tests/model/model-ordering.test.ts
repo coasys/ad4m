@@ -284,15 +284,18 @@ describe("Ad4mModel — CRDT-ordered collections", function () {
     expect(await readTasks(column.id)).to.deep.equal([b.id, c.id, a.id]);
   });
 
-  it("moves an existing non-tail member to the end when it is added again", async () => {
+  it("leaves an existing member where it is when it is added again", async () => {
     const { a, b, c } = await seedTasks();
     const column = await OrderColumn.create(perspective, {});
     await (column as any).addTasks(a.id);
     await (column as any).addTasks(b.id);
     await (column as any).addTasks(c.id);
+    // `add*` on a member that is already in the relation writes nothing
+    // (`already_member`), so the order stays as it was. To move a member,
+    // assign the array.
     await (column as any).addTasks(a.id);
 
-    expect(await readTasks(column.id)).to.deep.equal([b.id, c.id, a.id]);
+    expect(await readTasks(column.id)).to.deep.equal([a.id, b.id, c.id]);
   });
 
   it("survives a reorder saved twice in a row", async () => {
