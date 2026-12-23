@@ -147,6 +147,41 @@ pub enum UnytFunctions {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Solve the index's proof of work for this executor's Unyt agent key. Fetches the
+    /// challenge the index asks for (needs a hosting session), or takes one with
+    /// --challenge/--challenge-file, and starts it on the executor. Needs the admin
+    /// credential and a local executor.
+    #[command(
+        long_about = "Solve the index's proof of work for this executor's Unyt agent key. Without --challenge/--challenge-file it asks the index's pow-challenge endpoint for the challenge of the stored key (a host that needs none stops there); the solve runs on the executor's own worker threads. --wait keeps polling until the run leaves `running` and prints the final status; a solved one carries `proof`, the `pow` body of request-membrane-proof."
+    )]
+    PowStart {
+        /// A challenge JSON as the index's pow-challenge endpoint answers it.
+        #[arg(long, conflicts_with = "challenge_file")]
+        challenge: Option<String>,
+        /// Read the challenge JSON from this file.
+        #[arg(long)]
+        challenge_file: Option<PathBuf>,
+        /// Poll until the run leaves `running`, then print the final status.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// The executor's proof-of-work run for the stored Unyt key (or --agent-key's):
+    /// solutions found, tries, elapsed, and the proof once solved.
+    PowStatus {
+        /// The run of this agent key instead of the executor's stored Unyt key.
+        #[arg(long)]
+        agent_key: Option<String>,
+        /// Keep polling until the run leaves `running`.
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Stop the executor's running proof of work for the stored Unyt key (or
+    /// --agent-key's). Needs the admin credential and a local executor.
+    PowCancel {
+        /// The run of this agent key instead of the executor's stored Unyt key.
+        #[arg(long)]
+        agent_key: Option<String>,
+    },
 }
 
 impl UnytFunctions {
@@ -160,6 +195,11 @@ impl UnytFunctions {
                 provision_file: None,
                 ..
             } | Self::RequestProof { .. }
+                | Self::PowStart {
+                    challenge: None,
+                    challenge_file: None,
+                    ..
+                }
         ) {
             load_session(&session_path())?;
         }
@@ -176,14 +216,18 @@ impl UnytFunctions {
         if matches!(self, Self::Commit { .. }) {
             bail!("unyt commit moves funds: it needs the local admin credential (--admin-credential <credential>)");
         }
+        if matches!(self, Self::PowStart { .. } | Self::PowCancel { .. }) {
+            bail!("unyt pow-start/pow-cancel spends or stops the executor machine's work: it needs the local admin credential (--admin-credential <credential>)");
+        }
         if !tokenless {
             bail!("Unyt wallet commands are operator-only: use --admin-credential <credential>, or explicitly --no-capability for reads on a tokenless loopback executor; app capabilities do not grant wallet access");
         }
         Ok(())
     }
 
-    /// Index-flow joins call the local-only `runtime.unytJoin` after requesting a proof, and
-    /// `commit` calls the local-only `runtime.unytCommit`.
+    /// Index-flow joins call the local-only `runtime.unytJoin` after requesting a proof,
+    /// `commit` calls the local-only `runtime.unytCommit`, and the pow commands call the
+    /// local-only `runtime.unytPowStart`/`unytPowCancel`.
     pub fn needs_local_executor(&self) -> bool {
         matches!(
             self,
@@ -192,6 +236,8 @@ impl UnytFunctions {
                 ..
             } | Self::Commit { .. }
                 | Self::Reset { .. }
+                | Self::PowStart { .. }
+                | Self::PowCancel { .. }
         )
     }
 
@@ -874,6 +920,28 @@ impl IndexClient {
         Ok(body)
     }
 
+    /// `POST /hosts/:id/pow-challenge {agent_key}`: `Some` challenge when the index
+    /// asks this key for a proof of work, `None` on `{required:false}` (the index
+    /// requires none, the key already has a provision, or an earlier proof stands).
+    /// The `required` flag itself is not part of the challenge `unytPowStart` takes.
+    pub async fn pow_challenge(&self, s: &HostSession, agent_key: &str) -> Result<Option<Value>> {
+        let res = self
+            .http
+            .post(self.url(&format!("/hosts/{}/pow-challenge", s.host_id)))
+            .bearer_auth(&s.auth_token)
+            .json(&json!({ "agent_key": agent_key }))
+            .send()
+            .await?;
+        let mut body = json_or_error(res, "pow-challenge").await?;
+        if body.get("required").and_then(Value::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("required");
+        }
+        Ok(Some(body))
+    }
+
     pub async fn delete_host(&self, s: &HostSession) -> Result<()> {
         let res = self
             .http
@@ -1180,6 +1248,39 @@ fn confirm_reset_with(
     Ok(())
 }
 
+/// The params `unytPowStatus`/`unytPowCancel` share: `agentKey` when given, else
+/// the executor resolves its stored Unyt key.
+fn pow_key_params(agent_key: Option<&str>) -> Value {
+    agent_key.map_or_else(|| json!({}), |key| json!({ "agentKey": key }))
+}
+
+/// `runtime.unytPowStatus` for `agent_key` (absent: the executor's stored Unyt key).
+async fn pow_status_call(client: &Ad4mClient, agent_key: Option<&str>) -> Result<Value> {
+    client
+        .ws()
+        .call_value("runtime.unytPowStatus", pow_key_params(agent_key))
+        .await
+}
+
+/// Poll the run until it leaves `running`, printing a progress line per poll on
+/// stderr; the last status (a solved one carries `proof`).
+async fn watch_pow(client: &Ad4mClient, agent_key: Option<&str>) -> Result<Value> {
+    loop {
+        let status = pow_status_call(client, agent_key).await?;
+        if status.get("state").and_then(Value::as_str) != Some("running") {
+            return Ok(status);
+        }
+        eprintln!(
+            "solving: {}/{} nonces, {} tries, {:.1}s",
+            status["solutionsFound"],
+            status["solutionsTotal"],
+            status["tries"],
+            status["elapsedMs"].as_f64().unwrap_or(0.0) / 1000.0
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
 pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<()> {
     let path = session_path();
     let need_client = || {
@@ -1376,6 +1477,65 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let status = need_client()?
                 .ws()
                 .call_value("runtime.unytStatus", json!({}))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        UnytFunctions::PowStart {
+            challenge,
+            challenge_file,
+            wait,
+        } => {
+            let c = need_client()?;
+            let challenge: Value = if let Some(text) = challenge {
+                serde_json::from_str(&text).context("invalid --challenge JSON")?
+            } else if let Some(file) = challenge_file {
+                serde_json::from_slice(
+                    &std::fs::read(&file)
+                        .with_context(|| format!("cannot read {}", file.display()))?,
+                )
+                .context("invalid --challenge-file JSON")?
+            } else {
+                let s = load_session(&path)?;
+                let key: String = c.ws().call("runtime.unytAgentKey", json!({})).await?;
+                match IndexClient::new(&s.index)?
+                    .pow_challenge(&s, &key)
+                    .await?
+                {
+                    Some(challenge) => challenge,
+                    None => {
+                        println!(
+                            "The index requires no proof of work for this host and key; `ad4m unyt join` runs without one."
+                        );
+                        return Ok(());
+                    }
+                }
+            };
+            let status = c
+                .ws()
+                .call_value("runtime.unytPowStart", json!({ "challenge": challenge }))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            if wait {
+                let status = watch_pow(c, status["agentKey"].as_str()).await?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            }
+        }
+        UnytFunctions::PowStatus { agent_key, watch } => {
+            let c = need_client()?;
+            let status = if watch {
+                watch_pow(c, agent_key.as_deref()).await?
+            } else {
+                pow_status_call(c, agent_key.as_deref()).await?
+            };
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        UnytFunctions::PowCancel { agent_key } => {
+            let status = need_client()?
+                .ws()
+                .call_value(
+                    "runtime.unytPowCancel",
+                    pow_key_params(agent_key.as_deref()),
+                )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
@@ -3051,5 +3211,112 @@ mod tests {
         assert_eq!(index_of_universe_info(None), None);
         universe.hosting_index.clear();
         assert_eq!(index_of_universe_info(Some(&universe)), None);
+    }
+
+    #[tokio::test]
+    async fn pow_challenge_posts_the_agent_key_and_reads_required() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        let m = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .match_body(mockito::Matcher::Json(json!({ "agent_key": "uhCAkKEY" })))
+            .with_status(200)
+            .with_body(
+                r#"{"required":true,"algorithm":"argon2id-v1","challenge":"ch","subject":"index-account:h1","agent_key":"uhCAkKEY","difficulty":6000,"solutions":8,"memory_kib":65536,"passes":1,"expires_at":"2999-01-01T00:00:00Z"}"#,
+            )
+            .create_async()
+            .await;
+        let challenge = IndexClient::new(&server.url())
+            .unwrap()
+            .pow_challenge(&s, "uhCAkKEY")
+            .await
+            .unwrap()
+            .expect("required:true answers the challenge");
+        m.assert_async().await;
+        assert_eq!(challenge["challenge"], "ch");
+        assert_eq!(challenge["memory_kib"], 65536);
+        assert!(
+            challenge.get("required").is_none(),
+            "the required flag is not part of the challenge body"
+        );
+    }
+
+    #[tokio::test]
+    async fn pow_challenge_not_required_is_no_challenge() {
+        let mut server = mockito::Server::new_async().await;
+        let s = session(&server);
+        let m = server
+            .mock("POST", "/hosts/h1/pow-challenge")
+            .with_status(200)
+            .with_body(r#"{"required":false}"#)
+            .create_async()
+            .await;
+        let challenge = IndexClient::new(&server.url())
+            .unwrap()
+            .pow_challenge(&s, "uhCAkKEY")
+            .await
+            .unwrap();
+        m.assert_async().await;
+        assert_eq!(challenge, None);
+    }
+
+    #[test]
+    fn pow_start_and_cancel_need_the_local_admin_credential() {
+        for command in [
+            UnytFunctions::PowStart {
+                challenge: None,
+                challenge_file: None,
+                wait: false,
+            },
+            UnytFunctions::PowCancel { agent_key: None },
+        ] {
+            assert!(command.check_auth(None, false).is_err());
+            assert!(command.check_auth(None, true).is_err());
+            assert!(command.check_auth(Some("admin"), false).is_ok());
+            assert!(
+                command.needs_local_executor(),
+                "{command:?} calls a local-only method"
+            );
+            assert!(!command.index_only());
+        }
+    }
+
+    #[test]
+    fn pow_status_is_an_operator_read() {
+        let status = UnytFunctions::PowStatus {
+            agent_key: None,
+            watch: false,
+        };
+        assert!(status.check_auth(None, false).is_err());
+        assert!(status.check_auth(None, true).is_ok());
+        assert!(status.check_auth(Some("admin"), false).is_ok());
+        assert!(!status.needs_local_executor());
+        assert!(!status.index_only());
+    }
+
+    #[test]
+    fn pow_start_needs_a_session_only_when_it_fetches_the_challenge() {
+        let _env = EnvGuard::new();
+        std::env::set_var(SESSION_ENV, "/nonexistent-dir/no-session.json");
+        let fetch = UnytFunctions::PowStart {
+            challenge: None,
+            challenge_file: None,
+            wait: false,
+        };
+        assert!(fetch.preflight().is_err());
+        for given in [
+            UnytFunctions::PowStart {
+                challenge: Some("{}".into()),
+                challenge_file: None,
+                wait: false,
+            },
+            UnytFunctions::PowStart {
+                challenge: None,
+                challenge_file: Some("challenge.json".into()),
+                wait: false,
+            },
+        ] {
+            given.preflight().unwrap();
+        }
     }
 }
