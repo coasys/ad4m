@@ -177,7 +177,7 @@ use crate::perspectives::flow_evaluator::{
     cardinality_satisfied, population_query_input, requires_query_input, run_query,
     RequiresQueryable, RoleGrantLinks,
 };
-use crate::perspectives::model_query::links_rows;
+use crate::perspectives::model_query::{links_rows, utils::parse_literal_value};
 use crate::perspectives::shacl_parser::{role_names_member_field, ConsensusRule, ModelQuery};
 use crate::types::LinkExpression;
 use dating::{names_a_fixed_did, GrantDating};
@@ -298,13 +298,10 @@ pub async fn resolve_role_grants<Q: RequiresQueryable + ?Sized>(
 /// the bare `did:…` or the `literal:string:`-encoded one. `None` for a
 /// target that names no DID: it cannot make anyone a member.
 fn did_named_by_target(target: &str) -> Option<String> {
-    if target.starts_with("did:") {
-        return Some(target.to_string());
-    }
+    // The legacy `literal://` spelling first: `parse_literal_value` reads
+    // only the current `literal:` form.
     let target = crate::utils::normalize_legacy_literal(target);
-    let decoded = target
-        .strip_prefix("literal:string:")
-        .and_then(|payload| urlencoding::decode(payload).ok().map(|c| c.into_owned()))?;
+    let decoded = parse_literal_value(&target).as_str()?.to_string();
     decoded.starts_with("did:").then_some(decoded)
 }
 
@@ -810,6 +807,29 @@ mod tests {
             2,
             "one population query, then one member query — the fakes never became candidates"
         );
+    }
+
+    /// `did_named_by_target` reads the two spellings a member DID reaches a
+    /// grant link's target in — bare `did:` and `literal:string:`-encoded,
+    /// the legacy `literal://` form included — and nothing else.
+    #[test]
+    fn did_named_by_target_reads_both_did_spellings_and_no_other_target() {
+        let did = "did:key:zAlice";
+        let encoded = format!("literal:string:{}", urlencoding::encode(did));
+        let legacy = format!("literal://string:{}", urlencoding::encode(did));
+        for target in [did, encoded.as_str(), legacy.as_str()] {
+            assert_eq!(did_named_by_target(target).as_deref(), Some(did), "{target}");
+        }
+        for target in [
+            "",
+            "ad4m://subject/x",
+            "literal://",
+            "literal:string:not-a-did",
+            "literal:number:1",
+            "literal:boolean:true",
+        ] {
+            assert_eq!(did_named_by_target(target), None, "{target}");
+        }
     }
 
     /// A role whose members cannot be enumerated — the shapes
