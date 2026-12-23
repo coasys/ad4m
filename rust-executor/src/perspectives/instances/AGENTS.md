@@ -93,8 +93,7 @@ adapters):
   `""` writes nothing. An array on a relation writes one link per member, and for an
   ordered relation the ordering entries its strategy needs (`PerspectiveInstance::order_appended`,
   the engine's `apply_collection_ordering`); a create with a `Relation` parent does the same
-  for the parent's relation. A `Predicate` parent writes that one link, and the same ordering
-  entry when the parent's class orders the predicate.
+  for the parent's relation.
 - Update: `null` or `""` clears a property (a required one is `missingRequired`); an array on a
   relation sets its members (adds the missing, removes the extra, keeps the ordering
   entries). An array on a single-valued property is one value (a JSON value of a

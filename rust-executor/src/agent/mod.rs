@@ -415,30 +415,6 @@ pub fn check_keys_and_create(did: String) -> did_key::Document {
     }
 }
 
-/// The instant a new signature is dated. A test pins it for this task, so every
-/// link the task signs shares one timestamp.
-fn signing_now() -> chrono::DateTime<chrono::Utc> {
-    #[cfg(test)]
-    if let Ok(ms) = SIGN_AT_MS.try_with(|ms| *ms) {
-        if let Some(at) = chrono::DateTime::from_timestamp_millis(ms) {
-            return at;
-        }
-    }
-    chrono::Utc::now()
-}
-
-// Every signature in this task is dated at this many milliseconds since the epoch.
-#[cfg(test)]
-tokio::task_local! {
-    static SIGN_AT_MS: i64;
-}
-
-/// Run `fut` with [`signing_now`] fixed at `ms`.
-#[cfg(test)]
-pub async fn with_sign_time<Fut: std::future::Future>(ms: i64, fut: Fut) -> Fut::Output {
-    SIGN_AT_MS.scope(ms, fut).await
-}
-
 pub fn create_signed_expression<T: Serialize>(
     data: T,
     context: &AgentContext,
@@ -453,7 +429,7 @@ pub fn create_signed_expression_anchored<T: Serialize>(
     context: &AgentContext,
     anchor: Option<u64>,
 ) -> Result<Expression<T>, AnyError> {
-    let now = signing_now();
+    let now = chrono::Utc::now();
     let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let payload = match anchor {
         Some(anchor) => signatures::anchored_signing_bytes(&data, &timestamp, anchor)?,
