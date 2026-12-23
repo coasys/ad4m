@@ -296,6 +296,28 @@ fn missing_stores(
         .collect()
 }
 
+/// Every open perspective store. Start-up opens each stored perspective in its own task, and an
+/// archive taken before all are open would replace the last full snapshot with a partial one,
+/// so this refuses until every stored perspective has its store.
+fn open_stores() -> Result<Vec<(String, std::sync::Arc<SparqlStore>)>, AnyError> {
+    let stores: Vec<_> = crate::perspectives::all_perspectives()
+        .into_iter()
+        .map(|p| (p.uuid.clone(), p.sparql_store.clone()))
+        .collect();
+    let stored = crate::db_backend::db_backend()
+        .get_all_perspectives()
+        .map_err(|e| anyhow!("Failed to list perspectives: {}", e))?;
+    let loading = missing_stores(&stored, &stores);
+    if !loading.is_empty() {
+        return Err(anyhow!(
+            "Skipping snapshot: {} perspective(s) still loading: {}",
+            loading.len(),
+            loading.join(", ")
+        ));
+    }
+    Ok(stores)
+}
+
 /// Backup all perspective data to the platform backend.
 ///
 /// 1. Checkpoint every open SPARQL store into a staging directory next to
@@ -312,24 +334,7 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         return Ok(());
     }
 
-    let stores: Vec<_> = crate::perspectives::all_perspectives()
-        .into_iter()
-        .map(|p| (p.uuid.clone(), p.sparql_store.clone()))
-        .collect();
-    // Start-up opens each stored perspective in its own task. An archive taken
-    // before all are open would replace the last full snapshot with a partial
-    // one, so refuse until every stored perspective has its store.
-    let stored = crate::db_backend::db_backend()
-        .get_all_perspectives()
-        .map_err(|e| anyhow!("Failed to list perspectives: {}", e))?;
-    let loading = missing_stores(&stored, &stores);
-    if !loading.is_empty() {
-        return Err(anyhow!(
-            "Skipping snapshot: {} perspective(s) still loading: {}",
-            loading.len(),
-            loading.join(", ")
-        ));
-    }
+    let stores = open_stores()?;
     // A unique name, so a shutdown backup and a periodic one cannot collide.
     let staging = persp_dir
         .parent()
@@ -424,8 +429,15 @@ pub fn spawn_periodic_backup(config: Ad4mConfig) {
         loop {
             interval.tick().await;
             let config_clone = config.clone();
-            let result =
-                tokio::task::spawn_blocking(move || backup_perspectives(&config_clone)).await;
+            let result = tokio::task::spawn_blocking(move || {
+                // A tenant unit's child leaves the upload to its node: the node knows whether
+                // it still owns the tenant, the child does not.
+                match crate::hosting::tenant_unit::live_snapshot_path() {
+                    Some(out) => live_folder_snapshot(&config_clone, &out),
+                    None => backup_perspectives(&config_clone),
+                }
+            })
+            .await;
 
             match result {
                 Ok(Ok(())) => log::debug!("Periodic snapshot completed"),
@@ -618,6 +630,141 @@ pub fn restore_folder_snapshot(data_path: &Path, snapshot: &[u8]) -> Result<Vec<
     Ok(missing_for_restore(data_path))
 }
 
+/// What a live folder snapshot holds, beside the archive: the node that uploads it reads this
+/// to fill the snapshot's reference.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveSnapshotFiles {
+    pub files: usize,
+    pub excluded: Vec<(String, String)>,
+}
+
+/// The file beside a live snapshot `archive` that holds its [`LiveSnapshotFiles`].
+pub fn live_files_path(archive: &Path) -> PathBuf {
+    let mut name = archive.as_os_str().to_owned();
+    name.push(".files.json");
+    PathBuf::from(name)
+}
+
+/// Every file under `dir` as a path relative to `root` with `/` separators, whatever it is.
+fn list_all_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), AnyError> {
+    for entry in std::fs::read_dir(dir).map_err(|e| anyhow!("Failed to read {:?}: {}", dir, e))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            list_all_files(root, &path, out)?;
+        } else {
+            out.push(
+                path.strip_prefix(root)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Archives the folder of a *running* executor as the same tar.gz a cold folder snapshot is, and
+/// writes it to `out` (a temporary file, then a rename: a reader sees a whole archive or the old
+/// one). The stores a running executor changes are not copied from the folder: each perspective
+/// store is checkpointed (RocksDB hard-links its files, so the cost is the new data) and the
+/// SQLite database is copied with `VACUUM INTO`, a transaction of its own. The other files are
+/// small and change rarely (key files, language settings); they are read as they are. Writes
+/// the executor makes while this runs may or may not be in the snapshot, each store and the
+/// database on their own: the snapshot is as consistent as a restart after a crash is.
+pub fn write_live_folder_snapshot(
+    data_path: &Path,
+    stores: &[(String, std::sync::Arc<SparqlStore>)],
+    out: &Path,
+) -> Result<LiveSnapshotFiles, AnyError> {
+    let staging = data_path.join(format!(".snapshot-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<LiveSnapshotFiles, AnyError> {
+        checkpoint_stores(stores, &staging)?;
+        let db = data_path.join("ad4m_db.sqlite");
+        let copy = staging.join("ad4m_db.sqlite");
+        let conn = rusqlite::Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.execute("VACUUM INTO ?1", [copy.to_string_lossy().as_ref()])?;
+        drop(conn);
+
+        let live = folder_snapshot_files(data_path)?;
+        // Every file of the staging folder goes in, the write-ahead logs of the checkpoints
+        // too: a checkpoint of a store that is being written holds writes that only its log has.
+        let mut staged = Vec::new();
+        list_all_files(&staging, &staging, &mut staged)?;
+        let changing = |rel: &str| {
+            rel.starts_with("perspectives/")
+                || rel == "ad4m_db.sqlite"
+                || rel == "ad4m_db.sqlite-wal"
+                || rel == "ad4m_db.sqlite-shm"
+        };
+        let mut tmp_name = out.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp = PathBuf::from(tmp_name);
+        let file = std::fs::File::create(&tmp)
+            .map_err(|e| anyhow!("Failed to create {:?}: {}", tmp, e))?;
+        let encoder = GzEncoder::new(std::io::BufWriter::new(file), Compression::fast());
+        let mut archive = Builder::new(encoder);
+        archive.follow_symlinks(false);
+        let mut files = 0usize;
+        for rel in live.included.iter().filter(|rel| !changing(rel)) {
+            archive
+                .append_path_with_name(data_path.join(rel), rel)
+                .map_err(|e| anyhow!("Failed to archive {}: {}", rel, e))?;
+            files += 1;
+        }
+        for rel in &staged {
+            archive
+                .append_path_with_name(staging.join(rel), rel)
+                .map_err(|e| anyhow!("Failed to archive {}: {}", rel, e))?;
+            files += 1;
+        }
+        archive
+            .into_inner()
+            .and_then(|encoder| encoder.finish())
+            .and_then(|mut writer| std::io::Write::flush(&mut writer))
+            .map_err(|e| anyhow!("Failed to finish {:?}: {}", tmp, e))?;
+        let listed = LiveSnapshotFiles {
+            files,
+            excluded: live
+                .excluded
+                .iter()
+                .map(|e| (e.path.clone(), e.reason.to_string()))
+                .collect(),
+        };
+        std::fs::write(live_files_path(out), serde_json::to_vec(&listed)?)?;
+        std::fs::rename(&tmp, out)
+            .map_err(|e| anyhow!("Failed to move {:?} to {:?}: {}", tmp, out, e))?;
+        Ok(listed)
+    })();
+    if let Err(e) = std::fs::remove_dir_all(&staging) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("Failed to remove snapshot staging {:?}: {}", staging, e);
+        }
+    }
+    result
+}
+
+/// [`write_live_folder_snapshot`] of this executor's folder and stores.
+fn live_folder_snapshot(config: &Ad4mConfig, out: &Path) -> Result<(), AnyError> {
+    let data_path = PathBuf::from(
+        config
+            .app_data_path
+            .as_ref()
+            .ok_or_else(|| anyhow!("app_data_path not configured"))?,
+    );
+    let stores = open_stores()?;
+    let started = std::time::Instant::now();
+    let listed = write_live_folder_snapshot(&data_path, &stores, out)?;
+    log::info!(
+        "Live folder snapshot: {} files in {:?}",
+        listed.files,
+        started.elapsed()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +859,78 @@ mod tests {
                 "{uuid}"
             );
         }
+    }
+
+    /// A live folder snapshot of a folder whose stores are being written holds every link the
+    /// stores had, the database copy, the files beside them, and every file of each checkpoint
+    /// (the write-ahead logs too).
+    #[test]
+    fn a_live_folder_snapshot_restores_with_its_links_and_its_database() {
+        use crate::agent::signatures::TestSigner;
+        use crate::types::{Link, LinkExpression, LinkStatus};
+        use std::sync::Arc;
+
+        let signer = TestSigner::generate();
+        let link = |i: usize| {
+            let signed = signer.sign(
+                Link {
+                    source: format!("ad4m://s/{i}"),
+                    predicate: Some("ad4m://p".to_string()),
+                    target: format!("ad4m://t/{i}"),
+                }
+                .normalize(),
+            );
+            LinkExpression {
+                author: signed.author,
+                timestamp: signed.timestamp,
+                data: signed.data,
+                proof: signed.proof,
+                status: Some(LinkStatus::Shared),
+            }
+        };
+
+        let live = TempDir::new().unwrap();
+        let conn = rusqlite::Connection::open(live.path().join("ad4m_db.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (7);")
+            .unwrap();
+        fs::write(live.path().join("last-seen-version"), b"0.1").unwrap();
+        fs::write(live.path().join("executor.lock"), b"").unwrap();
+        let dir = live.path().join("perspectives").join("uuid-a");
+        let store = Arc::new(SparqlStore::new(Some(dir.to_str().unwrap())).unwrap());
+        for i in 0..4 {
+            store.add_link(&link(i)).unwrap();
+        }
+        let stores = vec![("uuid-a".to_string(), store)];
+
+        let out = live.path().join("live.tar.gz");
+        let listed = write_live_folder_snapshot(live.path(), &stores, &out).unwrap();
+        assert!(listed.files >= 3, "{listed:?}");
+        assert!(live_files_path(&out).is_file());
+        assert!(
+            !live.path().read_dir().unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".snapshot-")),
+            "the staging folder is gone"
+        );
+
+        let restored = TempDir::new().unwrap();
+        restore_snapshot(restored.path(), &fs::read(&out).unwrap()).unwrap();
+        assert!(restored.path().join("last-seen-version").is_file());
+        assert!(!restored.path().join("executor.lock").exists());
+        let copy = rusqlite::Connection::open(restored.path().join("ad4m_db.sqlite")).unwrap();
+        let n: i64 = copy.query_row("SELECT n FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 7);
+        let dir = restored.path().join("perspectives").join("uuid-a");
+        let store = SparqlStore::new(Some(dir.to_str().unwrap())).unwrap();
+        assert_eq!(
+            store
+                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     /// A stored perspective whose store is not open yet blocks the backup.

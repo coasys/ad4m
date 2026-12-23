@@ -211,6 +211,9 @@ fn closes_for_a_move(frame: &Option<tungstenite::protocol::CloseFrame>) -> bool 
     })
 }
 
+/// How long one try of an upstream connection may take before the route is asked for again.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One try of a connection on `route`: the same path, query and headers the client sent, minus
 /// the platform token.
 async fn connect_once(
@@ -233,7 +236,14 @@ async fn connect_once(
     if let Ok(ip) = peer.ip().to_string().parse() {
         request.headers_mut().insert("x-forwarded-for", ip);
     }
-    match tokio_tungstenite::connect_async(request).await {
+    // A node that accepts the connection and never answers (stopped, or cut off) must not hold
+    // the call to its deadline on a route the directory has replaced: the retry asks again.
+    let Ok(connected) =
+        tokio::time::timeout(DIAL_TIMEOUT, tokio_tungstenite::connect_async(request)).await
+    else {
+        return Outcome::Retry(HoldReason::FailedOver);
+    };
+    match connected {
         Ok((ws, _)) => Outcome::Done(Ok((ws, route.clone()))),
         Err(tungstenite::Error::Http(response))
             if matches!(response.status().as_u16(), 421 | 410) =>

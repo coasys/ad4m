@@ -36,6 +36,10 @@ pub struct DirectoryArgs {
     /// Requests in flight past this are answered `overloaded`.
     #[arg(long, default_value_t = 256)]
     pub max_in_flight: usize,
+    /// Milliseconds a move may take; a longer one is abandoned and the tenant runs on its old
+    /// node again.
+    #[arg(long, default_value_t = 120_000)]
+    pub move_deadline_ms: u64,
     /// Write the bound address here as JSON once the directory listens.
     #[arg(long)]
     pub ports_file: Option<PathBuf>,
@@ -70,6 +74,7 @@ pub async fn run(args: DirectoryArgs) -> Result<()> {
         max_in_flight: args.max_in_flight,
         tick: Duration::from_millis(100),
         ensure_deadline_ms: 60_000,
+        move_deadline: Duration::from_millis(args.move_deadline_ms),
         // One JSON line per failover, for the tests that measure it.
         on_failover: Arc::new(|event| {
             if let Ok(line) = serde_json::to_string(event) {

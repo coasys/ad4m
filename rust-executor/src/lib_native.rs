@@ -1143,11 +1143,18 @@ pub(crate) async fn load_agent_and_end_revoked_key_grants(
     }
 }
 
+/// How long the graceful stop waits for the writes being served; the signals' deadline is
+/// [`SHUTDOWN_DEADLINE`].
+const WRITES_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What the executor's graceful shutdown (`SHUTDOWN_TX`, which a signal fires) cleans up before
 /// the process exits. The Holochain conductor and the local AI runtimes stop at once,
 /// not one after the other, so both fit in the deadline a signal leaves the shutdown. `pid_file`
 /// is the one `run` was given: a stop may come before the global config is set.
 pub(crate) async fn clean_up_before_exit(pid_file: Option<&str>) {
+    // The API takes no more writes once the stop began: the ones it took finish first, so
+    // every write that was answered is in what the flush below and the process leave.
+    exit::wait_for_writes(WRITES_DRAIN).await;
     let holochain = async {
         if let Some(holochain_service) = holochain_service::maybe_get_holochain_service().await {
             info!("Shutting down Holochain conductor...");

@@ -304,6 +304,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Tenant directory** (`ad4m-executor directory`, `rust-executor/src/directory/`, `DirectoryRequest`): The process that says which node agent runs which hosted tenant. It holds a lease for each node and an epoch for each tenant. Example: "The gateway asks the tenant directory where `acme` runs." [Tenant directory](agents/executor/directory.md)
 
+**Tenant move** (`directory/mover.rs`, `MoveTenant`): The directory's transition that takes a hosted tenant from one node agent to another: mark, drain, snapshot, restore, cut over, clean up. Example: "The move finished when the target answered a call, and only then did the source delete its copy." [Tenant move](agents/executor/tenant-move.md)
+
 **Tombstone** (`ad4m://retracted`, `retraction_for`, `retraction_effects`): A signed link `<source> ad4m://retracted literal:string:<signature>` with which the author of a `Shared` link under a monotonic predicate ends that link. Each executor removes the named link from its store and stores no later copy of it. "Removal" is the local act of deleting a link; a tombstone is the signed link that other executors apply. Example: "The author's tombstone ends the accepted link on every executor." [Flows](perspectives/social-dna/flows/README.md)
 
 **Tool bundle** (`tool_bundles/`, `BundleSandbox`, `tool_bundles::builtin`): The JavaScript of an app's agent tools, which the executor runs in a sandbox isolate with no access to the executor. The executor compiles in one tool bundle, WE's, behind `template_read` and `template_update`. Example: "The tool bundle runs `template_read` in a sandbox isolate." [MCP server](agents/interfaces/mcp-server.md)

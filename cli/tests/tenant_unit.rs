@@ -87,6 +87,7 @@ fn config(backend: &Backend, tenant: &str, data_path: &Path) -> TenantUnitConfig
         run_holochain: false,
         hosting_backend_url: backend.url_for(tenant),
         snapshot_interval_secs: 0,
+        live_snapshot: None,
         executor_bin: PathBuf::from(EXECUTOR),
         internal_api_token: BACKEND_TOKEN.to_string(),
         admin_credential: ADMIN.to_string(),

@@ -22,6 +22,7 @@
 
 pub mod client;
 pub mod lease;
+pub mod mover;
 pub mod node_client;
 pub mod placer;
 pub mod server;
@@ -88,6 +89,25 @@ pub struct TenantRecordView {
     pub proxy_url: Option<String>,
 }
 
+/// What a finished move reports: the tenant's new placement and where the time went, in
+/// milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveReport {
+    pub placement: TenantRecordView,
+    pub from: String,
+    /// The source stopped the executor and stored the snapshot.
+    pub drain_ms: u64,
+    /// The target downloaded the snapshot and started the executor.
+    pub restore_ms: u64,
+    /// The target answered a call through its proxy.
+    pub probe_ms: u64,
+    /// From the begin of the move to the release of the source's copy.
+    pub total_ms: u64,
+    /// The size of the snapshot.
+    pub snapshot_bytes: u64,
+}
+
 /// What a tenant needs of the node that runs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +136,12 @@ pub enum DirectoryRequest {
         epoch: u64,
         data_version: u64,
     },
+    /// The directory moves the tenant to `to` (any node with room when `None`) itself: it
+    /// begins the move, has the node the tenant is on drain it, has the target restore it,
+    /// finishes the move once the target answered a call, and has the old node release its
+    /// copy. Answers [`DirectoryReply::Moved`], or `Refused` with the tenant back where it
+    /// was ([`mover`]).
+    MoveTenant { tenant: String, to: Option<String> },
     /// A node renews its lease. `control_url` is where the directory reaches its control socket;
     /// `proxy_url` is where gateways reach its proxy.
     NodeHeartbeat {
@@ -133,6 +159,8 @@ pub enum DirectoryRequest {
 pub enum DirectoryReply {
     Placement(TenantRecordView),
     Placed(TenantRecordView),
+    /// A move finished.
+    Moved(MoveReport),
     Ok,
     /// The answer to a heartbeat: the lease holds for `lease_ms` from the heartbeat, and
     /// `owned` are the tenants the directory places on the node.
@@ -180,6 +208,43 @@ mod tests {
         );
         let refused = serde_json::to_string(&DirectoryReply::Refused("no room".into())).unwrap();
         assert_eq!(refused, r#"{"type":"refused","value":"no room"}"#);
+    }
+
+    #[test]
+    fn a_move_is_one_request_and_one_report() {
+        let request = DirectoryRequest::MoveTenant {
+            tenant: "acme".into(),
+            to: Some("b".into()),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"type":"moveTenant","tenant":"acme","to":"b"}"#);
+        assert_eq!(
+            serde_json::from_str::<DirectoryRequest>(&json).unwrap(),
+            request
+        );
+        let reply = DirectoryReply::Moved(MoveReport {
+            placement: TenantRecordView {
+                tenant: "acme".into(),
+                node: Some("b".into()),
+                state: TenantPlacement::Running,
+                epoch: 4,
+                data_version: 1,
+                proxy_url: None,
+            },
+            from: "a".into(),
+            drain_ms: 30,
+            restore_ms: 70,
+            probe_ms: 3,
+            total_ms: 110,
+            snapshot_bytes: 1000,
+        });
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(json.starts_with(r#"{"type":"moved","value":{"placement":{"tenant":"acme""#));
+        assert!(json.contains(r#""drainMs":30"#) && json.contains(r#""snapshotBytes":1000"#));
+        assert_eq!(
+            serde_json::from_str::<DirectoryReply>(&json).unwrap(),
+            reply
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use deno_core::error::AnyError;
@@ -90,11 +91,44 @@ pub fn request_shutdown(reason: ExitReason) {
         .take();
     match sender {
         Some(sender) => {
+            STOPPING.store(true, Ordering::SeqCst);
             let _ = sender.send(reason);
         }
         // Set up, and its sender taken: a stop runs already.
-        None if STOP_SET_UP.load(std::sync::atomic::Ordering::SeqCst) => {}
+        None if STOP_SET_UP.load(Ordering::SeqCst) => {}
         None => std::process::exit(reason.code()),
+    }
+}
+
+/// Whether the graceful stop has begun: a call that changes state is refused from then on.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// The calls that change state which are being served.
+static WRITES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// A call that changes state, being served. Dropping it ends the call.
+pub(crate) struct WriteInFlight;
+
+impl Drop for WriteInFlight {
+    fn drop(&mut self) {
+        WRITES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Admits a call that changes state, or `None` once the graceful stop has begun. The call is
+/// counted before the stop is looked at, so [`wait_for_writes`] never misses an admitted one.
+pub(crate) fn begin_write() -> Option<WriteInFlight> {
+    WRITES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    let guard = WriteInFlight;
+    (!STOPPING.load(Ordering::SeqCst)).then_some(guard)
+}
+
+/// Waits until no call that changes state is being served, or `limit` is over. The graceful
+/// stop runs it before it flushes, so an acknowledged write is in the folder the process leaves.
+pub(crate) async fn wait_for_writes(limit: std::time::Duration) {
+    let end = std::time::Instant::now() + limit;
+    while WRITES_IN_FLIGHT.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < end {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -261,6 +295,19 @@ pub fn forbid_core_dumps() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_stop_waits_for_a_write_that_was_admitted() {
+        let write = begin_write().expect("nothing stops this process");
+        let waiter = tokio::spawn(wait_for_writes(std::time::Duration::from_secs(30)));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "the stop did not wait for the write");
+        drop(write);
+        tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("the stop goes on once the write ended")
+            .unwrap();
+    }
 
     #[test]
     fn the_exit_codes_are_the_supervisors_contract() {

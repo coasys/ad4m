@@ -29,6 +29,11 @@ use tokio::process::{Child, Command};
 /// The env var that turns on the unit's behaviour inside the executor child.
 pub const TENANT_UNIT_ENV: &str = "AD4M_TENANT_UNIT";
 
+/// The env var that names the file a tenant unit's child writes its live folder snapshot to,
+/// every `SNAPSHOT_INTERVAL_SECS` ([`crate::perspective_snapshot::write_live_folder_snapshot`]).
+/// The node uploads the file: the child does not know whether it still owns the tenant.
+pub const LIVE_SNAPSHOT_ENV: &str = "AD4M_TENANT_LIVE_SNAPSHOT";
+
 /// The executor child's output, in its data folder (a log, so a snapshot leaves it out).
 const CHILD_LOG: &str = "tenant-unit-child.log";
 
@@ -61,6 +66,10 @@ pub struct TenantUnitConfig {
     /// node agent's limits: both programs exec the child, so [`TenantHandle::pid`] stays the
     /// executor's.) `init` runs unwrapped.
     pub launcher: Vec<String>,
+    /// Where the child writes its live folder snapshot, every `snapshot_interval_secs`. `None`:
+    /// the child backs up `perspectives/` to the backend itself, as an executor does in shared
+    /// mode.
+    pub live_snapshot: Option<PathBuf>,
 }
 
 /// Where the time of a [`start`] went, in milliseconds.
@@ -208,6 +217,11 @@ fn command_with(cfg: &TenantUnitConfig, args: &[String], launcher: &[String]) ->
             cfg.snapshot_interval_secs.to_string(),
         )
         .env(TENANT_UNIT_ENV, "1")
+        .envs(
+            cfg.live_snapshot
+                .iter()
+                .map(|path| (LIVE_SNAPSHOT_ENV, path)),
+        )
         .env("AD4M_EXIT_WITH_PARENT", "true")
         .env("RUST_LOG", "info")
         .kill_on_drop(true);
@@ -414,6 +428,53 @@ pub async fn snapshot_stopped_folder(
         .map_err(|e| TenantUnitError::Other(e.to_string()))?
         .map_err(|e| TenantUnitError::Other(e.to_string()))?;
     let reference = reference_of(&cfg.tenant, &bytes, &files);
+    let base = crate::perspective_snapshot::base_of_backend_url(&cfg.hosting_backend_url);
+    let token = cfg.internal_api_token.clone();
+    let tenant = cfg.tenant.clone();
+    tokio::task::spawn_blocking(move || {
+        upload_snapshot(&base, &token, SnapshotKind::Folder, &tenant, bytes)
+    })
+    .await
+    .map_err(|e| TenantUnitError::Other(e.to_string()))?
+    .map_err(|e| TenantUnitError::Other(e.to_string()))?;
+    Ok(reference)
+}
+
+/// Where the executor of this process writes its live snapshot: set for a tenant unit's child
+/// that was given a path.
+pub(crate) fn live_snapshot_path() -> Option<PathBuf> {
+    if std::env::var(TENANT_UNIT_ENV).as_deref() != Ok("1") {
+        return None;
+    }
+    std::env::var_os(LIVE_SNAPSHOT_ENV).map(PathBuf::from)
+}
+
+/// Uploads the live snapshot `archive` the tenant's executor wrote, as the tenant's folder
+/// snapshot, and returns its reference. The caller owns the decision that this node may
+/// overwrite the backend's snapshot.
+pub async fn upload_live_snapshot(
+    cfg: &TenantUnitConfig,
+    archive: &Path,
+) -> Result<SnapshotRef, TenantUnitError> {
+    let path = archive.to_path_buf();
+    let (bytes, listed) = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path)?;
+        let listed: crate::perspective_snapshot::LiveSnapshotFiles =
+            std::fs::read(crate::perspective_snapshot::live_files_path(&path))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+        Ok::<_, std::io::Error>((bytes, listed))
+    })
+    .await
+    .map_err(|e| TenantUnitError::Other(e.to_string()))??;
+    let reference = SnapshotRef {
+        tenant: cfg.tenant.clone(),
+        bytes: bytes.len() as u64,
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        files: listed.files,
+        excluded: listed.excluded,
+    };
     let base = crate::perspective_snapshot::base_of_backend_url(&cfg.hosting_backend_url);
     let token = cfg.internal_api_token.clone();
     let tenant = cfg.tenant.clone();
