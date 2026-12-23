@@ -172,6 +172,8 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<UsersRevokeAllSessionsParams, bool>("user.revokeAllSessions", revoke_all_sessions)
         .guard(Guard::Cap(AGENT_UPDATE_CAPABILITY.clone()));
     // Every user's record: the default user capabilities leave this capability out.
+    // `freeAccess` is the stored flag only. The operator's own identity is free without it.
+    // See `hosting.info`.
     map.method::<NoParams, Vec<UserStatistics>>("user.list", list_users)
         .read()
         .guard(Guard::Executor(

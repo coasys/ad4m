@@ -5,4 +5,8 @@ export type UserStatistics = {
 /**
  * `None` for an account that has no email.
  */
-email: string | null, did: string, lastSeen: DateTime | null, perspectiveCount: number, remainingCredits: string, freeAccess: boolean, hotWalletAddress: string | null, };
+email: string | null, did: string, lastSeen: DateTime | null, perspectiveCount: number, remainingCredits: string, 
+/**
+ * The stored flag only. The operator's own identity is free without it. See `hosting.info`.
+ */
+freeAccess: boolean, hotWalletAddress: string | null, };
