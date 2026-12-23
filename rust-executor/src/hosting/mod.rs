@@ -18,6 +18,7 @@ pub mod export;
 pub mod live;
 pub mod meter;
 pub mod policy;
+pub mod tenant_unit;
 pub mod tenants;
 pub mod transfer;
 mod types;
