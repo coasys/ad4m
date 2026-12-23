@@ -1,12 +1,13 @@
 use super::dedup::semantic_embedding_model;
 use super::existing_budget::{existing_for_prompt, Compact};
 use super::{
-    apply_with_overlay, build_interpretation_input_showing, build_speaker_name_map, class_label,
+    adopt_interpretation, apply_with_overlay, auto_created_bases,
+    build_interpretation_input_showing, build_speaker_name_map, class_label,
     ensure_interpretation_task_for_model, existing_instance_context, existing_relation_links,
     identity_property, mint_scope_parents, normalize_identity, parse_interpretation_output,
-    plan_interpretation_ops_resolved, resolve_already_present_with_strategy, DedupStrategy,
-    ExistingInstances, ExistingLinks, InterpretationOp, InterpretationOutput,
-    InterpretationRunCursor, TranscriptTurn,
+    plan_interpretation_ops_resolved, resolve_already_present_with_strategy, retain_offered_ops,
+    AdoptionPlan, DedupStrategy, ExistingInstances, ExistingLinks, InterpretationOp,
+    InterpretationOutput, InterpretationRunCursor, TranscriptTurn,
 };
 use crate::agent::AgentContext;
 use crate::ai_service::harness::flow_propose::{FlowProposalBuffer, FlowTransitionProposeProvider};
@@ -21,7 +22,7 @@ use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use crate::types::LinkStatus;
 use anyhow::Context;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Max attempts for [`retry_interpretation_parse`]. Mirrors Flux's `LLMutils`
@@ -774,6 +775,13 @@ pub(super) async fn run_interpretation_once(
     mint_scope_parents(mint_scopes)?;
     // The task row `prompt` reads (see `ensure_interpretation_task_for_model`).
     let task = ensure_interpretation_task_for_model(model_override)?;
+    // The adoption rules: a `never` kind is not offered, an `auto` kind is adopted.
+    let adoption = AdoptionPlan::resolve(perspective, shapes).await;
+    if adoption.shapes.is_empty() && !shapes.is_empty() {
+        return finish_without_offered_kinds(perspective, &task, context, cursor, mint_scopes)
+            .await;
+    }
+    let shapes = adoption.shapes.as_slice();
     let interpretation_started = std::time::Instant::now();
     let class_names: Vec<String> = shapes
         .iter()
@@ -1066,6 +1074,7 @@ pub(super) async fn run_interpretation_once(
             perspective,
             shapes,
             ops,
+            &adoption.auto_classes,
             &task,
             run_id,
             ran_at,
@@ -1114,6 +1123,37 @@ pub(super) async fn run_interpretation_once(
             Err(e)
         }
     }
+}
+
+/// The end of a pass whose every kind is `never`: nothing is offered, so the
+/// model is not asked. The pass still consumes its turns when an
+/// auto-processor cursor names them.
+async fn finish_without_offered_kinds(
+    perspective: &mut PerspectiveInstance,
+    task: &crate::types::AITask,
+    context: &AgentContext,
+    cursor: Option<&InterpretationRunCursor>,
+    mint_scopes: &[Scope],
+) -> anyhow::Result<InterpretationOutcome> {
+    log::info!("interpretation: every class is `never`, the model is not asked");
+    let bases = apply_with_overlay(
+        perspective,
+        &[],
+        Vec::new(),
+        task,
+        uuid::Uuid::new_v4().to_string(),
+        chrono::Utc::now().timestamp_millis().to_string(),
+        context,
+        cursor,
+        None,
+        mint_scopes,
+    )
+    .await?;
+    Ok(InterpretationOutcome {
+        bases,
+        debug: None,
+        flow_proposals: Vec::new(),
+    })
 }
 
 /// The subjects whose live flows go into an interpretation prompt: the ids of
@@ -1171,6 +1211,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
     ops: Vec<InterpretationOp>,
+    auto_classes: &HashSet<String>,
     task: &crate::types::AITask,
     run_id: String,
     ran_at: String,
@@ -1186,6 +1227,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     // scoped to *created* instances (design §10 v1), and the returned
     // `bases` mix created and updated indistinguishably.
     let created = crate::perspectives::flow_spawn::created_bases_of(&ops);
+    let adopted = auto_created_bases(&ops, auto_classes);
     let bases = apply_with_overlay(
         perspective,
         shapes,
@@ -1199,6 +1241,11 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
         mint_scopes,
     )
     .await?;
+
+    // An `auto` kind's new records are kept at once, before the flow passes read them.
+    for base in &adopted {
+        adopt_interpretation(perspective, base, context).await?;
+    }
 
     let spawned = crate::perspectives::flow_spawn::run_flow_spawn_pass(
         perspective,
@@ -1358,6 +1405,13 @@ pub async fn run_interpretation_with_harness_and_model(
     // configured — the harness pass is just a different loop, not a
     // different LLM identity.
     let task = ensure_interpretation_task_for_model(model_override)?;
+    // Same adoption rules as the single-shot path.
+    let adoption = AdoptionPlan::resolve(perspective, shapes).await;
+    if adoption.shapes.is_empty() && !shapes.is_empty() {
+        return finish_without_offered_kinds(perspective, &task, context, cursor, mint_scopes)
+            .await;
+    }
+    let shapes = adoption.shapes.as_slice();
 
     // Same existing-instance snapshot as the single-shot path: goes into the
     // prompt so the LLM has context (and can name existing `id`s in
@@ -1540,7 +1594,8 @@ pub async fn run_interpretation_with_harness_and_model(
     // Drain the buffered ops. When `dedup_on_drain` is active (auto-processor
     // path), collapse duplicate Creates and filter stale AddLinks before
     // handing off to the overlay gate.
-    let ops = buffer.drain();
+    // The tools offer only the kinds in `shapes`; an op of any other kind is dropped.
+    let ops = retain_offered_ops(buffer.drain(), shapes);
     let ops = if dedup_on_drain {
         dedup_ops_against_existing(ops, &existing_ctx, shapes, &existing_links)
     } else {
@@ -1570,6 +1625,7 @@ pub async fn run_interpretation_with_harness_and_model(
         perspective,
         shapes,
         ops,
+        &adoption.auto_classes,
         &task,
         run_id,
         ran_at,
@@ -2732,6 +2788,7 @@ mod tests {
             p,
             shapes,
             ops,
+            &HashSet::new(),
             &tail_task(),
             uuid::Uuid::new_v4().to_string(),
             "1700000000000".to_string(),

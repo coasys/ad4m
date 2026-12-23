@@ -14,11 +14,11 @@
 
 `perspective.runInterpretation(uuid, transcript, basePrefix, classes?, existingScope?, mintScopes?)`:
 
-1. Read existing instances per class (`existing_instance_context`), keyed by each class's identity property.
+1. Read each class's adoption rule ([overlay](overlay.md)) and set aside the `never` classes: they are not offered and an item of one is dropped. A pass whose classes are all `never` does not call the LLM. Read existing instances per class (`existing_instance_context`), keyed by each class's identity property.
 2. Build one prompt from those, each class's `interpretationHint`, fields and relations, any active flow context, and the transcript (`build_interpretation_input`).
 3. Call the LLM through the AI service's interpretation task (`ensure_interpretation_task_for_model`; see [AI service](../../../agents/executor/services/ai.md)). Make up to 5 attempts when the JSON does not parse (`retry_interpretation_parse`). A parsed answer with nothing in it, on a pass that had transcript items, is asked once more. If thinking is already off, that ask adds one line that the transcript contains items to classify. An answer that named instances and then lost them as already present or as no-op updates is not asked again.
 4. Drop proposals already present, then plan the writes: an `id` means update, no `id` means create; relation values resolve to existing ids or `new:<Class>:<n>` refs (`plan_interpretation_ops_with_context`).
-5. Drop no-op updates; apply all writes in one batch with overlays (`apply_with_overlay`). Each `Raw` entry of `mintScopes` adds a `parent --predicate--> base` link for every base the pass creates, in that same batch.
+5. Drop no-op updates; apply all writes in one batch with overlays (`apply_with_overlay`), then adopt the new instances of the `auto` classes (`adopt_interpretation`). Each `Raw` entry of `mintScopes` adds a `parent --predicate--> base` link for every base the pass creates, in that same batch.
 6. Run flow spawn and the flow evaluator ([Flow spawn and transition guards](../flows/spawn-and-guards.md)).
 
 The RPC answers after all six steps: its handler awaits `run_interpretation_observed`, which runs `apply_ops_and_run_flow_passes`, and returns only the written base URIs.
@@ -29,7 +29,7 @@ The RPC answers after all six steps: its handler awaits `run_interpretation_obse
 
 <details><summary>Where in the code</summary>
 
-- [perspectives/interpretation/](../../../../rust-executor/src/perspectives/interpretation): [mod.rs](../../../../rust-executor/src/perspectives/interpretation/mod.rs) (data flow), [run.rs](../../../../rust-executor/src/perspectives/interpretation/run.rs) (`run_interpretation`, `apply_ops_and_run_flow_passes`), [prompt.rs](../../../../rust-executor/src/perspectives/interpretation/prompt.rs), [parse.rs](../../../../rust-executor/src/perspectives/interpretation/parse.rs), [dedup.rs](../../../../rust-executor/src/perspectives/interpretation/dedup.rs), [graph/](../../../../rust-executor/src/perspectives/interpretation/graph), [types.rs](../../../../rust-executor/src/perspectives/interpretation/types.rs).
+- [perspectives/interpretation/](../../../../rust-executor/src/perspectives/interpretation): [mod.rs](../../../../rust-executor/src/perspectives/interpretation/mod.rs) (data flow), [run.rs](../../../../rust-executor/src/perspectives/interpretation/run.rs) (`run_interpretation`, `apply_ops_and_run_flow_passes`), [prompt.rs](../../../../rust-executor/src/perspectives/interpretation/prompt.rs), [parse.rs](../../../../rust-executor/src/perspectives/interpretation/parse.rs), [dedup.rs](../../../../rust-executor/src/perspectives/interpretation/dedup.rs), [adoption.rs](../../../../rust-executor/src/perspectives/interpretation/adoption.rs), [graph/](../../../../rust-executor/src/perspectives/interpretation/graph), [types.rs](../../../../rust-executor/src/perspectives/interpretation/types.rs).
 - [api/types.rs](../../../../rust-executor/src/api/types.rs): `RunInterpretationRequest`.
 - [ai_service/harness/](../../../../rust-executor/src/ai_service/harness): the tool-calling loop.
 - Built-in classes: [hardwired_sdna/interpretation_run.json](../../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_run.json), [interpretation_overlay.json](../../../../rust-executor/src/perspectives/hardwired_sdna/interpretation_overlay.json).

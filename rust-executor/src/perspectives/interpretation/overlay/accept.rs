@@ -31,6 +31,12 @@ use std::collections::BTreeMap;
 
 const OVERLAY_RUN_PRED: &str = "ad4m://interp/run";
 
+/// `base ad4m://interp/adopted <run>`: the pass that wrote `base` and adopted it
+/// itself ([`adopt_interpretation`]). Accepting an overlay deletes its `run`
+/// link, so this link is what tells a client the record was not kept by a
+/// person. It is not an overlay link: nothing lists or prunes it.
+pub(crate) const OVERLAY_ADOPTED_PRED: &str = "ad4m://interp/adopted";
+
 /// One pending overlay, flattened for the query surface / UIs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[ts(export)]
@@ -308,6 +314,24 @@ pub(crate) async fn accept_interpretation(
     // If no staged suggestion remains, the overlay has done its job — remove its
     // `kind`/`run` so the base reads as plain human-owned data (delete = lock).
     prune_overlay_shell_if_empty(perspective, base).await
+}
+
+/// Adopt `base` at once, as the adoption rule `auto` asks: accept its whole
+/// overlay ([`accept_interpretation`]) and keep the pass that wrote it in an
+/// [`OVERLAY_ADOPTED_PRED`] link to the run the overlay named. The run node
+/// stays as the overlay wrote it, so the record's provenance (model, prompt
+/// version, time) is the same as for a record the user accepted by hand.
+pub(crate) async fn adopt_interpretation(
+    perspective: &mut PerspectiveInstance,
+    base: &str,
+    context: &AgentContext,
+) -> anyhow::Result<()> {
+    let run = first_target(&links_from(perspective, base).await?, OVERLAY_RUN_PRED);
+    accept_interpretation(perspective, base, None, context).await?;
+    if let Some(run) = run {
+        replace_link(perspective, base, OVERLAY_ADOPTED_PRED, &run, None, context).await?;
+    }
+    Ok(())
 }
 
 /// Reject the overlay's suggestion(s) on `base`. `property = Some(p)` drops just

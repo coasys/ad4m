@@ -6,6 +6,11 @@
 //! and can attach to it (refine an existing node), grow it (link a new node to
 //! an existing or co-minted one), or create fresh nodes.
 //!
+//! Each class carries an adoption rule (`adoption.rs`): `never` classes are not
+//! offered to the model and their items are dropped, and the new instances of
+//! `auto` classes are accepted at once (`adopt_interpretation`) instead of staying
+//! staged as overlays.
+//!
 //! Data flow of one interpretation run (`run_interpretation` wires it end to end):
 //!   1. Read the instances already present per class (`existing_instance_context`
 //!      — each row is `{id, identity value, class}`, keyed by the class's declared
@@ -45,6 +50,7 @@
 //! the real-LLM end-to-end suite lives in `interpretation_e2e.rs`, with shared
 //! fixtures/harness in `interpretation_test_support.rs`.
 
+mod adoption;
 mod dedup;
 mod existing_budget;
 mod graph;
@@ -55,6 +61,7 @@ mod prompt;
 mod run;
 mod types;
 
+pub(crate) use adoption::*;
 pub use dedup::*;
 pub use graph::*;
 pub use overlay::InterpretationRunCursor;
