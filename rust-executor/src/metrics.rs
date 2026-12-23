@@ -155,6 +155,20 @@ pub fn user(did: &str) -> Arc<UserCounters> {
         .clone()
 }
 
+/// The queries and the link writes of every user together, since the start of the process.
+pub fn user_totals() -> (u64, u64) {
+    USERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .fold((0, 0), |(queries, links), c| {
+            (
+                queries + c.queries.load(Ordering::Relaxed),
+                links + c.links_written.load(Ordering::Relaxed),
+            )
+        })
+}
+
 /// Runs `request` with `did` as the caller whose link writes count (`GET /metrics`). The
 /// DID's counters are looked up — created on first sight — when the scope opens, on every
 /// call it wraps, whether or not the call writes.

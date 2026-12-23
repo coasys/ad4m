@@ -189,6 +189,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("sfu_public_addr", KeyClass::Machine),
     ("sfu_stun_server", KeyClass::Machine),
     ("sfu_udp_port", KeyClass::Machine),
+    ("usage", KeyClass::Machine),
 ];
 
 static KEYS: LazyLock<RwLock<Vec<ConfigKeySpec>>> = LazyLock::new(|| {
@@ -595,6 +596,7 @@ mod tests {
             public_origins: Some(vec!["https://a.example".into()]),
             host: Some(Default::default()),
             node: Some(Default::default()),
+            usage: Some(Default::default()),
             ai_endpoints: Some(Vec::new()),
             ai_models: Some(Vec::new()),
             ai_defaults: Some(Default::default()),

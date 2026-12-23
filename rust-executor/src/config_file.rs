@@ -298,6 +298,10 @@ pub struct ExecutorConfigFile {
     /// are not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<crate::node::NodeConfigSection>,
+    /// The billing service the executor reports its usage to. Its token and HMAC secret are
+    /// not in it ([`ExecutorSecrets`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::UsageConfigSection>,
     /// AI endpoints registered at startup, by name. A key comes from the
     /// environment variable an entry's `api_key_env` names.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,6 +373,8 @@ pub(crate) const INLINE_SECRETS: &[(&str, &str)] = &[
 pub struct ExecutorSecrets {
     pub admin_credential: Option<Secret>,
     pub unlock_passphrase: Option<String>,
+    pub usage_service_token: Option<Secret>,
+    pub usage_hmac_secret: Option<Secret>,
 }
 
 impl fmt::Debug for ExecutorSecrets {
@@ -380,6 +386,14 @@ impl fmt::Debug for ExecutorSecrets {
                 &self.admin_credential.as_ref().map(|_| REDACTED),
             )
             .field("unlock_passphrase", &shown(&self.unlock_passphrase))
+            .field(
+                "usage_service_token",
+                &self.usage_service_token.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "usage_hmac_secret",
+                &self.usage_hmac_secret.as_ref().map(|_| REDACTED),
+            )
             .finish()
     }
 }
@@ -394,6 +408,8 @@ impl ExecutorSecrets {
     /// |---|---|---|---|
     /// | admin credential | `AD4M_ADMIN_CREDENTIAL` | `AD4M_ADMIN_CREDENTIAL_FILE` | |
     /// | unlock passphrase | | `AD4M_UNLOCK_PASSPHRASE_FILE` | |
+    /// | billing service token | `AD4M_USAGE_SERVICE_TOKEN` | `AD4M_USAGE_SERVICE_TOKEN_FILE` | |
+    /// | billing HMAC secret | `AD4M_USAGE_HMAC_SECRET` | `AD4M_USAGE_HMAC_SECRET_FILE` | |
     ///
     /// Setting both variables of one secret is an error. The custody credential is not here: it
     /// comes only from stdin ([`crate::config::read_custody_credential`]), and
@@ -413,6 +429,18 @@ impl ExecutorSecrets {
             )?
             .map(Secret::from),
             unlock_passphrase: secret_from_env(&env, None, "AD4M_UNLOCK_PASSPHRASE_FILE")?,
+            usage_service_token: secret_from_env(
+                &env,
+                Some("AD4M_USAGE_SERVICE_TOKEN"),
+                "AD4M_USAGE_SERVICE_TOKEN_FILE",
+            )?
+            .map(Secret::from),
+            usage_hmac_secret: secret_from_env(
+                &env,
+                Some("AD4M_USAGE_HMAC_SECRET"),
+                "AD4M_USAGE_HMAC_SECRET_FILE",
+            )?
+            .map(Secret::from),
         })
     }
 }
@@ -669,6 +697,12 @@ impl ExecutorConfigFile {
             local_ai_device: self.local_ai_device,
             admin_credential: secrets.admin_credential.clone(),
             host: self.host.clone(),
+            usage_service_url: self.usage.as_ref().and_then(|u| u.service_url.clone()),
+            usage_account_did: self.usage.as_ref().and_then(|u| u.account_did.clone()),
+            usage_interval_secs: self.usage.as_ref().and_then(|u| u.interval_secs),
+            usage_executor_id: self.usage.as_ref().and_then(|u| u.executor_id.clone()),
+            usage_service_token: secrets.usage_service_token.clone(),
+            usage_hmac_secret: secrets.usage_hmac_secret.clone(),
             ..Ad4mConfig::unprepared()
         })
     }

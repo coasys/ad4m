@@ -14,6 +14,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Admin credential** (`Ad4mConfig.admin_credential`, `is_admin_credential_token_on`, `insecure_no_admin_credential`): The static secret token that makes a caller the operator. `run` does not start the executor without one, unless the config sets `insecure_no_admin_credential`. Example: "The launcher holds the admin credential." [Operator and main agent](agents/access/operator-and-main-agent.md)
 
+**Admit** (`usage::admit_ai`, `UsageClient::admit`, `POST /v1/internal/admit`): The question that the executor asks the billing service before an AI call of a managed agent. The service answers `allowed` or `denied` with a reason. A denial stops that call only. No answer lets the call run. Example: "Admit denied the AI call with `insufficient-credits`; link writes still ran." [Billing and hosting](agents/executor/services/billing-and-hosting.md)
+
 **Agent** (`AgentContext`, `did_for_context`): An Ed25519 key pair in the executor's wallet, named by its `did:key` DID. The executor signs and stores data on behalf of the agent. Example: "The executor signs the link as the agent." [Agents](agents/README.md)
 
 **Agent context** (`AgentContext::{Main, Managed { did }}`): The value that names the agent a call acts as. Each language call carries its own; the call's script holds it as a call token. Example: "A language call runs in the agent context of the main agent." [Identity](agents/identity/README.md)
@@ -305,6 +307,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **TypeScript SDK** (`@coasys/ad4m`, `core/`, `Ad4mClient`, `ApiClient`): The TypeScript client of the RPC API, with the shared types and the model class decorators. Example: "The app uses `Ad4mClient` from the TypeScript SDK." [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
 
 **Universe** (`universes.json`, `seeds/<universe>.json`, `seeds/default-universe.txt`, `--universe`, `AD4M_UNIVERSE`, `Universe` in `ad4m-ldk`, `UniverseDescriptor`, `runtime.info.universe`, `bootstrap-languages/universe-build.ts`): One deployment's own set of bootstrap languages and public services (`development`, `staging`, `production`, `local`). A hashed bootstrap seed defines it. Each universe builds its languages with its own service URLs and name (the build banner and the DNA `network_seed`), so its language hashes are its own. It also has its own data folder, custody keys and stores. Universes share no language and see nothing of each other. Example: "The dev build runs in the development universe." [Universes](agents/executor/universes.md)
+
+**Usage batch** (`UsageBatch`, `usage/client.rs`, `<data folder>/usage/pending/`): The report of one tenant's use in one interval: priced lines (`cpu.ms`, `link.write`, `query`, `ai.completion`, `storage.mb`) under one `batchId`. The executor writes it to disk before it sends it, and sends the same id again until the billing service answers `counted` or `duplicate`. Example: "The executor was offline for an hour, so 60 usage batches went out in order when it came back." [Billing and hosting](agents/executor/services/billing-and-hosting.md)
 
 **User account** (`users` table, `user_management.rs`): The login record of a managed agent: its DID, and an email and password hash only for an account older than the key route. Example: "A tenant's user account has no email." [Managed agents](agents/executor/managed-agents.md)
 

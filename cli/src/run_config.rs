@@ -1108,6 +1108,7 @@ pub(crate) mod tests {
             ai_defaults: None,
             host: None,
             node: None,
+            usage: None,
         };
         let file_json = serde_json::to_value(&file).unwrap();
         let config = write_config(&dir, &file_json.to_string());

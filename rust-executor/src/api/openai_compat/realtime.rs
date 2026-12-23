@@ -285,6 +285,11 @@ where
                     let _ = send_error(&mut socket, "insufficient_quota", &refused).await;
                     continue;
                 }
+                if let Err(refused) = crate::usage::admit_ai(caller.user_did()).await {
+                    let _ =
+                        send_error(&mut socket, "insufficient_quota", &refused.to_string()).await;
+                    continue;
+                }
                 crate::hosting::meter::count_ai_run(caller.user_did());
 
                 // Tear down any prior session before opening a new one.

@@ -64,6 +64,7 @@ pub async fn chat_completions(
             .await;
     }
     // Answered here: a caller who pays must cover the prompt, as a forwarded request must.
+    passthrough::admit_ai(&auth).await?;
     passthrough::afford_prompt(
         &auth,
         &resolved.model.id,
@@ -175,6 +176,7 @@ pub async fn completions(
     if let Some(upstream) = Upstream::of(&resolved) {
         return passthrough::forward_completion(&auth, upstream, Route::Completions, body).await;
     }
+    passthrough::admit_ai(&auth).await?;
     passthrough::afford_prompt(
         &auth,
         &resolved.model.id,

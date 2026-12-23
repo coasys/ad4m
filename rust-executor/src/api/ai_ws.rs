@@ -21,7 +21,7 @@ use crate::types::{
 use base64::Engine;
 
 use super::guards::{Guard, IdParam, Owner};
-use super::perspectives_ws::check_credits;
+use super::perspectives_ws::{admit_ai, check_credits};
 use super::types::*;
 use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 
@@ -415,6 +415,7 @@ fn without_endpoint_urls(message: &str, endpoints: &[crate::types::Endpoint]) ->
 
 async fn ai_prompt(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
+    admit_ai(ctx.user_did()).await?;
     crate::hosting::meter::count_ai_run(ctx.user_did());
 
     // The task the guard checked.
@@ -436,6 +437,7 @@ async fn ai_prompt(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 
 async fn ai_embed(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
+    admit_ai(ctx.user_did()).await?;
     crate::hosting::meter::count_ai_run(ctx.user_did());
 
     let body: EmbedRequest = serde_json::from_value(params)
@@ -465,6 +467,7 @@ async fn open_transcription_stream(
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
+    admit_ai(ctx.user_did()).await?;
     crate::hosting::meter::count_ai_run(ctx.user_did());
 
     let body: AiTranscriptionOpenParams = serde_json::from_value(params)

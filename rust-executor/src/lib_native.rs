@@ -31,6 +31,7 @@ pub mod sfu;
 pub mod unyt_join;
 pub mod unyt_service;
 pub mod unyt_testnet;
+pub mod usage;
 pub mod user_management;
 pub mod utils;
 pub mod wallet;
@@ -532,6 +533,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     // Store config globally so services (e.g. agent mutation resolvers) can access it
     crate::config::set_global_config(config.clone());
+
+    // Report usage to the billing service and ask it before an AI call, when the config names
+    // one. Without `usage_service_url` this does nothing.
+    crate::usage::start(&config);
 
     // Initialise the wallet backend based on config.
     // "shared" mode connects to an external HTTP wallet service;
