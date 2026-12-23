@@ -67,15 +67,15 @@ pub const MAX_POW_SOLUTIONS: u32 = 64;
 /// 64 million, which would keep the machine busy for weeks.
 pub const MAX_POW_EXPECTED_TRIES: u64 = 1_000_000;
 
-/// Most worker threads a run may use. Each holds one Argon2 memory buffer, so
-/// the bound is `MAX_POW_THREADS * MAX_POW_MEMORY_KIB`; it also leaves the
-/// executor's other work (Holochain, languages) CPU to run on.
+/// Most worker threads a run may use. Each holds one Argon2 memory buffer.
+/// `worker_threads` also leaves one core to the executor's other work
+/// (Holochain, languages): a run can take minutes.
 pub const MAX_POW_THREADS: usize = 8;
 
-/// Most memory all worker buffers of one run may hold at once: 4 GiB. With the
-/// constants above the product is 2 GiB, so the budget binds only if the
-/// constants are ever raised.
-pub const POW_MEMORY_BUDGET_KIB: u64 = 4 * 1024 * 1024;
+/// Most memory all worker buffers of one run may hold at once: 1 GiB. The index
+/// sets `memory_kib`, so without this a hard challenge could push a small host
+/// into swap. A challenge of 256 MiB runs on at most 4 threads.
+pub const POW_MEMORY_BUDGET_KIB: u64 = 1024 * 1024;
 
 /// Largest nonce a worker may hash: the proof carries nonces as JSON numbers and
 /// the index refuses non-safe-integers, so a nonce past 2^53 - 1 could never be
@@ -477,6 +477,16 @@ pub struct PowSolvers {
     runs: Mutex<HashMap<String, Arc<Run>>>,
 }
 
+/// How many workers a run gets on a machine with `cpus` cores: one core stays
+/// free for the executor, at most `MAX_POW_THREADS`, and few enough that
+/// `threads * memory_kib` stays within `POW_MEMORY_BUDGET_KIB`. Never fewer
+/// than one.
+fn worker_threads(cpus: usize, memory_kib: u32) -> usize {
+    let by_cpu = cpus.saturating_sub(1).clamp(1, MAX_POW_THREADS);
+    let by_memory = (POW_MEMORY_BUDGET_KIB / u64::from(memory_kib.max(1))) as usize;
+    by_cpu.min(by_memory).max(1)
+}
+
 /// The registry of running and finished solves.
 pub fn solvers() -> &'static PowSolvers {
     static SOLVERS: OnceLock<PowSolvers> = OnceLock::new();
@@ -486,9 +496,7 @@ pub fn solvers() -> &'static PowSolvers {
 }
 
 impl PowSolvers {
-    /// `start` with the bounded default thread count: at most `MAX_POW_THREADS`,
-    /// and few enough that `threads * memory_kib` stays under
-    /// `POW_MEMORY_BUDGET_KIB`.
+    /// `start` with the thread count `worker_threads` gives for this machine.
     pub fn start(
         &self,
         agent_key: &str,
@@ -497,10 +505,7 @@ impl PowSolvers {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let mut threads = cpus.clamp(1, MAX_POW_THREADS);
-        while (threads as u64) * (challenge.memory_kib as u64) > POW_MEMORY_BUDGET_KIB {
-            threads -= 1;
-        }
+        let threads = worker_threads(cpus, challenge.memory_kib);
         self.start_with_threads(agent_key, challenge, threads)
     }
 
@@ -615,6 +620,20 @@ mod tests {
 
     /// The server spec's vector for `pow_salt` (`src/host-pow.spec.ts`):
     /// SHA-256 over the tagged strings.
+    /// One core stays free, and a hard challenge gets fewer workers instead of
+    /// more memory.
+    #[test]
+    fn worker_threads_leave_a_core_free_and_stay_within_the_memory_budget() {
+        assert_eq!(worker_threads(1, 1024), 1);
+        assert_eq!(worker_threads(2, 1024), 1);
+        assert_eq!(worker_threads(4, 1024), 3);
+        assert_eq!(worker_threads(64, 1024), MAX_POW_THREADS);
+        assert_eq!(worker_threads(16, MAX_POW_MEMORY_KIB), 4);
+        // Out of range values are refused later; they must not give 0 workers.
+        assert_eq!(worker_threads(0, 0), 1);
+        assert_eq!(worker_threads(8, u32::MAX), 1);
+    }
+
     #[test]
     fn salt_matches_the_index_vector() {
         assert_eq!(
