@@ -2835,6 +2835,8 @@ impl SparqlStore {
     }
 
     /// [`Self::new`] with the bound on the store's write-ahead log as a parameter.
+    // The web executor has no RocksDB store, so the bound has no use there.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn open(data_path: Option<&str>, max_total_wal_size: u64) -> Result<Self, Error> {
         let (held, store_dir) = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
