@@ -5312,7 +5312,11 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap())
             .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
-            .map(|e| e.metadata().unwrap().len())
+            .map(|e| match e.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => panic!("{e}"),
+            })
             .sum()
     }
 
@@ -5363,7 +5367,8 @@ mod tests {
     #[test]
     fn the_write_ahead_log_stays_bounded_over_link_writes_and_rule_changes() {
         const BOUND: u64 = 2 * 1024 * 1024;
-        // Without a bound nothing is dropped, so the last rebuild's growth is one rebuild's log.
+        // 0 is RocksDB's own default bound (tens of GiB), with atomic flush on. This test never
+        // reaches it, so the last rebuild's growth is one rebuild's log.
         let (unbounded, rebuild) = max_wal_over_rule_changes(0, 3000, 8);
         let (bounded, _) = max_wal_over_rule_changes(BOUND, 3000, 8);
         eprintln!(
@@ -5427,6 +5432,7 @@ mod tests {
                 None,
                 Some(GraphNameRef::NamedNode(graph.as_ref())),
             )
+            .map(|quad| quad.unwrap())
             .count();
         assert_eq!(kept, 25_000, "the flushed data must survive the reopen");
     }
