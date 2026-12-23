@@ -1169,4 +1169,193 @@ mod tests {
         assert_eq!(err.code, 400);
         assert_eq!(err.message, plain);
     }
+
+    /// The device key `identity_agents` records as this executor's main agent for one test.
+    /// Restores the service and drops that binding, even when the test panics.
+    struct MainAgent {
+        previous: Option<crate::agent::AgentService>,
+    }
+
+    const MAIN_DID: &str = "did:key:z6MkOpFreeMain";
+
+    impl MainAgent {
+        /// The main agent speaks for `scid`, or for no identity when `scid` is `None`.
+        fn speaking_for(scid: Option<&str>) -> Self {
+            if Ad4mDb::global_instance().lock().unwrap().is_none() {
+                Ad4mDb::init_global_instance(":memory:").unwrap();
+            }
+            let previous = crate::agent::AgentService::global_instance()
+                .lock()
+                .expect("agent service")
+                .clone();
+            if previous.is_none() {
+                crate::agent::AgentService::init_global_instance(
+                    "operator-free-access-test".into(),
+                );
+            }
+            crate::agent::AgentService::with_mutable_global_instance(|service| {
+                service.did = Some(MAIN_DID.to_string());
+            });
+            Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(MAIN_DID)).unwrap();
+            if let Some(scid) = scid {
+                crate::db_backend::db_backend()
+                    .set_agent_identity(MAIN_DID, scid, 1)
+                    .unwrap();
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for MainAgent {
+        fn drop(&mut self) {
+            let _ = Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(MAIN_DID));
+            if let Ok(mut service) = crate::agent::AgentService::global_instance().lock() {
+                *service = self.previous.take();
+            }
+        }
+    }
+
+    /// Puts `operator_record` back as this test found it.
+    struct SavedOperator {
+        scid: Option<String>,
+    }
+
+    impl SavedOperator {
+        fn set(scid: Option<&str>) -> Self {
+            let previous = crate::db_backend::db_backend()
+                .operator_record()
+                .unwrap()
+                .map(|row| row.scid);
+            Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(scid)).unwrap();
+            Self { scid: previous }
+        }
+    }
+
+    impl Drop for SavedOperator {
+        fn drop(&mut self) {
+            let scid = self.scid.clone();
+            let _ =
+                Ad4mDb::with_global_instance(|db| db.set_operator_record_for_test(scid.as_deref()));
+        }
+    }
+
+    fn ensure_db() {
+        if Ad4mDb::global_instance().lock().unwrap().is_none() {
+            Ad4mDb::init_global_instance(":memory:").unwrap();
+        }
+    }
+
+    /// Drops the test tenants' identity bindings.
+    struct ClearBindings;
+
+    impl Drop for ClearBindings {
+        fn drop(&mut self) {
+            for did in [OPERATOR_TENANT, OTHER_TENANT] {
+                let _ = Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(did));
+            }
+        }
+    }
+
+    const OPERATOR_SCID: &str = "QmOpFreePerson000000000000000000000001";
+    const OTHER_SCID: &str = "QmOpFreeOther0000000000000000000000002";
+    const OPERATOR_TENANT: &str = "did:key:z6MkOpFreeSelf";
+    const OTHER_TENANT: &str = "did:key:z6MkOpFreeOther";
+
+    /// A hosted account with no credits and the free-access flag off, bound to `scid`
+    /// when one is given (what `host.join` records for the tenant's device key).
+    fn broke_tenant(did: &str, scid: Option<&str>) {
+        let db = crate::db_backend::db_backend();
+        if db.get_user_by_did(did).unwrap().is_none() {
+            db.add_user(did, None, None).unwrap();
+        }
+        db.set_agent_credits(did, 0.0).unwrap();
+        db.set_agent_free_access(did, false).unwrap();
+        Ad4mDb::with_global_instance(|db| db.clear_agent_identity_for_test(did)).unwrap();
+        if let Some(scid) = scid {
+            db.set_agent_identity(did, scid, 1).unwrap();
+        }
+    }
+
+    async fn shown_free_access(did: &str) -> bool {
+        let ctx = Arc::new(RequestContext::user_for_test(
+            did,
+            vec![RUNTIME_HOSTING_READ_CAPABILITY.clone()],
+        ));
+        let info = get_hosting_info(Value::Null, ctx).await.unwrap();
+        let user = &info["userInfo"];
+        assert_eq!(user["did"], did, "{info}");
+        user["freeAccess"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("freeAccess is not a bool: {user}"))
+    }
+
+    fn credit_check(did: &str) -> Result<(), anyhow::Error> {
+        crate::billing::check_credits_cover(did, 0.0)
+    }
+
+    // The person the main agent speaks for, signed in as a tenant of this node, is not a
+    // paying customer: hosting.info says free and a credit check passes on an empty balance.
+    // The stored free-access flag stays off. The operator record is empty, so the exemption
+    // is the main agent's identity, not that record.
+    #[tokio::test]
+    async fn the_operators_identity_as_a_tenant_is_free_with_no_credits() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        ensure_db();
+        let _paid = PaidHosting::on();
+        let _main = MainAgent::speaking_for(Some(OPERATOR_SCID));
+        let _record = SavedOperator::set(None);
+        let _bindings = ClearBindings;
+        broke_tenant(OPERATOR_TENANT, Some(OPERATOR_SCID));
+
+        assert!(
+            shown_free_access(OPERATOR_TENANT).await,
+            "the operator's own identity is free"
+        );
+        credit_check(OPERATOR_TENANT).expect("a credit check passes with 0 credits");
+        assert!(
+            !crate::db_backend::db_backend()
+                .get_agent_free_access(OPERATOR_TENANT)
+                .unwrap(),
+            "the exemption is not a stored flag"
+        );
+    }
+
+    // A different person on the same node keeps today's answer: not free, and no credits.
+    #[tokio::test]
+    async fn another_tenant_with_no_credits_is_refused() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        ensure_db();
+        let _paid = PaidHosting::on();
+        let _main = MainAgent::speaking_for(Some(OPERATOR_SCID));
+        let _record = SavedOperator::set(None);
+        let _bindings = ClearBindings;
+        broke_tenant(OTHER_TENANT, Some(OTHER_SCID));
+
+        assert!(!shown_free_access(OTHER_TENANT).await);
+        let err = credit_check(OTHER_TENANT).unwrap_err();
+        assert!(
+            err.to_string().contains("Insufficient compute credits"),
+            "{err}"
+        );
+    }
+
+    // The main agent speaks for nobody. An operator record naming the tenant's person does
+    // not stand in: nobody is exempt.
+    #[tokio::test]
+    async fn a_main_agent_with_no_identity_exempts_nobody() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        ensure_db();
+        let _paid = PaidHosting::on();
+        let _main = MainAgent::speaking_for(None);
+        let _record = SavedOperator::set(Some(&ad4m_identity_core::did_of(OPERATOR_SCID)));
+        let _bindings = ClearBindings;
+        broke_tenant(OPERATOR_TENANT, Some(OPERATOR_SCID));
+
+        assert!(!shown_free_access(OPERATOR_TENANT).await);
+        let err = credit_check(OPERATOR_TENANT).unwrap_err();
+        assert!(
+            err.to_string().contains("Insufficient compute credits"),
+            "{err}"
+        );
+    }
 }
