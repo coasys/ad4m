@@ -29,5 +29,6 @@
   "unytTrustedSigners": [
     "uhCAkhBegasX6Q3X_scPipYUZ-58pgAZCMYiY1HRSX_sEJIW7nta-"
   ],
-  "webApp": "https://staging.coasys.app"
+  "webApp": "https://staging.coasys.app",
+  "identityServices": "https://staging.coasys.id"
 }

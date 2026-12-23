@@ -35,6 +35,7 @@ mod interpretation_e2e;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod interpretation_harness_e2e;
+pub(crate) mod signal_queue;
 // `pub(crate)` so test modules outside `perspectives` (e.g. the MCP flow
 // tools, which read flow state through the same loaders) can seed a real
 // `PerspectiveInstance` instead of duplicating the setup. Still `#[cfg(test)]`,
@@ -81,6 +82,8 @@ lazy_static! {
     /// Cache mapping link_language address → PerspectiveHandle for fast signal routing
     static ref LINK_LANG_TO_PERSPECTIVE_HANDLE: RwLock<HashMap<String, PerspectiveHandle>> =
         RwLock::new(HashMap::new());
+    /// The telepresence signals that wait for a signer's key log, queued per sender
+    static ref WAITING_SIGNALS: std::sync::Arc<signal_queue::SignalQueues> = signal_queue::SignalQueues::new();
 }
 
 #[cfg(test)]
@@ -743,23 +746,40 @@ pub fn handle_telepresence_signal_from_link_language(
     language_address: String,
     recipient_did: Option<String>,
 ) {
-    // Fast path: if we have a cached PerspectiveHandle, publish directly to PubSub
-    // without going through the expensive perspective_by_link_language async lookup.
-    // Uses synchronous publish to avoid Tokio task scheduling contention that can
-    // delay spawned tasks by seconds when the executor is busy with Deno operations.
-    if let Some(handle) = cached_perspective_handle(&language_address) {
-        signal.verify_signatures();
-        publish_telepresence_signal(handle, signal, recipient_did);
-    } else {
-        // Slow path: need to look up perspective by language address. Not
-        // `spawn_host_task`: a signal must not wait behind the language's diff ingests,
-        // and signals need no order.
-        crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
-            signal,
-            language_address,
-            recipient_did,
-        ));
+    let sender = signal_queue::SenderKey::new(&language_address, &signal.author);
+    // Fast path: if we have a cached PerspectiveHandle and the sender has no signal waiting
+    // for a key log, verify on the key map and publish directly to PubSub without going through
+    // the expensive perspective_by_link_language async lookup. Uses synchronous publish to avoid
+    // Tokio task scheduling contention that can delay spawned tasks by seconds when the
+    // executor is busy with Deno operations.
+    if !WAITING_SIGNALS.is_waiting(&sender) {
+        if let Some(handle) = cached_perspective_handle(&language_address) {
+            signal.verify_signatures();
+            if !signal.awaits_signer_logs() {
+                publish_telepresence_signal(handle, signal, recipient_did);
+                return;
+            }
+        }
     }
+    // Slow path: a signer whose log this executor has not read (a person on another executor),
+    // a sender with signals already waiting, or a perspective to look up. One queue per sender
+    // keeps their order, one task reads the log (`signal_queue`). Not `spawn_host_task`: a
+    // signal must not wait behind the language's diff ingests.
+    WAITING_SIGNALS.enqueue(
+        sender,
+        signal,
+        recipient_did,
+        |signers: Vec<signal_queue::Signer>| async move {
+            crate::identity::prepare_signers(&signers).await
+        },
+        move |signal, recipient_did| {
+            handle_telepresence_signal_from_link_language_impl(
+                signal,
+                language_address.clone(),
+                recipient_did,
+            )
+        },
+    );
 }
 
 /// The `signal` event that carries `signal` on `handle` to the sessions of `recipient`. The
@@ -815,12 +835,14 @@ pub(crate) fn publish_telepresence_signal(
     }
 }
 
+/// Publishes `signal`, already judged (`verify_signatures`), on the perspective of the link
+/// language `language_address`.
 pub async fn handle_telepresence_signal_from_link_language_impl(
     signal: PerspectiveExpression,
     language_address: String,
     recipient_did: Option<String>,
 ) {
-    if let Some(perspective) = perspective_by_link_language(language_address.clone()).await {
+    if let Some(perspective) = perspective_by_link_language(language_address).await {
         perspective
             .telepresence_signal_from_link_language(signal, recipient_did)
             .await;

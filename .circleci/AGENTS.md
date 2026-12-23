@@ -2,16 +2,16 @@
 
 CI config (`config.yml`) and its scripts.
 
-`integration-tests-mcp` and `integration-tests-email-verification` run on dev
-pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
-one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every
+`integration-tests-mcp` runs on dev pushes only (a branch filter in
+`build-and-test`), from `build`'s stash. To run it on a PR, run its script
+locally. `integration-tests-sfu-e2e` runs on every
 PR that passes `heavy_gate`, except one whose changed files are all on
 `.circleci/sfu-e2e-skip-paths` (the "Path gate" step,
 `.circleci/scripts/paths-changed.sh`; syntax in its header), and on every dev
 push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
 write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
 
-These three jobs end with the `dev_red_report` command (parameter `workflow`).
+The jobs that end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
 it is open, with the first-parent commits since the job's last green run (from
 CircleCI's v1.1 API, read without a token). A green run comments "Green again"
@@ -115,7 +115,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   whose base is not dev still runs them.
 - `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests against this
   checkout's executor (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
-  `we.ref` (cloned by the script); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
+  `we.ref` (cloned by the script), with the restored `identity-store` and test holder as
+  `AD4M_TARGET_DIR` (the tests sign in as a tenant); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
   is known to fail.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on

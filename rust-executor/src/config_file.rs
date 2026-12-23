@@ -7,11 +7,11 @@
 //!  config file (JSON) ─┐
 //!  AD4M_* env, flags ──┼─ cli merges ─> ExecutorConfigFile ─┐
 //!  launcher state ─────┘                                    ├─ to_ad4m_config ─> Ad4mConfig
-//!  AD4M_*_FILE, AD4M_SMTP_PASSWORD ─> ExecutorSecrets ──────┘
+//!  AD4M_*_FILE ─────────────────────> ExecutorSecrets ──────┘
 //! ```
 //!
 //! The file holds no secret of the executor's own, only paths to them: an
-//! inline `admin_credential` or `smtp_config.password` fails the parse, and so
+//! inline `admin_credential` fails the parse, and so
 //! does any other key this module does not know. (The two exceptions are in
 //! `sfu_ice_servers`: a TURN `credential`, which `sfu.getConfig` hands to every
 //! member who calls through this executor, and a relay's shared `secret`, from
@@ -27,7 +27,7 @@
 use crate::ai_service::endpoints::config::{
     AiDefaultsSetting, AiEndpointSetting, AiModelSetting, AiSettings,
 };
-use crate::config::{Ad4mConfig, SmtpConfig, TlsConfig, DEFAULT_PORT};
+use crate::config::{Ad4mConfig, TlsConfig, DEFAULT_PORT};
 use crate::secret::Secret;
 use crate::sfu::IceServerSetting;
 use serde::{Deserialize, Serialize};
@@ -77,7 +77,6 @@ pub enum ConfigFileError {
     EmptySecret {
         source: String,
     },
-    MissingSmtpPassword,
     TlsPortOverflow,
     /// `variable` would carry the custody credential: refused, it comes only from stdin.
     CustodyCredentialInEnvironment {
@@ -132,11 +131,6 @@ impl fmt::Display for ConfigFileError {
                 path.display()
             ),
             Self::EmptySecret { source } => write!(f, "the secret in {source} is empty"),
-            Self::MissingSmtpPassword => write!(
-                f,
-                "smtp_config is enabled but no SMTP password is set: use \
-                 smtp_config.password_file, AD4M_SMTP_PASSWORD_FILE or AD4M_SMTP_PASSWORD"
-            ),
             Self::TlsPortOverflow => write!(
                 f,
                 "tls_config.tls_port is unset and port + 1 is above 65535; set tls_port"
@@ -197,27 +191,10 @@ pub struct TlsSettings {
     pub tls_port: Option<u16>,
 }
 
-/// `multi_user_config.smtp_config`: the mail account verification emails
-/// are sent from. The password is not a field: it comes from
-/// `password_file` or the environment (see [`ExecutorSecrets::from_env`]).
+/// `multi_user_config`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SmtpSettings {
+pub struct MultiUserSettings {
     pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub from_address: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password_file: Option<String>,
-}
-
-/// `multi_user_config`. Generic over the SMTP shape because the launcher
-/// keeps its own keyring-encrypted password inside `smtp_config`; the
-/// config file uses [`SmtpSettings`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct MultiUserSettings<Smtp = SmtpSettings> {
-    pub enabled: bool,
-    pub smtp_config: Option<Smtp>,
     pub tls_config: Option<TlsSettings>,
 }
 
@@ -371,11 +348,6 @@ pub(crate) const INLINE_SECRETS: &[(&str, &str)] = &[
          AD4M_ADMIN_CREDENTIAL_FILE or AD4M_ADMIN_CREDENTIAL",
     ),
     (
-        "/multi_user_config/smtp_config/password",
-        "smtp_config.password is not allowed in the config file; put the password in a \
-         file and set smtp_config.password_file or AD4M_SMTP_PASSWORD_FILE",
-    ),
-    (
         "/custody_credential",
         "custody_credential is not allowed in the config file; with --custody-channel the \
          custody service writes it as the first line of the executor's stdin",
@@ -392,7 +364,6 @@ pub(crate) const INLINE_SECRETS: &[(&str, &str)] = &[
 #[derive(Clone, Default)]
 pub struct ExecutorSecrets {
     pub admin_credential: Option<Secret>,
-    pub smtp_password: Option<String>,
     pub unlock_passphrase: Option<String>,
 }
 
@@ -404,7 +375,6 @@ impl fmt::Debug for ExecutorSecrets {
                 "admin_credential",
                 &self.admin_credential.as_ref().map(|_| REDACTED),
             )
-            .field("smtp_password", &shown(&self.smtp_password))
             .field("unlock_passphrase", &shown(&self.unlock_passphrase))
             .finish()
     }
@@ -414,27 +384,17 @@ pub const REDACTED: &str = "<redacted>";
 
 impl ExecutorSecrets {
     /// Reads the secrets from the environment (`env` is `std::env::var`
-    /// in production), falling back to the config file's
-    /// `smtp_config.password_file`:
+    /// in production):
     ///
     /// | secret | value variable | file variable | config key |
     /// |---|---|---|---|
     /// | admin credential | `AD4M_ADMIN_CREDENTIAL` | `AD4M_ADMIN_CREDENTIAL_FILE` | |
-    /// | SMTP password | `AD4M_SMTP_PASSWORD` | `AD4M_SMTP_PASSWORD_FILE` | `smtp_config.password_file` |
     /// | unlock passphrase | | `AD4M_UNLOCK_PASSPHRASE_FILE` | |
     ///
     /// Setting both variables of one secret is an error. The custody credential is not here: it
     /// comes only from stdin ([`crate::config::read_custody_credential`]), and
     /// `AD4M_CUSTODY_CREDENTIAL` or `AD4M_CUSTODY_CREDENTIAL_FILE` set is an error.
-    pub fn from_env(
-        env: impl Fn(&str) -> Option<String>,
-        file: &ExecutorConfigFile,
-    ) -> Result<Self, ConfigFileError> {
-        let smtp_password_file = file
-            .multi_user_config
-            .as_ref()
-            .and_then(|m| m.smtp_config.as_ref())
-            .and_then(|s| s.password_file.as_deref());
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigFileError> {
         if let Some(variable) = crate::config::CUSTODY_CREDENTIAL_VARIABLES
             .into_iter()
             .find(|variable| env(variable).is_some())
@@ -446,16 +406,9 @@ impl ExecutorSecrets {
                 &env,
                 Some("AD4M_ADMIN_CREDENTIAL"),
                 "AD4M_ADMIN_CREDENTIAL_FILE",
-                None,
             )?
             .map(Secret::from),
-            smtp_password: secret_from_env(
-                &env,
-                Some("AD4M_SMTP_PASSWORD"),
-                "AD4M_SMTP_PASSWORD_FILE",
-                smtp_password_file,
-            )?,
-            unlock_passphrase: secret_from_env(&env, None, "AD4M_UNLOCK_PASSPHRASE_FILE", None)?,
+            unlock_passphrase: secret_from_env(&env, None, "AD4M_UNLOCK_PASSPHRASE_FILE")?,
         })
     }
 }
@@ -464,7 +417,6 @@ fn secret_from_env(
     env: &impl Fn(&str) -> Option<String>,
     value_var: Option<&str>,
     file_var: &str,
-    config_file_path: Option<&str>,
 ) -> Result<Option<String>, ConfigFileError> {
     let value = value_var.and_then(env);
     let file = env(file_var);
@@ -478,9 +430,7 @@ fn secret_from_env(
         }),
         (Some(value), None) => Ok(Some(value)),
         (None, Some(path)) => read_secret_file(Path::new(&path)).map(Some),
-        (None, None) => config_file_path
-            .map(|path| read_secret_file(Path::new(path)))
-            .transpose(),
+        (None, None) => Ok(None),
     }
 }
 
@@ -588,7 +538,21 @@ impl ExecutorConfigFile {
             path: PathBuf::new(),
             error,
         };
-        let json: serde_json::Value = serde_json::from_str(text).map_err(unlocated)?;
+        let mut json: serde_json::Value = serde_json::from_str(text).map_err(unlocated)?;
+        // Configs from before the executor sent no email carry `"smtp_config": null` (the
+        // deploy configs did). It sets nothing, so it is dropped; a real SMTP block stays an
+        // unknown key.
+        if let Some(multi_user) = json
+            .get_mut("multi_user_config")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if multi_user
+                .get("smtp_config")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                multi_user.remove("smtp_config");
+            }
+        }
         if let Some((_, message)) = INLINE_SECRETS
             .iter()
             .find(|(pointer, _)| json.pointer(pointer).is_some())
@@ -665,25 +629,6 @@ impl ExecutorConfigFile {
             _ => None,
         };
 
-        let smtp_config = match multi_user.and_then(|m| m.smtp_config.as_ref()) {
-            Some(smtp) => {
-                let password = match (&secrets.smtp_password, smtp.enabled) {
-                    (Some(password), _) => password.clone(),
-                    (None, false) => String::new(),
-                    (None, true) => return Err(ConfigFileError::MissingSmtpPassword),
-                };
-                Some(SmtpConfig {
-                    enabled: smtp.enabled,
-                    host: smtp.host.clone(),
-                    port: smtp.port,
-                    username: smtp.username.clone(),
-                    password,
-                    from_address: smtp.from_address.clone(),
-                })
-            }
-            None => None,
-        };
-
         Ok(Ad4mConfig {
             app_data_path: self.app_data_path.clone(),
             port: self.port,
@@ -694,7 +639,6 @@ impl ExecutorConfigFile {
             auto_permit_cap_requests: self.auto_permit_cap_requests,
             tls,
             enable_multi_user: multi_user.map(|m| m.enabled),
-            smtp_config,
             log_config: self.log_config.clone(),
             enable_mcp: self.mcp_enabled,
             mcp_port: self.mcp_port,
@@ -1080,22 +1024,11 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    const SMTP_FILE: &str = r#"{
-        "port": 12400,
-        "multi_user_config": {
-            "enabled": true,
-            "tls_config": null,
-            "smtp_config": {
-                "enabled": true, "host": "smtp.example", "port": 465,
-                "username": "ad4m@example", "from_address": "ad4m@example"
-            }
-        }
-    }"#;
-
     /// The launcher (`ui/src-tauri`, whose own tests CI does not run) reads
     /// `multi_user_config` and both `tls_config` keys of
     /// `launcher-state.json` through these types. This is that file's
-    /// shape on a running node, SMTP password encrypted, values made up.
+    /// shape on a running node, values made up. The `smtp_config` of a launcher from before the
+    /// executor sent no email is a key this version does not know, and is ignored.
     #[test]
     fn the_shared_types_read_the_launcher_state_shape() {
         let launcher_state: serde_json::Value = serde_json::from_str(
@@ -1117,7 +1050,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let multi_user: MultiUserSettings<serde_json::Value> =
+        let multi_user: MultiUserSettings =
             serde_json::from_value(launcher_state["multi_user_config"].clone()).unwrap();
         assert!(multi_user.enabled);
         assert_eq!(multi_user.tls_config.unwrap().tls_port, Some(12100));
@@ -1135,7 +1068,7 @@ mod tests {
     /// and the next save overwrites the file.
     #[test]
     fn the_shared_types_accept_keys_they_do_not_know() {
-        let multi_user: MultiUserSettings<serde_json::Value> = serde_json::from_str(
+        let multi_user: MultiUserSettings = serde_json::from_str(
             r#"{"enabled": true, "smtp_config": null, "future_key": 1,
                 "tls_config": {"enabled": true, "cert_file_path": "/c", "key_file_path": "/k",
                                "tls_port": 12100, "future_tls_key": "x"}}"#,
@@ -1158,13 +1091,23 @@ mod tests {
                 "multi_user_config.tls_config.tls_prot",
             ),
             (
-                &SMTP_FILE.replace(r#""port": 465,"#, r#""port": 465, "hots": "x","#),
-                "multi_user_config.smtp_config.hots",
+                r#"{"multi_user_config": {"enabled": true,
+                    "smtp_config": {"host": "smtp.example.org", "port": 465}}}"#,
+                "multi_user_config.smtp_config",
             ),
         ] {
             let err = parse(json).unwrap_err().to_string();
             assert!(err.contains(&format!("unknown key `{key}`")), "{err}");
         }
+    }
+
+    /// The deploy configs carried `"smtp_config": null` before the executor sent no email.
+    /// A host set up from them must still start: the null sets nothing.
+    #[test]
+    fn a_null_smtp_config_is_accepted() {
+        let file = parse(r#"{"multi_user_config": {"enabled": true, "smtp_config": null}}"#)
+            .expect("a null smtp_config sets nothing");
+        assert!(file.multi_user_config.unwrap().enabled);
     }
 
     /// `"app_data_path": ""` would parse and keep the executor's default
@@ -1174,7 +1117,7 @@ mod tests {
     fn an_empty_or_whitespace_only_string_value_is_rejected() {
         let tls = |cert: &str| {
             format!(
-                r#"{{"multi_user_config": {{"enabled": true, "smtp_config": null,
+                r#"{{"multi_user_config": {{"enabled": true,
                     "tls_config": {{"enabled": true, "cert_file_path": "{cert}",
                                    "key_file_path": "/k", "tls_port": null}}}}}}"#
             )
@@ -1189,10 +1132,6 @@ mod tests {
                 (
                     tls(blank_json.trim_matches('"')),
                     "multi_user_config.tls_config.cert_file_path",
-                ),
-                (
-                    SMTP_FILE.replace(r#""smtp.example""#, &blank_json),
-                    "multi_user_config.smtp_config.host",
                 ),
                 (
                     format!(r#"{{"log_config": {{"holochain": {blank_json}}}}}"#),
@@ -1211,14 +1150,6 @@ mod tests {
             }
         }
         assert!(parse(&tls("/c")).is_ok());
-    }
-
-    #[test]
-    fn an_inline_smtp_password_is_rejected() {
-        let err = parse(&SMTP_FILE.replace(r#""port": 465,"#, r#""port": 465, "password": "x","#))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("smtp_config.password is not allowed"), "{err}");
     }
 
     #[test]
@@ -1274,40 +1205,17 @@ mod tests {
     }
 
     #[test]
-    fn smtp_settings_and_the_password_reach_ad4m_config() {
-        let file = parse(SMTP_FILE).unwrap();
-        let secrets = ExecutorSecrets {
-            smtp_password: Some("pw".into()),
-            ..Default::default()
-        };
-        let config = file.to_ad4m_config(&secrets).unwrap();
-        let smtp = config.smtp_config.expect("smtp_config is set");
-        assert_eq!(
-            (
-                smtp.enabled,
-                smtp.host.as_str(),
-                smtp.port,
-                smtp.password.as_str()
-            ),
-            (true, "smtp.example", 465, "pw")
-        );
+    fn multi_user_settings_reach_ad4m_config() {
+        let file = parse(r#"{"port": 12400, "multi_user_config": {"enabled": true}}"#).unwrap();
+        let config = file.to_ad4m_config(&ExecutorSecrets::default()).unwrap();
         assert_eq!(config.enable_multi_user, Some(true));
         assert_eq!(config.port, Some(12400));
     }
 
     #[test]
-    fn enabled_smtp_without_a_password_is_an_error() {
-        let file = parse(SMTP_FILE).unwrap();
-        assert!(matches!(
-            file.to_ad4m_config(&ExecutorSecrets::default()),
-            Err(ConfigFileError::MissingSmtpPassword)
-        ));
-    }
-
-    #[test]
     fn the_tls_port_defaults_to_the_main_port_plus_one() {
         let file = parse(
-            r#"{"port": 12400, "multi_user_config": {"enabled": false, "smtp_config": null,
+            r#"{"port": 12400, "multi_user_config": {"enabled": false,
                 "tls_config": {"enabled": true, "cert_file_path": "c", "key_file_path": "k",
                                "tls_port": null}}}"#,
         )
@@ -1389,16 +1297,14 @@ mod tests {
             assert!(err.to_string().contains("is empty"), "{err}");
         }
 
-        let file = ExecutorConfigFile::default();
         let path = path.to_string_lossy().into_owned();
         for (var, value) in [
             ("AD4M_ADMIN_CREDENTIAL_FILE", path.as_str()),
             ("AD4M_ADMIN_CREDENTIAL", ""),
-            ("AD4M_SMTP_PASSWORD", ""),
             ("AD4M_UNLOCK_PASSPHRASE_FILE", path.as_str()),
         ] {
             let env = |name: &str| (name == var).then(|| value.to_string());
-            let err = ExecutorSecrets::from_env(env, &file)
+            let err = ExecutorSecrets::from_env(env)
                 .err()
                 .unwrap_or_else(|| panic!("empty {var} is accepted"));
             assert!(err.to_string().contains("is empty"), "{var}: {err}");
@@ -1408,22 +1314,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn secrets_come_from_the_environment_before_the_config_file() {
+    fn secrets_come_from_the_environment() {
         let dir = scratch_dir("env");
-        let from_config = dir.join("smtp-from-config");
-        let from_env = dir.join("smtp-from-env");
+        let admin_file = dir.join("admin-from-file");
         let unlock = dir.join("unlock");
-        write_secret(&from_config, "config-pw\n", 0o600);
-        write_secret(&from_env, "env-file-pw\n", 0o400);
+        write_secret(&admin_file, "admin-file-pw\n", 0o400);
         write_secret(&unlock, "passphrase\n", 0o600);
-        let mut file = parse(SMTP_FILE).unwrap();
-        file.multi_user_config
-            .as_mut()
-            .unwrap()
-            .smtp_config
-            .as_mut()
-            .unwrap()
-            .password_file = Some(from_config.to_string_lossy().into_owned());
 
         let env_of = |vars: Vec<(&'static str, String)>| {
             move |name: &str| {
@@ -1433,17 +1329,15 @@ mod tests {
             }
         };
 
-        let secrets = ExecutorSecrets::from_env(env_of(vec![]), &file).unwrap();
-        assert_eq!(secrets.smtp_password.as_deref(), Some("config-pw"));
+        let secrets = ExecutorSecrets::from_env(env_of(vec![])).unwrap();
         assert!(secrets.admin_credential.is_none());
         assert_eq!(secrets.unlock_passphrase, None);
 
         // The custody credential never comes from the environment: either variable set is an
         // error that names it, and never echoes the value.
         for variable in crate::config::CUSTODY_CREDENTIAL_VARIABLES {
-            let error =
-                ExecutorSecrets::from_env(env_of(vec![(variable, "custody".to_string())]), &file)
-                    .expect_err("the custody credential in the environment is refused");
+            let error = ExecutorSecrets::from_env(env_of(vec![(variable, "custody".to_string())]))
+                .expect_err("the custody credential in the environment is refused");
             let message = error.to_string();
             assert!(message.contains(variable), "{message}");
             assert!(message.contains("first line of stdin"), "{message}");
@@ -1456,7 +1350,7 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             for variable in crate::config::CUSTODY_CREDENTIAL_VARIABLES {
                 std::env::set_var(variable, std::ffi::OsStr::from_bytes(b"cus\xFFtody"));
-                let error = ExecutorSecrets::from_env(process_env, &file);
+                let error = ExecutorSecrets::from_env(process_env);
                 std::env::remove_var(variable);
                 let message = error
                     .expect_err("a non-Unicode custody variable is refused")
@@ -1466,36 +1360,31 @@ mod tests {
         }
 
         let path = |p: &PathBuf| p.to_string_lossy().into_owned();
-        let secrets = ExecutorSecrets::from_env(
-            env_of(vec![
-                ("AD4M_SMTP_PASSWORD_FILE", path(&from_env)),
-                ("AD4M_UNLOCK_PASSPHRASE_FILE", path(&unlock)),
-                ("AD4M_ADMIN_CREDENTIAL_FILE", path(&unlock)),
-            ]),
-            &file,
-        )
+        let secrets = ExecutorSecrets::from_env(env_of(vec![
+            ("AD4M_UNLOCK_PASSPHRASE_FILE", path(&unlock)),
+            ("AD4M_ADMIN_CREDENTIAL_FILE", path(&admin_file)),
+        ]))
         .unwrap();
-        assert_eq!(secrets.smtp_password.as_deref(), Some("env-file-pw"));
         assert_eq!(secrets.unlock_passphrase.as_deref(), Some("passphrase"));
         assert!(secrets
             .admin_credential
             .as_ref()
-            .is_some_and(|c| c.expose_for_compare("passphrase")));
+            .is_some_and(|c| c.expose_for_compare("admin-file-pw")));
 
-        let secrets = ExecutorSecrets::from_env(
-            env_of(vec![("AD4M_SMTP_PASSWORD", "env-pw".to_string())]),
-            &file,
-        )
+        let secrets = ExecutorSecrets::from_env(env_of(vec![(
+            "AD4M_ADMIN_CREDENTIAL",
+            "env-pw".to_string(),
+        )]))
         .unwrap();
-        assert_eq!(secrets.smtp_password.as_deref(), Some("env-pw"));
+        assert!(secrets
+            .admin_credential
+            .as_ref()
+            .is_some_and(|c| c.expose_for_compare("env-pw")));
 
-        let err = ExecutorSecrets::from_env(
-            env_of(vec![
-                ("AD4M_SMTP_PASSWORD", "env-pw".to_string()),
-                ("AD4M_SMTP_PASSWORD_FILE", path(&from_env)),
-            ]),
-            &file,
-        )
+        let err = ExecutorSecrets::from_env(env_of(vec![
+            ("AD4M_ADMIN_CREDENTIAL", "env-pw".to_string()),
+            ("AD4M_ADMIN_CREDENTIAL_FILE", path(&admin_file)),
+        ]))
         .unwrap_err();
         assert!(matches!(
             err,

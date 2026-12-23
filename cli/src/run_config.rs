@@ -600,7 +600,7 @@ impl RunArgs {
         let file = self.merged_file()?;
         let pinned = self.pinned_keys();
         let mut secrets =
-            ExecutorSecrets::from_env(env, &file).context("cannot read the executor's secrets")?;
+            ExecutorSecrets::from_env(env).context("cannot read the executor's secrets")?;
         // A flag beats the environment, as for every other setting.
         if let Some(credential) = &self.admin_credential {
             secrets.admin_credential = Some(credential.clone().into());
@@ -1074,7 +1074,6 @@ pub(crate) mod tests {
             auto_permit_cap_requests: Some(true),
             multi_user_config: Some(MultiUserSettings {
                 enabled: true,
-                smtp_config: None,
                 tls_config: Some(TlsSettings {
                     enabled: true,
                     cert_file_path: "/a/cert".into(),
@@ -1126,7 +1125,6 @@ pub(crate) mod tests {
         leaves(&file_json, String::new(), &mut keys);
         let flagless = [
             "/log_config/holochain",
-            "/multi_user_config/smtp_config",
             "/multi_user_config/tls_config/enabled",
             // A list: `identity_store_keys_take_a_comma_separated_list` covers it.
             "/identity/storeKeys",
@@ -1372,7 +1370,7 @@ pub(crate) mod tests {
         let dir = scratch_dir("tls");
         let config = write_config(
             &dir,
-            r#"{"port": 14400, "multi_user_config": {"enabled": true, "smtp_config": null,
+            r#"{"port": 14400, "multi_user_config": {"enabled": true,
                 "tls_config": {"enabled": true, "cert_file_path": "/file/cert.pem",
                                "key_file_path": "/file/key.pem", "tls_port": null}}}"#,
         );
@@ -1440,16 +1438,11 @@ pub(crate) mod tests {
     fn secrets_come_from_files_and_config_print_redacts_them() {
         let _env = lock_env();
         let dir = scratch_dir("secrets");
-        let smtp = write_secret(&dir.join("smtp"), "smtp-secret\n");
         let admin = write_secret(&dir.join("admin"), "admin-secret\n");
         let unlock = write_secret(&dir.join("unlock"), "unlock-secret\n");
         let config = write_config(
             &dir,
-            &format!(
-                r#"{{"multi_user_config": {{"enabled": true, "tls_config": null,
-                    "smtp_config": {{"enabled": true, "host": "smtp.example", "port": 465,
-                        "username": "u", "from_address": "f", "password_file": "{smtp}"}}}}}}"#
-            ),
+            &format!(r#"{{"multi_user_config": {{"enabled": true, "tls_config": null}}}}"#),
         );
         let resolved = resolve(
             &["--config", &config],
@@ -1460,24 +1453,18 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(credential_is(&resolved, "admin-secret"));
-        assert_eq!(
-            resolved.config.smtp_config.as_ref().unwrap().password,
-            "smtp-secret"
-        );
         assert_eq!(resolved.unlock_passphrase.as_deref(), Some("unlock-secret"));
 
         let printed = serde_json::to_string_pretty(&resolved.redacted_json()).unwrap();
-        for secret in ["smtp-secret", "admin-secret", "unlock-secret"] {
+        for secret in ["admin-secret", "unlock-secret"] {
             assert!(!printed.contains(secret), "{printed}");
         }
         let json = resolved.redacted_json();
         assert_eq!(json["adminCredential"], REDACTED);
-        assert_eq!(json["smtpConfig"]["password"], REDACTED);
         assert_eq!(json["unlockPassphrase"], REDACTED);
-        assert_eq!(json["smtpConfig"]["host"], "smtp.example");
         // The config names its file, whose folder name holds "secret": check the values.
         let debug = format!("{:?}", resolved.config);
-        for secret in ["smtp-secret", "admin-secret", "unlock-secret"] {
+        for secret in ["admin-secret", "unlock-secret"] {
             assert!(!debug.contains(secret), "{debug}");
         }
 

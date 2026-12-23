@@ -6,7 +6,6 @@ pub mod config;
 pub mod config_file;
 pub mod config_rpc;
 pub mod content_hash;
-pub mod email_service;
 pub mod entanglement_service;
 pub mod exit;
 #[cfg(unix)]
@@ -60,7 +59,7 @@ pub mod types;
 use std::thread::JoinHandle;
 
 use deno_core::error::AnyError;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 
 use crate::prolog_service::init_prolog_service;
 use crate::{
@@ -791,18 +790,6 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
             .migrate_notification_owners(&main_agent_did)
             .expect("Failed to migrate notification owners");
     }
-
-    // Spawn background task to clean up expired verification codes every 5 minutes
-    tokio::spawn(async {
-        loop {
-            tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
-            if let Err(e) = crate::db_backend::db_backend().cleanup_expired_codes() {
-                error!("Failed to cleanup expired verification codes: {}", e);
-            } else {
-                debug!("Cleaned up expired verification codes");
-            }
-        }
-    });
 
     // Tenants: a joining device key becomes active once the person's log lists it, a join
     // that never completes expires, and a key the log revoked ends its tenant (AR-05 4.6, 4.8).

@@ -3,7 +3,7 @@ use super::core::{
     ModelType,
 };
 use crate::agent::capabilities::{AuthInfo, Capability};
-use crate::agent::signatures::verify_or_false;
+use crate::agent::signatures::{verify_or_false, verify_own_or_false};
 use crate::secret::Secret;
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
@@ -44,6 +44,9 @@ pub struct RequestContext {
     /// ended. `None` outside the WS RPC dispatcher — those calls are not
     /// per-connection limited.
     pub query_slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// The `Origin` header the WS RPC connection opened with, when it had one. `None` outside
+    /// the WS RPC socket, and for a client that sends none (a native one).
+    pub origin: Option<String>,
 }
 
 impl RequestContext {
@@ -66,6 +69,7 @@ impl RequestContext {
             peer: None,
             client_ip: None,
             query_slots: None,
+            origin: None,
         })
     }
 
@@ -105,6 +109,7 @@ impl RequestContext {
             peer: None,
             client_ip: None,
             query_slots: None,
+            origin: None,
         }
     }
 
@@ -200,7 +205,7 @@ pub struct AuthInfoInput {
     pub user_did: Option<String>,
 }
 
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
+#[derive(Default, Debug, Deserialize, Serialize, Clone, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CapabilityInput {
@@ -621,8 +626,56 @@ impl From<Expression<Perspective>> for PerspectiveExpression {
 }
 
 impl PerspectiveExpression {
+    /// The `(did:key, anchor)` signers of the signal and of its links whose signature holds:
+    /// the ones whose verdict only waits for a key log the key map may not hold yet
+    /// ([`crate::identity::prepare_signers`]). A signature that fails is `invalid` whatever any
+    /// log says, so it costs no lookup.
+    pub fn signers_to_prepare(&self) -> Vec<(String, Option<u64>)> {
+        let links: Vec<crate::types::LinkExpression> =
+            self.data.links.iter().cloned().map(Into::into).collect();
+        let mut signers = crate::identity::signers_to_prepare(&links);
+        let envelope = Expression::<Perspective> {
+            author: self.author.clone(),
+            data: self.data.clone(),
+            proof: self.proof.plain(),
+            timestamp: self.timestamp.clone(),
+        };
+        if crate::agent::signatures::signature_holds(&envelope) {
+            signers.push((self.author.clone(), self.proof.anchor));
+        }
+        signers
+    }
+
+    /// Whether [`PerspectiveExpression::verify_signatures`] left the signal or one of its
+    /// links unverified although a signature holds: its signer's log may be one this executor
+    /// has not read yet.
+    pub fn awaits_signer_logs(&self) -> bool {
+        let verified = self.proof.valid == Some(true)
+            && self.data.links.iter().all(|l| l.proof.valid == Some(true));
+        !verified && !self.signers_to_prepare().is_empty()
+    }
+
     pub fn verify_signatures(&mut self) {
-        self.data.verify_link_signatures();
+        self.verify_with(false);
+    }
+
+    /// [`PerspectiveExpression::verify_signatures`] for a signal this executor's own agent signed
+    /// in the call that routes it to the agents here (`neighbourhood.sendSignal`, the loopback and
+    /// local delivery of `neighbourhood.sendBroadcast`): it needs no head the store confirmed
+    /// within the window ([`crate::identity::check_signed_own`]), as a link signed by a write
+    /// does not. Never for a signal that arrived from a peer.
+    pub fn verify_own_signatures(&mut self) {
+        self.verify_with(true);
+    }
+
+    fn verify_with(&mut self, own: bool) {
+        for link in &mut self.data.links {
+            if own {
+                link.verify_signature_own();
+            } else {
+                link.verify_signature();
+            }
+        }
 
         let perspective_expression = Expression::<Perspective> {
             author: self.author.clone(),
@@ -631,10 +684,12 @@ impl PerspectiveExpression {
             timestamp: self.timestamp.clone(),
         };
 
-        let valid = verify_or_false(
-            &perspective_expression,
-            "PerspectiveExpression::verify_signatures",
-        );
+        let context = "PerspectiveExpression::verify_signatures";
+        let valid = if own {
+            verify_own_or_false(&perspective_expression, context)
+        } else {
+            verify_or_false(&perspective_expression, context)
+        };
 
         self.proof.valid = Some(valid);
         self.proof.invalid = Some(!valid);
@@ -787,7 +842,7 @@ pub struct Resource {
     pub pointers: Vec<String>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone, TS)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ResourceInput {
@@ -809,7 +864,7 @@ pub struct RuntimeInfo {
     pub features: Vec<String>,
     /// The public universe this executor runs on, with the URLs in use: `name`, `seedHash`,
     /// `holochainBootstrap`, `holochainRelay`, `hostingIndex`, `identityStore`, `linkServer`,
-    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `unytBootstrapUrl`,
+    /// `bootstrapStoreGateway`, `unytTrustedSigners` and, when the seed sets them, `identityServices`, `unytBootstrapUrl`,
     /// `unytRelayUrl`, `unytAuthUrl`.
     pub universe: UniverseDescriptor,
 }
@@ -837,6 +892,10 @@ pub struct UniverseDescriptor {
     pub link_server: String,
     /// The gateway URL the bootstrap store (language bundles) is fetched through.
     pub bootstrap_store_gateway: String,
+    /// The base URL (no path) of the universe's identity services, when it has them: the email
+    /// check a new identity needs (`{identityServices}/api/vouch`). The local universe has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_services: Option<String>,
     /// The Unyt signers this universe's `unytJoin` accepts.
     pub unyt_trusted_signers: Vec<String>,
     /// The seed's Unyt bootstrap URL for a non-MainNet signer, when the universe sets one.
@@ -921,14 +980,6 @@ impl From<crate::types::UserInfo> for UserInfo {
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct UserCreationResult {
-    pub did: String,
-    pub success: bool,
-    pub error: Option<String>,
-}
-
-#[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
 pub struct UserStatistics {
     /// `None` for an account that has no email.
     pub email: Option<String>,
@@ -938,15 +989,6 @@ pub struct UserStatistics {
     pub remaining_credits: String,
     pub free_access: bool,
     pub hot_wallet_address: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct VerificationRequestResult {
-    pub success: bool,
-    pub message: String,
-    pub requires_password: bool,
-    pub is_existing_user: bool,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone, TS)]
@@ -1298,4 +1340,83 @@ pub struct QuerySubscriptionUpdate {
 pub struct QueryUpdatesLagged {
     #[ts(type = "true")]
     pub lagged: bool,
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+    use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+    use crate::identity::cache::KelCache;
+    use crate::identity::resolver::Resolver;
+    use ad4m_identity_core::build::Signer;
+    use std::sync::Arc;
+
+    /// A telepresence signal signed by a device key of a person whose log this executor has not
+    /// read (a tenant of another executor) is unverified by the sync check. It verifies once the
+    /// signer's log is read: `prepare_signers` reads it first.
+    #[tokio::test]
+    async fn a_signal_by_a_device_of_an_unread_log_verifies_after_the_log_is_read() {
+        let log = TestLog::new(171);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(
+                dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let resolver = Arc::new(Resolver::new(cache, store, None, false));
+
+        let key = log.device.key();
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let data = Perspective { links: vec![] };
+        let bytes = crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, 0).unwrap();
+        let mut signal = PerspectiveExpression {
+            author: format!("did:key:{key}"),
+            data,
+            proof: DecoratedExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode(log.device.sign(&bytes)),
+                valid: None,
+                invalid: None,
+                anchor: Some(0),
+            },
+            timestamp,
+        };
+
+        signal.verify_signatures();
+        assert_eq!(signal.proof.valid, Some(false), "the log is not read yet");
+        assert!(signal.awaits_signer_logs());
+
+        crate::identity::with_test_resolver(resolver, async {
+            let _hold = crate::identity::prepare_signers(&signal.signers_to_prepare()).await;
+            signal.verify_signatures();
+        })
+        .await;
+        assert_eq!(signal.proof.valid, Some(true), "the log is read");
+        assert!(!signal.awaits_signer_logs());
+    }
+
+    /// A bad signature costs no log read and is not awaited.
+    #[test]
+    fn a_signal_with_a_bad_signature_awaits_nothing() {
+        let log = TestLog::new(172);
+        let key = log.device.key();
+        let mut signal = PerspectiveExpression {
+            author: format!("did:key:{key}"),
+            data: Perspective { links: vec![] },
+            proof: DecoratedExpressionProof {
+                key: format!("did:key:{key}#{key}"),
+                signature: hex::encode([0u8; 64]),
+                valid: None,
+                invalid: None,
+                anchor: Some(0),
+            },
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        };
+        signal.verify_signatures();
+        assert_eq!(signal.proof.valid, Some(false));
+        assert!(!signal.awaits_signer_logs());
+    }
 }

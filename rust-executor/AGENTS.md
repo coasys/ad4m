@@ -62,7 +62,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 | `metrics.rs` | Resource counters for `GET /metrics` (`api/metrics.rs`): `PerspectiveCounters` on each `PerspectiveInstance` (`metrics` field), `LanguageCallStats` on each `LanguageRuntimeHandle`, `UserCounters` per acting DID, two executor-wide gauges. Hot paths only add to atomics; a client query counts from `query_gate` until its `EvalStop` drops; link writes count in `write_link_diff`, for the caller of the RPC request (`metrics::as_caller` in `HandlerMap::dispatch`); gauges owned elsewhere (subscriptions, owners, store bytes) are read at scrape time | — |
 | `pubsub.rs` | Global broadcast bus: one channel of typed events (`events.rs`: `Topic`, `Audience`, `Event`) for every event (live query updates too, as `Event::for_connection`); feeds `api/events_ws.rs` | `src/api/AGENTS.md` |
 | `types/` | `core.rs` = domain types (Link, Expression, Perspective…), `domain.rs` = wire/input types; some duplicates, see spec item 5 | — |
-| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `email_service.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt alliance DNA + HoloFuel (HF) payments | — |
+| `runtime_service/`, `entanglement_service/`, `neighbourhoods.rs`, `billing.rs`, `user_management.rs`, `unyt_service.rs`, `wallet.rs`, `perspective_snapshot.rs`, `logging.rs` | Smaller services; `unyt_service.rs` = Unyt alliance DNA + HoloFuel (HF) payments | — |
 
 ## Cross-cutting facts you need before editing
 
@@ -133,10 +133,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **Agents and sessions**: an executor hosts N agents, and **an agent is its DID**.
   `AgentContext` (`agent/mod.rs`) is `main_agent()` (agent #0, `is_main_agent()`) or
   `managed(did)` (`managed_did()`). An email is only the optional login name of the user account that owns a managed
-  agent (`users.did` is the primary key, `users.email` is nullable and unique): it resolves to the DID once, where a caller names an address (login, signup, email
-  verification, the language host's `*ForUser(email)` ops) via
-  `AgentService::did_for_email` / `managed_agent_for_email`. The operator's `user.*` calls and `runtime.computeLog { userDid }` name the user by DID, so an account with no email is reachable. Code that needs an address (SMTP,
-  hosting info) looks it up with `AgentService::email_for_did` and handles `None`; the profile directory is named by the email, else by the DID with `:` as `_` (`profile_dir_name`). A wallet that cannot rename keys (a shared wallet) names a managed key by email, so it refuses an account with none.
+  agent (`users.did` is the primary key, `users.email` is nullable and unique): it resolves to the DID once, where a caller names an address (a capability request, the language host's `*ForUser(email)` ops) via
+  `AgentService::did_for_email` / `managed_agent_for_email`. The operator's `user.*` calls and `runtime.computeLog { userDid }` name the user by DID, so an account with no email is reachable. Code that needs an address (hosting info) looks it up with `AgentService::email_for_did` and handles `None`; the profile directory is named by the email, else by the DID with `:` as `_` (`profile_dir_name`). A wallet that cannot rename keys (a shared wallet) names a managed key by email, so it refuses an account with none.
   `agent/session.rs` opens one `Session` per connection: `Principal::Operator` (the admin
   credential: the executor's administrator role, not an agent), `Principal::Agent(AgentContext)`
   (a grant on the main agent or on a managed agent, by DID), or `Principal::Anonymous`.
@@ -149,7 +147,7 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   exp, nonce, sub` only). A grant names its agent by `agent_did` (`NULL` = the main agent); a
   token's `sub` must name the same agent: none for the main agent, the DID for a managed agent.
   Both mint paths go through `grants::mint`: the app capability flow (a grant on the main agent)
-  and a user login (an auto-approved grant on that user's agent). The admin credential is no
+  and a key login (`user.loginWithKey`, an auto-approved grant on that user's agent). The admin credential is no
   token. Revoking or removing a grant cancels its `ended` token, which every socket of the
   session watches through `Session::ended()`. Start-up drops expired rows. The app registry of
   executors before grants (`apps_data.json`) is not read: no migration exists. Tests mint with
@@ -182,11 +180,15 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
   it carries the approving session's binding and grant id (`pending::Approval`): `revoke_key`,
   `revoke_identity` and `revoke_agent_except` first drop the approvals they would end
   (`PendingRequests::drop_*`, same selection as the grants, `keep`/`before` on the approval's
-  time), and select and end the grants (in memory) under the lock an approval and a redemption
-  take, so a redemption lands before the selection (its grant is in it) or finds the approver ended. The selection takes
+  time), under the lock a redemption mints under: a redemption lands before (its grant is
+  in the selection) or finds no request, or finds its approving grant ended. The selection takes
   expired grants too: a renewal writes its later expiry before it publishes it, so a grant
   whose old expiry passed is still ended, and the renewal then finds it ended. `generate_capability_token` also refuses an
   approval whose session's grant no longer holds. An approval from a session with no key binding (the admin credential) carries none and stays. An approval from a key-bound session, a key-login operator included, carries that binding and drops with the grant.
+- **Web key login** (`identity/connect.rs`): a statement with `client: web` answers a one-time
+  code (60 s, single use, bound to a PKCE S256 `codeChallenge`), and `user.redeemCode` gives the
+  session for the verifier. A web login never holds the operator role; no app registry is read:
+  `src/identity/AGENTS.md`.
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,
   `AgentService::wallet_key_for_did` finds it (cached). A shared wallet cannot name keys, so there
@@ -316,6 +318,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - New directory ⇒ add an `AGENTS.md` (≤ 40 lines: purpose, files, entry points, invariants,
   "do not"). No `CLAUDE.md` (see the root `AGENTS.md`).
 - Mechanical moves and behaviour changes in separate commits.
+- A transaction of `Ad4mDb` begins with `db::begin_write` (immediate), never `unchecked_transaction`:
+  the key-log cache writes `ad4m_db.sqlite` through connections of its own, and a deferred
+  read-then-write transaction fails at once with `database is locked` while one of them commits.
 
 ## Lib-test prerequisites and target dirs
 

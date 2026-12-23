@@ -12,7 +12,7 @@ An **executor service** is a Rust module inside the executor that is not a langu
 - [Holochain service](holochain.md): the embedded conductor that Holochain languages and the Unyt DNA run on.
 - [Billing and hosting](billing-and-hosting.md): compute credits per managed agent, host rates, top-ups through the Unyt DNA, automatic HoloFuel payout to the host owner.
 
-Email and the **runtime service** (bootstrap seed, trust and friend lists, notifications, `runtime.*` calls) have no page of their own; see the table below.
+The **runtime service** (bootstrap seed, trust and friend lists, notifications, `runtime.*` calls) has no page of their own; see the table below.
 
 <details><summary>How it works</summary>
 
@@ -22,7 +22,6 @@ Email and the **runtime service** (bootstrap seed, trust and friend lists, notif
 | SFU | `get_sfu_service()` | `api/sfu_ws.rs` (`sfu.*`) | no |
 | Holochain | `get_holochain_service()` and two softer accessors | none of its own | yes, 15 ops |
 | Billing / Unyt | free functions in `billing.rs`, `unyt_service.rs`, `hosting_payout.rs` | `api/hosting_ws.rs` (`hosting.*`), `runtime.unyt*`, `runtime.setHostRates` | not directly; the Unyt app through the Holochain ops |
-| Email | `EmailService` | through user signup and login | no |
 | Runtime | `RuntimeService` (seed, trusted agents, known link languages, friends, outbox) | `api/runtime_ws.rs` (`runtime.*`: info, quit, restart, friends, notifications, export and import, link-language templates) | yes: `friends`, `add_message_outbox`, `get_trusted_agents` ops |
 
 Direct messages are not implemented: `runtime.sendFriendMessage` answers 501, and `runtime.inbox` answers an empty list ([runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs)).
@@ -37,7 +36,7 @@ The order in which `run()` starts the services is on [Executor startup](../start
 
 - [rust-executor/src/lib.rs](../../../../rust-executor/src/lib.rs): `run()`, `holochain_signal_receiver`, `build_sfu_gossip`.
 - [rust-executor/src/ai_service/](../../../../rust-executor/src/ai_service), [rust-executor/src/sfu/](../../../../rust-executor/src/sfu), [rust-executor/src/holochain_service/](../../../../rust-executor/src/holochain_service).
-- [rust-executor/src/billing.rs](../../../../rust-executor/src/billing.rs), [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs), [rust-executor/src/email_service.rs](../../../../rust-executor/src/email_service.rs).
+- [rust-executor/src/billing.rs](../../../../rust-executor/src/billing.rs), [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs).
 - [rust-executor/src/runtime_service/mod.rs](../../../../rust-executor/src/runtime_service/mod.rs): `BootstrapSeed`, `RuntimeService`; [runtime_service_extension.rs](../../../../rust-executor/src/runtime_service/runtime_service_extension.rs): its ops; [api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): `runtime.*`.
 - [rust-executor/AGENTS.md](../../../../rust-executor/AGENTS.md): module map.
 

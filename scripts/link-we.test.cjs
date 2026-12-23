@@ -14,10 +14,11 @@ function fixture(deps) {
   const we = path.join(dir, 'we')
   const root = path.join(dir, 'ad4m')
   const app = path.join(we, 'apps/app')
-  for (const folder of ['core', 'connect']) fs.mkdirSync(path.join(root, folder), { recursive: true })
+  for (const folder of ['core', 'connect-lib', 'identity-wasm']) fs.mkdirSync(path.join(root, folder), { recursive: true })
   fs.mkdirSync(path.join(app, 'node_modules/@coasys'), { recursive: true })
   fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ devDependencies: deps }))
-  for (const name of Object.keys(deps)) {
+  for (const [name, spec] of Object.entries(deps)) {
+    if (spec.startsWith('workspace:')) continue
     const published = path.join(we, 'node_modules/.pnpm', name.replace('/', '+'))
     fs.mkdirSync(published, { recursive: true })
     fs.symlinkSync(published, path.join(app, 'node_modules', name), 'dir')
@@ -28,12 +29,26 @@ function fixture(deps) {
 }
 
 test('links every @coasys dependency to the in-tree package', () => {
-  const { we, root, installed } = fixture({ '@coasys/ad4m': '*', '@coasys/ad4m-connect': '*' })
+  const { we, root, installed } = fixture({
+    '@coasys/ad4m': '*',
+    '@coasys/connect': '*',
+    '@coasys/identity-wasm': '*',
+  })
   assert.throws(() => check(we, root), /@coasys\/ad4m resolves to/)
   link(we, root)
   check(we, root)
   assert.equal(fs.realpathSync(installed('@coasys/ad4m')), fs.realpathSync(path.join(root, 'core')))
-  assert.equal(fs.realpathSync(installed('@coasys/ad4m-connect')), fs.realpathSync(path.join(root, 'connect')))
+  assert.equal(fs.realpathSync(installed('@coasys/connect')), fs.realpathSync(path.join(root, 'connect-lib')))
+  assert.equal(
+    fs.realpathSync(installed('@coasys/identity-wasm')),
+    fs.realpathSync(path.join(root, 'identity-wasm')),
+  )
+})
+
+test('leaves a WE workspace package named @coasys alone', () => {
+  const { we, root } = fixture({ '@coasys/ad4m': '*', '@coasys/identity-portal': 'workspace:*' })
+  link(we, root)
+  check(we, root)
 })
 
 test('fails on an @coasys package ad4m has no source for', () => {

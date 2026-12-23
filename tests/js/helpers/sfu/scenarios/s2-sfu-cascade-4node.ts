@@ -67,6 +67,7 @@ export const s2SfuCascade4Node: Scenario = {
       await sleep(3_000);
 
       clusterSessions = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.did,
           admin: n.client,
