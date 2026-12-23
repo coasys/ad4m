@@ -505,7 +505,9 @@ tasks: string[] = [];
 Assigning the array (`board.tasks = [c, a, b]` then `save()`, or `setTasks([c, a, b])`) writes an
 ordering entry for every member, including one that was just appended. `addTasks(c)` does the same
 for that one member: it records the new member at the end, rather than leaving it to link
-timestamps. Concurrent reorders by different agents merge rather than overwrite each other.
+timestamps. An `add*` that declares an interaction `adder` invokes that interaction instead of
+`addLink` and records no position. Concurrent reorders by different agents merge rather than
+overwrite each other.
 
 The member links decide what is in the relation; the entries decide only where things go. A member
 with no entry is still returned, after every positioned member. A member has no entry when it was

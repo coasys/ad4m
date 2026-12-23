@@ -1168,7 +1168,9 @@ export interface RelationOptions {
      * Setting this emits `ad4m://ordering` on the property shape. The executor
      * records a position on `set*` and on `add*`, and reads that chain back.
      * Assign the array in the order you want, or append one member at a time;
-     * both come back in that order. A member written with no entry — raw
+     * both come back in that order. An `add*` whose relation declares an
+     * interaction `adder` runs that interaction instead of `addLink`, and
+     * records no position for that call. A member written with no entry — raw
      * `perspective.add`, or a peer that does not record the strategy — is still
      * returned, after the positioned members.
      *
