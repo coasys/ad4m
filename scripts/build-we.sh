@@ -19,9 +19,10 @@
 # scripts/universe-seed.cjs seals it for a staging or production release, and the committed default is
 # development's). This script gives it to WE as WE_UNIVERSE, so the app's name,
 # application id and executor data folder are the universe's, and the Android app is built with the
-# identity store of that seed (scripts/we-store-config.cjs). Nothing in the build reads the universe
+# identity store of that seed (scripts/we-store-config.cjs). It gives it as COASYS_ENV too, so the
+# app's origin and identity site are the universe's. Nothing in the build reads the universe
 # from anywhere else. The build fails when the built app, or the executor in it, does not hold the
-# universe's store, name and id.
+# universe's store, name and id, or when the web build does not open the universe's identity site.
 # The files to release are copied to target/we/<target>/ (the web build stays in
 # we/apps/we-web/dist).
 #
@@ -115,6 +116,9 @@ if [ -n "${WE_UNIVERSE:-}" ] && [ "$WE_UNIVERSE" != "$seed_universe" ]; then
   fail "WE_UNIVERSE is $WE_UNIVERSE, and the seed of this checkout is a $seed_universe seed: a build has the universe of its seed"
 fi
 export WE_UNIVERSE="$seed_universe"
+# WE takes the app's origin and the identity site's origin from apps/we-web/config/<COASYS_ENV>.json,
+# whose names are the universes', and falls back to staging's when it is unset.
+export COASYS_ENV="$WE_UNIVERSE"
 case "$target" in
   android)
     store="$(node "$root/scripts/we-store-config.cjs")"
@@ -216,6 +220,12 @@ case "$target" in
   web)
     export WE_DEV_FEATURES="${WE_DEV_FEATURES:-false}"
     build_we build
+    # The value WE compiles in, quoted as JSON or as the minifier writes it, not any mention of the
+    # origin: https://coasys.id is also in the DID context and the CSP of every build.
+    identity_origin="$(node -p 'require(process.argv[1]).identityOrigin' "$we/apps/we-web/config/$COASYS_ENV.json")"
+    quote="[\"'\`]"
+    grep -rqE "identityOrigin${quote}?:${quote}${identity_origin//./\\.}${quote}" "$we/apps/we-web/dist" ||
+      fail "the web build does not open $identity_origin, the identity site of the $WE_UNIVERSE universe"
     AD4M_SHA="$(git -C "$root" rev-parse HEAD)" WE_SHA="$(git -C "$we" rev-parse HEAD)" \
       node "$root/scripts/we-build-info.cjs" "$we"
     echo "── build-we: web build in $we/apps/we-web/dist"
