@@ -105,7 +105,7 @@ describe("the operator's own identity is free on a paid host", function () {
         await holder.send({ cmd: "waitClaim" });
         await holder.send({ cmd: "confirm", name: "Operator", kind: "server", keepMaster: false });
         await pollUntil(async () => (await admin.host.joinStatus(joined.joinHandle)).state === "active", {
-            timeoutMs: 60_000, intervalMs: 200, label: "the operator's person joins as a tenant",
+            timeoutMs: 60_000, intervalMs: 100, label: "the operator's person joins as a tenant",
         });
 
         const challenge = await admin.agent.sessionChallenge();
@@ -134,12 +134,12 @@ describe("the operator's own identity is free on a paid host", function () {
         // `joinStatus` is what binds the main agent once the offer is spent and accepted.
         await pollUntil(
             async () => (await admin.identity.joinStatus(claimed.offerId)).state === "awaiting-accept",
-            { timeoutMs: 60_000, intervalMs: 500, label: "the confirmed claim held for accept" },
+            { timeoutMs: 60_000, intervalMs: 100, label: "the confirmed claim held for accept" },
         );
         expect(await admin.identity.acceptJoin(claimed.offerId)).to.deep.equal({ accepted: true });
         await pollUntil(
             async () => (await admin.identity.joinStatus(claimed.offerId)).state === "spent",
-            { timeoutMs: 60_000, intervalMs: 500, label: "the main agent's key in the log" },
+            { timeoutMs: 60_000, intervalMs: 100, label: "the main agent's key in the log" },
         );
         expect((await admin.identity.status()).did).to.equal(didScid);
 
