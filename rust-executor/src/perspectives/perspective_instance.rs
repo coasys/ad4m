@@ -4138,17 +4138,16 @@ impl PerspectiveInstance {
     /// For `addLink`, which appends one member and has no array to diff. The
     /// tail is the chain reconstructed *without* `item`: an item that is
     /// already last would otherwise become its own predecessor. A Shared
-    /// append builds that chain from Shared members only, because peers
-    /// receive the entry and never a Local member. A Local append still
-    /// uses every member.
+    /// append leaves out a member whose links are all Local, because peers
+    /// receive the entry and never a Local member. A member that also has a
+    /// Shared link stays. A Local append still uses every member.
     ///
-    /// An item that has never had an entry gets one append entry. An item
-    /// that already has one — removed and added again, or added again while
-    /// it is still a member — is moved by diffing the order with the item at
-    /// the end and returning *every* entry that diff writes. One new
-    /// "item after the tail" entry leaves the neighbour that used to follow
-    /// the item pointing at it. Those two pointers cycle, and a walk from
-    /// the head reaches nothing.
+    /// Every member with no entry gets one, then `item`. A pointer whose
+    /// `after` is a raw member is not reachable from the head, so an append
+    /// that only names that member hangs off an address the head cannot
+    /// reach. An item that already has an entry is moved by the same diff:
+    /// one new "item after the tail" entry leaves the neighbour that used to
+    /// follow the item pointing at it, and those two pointers cycle.
     async fn collection_append_link(
         &mut self,
         source: &str,
@@ -4172,7 +4171,10 @@ impl PerspectiveInstance {
             }
         };
 
-        let persisted_members = self
+        // A stored link whose verdict does not count is not a member. Drop
+        // those before merging the batch, so a staged link stays even when
+        // its in-memory judgement is not valid yet.
+        let persisted_members: Vec<_> = self
             .get_links(&LinkQuery {
                 source: Some(source.to_string()),
                 predicate: Some(predicate.to_string()),
@@ -4182,20 +4184,26 @@ impl PerspectiveInstance {
                 limit: None,
                 include_unverified: None,
             })
-            .await?;
+            .await?
+            .into_iter()
+            .filter(|link| link.counts())
+            .collect();
         let members = self
             .links_including_batch(persisted_members, source, Some(predicate), batch_id)
             .await;
+        // `false`: the persisted links above already count, and a staged
+        // link must still vote even when its judgement is not valid yet.
+        let not_local = member_not_local(&members, false);
         let mut current_members: Vec<(String, String)> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for link in &members {
             if link.data.target == item {
                 continue;
             }
-            // Peers never receive a Local member, so a Shared append must
-            // not name one as `after`. Ordering entries stay: a shared
-            // member already hanging past a local one remains reachable.
-            if !ordering_chain_includes(status, link.status.as_ref()) {
+            // Peers never receive a member whose links are all Local, so a
+            // Shared append must not name one as `after`. A target that also
+            // has a Shared link stays. The timestamp is the first link's.
+            if !ordering_target_in_chain(status, not_local.get(&link.data.target).copied()) {
                 continue;
             }
             if seen.insert(link.data.target.clone()) {
@@ -4203,7 +4211,7 @@ impl PerspectiveInstance {
             }
         }
 
-        let persisted_order_links = self
+        let persisted_order_links: Vec<_> = self
             .get_links(&LinkQuery {
                 source: Some(source.to_string()),
                 predicate: Some(
@@ -4215,7 +4223,10 @@ impl PerspectiveInstance {
                 limit: None,
                 include_unverified: None,
             })
-            .await?;
+            .await?
+            .into_iter()
+            .filter(|link| link.counts())
+            .collect();
         let existing_order_links = self
             .links_including_batch(
                 persisted_order_links,
@@ -4242,30 +4253,24 @@ impl PerspectiveInstance {
             &current_entries,
         );
         let agent_did = crate::agent::did();
-        let already_placed = current_entries.iter().any(|entry| entry.item == item);
-        let entries = if already_placed {
-            let mut desired = strategy.reconstruct(&current_members, &current_entries);
-            desired.push(item.to_string());
-            strategy
-                .diff(
-                    &current_entries,
-                    &current_members,
-                    &desired,
-                    predicate,
-                    &agent_did,
-                    now_ms,
-                )
-                .add
-        } else {
-            vec![strategy.generate_append(
-                item,
+        // A member with no entry is not reachable from the head, so an append
+        // that only names it as `after` is not reachable either. `diff` writes
+        // an entry for every such member, in link-timestamp order then id,
+        // after the chain that already exists, and then one for `item`. That
+        // walk is O(members) once: afterwards every member has an entry, and
+        // only a relation that was not ordered before pays it.
+        let mut desired = strategy.reconstruct(&current_members, &current_entries);
+        desired.push(item.to_string());
+        let entries = strategy
+            .diff(
                 &current_entries,
                 &current_members,
+                &desired,
                 predicate,
                 &agent_did,
                 now_ms,
-            )]
-        };
+            )
+            .add;
 
         let links = entries
             .iter()
@@ -5710,13 +5715,26 @@ impl PerspectiveInstance {
                     ));
                 }
                 Action::AddLink => {
+                    // Expand once, before the ordering entry is built. `add_link`
+                    // expands again when it signs, and a short spelling
+                    // (`rdfs:Class`) would otherwise be a different item from
+                    // the member that gets stored.
+                    let Link {
+                        source,
+                        predicate,
+                        target,
+                    } = prefixes::expand_link(Link {
+                        source,
+                        predicate,
+                        target,
+                    });
                     // `addLink` is how `addChild` writes one member. It has no
                     // array to diff, so without an entry here the member is
-                    // unpositioned and a getter-backed read keeps SPARQL order
-                    // (#1304). The entries are computed before any of these
-                    // links are stored, from members already committed or
-                    // staged in this batch, and the member link goes in with
-                    // every ordering entry, under one status.
+                    // unpositioned and a getter-backed read keeps SPARQL order.
+                    // The entries are computed before any of these links are
+                    // stored, from members already committed or staged in this
+                    // batch, and the member link goes in with every ordering
+                    // entry, under one status.
                     let order_links = match predicate.as_deref() {
                         Some(pred) => {
                             self.collection_append_link(
@@ -5945,6 +5963,11 @@ impl PerspectiveInstance {
 
                     // What the collection holds now, with each member's earliest
                     // link timestamp — the ordering module's membership input.
+                    // One pass records whether any counting link of a target is
+                    // not Local. The chain check below is then O(members), and
+                    // a target that has both a Local and a Shared link stays in
+                    // a Shared chain. The first link still supplies the timestamp.
+                    let not_local = member_not_local(&existing, true);
                     let mut current_members: Vec<(String, String)> = Vec::new();
                     let mut existing_targets: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
@@ -5959,7 +5982,10 @@ impl PerspectiveInstance {
                         if !existing_targets.insert(link.data.target.clone()) {
                             continue;
                         }
-                        if ordering_chain_includes(&status, link.status.as_ref()) {
+                        if ordering_target_in_chain(
+                            &status,
+                            not_local.get(&link.data.target).copied(),
+                        ) {
                             current_members
                                 .push((link.data.target.clone(), link.timestamp.clone()));
                         }
@@ -5980,19 +6006,18 @@ impl PerspectiveInstance {
                     }
 
                     if let Some(ref pred) = predicate {
-                        // The entries carry `status`. Drop a Local member from
-                        // a Shared desired order, or the diff names it as `after`.
+                        // The entries carry `status`. Drop a target whose links
+                        // are all Local from a Shared desired order, or the
+                        // diff names it as `after`. A target with any Shared
+                        // link stays. A target this write is adding is absent
+                        // from the map and stays too.
                         let order_desired: Vec<String> = desired
                             .iter()
                             .filter(|target| {
-                                let link_status = existing
-                                    .iter()
-                                    .find(|link| {
-                                        link.proof.valid == Some(true)
-                                            && link.data.target == **target
-                                    })
-                                    .and_then(|link| link.status.as_ref());
-                                ordering_chain_includes(&status, link_status)
+                                ordering_target_in_chain(
+                                    &status,
+                                    not_local.get(target.as_str()).copied(),
+                                )
                             })
                             .cloned()
                             .collect();
@@ -7942,14 +7967,40 @@ pub fn prolog_result(result: String) -> Value {
     }
 }
 
-/// Whether a member link may sit in the ordering chain of a write that
-/// stores its entries as `write_status`.
+/// Whether a member may sit in the ordering chain of a write that stores
+/// its entries as `write_status`.
 ///
-/// A Shared entry is committed to peers. A Local member is not, so naming
-/// it as `after` hangs the shared chain off an address those peers never
-/// store. A Local write stays on this executor and may chain on every member.
-fn ordering_chain_includes(write_status: &LinkStatus, link_status: Option<&LinkStatus>) -> bool {
-    *write_status != LinkStatus::Shared || link_status != Some(&LinkStatus::Local)
+/// `not_local` is whether any counting link of that target is not Local.
+/// A Shared entry is committed to peers. A target whose links are all Local
+/// is not, so naming it as `after` hangs the shared chain off an address
+/// those peers never store. A target that also has a Shared link stays.
+/// Absent means the target is new in this write, and it stays in.
+/// A Local write stays on this executor and may chain on every member.
+fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Option<bool>) -> bool {
+    *write_status != LinkStatus::Shared || not_local.unwrap_or(true)
+}
+
+/// For each target, whether any of its links is not Local.
+///
+/// `require_counts` drops links whose verdict does not count. The setter
+/// passes the store's full list and asks for that. An append has already
+/// dropped non-counting persisted links and must keep a staged link whose
+/// in-memory judgement is not valid yet, so it passes `false`.
+fn member_not_local(
+    links: &[DecoratedLinkExpression],
+    require_counts: bool,
+) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    for link in links {
+        if require_counts && !link.counts() {
+            continue;
+        }
+        let not_local = link.status.as_ref() != Some(&LinkStatus::Local);
+        out.entry(link.data.target.clone())
+            .and_modify(|flag| *flag |= not_local)
+            .or_insert(not_local);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -13848,7 +13899,7 @@ mod tests {
         );
     }
 
-    /// #1304: the first ordered-relation write in a new perspective sometimes
+    /// The first ordered-relation write in a new perspective sometimes
     /// reads back with its first two members swapped.
     ///
     /// The reported steps, repeated over fresh perspectives: install a class
@@ -14086,7 +14137,7 @@ mod tests {
         );
     }
 
-    /// #1936 review: re-adding a member that still has an ordering entry must
+    /// Re-adding a member that still has an ordering entry must
     /// not close a cycle.
     ///
     /// Start `a` after HEAD, `b` after `a`, `c` after `b`. Remove `a`, then
@@ -14135,7 +14186,7 @@ mod tests {
         assert_valid_order(&perspective, parent, &["we://b", "we://c", "we://a"]).await;
     }
 
-    /// #1936: remove A, add A, add D in one batch. The re-added A is a member
+    /// Remove A, add A, add D in one batch. The re-added A is a member
     /// of the batch, so D appends after A. Dropping A because its old link is
     /// still in `removals` places D after C and the read comes back
     /// `[b, c, d, a]`.
@@ -14225,7 +14276,7 @@ mod tests {
         assert_valid_order(&perspective, parent, &["we://b", "we://c", "we://d"]).await;
     }
 
-    /// #1936: `collection_append_link` stamps a save that lands on an existing
+    /// `collection_append_link` stamps a save that lands on an existing
     /// entry's millisecond one millisecond later. `apply_collection_ordering`
     /// used the wall clock as it stood, so a setter could write an older pid
     /// than an append that had already been bumped to `t+1`. The older pid
@@ -14465,7 +14516,7 @@ mod tests {
         );
     }
 
-    /// #1936 review: a Shared append must not name a Local member as `after`.
+    /// A Shared append must not name a Local member as `after`.
     /// Peers receive that entry and never receive the Local link, so the
     /// shared chain would hang off an address they cannot walk.
     ///
@@ -14628,6 +14679,310 @@ mod tests {
             a < c,
             "the shared chain still puts A before C, got {read:?}"
         );
+    }
+
+    /// A raw member has no ordering entry. Appending after it must put that
+    /// member on the chain from the head, then the new members, or the new
+    /// entries hang off an address the head cannot reach and a read falls
+    /// back to timestamp order. The three member links share one timestamp,
+    /// so that fallback is target order (`a`, `b`, `z`), not append order.
+    #[tokio::test]
+    async fn an_append_after_a_raw_member_stays_reachable_from_the_head() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/raw-then-append";
+        create_ordered_parent(&mut perspective, parent).await;
+        create_ordered_child(&mut perspective, "we://z").await;
+
+        let signer = TestSigner::generate();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00.000Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        store_counted_link(&perspective, &signer, parent, "we://children", "we://z", at);
+
+        for child in ["we://b", "we://a"] {
+            let order_links = perspective
+                .collection_append_link(parent, "we://children", child, None, &LinkStatus::Shared)
+                .await
+                .unwrap_or_else(|e| panic!("append {child}: {e}"));
+            store_counted_link(&perspective, &signer, parent, "we://children", child, at);
+            for link in order_links {
+                store_counted_link(
+                    &perspective,
+                    &signer,
+                    parent,
+                    link.predicate.as_deref().expect("ordering predicate"),
+                    &link.target,
+                    at,
+                );
+            }
+        }
+
+        let pairs = member_pairs(&perspective, parent).await;
+        let stamps: std::collections::HashSet<&str> =
+            pairs.iter().map(|(_, ts)| ts.as_str()).collect();
+        assert_eq!(
+            stamps.len(),
+            1,
+            "member links must share one timestamp or the fallback is time order: {pairs:?}"
+        );
+        let entries = ordering_entries(&perspective, parent).await;
+        let strategy =
+            crate::perspectives::ordering::create_strategy("linkedList").expect("linkedList");
+        let reconstructed = strategy.reconstruct(&pairs, &entries);
+        assert_eq!(
+            reconstructed,
+            vec![
+                "we://z".to_string(),
+                "we://b".to_string(),
+                "we://a".to_string()
+            ],
+            "reconstruct must walk z, b, a from the head, not the equal-timestamp tie {pairs:?}"
+        );
+        let members = member_targets(&perspective, parent).await;
+        match chain_from_head(&entries, &members) {
+            Ok(order) => assert_eq!(
+                order,
+                vec![
+                    "we://z".to_string(),
+                    "we://b".to_string(),
+                    "we://a".to_string()
+                ]
+            ),
+            Err(why) => panic!("entries are not reachable from the head: {why}"),
+        }
+        assert_eq!(
+            read_ordered_children(&perspective, parent).await,
+            vec!["we://z", "we://b", "we://a"]
+        );
+    }
+
+    /// A newer ordering entry whose proof does not count must not move the
+    /// tail. Counting entries put B after A. A forged entry puts B after the
+    /// head with a later pid. Appending C has to follow B. Following A is the
+    /// forged entry winning.
+    #[tokio::test]
+    async fn a_non_counting_ordering_entry_does_not_steer_an_append() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/uncounted-entry";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member(&mut perspective, parent, "we://a").await;
+        add_ordered_member(&mut perspective, parent, "we://b").await;
+        assert_valid_order(&perspective, parent, &["we://a", "we://b"]).await;
+
+        let future_ms =
+            (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(120_000);
+        let forged_entry = crate::perspectives::ordering::OrderingEntry {
+            predicate: "we://children".to_string(),
+            item: "we://b".to_string(),
+            pid: crate::perspectives::ordering::make_pid(future_ms, 0, "did:key:forged"),
+            after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+            position: None,
+        };
+        let target = crate::perspectives::ordering::encode_ordering_entry(&forged_entry)
+            .expect("encode forged entry");
+        let signer = TestSigner::generate();
+        let mut forged: LinkExpression = signer
+            .sign(
+                Link {
+                    source: parent.to_string(),
+                    predicate: Some(
+                        crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                    ),
+                    target,
+                }
+                .normalize(),
+            )
+            .into();
+        forged.proof.signature = "ab".repeat(64);
+        forged.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&forged).unwrap();
+        let stored = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            stored.iter().any(|link| link.proof.valid != Some(true)),
+            "the planted entry must be stored and must not count"
+        );
+
+        add_ordered_member(&mut perspective, parent, "we://c").await;
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (entry, _) = winning_order_link(&links, "we://c");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("we://b"),
+            "C follows the counting tail, not the forged one: {entry:?}"
+        );
+        assert_eq!(
+            read_ordered_children(&perspective, parent).await,
+            vec!["we://a", "we://b", "we://c"]
+        );
+    }
+
+    /// `addLink` expands terms only when it signs. The ordering entry is built
+    /// before that, so a short target (`rdfs:Class`) must already be the
+    /// expanded IRI the member link will store.
+    #[tokio::test]
+    async fn a_short_member_spelling_orders_the_expanded_member() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/expanded-term";
+        create_ordered_parent(&mut perspective, parent).await;
+        let expanded = "http://www.w3.org/2000/01/rdf-schema#Class";
+        add_ordered_member(&mut perspective, parent, "rdfs:Class").await;
+
+        let entries = ordering_entries(&perspective, parent).await;
+        let items: Vec<&str> = entries.iter().map(|entry| entry.item.as_str()).collect();
+        assert!(
+            !items.is_empty(),
+            "the short target still has to record a position"
+        );
+        assert!(
+            items.iter().all(|item| *item == expanded),
+            "the entry must name the expanded member, got {items:?}"
+        );
+        assert!(
+            member_targets(&perspective, parent)
+                .await
+                .iter()
+                .any(|target| target == expanded),
+            "the stored member link is the expanded IRI"
+        );
+
+        add_ordered_member(&mut perspective, parent, "rdfs:Class").await;
+        let entries = ordering_entries(&perspective, parent).await;
+        let items: Vec<&str> = entries.iter().map(|entry| entry.item.as_str()).collect();
+        assert!(
+            items.iter().all(|item| *item == expanded),
+            "adding the short spelling again must not record a second item, got {items:?}"
+        );
+    }
+
+    /// A Shared write that sees the Local link of a target first must still
+    /// keep the target when that target also has a Shared link. A is Shared,
+    /// B is Local and then Shared, and the setter adds C in `[A, B, C]`.
+    /// C follows B.
+    #[tokio::test]
+    async fn a_shared_chain_keeps_a_member_that_also_has_a_local_link() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/local-and-shared";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member_as(&mut perspective, parent, "we://a", false).await;
+        add_ordered_member_as(&mut perspective, parent, "we://b", true).await;
+        perspective
+            .add_link(
+                Link {
+                    source: parent.to_string(),
+                    predicate: Some("we://children".to_string()),
+                    target: "we://b".to_string(),
+                },
+                LinkStatus::Shared,
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("shared member link for B");
+        let member_links = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                target: Some("we://b".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            member_links
+                .iter()
+                .any(|link| { link.counts() && link.status.as_ref() == Some(&LinkStatus::Local) }),
+            "B still has its Local link"
+        );
+        assert!(
+            member_links
+                .iter()
+                .any(|link| { link.counts() && link.status.as_ref() == Some(&LinkStatus::Shared) }),
+            "B also has a Shared link"
+        );
+        assert_eq!(
+            member_links
+                .iter()
+                .find(|link| link.counts())
+                .and_then(|link| link.status.as_ref()),
+            Some(&LinkStatus::Local),
+            "the earliest counting link is the Local one, which is the one a first-link check sees"
+        );
+
+        perspective
+            .update_subject_raw(
+                SubjectClassOption {
+                    class_name: Some("Parent".to_string()),
+                    query: None,
+                },
+                parent.to_string(),
+                serde_json::json!({ "children": ["we://a", "we://b", "we://c"] }),
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("collectionSetter");
+
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (entry, status) = winning_order_link(&links, "we://c");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("we://b"),
+            "the Shared chain keeps B, so C follows B: {entry:?}"
+        );
+        assert_eq!(status, Some(LinkStatus::Shared));
+    }
+
+    fn store_counted_link(
+        perspective: &PerspectiveInstance,
+        signer: &TestSigner,
+        source: &str,
+        predicate: &str,
+        target: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut link: LinkExpression = signer
+            .sign_at(
+                Link {
+                    source: source.to_string(),
+                    predicate: Some(predicate.to_string()),
+                    target: target.to_string(),
+                }
+                .normalize(),
+                at,
+            )
+            .into();
+        link.status = Some(LinkStatus::Shared);
+        perspective
+            .sparql_store
+            .add_link(&link)
+            .unwrap_or_else(|e| panic!("store {predicate} {target}: {e}"));
+    }
+
+    async fn member_pairs(
+        perspective: &PerspectiveInstance,
+        parent: &str,
+    ) -> Vec<(String, String)> {
+        perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("member links")
+            .into_iter()
+            .filter(|link| link.counts())
+            .map(|link| (link.data.target, link.timestamp))
+            .collect()
     }
 
     async fn add_link_on(
