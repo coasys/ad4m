@@ -294,6 +294,10 @@ pub struct ExecutorConfigFile {
     /// file names in `pinned` cannot be changed over RPC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<crate::hosting::policy::HostConfigSection>,
+    /// The node agent's settings (`ad4m-executor node --config`); `run` ignores them. Secrets
+    /// are not in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<crate::node::NodeConfigSection>,
     /// AI endpoints registered at startup, by name. A key comes from the
     /// environment variable an entry's `api_key_env` names.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -46,6 +46,7 @@ extern crate tokio;
 mod formatting;
 mod hosting_backend_cmd;
 mod identity;
+mod node_cmd;
 mod startup;
 mod util;
 
@@ -177,6 +178,8 @@ enum Domain {
     Run(RunArgs),
     /// Serve a file-backed hosting backend for tests (throwaway keys only)
     HostingBackend(hosting_backend_cmd::HostingBackendArgs),
+    /// Run the node agent: supervise the tenant executors of this machine (hosted executors)
+    Node(node_cmd::NodeArgs),
     /// Give this executor a new main wallet key (a revoked server links again with it). Runs
     /// only on the executor's own machine: it reaches the executor on a loopback address with
     /// the admin credential from AD4M_ADMIN_CREDENTIAL_FILE (or --admin-credential,
@@ -366,6 +369,14 @@ async fn main() -> Result<()> {
             .or_else(|| std::env::var("AD4M_ADMIN_CREDENTIAL").ok())
             .unwrap_or_default();
         if let Err(e) = identity::claim(&executor_url, &token, &offer, hint, no_wait).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Domain::Node(node_args) = args.domain {
+        if let Err(e) = node_cmd::run(node_args).await {
             eprintln!("{e}");
             std::process::exit(1);
         }

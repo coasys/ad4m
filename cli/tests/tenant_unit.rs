@@ -90,6 +90,7 @@ fn config(backend: &Backend, tenant: &str, data_path: &Path) -> TenantUnitConfig
         executor_bin: PathBuf::from(EXECUTOR),
         internal_api_token: BACKEND_TOKEN.to_string(),
         admin_credential: ADMIN.to_string(),
+        launcher: Vec::new(),
     }
 }
 

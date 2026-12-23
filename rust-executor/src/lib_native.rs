@@ -19,6 +19,7 @@ pub mod identity;
 pub mod js_core;
 pub mod mcp;
 pub mod metrics;
+pub mod node;
 pub mod perspective_snapshot;
 pub mod perspectives;
 pub mod presence;
