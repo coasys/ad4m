@@ -4,4 +4,4 @@
  * The proof body of `POST /hosts/:id/request-membrane-proof`: field names are
  * the index's. `nonces` is strictly rising with `solutions` entries.
  */
-export type UnytPowProof = { challenge: string, nonces: Array<bigint>, };
+export type UnytPowProof = { challenge: string, nonces: Array<number>, };

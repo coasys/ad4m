@@ -4,7 +4,7 @@
  * The challenge the index's `POST /hosts/:id/pow-challenge` answers, passed to
  * `runtime.unytPowStart` verbatim. Field names are the index's (snake_case).
  */
-export type UnytPowChallenge = { algorithm: string, challenge: string, subject: string, agent_key: string, difficulty: bigint, solutions: number, memory_kib: number, passes: number, 
+export type UnytPowChallenge = { algorithm: string, challenge: string, subject: string, agent_key: string, difficulty: number, solutions: number, memory_kib: number, passes: number, 
 /**
  * RFC 3339 timestamp the index gives the challenge.
  */

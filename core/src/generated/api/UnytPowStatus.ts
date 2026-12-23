@@ -13,7 +13,7 @@ challenge: string, solutionsFound: number, solutionsTotal: number,
 /**
  * Argon2 hashes computed so far.
  */
-tries: bigint, 
+tries: number, 
 /**
  * Worker threads of this run.
  */
@@ -21,4 +21,8 @@ threads: number,
 /**
  * RFC 3339 timestamp the run started.
  */
-startedAt: string, elapsedMs: bigint, proof: UnytPowProof | null, error: string | null, };
+startedAt: string, 
+/**
+ * Time since the start, or the whole run's time once it ended.
+ */
+elapsedMs: number, proof?: UnytPowProof, error?: string, };

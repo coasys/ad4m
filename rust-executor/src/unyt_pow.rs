@@ -17,7 +17,8 @@
 //!   `difficulty`, is less than 2^64 (`meets_difficulty`).
 //!
 //! Bounds, checked by [`check_challenge`] before any hashing: `memory_kib`,
-//! `passes`, `difficulty` and `solutions` each have a named `MAX_*` constant, and
+//! `passes`, `difficulty`, `solutions` and the expected tries of the whole
+//! challenge each have a named `MAX_*` constant, and
 //! a malformed, expired or foreign-key challenge is refused the same way. A run
 //! hashes on `min(cpus, MAX_POW_THREADS)` dedicated threads — never on the async
 //! runtime — bounded so that `threads * memory_kib` stays under
@@ -31,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use ts_rs::TS;
 
 // ── Bounds a challenge may ask for ───────────────────────────────────────────
@@ -60,6 +61,11 @@ pub const MAX_POW_DIFFICULTY: u64 = 1_000_000;
 
 /// Most solutions a challenge may ask for. The index default is 8.
 pub const MAX_POW_SOLUTIONS: u32 = 64;
+
+/// Most tries a whole challenge may be expected to cost (`difficulty * solutions`):
+/// about 20 times the index's default of 48,000. The two limits above multiply to
+/// 64 million, which would keep the machine busy for weeks.
+pub const MAX_POW_EXPECTED_TRIES: u64 = 1_000_000;
 
 /// Most worker threads a run may use. Each holds one Argon2 memory buffer, so
 /// the bound is `MAX_POW_THREADS * MAX_POW_MEMORY_KIB`; it also leaves the
@@ -93,6 +99,7 @@ pub struct UnytPowChallenge {
     pub challenge: String,
     pub subject: String,
     pub agent_key: String,
+    #[ts(type = "number")]
     pub difficulty: u64,
     pub solutions: u32,
     pub memory_kib: u32,
@@ -107,6 +114,7 @@ pub struct UnytPowChallenge {
 #[ts(export)]
 pub struct UnytPowProof {
     pub challenge: String,
+    #[ts(type = "Array<number>")]
     pub nonces: Vec<u64>,
 }
 
@@ -134,15 +142,20 @@ pub struct UnytPowStatus {
     pub solutions_found: u32,
     pub solutions_total: u32,
     /// Argon2 hashes computed so far.
+    #[ts(type = "number")]
     pub tries: u64,
     /// Worker threads of this run.
     pub threads: u32,
     /// RFC 3339 timestamp the run started.
     pub started_at: String,
+    /// Time since the start, or the whole run's time once it ended.
+    #[ts(type = "number")]
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub proof: Option<UnytPowProof>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub error: Option<String>,
 }
 
@@ -261,6 +274,12 @@ pub fn check_challenge(challenge: &UnytPowChallenge) -> Result<(), UnytPowError>
             challenge.solutions
         )));
     }
+    let expected_tries = challenge.difficulty * challenge.solutions as u64;
+    if expected_tries > MAX_POW_EXPECTED_TRIES {
+        return Err(bad(format!(
+            "pow difficulty * solutions is {expected_tries}, over the {MAX_POW_EXPECTED_TRIES} limit"
+        )));
+    }
     challenge_expiry(challenge)?;
     Ok(())
 }
@@ -296,6 +315,9 @@ struct RunShared {
     tries: AtomicU64,
     found: Mutex<Vec<u64>>,
     phase: RwLock<Phase>,
+    started: Instant,
+    /// How long the run took, set once when it leaves `Running`.
+    ended_after: OnceLock<Duration>,
     /// Workers still inside their loop. The last to leave settles the phase if
     /// nothing else did (all nonce space spent, or a poisoned lock).
     alive: AtomicUsize,
@@ -311,18 +333,22 @@ enum Phase {
 }
 
 /// Take the phase from `Running` to `phase`; a terminal state already written
-/// (say a cancel that landed first) is kept.
-fn settle(shared: &RunShared, phase: Phase) {
+/// (say a cancel that landed first) is kept. True when this call ended the run.
+fn settle(shared: &RunShared, phase: Phase) -> bool {
     let mut p = shared.phase.write().unwrap_or_else(|e| e.into_inner());
-    if matches!(*p, Phase::Running) {
-        *p = phase;
+    if !matches!(*p, Phase::Running) {
+        return false;
     }
+    let _ = shared.ended_after.set(shared.started.elapsed());
+    *p = phase;
+    true
 }
 
-/// Stops the run's workers and leaves `phase` as the run's state.
-fn stop_with(shared: &RunShared, phase: Phase) {
+/// Stops the run's workers and leaves `phase` as the run's state. True when this
+/// call ended the run.
+fn stop_with(shared: &RunShared, phase: Phase) -> bool {
     shared.stop.store(true, Ordering::SeqCst);
-    settle(shared, phase);
+    settle(shared, phase)
 }
 
 /// One strided nonce space: worker `idx` of `threads` hashes `idx, idx+threads,
@@ -400,7 +426,6 @@ struct Run {
     challenge: UnytPowChallenge,
     shared: Arc<RunShared>,
     threads: usize,
-    started: Instant,
     started_at: DateTime<Utc>,
 }
 
@@ -424,6 +449,10 @@ impl Run {
             challenge: self.challenge.challenge.clone(),
             nonces,
         });
+        let elapsed = match self.shared.ended_after.get() {
+            Some(ended_after) => *ended_after,
+            None => self.shared.started.elapsed(),
+        };
         UnytPowStatus {
             state,
             agent_key: self.agent_key.clone(),
@@ -433,7 +462,7 @@ impl Run {
             tries: self.shared.tries.load(Ordering::Relaxed),
             threads: self.threads as u32,
             started_at: self.started_at.to_rfc3339(),
-            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed.as_millis() as u64,
             proof,
             error,
         }
@@ -450,7 +479,7 @@ pub struct PowSolvers {
 
 /// The registry of running and finished solves.
 pub fn solvers() -> &'static PowSolvers {
-    static SOLVERS: std::sync::OnceLock<PowSolvers> = std::sync::OnceLock::new();
+    static SOLVERS: OnceLock<PowSolvers> = OnceLock::new();
     SOLVERS.get_or_init(|| PowSolvers {
         runs: Mutex::new(HashMap::new()),
     })
@@ -502,10 +531,11 @@ impl PowSolvers {
                 tries: AtomicU64::new(0),
                 found: Mutex::new(Vec::new()),
                 phase: RwLock::new(Phase::Running),
+                started: Instant::now(),
+                ended_after: OnceLock::new(),
                 alive: AtomicUsize::new(threads),
             }),
             threads,
-            started: Instant::now(),
             started_at: Utc::now(),
         });
 
@@ -568,15 +598,10 @@ impl PowSolvers {
                 "no pow run for {agent_key}"
             )));
         };
-        {
-            let mut phase = run.shared.phase.write().unwrap_or_else(|e| e.into_inner());
-            if !matches!(*phase, Phase::Running) {
-                return Err(UnytPowError::NotFound(format!(
-                    "no pow run in progress for {agent_key}"
-                )));
-            }
-            run.shared.stop.store(true, Ordering::SeqCst);
-            *phase = Phase::Cancelled;
+        if !stop_with(&run.shared, Phase::Cancelled) {
+            return Err(UnytPowError::NotFound(format!(
+                "no pow run in progress for {agent_key}"
+            )));
         }
         Ok(run.status())
     }
@@ -587,8 +612,6 @@ impl PowSolvers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
     /// The server spec's vector for `pow_salt` (`src/host-pow.spec.ts`):
     /// SHA-256 over the tagged strings.
@@ -598,16 +621,16 @@ mod tests {
             hex(pow_salt("challenge", "subject", "key")),
             "193e313819c6e64def8ba8c7518a70c328edd23cbc924333e487e3e94b1b2935"
         );
-        // A second vector derived from the index's salt code with independent
-        // SHA-256 (REPORT.md has the derivation).
+        // A second vector derived from the index's salt code with an
+        // independent SHA-256 (Python's hashlib).
         assert_eq!(
             hex(pow_salt("idx-ch-7", "index-account:h7", "uhCAkAgentB")),
             "fd704b10b808ed510aba33023ab00b6c751876ceb4c443cbd58253bdc2fc6a08"
         );
     }
 
-    /// The server spec's vector for `powHash` plus three derived with libargon2
-    /// 1.3 (REPORT.md has the derivation). Together they pin the nonce encoding
+    /// The server spec's vector for `powHash` plus three computed with the
+    /// reference C library, libargon2. Together they pin the nonce encoding
     /// (8 big-endian bytes), Argon2id v1.3, lanes 1 and 32 bytes out.
     #[test]
     fn hash_matches_the_index_and_libargon2_vectors() {
@@ -662,14 +685,13 @@ mod tests {
         }
     }
 
-    /// libargon2 gives nonces 7 and 8 for this challenge (REPORT.md), and a run
-    /// must return them in rising order.
+    /// libargon2 gives nonces 7 and 8 for this challenge. One worker tries nonces
+    /// in order, so its proof is exactly these.
     #[test]
     fn solve_finds_the_reference_nonces() {
-        let status = solvers()
+        solvers()
             .start_with_threads("uhCAkAgentB", challenge(), 1)
             .unwrap();
-        assert_eq!(status.state, UnytPowState::Running);
         let status = wait_done("uhCAkAgentB");
         assert_eq!(status.state, UnytPowState::Solved, "{status:?}");
         let proof = status.proof.unwrap();
@@ -679,20 +701,29 @@ mod tests {
         assert_eq!(status.solutions_found, 2);
     }
 
-    /// Strides split the nonce space between workers; the proof is still the
-    /// sorted set of the first passing nonces.
+    /// Several workers race, so which passing nonces they find first varies. The
+    /// proof must always hold `solutions` rising nonces that each pass.
     #[test]
-    fn solve_on_several_threads_gives_the_same_proof() {
+    fn solve_on_several_threads_gives_a_valid_proof() {
         let mut c = challenge();
         c.challenge = "other".into();
         c.subject = "did:scid:coasys:1:zQmEx".into();
         c.agent_key = "uhCAkKeyC".into();
         c.difficulty = 16;
         c.solutions = 3;
+        let salt = pow_salt(&c.challenge, &c.subject, &c.agent_key);
         solvers().start_with_threads("uhCAkKeyC", c, 3).unwrap();
         let status = wait_done("uhCAkKeyC");
         assert_eq!(status.state, UnytPowState::Solved, "{status:?}");
-        assert_eq!(status.proof.unwrap().nonces, vec![24, 30, 34]);
+        let nonces = status.proof.unwrap().nonces;
+        assert_eq!(nonces.len(), 3);
+        assert!(nonces.windows(2).all(|w| w[0] < w[1]), "{nonces:?}");
+        for nonce in nonces {
+            assert!(
+                meets_difficulty(&pow_hash(&salt, nonce, 8, 1), 16),
+                "{nonce}"
+            );
+        }
     }
 
     /// Every limit refuses before the run exists, so nothing hashes.
@@ -706,7 +737,15 @@ mod tests {
                 as Box<dyn Fn(&mut UnytPowChallenge)>,
             Box::new(|c| c.passes = MAX_POW_PASSES + 1),
             Box::new(|c| c.solutions = MAX_POW_SOLUTIONS + 1),
-            Box::new(|c| c.difficulty = MAX_POW_DIFFICULTY + 1),
+            Box::new(|c| {
+                c.solutions = 1;
+                c.difficulty = MAX_POW_DIFFICULTY + 1;
+            }),
+            // Each value is within its own limit; the product is not.
+            Box::new(|c| {
+                c.solutions = 2;
+                c.difficulty = MAX_POW_EXPECTED_TRIES / 2 + 1;
+            }),
         ] {
             let mut c = c.clone();
             mutate(&mut c);
@@ -802,7 +841,9 @@ mod tests {
         let mut c = challenge();
         c.agent_key = key.into();
         c.challenge = "expiring-ch".into();
+        c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY; // does not finish before the deadline
+        c.memory_kib = 1024; // slow tries: only a few thousand fit
         c.expires_at = (Utc::now() + chrono::Duration::milliseconds(300)).to_rfc3339();
         solvers().start_with_threads(key, c, 2).unwrap();
         let status = wait_done(key);
@@ -843,6 +884,7 @@ mod tests {
         let mut c = challenge();
         c.agent_key = key.into();
         c.challenge = "cancel-ch".into();
+        c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY; // effectively never finishes
         let run_status = solvers().start_with_threads(key, c, 2).unwrap();
         assert_eq!(run_status.state, UnytPowState::Running);
@@ -871,6 +913,18 @@ mod tests {
         ));
     }
 
+    /// The time of an ended run stays what the run took.
+    #[test]
+    fn elapsed_stops_when_the_run_ends() {
+        let key = "uhCAkElapsed";
+        let mut c = challenge();
+        c.agent_key = key.into();
+        solvers().start_with_threads(key, c, 1).unwrap();
+        let ended = wait_done(key).elapsed_ms;
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(solvers().status(key).unwrap().elapsed_ms, ended);
+    }
+
     /// One run per agent key; a different key may solve at the same time.
     #[test]
     fn one_run_per_agent_key() {
@@ -878,6 +932,7 @@ mod tests {
         let mut c = challenge();
         c.agent_key = busy.into();
         c.challenge = "busy-ch".into();
+        c.solutions = 1;
         c.difficulty = MAX_POW_DIFFICULTY;
         solvers().start_with_threads(busy, c.clone(), 1).unwrap();
         let err = solvers().start(busy, c).unwrap_err();
