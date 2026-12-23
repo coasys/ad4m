@@ -318,6 +318,28 @@ ad4m expression get <url>
 ad4m expression get-raw <url>
 ```
 
+### Invite links for your host (`ad4m host invite`)
+
+A person joins a host by an invite link from its operator; there is no public host list. On a
+multi-user executor whose sign-up policy is `by_invite`, make one link per person (operator
+credential, as for any operator call):
+
+```bash
+# Make an invite and print its link; --days is 1 to 30 (the executor's default when left out)
+ad4m host invite create --days 7 --note "for Ada" --public-url https://host.example.org
+
+# The invites (never their secrets), and revoking an open one
+ad4m host invite list
+ad4m host invite revoke <id>
+```
+
+The link is `https://<identity site>/invite#host=<host origin>&secret=<secret>`: the identity site
+is the one of the executor's network (`https://coasys.id`, `https://staging.coasys.id` or
+`https://dev.coasys.id`), and the host and the secret are both in the fragment, which a browser
+never sends to a server. The host origin is `--public-url`, else the first `public_origins` entry of
+the executor's config file. A loopback or non-`https` origin gets no link: `create` prints the
+secret alone and asks for `--public-url`. The secret is shown once, and the invite works once.
+
 ### Hosting payments in HoloFuel (`ad4m unyt`)
 
 A host that charges for hosting is paid in HoloFuel (HF) through the Unyt DNA. `ad4m unyt` joins

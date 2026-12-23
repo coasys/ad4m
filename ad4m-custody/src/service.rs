@@ -127,9 +127,13 @@ pub enum IdentityStep {
     /// The holder adds a host (Coasys cloud, or one by its address) as a device: the host's
     /// managed agent claims an offer, the person confirms the match code, and the key log lists the
     /// host's key (AR-05 4.5). Asks for an invite where the host wants one; the host's sign-up
-    /// policy alone decides who joins.
+    /// policy alone decides who joins. `invite`: the secret of the invite link the person pasted
+    /// (the client reads the link and names the host in `host`); it goes with the join only when
+    /// the host wants an invite, so the invite screen shows only when the host refuses it.
     AddCloudDevice {
         host: crate::cloud::CloudHost,
+        #[serde(default)]
+        invite: Option<String>,
     },
     /// The holder adds a device by the code that device shows ("Enter code").
     ScanDevice,
@@ -1303,8 +1307,8 @@ async fn run_step(step: IdentityStep, reads: &mut StateReads<'_>, rx: &mut Rx, r
             let flow = run_link(vault, address, &mut flow_rx, reply, OfferKind::Node);
             beside(reads, rx, to_flow, flow).await
         }
-        IdentityStep::AddCloudDevice { host } => {
-            let flow = run_cloud_link(vault, address, &mut flow_rx, reply, &host);
+        IdentityStep::AddCloudDevice { host, invite } => {
+            let flow = run_cloud_link(vault, address, &mut flow_rx, reply, &host, invite);
             beside(reads, rx, to_flow, flow).await
         }
         IdentityStep::ScanDevice => {
@@ -2550,13 +2554,30 @@ async fn run_cloud_link(
     rx: &mut Rx,
     reply: &mut Reply,
     host: &crate::cloud::CloudHost,
+    invite: Option<String>,
 ) {
+    // The client read the pasted link; a secret that is not one ends the step.
+    let invite = match invite {
+        Some(text) => match crate::cloud::invite_secret(&text) {
+            Some(secret) => Some(secret),
+            None => {
+                return answer(
+                    reply,
+                    Ok(Screen::Failed {
+                        message: "That invite link doesn't work. Ask the host for a new one."
+                            .into(),
+                    }),
+                )
+            }
+        },
+        None => None,
+    };
     let executor = match connect(address, vault).await {
         Ok(e) => e,
         Err(message) => return answer(reply, Ok(Screen::Failed { message })),
     };
     let target = match reach_host(host, crate::cloud::CONNECT_WAIT, vault, address, rx).await {
-        Some(Ok(target)) => target,
+        Some(Ok(target)) => CloudTarget { invite, ..target },
         Some(Err(message)) => return answer(reply, Ok(Screen::Failed { message })),
         None => return answer(reply, Err(CustodyError::NoStep)),
     };
@@ -2579,6 +2600,8 @@ struct CloudTarget<H> {
     rpc: H,
     url: String,
     coasys: bool,
+    /// The secret of a pasted invite link: sent with the join before the host asks for one.
+    invite: Option<String>,
 }
 
 /// [`connect_host`], ended early by the window's cancel (`None`; the cancel is answered).
@@ -2621,6 +2644,7 @@ async fn connect_host(
         rpc,
         url,
         coasys: matches!(host, crate::cloud::CloudHost::Coasys),
+        invite: None,
     })
 }
 
@@ -2798,7 +2822,8 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
 ) {
     use crate::cloud::{self, JoinRefused};
     let host = cloud.name.clone();
-    let mut invite: Option<String> = None;
+    // A host that takes anyone gets no secret.
+    let mut invite: Option<String> = cloud.target.invite.clone().filter(|_| cloud.needs_invite);
     // The host may start to ask for an invite after `host.info` said it did not.
     let mut needs_invite = cloud.needs_invite;
     let ask_invite = |error: Option<&str>| Screen::CloudInvite {
@@ -2808,7 +2833,7 @@ async fn follow_cloud<R: ExecutorRpc, H: ExecutorRpc>(
     };
     answer(
         reply,
-        Ok(if needs_invite {
+        Ok(if needs_invite && invite.is_none() {
             ask_invite(None)
         } else {
             Screen::CloudJoining {
@@ -13839,7 +13864,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             &step,
-            IdentityStep::AddCloudDevice { host: crate::cloud::CloudHost::Address { url } } if url == "h.example.org"
+            IdentityStep::AddCloudDevice { host: crate::cloud::CloudHost::Address { url }, invite: None } if url == "h.example.org"
         ));
         let coasys: IdentityStep = serde_json::from_value(
             json!({ "kind": "add-cloud-device", "host": { "kind": "coasys" } }),
@@ -13848,7 +13873,8 @@ mod tests {
         assert!(matches!(
             coasys,
             IdentityStep::AddCloudDevice {
-                host: crate::cloud::CloudHost::Coasys
+                host: crate::cloud::CloudHost::Coasys,
+                invite: None
             }
         ));
         let input: StepInput =
@@ -13949,6 +13975,7 @@ mod tests {
             rpc: SharedHost(host.clone()),
             url: "https://garden.example".into(),
             coasys: false,
+            invite: None,
         };
         (target, host)
     }
@@ -14072,6 +14099,145 @@ mod tests {
             .unwrap()
             .starts_with("did:scid:"));
         assert_eq!(executor.rpc().rpc().publishes.get(), 0);
+    }
+
+    /// A pasted invite link: the join carries its secret with no invite screen first, and the
+    /// screen comes only when the host refuses that secret.
+    #[tokio::test]
+    async fn a_pasted_invite_is_sent_with_the_join_and_asked_again_only_when_refused() {
+        let (executor, vault) = holder_with_head();
+        let (target, host) = host_with("by_invite", false);
+        let target = CloudTarget {
+            invite: Some("abc-123".into()),
+            ..target
+        };
+        host.refuse("host.join", 403, "invite-invalid: used");
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), screens) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                let mut shown = vec![first.await.unwrap().unwrap()];
+                shown.push(window.step(StepInput::WaitClaim).await);
+                // The person types another invite; a refusal other than the invite ends the step.
+                shown.push(
+                    window
+                        .step(StepInput::Invite {
+                            code: "typed-456".into(),
+                        })
+                        .await,
+                );
+                host.refuse("host.join", 403, "host-full: no room");
+                shown.push(window.step(StepInput::WaitClaim).await);
+                shown
+            }
+        );
+        assert!(
+            matches!(&screens[0], Screen::CloudJoining { host, .. } if host == "Garden host"),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[1], Screen::CloudInvite { error: Some(m), .. } if m.contains("does not work")),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[3], Screen::Failed { message } if message.contains("full")),
+            "{screens:?}"
+        );
+        let joins = host.called("host.join");
+        assert_eq!(joins.len(), 2);
+        assert_eq!(joins[0]["inviteSecret"], "abc-123");
+        assert_eq!(joins[1]["inviteSecret"], "typed-456");
+    }
+
+    /// A host that takes anyone gets no secret, even when a link was pasted.
+    #[tokio::test]
+    async fn a_pasted_invite_is_not_sent_to_a_host_that_takes_anyone() {
+        let (executor, vault) = holder_with_head();
+        let (target, host) = host_with("anyone", true);
+        let target = CloudTarget {
+            invite: Some("abc-123".into()),
+            ..target
+        };
+        host.refuse("host.join", 403, "host-full: no room");
+        let (address, mut rx, mut reply, window, first) = opened();
+        let ((), _) = tokio::join!(
+            link_with(
+                &executor,
+                Some(target),
+                &vault,
+                &address,
+                &mut rx,
+                &mut reply,
+                &CLOCK,
+                OfferKind::Node
+            ),
+            async {
+                first.await.unwrap().unwrap();
+                window.step(StepInput::WaitClaim).await
+            }
+        );
+        assert_eq!(host.called("host.join")[0]["inviteSecret"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_is_not_one_ends_the_add_a_hosted_device_step() {
+        for bad in ["", "a b", "abc!", "https://coasys.id/invite?secret=abc"] {
+            let vault = holder_with_head().1;
+            let (address, mut rx, mut reply, _window, first) = opened();
+            let ((), shown) = tokio::join!(
+                run_cloud_link(
+                    &vault,
+                    &address,
+                    &mut rx,
+                    &mut reply,
+                    &crate::cloud::CloudHost::Coasys,
+                    Some(bad.into()),
+                ),
+                async { first.await.unwrap().unwrap() }
+            );
+            assert!(
+                matches!(&shown, Screen::Failed { message }
+                    if message == "That invite link doesn't work. Ask the host for a new one."),
+                "{bad:?}: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_add_hosted_device_step_takes_an_invite_and_still_reads_the_old_form() {
+        let old: IdentityStep =
+            serde_json::from_str(r#"{"kind":"add-cloud-device","host":{"kind":"coasys"}}"#)
+                .unwrap();
+        assert_eq!(
+            old,
+            IdentityStep::AddCloudDevice {
+                host: crate::cloud::CloudHost::Coasys,
+                invite: None
+            }
+        );
+        // WE sends the host's address and the secret it read from the pasted link.
+        let with: IdentityStep = serde_json::from_str(
+            r#"{"kind":"add-cloud-device","host":{"kind":"address","url":"https://h.example"},"invite":"abc-123"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with,
+            IdentityStep::AddCloudDevice {
+                host: crate::cloud::CloudHost::Address {
+                    url: "https://h.example".into()
+                },
+                invite: Some("abc-123".into())
+            }
+        );
     }
 
     /// A host that took anyone and now wants an invite: its refusal shows the invite screen, and

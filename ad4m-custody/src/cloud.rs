@@ -149,8 +149,9 @@ pub fn unreachable_host(e: &RpcError) -> String {
     UNREACHABLE.into()
 }
 
-/// The invite's secret, from an invite link (`https://…#secret`) or the secret pasted alone.
-/// `None` when what was typed is not one: the secret is base64url.
+/// The invite's secret, from the secret alone or a pasted `https://…#secret`. `None` when what
+/// was typed is not one: the secret is base64url. The client reads an invite link; custody takes
+/// only its secret.
 pub fn invite_secret(typed: &str) -> Option<String> {
     let typed = typed.trim();
     let secret = typed

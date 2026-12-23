@@ -328,7 +328,7 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | ------------------ | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `add-device`       | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                                                                                                                                             |
 | `add-bot`          | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                                                                                                                                                 |
-| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address) as a device: asks for an invite where the host wants one, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts)                                                               |
+| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address, with an optional `invite`, the secret of a pasted invite link) as a device: asks for an invite where the host wants one and none was sent, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts)                                                               |
 | `scan-device`      | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer Also takes a browser's link (`https://<auth domain>/link#<code>`). The code says what shows it (`DeviceString::kind`): for a browser's the match screen carries `browser: true`, and the device is listed as a Browser that never gets the master key |
 | `show-code`        | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                                                                                                                                            |
 | `take-master`      | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                                                                                                                                                |
@@ -615,7 +615,12 @@ master key.
 A host is an executor that takes tenants. The `add-cloud-device` step adds one as a device of the
 identity, and the same identity then signs in to it as a tenant. The step is
 `{ kind: 'add-cloud-device', host: { kind: 'coasys' } }` for Coasys cloud, or
-`{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. The
+`{ kind: 'add-cloud-device', host: { kind: 'address', url } }` for a host the person types. Either
+takes `invite`, the secret of a pasted invite link. The client reads the link
+(`https://<identity site>/invite#host=<origin>&secret=<secret>`) and sends the host in `host` and the
+secret in `invite`; custody does not parse links. The secret goes with the first `host.join`, and
+the invite screen shows only when the host refuses it (a host that takes anyone gets none); a secret
+that `cloud::invite_secret` refuses ends the step with a `failed` screen. The
 identity window shows four screens for it: the invite (`cloud-invite`), the wait while the host sets
 up (`cloud-joining`), the match code the holder confirms (`cloud-match`) and the end (`cloud-added`). The first three carry
 `address`, the URL the person opened, and the window shows it next to the host's own name. The
