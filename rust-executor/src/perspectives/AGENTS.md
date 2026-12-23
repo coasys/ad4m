@@ -321,8 +321,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   quads in one transaction, so the log outgrew the data many times over. Past the
   bound RocksDB flushes the families that hold the oldest WAL and deletes it. The option also
   turns on atomic flush: flushed one by one, concurrent flushes left the oldest WAL marked as
-  needed and the bound never freed it. One transaction is never split, so a transaction
-  larger than the bound takes the log above it until the next flush. An existing store needs
+  needed and the bound never freed it. The bound is on the sum of the store's WAL files, and
+  RocksDB checks it only when a write arrives. One transaction is never split across files,
+  so a transaction larger than the bound leaves one file above it, and a store that only
+  reads keeps its logs until its next write. An existing store needs
   no step: RocksDB's recovery flushes the old log at open and drops it. Tests:
   `the_write_ahead_log_stays_bounded_over_link_writes_and_rule_changes`,
   `reopening_a_store_with_a_large_write_ahead_log_shrinks_it` (`sparql_store.rs`).

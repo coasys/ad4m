@@ -1596,8 +1596,10 @@ fn signed_link_of(
 ///
 /// 256 MiB is twice a write buffer: a flush it forces writes at most about that much, and
 /// ordinary writes (a link is a few hundred bytes of log) never reach it between the flushes
-/// that RocksDB makes anyway. One transaction is never split, so a single write larger than
-/// this takes the log above it until the next flush.
+/// that RocksDB makes anyway. The bound is on the sum of the store's WAL files, not on one
+/// file, and RocksDB checks it only when a write arrives. One transaction is never split
+/// across files, so a single write larger than this leaves one file above it, and a store
+/// that only reads keeps its logs until its next write.
 pub const MAX_TOTAL_WAL_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Floor of [`table_cache_files`]: the old default `max_open_files`.
