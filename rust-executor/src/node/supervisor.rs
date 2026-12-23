@@ -12,10 +12,8 @@
 //! overlap, and another tenant is never waited on. A monitor task per running tenant polls the
 //! child ([`TenantHandle::try_exited`]); a death it finds is classified by what systemd
 //! recorded of the tenant's scope (`oom-kill` is a limit, anything else a crash).
-//!
-//! Where the code of the SFU child supervision (`Backoff` in `sfu/link.rs`) is not on this
-//! branch, [`Backoff`] is the minimum of it.
 
+use super::fence::Fence;
 use super::idle::{read_triggers, Activity, ConnectionGuard};
 use super::limits::{self, Capability, Enforcement};
 use super::{
@@ -47,24 +45,6 @@ pub fn tenant_admin_credential(node_secret: &str, tenant: &str) -> String {
     mac.update(b"ad4m-node-tenant-admin:");
     mac.update(tenant.as_bytes());
     hex::encode(mac.finalize().into_bytes())
-}
-
-/// The pauses before a dead child starts again: `first`, doubling, up to `max`.
-#[derive(Debug, Clone, Copy)]
-pub struct Backoff {
-    pub first: Duration,
-    pub max: Duration,
-}
-
-impl Backoff {
-    /// The pause after `failures` deaths in a row (1 is the first).
-    pub fn delay(&self, failures: u32) -> Duration {
-        let doublings = failures.saturating_sub(1).min(20);
-        self.first
-            .checked_mul(1u32 << doublings)
-            .unwrap_or(self.max)
-            .min(self.max)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +133,9 @@ pub struct Supervisor {
     http: reqwest::Client,
     unit_seq: AtomicU64,
     sweeper: StdMutex<Option<JoinHandle<()>>>,
+    /// The directory's lease, when the node runs in a directory; `None` serves any request.
+    fence: Option<Arc<Fence>>,
+    fencer: StdMutex<Option<JoinHandle<()>>>,
 }
 
 fn error_text(e: &TenantUnitError) -> String {
@@ -176,7 +159,10 @@ impl Supervisor {
         } else {
             Capability::probe().await
         };
+        let fence = cfg.directory.as_ref().map(|d| d.fence.clone());
         let supervisor = Arc::new(Supervisor {
+            fence,
+            fencer: StdMutex::new(None),
             cfg,
             capability,
             tenants: StdMutex::new(BTreeMap::new()),
@@ -197,6 +183,11 @@ impl Supervisor {
         let weak = Arc::downgrade(&supervisor);
         let sweeper = tokio::spawn(async move { sweep_loop(weak).await });
         *supervisor.sweeper.lock().unwrap() = Some(sweeper);
+        if supervisor.fence.is_some() {
+            let weak = Arc::downgrade(&supervisor);
+            *supervisor.fencer.lock().unwrap() =
+                Some(tokio::spawn(async move { fence_loop(weak).await }));
+        }
         Ok(supervisor)
     }
 
@@ -327,6 +318,9 @@ impl Supervisor {
         match request {
             NodeRequest::Status => Ok(NodeReply::Status(self.status())),
             NodeRequest::Ensure { tenant, epoch } => {
+                if let Some(fence) = &self.fence {
+                    fence.grant(&tenant)?;
+                }
                 let t = self.admit(&tenant, epoch, true)?;
                 // A higher epoch is a new placement: a tenant drained at a lower one may start.
                 {
@@ -374,6 +368,9 @@ impl Supervisor {
         self: &Arc<Self>,
         tenant: &str,
     ) -> Result<(u16, ConnectionGuard), NodeError> {
+        if let Some(fence) = &self.fence {
+            fence.admits(tenant)?;
+        }
         let t = self.known(tenant)?;
         // Before the wake: an idle check that runs meanwhile sees the connection.
         let guard = t.activity.open_connection();
@@ -529,7 +526,7 @@ impl Supervisor {
             self.set_view(t, Phase::Limited, Some(reason), None, None);
             return;
         }
-        if lived >= self.cfg.stable_after {
+        if self.cfg.backoff.is_stable(lived) {
             inner.failures = 0;
         }
         inner.failures += 1;
@@ -755,6 +752,78 @@ impl Supervisor {
         }
     }
 
+    /// Stops what the fence does not admit, without a snapshot: another node may hold the
+    /// tenant's newer data, and an upload from here would overwrite it. While the lease is over
+    /// every running tenant stops and keeps its folder (the lease may come back with the tenant
+    /// still this node's). A tenant the directory places elsewhere is dropped: marked drained
+    /// at its epoch and its folder removed, as a `drain` does after its snapshot.
+    async fn enforce_fence(self: &Arc<Self>) {
+        let Some(fence) = &self.fence else {
+            return;
+        };
+        let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
+        let lapsed = fence.lapsed();
+        let held: Vec<&str> = tenants
+            .iter()
+            .filter(|t| t.persisted.lock().unwrap().drained_at.is_none())
+            .map(|t| t.name.as_str())
+            .collect();
+        let dropped = fence.not_owned(held.into_iter());
+        for t in tenants {
+            let drop_it = dropped.contains(&t.name);
+            if lapsed || drop_it {
+                self.fence_tenant(&t, drop_it).await;
+            }
+        }
+    }
+
+    async fn fence_tenant(self: &Arc<Self>, t: &Arc<Tenant>, drop_data: bool) {
+        let mut inner = t.inner.lock().await;
+        inner.restart_wanted = false;
+        if let Some(monitor) = inner.monitor.take() {
+            monitor.abort();
+        }
+        if let Some(running) = inner.running.take() {
+            let unit = running.unit.clone();
+            if let Err(e) = tenant_unit::kill(running.handle).await {
+                log::warn!("node: fencing tenant {}: {e}", t.name);
+            }
+            if let Some(unit) = unit {
+                limits::take_unit_result(&unit).await;
+            }
+            log::warn!("node: tenant {} stopped by the fence", t.name);
+            self.set_view(
+                t,
+                Phase::Suspended,
+                Some("fenced: the node holds no lease for it".into()),
+                None,
+                None,
+            );
+        }
+        if drop_data {
+            let drained = {
+                let mut persisted = t.persisted.lock().unwrap();
+                if persisted.drained_at.is_none() {
+                    persisted.drained_at = Some(persisted.epoch);
+                    true
+                } else {
+                    false
+                }
+            };
+            if drained {
+                let path = self.data_path(&t.name);
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path)).await;
+                inner.stopped = None;
+                self.set_view(t, Phase::Drained, None, None, None);
+                self.persist();
+                log::warn!(
+                    "node: tenant {} dropped: the directory placed it elsewhere",
+                    t.name
+                );
+            }
+        }
+    }
+
     /// What the configured limits enforce here, with the reason for each that is not enforced.
     pub fn enforcement(&self) -> Enforcement {
         limits::launch(&self.cfg.limits, &self.capability, "report").enforcement
@@ -765,6 +834,9 @@ impl Supervisor {
         if let Some(sweeper) = self.sweeper.lock().unwrap().take() {
             sweeper.abort();
         }
+        if let Some(fencer) = self.fencer.lock().unwrap().take() {
+            fencer.abort();
+        }
         let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
         let stops = tenants.iter().map(|t| async move {
             if let Err(e) = self.stop_tenant(t, StopReason::Shutdown, None, false).await {
@@ -772,6 +844,20 @@ impl Supervisor {
             }
         });
         futures::future::join_all(stops).await;
+    }
+}
+
+/// How often the fence is looked at: a lease that lapsed stops its tenants within this.
+const FENCE_POLL: Duration = Duration::from_millis(100);
+
+async fn fence_loop(weak: Weak<Supervisor>) {
+    loop {
+        let Some(supervisor) = weak.upgrade() else {
+            return;
+        };
+        supervisor.enforce_fence().await;
+        drop(supervisor);
+        tokio::time::sleep(FENCE_POLL).await;
     }
 }
 
@@ -817,22 +903,5 @@ async fn monitor_loop(weak: Weak<Supervisor>, t: Arc<Tenant>) {
             inner.monitor = None;
             return;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_backoff_doubles_and_stops_at_its_maximum() {
-        let b = Backoff {
-            first: Duration::from_millis(100),
-            max: Duration::from_millis(700),
-        };
-        let delays: Vec<u64> = (1..=5).map(|n| b.delay(n).as_millis() as u64).collect();
-        assert_eq!(delays, vec![100, 200, 400, 700, 700]);
-        assert_eq!(b.delay(0), Duration::from_millis(100));
-        assert_eq!(b.delay(u32::MAX), Duration::from_millis(700));
     }
 }

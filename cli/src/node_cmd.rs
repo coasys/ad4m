@@ -4,10 +4,12 @@
 //! (the bearer of the control socket).
 
 use anyhow::{anyhow, bail, Result};
+use rust_executor::directory::client::DirectoryLink;
+use rust_executor::node::fence::Fence;
 use rust_executor::node::idle::IdlePolicy;
 use rust_executor::node::limits::TenantLimits;
-use rust_executor::node::supervisor::Backoff;
 use rust_executor::node::{NodeAgent, NodeConfig, NodeConfigSection};
+use rust_executor::svc_kit::Backoff;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -59,6 +61,16 @@ pub struct NodeArgs {
     /// Write the bound addresses here as JSON once the node listens.
     #[arg(long)]
     pub ports_file: Option<PathBuf>,
+    /// Join this directory (e.g. http://127.0.0.1:4100): the node serves a tenant only while
+    /// its lease holds. Needs --node-id and AD4M_DIRECTORY_NODE_TOKEN.
+    #[arg(long, requires = "node_id")]
+    pub directory_url: Option<String>,
+    /// The name of this node in the directory.
+    #[arg(long)]
+    pub node_id: Option<String>,
+    /// Milliseconds between lease renewals (default 3000).
+    #[arg(long, default_value_t = 3000)]
+    pub directory_renew_ms: u64,
 }
 
 fn parse_idle(text: &str) -> Result<IdlePolicy> {
@@ -127,6 +139,21 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
         threads: args.threads.or(file_limits.threads),
         fds: args.fds.or(file_limits.fds),
     };
+    let directory = match (args.directory_url, args.node_id) {
+        (Some(url), Some(node_id)) => {
+            if !rust_executor::node::valid_tenant_name(&node_id) {
+                bail!("--node-id {node_id:?} is not a valid name");
+            }
+            Some(DirectoryLink {
+                url: url.trim_end_matches('/').to_string(),
+                token: secret("AD4M_DIRECTORY_NODE_TOKEN")?,
+                node_id,
+                renew_every: Duration::from_millis(args.directory_renew_ms.max(50)),
+                fence: std::sync::Arc::new(Fence::new()),
+            })
+        }
+        _ => None,
+    };
     let config = NodeConfig {
         executor_bin,
         data_root,
@@ -140,10 +167,11 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
         limits,
         sweep_interval: Duration::from_secs(args.sweep_secs.or(section.sweep_secs).unwrap_or(10)),
         backoff: Backoff {
-            first: Duration::from_secs(1),
-            max: Duration::from_secs(30),
+            first_ms: 1000,
+            max_ms: 30_000,
+            stable_run_ms: 60_000,
         },
-        stable_after: Duration::from_secs(60),
+        directory,
         max_failures: 5,
         snapshot_interval_secs: section.snapshot_interval_secs.unwrap_or(0),
     };

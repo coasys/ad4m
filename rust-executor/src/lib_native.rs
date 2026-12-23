@@ -6,6 +6,7 @@ pub mod config;
 pub mod config_file;
 pub mod config_rpc;
 pub mod content_hash;
+pub mod directory;
 pub mod entanglement_service;
 pub mod exit;
 #[cfg(unix)]
@@ -28,6 +29,7 @@ pub mod rt;
 pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
+pub mod svc_kit;
 pub mod unyt_join;
 pub mod unyt_service;
 pub mod unyt_testnet;

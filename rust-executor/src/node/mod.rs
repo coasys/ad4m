@@ -23,13 +23,16 @@
 //! epoch, whether it was drained, and the reference of its last snapshot. A tenant's data
 //! folder is `<data_root>/<tenant>`.
 
+pub mod fence;
 pub mod idle;
 pub mod limits;
 pub mod proxy;
 pub mod supervisor;
 
+use crate::directory::client::DirectoryLink;
 use crate::hosting::tenant_unit::SnapshotRef;
 use crate::hosting::tenant_unit::StartTimings;
+use crate::svc_kit::Backoff;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::post;
@@ -41,7 +44,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use supervisor::{Backoff, Supervisor};
+use supervisor::Supervisor;
 
 /// What the placement layer asks of a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +138,9 @@ pub enum NodeError {
     Limited { tenant: String, reason: String },
     #[error("tenant {tenant} failed to start: {reason}")]
     Failed { tenant: String, reason: String },
+    /// The node holds no lease, or the directory places the tenant on another node.
+    #[error("fenced: {0}")]
+    Fenced(String),
     #[error("{0}")]
     Other(String),
 }
@@ -149,6 +155,7 @@ impl NodeError {
             NodeError::Drained(_) => "drained",
             NodeError::Limited { .. } => "limited",
             NodeError::Failed { .. } => "failed",
+            NodeError::Fenced(_) => "fenced",
             NodeError::Other(_) => "other",
         }
     }
@@ -164,6 +171,7 @@ impl NodeError {
             NodeError::UnknownTenant(_) => StatusCode::NOT_FOUND,
             NodeError::Drained(_) => StatusCode::GONE,
             NodeError::Limited { .. } | NodeError::Failed { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            NodeError::Fenced(_) => StatusCode::MISDIRECTED_REQUEST,
             NodeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -198,13 +206,14 @@ pub struct NodeConfig {
     pub limits: TenantLimits,
     /// How often the idle check runs.
     pub sweep_interval: Duration,
-    /// The pauses before a dead child starts again.
+    /// The pauses before a dead child starts again; a child that lived `stable_run_ms` starts
+    /// the next backoff from the beginning.
     pub backoff: Backoff,
-    /// A child that lived this long starts the next backoff from the beginning.
-    pub stable_after: Duration,
     /// Starts in a row that end early or die before the tenant is `failed`.
     pub max_failures: u32,
     pub snapshot_interval_secs: u64,
+    /// The directory this node holds a lease from. `None`: no directory, no fence.
+    pub directory: Option<DirectoryLink>,
 }
 
 /// The `node` group of the config file. Secrets are not in it: `INTERNAL_API_TOKEN`,
@@ -228,6 +237,7 @@ pub struct NodeAgent {
     pub supervisor: Arc<Supervisor>,
     pub control_addr: SocketAddr,
     pub proxy_addr: SocketAddr,
+    directory: Option<DirectoryLink>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -237,6 +247,7 @@ impl NodeAgent {
         let control_listen = config.control_listen;
         let proxy_listen = config.proxy_listen;
         let control_token = config.control_token.clone();
+        let directory = config.directory.clone();
         let supervisor = Supervisor::new(config).await?;
 
         let control = tokio::net::TcpListener::bind(control_listen)
@@ -258,11 +269,21 @@ impl NodeAgent {
         });
 
         let (proxy_addr, proxy_task) = proxy::serve(proxy_listen, supervisor.clone()).await?;
+        let mut tasks = vec![control_task, proxy_task];
+        if let Some(link) = directory.clone() {
+            let control_url = format!("http://127.0.0.1:{}", control_addr.port());
+            tasks.push(tokio::spawn(crate::directory::client::run_heartbeats(
+                link,
+                supervisor.clone(),
+                control_url,
+            )));
+        }
         Ok(NodeAgent {
             supervisor,
             control_addr,
             proxy_addr,
-            tasks: vec![control_task, proxy_task],
+            directory,
+            tasks,
         })
     }
 
@@ -272,6 +293,17 @@ impl NodeAgent {
             task.abort();
         }
         self.supervisor.shutdown().await;
+        // Told last: the tenants are snapshotted by now, so the node that takes them over
+        // restores the newest data.
+        if let Some(link) = &self.directory {
+            let client = crate::directory::client::DirectoryClient::new(&link.url, &link.token);
+            let leaving = crate::directory::DirectoryRequest::NodeLeaving {
+                node: link.node_id.clone(),
+            };
+            if let Err(e) = client.send(leaving, 2000, None).await {
+                log::warn!("node: could not tell the directory it leaves: {e}");
+            }
+        }
     }
 }
 

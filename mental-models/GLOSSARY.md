@@ -88,6 +88,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Event** (`Event` and `Topic` in `events.rs`, `event_specs()`, `events.watch`): A typed message that the executor pushes to each socket that watches its type with `events.watch`. A socket gets it only when its session is in the audience that the publisher names and holds the event's capability; a custody session needs no capability. The key log's `Event` in `ad4m-identity-core` is a different thing. Example: "The socket sends `events.watch` for `flow-state-changed` and then gets that event." [Events](agents/interfaces/events.md)
 
+**Epoch** (`TenantRecord::epoch`, `NodeRequest` epoch): The number the tenant directory raises on every change of where a hosted tenant is placed. A node agent refuses a request with an epoch below the one it holds. Example: "The node refused `ensure` at epoch 3 because it holds epoch 4." [Tenant directory](agents/executor/directory.md)
+
 **Executor** (crate `ad4m-executor`, `rust_executor::run`): The ADAM process that hosts agents, perspectives, language isolates, executor services and the APIs. Example: "The app connects to the executor over the RPC API." [Executor](agents/executor/README.md) — not: ADAM node
 
 **Executor service** (`ai_service/`, `sfu/`, `holochain_service/`, `billing.rs`): A Rust module in the executor that is not a language, such as AI, SFU, Holochain, billing or the runtime service. Example: "The SFU is an executor service." [Executor services](agents/executor/services/README.md)
@@ -103,6 +105,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Flow instance** (`FlowInstance`, `run_flow_spawn_pass`): One run of a flow on one base. The flow spawn pass starts flow instances on the instances that an interpretation run creates. Example: "The flow spawn pass starts a flow instance for each new task." [Flows](perspectives/social-dna/flows/README.md)
 
 **Flow receipt** (`FlowReceipt`): A content-addressed record of a finished flow instance. Any executor checks it by running the fold again. Example: "A verifier outside the neighbourhood checks the flow receipt." [Flow receipts](perspectives/social-dna/flows/receipts.md)
+
+**Fence** (`Fence` in `node/fence.rs`): The node agent's half of its lease: while the lease does not hold, or the directory does not place a tenant on the node, the node refuses the tenant's proxy and `ensure` and kills the tenant's executor with no snapshot. Example: "The paused node woke up, found its lease over and fenced all its tenants." [Tenant directory](agents/executor/directory.md)
 
 **Fold** (`fold`, `fold_read_set`, `ReadSet`, `DerivedState`): The pure function that computes the state of a flow instance. It walks the flow from its first state over the signed proposals, votes, role grants and role revocations. The `fold` of `ad4m-hash-chain` computes chain state and is a different thing. Example: "Every executor runs the fold and gets the same state." [Flow consensus](perspectives/social-dna/flows/consensus.md)
 
@@ -151,6 +155,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Language language** (`bootstrap-languages/language-language/`, alias `lang`, `LanguageMeta`): The system language that stores language bundles and their signed language meta: name, address, author and template fields. Example: "Publishing a language stores its bundle in the language language." [Language language](languages/runtime/installing/language-language.md)
 
 **Launcher** (`ui/src-tauri`): The desktop application that embeds the executor, holds the admin credential and shows the operator's UI. No release ships it. Example: "The launcher starts the executor with its admin credential." [Executor](agents/executor/README.md)
+
+**Lease** (`Leases` in `directory/lease.rs`): The time a node agent may serve its tenants after a heartbeat to the tenant directory. The directory counts it from the heartbeat's arrival, the node from its sending. Example: "The node lost its lease, so the directory placed its tenants on the other node." [Tenant directory](agents/executor/directory.md)
 
 **Link** (`Link` in `types/core.rs`): A triple of source, optional predicate and target. Example: "The link `alice://self ad4m://has_post post://1` has a source, a predicate and a target." [Links](perspectives/links/link-expressions.md)
 
@@ -234,6 +240,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Perspective state** (`PerspectiveState`): The stage that a perspective has reached with its neighbourhood: `Private`, `NeighbourhoodCreationInitiated`, `NeighbourhoodJoinInitiated`, `LinkLanguageFailedToInstall`, `LinkLanguageInstalledButNotSynced` or `Synced`. It is not the link language sync status, which is one input to it. Example: "The perspective state is `Synced` after each good `sync()`." [Neighbourhood sync](perspectives/neighbourhoods/sync.md)
 
+**Placer** (`directory/placer.rs`, `Strategy`): The part of the tenant directory that picks the node for a tenant: the node with the most free memory, or the first that fits. Example: "The placer put the tenant on the node with 3 GiB free." [Tenant directory](agents/executor/directory.md)
+
 **Prefix table** (`types/prefixes.rs`, `PREFIXES`): The fixed short forms that the executor expands to full IRIs. Example: "The prefix table expands `rdf:type` before the link is signed." [Links](perspectives/links/link-expressions.md)
 
 **Principal** (`Principal` in `agent/session.rs`, `anonymous_capabilities`): The kind of caller behind a session: operator, agent, custody service or anonymous. An anonymous caller can only request a capability and, in multi-user mode, sign up or log in. Example: "The principal of this session is an agent." [Sessions](agents/access/sessions.md)
@@ -266,6 +274,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Server link language** (`bootstrap-languages/server-link-language/`, `src/encryption.ts`): The link language that syncs through a link server and encrypts links end to end. Each link-server room has an AES-256-GCM room key, which the language seals to the DID of each member. Example: "The server link language seals the room key to each member's DID." [Server link language](languages/link-languages/server-link-language.md)
 
+**Service kit** (`rust-executor/src/svc_kit/`): The small set of parts that the callers of the hosted-executor services share: a call with a deadline and an idempotency key, the errors a caller sees, retry with backoff, admission, idempotent runs and caller tokens. Example: "The directory client sends its heartbeat through the service kit." [Tenant directory](agents/executor/directory.md)
+
 **Session** (`Session` in `agent/session.rs`): The identity of a connection: a principal, its capabilities and its grant. The executor checks it again on each request and each event. The SDK's call object `Session` in `core/src/neighbourhood/Session.ts` is a call, and an MCP session holds one session. Example: "The executor opens a session from the token on each socket." [Sessions](agents/access/sessions.md)
 
 **SFU room** (`SfuRoom`): One call on the executor's SFU, keyed by neighbourhood URL and room name. The bare word "room" is ambiguous: write "SFU room" or "link-server room". Example: "`sfu.callJoin` puts the caller in the SFU room." [SFU](agents/executor/services/sfu.md)
@@ -287,6 +297,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Templated language** (`language_apply_template_on_source`, `//!@ad4m-template-variable`, `apply_template_data`): A language that the executor makes from a source language by replacing the constants that a template comment marks. Its language meta records `templateAppliedParams` and `templateSourceLanguageAddress`. Example: "The templated language has the `UID` of its neighbourhood." [Language trust and templates](languages/runtime/installing/trust-and-templates.md)
 
 **Tenant** (`TenantState`, `host.join`): A person whose identity a multi-user executor serves as one of its devices, through a managed agent. The host's sign-up policy alone decides who may join. Example: "A tenant leaves with `keepData` and joins again onto the same data." [Tenants](agents/executor/tenants.md)
+
+**Tenant directory** (`ad4m-executor directory`, `rust-executor/src/directory/`, `DirectoryRequest`): The process that says which node agent runs which hosted tenant. It holds a lease for each node and an epoch for each tenant. Example: "The gateway asks the tenant directory where `acme` runs." [Tenant directory](agents/executor/directory.md)
 
 **Tombstone** (`ad4m://retracted`, `retraction_for`, `retraction_effects`): A signed link `<source> ad4m://retracted literal:string:<signature>` with which the author of a `Shared` link under a monotonic predicate ends that link. Each executor removes the named link from its store and stores no later copy of it. "Removal" is the local act of deleting a link; a tombstone is the signed link that other executors apply. Example: "The author's tombstone ends the accepted link on every executor." [Flows](perspectives/social-dna/flows/README.md)
 
