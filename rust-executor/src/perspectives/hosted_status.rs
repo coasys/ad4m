@@ -34,8 +34,8 @@ use crate::types::domain::Perspective;
 use crate::types::{
     DecoratedLinkExpression, Link, LinkExpression, LinkStatus, OnlineAgent, PerspectiveExpression,
 };
-use ad4m_client::literal::{Literal, LiteralValue};
-use deno_core::error::AnyError;
+use ad4m_literal::{Literal, LiteralValue};
+use anyhow::Error as AnyError;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -122,10 +122,7 @@ fn bundle(
         let signed = LinkExpression::from(create_signed_expression(link, signer)?);
         links.push(DecoratedLinkExpression::from((signed, LinkStatus::Shared)));
     }
-    Ok(PerspectiveExpression::from(create_signed_expression(
-        Perspective { links },
-        signer,
-    )?))
+    PerspectiveExpression::signed(Perspective { links }, signer)
 }
 
 /// One `OnlineAgent` per agent a remote node reported, with every status's
@@ -164,8 +161,10 @@ pub fn unpack(agents: Vec<OnlineAgent>) -> Vec<OnlineAgent> {
                 );
                 continue;
             };
+            // Judged as signed: `verify_signatures` writes verdicts into the links.
+            let shown = is_shown(&status);
             status.verify_signatures();
-            if status.proof.valid != Some(true) || status.author.is_empty() {
+            if !shown {
                 log::warn!(
                     "hosted_status: bundled status for {} does not verify — skipped",
                     status.author
@@ -182,6 +181,23 @@ pub fn unpack(agents: Vec<OnlineAgent>) -> Vec<OnlineAgent> {
         }
     }
     out
+}
+
+/// Whether a bundled status is shown: its signature holds under its author's key and no log
+/// rules the key out. A status by a tenant whose person's log this node has not read yet
+/// (`CantCheck`) is shown, as every display read shows it ([`LinkVerdict::shown`]); only
+/// `proof.valid` stays `false` until the log is known. Presence is a display read: a status
+/// that only counts as `Valid` once the receiver holds the author's log would hide every
+/// tenant of another node. The status is judged on its plain envelope
+/// ([`PerspectiveExpression::envelope`]), the bytes its author signed, so the verdicts
+/// `verify_signatures` writes into its links do not enter it.
+fn is_shown(status: &PerspectiveExpression) -> bool {
+    if status.author.is_empty() {
+        return false;
+    }
+    crate::identity::check_signed(&status.envelope())
+        .verdict
+        .shown()
 }
 
 fn bundled_status(target: &str) -> Option<PerspectiveExpression> {
@@ -225,13 +241,11 @@ mod tests {
         };
         let signed = LinkExpression::from(create_signed_expression(link, ctx).unwrap());
         let links = vec![DecoratedLinkExpression::from((signed, LinkStatus::Shared))];
-        PerspectiveExpression::from(create_signed_expression(Perspective { links }, ctx).unwrap())
+        PerspectiveExpression::signed(Perspective { links }, ctx).unwrap()
     }
 
     fn empty(ctx: &AgentContext) -> PerspectiveExpression {
-        PerspectiveExpression::from(
-            create_signed_expression(Perspective { links: vec![] }, ctx).unwrap(),
-        )
+        PerspectiveExpression::signed(Perspective { links: vec![] }, ctx).unwrap()
     }
 
     /// What a remote node reads: the link language names the node by one DID.
@@ -295,6 +309,29 @@ mod tests {
             vec![bob.clone()]
         );
         assert!(status_of(nh, &alice).is_none());
+    }
+
+    /// A remote node has not read the log of a tenant's person yet (`CantCheck`): the tenant
+    /// still shows in the call. Only a status whose signature fails drops out.
+    #[test]
+    fn a_bundled_status_whose_signer_the_node_cannot_check_yet_is_shown() {
+        ensure_setup();
+        let nh = "neighbourhood://hosted-cant-check";
+        let (alice_ctx, alice) = user("alice@hosted-cant-check");
+        let main = did_for_context(&AgentContext::main_agent()).unwrap();
+
+        let alice_status = status(&alice_ctx, &alice, "ad4m://session/in-call", "room-1");
+        record(nh, &alice_status);
+        let published = to_publish(nh, &alice_status, &main, |_| true, &alice_ctx).unwrap();
+        let key = crate::identity::resolver::multikey_of(&alice).unwrap();
+        crate::identity::cache::global_key_map().note_pending(key);
+
+        let seen = unpack(as_remote(&alice, published));
+        assert_eq!(
+            seen.iter().map(|a| a.did.clone()).collect::<Vec<_>>(),
+            vec![alice.clone()]
+        );
+        assert_eq!(targets(&seen[0]), vec!["room-1".to_string()]);
     }
 
     #[test]

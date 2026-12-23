@@ -1,27 +1,54 @@
-# Keeps the network seed equal to the bootstrap languages on dev, with no
-# person in the loop. On every push to dev that touches cli/seed_proto.json or
-# a language it references, it builds those languages, publishes them with the
-# trusted agent of the `bootstrap-publish` environment (`ad4m-executor dev
-# generate-bootstrap`), and commits the seed that command writes to both
-# copies: cli/mainnet_seed.json and rust-executor/src/mainnet_seed.json (the
-# one globals.rs compiles in). staging and main get the seed through the usual
-# release merge; their release workflows refuse a seed whose languages are not
-# in the store (.github/actions/check-seed-published).
+# Keeps each universe's seed equal to the bootstrap languages built for that
+# universe. It runs on the branch of its universe (scripts/build-universe-seeds.mjs
+# universe-of): dev builds for development, staging for staging, main for production.
+# It starts two ways:
+#   - a push to dev that touches cli/seed_proto.json or a language it references;
+#   - a call (`uses:`) from the release workflow, release.yml (on staging and main),
+#     as the first job of every release, so a release ships the languages its seed
+#     names. The caller passes `secrets: inherit` and the permissions of `commit`;
+#     `changed` tells it whether the seed on the branch is behind: when it is, this
+#     run has put the new seed on the branch (or opened its PR) and the release
+#     waits for the push that brings the seed in.
+# It builds those languages with AD4M_UNIVERSE set, so their
+# bundles carry that universe's service URLs from universes.json and a banner
+# naming it, and its DNAs its `network_seed` value (bootstrap-languages/universe-build.ts,
+# hc-dna-build.sh); publishes them with the trusted agent of that universe's
+# environment, bootstrap-publish-<universe> (`ad4m-executor dev --universe <universe>
+# generate-bootstrap`, which writes seeds/<universe>.json); and commits that one
+# seed to the same branch. The other universes' seeds are not touched: each holds
+# its own language hashes. The release workflow refuses a seed whose languages
+# are not in its gateway (.github/actions/check-seed-published, run here on the
+# seed this workflow wrote, which is the committed seed when `changed` is false).
+# The production seal (scripts/universe-seed.cjs production) is unchanged: the committed
+# production seed has no store keys; the release fills them.
 #
-#   languages ─┐                       (no secrets)
-#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish)
+#   languages ─┐                       (no secrets, Actions cache)
+#   executor ──┴─▶ publish ─▶ commit    (environment: bootstrap-publish-<universe>,
+#                                        then bootstrap-publish for the App)
 #
 # - languages, executor: build with no secrets, so nothing `pnpm install` or a
-#   build script runs can read the key.
+#   build script runs can read the key. They take what earlier runs built from
+#   the Actions cache: languages the hc toolchain and wasm-bindgen, executor
+#   the compiled dependency crates. Every key holds the CI image, so a new
+#   image builds them again. A run on a branch reads only entries that runs on it
+#   wrote; entries from PR runs stay in the PR's scope.
 # - publish: the key, the built bundles and the built executor, nothing else.
 #   Publishing a language that is already in the store is a no-op, so a run
 #   whose bundles did not move writes the same seed and commits nothing.
-# - commit: pushes the new seed straight to dev with the GitHub App token, or,
-#   without the App or when dev refuses the push, opens or updates one
-#   "bootstrap seed" PR into dev.
+# - commit: pushes the new seed straight to its branch with the GitHub App token, or,
+#   without the App or when the branch refuses the push, opens or updates one
+#   "bootstrap seed" PR into that branch (bootstrap-seed/<branch>).
 #
-# The seed files are not in the path filter, so the seed commit does not start
-# another run.
+# The release path relies on reproducible language builds: a rebuild of the same
+# source must give the same addresses, so the release run on a seed commit finds
+# nothing to change. Without the GitHub App every new seed waits for a human merge;
+# with the App, a build that is not reproducible would loop without one. So before
+# the App is configured, check that a second run on the same commit writes nothing.
+#
+# The seed files are not in the path filter, so on dev the seed commit does not start
+# another run. On staging and main the seed commit starts the release workflow, which
+# calls this one again: the languages are published, so nothing changes and the release
+# goes ahead on that commit.
 
 name: Bootstrap seed
 
@@ -46,17 +73,29 @@ on:
       - bootstrap-languages/hc-dna-build.sh
       - ad4m-ldk/**
       - scripts/install-hc-toolchain.sh
+      - bootstrap-languages/universe-build.ts
+      - universes.json
       - .github/workflows/bootstrap-publish.yml
       - .github/actions/check-seed-published/**
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      changed:
+        description: "'true' when the seed on the branch did not pin these languages and has now been pushed or put in a PR."
+        value: ${{ jobs.publish.outputs.changed }}
 
 permissions:
   contents: read
 
-# One run at a time, and a started run always finishes: cancelling would not
-# undo a publish.
+env:
+  CI_IMAGE: &ci-image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+
+# One run at a time per branch, and a started run always finishes: cancelling
+# would not undo a publish. A called run is its caller's first job: a group shared
+# with the next release would cancel that release while it waits, so a called run
+# (github.workflow is then the caller's name) gets a group of its own.
 concurrency:
-  group: bootstrap-seed
+  group: ${{ github.workflow == 'Bootstrap seed' && format('bootstrap-seed-{0}', github.ref_name) || format('bootstrap-seed-{0}-{1}', github.ref_name, github.run_id) }}
   cancel-in-progress: false
 
 defaults:
@@ -65,12 +104,16 @@ defaults:
 
 jobs:
   languages:
-    if: ${{ github.ref == 'refs/heads/dev' }}
+    if: ${{ contains(fromJSON('["refs/heads/dev","refs/heads/staging","refs/heads/main"]'), github.ref) }}
     # GitHub-hosted: a self-hosted runner keeps files between jobs.
     runs-on: ubuntu-latest
     timeout-minutes: 120
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
+    outputs:
+      universe: ${{ steps.universe.outputs.universe }}
+    env:
+      WASM_BINDGEN_VERSION: 0.2.118
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,6 +121,13 @@ jobs:
 
       - name: jq
         run: command -v jq >/dev/null || { apt-get update && apt-get install -y jq; }
+
+      - name: The universe of this branch
+        id: universe
+        run: echo "universe=$(node scripts/build-universe-seeds.mjs universe-of "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
+
+      - name: Seed generation tests
+        run: node --test scripts/build-universe-seeds.test.mjs
 
       - name: Every language the proto references starts this workflow
         # The proto names each language by its bundle,
@@ -89,7 +139,7 @@ jobs:
               echo "::error::cli/seed_proto.json references $dir; add '$dir/**' to this workflow's paths"
               missing=1
             fi
-          done < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage | .resource)][]
+          done < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage, .fileStorageLanguage | .resource)][]
             | capture("^\\.\\./(?<d>bootstrap-languages/[^/]+)/").d' cli/seed_proto.json | sort -u)
           exit $missing
 
@@ -97,31 +147,68 @@ jobs:
         with:
           deno-version: v2.x
 
+      - name: Universe build tests (URL injection)
+        run: deno test --allow-read --allow-env bootstrap-languages/universe-build.test.ts
+
+      # The binaries and the script's stamps. The script compares the stamps
+      # with Cargo.lock and builds only a tool whose pin changed, so the entry
+      # of an older Cargo.lock is a correct start. Cargo.toml: the script
+      # builds hc with the workspace's [patch.crates-io].
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .hc-toolchain/bin
+            .hc-toolchain/.installed_rev
+            .hc-toolchain/.installed_kitsune_version
+          key: hc-toolchain-${{ env.CI_IMAGE }}-${{ runner.arch }}-${{ hashFiles('scripts/install-hc-toolchain.sh', 'Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hc-toolchain-${{ env.CI_IMAGE }}-${{ runner.arch }}-${{ hashFiles('scripts/install-hc-toolchain.sh', 'Cargo.toml') }}-
+
       - name: Install the pinned hc (DNAs must be packed with the Cargo.lock version)
         run: |
           bash scripts/install-hc-toolchain.sh
           # Only the binaries are needed.
           rm -rf .hc-toolchain/src
 
-      - name: wasm-bindgen 0.2.118 for the agent-language build
+      - uses: actions/cache@v4
+        with:
+          path: .wasm-bindgen
+          key: wasm-bindgen-cli-${{ env.WASM_BINDGEN_VERSION }}-${{ env.CI_IMAGE }}-${{ runner.arch }}
+
+      - name: wasm-bindgen for the agent-language build
         # The image has another version on PATH; this one goes in front of it.
         run: |
-          if ! wasm-bindgen --version 2>/dev/null | grep -q ' 0.2.118$'; then
-            cargo install --locked wasm-bindgen-cli --version 0.2.118 --root "$RUNNER_TEMP/wasm-bindgen"
-            echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
+          if ! grep -q " $WASM_BINDGEN_VERSION\$" <<< "$(wasm-bindgen --version 2>/dev/null)"; then
+            [ -x .wasm-bindgen/bin/wasm-bindgen ] \
+              || cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --root .wasm-bindgen
+            echo "$PWD/.wasm-bindgen/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Check the wasm-bindgen version
-        run: wasm-bindgen --version | grep ' 0.2.118$'
+        run: wasm-bindgen --version | grep " $WASM_BINDGEN_VERSION\$"
 
       - run: pnpm install --no-frozen-lockfile
 
-      - name: Build the languages the seed proto publishes
+      - name: Build the languages the seed proto publishes, for this branch's universe
+        env:
+          AD4M_UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
-          mapfile -t filters < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage | .resource)][]
+          mapfile -t filters < <(jq -r '[.languageLanguageRef, (.linkLanguages[], .alsoPublish[], .agentLanguage, .neighbourhoodLanguage, .perspectiveLanguage, .fileStorageLanguage | .resource)][]
             | capture("^\\.\\./(?<d>bootstrap-languages/[^/]+)/").d | "--filter=./" + .' cli/seed_proto.json | sort -u)
           [ "${#filters[@]}" -gt 0 ] || { echo "::error::No language found in cli/seed_proto.json"; exit 1; }
+          # turbo.json hashes AD4M_UNIVERSE and universes.json, so no bundle of another universe comes from a cache.
           pnpm exec turbo run build --concurrency=1 "${filters[@]}"
+          # Every bundle carries this universe's banner and no token; every bundle with a
+          # backend URL carries this universe's.
+          for f in bootstrap-languages/*/build/bundle.js; do
+            grep -qxF "// ad4m-universe: $AD4M_UNIVERSE" <(head -n 1 "$f") || { echo "::error::$f has no ad4m-universe banner for $AD4M_UNIVERSE"; exit 1; }
+            ! grep -qF '@ad4m-universe:' "$f" || { echo "::error::$f still holds an @ad4m-universe: token"; exit 1; }
+          done
+          gateway="$(jq -r ".universes[\"$AD4M_UNIVERSE\"].bootstrapStoreGateway" universes.json)"
+          link="$(jq -r ".universes[\"$AD4M_UNIVERSE\"].linkServer" universes.json)"
+          for f in language-language neighbourhood-language centralized-file-storage; do
+            grep -qF "${gateway%/}" "bootstrap-languages/$f/build/bundle.js"
+          done
+          grep -qF "${link%/}" bootstrap-languages/server-link-language/build/bundle.js
 
       - uses: actions/upload-artifact@v4
         with:
@@ -131,11 +218,18 @@ jobs:
           retention-days: 3
 
   executor:
-    if: ${{ github.ref == 'refs/heads/dev' }}
-    runs-on: ubuntu-latest
+    if: ${{ contains(fromJSON('["refs/heads/dev","refs/heads/staging","refs/heads/main"]'), github.ref) }}
+    # The release branches use the larger runner named by the repository variable RELEASE_RUNNER_LINUX
+    # when it is set; dev keeps the standard one.
+    runs-on: ${{ (github.ref_name != 'dev' && vars.RELEASE_RUNNER_LINUX) || 'ubuntu-latest' }}
     timeout-minutes: 180
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+      image: *ci-image
+    # The build of build-apps.yml's executor-linux (same env, so cargo's profile and the cache key
+    # match), which shares this job's cache entry.
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
         with:
@@ -145,10 +239,20 @@ jobs:
         with:
           deno-version: v2.x
 
+      # target/ without the workspace crates, and ~/.cargo. The key also holds
+      # the rustc version, Cargo.lock and the manifests; after a lock change
+      # the entry of the previous lock comes back and cargo rebuilds only
+      # what changed. build-apps.yml's executor-linux job uses the same key. Only a push to dev
+      # saves it, so staging and main restore dev's entry and keep one Linux entry in the cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-executor-${{ env.CI_IMAGE }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+
       - run: pnpm install --no-frozen-lockfile
 
       - name: Build the executor
-        # The release workflows' build.
+        # The release workflow's build.
         env:
           RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
         run: pnpm build-libs
@@ -165,16 +269,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
-      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
-    # Holds AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE. Its
-    # deployment branches are dev, staging and main.
-    environment: bootstrap-publish
+      image: *ci-image
+    # One environment per universe, the universe of this branch; each holds that
+    # universe's own AD4M_BOOTSTRAP_AGENT_JSON and AD4M_BOOTSTRAP_PASSPHRASE (the key of an
+    # agent in the universe's trustedAgents in universes.json). Each environment
+    # allows only its own branch: development only dev, staging only staging,
+    # production only main. The universe comes from this workflow file, which a
+    # push controls, so the environment's branch rule is what keeps a push to
+    # dev from signing with the production key.
+    environment: bootstrap-publish-${{ needs.languages.outputs.universe }}
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
+      universe: ${{ steps.universe.outputs.universe }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: The universe of this branch
+        id: universe
+        run: echo "universe=$(node scripts/build-universe-seeds.mjs universe-of "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v4
         with:
@@ -191,42 +305,52 @@ jobs:
         env:
           AD4M_BOOTSTRAP_AGENT_JSON: ${{ secrets.AD4M_BOOTSTRAP_AGENT_JSON }}
           AD4M_BOOTSTRAP_PASSPHRASE: ${{ secrets.AD4M_BOOTSTRAP_PASSPHRASE }}
+          UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
           set -euo pipefail
           if [ -z "$AD4M_BOOTSTRAP_AGENT_JSON" ] || [ -z "$AD4M_BOOTSTRAP_PASSPHRASE" ]; then
-            echo "::error::The bootstrap-publish environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
+            echo "::error::The bootstrap-publish-$UNIVERSE environment is missing AD4M_BOOTSTRAP_AGENT_JSON or AD4M_BOOTSTRAP_PASSPHRASE"
             exit 1
           fi
           # Every file written from here on, the agent copy in
-          # ~/.ad4m-publish included, is readable by this user only.
+          # ~/.ad4m-publish (with the universe's suffix) included, is readable by this user only.
           umask 077
           agent="$RUNNER_TEMP/agent.json"
-          trap 'rm -f "$agent"; rm -rf "$HOME/.ad4m-publish"' EXIT
+          trap 'rm -f "$agent"; rm -rf "$HOME"/.ad4m-publish "$HOME"/.ad4m-publish-*' EXIT
           printf '%s' "$AD4M_BOOTSTRAP_AGENT_JSON" > "$agent"
           # Neither secret is left in the environment the executor inherits.
           passphrase="$AD4M_BOOTSTRAP_PASSPHRASE"
           unset AD4M_BOOTSTRAP_AGENT_JSON AD4M_BOOTSTRAP_PASSPHRASE
           chmod +x ../target/release/ad4m-executor
           # `-`: the passphrase comes from stdin, not the process's arguments.
-          # The proto's seedOutputs are both seed copies.
+          # Publishes to this universe's store and writes seeds/$UNIVERSE.json.
           printf '%s\n' "$passphrase" \
-            | ../target/release/ad4m-executor dev generate-bootstrap "$agent" - seed_proto.json
+            | ../target/release/ad4m-executor dev --universe "$UNIVERSE" generate-bootstrap "$agent" - seed_proto.json
 
       # A language someone else uploaded first keeps that uploader's meta: the
       # publish counts the existing key as stored. Nothing is committed then.
       - name: Every language the new seed pins is installable
         uses: ./.github/actions/check-seed-published
         with:
-          seed: rust-executor/src/mainnet_seed.json
+          seed: seeds/${{ steps.universe.outputs.universe }}.json
 
+      # Changed means the language pins differ, nothing else: the same merge the commit job
+      # makes (only the language fields of the published seed, onto the committed one). A
+      # field generate-bootstrap writes differently from the committed seed would otherwise
+      # stop a release with no new seed to bring in.
       - name: Did the seed change?
         id: diff
+        env:
+          UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git diff --no-index --quiet cli/mainnet_seed.json rust-executor/src/mainnet_seed.json
-          if git diff --quiet -- cli/mainnet_seed.json rust-executor/src/mainnet_seed.json; then
+          published="$RUNNER_TEMP/published-$UNIVERSE.json"
+          cp "seeds/$UNIVERSE.json" "$published"
+          git checkout -- "seeds/$UNIVERSE.json"
+          node scripts/build-universe-seeds.mjs "$UNIVERSE" --languages "$published"
+          if git diff --quiet -- "seeds/$UNIVERSE.json"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "The seed did not change: dev already pins these languages." >> "$GITHUB_STEP_SUMMARY"
+            echo "The seed did not change: $GITHUB_REF_NAME already pins these languages." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
@@ -235,9 +359,7 @@ jobs:
         if: ${{ steps.diff.outputs.changed == 'true' }}
         with:
           name: seed
-          path: |
-            cli/mainnet_seed.json
-            rust-executor/src/mainnet_seed.json
+          path: seeds/
           if-no-files-found: error
           retention-days: 14
 
@@ -246,8 +368,16 @@ jobs:
     if: ${{ needs.publish.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Called runs build in parallel, but only one at a time writes the branch or
+    # its seed PR: two writers from one head would make the second push fail.
+    # GitHub keeps one waiting job per group, the one queued last, and cancels the
+    # older. If that one was built from an older head, the next release finds the
+    # pins changed and opens a new seed PR before it releases.
+    concurrency:
+      group: bootstrap-seed-commit-${{ github.ref_name }}
+      cancel-in-progress: false
     # Holds AD4M_SEED_APP_ID and AD4M_SEED_APP_PRIVATE_KEY: the GitHub App on
-    # dev's bypass list.
+    # the bypass list of dev, staging and main.
     environment: bootstrap-publish
     permissions:
       contents: write
@@ -268,7 +398,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          ref: dev
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token || github.token }}
 
@@ -277,71 +407,81 @@ jobs:
           name: seed
           path: ${{ runner.temp }}/seed
 
-      - name: Commit the seed to dev
+      - name: Commit the seed to its branch
         env:
+          BRANCH: ${{ github.ref_name }}
+          UNIVERSE: ${{ needs.publish.outputs.universe }}
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           APP: ${{ steps.app.outputs.configured }}
           SEED: ${{ runner.temp }}/seed
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          files=(cli/mainnet_seed.json rust-executor/src/mainnet_seed.json)
+          if [ "$BRANCH" != dev ]; then
+            note="Nothing is released from this commit: its seed did not pin these languages. The push that brings the new seed to $BRANCH runs the release."
+            echo "::notice::$note"
+            echo "### $note" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          files=("$UNIVERSE.json")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          message="chore(seed): pin the bootstrap languages of ${GITHUB_SHA::9}
+          message="chore(seed): pin the $UNIVERSE bootstrap languages of ${GITHUB_SHA::9}
 
           Published and written by ad4m-executor dev generate-bootstrap in
           $RUN_URL"
-          # Puts the run's seed on HEAD. Fails when HEAD already has it.
+          # Puts the run's languages on HEAD. Fails when HEAD already has them.
+          # Only the language fields come from the artifact (its $UNIVERSE.json); the
+          # profile is HEAD's own universes.json, so a profile change that reached the
+          # branch after this run's build is not put back. Other seeds stay as they are.
           commit_seed() {
-            for f in "${files[@]}"; do cp "$SEED/$f" "$f"; done
-            if git diff --quiet -- "${files[@]}"; then return 1; fi
-            git commit -q -m "$message" -- "${files[@]}"
+            node scripts/build-universe-seeds.mjs "$UNIVERSE" --languages "$SEED/$UNIVERSE.json"
+            if git diff --quiet -- "${files[@]/#/seeds/}"; then return 1; fi
+            git commit -q -m "$message" -- "${files[@]/#/seeds/}"
           }
 
           if [ "$APP" = true ]; then
             for _ in 1 2 3; do
-              git fetch -q origin dev
-              git checkout -q -B dev origin/dev
+              git fetch -q origin "$BRANCH"
+              git checkout -q -B "$BRANCH" "origin/$BRANCH"
               if ! commit_seed; then
-                echo "dev already has this seed." >> "$GITHUB_STEP_SUMMARY"
+                echo "$BRANCH already has this seed." >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
-              if git push -q origin HEAD:dev; then
-                echo "Committed the new seed to dev: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+              if git push -q origin "HEAD:$BRANCH"; then
+                echo "Committed the new seed to $BRANCH: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
-              # Retry only when another commit reached dev first.
-              [ "$(git ls-remote origin refs/heads/dev | cut -f1)" != "$(git rev-parse origin/dev)" ] || break
+              # Retry only when another commit reached the branch first.
+              [ "$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)" != "$(git rev-parse "origin/$BRANCH")" ] || break
             done
-            echo "dev refused the App's push (is the App on dev's bypass list?), so the seed goes to dev through a PR." >> "$GITHUB_STEP_SUMMARY"
+            echo "$BRANCH refused the App's push (is the App on its bypass list?), so the seed goes to $BRANCH through a PR." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No GitHub App configured (AD4M_SEED_APP_ID), so the seed goes to dev through a PR." >> "$GITHUB_STEP_SUMMARY"
+            echo "No GitHub App configured (AD4M_SEED_APP_ID), so the seed goes to $BRANCH through a PR." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          # One PR, updated by every run until it is merged. The branch takes
-          # dev in with a merge, so nothing is force-pushed.
-          branch=bootstrap-seed/dev
-          git fetch -q origin dev
+          # One PR per branch, updated by every run until it is merged. The PR
+          # branch takes $BRANCH in with a merge, so nothing is force-pushed.
+          branch="bootstrap-seed/$BRANCH"
+          git fetch -q origin "$BRANCH"
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
             git fetch -q origin "$branch"
             git checkout -q -B "$branch" "origin/$branch"
-            git merge -q --no-edit -X theirs origin/dev
+            git merge -q --no-edit -X theirs "origin/$BRANCH"
           else
-            git checkout -q -B "$branch" origin/dev
+            git checkout -q -B "$branch" "origin/$BRANCH"
           fi
           commit_seed || true
-          if git diff --quiet origin/dev HEAD -- "${files[@]}"; then
-            echo "dev already has this seed." >> "$GITHUB_STEP_SUMMARY"
+          if git diff --quiet "origin/$BRANCH" HEAD -- "${files[@]/#/seeds/}"; then
+            echo "$BRANCH already has this seed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           git push -q origin "HEAD:refs/heads/$branch"
-          body="Written by [the bootstrap seed workflow]($RUN_URL) for ${GITHUB_SHA}. Every language this seed pins is in the store, signed by a trusted agent. Merging puts the seed on dev; a later run updates this PR."
-          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base dev --state open --json url -q '.[0].url')
+          body="Written by [the bootstrap seed workflow]($RUN_URL) for ${GITHUB_SHA}. Every language this seed pins is in the store, signed by a trusted agent. Merging puts the $UNIVERSE seed on $BRANCH; a later run updates this PR."
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$BRANCH" --state open --json url -q '.[0].url')
           if [ -n "$pr" ]; then
             gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" --body "$body" >/dev/null
           else
-            pr=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base dev \
-              --title "chore(seed): bootstrap seed" --body "$body")
+            pr=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$BRANCH" \
+              --title "chore(seed): $UNIVERSE bootstrap seed" --body "$body")
           fi
           echo "The new seed is in $pr" >> "$GITHUB_STEP_SUMMARY"

@@ -11,8 +11,8 @@
 
 use super::perspective_instance::PerspectiveMemoryStats;
 use super::{get_app_data_path, PERSPECTIVES};
+use crate::rt::time::sleep;
 use std::time::Duration;
-use tokio::time::sleep;
 
 /// Log at info or debug level depending on the `verbose` flag.
 macro_rules! mem_log {
@@ -78,7 +78,7 @@ fn proc_status_memory() -> String {
 }
 
 /// Recursively compute directory size in bytes.
-fn dir_size(path: &std::path::Path) -> u64 {
+pub(crate) fn dir_size(path: &std::path::Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
@@ -129,6 +129,7 @@ fn format_bytes_signed(bytes: isize) -> String {
 /// Read jemalloc stats via the `tikv-jemalloc-ctl` crate.
 /// Returns (allocated, active, metadata, resident, mapped) in bytes.
 fn jemalloc_stats() -> (usize, usize, usize, usize, usize) {
+    #[cfg(not(target_arch = "wasm32"))]
     #[cfg(not(target_env = "msvc"))]
     {
         use tikv_jemalloc_ctl::{epoch, stats};
@@ -139,6 +140,11 @@ fn jemalloc_stats() -> (usize, usize, usize, usize, usize) {
         let resident = stats::resident::read().unwrap_or(0);
         let mapped = stats::mapped::read().unwrap_or(0);
         (allocated, active, metadata, resident, mapped)
+    }
+    // No jemalloc on wasm32.
+    #[cfg(target_arch = "wasm32")]
+    {
+        (0, 0, 0, 0, 0)
     }
     #[cfg(target_env = "msvc")]
     {
@@ -159,8 +165,8 @@ fn collect_perspective_stats() -> Vec<(PerspectiveMemoryStats, u64)> {
             Err(_) => return vec![],
         };
         perspectives
-            .iter()
-            .filter_map(|(_uuid, perspective_lock)| {
+            .values()
+            .filter_map(|perspective_lock| {
                 perspective_lock
                     .read()
                     .ok()
@@ -196,7 +202,7 @@ pub fn start_memory_diagnostics() {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    tokio::spawn(async move {
+    crate::rt::spawn(async move {
         mem_log!(verbose, "Memory diagnostics started (reporting every 30s)");
         let mut prev_rss: usize = 0;
         let mut prev_allocated: usize = 0;
@@ -224,7 +230,7 @@ pub fn start_memory_diagnostics() {
             prev_allocated = allocated;
 
             // How much RSS is NOT accounted for by jemalloc
-            let non_jemalloc = if rss > resident { rss - resident } else { 0 };
+            let non_jemalloc = rss.saturating_sub(resident);
 
             mem_log!(
                 verbose,
@@ -245,7 +251,7 @@ pub fn start_memory_diagnostics() {
             }
 
             // Per-perspective stats
-            let perspective_stats = tokio::task::spawn_blocking(collect_perspective_stats)
+            let perspective_stats = crate::rt::spawn_blocking(collect_perspective_stats)
                 .await
                 .unwrap_or_default();
 

@@ -18,52 +18,11 @@ if [ -z "${ADMIN_CREDENTIAL:-}" ]; then
 fi
 
 # ── First-run init ──────────────────────────────────────────────────────────
-# Use the Docker seed (local bootstrap languages, no external dependencies)
-# unless the operator supplies a custom seed via NETWORK_BOOTSTRAP_SEED.
-SEED_FILE="${NETWORK_BOOTSTRAP_SEED:-/opt/ad4m/docker_seed.json}"
-
+# The image runs the local universe (AD4M_UNIVERSE=local in the Dockerfile): its compiled-in
+# seed carries the plain-JS bootstrap languages, so there is nothing to pre-populate.
 if [ ! -f /data/mainnet_seed.seed ]; then
     echo "Initializing AD4M data directory..."
-    ad4m-executor init --data-path /data --network-bootstrap-seed "${SEED_FILE}"
-fi
-
-# Pre-populate language bundles on disk so the executor finds them
-# without needing to fetch from any external language-language store.
-# Runs on every boot but only copies bundles that don't already exist,
-# so language upgrades in a new image get picked up while runtime state
-# in existing language directories stays untouched.
-if [ -d /opt/ad4m/bootstrap-languages ]; then
-    seeded=0
-    for lang_dir in /opt/ad4m/bootstrap-languages/*/; do
-        lang_hash=$(basename "${lang_dir}")
-        target="/data/ad4m/languages/${lang_hash}"
-        if [ ! -f "${target}/bundle.js" ]; then
-            mkdir -p "${target}"
-            cp "${lang_dir}bundle.js" "${target}/bundle.js"
-            seeded=$((seeded + 1))
-        fi
-    done
-    [ "${seeded}" -gt 0 ] && echo "Pre-seeded ${seeded} bootstrap language bundle(s)."
-fi
-
-# Pre-populate the language-language's KV store so it can serve
-# bootstrap language bundles and metadata via storageGet().
-# Merges bootstrap entries into any existing KV file (preserving
-# runtime-published languages while ensuring bootstrap meta/bundle
-# entries exist for applyTemplateAndPublish).
-if [ -f /opt/ad4m/language-language-kv/address.txt ]; then
-    LL_ADDR=$(cat /opt/ad4m/language-language-kv/address.txt)
-    LL_DIR="/data/ad4m/languages/${LL_ADDR}"
-    mkdir -p "${LL_DIR}"
-    if [ ! -f "${LL_DIR}/ad4m-language-kv.json" ]; then
-        cp /opt/ad4m/language-language-kv/ad4m-language-kv.json "${LL_DIR}/ad4m-language-kv.json"
-        echo "Pre-seeded language-language KV store for ${LL_ADDR}"
-    else
-        jq -s '.[0] * .[1]' "${LL_DIR}/ad4m-language-kv.json" /opt/ad4m/language-language-kv/ad4m-language-kv.json \
-            > "${LL_DIR}/ad4m-language-kv.json.tmp" \
-            && mv "${LL_DIR}/ad4m-language-kv.json.tmp" "${LL_DIR}/ad4m-language-kv.json"
-        echo "Merged bootstrap entries into language-language KV store."
-    fi
+    ad4m-executor init --data-path /data
 fi
 
 # ── Build executor args ─────────────────────────────────────────────────────
@@ -92,7 +51,7 @@ fi
 # ── Agent auto-generation + auto-unlock ─────────────────────────────────────
 # On first boot, if AGENT_PASSPHRASE is set, auto-generate the agent.
 # On subsequent boots (agent already initialised), auto-unlock with the same
-# passphrase so multi-user signup/login (which requires the wallet's `main`
+# passphrase so multi-user key login (which requires the wallet's `main`
 # secret key to sign JWTs) works without a manual `agent unlock` step.
 # If AGENT_PASSPHRASE is not set and the agent is not yet initialised, the
 # container fails fast so the operator knows they forgot to supply it.
@@ -204,7 +163,7 @@ maybe_setup_agent() {
 
     if [ -z "${AGENT_PASSPHRASE:-}" ]; then
         echo "WARNING: Agent is initialised but locked, and AGENT_PASSPHRASE is not set." >&2
-        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m agent unlock' manually." >&2
+        echo "         Set AGENT_PASSPHRASE to auto-unlock on boot, or run 'ad4m -a \"\$(cat <admin-credential-file>)\" agent unlock' manually." >&2
         return
     fi
 
@@ -228,53 +187,6 @@ maybe_setup_agent() {
         echo "WARNING: agent unlock may have failed (isUnlocked=${post_unlocked:-<empty>}). Raw output:" >&2
         echo "${unlock_output}" >&2
     fi
-}
-
-# Rewrite bootstrap language-language KV meta so Expression.author (and
-# data.author) is the container agent's DID. generate-seed.mjs hashes local
-# bootstrap-language files (own deploy) and cannot know that DID at image
-# build time. Runtime already trusts the local DID via get_trusted_agents();
-# the install path still requires language_author == that DID (or a seed
-# trustedAgent). Empty author fails with AgentIsUntrusted.
-stamp_bootstrap_language_authors() {
-    local kv_file did
-    if [ ! -f /opt/ad4m/language-language-kv/address.txt ]; then
-        return 0
-    fi
-    local ll_addr
-    ll_addr=$(cat /opt/ad4m/language-language-kv/address.txt)
-    kv_file="/data/ad4m/languages/${ll_addr}/ad4m-language-kv.json"
-    if [ ! -f "${kv_file}" ]; then
-        echo "ERROR: language-language KV file not found: ${kv_file}" >&2
-        return 1
-    fi
-
-    local status_output
-    status_output=$(run_ad4m_cli agent status 2>&1 || true)
-    did=$(printf '%s' "${status_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'did:key:z[A-Za-z0-9]+' | head -1)
-    if [ -z "${did}" ]; then
-        echo "ERROR: could not read agent DID; cannot stamp bootstrap language authors." >&2
-        return 1
-    fi
-
-    if ! jq --arg did "${did}" '
-        to_entries | map(
-            if (.key | test("::meta-")) then
-                .value |= (
-                    (try fromjson catch .) as $expr
-                    | if ($expr | type) == "object" then
-                        ($expr | .author = $did | .data.author = $did | tojson)
-                      else . end
-                )
-            else . end
-        ) | from_entries
-    ' "${kv_file}" > "${kv_file}.tmp"; then
-        echo "ERROR: jq failed to stamp bootstrap language authors with ${did}" >&2
-        rm -f "${kv_file}.tmp"
-        return 1
-    fi
-    mv "${kv_file}.tmp" "${kv_file}"
-    echo "Stamped bootstrap language meta authors as ${did}"
 }
 
 # ── AI endpoints from the environment ─────────────────────────────────────────
@@ -311,12 +223,12 @@ setup_global_space() {
     else
         echo "Creating global discovery space..."
 
-        # Extract link language hash from the Docker seed
+        # The local universe's link language, from the seed `init` wrote
         local link_lang
-        link_lang=$(grep -A1 'knownLinkLanguages' /opt/ad4m/docker_seed.json | grep -oE 'Qm[A-Za-z0-9]+' | head -1 || true)
+        link_lang=$(jq -r '.knownLinkLanguages[0] // empty' /data/mainnet_seed.seed)
 
         if [ -z "${link_lang}" ]; then
-            echo "WARNING: could not extract link language from docker_seed.json" >&2
+            echo "WARNING: could not read the link language from the data folder's seed" >&2
             return
         fi
 
@@ -331,7 +243,7 @@ setup_global_space() {
             return
         fi
 
-        # Publish as neighbourhood using the Docker bootstrap link language
+        # Publish as neighbourhood using the local universe's link language
         local neighbourhood_output
         neighbourhood_output=$(run_ad4m_cli neighbourhoods create "${perspective_uuid}" "${link_lang}" 2>&1 || true)
         neighbourhood_url=$(printf '%s' "${neighbourhood_output}" | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE 'neighbourhood://[A-Za-z0-9]+' | head -1)
@@ -355,7 +267,7 @@ setup_global_space() {
     fi
 }
 
-# ── Auto-auth: inject ad4m-connect credentials into WE so it skips interactive login ──
+# ── Auto-auth: inject the admin credential into WE so it skips interactive login ──
 inject_we_auth() {
     local we_dist="/opt/ad4m/we-dist"
 
@@ -372,7 +284,9 @@ inject_we_auth() {
     local safe_cred
     safe_cred=$(printf '%s' "${ADMIN_CREDENTIAL}" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g" | sed 's/[\\&|]/\\&/g')
 
-    sed -i "s|</head>|<script id=\"__AD4M_AUTO_AUTH\">localStorage.setItem('ad4m-token','${safe_cred}');localStorage.setItem('ad4m-url',window.location.origin);</script></head>|" \
+    # WE's boot session (apps/we-web/src/platform/bootSession.ts): read once at start, never stored.
+    # Caddy serves the executor API on the page's origin.
+    sed -i "s|</head>|<script id=\"__AD4M_AUTO_AUTH\">window.__WE_AD4M_SESSION={url:window.location.origin,token:'${safe_cred}'};</script></head>|" \
       "${we_dist}/index.html"
     echo "Injected auto-auth credentials into WE frontend."
 }
@@ -459,7 +373,6 @@ trap cleanup TERM INT
 
 wait_for_executor
 maybe_setup_agent
-stamp_bootstrap_language_authors
 setup_ai_models || true
 setup_global_space
 inject_we_auth

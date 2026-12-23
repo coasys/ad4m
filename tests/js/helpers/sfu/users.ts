@@ -1,45 +1,44 @@
 /**
  * Per-peer user provisioning for the wind tunnel.
  *
- * Production AD4M deployments authenticate participants via per-user
- * JWTs minted from `user.create` + `user.login`.  The wind tunnel
- * follows the same flow so each synthetic peer has a real distinct
- * `did`, the SFU sees genuine multi-user calls, and no admin escape
- * hatches are needed.
+ * A host has no email sign-up: a participant is a tenant that joins the
+ * host with an identity of its own (`host.join`) and signs in with that
+ * identity's device key (`user.loginWithKey`), which `TenantFactory.mint`
+ * does (`helpers/tenants.ts`).  The wind tunnel follows the same flow so
+ * each synthetic peer has a real distinct `did`, the SFU sees genuine
+ * multi-user calls, and no admin escape hatches are needed.
  *
  * Each `PeerSession` carries:
- *   - the email/password the admin client created,
- *   - the per-user JWT,
- *   - an authenticated `InstrumentedClient` opened with that JWT.
+ *   - the tenant's session token,
+ *   - the tenant's managed-agent `did` on the host,
+ *   - an authenticated `InstrumentedClient` opened with that token.
  *
- * The admin client passed to `provisionPeers` must already be
- * connected and authorised; it's used to call `user.create` and
- * `user.login` on behalf of every synthetic peer.
+ * The host must have started with `tenants.executorEnv()`; `admin` must
+ * already be connected and authorised, and the host must be multi-user.
  */
 
+import { Ad4mClient } from "@coasys/ad4m";
+import { baseUrl } from "../../utils/utils.js";
+import type { TenantFactory } from "../tenants.js";
 import { InstrumentedClient } from "./client.js";
+import type { JoinNode } from "./renegotiation.js";
 
 export interface PeerSession {
   /** Stable identifier used in logging — e.g. `t1-peer-3`. */
   label: string;
-  /** Per-user email the wind tunnel created on the executor. */
-  email: string;
-  /** Per-user password — random per session, never reused. */
-  password: string;
-  /** JWT minted by `user.login` for this user. */
+  /** The tenant's session token (`user.loginWithKey`). */
   token: string;
-  /** AD4M `did:key:…` for this user (as reported by `user.create`). */
+  /** The tenant's managed agent DID on the host. */
   did: string;
   /** Authenticated client opened with `token`. */
   client: InstrumentedClient;
 }
 
 interface ProvisionOptions {
-  /**
-   * Admin client used to call `user.create` and `user.login`.  Must
-   * already be connected.
-   */
+  /** Admin client of the host.  Must already be connected. */
   admin: InstrumentedClient;
+  /** Mints the tenants; the host started with its `executorEnv()`. */
+  tenants: TenantFactory;
   /** Port the executor is listening on. */
   port: number;
   host?: string;
@@ -47,65 +46,47 @@ interface ProvisionOptions {
   count: number;
   /** Label prefix — `<prefix>-<i>`.  Default `"peer"`. */
   labelPrefix?: string;
-  /**
-   * Email-domain suffix — every user gets `<label>@<emailDomain>`.
-   * Defaults to a per-call random suffix so re-runs of the same
-   * scenario don't collide with previously-created users in the same
-   * data dir.
-   */
-  emailDomain?: string;
 }
 
-function randomSuffix(): string {
-  return Math.random().toString(36).slice(2, 10);
+/**
+ * `count` tenants of the host at `node`, free of charge (as the other wind-tunnel hosts run), each
+ * with an `InstrumentedClient` on its session token.
+ */
+async function mintTenants(
+  tenants: TenantFactory,
+  node: { port: number; host?: string; admin: InstrumentedClient },
+  label: string,
+  count: number,
+): Promise<{ token: string; did: string; client: InstrumentedClient }[]> {
+  const admin = new Ad4mClient(baseUrl(node.port), node.admin.config.adminToken);
+  try {
+    const minted = await tenants.mintMany({ admin, port: node.port }, label, count);
+    const peers = [];
+    for (const tenant of minted) {
+      await admin.runtime.setUserFreeAccess(tenant.did, true);
+      const client = new InstrumentedClient({
+        port: node.port,
+        host: node.host ?? "127.0.0.1",
+        adminToken: tenant.token,
+      });
+      await client.connect();
+      peers.push({ token: tenant.token, did: tenant.did, client });
+    }
+    return peers;
+  } finally {
+    admin.close();
+  }
 }
 
 export async function provisionPeers(opts: ProvisionOptions): Promise<PeerSession[]> {
-  const host = opts.host ?? "127.0.0.1";
   const labelPrefix = opts.labelPrefix ?? "peer";
-  const emailDomain = opts.emailDomain ?? `windtunnel-${randomSuffix()}.local`;
-
-  const sessions: PeerSession[] = [];
-  for (let i = 0; i < opts.count; i++) {
-    const label = `${labelPrefix}-${i}`;
-    const email = `${label}@${emailDomain}`;
-    const password = `pw-${randomSuffix()}`;
-
-    const create = await opts.admin.call<{
-      did: string;
-      success: boolean;
-      error?: string;
-    }>("user.create", { email, password });
-    if (!create.success) {
-      throw new Error(
-        `provisionPeers: user.create failed for ${label} (${email}): ${
-          create.error ?? "unknown"
-        }`,
-      );
-    }
-
-    const token = await opts.admin.call<string>("user.login", {
-      email,
-      password,
-      appName: "wind-tunnel",
-    });
-    if (typeof token !== "string" || token.length === 0) {
-      throw new Error(`provisionPeers: user.login returned empty token for ${label}`);
-    }
-
-    const client = new InstrumentedClient({ port: opts.port, host, adminToken: token });
-    await client.connect();
-
-    sessions.push({
-      label,
-      email,
-      password,
-      token,
-      did: create.did,
-      client,
-    });
-  }
-  return sessions;
+  const minted = await mintTenants(
+    opts.tenants,
+    { port: opts.port, host: opts.host, admin: opts.admin },
+    labelPrefix,
+    opts.count,
+  );
+  return minted.map((peer, i) => ({ label: `${labelPrefix}-${i}`, ...peer }));
 }
 
 export async function disconnectPeers(sessions: PeerSession[]): Promise<void> {
@@ -153,70 +134,36 @@ export interface ClusterNodeAuth {
 export interface ClusterPeerSession {
   /** Stable label, e.g. `t3-peer-3`. */
   label: string;
-  email: string;
-  password: string;
-  /** Per-node user state.  Same email/password/DID across all nodes,
-   *  but each node mints its own JWT and we open a fresh client per
-   *  node so any node can be used for callJoin / callLeave. */
+  /** Per-node tenant state.  Each node has its own tenant (own identity, own DID)
+   *  and its own token, and we open a fresh client per node so any node can be
+   *  used for callJoin / callLeave. */
   byNode: Map<string, { token: string; did: string; client: InstrumentedClient }>;
 }
 
 /**
- * Provision N peers across an entire SFU cluster.  Each peer is created
- * as a user on every cluster node so it can callJoin to any node
- * (handy for cascade scenarios where peers may follow redirects).  The
- * email/password is shared; each node mints its own JWT.
+ * Provision N peers across an entire SFU cluster.  Each peer is a tenant
+ * of every cluster node so it can callJoin to any node (handy for cascade
+ * scenarios where peers may follow redirects).  Each node mints its own
+ * identity, DID and token for the peer.
  *
  * Returns the sessions plus a convenience helper `pickClient(peer,
  * nodeId)` for scenario code.
  */
 export async function provisionClusterPeers(opts: {
   nodes: ClusterNodeAuth[];
+  /** Mints the tenants; every node started with its `executorEnv()`. */
+  tenants: TenantFactory;
   count: number;
   labelPrefix?: string;
-  emailDomain?: string;
 }): Promise<ClusterPeerSession[]> {
   const labelPrefix = opts.labelPrefix ?? "peer";
-  const emailDomain = opts.emailDomain ?? `windtunnel-${randomSuffix()}.local`;
-  const out: ClusterPeerSession[] = [];
-
-  for (let i = 0; i < opts.count; i++) {
-    const label = `${labelPrefix}-${i}`;
-    const email = `${label}@${emailDomain}`;
-    const password = `pw-${randomSuffix()}`;
-    const byNode = new Map<string, { token: string; did: string; client: InstrumentedClient }>();
-
-    for (const node of opts.nodes) {
-      const create = await node.admin.call<{
-        did: string;
-        success: boolean;
-        error?: string;
-      }>("user.create", { email, password });
-      if (!create.success) {
-        throw new Error(
-          `provisionClusterPeers: user.create failed on ${node.nodeId} for ${label}: ${
-            create.error ?? "unknown"
-          }`,
-        );
-      }
-      const token = await node.admin.call<string>("user.login", {
-        email,
-        password,
-        appName: "wind-tunnel",
-      });
-      if (typeof token !== "string" || token.length === 0) {
-        throw new Error(`provisionClusterPeers: empty token on ${node.nodeId} for ${label}`);
-      }
-      const client = new InstrumentedClient({
-        port: node.port,
-        host: node.host ?? "127.0.0.1",
-        adminToken: token,
-      });
-      await client.connect();
-      byNode.set(node.nodeId, { token, did: create.did, client });
-    }
-
-    out.push({ label, email, password, byNode });
+  const out: ClusterPeerSession[] = Array.from({ length: opts.count }, (_, i) => ({
+    label: `${labelPrefix}-${i}`,
+    byNode: new Map(),
+  }));
+  for (const node of opts.nodes) {
+    const minted = await mintTenants(opts.tenants, node, `${labelPrefix}-${node.nodeId}`, opts.count);
+    minted.forEach((peer, i) => out[i].byNode.set(node.nodeId, peer));
   }
   return out;
 }
@@ -231,6 +178,28 @@ export async function disconnectClusterPeers(sessions: ClusterPeerSession[]): Pr
       }
     }
   }
+}
+
+/**
+ * A cluster peer's endpoint on one node, as `joinWithRenegotiation` takes it.
+ * `nodeKey` is the `nodeId` the peer was provisioned under on that node.
+ */
+export function clusterJoinNode(
+  session: ClusterPeerSession,
+  node: { did: string; port: number },
+  nodeKey: string,
+): JoinNode {
+  const entry = session.byNode.get(nodeKey);
+  if (!entry) {
+    throw new Error(`${session.label}: no cluster auth for node ${nodeKey}`);
+  }
+  return {
+    client: entry.client,
+    token: entry.token,
+    port: node.port,
+    host: entry.client.config.host,
+    nodeDid: node.did,
+  };
 }
 
 /**

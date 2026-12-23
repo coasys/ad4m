@@ -8,6 +8,11 @@ use crate::perspectives::perspective_instance::SubjectClassOption;
 use crate::types::{LinkExpression, PerspectiveDiff};
 use std::collections::BTreeSet;
 
+/// The datatypes of a title as the store holds them: [`NOTE`] writes them in
+/// the short form, and the shape writer expands the prefix.
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
 /// A note with a title and a body.
 const NOTE: &str = r#"{
   "target_class":"ns://Note",
@@ -132,7 +137,10 @@ async fn refresh_keeps_foreign_annotations() {
     // writer gives are the class's own.
     let annotations = [
         ("app://label", "literal:string:mine"),
-        ("rdf://type", "app://Tagged"),
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "app://Tagged",
+        ),
     ];
     for source in ["ns://Note", "ns://NoteShape", title.as_str()] {
         for (predicate, target) in annotations {
@@ -168,11 +176,21 @@ async fn refresh_keeps_foreign_annotations() {
         }
     }
     assert_eq!(
-        count(&perspective, &title, "sh://datatype", "xsd:string"),
+        count(
+            &perspective,
+            &title,
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_STRING
+        ),
         0
     );
     assert_eq!(
-        count(&perspective, &title, "sh://datatype", "xsd:integer"),
+        count(
+            &perspective,
+            &title,
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_INTEGER
+        ),
         1
     );
     let stored = perspective.shapes(None).unwrap();
@@ -194,7 +212,7 @@ async fn refresh_keeps_foreign_type_links() {
             .add_link(
                 Link {
                     source: source.into(),
-                    predicate: Some("rdf://type".into()),
+                    predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
                     target: "app://Tagged".into(),
                 },
                 LinkStatus::Shared,
@@ -213,11 +231,75 @@ async fn refresh_keeps_foreign_type_links() {
     assert_eq!(result.written, vec!["ns://Note".to_string()]);
     for source in ["ns://Note", "ns://NoteShape", title.as_str()] {
         assert_eq!(
-            count(&perspective, source, "rdf://type", "app://Tagged"),
+            count(
+                &perspective,
+                source,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "app://Tagged"
+            ),
             1,
             "the type link on {source} stays"
         );
     }
+}
+
+/// A property the new shape drops is stale own links: they go, while an
+/// annotation another app put on the same property node stays.
+#[tokio::test]
+async fn refresh_drops_a_removed_property_but_keeps_its_annotations() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    let body = property_node("body");
+    perspective
+        .add_link(
+            Link {
+                source: body.clone(),
+                predicate: Some("we://display".into()),
+                target: "we://card".into(),
+            },
+            LinkStatus::Shared,
+            None,
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    let mut slim = note();
+    slim.properties
+        .retain(|p| p.name.as_deref() != Some("body"));
+    let result = perspective
+        .register_shapes(vec![slim.clone()], &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(result.written, vec!["ns://Note".to_string()]);
+    assert_eq!(
+        count(
+            &perspective,
+            "ns://NoteShape",
+            "http://www.w3.org/ns/shacl#property",
+            &body
+        ),
+        0,
+        "the shape no longer lists the property"
+    );
+    let remaining: Vec<(String, String)> = perspective
+        .sparql_store
+        .get_links_by_source(&crate::perspectives::sparql_store::EvalStop::none(), &body)
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.data.predicate.unwrap_or_default(), l.data.target))
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![("we://display".to_string(), "we://card".to_string())],
+        "the dropped node's own links are gone; only the annotation stays"
+    );
+    let stored = perspective.shapes(None).unwrap();
+    assert_eq!(stored[0].shape, stored_form(&slim));
 }
 
 #[tokio::test]
@@ -372,7 +454,10 @@ async fn registration_writes_exactly_two_index_links() {
     assert_eq!(
         index,
         BTreeSet::from([
-            ("rdf://type".to_string(), SUBJECT_CLASS.to_string()),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
+                SUBJECT_CLASS.to_string()
+            ),
             (SHAPE_PREDICATE.to_string(), "ns://NoteShape".to_string()),
         ])
     );
@@ -401,13 +486,13 @@ async fn concurrent_duplicate_triple_counts_as_unchanged() {
     let copies = [
         Link {
             source: "ns://Note".into(),
-            predicate: Some("rdf://type".into()),
+            predicate: Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into()),
             target: SUBJECT_CLASS.into(),
         },
         Link {
             source: title.clone(),
-            predicate: Some("sh://datatype".into()),
-            target: "xsd:string".into(),
+            predicate: Some("http://www.w3.org/ns/shacl#datatype".into()),
+            target: XSD_STRING.into(),
         },
     ];
     for link in &copies {
@@ -439,11 +524,21 @@ async fn concurrent_duplicate_triple_counts_as_unchanged() {
         .await
         .unwrap();
     assert_eq!(
-        count(&perspective, &title, "sh://datatype", "xsd:string"),
+        count(
+            &perspective,
+            &title,
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_STRING
+        ),
         0
     );
     assert_eq!(
-        count(&perspective, "ns://Note", "rdf://type", SUBJECT_CLASS),
+        count(
+            &perspective,
+            "ns://Note",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
         2
     );
 }
@@ -758,7 +853,7 @@ async fn an_imported_extra_own_link_is_removed_not_read_as_unchanged() {
         .unwrap();
     assert_eq!(repeat.unchanged, vec!["ns://Note".to_string()]);
 
-    let handle = perspective.persisted.lock().await.clone();
+    let handle = perspective.persisted.snapshot();
     crate::perspectives::register_perspective(handle.uuid.clone(), perspective.clone());
     let extra = "literal://string:extra";
     let imported = crate::perspectives::SerializedPerspective {
@@ -811,11 +906,14 @@ async fn a_persisted_own_link_drops_the_cache_before_the_write_returns() {
 
     let extra = "literal://string:extra";
     perspective
-        .persist_link_diff(&PerspectiveDiff::from_additions(vec![peer_copy(&Link {
-            source: "ns://NoteShape".into(),
-            predicate: Some("ad4m://constructor".into()),
-            target: extra.into(),
-        })]))
+        .persist_link_diff(
+            &PerspectiveDiff::from_additions(vec![peer_copy(&Link {
+                source: "ns://NoteShape".into(),
+                predicate: Some("ad4m://constructor".into()),
+                target: extra.into(),
+            })]),
+            false,
+        )
         .await
         .unwrap();
 
@@ -1031,7 +1129,7 @@ async fn create_task(
     ctx: &AgentContext,
 ) {
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some(class.into()),
                 query: None,
@@ -1147,7 +1245,7 @@ async fn two_classes_of_one_name_coexist_by_iri() {
     // The relation reads `b://Task`, the class of its `sh:class`, though
     // the bare name `Task` reads `a://Task`.
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("p://Project".into()),
                 query: None,
@@ -1256,7 +1354,7 @@ async fn a_query_and_a_create_by_name_use_the_registered_class() {
         .unwrap();
 
     perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Task".into()),
                 query: None,
@@ -1333,7 +1431,7 @@ async fn a_name_finds_only_the_class_of_exactly_that_name() {
     let before = all_links(&perspective);
 
     let created = perspective
-        .create_subject(
+        .create_subject_raw(
             SubjectClassOption {
                 class_name: Some("Message".into()),
                 query: None,
@@ -1394,23 +1492,51 @@ const OLD_WRITER_LINKS: [(&str, &str, &str); 17] = [
         "ad4m://shacl_shape_uri",
         "old://TaskShape",
     ),
-    ("old://Task", "rdf://type", "ad4m://SubjectClass"),
+    (
+        "old://Task",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "ad4m://SubjectClass",
+    ),
     ("old://Task", "ad4m://shape", "old://TaskShape"),
-    ("old://TaskShape", "rdf://type", "sh://NodeShape"),
-    ("old://TaskShape", "sh://targetClass", "old://Task"),
+    (
+        "old://TaskShape",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/ns/shacl#NodeShape",
+    ),
+    (
+        "old://TaskShape",
+        "http://www.w3.org/ns/shacl#targetClass",
+        "old://Task",
+    ),
     (
         "old://TaskShape",
         "ad4m://constructor",
         r#"literal:string:[{"action":"addLink","source":"this","predicate":"old://kind","target":"old://task"}]"#,
     ),
     ("old://TaskShape", "ad4m://destructor", "literal:string:[]"),
-    ("old://TaskShape", "sh://property", "old://Task.title"),
-    ("old://Task.title", "rdf://type", "sh://PropertyShape"),
-    ("old://Task.title", "sh://path", "old://title"),
-    ("old://Task.title", "sh://datatype", "xsd:string"),
+    (
+        "old://TaskShape",
+        "http://www.w3.org/ns/shacl#property",
+        "old://Task.title",
+    ),
     (
         "old://Task.title",
-        "sh://maxCount",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/ns/shacl#PropertyShape",
+    ),
+    (
+        "old://Task.title",
+        "http://www.w3.org/ns/shacl#path",
+        "old://title",
+    ),
+    (
+        "old://Task.title",
+        "http://www.w3.org/ns/shacl#datatype",
+        "xsd:string",
+    ),
+    (
+        "old://Task.title",
+        "http://www.w3.org/ns/shacl#maxCount",
         "literal:1^^xsd:integer",
     ),
     (
@@ -1545,7 +1671,12 @@ async fn two_concurrent_registrations_of_one_shape_write_once() {
     assert_eq!(triples.len(), distinct.len(), "a triple stored twice");
     assert_eq!(triples.len(), expected.len());
     assert_eq!(
-        count(&perspective, "ns://Note", "rdf://type", SUBJECT_CLASS),
+        count(
+            &perspective,
+            "ns://Note",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
         1
     );
     for link in &expected {

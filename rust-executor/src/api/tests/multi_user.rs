@@ -1,8 +1,9 @@
 //! A multi-user executor for handler-level isolation tests.
 //!
 //! Requests go through the real handler map, guards included. User and app sessions open from
-//! tokens the executor signs, the way the WS upgrade opens them (`RequestContext::open`). Users sign
-//! up through `user_management`, so they hold exactly the default user capabilities.
+//! tokens the executor signs, the way the WS upgrade opens them (`RequestContext::open`). Users are
+//! managed agents with a token minted by `user_management`, so they hold exactly the default
+//! user capabilities.
 
 use std::sync::Arc;
 
@@ -69,11 +70,10 @@ impl Executor {
         session_for(&token)
     }
 
-    /// A managed user with a fresh email, signed up and holding a user token.
+    /// A managed user with a fresh email, holding a user token.
     pub(crate) fn user(&self, name: &str) -> User {
         let email = format!("{name}-{}@isolation.test", Uuid::new_v4().simple());
-        let did = crate::user_management::create_user(&email, "correct horse battery staple")
-            .expect("create user");
+        let did = crate::test_utils::create_test_user(&email);
         let token = crate::user_management::generate_user_jwt(&email, "isolation-test")
             .expect("user token");
         let session = session_for(&token);
@@ -138,8 +138,7 @@ impl RegisteredPerspective {
         crate::perspectives::get_perspective(&self.uuid)
             .expect("registered perspective")
             .persisted
-            .lock()
-            .await
+            .load()
             .owners
             .clone()
     }

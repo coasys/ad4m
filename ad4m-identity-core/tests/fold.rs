@@ -6,7 +6,7 @@
 mod common;
 
 use ad4m_identity_core::{
-    error_code, event_hash, fold, fold_json, import, ChainError, DeviceKey, Event, FoldError,
+    error_code, fold, fold_json, import, import_json, ChainError, DeviceKey, Event, FoldError,
     FormatError, ImportOutcome, KelPolicy, KeyLife, EVENT_MAX_BYTES,
 };
 use common::*;
@@ -90,7 +90,64 @@ fn group_kind() {
 fn other_format() {
     assert_eq!(
         format_of(refuse("other format")),
-        FormatError::Version("coasys/2".into())
+        FormatError::Version {
+            format: "coasys/2".into(),
+            seq: Some(0)
+        }
+    );
+}
+
+fn version_of(value: serde_json::Value) -> FormatError {
+    match Event::from_json(&value) {
+        Err(FoldError::Format(f)) => f,
+        other => panic!("not a format error: {other:?}"),
+    }
+}
+
+#[test]
+fn later_format_is_named_with_its_seq_before_any_format_1_rule() {
+    // Not canonical under format 1 (a float, an unknown op, an unknown member): still `Version`.
+    for extra in [json!({}), json!({"op": "vote", "x": 1.5, "y": 1})] {
+        let mut value = json!({"format": "coasys/2", "seq": 7});
+        for (k, v) in extra.as_object().unwrap() {
+            value[k] = v.clone();
+        }
+        let err = version_of(value);
+        assert_eq!(
+            err,
+            FormatError::Version {
+                format: "coasys/2".into(),
+                seq: Some(7)
+            }
+        );
+        assert_eq!(err.later_format(), Some((7, "coasys/2".to_string())));
+        assert_eq!(err.name(), "Version");
+    }
+}
+
+#[test]
+fn only_coasys_n_above_1_at_seq_above_0_is_a_later_format() {
+    let at = |format: &str, seq: serde_json::Value| {
+        version_of(json!({"format": format, "seq": seq})).later_format()
+    };
+    assert_eq!(at("coasys/12", json!(3)), Some((3, "coasys/12".into())));
+    assert_eq!(at("coasys/2", json!(0)), None);
+    for bad in [
+        "coasys/0",
+        "coasys/02",
+        "coasys/",
+        "coasys/x",
+        "coasys/-2",
+        "other/2",
+        "",
+    ] {
+        assert_eq!(at(bad, json!(4)), None, "{bad:?}");
+    }
+    assert_eq!(at("coasys/2", json!("4")), None);
+    assert_eq!(at("coasys/2", json!(-1)), None);
+    assert_eq!(
+        version_of(json!({"format": "coasys/2"})).later_format(),
+        None
     );
 }
 
@@ -135,24 +192,10 @@ fn event_size_limit_is_inclusive() {
 }
 
 #[test]
-fn can_without_bot_mark() {
+fn a_bot_key_carries_no_scope() {
     assert_eq!(
-        policy_of(refuse("can without bot mark")),
-        FoldError::CanWithoutBotMark
-    );
-}
-
-#[test]
-fn expires_without_bot_mark() {
-    // A device key whose validity ends at a time is not part of the format: only a bot
-    // scope expires.
-    assert_eq!(
-        policy_of(refuse("expires without bot mark")),
-        FoldError::ExpiresWithoutBotMark
-    );
-    assert_eq!(
-        policy_of(refuse("expires without bot mark in incept")),
-        FoldError::ExpiresWithoutBotMark
+        format_of(refuse("a bot key carries no scope")),
+        FormatError::UnknownField("expires".into())
     );
 }
 
@@ -259,22 +302,6 @@ fn add_with_two_keys() {
 }
 
 #[test]
-fn bot_with_no_action() {
-    assert_eq!(
-        policy_of(refuse("bot with no action")),
-        FoldError::EmptyScope
-    );
-}
-
-#[test]
-fn bot_with_an_unknown_action() {
-    assert_eq!(
-        format_of(refuse("bot with an unknown action")),
-        FormatError::UnknownAction("admin".into())
-    );
-}
-
-#[test]
 fn unsupported_key_types() {
     assert_eq!(
         policy_of(refuse("X25519 key as a signing key")),
@@ -361,26 +388,42 @@ fn revoke_twice() {
 }
 
 #[test]
-fn scope_on_a_key_without_the_bot_mark() {
+fn unlink_of_a_master_key() {
     assert_eq!(
-        policy_of(refuse("scope on a key without the bot mark")),
-        FoldError::NotABot("d1".into())
+        policy_of(refuse("unlink of a master key")),
+        FoldError::UnknownKey("m0".into())
     );
 }
 
 #[test]
-fn scope_with_no_action() {
+fn unlink_twice() {
     assert_eq!(
-        policy_of(refuse("scope with no action")),
-        FoldError::EmptyScope
+        policy_of(refuse("unlink twice")),
+        FoldError::UnlinkedKey("d1".into())
     );
 }
 
 #[test]
-fn scope_with_an_unknown_action() {
+fn rotate_unlinking_a_key_already_unlinked() {
     assert_eq!(
-        format_of(refuse("scope with an unknown action")),
-        FormatError::UnknownAction("admin".into())
+        policy_of(refuse("rotate unlinking a key already unlinked")),
+        FoldError::UnlinkedKey("d1".into())
+    );
+}
+
+#[test]
+fn rotate_unlinking_a_revoked_key() {
+    assert_eq!(
+        policy_of(refuse("rotate unlinking a revoked key")),
+        FoldError::RevokedKey("d1".into())
+    );
+}
+
+#[test]
+fn unlink_signed_by_another_device() {
+    assert_eq!(
+        policy_of(refuse("unlink signed by another device")),
+        FoldError::MissingProof("m0".into())
     );
 }
 
@@ -489,25 +532,6 @@ fn empty_log() {
 }
 
 #[test]
-fn typed_big_integer_has_no_canonical_form() {
-    // A typed event cannot carry a float, but it can carry a u64 above 2^53 − 1: the module
-    // refuses it before the policy runs.
-    let mut event = incept_event(vec![device(1, KeyLife::Standing)]);
-    if let ad4m_identity_core::Op::Incept { add, .. } = &mut event.op {
-        add[0].life = bot(&["read"], u64::MAX);
-    }
-    assert!(event_hash(&event).is_err());
-    assert!(ad4m_identity_core::derive_scid(&event).is_err());
-    assert!(matches!(fold(&[event]), Err(ChainError::Malformed(_))));
-    assert!(ad4m_identity_core::build::incept_unsigned(
-        &mk(&master(0)),
-        next(1),
-        vec![device(1, bot(&["read"], 1 << 53))]
-    )
-    .is_err());
-}
-
-#[test]
 fn serde_parsing_is_strict() {
     let log = Log::new();
     let mut value = json(&log.events[0]);
@@ -516,12 +540,12 @@ fn serde_parsing_is_strict() {
     let text = serde_json::to_string(&log.events[0]).unwrap();
     let back: Event = serde_json::from_str(&text).unwrap();
     assert_eq!(back, log.events[0]);
-    // A rotate leaves out an empty revoke, and refuses an explicit one.
+    // A rotate leaves out an empty unlink, and refuses an explicit one.
     let mut log = Log::new();
     log.rotate(&[], false);
     let mut rotate = json(&log.events[1]);
-    assert!(rotate.get("revoke").is_none());
-    rotate["revoke"] = json!([]);
+    assert!(rotate.get("unlink").is_none());
+    rotate["unlink"] = json!([]);
     assert!(matches!(
         Event::from_json(&rotate),
         Err(FoldError::Format(FormatError::NotCanonical(_)))
@@ -536,9 +560,8 @@ fn device_key_round_trips_its_two_flat_forms() {
             json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1")}),
         ),
         (
-            bot(&["read", "join"], 1_700_000_000),
-            json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"), "kind": "bot",
-                   "can": ["read", "join"], "expires": 1_700_000_000u64}),
+            KeyLife::Bot,
+            json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"), "kind": "bot"}),
         ),
     ];
     for (life, wire) in forms {
@@ -546,15 +569,11 @@ fn device_key_round_trips_its_two_flat_forms() {
         assert_eq!(serde_json::to_value(&key).unwrap(), wire);
         assert_eq!(serde_json::from_value::<DeviceKey>(wire).unwrap(), key);
     }
-    let can_no_kind = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"),
-                             "can": ["read"], "expires": 5});
-    assert!(serde_json::from_value::<DeviceKey>(can_no_kind).is_err());
-    let expires_no_kind = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"),
-                                 "expires": 1_800_000_000u64});
-    assert!(serde_json::from_value::<DeviceKey>(expires_no_kind).is_err());
-    let bot_no_expiry = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"),
-                               "kind": "bot", "can": ["read"]});
-    assert!(serde_json::from_value::<DeviceKey>(bot_no_expiry).is_err());
+    for field in ["can", "expires"] {
+        let mut scoped = json!({"id": "d1", "sign": mk(&dev(1)), "enc": enc("d1"), "kind": "bot"});
+        scoped[field] = json!(5);
+        assert!(serde_json::from_value::<DeviceKey>(scoped).is_err());
+    }
 }
 
 #[test]
@@ -620,4 +639,45 @@ fn import_appends_detects_gaps_and_forks() {
         other => panic!("{other:?}"),
     }
     assert_eq!(short.chain.head(), before);
+}
+
+#[test]
+fn a_later_format_number_past_four_digits_is_not_named() {
+    // The format string goes into user-facing text and a 409: its number is capped.
+    let at = |format: &str| version_of(json!({"format": format, "seq": 3})).later_format();
+    assert_eq!(at("coasys/9999"), Some((3, "coasys/9999".into())));
+    assert_eq!(at("coasys/10000"), None);
+    let long = format!("coasys/{}", "9".repeat(500));
+    assert_eq!(at(&long), None);
+}
+
+/// Spec section 11: a format-1 build cannot verify a later-format event, so whoever serves
+/// the log can stop it signing for this identity with one unsigned `{"format":"coasys/9",
+/// "seq":N}`. Pinned: such an event is only ever "a later format at seq N". It never
+/// moves the held head, never appends, and never makes the log before it invalid.
+#[test]
+fn a_fake_later_format_event_stops_signing_but_never_moves_the_head_or_invalidates() {
+    let log = vector_log();
+    let n = log.events.len() as u64;
+    let fake = json!({"format": "coasys/9", "seq": n});
+    let mut events = log.json();
+    events.push(fake.clone());
+    // Folding the store's log with the fake tail: named as a later format at seq n.
+    let err = fold_json(&events).unwrap_err();
+    assert_eq!(
+        format_of(err).later_format(),
+        Some((n, "coasys/9".to_string()))
+    );
+    // Importing it on the held chain: refused as a later format, the chain unchanged.
+    let mut chain = fold_json(&log.json()).unwrap();
+    let (head, state) = (chain.head(), chain.state().clone());
+    let err = import_json(&mut chain, &[fake]).unwrap_err();
+    assert_eq!(
+        format_of(err).later_format(),
+        Some((n, "coasys/9".to_string()))
+    );
+    assert_eq!(chain.head(), head);
+    assert_eq!(chain.state(), &state);
+    // The prefix before it still folds valid.
+    assert_eq!(fold_json(&log.json()).unwrap().head(), head);
 }

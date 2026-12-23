@@ -56,11 +56,23 @@ if (isPreRelease) {
 }
 fs.writeFileSync('cli/Cargo.toml', cli.newContent)
 
-const connect = JSON.parse(fs.readFileSync('connect/package.json', 'utf8'))
+const connect = JSON.parse(fs.readFileSync('connect-lib/package.json', 'utf8'))
 console.log("Connect version: " + connect.version + " -> " + VERSION)
 connect.version = VERSION
 connect.devDependencies["@coasys/ad4m"] = "workspace:" + VERSION
-fs.writeFileSync('connect/package.json', JSON.stringify(connect, null, 2) + '\n')
+fs.writeFileSync('connect-lib/package.json', JSON.stringify(connect, null, 2) + '\n')
+
+// The deprecated @coasys/ad4m-connect keeps its @coasys/ad4m at the published version it was
+// written for: the new SDK no longer has the email calls it makes.
+const legacyConnect = JSON.parse(fs.readFileSync('connect/package.json', 'utf8'))
+console.log("Legacy connect version: " + legacyConnect.version + " -> " + VERSION)
+legacyConnect.version = VERSION
+fs.writeFileSync('connect/package.json', JSON.stringify(legacyConnect, null, 2) + '\n')
+
+const identityWasm = JSON.parse(fs.readFileSync('identity-wasm/package.json', 'utf8'))
+console.log("Identity wasm version: " + identityWasm.version + " -> " + VERSION)
+identityWasm.version = VERSION
+fs.writeFileSync('identity-wasm/package.json', JSON.stringify(identityWasm, null, 2) + '\n')
 
 const core = JSON.parse(fs.readFileSync('core/package.json', 'utf8'))
 console.log("Core version: " + core.version + " -> " + VERSION)
@@ -94,14 +106,22 @@ console.log("Executor version: " + tests.version + " -> " + VERSION)
 tests.version = VERSION
 fs.writeFileSync('tests/js/package.json', JSON.stringify(tests, null, 2) + '\n')
 
-const rustClient = replaceVersionLine(fs.readFileSync('rust-client/Cargo.toml', 'utf8'), VERSION)
+const rustLiteral = replaceVersionLine(fs.readFileSync('ad4m-literal/Cargo.toml', 'utf8'), VERSION)
+console.log("ad4m-literal version: " + rustLiteral.oldVersion + " -> " + VERSION)
+fs.writeFileSync('ad4m-literal/Cargo.toml', rustLiteral.newContent)
+
+let rustClient = replaceVersionLine(fs.readFileSync('rust-client/Cargo.toml', 'utf8'), VERSION)
 console.log("rust-client version: " + rustClient.oldVersion + " -> " + VERSION)
+rustClient = replaceVersionLine(rustClient.newContent, VERSION, `ad4m-literal = { path = "../ad4m-literal", version=`, ` }`)
+console.log(`rust-client ad4m-literal dep: ${rustClient.oldVersion} -> ${VERSION}`)
 fs.writeFileSync('rust-client/Cargo.toml', rustClient.newContent)
 
 let rustExecutorCargo = replaceVersionLine(fs.readFileSync('rust-executor/Cargo.toml', 'utf8'), VERSION)
 console.log("rust-executor version: " + rustExecutorCargo.oldVersion + " -> " + VERSION)
 rustExecutorCargo = replaceVersionLine(rustExecutorCargo.newContent, VERSION, `ad4m-client = { path = "../rust-client", version=`, ` }`)
 console.log(`rust-executor ad4m-client dep: ${rustExecutorCargo.oldVersion} -> ${VERSION}`)
+rustExecutorCargo = replaceVersionLine(rustExecutorCargo.newContent, VERSION, `ad4m-literal = { path = "../ad4m-literal", version=`, ` }`)
+console.log(`rust-executor ad4m-literal dep: ${rustExecutorCargo.oldVersion} -> ${VERSION}`)
 fs.writeFileSync('rust-executor/Cargo.toml', rustExecutorCargo.newContent)
 
 const globalsRs = replaceVersionLine(
@@ -147,11 +167,6 @@ const book = JSON.parse(fs.readFileSync('docs-src/package.json', 'utf8'))
 console.log("Docs version: " + book.version + " -> " + VERSION)
 book.version = VERSION
 fs.writeFileSync('docs-src/package.json', JSON.stringify(book, null, 2) + '\n')
-
-const testRunner = JSON.parse(fs.readFileSync('test-runner/package.json', 'utf8'))
-console.log("Test runner version: " + testRunner.version + " -> " + VERSION)
-testRunner.version = VERSION
-fs.writeFileSync('test-runner/package.json', JSON.stringify(testRunner, null, 2) + '\n')
 
 const perspectiveDiffSync = JSON.parse(fs.readFileSync('bootstrap-languages/p-diff-sync/package.json', 'utf8'))
 console.log("Perspective diff sync: " + perspectiveDiffSync.version + " -> " + VERSION)

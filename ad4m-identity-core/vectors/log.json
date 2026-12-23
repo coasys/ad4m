@@ -53,12 +53,7 @@
     {
       "add": [
         {
-          "can": [
-            "read",
-            "write"
-          ],
-          "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSprp",
-          "expires": 1750000000,
+          "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSppc",
           "id": "d3",
           "kind": "bot",
           "sign": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr"
@@ -74,7 +69,7 @@
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "zj2Tr34gMNcz5jEWyBr34ntBYpqqcUT6CDVLSRWcFDixx1mT1twP9VcURT8SY8jAdLBh6deFKL5yKuGvAhf2Dxzt",
+          "proofValue": "z3VjndmMKssQR2CJw6SASk1yJzReN9AMwW9c6DoAT3oDBgNBLgqTtSy4s8GFzrP1kTg5WBEM1GFXXeK2U7KsgT4ni",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m0"
         }
@@ -83,37 +78,33 @@
       "seq": 1
     },
     {
-      "can": [
-        "read"
-      ],
-      "expires": 1900000000,
       "format": "coasys/1",
-      "key": "d3",
-      "op": "scope",
-      "prev": "QmbtyNNC6sTJRt8jVwnbGjARHBoC9mEjf73igmvKUGVp6p",
+      "op": "unlink",
+      "prev": "QmbtoMShMn189a6ocd2TBcbfHM3NFQdBScriB6B5B9uwTp",
       "proof": [
         {
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "zRB9ZULqtLJ1z28wAJwxvfzPhfyEVSVgWV5cHiLnn85MintVhviLNgyyvzmzQeiWy2diFwPGWddVvDamtq1HNmv9",
+          "proofValue": "z4qyGrjwvNe5uryHBxQoCHNsAy3LTLUdE6uY7dao7tfHhqMeJYJxsXuG6Cxg8DbKGioP2SJGrvzFGSP5nFDgaamYx",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m0"
         }
       ],
       "scid": "QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
-      "seq": 2
+      "seq": 2,
+      "unlink": "d2"
     },
     {
       "format": "coasys/1",
       "op": "revoke",
-      "prev": "QmWa1oi3x68BNmsi82VLivJsFkWGnnQ8Djy9594KPm3xmg",
+      "prev": "QmTCjPtgRY2fugA4twcGq3Ntj7nBhTT7Ptwy79rH4eQJTp",
       "proof": [
         {
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "z65sPdnvZi7p8mmCxuq7FyXFDeKZc3SLz8pNSnPWvzDQGuxpNYzjkyXpJiq5q436vTXZiwxEAGXL2jQSUwNzxZnsB",
+          "proofValue": "z7eLhMLFBNNQtydQCWxfPJxpKsMMG8h11s2vKF8vtWfS7spxQ4yniyoaRud3C2nj5krDaiUydozNP8MdDTuRpnkc",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m0"
         }
@@ -122,30 +113,31 @@
         "d2"
       ],
       "scid": "QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
-      "seq": 3
+      "seq": 3,
+      "since": 1700000000000
     },
     {
       "format": "coasys/1",
       "master": "z6Mko91TaXkMdgzgpaQXWcwqQJCYz6rHsopLB4fScGjwWhQK",
       "next": "QmVvFnLYvMzZ2XJuoBvyZsqt9qn6hZo4MUTMC8Fj9aHJXd",
       "op": "rotate",
-      "prev": "Qmc4VKEGNbhSGEogtEMEHP38fWHrfQo2tRys5AwPKfP9UU",
+      "prev": "QmcP8m9TvedeHhnpxDXuXwTScxsgSUFbwZdUvPPeWdo6v7",
       "proof": [
         {
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "z3GyVVUsHhtebpYsHYFYHTPdyLMcNnv2Y7jPqCxHorWBuneXxJbbi4poKsP8YesCuzcQsuqWfV9t44SzTk8dR1o2W",
+          "proofValue": "z58pgNwkKhuPGRrCExdm9m18jMbAS2uRytzihoixUQKFSjmEtJb94pRsAXvmozk2syHBkVFCzSUK6WzZXciocjV4p",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m1"
         }
       ],
-      "revoke": [
-        "d1"
-      ],
       "salt": "7DqbanfBGH8JLz4xeScbj2",
       "scid": "QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
-      "seq": 4
+      "seq": 4,
+      "unlink": [
+        "d1"
+      ]
     },
     {
       "add": [
@@ -159,13 +151,13 @@
       "format": "coasys/1",
       "offer": "offer-1",
       "op": "add",
-      "prev": "QmdLnz6wErfLi1KgfPjmkw3hfLWWhFFGJDT4CbVfq7AP2v",
+      "prev": "QmXatkJbgpqz9JC6Wtf7sForsYNp8XvvV14X3beim77ERR",
       "proof": [
         {
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "z4PknqHEvDhexYoMafxLKUgVYpQit8A5iPeCGCTkkkUtVVNzvPAqh3CYHfA3SbTk76L8zuTDncKqU8hRPJy2pamCe",
+          "proofValue": "z5Adv23TdPe4nPKbeHs7qYD48zRUroV3izhnVYo8zS1VtBPuCAtaMawxUnqLApmVqW2QWHju6mWsdvFDuJrwFu6m",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m1"
         }
@@ -178,13 +170,13 @@
       "master": "z6MkiHTZ9xT973Yj5KJCXbHKw8j7XyzYYEW5BZTmzppkKEoP",
       "next": null,
       "op": "rotate",
-      "prev": "QmSTq2YGAFQWbN3xwABNq3fTq58NCvrW9pwxFiRbptjynW",
+      "prev": "QmVezKoZTnyM4hywSXozt46d1F5T7Y6zJgq6VXbbczLCpR",
       "proof": [
         {
           "cryptosuite": "eddsa-jcs-2022",
           "domain": "coasys:kel",
           "proofPurpose": "assertionMethod",
-          "proofValue": "zbYhsNr4fkCLJskFJ3TMUyfqJdJjxChNu6vtEhu585yY5UHvic7t5PrffugTVzeV3gaTW1pguEufg68ZtqwX3Vxx",
+          "proofValue": "z5X3BPuyCRrvY2xhZieCSdTcSU3AdFrrGbddrsQzTZAVB8raPi771nH42HvtTuXT5uQhKbxtmNNNhUPMCNWUzHKg1",
           "type": "DataIntegrityProof",
           "verificationMethod": "did:scid:coasys:1:QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c#m2"
         }
@@ -196,12 +188,12 @@
   ],
   "hashes": [
     "QmSM5HpZtRFmwMrFcfUMd9uMCc11HHRLFLWsh7i7hrzBG5",
-    "QmbtyNNC6sTJRt8jVwnbGjARHBoC9mEjf73igmvKUGVp6p",
-    "QmWa1oi3x68BNmsi82VLivJsFkWGnnQ8Djy9594KPm3xmg",
-    "Qmc4VKEGNbhSGEogtEMEHP38fWHrfQo2tRys5AwPKfP9UU",
-    "QmdLnz6wErfLi1KgfPjmkw3hfLWWhFFGJDT4CbVfq7AP2v",
-    "QmSTq2YGAFQWbN3xwABNq3fTq58NCvrW9pwxFiRbptjynW",
-    "QmNyifeGUhjSKXTxKXFkaJduPzfoa8LfdVsqBnMikJPHCE"
+    "QmbtoMShMn189a6ocd2TBcbfHM3NFQdBScriB6B5B9uwTp",
+    "QmTCjPtgRY2fugA4twcGq3Ntj7nBhTT7Ptwy79rH4eQJTp",
+    "QmcP8m9TvedeHhnpxDXuXwTScxsgSUFbwZdUvPPeWdo6v7",
+    "QmXatkJbgpqz9JC6Wtf7sForsYNp8XvvV14X3beim77ERR",
+    "QmVezKoZTnyM4hywSXozt46d1F5T7Y6zJgq6VXbbczLCpR",
+    "QmSD5VXi8CdoFwmbXU8uiaZtWn7NdyVoTY6p22CG4EZMAG"
   ],
   "scid": "QmRr6vq8rZSbrmxT9tpkFVuB3j4zt4vZTuJWMRbRNCPi2c",
   "state": {
@@ -210,82 +202,83 @@
     "keys": {
       "d1": {
         "added": 0,
+        "bot": false,
         "enc": "z6LSoKsNQ3ZWym1Qsf7fL6ajAHqjpzaudw4hEvtzA8ejGDgz",
         "id": "d1",
-        "revoked": 4,
-        "scopes": [],
-        "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ"
+        "revoked": 6,
+        "revokedSince": null,
+        "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ",
+        "signIn": false,
+        "unlinked": 4
       },
       "d2": {
         "added": 0,
+        "bot": false,
         "enc": "z6LSc4sHQ2fVcPSLNdN3FhYDveHwwy42eSWE3nfowN14k15n",
         "id": "d2",
         "revoked": 3,
-        "scopes": [],
-        "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr"
+        "revokedSince": 1700000000000,
+        "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
+        "signIn": false,
+        "unlinked": 2
       },
       "d3": {
         "added": 1,
-        "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSprp",
+        "bot": true,
+        "enc": "z6LSckrdiKrtfit19uPRwAK3WA7DLCaaUBrZGDLdTXkBSppc",
         "id": "d3",
         "revoked": 6,
-        "scopes": [
-          [
-            1,
-            {
-              "can": [
-                "read",
-                "write"
-              ],
-              "expires": 1750000000
-            }
-          ],
-          [
-            2,
-            {
-              "can": [
-                "read"
-              ],
-              "expires": 1900000000
-            }
-          ]
-        ],
-        "sign": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr"
+        "revokedSince": null,
+        "sign": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr",
+        "signIn": false,
+        "unlinked": null
       },
       "d4": {
         "added": 5,
+        "bot": false,
         "enc": "z6LSg48mscT2aR7KbSouwbP26ne6LKsPegK9fdUbEJKatcCD",
         "id": "d4",
         "revoked": 6,
-        "scopes": [],
-        "sign": "z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa"
+        "revokedSince": null,
+        "sign": "z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa",
+        "signIn": false,
+        "unlinked": null
       }
     },
     "kind": "human",
     "masters": [
       {
         "added": 0,
+        "bot": false,
         "enc": null,
         "id": "m0",
         "revoked": 4,
-        "scopes": [],
-        "sign": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq"
+        "revokedSince": null,
+        "sign": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
+        "signIn": false,
+        "unlinked": null
       },
       {
         "added": 4,
+        "bot": false,
         "enc": null,
         "id": "m1",
         "revoked": 6,
-        "scopes": [],
-        "sign": "z6Mko91TaXkMdgzgpaQXWcwqQJCYz6rHsopLB4fScGjwWhQK"
+        "revokedSince": null,
+        "sign": "z6Mko91TaXkMdgzgpaQXWcwqQJCYz6rHsopLB4fScGjwWhQK",
+        "signIn": false,
+        "unlinked": null
       },
       {
         "added": 6,
+        "bot": false,
         "enc": null,
         "id": "m2",
         "revoked": 6,
-        "scopes": [],
-        "sign": "z6MkiHTZ9xT973Yj5KJCXbHKw8j7XyzYYEW5BZTmzppkKEoP"
+        "revokedSince": null,
+        "sign": "z6MkiHTZ9xT973Yj5KJCXbHKw8j7XyzYYEW5BZTmzppkKEoP",
+        "signIn": false,
+        "unlinked": null
       }
     ],
     "next": null,
@@ -294,689 +287,248 @@
   "validity": [
     {
       "key": "m0",
-      "now": 1700000000,
       "seq": 0,
-      "validAt": true,
-      "validAtTime": true
+      "validAt": true
     },
     {
       "key": "m0",
-      "now": 1850000000,
-      "seq": 0,
-      "validAt": true,
-      "validAtTime": true
+      "seq": 1,
+      "validAt": true
     },
     {
       "key": "m0",
-      "now": 1700000000,
-      "seq": 1,
-      "validAt": true,
-      "validAtTime": true
+      "seq": 2,
+      "validAt": true
     },
     {
       "key": "m0",
-      "now": 1850000000,
-      "seq": 1,
-      "validAt": true,
-      "validAtTime": true
+      "seq": 3,
+      "validAt": true
     },
     {
       "key": "m0",
-      "now": 1700000000,
-      "seq": 2,
-      "validAt": true,
-      "validAtTime": true
+      "seq": 4,
+      "validAt": false
     },
     {
       "key": "m0",
-      "now": 1850000000,
-      "seq": 2,
-      "validAt": true,
-      "validAtTime": true
+      "seq": 5,
+      "validAt": false
     },
     {
       "key": "m0",
-      "now": 1700000000,
-      "seq": 3,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "m0",
-      "now": 1850000000,
-      "seq": 3,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "m0",
-      "now": 1700000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m0",
-      "now": 1850000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m0",
-      "now": 1700000000,
-      "seq": 5,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m0",
-      "now": 1850000000,
-      "seq": 5,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m0",
-      "now": 1700000000,
       "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m0",
-      "now": 1850000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
       "key": "m1",
-      "now": 1700000000,
       "seq": 0,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
       "key": "m1",
-      "now": 1850000000,
+      "seq": 1,
+      "validAt": false
+    },
+    {
+      "key": "m1",
+      "seq": 2,
+      "validAt": false
+    },
+    {
+      "key": "m1",
+      "seq": 3,
+      "validAt": false
+    },
+    {
+      "key": "m1",
+      "seq": 4,
+      "validAt": true
+    },
+    {
+      "key": "m1",
+      "seq": 5,
+      "validAt": true
+    },
+    {
+      "key": "m1",
+      "seq": 6,
+      "validAt": false
+    },
+    {
+      "key": "m2",
       "seq": 0,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1700000000,
-      "seq": 1,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1850000000,
-      "seq": 1,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1700000000,
-      "seq": 2,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1850000000,
-      "seq": 2,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1700000000,
-      "seq": 3,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1850000000,
-      "seq": 3,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1700000000,
-      "seq": 4,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "m1",
-      "now": 1850000000,
-      "seq": 4,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "m1",
-      "now": 1700000000,
-      "seq": 5,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "m1",
-      "now": 1850000000,
-      "seq": 5,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "m1",
-      "now": 1700000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m1",
-      "now": 1850000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
       "key": "m2",
-      "now": 1700000000,
+      "seq": 1,
+      "validAt": false
+    },
+    {
+      "key": "m2",
+      "seq": 2,
+      "validAt": false
+    },
+    {
+      "key": "m2",
+      "seq": 3,
+      "validAt": false
+    },
+    {
+      "key": "m2",
+      "seq": 4,
+      "validAt": false
+    },
+    {
+      "key": "m2",
+      "seq": 5,
+      "validAt": false
+    },
+    {
+      "key": "m2",
+      "seq": 6,
+      "validAt": false
+    },
+    {
+      "key": "d1",
       "seq": 0,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": true
     },
     {
-      "key": "m2",
-      "now": 1850000000,
+      "key": "d1",
+      "seq": 1,
+      "validAt": true
+    },
+    {
+      "key": "d1",
+      "seq": 2,
+      "validAt": true
+    },
+    {
+      "key": "d1",
+      "seq": 3,
+      "validAt": true
+    },
+    {
+      "key": "d1",
+      "seq": 4,
+      "validAt": false
+    },
+    {
+      "key": "d1",
+      "seq": 5,
+      "validAt": false
+    },
+    {
+      "key": "d1",
+      "seq": 6,
+      "validAt": false
+    },
+    {
+      "key": "d2",
       "seq": 0,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": true
     },
     {
-      "key": "m2",
-      "now": 1700000000,
+      "key": "d2",
       "seq": 1,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": true
     },
     {
-      "key": "m2",
-      "now": 1850000000,
-      "seq": 1,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m2",
-      "now": 1700000000,
+      "key": "d2",
       "seq": 2,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
-      "key": "m2",
-      "now": 1850000000,
-      "seq": 2,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m2",
-      "now": 1700000000,
+      "key": "d2",
       "seq": 3,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
-      "key": "m2",
-      "now": 1850000000,
-      "seq": 3,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m2",
-      "now": 1700000000,
+      "key": "d2",
       "seq": 4,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
-      "key": "m2",
-      "now": 1850000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m2",
-      "now": 1700000000,
+      "key": "d2",
       "seq": 5,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
-      "key": "m2",
-      "now": 1850000000,
-      "seq": 5,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "m2",
-      "now": 1700000000,
+      "key": "d2",
       "seq": 6,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
-      "key": "m2",
-      "now": 1850000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d1",
-      "now": 1700000000,
+      "key": "d3",
       "seq": 0,
-      "validAt": true,
-      "validAtTime": true
+      "validAt": false
     },
     {
-      "key": "d1",
-      "now": 1850000000,
+      "key": "d3",
+      "seq": 1,
+      "validAt": true
+    },
+    {
+      "key": "d3",
+      "seq": 2,
+      "validAt": true
+    },
+    {
+      "key": "d3",
+      "seq": 3,
+      "validAt": true
+    },
+    {
+      "key": "d3",
+      "seq": 4,
+      "validAt": true
+    },
+    {
+      "key": "d3",
+      "seq": 5,
+      "validAt": true
+    },
+    {
+      "key": "d3",
+      "seq": 6,
+      "validAt": false
+    },
+    {
+      "key": "d4",
       "seq": 0,
-      "validAt": true,
-      "validAtTime": true
+      "validAt": false
     },
     {
-      "key": "d1",
-      "now": 1700000000,
+      "key": "d4",
       "seq": 1,
-      "validAt": true,
-      "validAtTime": true
+      "validAt": false
     },
     {
-      "key": "d1",
-      "now": 1850000000,
-      "seq": 1,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d1",
-      "now": 1700000000,
+      "key": "d4",
       "seq": 2,
-      "validAt": true,
-      "validAtTime": true
+      "validAt": false
     },
     {
-      "key": "d1",
-      "now": 1850000000,
-      "seq": 2,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d1",
-      "now": 1700000000,
+      "key": "d4",
       "seq": 3,
-      "validAt": true,
-      "validAtTime": true
+      "validAt": false
     },
     {
-      "key": "d1",
-      "now": 1850000000,
-      "seq": 3,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d1",
-      "now": 1700000000,
+      "key": "d4",
       "seq": 4,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     },
     {
-      "key": "d1",
-      "now": 1850000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d1",
-      "now": 1700000000,
+      "key": "d4",
       "seq": 5,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": true
     },
     {
-      "key": "d1",
-      "now": 1850000000,
-      "seq": 5,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d1",
-      "now": 1700000000,
+      "key": "d4",
       "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d1",
-      "now": 1850000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1700000000,
-      "seq": 0,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d2",
-      "now": 1850000000,
-      "seq": 0,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d2",
-      "now": 1700000000,
-      "seq": 1,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d2",
-      "now": 1850000000,
-      "seq": 1,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d2",
-      "now": 1700000000,
-      "seq": 2,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d2",
-      "now": 1850000000,
-      "seq": 2,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d2",
-      "now": 1700000000,
-      "seq": 3,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1850000000,
-      "seq": 3,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1700000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1850000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1700000000,
-      "seq": 5,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1850000000,
-      "seq": 5,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1700000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d2",
-      "now": 1850000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d3",
-      "now": 1700000000,
-      "seq": 0,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d3",
-      "now": 1850000000,
-      "seq": 0,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d3",
-      "now": 1700000000,
-      "seq": 1,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1850000000,
-      "seq": 1,
-      "validAt": true,
-      "validAtTime": false
-    },
-    {
-      "key": "d3",
-      "now": 1700000000,
-      "seq": 2,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1850000000,
-      "seq": 2,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1700000000,
-      "seq": 3,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1850000000,
-      "seq": 3,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1700000000,
-      "seq": 4,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1850000000,
-      "seq": 4,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1700000000,
-      "seq": 5,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1850000000,
-      "seq": 5,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d3",
-      "now": 1700000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d3",
-      "now": 1850000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1700000000,
-      "seq": 0,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1850000000,
-      "seq": 0,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1700000000,
-      "seq": 1,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1850000000,
-      "seq": 1,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1700000000,
-      "seq": 2,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1850000000,
-      "seq": 2,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1700000000,
-      "seq": 3,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1850000000,
-      "seq": 3,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1700000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1850000000,
-      "seq": 4,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1700000000,
-      "seq": 5,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d4",
-      "now": 1850000000,
-      "seq": 5,
-      "validAt": true,
-      "validAtTime": true
-    },
-    {
-      "key": "d4",
-      "now": 1700000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
-    },
-    {
-      "key": "d4",
-      "now": 1850000000,
-      "seq": 6,
-      "validAt": false,
-      "validAtTime": false
+      "validAt": false
     }
   ]
 }

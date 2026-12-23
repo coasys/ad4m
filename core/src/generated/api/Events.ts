@@ -11,8 +11,11 @@ import type { AutoProcessorNeighbourhoodState } from "./AutoProcessorNeighbourho
 import type { ConfigChanged } from "./ConfigChanged";
 import type { ExceptionOccurredEvent } from "./ExceptionOccurredEvent";
 import type { FlowStateChangedEvent } from "./FlowStateChangedEvent";
+import type { HostPolicyView } from "./HostPolicyView";
 import type { HostingUserInfo } from "./HostingUserInfo";
 import type { IdentityForkEvent } from "./IdentityForkEvent";
+import type { InboxMessageEvent } from "./InboxMessageEvent";
+import type { LinkTicketEvent } from "./LinkTicketEvent";
 import type { LocalAiProgress } from "./LocalAiProgress";
 import type { ModelStatusEvent } from "./ModelStatusEvent";
 import type { NeighbourhoodSignalFilter } from "./NeighbourhoodSignalFilter";
@@ -28,6 +31,9 @@ import type { SfuDataMessage } from "./SfuDataMessage";
 import type { SfuMigrateEvent } from "./SfuMigrateEvent";
 import type { SfuRoomRoster } from "./SfuRoomRoster";
 import type { SfuSessionReplaced } from "./SfuSessionReplaced";
+import type { TenantJoinedEvent } from "./TenantJoinedEvent";
+import type { TenantLeftEvent } from "./TenantLeftEvent";
+import type { TenantUsageChangedEvent } from "./TenantUsageChangedEvent";
 import type { TranscriptionTextFilter } from "./TranscriptionTextFilter";
 
 /** Every event the executor emits: its payload (the message without `type`). */
@@ -62,6 +68,12 @@ export interface EventMap {
   "flow-state-changed": FlowStateChangedEvent;
   "identity-fork": IdentityForkEvent;
   "config-changed": ConfigChanged;
+  "link-ticket": LinkTicketEvent;
+  "inbox-message": InboxMessageEvent;
+  "tenant-usage-changed": TenantUsageChangedEvent;
+  "tenant-joined": TenantJoinedEvent;
+  "tenant-left": TenantLeftEvent;
+  "host-policy-changed": HostPolicyView;
 }
 
 export type EventName = keyof EventMap;

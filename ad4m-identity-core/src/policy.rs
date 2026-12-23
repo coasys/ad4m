@@ -6,16 +6,16 @@
 use ad4m_hash_chain::{decode_hash, verify_proof, ChainId, ChainPolicy, Hash, Multikey, Proof};
 use std::collections::BTreeMap;
 
-use crate::event::{DeviceKey, Event, KeyLife, Op, BOT_ACTIONS};
-use crate::keys::{is_ed25519_multikey, is_x25519_multikey};
+use crate::event::{DeviceKey, Event, KeyLife, Op};
+use crate::keys::{is_ed25519_multikey, is_usable_x25519_multikey, is_x25519_multikey};
 use crate::state::{KeyRecord, KeyState};
 use crate::{commitment, derive_scid, KeyId, DID_PREFIX, FORMAT, KEL_DOMAIN, PROOF_PURPOSE};
 
 /// Why an event does not have the format-1 shape. Reaches callers as `FoldError::Format`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
-    #[error("format {0:?}, expected \"coasys/1\"")]
-    Version(String),
+    #[error("format {format:?}, expected \"coasys/1\"")]
+    Version { format: String, seq: Option<u64> },
     #[error("unknown op {0:?}")]
     UnknownOp(String),
     #[error("unknown field {0:?}")]
@@ -30,8 +30,6 @@ pub enum FormatError {
     BigInteger(String),
     #[error("kind {0:?} is not supported by format 1")]
     UnsupportedKind(String),
-    #[error("bot action {0:?} is not one of read, write, join")]
-    UnknownAction(String),
     #[error("not canonical: {0}")]
     NotCanonical(String),
     #[error("the text is not JSON: {0}")]
@@ -50,8 +48,6 @@ pub enum FormatError {
     NotIncept,
     #[error("an incept may only open a log")]
     InceptAfterGenesis,
-    #[error("an incept must list at least one device key")]
-    EmptyAdd,
     #[error("a revoke must name at least one key")]
     EmptyRevoke,
     #[error(
@@ -59,6 +55,15 @@ pub enum FormatError {
         limit = crate::EVENT_MAX_BYTES
     )]
     TooLarge(usize),
+}
+
+/// The refusal's text for a log with a later-format event at `seq` ([`FormatError::later_format`]):
+/// the executor answers it as `409`, the direct store path as the same error. Starts with the
+/// code `newer-format:`, which a client reads back as one named error.
+pub fn newer_format_message(seq: u64, format: &str) -> String {
+    format!(
+        "newer-format: event {seq} of this identity uses {format}; install the latest Coasys on this device"
+    )
 }
 
 /// The KEL's own refusals. They reach callers as `ChainError::Policy(FoldError)`.
@@ -75,16 +80,16 @@ pub enum FoldError {
     UnknownKey(KeyId),
     #[error("RevokedKey: {0}")]
     RevokedKey(KeyId),
+    #[error("UnlinkedKey: {0}")]
+    UnlinkedKey(KeyId),
     #[error("DuplicateKey: {0} is already in the log")]
     DuplicateKey(Multikey),
     #[error("KeyIdOrder: key id {got}, expected {want}")]
     KeyIdOrder { want: KeyId, got: KeyId },
-    #[error("NotABot: {0} carries no bot mark")]
-    NotABot(KeyId),
     #[error("BotInIncept: an incept lists no bot key")]
     BotInIncept,
-    #[error("EmptyScope: a bot scope names at least one action")]
-    EmptyScope,
+    #[error("SignInInIncept: an incept lists no sign-in key")]
+    SignInInIncept,
     #[error("AddNotOne: an add lists exactly one key")]
     AddNotOne,
     #[error("NextMismatch: master and salt do not hash to the committed next key")]
@@ -93,17 +98,32 @@ pub enum FoldError {
     Ended,
     #[error("UnsupportedKeyType: format 1 takes Ed25519 signing and X25519 encryption keys")]
     UnsupportedKeyType,
-    #[error("CanWithoutBotMark: `can` on a key without `kind: \"bot\"`")]
-    CanWithoutBotMark,
-    #[error("ExpiresWithoutBotMark: `expires` on a key without `kind: \"bot\"`")]
-    ExpiresWithoutBotMark,
 }
 
 impl FormatError {
+    /// `Some((seq, format))` when this is a later format of this identity: `coasys/<n>` with
+    /// n > 1 (at most 4 digits) at seq > 0. A different format at seq 0, or a malformed or
+    /// longer format string, is a plain invalid event: the format string goes into the text a
+    /// person reads and into a 409, so it stays short.
+    pub fn later_format(&self) -> Option<(u64, String)> {
+        let FormatError::Version {
+            format,
+            seq: Some(seq),
+        } = self
+        else {
+            return None;
+        };
+        let n = format.strip_prefix("coasys/")?;
+        let canonical = (1..=4).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && !n.starts_with('0');
+        (canonical && n != "1" && *seq > 0).then(|| (*seq, format.clone()))
+    }
+
     /// The variant name (`"UnknownField"`, …).
     pub fn name(&self) -> &'static str {
         match self {
-            FormatError::Version(_) => "Version",
+            FormatError::Version { .. } => "Version",
             FormatError::UnknownOp(_) => "UnknownOp",
             FormatError::UnknownField(_) => "UnknownField",
             FormatError::Missing(_) => "Missing",
@@ -111,7 +131,6 @@ impl FormatError {
             FormatError::Float(_) => "Float",
             FormatError::BigInteger(_) => "BigInteger",
             FormatError::UnsupportedKind(_) => "UnsupportedKind",
-            FormatError::UnknownAction(_) => "UnknownAction",
             FormatError::NotCanonical(_) => "NotCanonical",
             FormatError::NotJson(_) => "NotJson",
             FormatError::DuplicateMember(_) => "DuplicateMember",
@@ -121,7 +140,6 @@ impl FormatError {
             FormatError::Scid { .. } => "Scid",
             FormatError::NotIncept => "NotIncept",
             FormatError::InceptAfterGenesis => "InceptAfterGenesis",
-            FormatError::EmptyAdd => "EmptyAdd",
             FormatError::EmptyRevoke => "EmptyRevoke",
             FormatError::TooLarge(_) => "TooLarge",
         }
@@ -137,17 +155,15 @@ impl FoldError {
             FoldError::BadProof(_) => "BadProof",
             FoldError::UnknownKey(_) => "UnknownKey",
             FoldError::RevokedKey(_) => "RevokedKey",
+            FoldError::UnlinkedKey(_) => "UnlinkedKey",
             FoldError::DuplicateKey(_) => "DuplicateKey",
             FoldError::KeyIdOrder { .. } => "KeyIdOrder",
-            FoldError::NotABot(_) => "NotABot",
             FoldError::BotInIncept => "BotInIncept",
-            FoldError::EmptyScope => "EmptyScope",
+            FoldError::SignInInIncept => "SignInInIncept",
             FoldError::AddNotOne => "AddNotOne",
             FoldError::NextMismatch => "NextMismatch",
             FoldError::Ended => "Ended",
             FoldError::UnsupportedKeyType => "UnsupportedKeyType",
-            FoldError::CanWithoutBotMark => "CanWithoutBotMark",
-            FoldError::ExpiresWithoutBotMark => "ExpiresWithoutBotMark",
         }
     }
 }
@@ -184,13 +200,13 @@ impl ChainPolicy for KelPolicy {
         apply(state, event, Replay::Full)
     }
 
-    /// [`genesis`](Self::genesis) without the signature and duplicate-key checks (`Replay`):
+    /// [`genesis`](Self::genesis) without the checks `Replay::Stored` leaves out:
     /// for [`crate::fold_stored`] only, on a host's own stored events. The state is the same.
     fn genesis_stored(&self, event: &Event) -> Result<(ChainId, KeyState), FoldError> {
         genesis(event, Replay::Stored)
     }
 
-    /// [`apply`](Self::apply) without the signature and duplicate-key checks (`Replay`): for
+    /// [`apply`](Self::apply) without the checks `Replay::Stored` leaves out: for
     /// [`crate::fold_stored`] only, on a host's own stored events. The state changes the same.
     fn apply_stored(&self, state: &mut KeyState, event: &Event) -> Result<(), FoldError> {
         apply(state, event, Replay::Stored)
@@ -199,10 +215,10 @@ impl ChainPolicy for KelPolicy {
 
 /// Which replay runs: `Full`, every check (every event from outside), or `Stored`
 /// ([`crate::fold_stored`], a host's own stored events, each of which passed `Full` when it was
-/// stored). `Stored` leaves out the two checks that only refuse and cost the most: each proof's
-/// signature, and the scan of every key for a duplicate signing key (rule K8), which makes a
-/// replay of a long log of rotations or adds quadratic. Which proofs an event carries, and every
-/// other rule, are checked either way, and the state changes the same.
+/// stored). `Stored` leaves out checks that only refuse: each proof's signature, a duplicate
+/// signing key (a master on `rotate` included; K8), a duplicate or a small-order `enc` (K9);
+/// [`crate::fold_stored`] says why. Which proofs an event carries, and every other rule, are
+/// checked either way, and the state changes the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
     Full,
@@ -232,9 +248,6 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         return Err(FoldError::UnsupportedKeyType);
     }
     check_hash(next)?;
-    if add.is_empty() {
-        return Err(FormatError::EmptyAdd.into());
-    }
     let mut state = KeyState {
         did: format!("{DID_PREFIX}{}", event.scid),
         scid: event.scid.clone(),
@@ -245,15 +258,21 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
             enc: None,
             added: 0,
             revoked: None,
-            scopes: Vec::new(),
+            unlinked: None,
+            revoked_since: None,
+            bot: false,
+            sign_in: false,
         }],
         next: Some(next.clone()),
         keys: BTreeMap::new(),
+        encs: Default::default(),
         ended: false,
     };
     for key in add {
-        if matches!(key.life, KeyLife::Bot(_)) {
-            return Err(FoldError::BotInIncept);
+        match key.life {
+            KeyLife::Standing => {}
+            KeyLife::Bot => return Err(FoldError::BotInIncept),
+            KeyLife::SignIn => return Err(FoldError::SignInInIncept),
         }
         insert_key(&mut state, key, 0, replay)?;
     }
@@ -278,18 +297,41 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
             require_master(state, event, replay)?;
             insert_key(state, key, seq, replay)?;
         }
-        Op::Revoke { revoke } => {
+        Op::Revoke { revoke, since } => {
             if revoke.is_empty() {
                 return Err(FormatError::EmptyRevoke.into());
             }
             require_master(state, event, replay)?;
-            revoke_keys(state, revoke, seq)?;
+            revoke_keys(state, revoke, seq, *since)?;
+        }
+        Op::Unlink { unlink } => {
+            let record = state
+                .keys
+                .get(unlink)
+                .ok_or_else(|| FoldError::UnknownKey(unlink.clone()))?;
+            if record.revoked.is_some() {
+                return Err(FoldError::RevokedKey(unlink.clone()));
+            }
+            if record.unlinked.is_some() {
+                return Err(FoldError::UnlinkedKey(unlink.clone()));
+            }
+            let method = format!("{}#{unlink}", state.did);
+            if event.proof.iter().any(|p| p.verification_method == method) {
+                // the key unlinks itself: its proof only
+                let signer = (unlink.clone(), record.sign.clone());
+                check_signers(&state.did, event, &[signer], replay)?;
+            } else {
+                require_master(state, event, replay)?;
+            }
+            if let Some(record) = state.keys.get_mut(unlink) {
+                record.unlinked = Some(seq);
+            }
         }
         Op::Rotate {
             master,
             salt,
             next,
-            revoke,
+            unlink,
         } => {
             if !is_ed25519_multikey(master) {
                 return Err(FoldError::UnsupportedKeyType);
@@ -306,7 +348,20 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
             }
             let id = state.next_master_id();
             check_signers(&state.did, event, &[(id.clone(), master.clone())], replay)?;
-            revoke_keys(state, revoke, seq)?;
+            // the rotation drops these keys as an `unlink` would: never revoked
+            for id in unlink {
+                let record = state
+                    .keys
+                    .get_mut(id)
+                    .ok_or_else(|| FoldError::UnknownKey(id.clone()))?;
+                if record.revoked.is_some() {
+                    return Err(FoldError::RevokedKey(id.clone()));
+                }
+                if record.unlinked.is_some() {
+                    return Err(FoldError::UnlinkedKey(id.clone()));
+                }
+                record.unlinked = Some(seq);
+            }
             if let Some(old) = state.masters.last_mut() {
                 old.revoked = Some(seq);
             }
@@ -316,7 +371,10 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 enc: None,
                 added: seq,
                 revoked: None,
-                scopes: Vec::new(),
+                unlinked: None,
+                revoked_since: None,
+                bot: false,
+                sign_in: false,
             });
             state.next = next.clone();
             if next.is_none() {
@@ -327,34 +385,17 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 }
             }
         }
-        Op::Scope { key, can, expires } => {
-            check_actions(can)?;
-            require_master(state, event, replay)?;
-            let record = state
-                .keys
-                .get_mut(key)
-                .ok_or_else(|| FoldError::UnknownKey(key.clone()))?;
-            if record.revoked.is_some() {
-                return Err(FoldError::RevokedKey(key.clone()));
-            }
-            if record.scopes.is_empty() {
-                return Err(FoldError::NotABot(key.clone()));
-            }
-            record.scopes.push((
-                seq,
-                crate::event::BotScope {
-                    can: can.clone(),
-                    expires: *expires,
-                },
-            ));
-        }
     }
     Ok(())
 }
 
 fn check_format(event: &Event) -> Result<(), FoldError> {
     if event.format != FORMAT {
-        return Err(FormatError::Version(event.format.clone()).into());
+        return Err(FormatError::Version {
+            format: event.format.clone(),
+            seq: Some(event.seq),
+        }
+        .into());
     }
     Ok(())
 }
@@ -379,16 +420,6 @@ fn check_salt(salt: &str) -> Result<(), FoldError> {
     }
 }
 
-fn check_actions(can: &[String]) -> Result<(), FoldError> {
-    if can.is_empty() {
-        return Err(FoldError::EmptyScope);
-    }
-    match can.iter().find(|a| !BOT_ACTIONS.contains(&a.as_str())) {
-        Some(action) => Err(FormatError::UnknownAction(action.clone()).into()),
-        None => Ok(()),
-    }
-}
-
 /// Spec rules K7, K8, K9 and K15 for one listed key, then adds it at `seq`.
 fn insert_key(
     state: &mut KeyState,
@@ -406,16 +437,21 @@ fn insert_key(
     if !is_ed25519_multikey(&key.sign) || !is_x25519_multikey(&key.enc) {
         return Err(FoldError::UnsupportedKeyType);
     }
+    // A new key's enc is one a key exchange makes secret (not a small-order point, which every
+    // sender derives the same secret for). Logs already holding such a key replay as stored.
+    if replay == Replay::Full && !is_usable_x25519_multikey(&key.enc) {
+        return Err(FoldError::UnsupportedKeyType);
+    }
     if replay == Replay::Full && state.key_id_of(&key.sign).is_some() {
         return Err(FoldError::DuplicateKey(key.sign.clone()));
     }
-    let scopes = match &key.life {
-        KeyLife::Standing => Vec::new(),
-        KeyLife::Bot(scope) => {
-            check_actions(&scope.can)?;
-            vec![(seq, scope.clone())]
-        }
-    };
+    // An enc key belongs to one key of the log, for good: a record is wrapped to it, and whoever
+    // held an ended key (revoked, or unlinked) may still hold its secret, so a new key with that
+    // enc would open every later version for them. A device linked again gets a new enc.
+    if replay == Replay::Full && state.encs.contains(&key.enc) {
+        return Err(FoldError::DuplicateKey(key.enc.clone()));
+    }
+    state.encs.insert(key.enc.clone());
     state.keys.insert(
         key.id.clone(),
         KeyRecord {
@@ -424,13 +460,21 @@ fn insert_key(
             enc: Some(key.enc.clone()),
             added: seq,
             revoked: None,
-            scopes,
+            unlinked: None,
+            revoked_since: None,
+            bot: key.life == KeyLife::Bot,
+            sign_in: key.life == KeyLife::SignIn,
         },
     );
     Ok(())
 }
 
-fn revoke_keys(state: &mut KeyState, ids: &[KeyId], seq: u64) -> Result<(), FoldError> {
+fn revoke_keys(
+    state: &mut KeyState,
+    ids: &[KeyId],
+    seq: u64,
+    since: Option<u64>,
+) -> Result<(), FoldError> {
     for id in ids {
         let record = state
             .keys
@@ -440,11 +484,12 @@ fn revoke_keys(state: &mut KeyState, ids: &[KeyId], seq: u64) -> Result<(), Fold
             return Err(FoldError::RevokedKey(id.clone()));
         }
         record.revoked = Some(seq);
+        record.revoked_since = since;
     }
     Ok(())
 }
 
-/// `add`, `revoke`, `scope`: the current master key signs, and no other key.
+/// `add`, `revoke`: the current master key signs, and no other key.
 fn require_master(state: &KeyState, event: &Event, replay: Replay) -> Result<(), FoldError> {
     let master = state.current_master().ok_or(FoldError::Ended)?;
     check_signers(

@@ -234,9 +234,11 @@ pub(crate) async fn clone_link_language(
 
     let input_name = input.meta.name.clone();
 
-    // Save locally and get the path
-    let (saved_hash, bundle_path) = controller
-        .save_language_bundle(&input.bundle, None)
+    // Save locally under the published meta's address (the CIDv1 hash the
+    // templating step computed) and get the path
+    let saved_hash = input.meta.address.clone();
+    let bundle_path = controller
+        .save_language_bundle(&saved_hash, &input.bundle, None)
         .map_err(|e| format!("Failed to save cloned language bundle locally: {}", e))?;
 
     // Publish via the language language
@@ -446,7 +448,7 @@ mod guard_tests {
         let asked = format!("expressionGet(\"{template}\")");
         tokio::spawn(async move {
             while let Some(request) = requests.recv().await {
-                let LanguageOperation::Execute(script, _) = &request.operation else {
+                let LanguageOperation::Execute(script, ..) = &request.operation else {
                     continue;
                 };
                 let answer = if script.contains(&asked) {
@@ -575,9 +577,10 @@ mod tests {
             server_url_line.contains("SERVER_URL"),
             "first template variable should declare SERVER_URL"
         );
+        // The build puts the universe's link server in place of the token (universe-build.ts).
         assert!(
-            server_url_line.contains("https://link.ad4m.dev"),
-            "SERVER_URL default must point to https://link.ad4m.dev"
+            server_url_line.contains("\"@ad4m-universe:linkServer@\""),
+            "SERVER_URL default must be the universe's link server token"
         );
     }
 
@@ -632,7 +635,7 @@ mod tests {
 
         let server_url_line = &lines[marker_positions[0] + 1];
         assert!(
-            server_url_line.contains("https://link.ad4m.dev"),
+            server_url_line.contains("\"@ad4m-universe:linkServer@\""),
             "SERVER_URL must remain at bundle default after clone: got {}",
             server_url_line
         );

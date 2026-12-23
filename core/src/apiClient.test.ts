@@ -7,6 +7,7 @@ import { PerspectiveClient } from "./perspectives/PerspectiveClient"
 import { PerspectiveHandle } from "./perspectives/PerspectiveHandle"
 import { PerspectiveProxy } from "./perspectives/PerspectiveProxy"
 import { RuntimeClient } from "./runtime/RuntimeClient"
+import { ExpressionClient } from "./expression/ExpressionClient"
 
 type AnyMsg = Record<string, any>
 
@@ -25,6 +26,12 @@ class TestSocket {
 
     readyState = 0
     sent: AnyMsg[] = []
+    /** `runtime.info` requests the client sent on this socket. The reply is left
+     *  to the test (the housekeeping call is kept off `sent`, which the tests
+     *  read as the calls the app made); unanswered it sits pending like any
+     *  request and the probe covers it, while its `watch` flag lets the socket
+     *  close over it. */
+    infoRequests = 0
     onopen: (() => void) | null = null
     onmessage: ((ev: { data: string }) => void) | null = null
     onerror: ((ev: unknown) => void) | null = null
@@ -36,6 +43,10 @@ class TestSocket {
     }
     send(data: string) {
         const msg = JSON.parse(data)
+        if (msg.type === 'runtime.info') {
+            this.infoRequests++
+            return
+        }
         this.sent.push(msg)
         if (msg.type === 'ping' && TestSocket.answersPings) {
             queueMicrotask(() => { if (this.readyState === 1) this.reply({ type: 'pong' }) })
@@ -164,7 +175,7 @@ describe('ApiClient calls', () => {
 
 describe('ApiClient calls that open something on the executor (OPENS_METHODS)', () => {
     it('sends request.cancel when such a call times out', async () => {
-        const promise = call('perspective.modelSubscribe', { uuid: 'u' }, { timeoutMs: 50 })
+        const promise = call('perspective.subscribe', { uuid: 'u' }, { timeoutMs: 50 })
         await flush()
         const req = socket(0).sent[0]
         await expect(promise).rejects.toMatchObject({ name: 'RpcError', status: 408 })
@@ -179,20 +190,12 @@ describe('ApiClient calls that open something on the executor (OPENS_METHODS)', 
         expect(socket(0).sent.map((m) => m.type)).toEqual(['perspective.addLink'])
     })
 
-    it('sends request.cancel for a timed-out subscribeQuery too', async () => {
-        const promise = call('perspective.subscribeQuery', { uuid: 'u' }, { timeoutMs: 50 })
-        await flush()
-        const req = socket(0).sent[0]
-        await expect(promise).rejects.toMatchObject({ status: 408 })
-        expect(socket(0).sent[1]).toMatchObject({ type: 'request.cancel', params: { targetId: req.id } })
-    })
-
     it('drops a reply that crossed the cancel: the caller owns the id it sent', async () => {
         const events: unknown[] = []
         client.on('agent-updated', (e) => { events.push(e) })
-        const promise = call('perspective.modelSubscribe', { uuid: 'u', subscriptionId: 's1' }, { timeoutMs: 50 })
+        const promise = call('perspective.subscribe', { uuid: 'u', subscriptionId: 's1' }, { timeoutMs: 50 })
         await flush()
-        const req = socket(0).sent.find((m) => m.type === 'perspective.modelSubscribe')!
+        const req = socket(0).sent.find((m) => m.type === 'perspective.subscribe')!
         await expect(promise).rejects.toMatchObject({ status: 408 })
 
         const cancel = socket(0).sent.find((m) => m.type === 'request.cancel')!
@@ -923,6 +926,29 @@ describe('ApiClient urgent pending-request probe', () => {
         await expect(read).resolves.toEqual(['p'])
     })
 
+    it('probes the successor for an urgent read handed to it when the superseded socket closes after the successor opened', async () => {
+        client.setToken('a')
+        open()
+        socket(0).open()
+        const read = call<string[]>('perspective.all', {}, { timeoutMs: 120_000, urgent: true })
+        await jest.advanceTimersByTimeAsync(0)
+        client.setToken('b')
+        client.setToken('a')
+        await jest.advanceTimersByTimeAsync(0)
+        const successor = TestSocket.instances.length - 1
+        expect(successor).toBeGreaterThan(0)
+        socket(successor).open()
+        // The read still belongs to the first socket: the successor's opening scan skipped it.
+        await jest.advanceTimersByTimeAsync(0)
+        socket(0).drop()
+        await jest.advanceTimersByTimeAsync(0)
+        expect(socket(successor).sent.map(m => m.type)).toContain('perspective.all')
+        // The successor stays silent: the retry is probed after the urgent 1 s, not left to
+        // the periodic ping or the request timeout.
+        await jest.advanceTimersByTimeAsync(1_000)
+        expect(pings(successor)).toBe(1)
+    })
+
     it('never probes an urgent request on a socket that keeps delivering: each frame proves it', async () => {
         open()
         socket(0).open()
@@ -1128,6 +1154,29 @@ describe('ApiClient on a network change', () => {
         await expect(read).resolves.toEqual(['p'])
     })
 
+    it.each([false, true])('does not redial on "online" while a refused socket drains, so its in-flight reply still arrives (asyncClose %s)', async (asyncClose) => {
+        TestSocket.asyncClose = asyncClose
+        const authFailed = jest.fn()
+        client.onAuthFailed(authFailed)
+        open()
+        socket(0).open()
+        const info = call('agent.get', {}, { timeoutMs: 120_000 })
+        const leave = call('host.leave', {}, { timeoutMs: 120_000 })
+        const sentId = (type: string) => socket(0).sent.find((m) => m.type === type)!.id
+        socket(0).reply({ id: sentId('agent.get'), error: { code: 401, message: 'token revoked' } })
+        await expect(info).rejects.toMatchObject({ status: 401 })
+
+        expect(() => online()).not.toThrow()
+        expect(socket(0).readyState).toBe(1)
+        expect(TestSocket.instances).toHaveLength(1)
+
+        socket(0).reply({ id: sentId('host.leave'), result: 'left' })
+        await expect(leave).resolves.toBe('left')
+        socket(0).drop(1008, 'token revoked')
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
     it('checks the socket when navigator.connection changes type: one that answers stays, and the change is told once on it', () => {
         setNet({ type: 'wifi' })
         const changed = jest.fn()
@@ -1269,6 +1318,55 @@ describe('ApiClient on a network change', () => {
         socket(0).open()
         expect(socket(0).sent.map(m => m.type)).toEqual(['events.watch'])
         client.closeAll()
+    })
+
+    it('lets go a socket setToken replaced: the call it carried fails now, not when its close comes', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const changed = jest.fn()
+        client.onNetworkChange(changed)
+        open()
+        socket(0).open()
+        const write = outcomeOf(call('perspective.addLink', { uuid: 'u' }, { timeoutMs: 120_000 }))
+        await jest.advanceTimersByTimeAsync(0)
+        client.setToken('new')
+        // The write stays in flight on the replaced socket; the new one is dialled.
+        expect(TestSocket.instances).toHaveLength(2)
+        socket(1).open()
+        expect(socket(0).readyState).toBe(1)
+        expect(write()).toBe('pending')
+
+        online()
+        // The replaced socket ran over the gone path too: its close never comes,
+        // so the client lets it go and fails its call with the dropped socket's 503.
+        expect(socket(0).readyState).toBe(2)
+        await jest.advanceTimersByTimeAsync(0)
+        expect(write()).toMatchObject({ name: 'RpcError', status: 503 })
+        expect(TestSocket.instances).toHaveLength(3)
+        socket(2).open()
+        expect(changed).toHaveBeenCalledTimes(1)
+        expect(new URL(socket(2).url).searchParams.get('token')).toBe('new')
+    })
+
+    it('treats the socket setToken dials in place of a network change\'s socket as on the new network', () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const changed = jest.fn()
+        client.onNetworkChange(changed)
+        open()
+        socket(0).open()
+
+        online()
+        expect(TestSocket.instances).toHaveLength(2)
+        client.setToken('new')
+        // The network change's socket, still connecting, is replaced by one on the new token.
+        expect(TestSocket.instances).toHaveLength(3)
+        online()
+        // A repeat of the change does not drop the replacement while it connects.
+        expect(TestSocket.instances).toHaveLength(3)
+        socket(1).open()
+        expect(changed).not.toHaveBeenCalled()
+        socket(2).open()
+        expect(changed).toHaveBeenCalledTimes(1)
+        expect(socket(2).sent[0].type).toBe('events.watch')
     })
 })
 
@@ -1592,6 +1690,289 @@ describe('ApiClient.reconnectNow', () => {
     })
 })
 
+describe('ApiClient.setToken', () => {
+    const tokenOf = (ws: TestSocket) => new URL(ws.url).searchParams.get('token')
+
+    it('replaces a socket opened with a different token: the open socket\'s session is the old principal\'s', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        open()
+        await flush()
+        expect(tokenOf(socket(0))).toBe('old')
+        client.setToken('new')
+        await flush()
+        // Nothing went out on the old socket, so it is let go; the new one carries the token.
+        expect(socket(0).readyState).toBe(3)
+        expect(tokenOf(socket(1))).toBe('new')
+        expect(client.getToken()).toBe('new')
+    })
+
+    it('lets a call in flight on the replaced socket finish there, then lets it go', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const promise = call('agent.get')
+        await flush()
+        expect(socket(0).sent[0].type).toBe('agent.get')
+        client.setToken('new')
+        // The call stays in flight on the socket it went out on; the new socket still dials.
+        expect(TestSocket.instances).toHaveLength(2)
+        expect(socket(0).readyState).toBe(1)
+        socket(0).reply({ id: socket(0).sent[0].id, result: 'ok' })
+        await expect(promise).resolves.toBe('ok')
+        await flush()
+        expect(socket(0).readyState).toBe(3) // drained: let go
+    })
+
+    it('sends request.cancel on the replaced socket a call went out on when its signal fires', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const controller = new AbortController()
+        const promise = call('agent.get', {}, { signal: controller.signal })
+        await flush()
+        const req = socket(0).sent[0]
+        client.setToken('new')
+        await flush()
+        expect(socket(1).readyState).toBe(1)
+        controller.abort()
+        await expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+        // The executor knows the call only on the socket it went out on.
+        expect(socket(0).sent[1]).toMatchObject({ type: 'request.cancel', params: { targetId: req.id } })
+        expect(socket(1).sent.some(m => m.type === 'request.cancel')).toBe(false)
+        await flush()
+        expect(socket(0).readyState).toBe(3) // its last call settled: let go
+    })
+
+    it('sends request.cancel on the replaced socket a call that opens something went out on when it times out', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const promise = call('perspective.subscribe', { uuid: 'u' }, { timeoutMs: 50 })
+        await flush()
+        const req = socket(0).sent[0]
+        client.setToken('new')
+        await expect(promise).rejects.toMatchObject({ name: 'RpcError', status: 408 })
+        expect(socket(0).sent[1]).toMatchObject({ type: 'request.cancel', params: { targetId: req.id } })
+        expect(socket(1).sent.some(m => m.type === 'request.cancel')).toBe(false)
+    })
+
+    it('does not count a replaced socket\'s 1008 against the token it is now on', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const failed = jest.fn()
+        client.onAuthFailed(failed)
+        open()
+        await flush()
+        client.setToken('new')
+        // The socket dialed with the old token is refused: a verdict on 'old', not on 'new'.
+        socket(0).drop(1008, 'token expired')
+        await flush()
+        expect(failed).not.toHaveBeenCalled()
+        const promise = call('agent.status')
+        await flush()
+        socket(1).reply({ id: socket(1).sent.find(m => m.type === 'agent.status')!.id, result: 'ok' })
+        await expect(promise).resolves.toBe('ok')
+    })
+
+    it('does not count a 401 reply on the replaced socket against the new token', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const failed = jest.fn()
+        client.onAuthFailed(failed)
+        const stale = call('agent.get')
+        await flush()
+        client.setToken('new')
+        await flush()
+        // The call went out on the old token's socket: its 401 is that token's verdict.
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 401, message: 'token expired' } })
+        await expect(stale).rejects.toMatchObject({ status: 401 })
+        expect(failed).not.toHaveBeenCalled()
+        // Calls made now go out on the new token's socket.
+        const promise = call<string>('agent.status')
+        await flush()
+        expect(tokenOf(socket(1))).toBe('new')
+        socket(1).reply({ id: socket(1).sent.find(m => m.type === 'agent.status')!.id, result: 'ok' })
+        await expect(promise).resolves.toBe('ok')
+    })
+
+    it('rejects a read the replaced socket carried rather than serving it under the new token', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const read = call<string[]>('perspective.all')
+        await flush()
+        client.setToken('new')
+        await flush()
+        expect(socket(1).readyState).toBe(1)
+        // The old socket closes before answering: the read ran as the old principal, so it
+        // is not sent again under the new token — its answer would be the new principal's.
+        socket(0).drop()
+        await expect(read).rejects.toMatchObject({ name: 'RpcError', status: 503 })
+        expect(socket(1).sent.map(m => m.type)).not.toContain('perspective.all')
+    })
+
+    it('rejects a read released on a socket dropped before setToken, not sent under the new token', async () => {
+        jest.useFakeTimers()
+        try {
+            client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+            const read = call('perspective.all')
+            await jest.advanceTimersByTimeAsync(0) // socket 0 opens, the read goes out under 'old'
+            socket(0).drop() // armed for a retry under 'old'
+            client.setToken('new')
+            await jest.advanceTimersByTimeAsync(500) // the reconnect dials 'new'
+            expect(socket(1).readyState).toBe(1)
+            await expect(read).rejects.toMatchObject({ name: 'RpcError', status: 503 })
+            expect(socket(1).sent.map(m => m.type)).not.toContain('perspective.all')
+        } finally {
+            jest.useRealTimers()
+        }
+    })
+
+    it('rejects a read sent tokenless and dropped before setToken, not sent under the new token', async () => {
+        jest.useFakeTimers()
+        try {
+            const read = call('perspective.all')
+            await jest.advanceTimersByTimeAsync(0) // socket 0 opens, the read goes out tokenless
+            socket(0).drop() // armed for a retry under the anonymous principal
+            client.setToken('new')
+            await jest.advanceTimersByTimeAsync(500) // the reconnect dials 'new'
+            expect(socket(1).readyState).toBe(1)
+            // The read went out once, tokenless: answered under 'new' it would serve
+            // the new principal's data.
+            expect(socket(1).sent.map(m => m.type)).not.toContain('perspective.all')
+            await expect(read).rejects.toMatchObject({ name: 'RpcError', status: 503 })
+        } finally {
+            jest.useRealTimers()
+        }
+    })
+
+    it('still retries a tokenless read once on the next socket while no token is set', async () => {
+        jest.useFakeTimers()
+        try {
+            const read = call('perspective.all')
+            await jest.advanceTimersByTimeAsync(0)
+            socket(0).drop()
+            await jest.advanceTimersByTimeAsync(500)
+            expect(socket(1).readyState).toBe(1)
+            const resent = socket(1).sent.find(m => m.type === 'perspective.all')
+            expect(resent).toBeTruthy()
+            socket(1).reply({ id: resent!.id, result: ['p'] })
+            await expect(read).resolves.toEqual(['p'])
+        } finally {
+            jest.useRealTimers()
+        }
+    })
+
+    it('retries a read on the successor when the socket swap keeps the principal', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const read = call<string[]>('perspective.all')
+        await flush()
+        client.setToken('new')
+        await flush()
+        client.setToken('old') // socket 1 superseded too; socket 2 dials 'old' again
+        await flush()
+        expect(socket(2).readyState).toBe(1)
+        socket(0).drop()
+        expect(socket(2).sent.map(m => m.type)).toContain('perspective.all')
+        socket(2).reply({ id: socket(2).sent.find(m => m.type === 'perspective.all')!.id, result: ['p'] })
+        await expect(read).resolves.toEqual(['p'])
+    })
+
+    it('rejects a subscribe reply that lands on the replaced socket', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const sub = call('perspective.subscribe', { uuid: 'u', query: 'q' })
+        await flush()
+        client.setToken('new')
+        await flush()
+        // The subscription the reply opens lives on the socket it went out on: answering
+        // with it would hand the caller a subscription that dies when that socket does.
+        socket(0).reply({ id: socket(0).sent[0].id, result: { subscriptionId: 's1', result: [], revision: 0 } })
+        await expect(sub).rejects.toMatchObject({ name: 'RpcError', status: 503 })
+    })
+
+    it('delivers an event once when both sockets carry it after the successor\'s watch', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const seen = jest.fn()
+        client.on('agent-updated', seen)
+        await flush()
+        client.setToken('new')
+        await flush()
+        // An event emitted after the successor's watch landed reaches both sockets.
+        socket(0).reply(agentUpdated)
+        socket(1).reply(agentUpdated)
+        expect(seen).toHaveBeenCalledTimes(1)
+    })
+
+    it('connects again with a new token after the executor refused the old one', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const failed = jest.fn()
+        client.onAuthFailed(failed)
+        open()
+        await flush()
+        socket(0).drop(1008, 'token expired')
+        expect(failed).toHaveBeenCalledTimes(1)
+        await expect(call('agent.status')).rejects.toMatchObject({ status: 401 })
+        client.setToken('renewed')
+        await flush()
+        const next = socket(TestSocket.instances.length - 1)
+        expect(TestSocket.instances.length).toBeGreaterThan(1)
+        expect(tokenOf(next)).toBe('renewed')
+    })
+
+    it('reaches the transport through Ad4mClient.setToken', async () => {
+        const { Ad4mClient } = require('./Ad4mClient')
+        const facade = new Ad4mClient(url, 'old', {
+            webSocketImpl: TestSocket as unknown as new (url: string) => WebSocket,
+        })
+        try {
+            facade.setToken('new')
+            facade.on('agent-updated', () => {})
+            await flush()
+            expect(tokenOf(socket(TestSocket.instances.length - 1))).toBe('new')
+        } finally {
+            facade.close()
+        }
+    })
+
+    it('lets a call in flight on the superseded socket settle there when the new token is refused', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        const failed = jest.fn()
+        client.onAuthFailed(failed)
+        const stale = call<string>('agent.get')
+        const staleOutcome = outcomeOf(stale)
+        await flush()
+        client.setToken('new')
+        const refused = call('agent.status')
+        await flush()
+        // The new token's 401 is its own verdict: the call still in flight on the
+        // superseded socket keeps its own — it settles there, and that socket drains.
+        socket(1).reply({ id: socket(1).sent.find(m => m.type === 'agent.status')!.id, error: { code: 401, message: 'token expired' } })
+        await expect(refused).rejects.toMatchObject({ name: 'RpcError', status: 401 })
+        // The executor then closes the refused socket: that fails auth.
+        socket(1).drop(1008, 'token expired')
+        await flush()
+        expect(staleOutcome()).toBe('pending')
+        expect(socket(0).readyState).toBe(1) // still open: it drains, it is not closed
+        socket(0).reply({ id: socket(0).sent[0].id, result: 'ok' })
+        await expect(stale).resolves.toBe('ok')
+        await flush()
+        expect(socket(0).readyState).toBe(3) // drained: let go
+        expect(failed).toHaveBeenCalledTimes(1)
+    })
+
+    it('dials again for a read on a superseded socket when setToken lifts the refusal and that socket closes', async () => {
+        client = new ApiClient(url, 'old', TestSocket as unknown as new (url: string) => WebSocket)
+        client.onAuthFailed(jest.fn())
+        const read = call<string[]>('perspective.all')
+        await flush()
+        client.setToken('new')
+        await flush()
+        // The new token is refused: no event handlers, so the refusal stops every dial.
+        socket(1).drop(1008, 'token expired')
+        // The app goes back to the token the read went out on: no handler, a read pending.
+        const before = TestSocket.instances.length
+        client.setToken('old')
+        await flush()
+        expect(TestSocket.instances.length).toBeGreaterThan(before)
+        const next = socket(TestSocket.instances.length - 1)
+        socket(0).drop()
+        expect(tokenOf(next)).toBe('old')
+        const resent = next.sent.find(m => m.type === 'perspective.all')!
+        next.reply({ id: resent.id, result: ['p'] })
+        await expect(read).resolves.toEqual(['p'])
+    })
+})
+
 describe('ApiClient when the executor refuses the token', () => {
     const REASON = 'Unauthorized access: the token expired or was revoked'
     let authFailed: jest.Mock
@@ -1627,20 +2008,32 @@ describe('ApiClient when the executor refuses the token', () => {
         expect(TestSocket.instances).toHaveLength(1)
     })
 
-    it('rejects a waiting watchApplied() with 401 when the socket closes 1008 before it opens', async () => {
+    it('makes every mirror value stale: a later read fails with 401, not the stored value', async () => {
         open()
-        const applied = client.watchApplied()
+        socket(0).open()
+        const status = client.mirror.entry({ method: 'agent.status', load: () => call('agent.status') })
+        const first = status.then()
+        await Promise.resolve()
+        const req = socket(0).sent.find((m) => m.type === 'agent.status')!
+        socket(0).reply({ id: req.id, result: { isUnlocked: true } })
+        await first
+        expect(status.getSnapshot().state).toBe('fresh')
         socket(0).drop(1008, REASON)
-        await expect(applied).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
+        await expect(status).rejects.toMatchObject({ status: 401, body: REASON })
     })
 
-    it('rejects a waiting watchApplied() with the reason when the socket closes 1013 before it opens', async () => {
-        const LOCKED = 'Executor is locked: ask the operator to unlock it, then reconnect'
+    it('does not serve a warm expression after the refusal: the read fails with 401', async () => {
         open()
-        const applied = client.watchApplied()
-        socket(0).drop(1013, LOCKED)
-        await expect(applied).rejects.toMatchObject({ name: 'RpcError', status: 503, body: LOCKED })
-        expect(authFailed).not.toHaveBeenCalled()
+        socket(0).open()
+        const expressions = new ExpressionClient(url, undefined, client)
+        const first = expressions.get('lang://e1')
+        for (let i = 0; i < 10; i++) await Promise.resolve()
+        const req = socket(0).sent.find((m) => m.type === 'expression.get')!
+        socket(0).reply({ id: req.id, result: { author: 'did:test:a', timestamp: 't', data: 'x', proof: {} } })
+        await first
+        await expect(expressions.get('lang://e1')).resolves.toMatchObject({ author: 'did:test:a' })
+        socket(0).drop(1008, REASON)
+        await expect(expressions.get('lang://e1')).rejects.toMatchObject({ status: 401, body: REASON })
     })
 
     it('fails every later call with 401 without opening a socket', async () => {
@@ -1648,35 +2041,179 @@ describe('ApiClient when the executor refuses the token', () => {
         socket(0).drop(1008, REASON)
         open()
         await expect(call('agent.get')).rejects.toMatchObject({ status: 401, body: REASON })
-        await expect(client.watchApplied()).rejects.toMatchObject({ status: 401 })
         jest.advanceTimersByTime(60_000)
         expect(TestSocket.instances).toHaveLength(1)
     })
 
-    it('rejects watchApplied() with 401 when the executor refuses events.watch on an open socket', async () => {
+    it('fails auth when the executor refuses events.watch with 401', async () => {
         open()
         jest.runAllTicks() // fake timers hold the queued watch flush
         socket(0).open()
         const watch = socket(0).sent.find((m) => m.type === 'events.watch')!
-        const applied = client.watchApplied()
         socket(0).reply({ id: watch.id, error: { code: 401, message: REASON } })
-        await expect(applied).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
+        await Promise.resolve()
+        expect(authFailed).not.toHaveBeenCalled() // the refused socket closes first
+        socket(0).drop(1008, REASON)
         expect(authFailed).toHaveBeenCalledTimes(1)
     })
 
-    it('fails every pending call on a 401 reply and stops once the executor closes the socket', async () => {
+    it('sends the watch again when events.watch fails otherwise', async () => {
+        open()
+        jest.runAllTicks() // fake timers hold the queued watch flush
+        socket(0).open()
+        const watches = () => socket(0).sent.filter((m) => m.type === 'events.watch')
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => {})
+        socket(0).reply({ id: watches()[0].id, error: { code: 500, message: 'store busy' } })
+        await Promise.resolve()
+        jest.advanceTimersByTime(60_000)
+        jest.runAllTicks()
+        expect(watches()).toHaveLength(2)
+        expect(authFailed).not.toHaveBeenCalled()
+        errors.mockRestore()
+    })
+
+    it('rejects only the call a 401 reply answers, and fails the rest when the executor closes the socket', async () => {
         open()
         socket(0).open()
         const first = call('agent.get')
         const second = call('perspective.addLink', { uuid: 'u' })
         socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
         await expect(first).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
-        await expect(second).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
-        expect(socket(0).readyState).toBe(3)
+        const secondOutcome = outcomeOf(second)
+        await Promise.resolve()
+        expect(secondOutcome()).toBe('pending')
+        expect(socket(0).readyState).toBe(1)
+        expect(authFailed).not.toHaveBeenCalled()
         socket(0).drop(1008, REASON)
+        await expect(second).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
         jest.advanceTimersByTime(60_000)
         expect(TestSocket.instances).toHaveLength(1)
         expect(authFailed).toHaveBeenCalledTimes(1)
+    })
+
+    it('a call made by a subscriber told of the refusal fails with 401 at once and writes no frame', async () => {
+        open()
+        socket(0).open()
+        const status = client.mirror.entry({ method: 'agent.status', load: () => call('agent.status') })
+        const first = status.then()
+        await Promise.resolve()
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.status')!.id, result: { isUnlocked: true } })
+        await first
+        const pending = call('agent.get')
+        pending.catch(() => {})
+        const reads: Promise<unknown>[] = []
+        status.subscribe((s) => { if (s.state === 'stale') reads.push(call('agent.me')) })
+        const written = () => socket(0).sent.length
+        const before = written()
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        socket(0).drop(1008, REASON)
+        expect(reads).toHaveLength(1)
+        let outcome: unknown = 'pending'
+        reads[0].then(() => { outcome = 'resolved' }, (e) => { outcome = e })
+        for (let i = 0; i < 5; i++) await Promise.resolve()
+        expect(outcome).toMatchObject({ name: 'RpcError', status: 401, body: REASON })
+        expect(written()).toBe(before)
+    })
+
+    it('lets a call that ends its own session resolve when another call got the 401 first', async () => {
+        open()
+        socket(0).open()
+        const info = call('agent.get')
+        const leave = call('host.leave')
+        const leaveOutcome = outcomeOf(leave)
+        const sentId = (type: string) => socket(0).sent.find((m) => m.type === type)!.id
+        socket(0).reply({ id: sentId('agent.get'), error: { code: 401, message: REASON } })
+        socket(0).reply({ id: sentId('host.leave'), result: 'left' })
+        socket(0).drop(1008, REASON)
+        await expect(info).rejects.toMatchObject({ status: 401, body: REASON })
+        await expect(leave).resolves.toBe('left')
+        expect(leaveOutcome()).toBe('resolved')
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        await expect(call('agent.get')).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('fails auth when the refused socket stays open past the safety timer, and rejects the calls still in flight', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        const second = call('agent.me')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        jest.advanceTimersByTime(1900)
+        expect(authFailed).not.toHaveBeenCalled()
+        jest.advanceTimersByTime(200)
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(authFailed).toHaveBeenCalledWith(REASON)
+        await expect(second).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('fails auth with the reason of the 401 reply when the refused socket closes with another code', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        const second = call('agent.me')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        socket(0).drop(1006)
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(authFailed).toHaveBeenCalledWith(REASON)
+        await expect(second).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('lets a subscriber register while the refused socket drains: on() returns its remover and throws nothing', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        let remove: (() => void) | undefined
+        expect(() => { remove = client.on('agent-updated', () => {}) }).not.toThrow()
+        expect(typeof remove).toBe('function')
+        expect(TestSocket.instances).toHaveLength(1)
+        socket(0).drop(1008, REASON)
+        expect(authFailed).toHaveBeenCalledTimes(1)
+    })
+
+    it('fails auth when the last subscriber leaves while the refused socket drains', async () => {
+        const remove = client.on('agent-updated', () => {})
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        remove()
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(authFailed).toHaveBeenCalledWith(REASON)
+        await expect(call('agent.me')).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('keeps the refusal through closeAll() during a drain: a later call fails with 401 and dials nothing', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        client.closeAll()
+        await expect(call('agent.me')).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('fails a call made while the refused socket drains with 401 and dials no socket', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        await expect(call('agent.me')).rejects.toMatchObject({ status: 401, body: REASON })
+        expect(TestSocket.instances).toHaveLength(1)
     })
 
     it('still reconnects after an ordinary close, with 503 for an unsent write', async () => {
@@ -1714,6 +2251,63 @@ describe('ApiClient when the executor refuses the token', () => {
         socket(1).reply({ id: socket(1).sent.find((m) => m.type === 'agent.get')!.id, result: { did: 'd' } })
         await expect(reply).resolves.toEqual({ did: 'd' })
         fresh.closeAll()
+    })
+})
+
+describe('ApiClient onInsufficientCredits', () => {
+    const BODY = 'Insufficient compute credits'
+    let insufficient: jest.Mock
+    beforeEach(() => {
+        insufficient = jest.fn()
+        client.onInsufficientCredits(insufficient)
+    })
+
+    it.each([400, 403])('fires with the RpcError on a %i reply carrying the text, and the call still rejects', async (status) => {
+        const promise = call('perspective.addLink', { uuid: 'u' })
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: status, message: BODY } })
+        const error = await promise.catch((e) => e)
+        expect(error).toBeInstanceOf(RpcError)
+        expect(error).toMatchObject({ status, body: BODY })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+        expect(insufficient).toHaveBeenCalledWith(error)
+    })
+
+    it('fires at any status, including a message that wraps the text', async () => {
+        const promise = call('ai.prompt', { model: 'm' })
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 500, message: `billing failed: ${BODY}` } })
+        await expect(promise).rejects.toMatchObject({ status: 500 })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not fire for other errors', async () => {
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 500, message: 'boom' } })
+        await expect(promise).rejects.toMatchObject({ status: 500, body: 'boom' })
+        expect(insufficient).not.toHaveBeenCalled()
+    })
+
+    it('stops firing once unsubscribed', async () => {
+        const off = client.onInsufficientCredits(insufficient)
+        off()
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 403, message: BODY } })
+        await expect(promise).rejects.toMatchObject({ status: 403 })
+        expect(insufficient).not.toHaveBeenCalled()
+    })
+
+    it('a throwing callback does not break the reject', async () => {
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => {})
+        client.onInsufficientCredits(() => { throw new Error('callback boom') })
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 403, message: BODY } })
+        await expect(promise).rejects.toMatchObject({ name: 'RpcError', status: 403, body: BODY })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+        errors.mockRestore()
     })
 })
 

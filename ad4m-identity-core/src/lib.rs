@@ -7,23 +7,43 @@
 //! whose `state()` is the [`KeyState`]. The core does no I/O and reads no clock (callers pass
 //! `now`); it draws randomness only in `words::generate`. Features: `build` (event builders),
 //! `words` (the 12 words and master-key derivation), `wasm` (wasm-bindgen exports). [`link`]
-//! holds offers, claims and the match code of device linking. [`did_document`] derives the
-//! DID Core document of a log at a seq.
+//! holds offers, claims and the match code of device linking; [`inbox`] the device inbox (HPKE
+//! seals, payloads and their checks), [`record`] the private details record and [`requests`]
+//! the request box. [`did_document`] derives the DID Core document of a log at a seq.
 
 use serde_json::{json, Value};
 
 mod event;
 mod keys;
 mod policy;
+mod seal;
 mod state;
 
+pub mod device;
 pub mod document;
 pub mod domain;
+pub mod inbox;
+pub mod key_log_file;
 pub mod link;
 pub mod pow;
+pub mod record;
+pub mod requests;
+pub mod vouch;
 
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod browser_link;
 #[cfg(feature = "build")]
 pub mod build;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod holder;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod rotate_past;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_key;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_record;
+#[cfg(all(feature = "build", feature = "words"))]
+pub mod site_rotation;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 #[cfg(feature = "words")]
@@ -37,14 +57,18 @@ pub use document::{
 };
 pub use domain::{
     signing_bytes, verify_signed, DomainError, HeadStatement, AGENT_RECORD_DOMAIN, HEAD_DOMAIN,
-    LINK_DOMAIN, REQUEST_DOMAIN,
+    LINK_DOMAIN, REQUEST_DOMAIN, SESSION_DOMAIN,
 };
-pub use event::{BotScope, DeviceKey, Event, KeyLife, Kind, Op, BOT_ACTIONS};
+pub use event::{DeviceKey, Event, KeyLife, Kind, Op};
 pub use keys::{
-    decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_x25519_multikey,
+    decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_usable_x25519_multikey,
+    is_x25519_multikey, x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
 };
-pub use policy::{FoldError, FormatError, KelPolicy};
+pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use state::{KeyRecord, KeyState};
+#[cfg(feature = "build")]
+pub use vouch::sign_note;
+pub use vouch::{verify_note, VouchNote, METHOD_EMAIL, VOUCH_DOMAIN};
 
 /// The format identifier every event carries.
 pub const FORMAT: &str = "coasys/1";
@@ -57,7 +81,7 @@ pub const KEL_DOMAIN: &str = "coasys:kel";
 /// The `proofPurpose` of every log proof.
 pub const PROOF_PURPOSE: &str = "assertionMethod";
 /// The largest event, in bytes of its canonical JSON text with its proofs (spec rule P7).
-/// `offer`, `coSig` and a bot scope's `can` have no length of their own (a `rotate`'s `salt` is
+/// `offer` and `coSig` have no length of their own (a `rotate`'s `salt` is
 /// exactly 16 bytes of base58btc, rule K13), so this bounds what one signed event can make every
 /// verifier and host parse and store.
 pub const EVENT_MAX_BYTES: usize = 64 * 1024;
@@ -77,12 +101,18 @@ pub fn fold(events: &[Event]) -> Result<KelChain, ChainError<FoldError>> {
 
 /// [`fold`] for a host's own stored, already-verified log only: events a host reads back from its
 /// own storage, each of which passed [`fold`], `KelChain::append` or [`import`] before it stored
-/// it (`ad4m_hash_chain::fold_stored`). It leaves out the two checks that only refuse and cost
-/// the most, both of which every stored event passed: the proofs' signatures (which proofs an
-/// event carries is still checked) and the scan for a duplicate signing key (rule K8, quadratic
-/// over a long log). Every other rule runs and the state changes the same, so it gives the same
-/// chain as [`fold`] for every log `fold` accepts. Never call it on events from outside, a peer
-/// or a client: a forged proof or a reused key would pass.
+/// it (`ad4m_hash_chain::fold_stored`). It leaves out checks that only refuse:
+///
+/// - the proofs' signatures (which proofs an event carries is still checked);
+/// - a signing key the log already holds, a master on `rotate` included (rule K8);
+/// - an `enc` key the log already holds, and a small-order `enc` (rule K9).
+///
+/// The first two cost the most (a signature per proof; a scan of every key per new signing key,
+/// quadratic over a long log). The `enc` checks judge only what a new key may be: a log stored
+/// before they applied must stay readable to its host. Every other rule runs, the canonical
+/// X25519 encoding included, and the state changes the same, so it gives the same chain as
+/// [`fold`] for every log `fold` accepts. Never call it on events from outside, a peer or a
+/// client: a forged proof or a reused key would pass.
 ///
 /// Behind the `stored-fold` feature, which only the identity store enables, so no executor,
 /// wallet or wasm build can reach it by accident.

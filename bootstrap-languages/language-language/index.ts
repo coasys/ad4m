@@ -13,7 +13,8 @@ import axiod from "https://deno.land/x/axiod/mod.ts";
 // Constants
 // =============================================================================
 
-const PROXY_URL = "https://bootstrap-store-gateway.perspect3vism.workers.dev";
+// The universe's bootstrap store gateway: replaced when the bundle is built (universe-build.ts).
+const PROXY_URL = "@ad4m-universe:bootstrapStoreGateway@";
 
 // A language's address is the hash of its bundle and its meta is published once,
 // so the meta under an address never changes: each is fetched at most once.
@@ -70,7 +71,8 @@ const lang = defineLanguage({
         },
 
         async get(address: string): Promise<any> {
-            if (address.substring(0, 2) != "Qm") {
+            // Content addresses: legacy `Qm...` or CIDv1 `bafk...`
+            if (address.substring(0, 2) != "Qm" && address.substring(0, 4) != "bafk") {
                 console.error("LanguageLanguage.get(): The address is not a valid hash");
                 return null;
             }
@@ -103,7 +105,8 @@ const lang = defineLanguage({
 
     languageSource: {
         async getSource(address: string): Promise<string> {
-            if (address.substring(0, 2) != "Qm") {
+            // Content addresses: legacy `Qm...` or CIDv1 `bafk...`
+            if (address.substring(0, 2) != "Qm" && address.substring(0, 4) != "bafk") {
                 console.error("LanguageLanguage.getLanguageSource(): The address is not a valid hash");
                 return "";
             }

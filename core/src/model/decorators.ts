@@ -1,6 +1,5 @@
 import { capitalize } from "./util";
 import type { Where } from "./types";
-import { buildSDNA } from "./sdna";
 import { buildSHACL } from "./shacl-gen";
 import { escapeQueryString } from "../utils";
 import type { ConformanceCondition } from "../shacl/SHACLShape";
@@ -17,6 +16,38 @@ export interface PropertyMetadataEntry extends PropertyOptions {
     /** Internal computed writable flag (inverse of readOnly) for SDNA/SHACL compatibility */
     writable?: boolean;
     flag?: boolean;
+}
+
+/**
+ * A write action that interacts with a language instead of writing links —
+ * the form mount-capable classes use (`mount.classes` in `defineLanguage`)
+ * for a setter, an adder/remover, a constructor or a destructor.
+ *
+ * Emitted into SHACL as the action object the executor's interaction-command
+ * engine reads:
+ * `{ action: "interact", source, predicate: interaction, target }` — `target`
+ * is `params` JSON-stringified, and the executor merges the caller's
+ * values over these defaults.
+ */
+export interface InteractionCommandOptions {
+    /** The language interaction to invoke (the action's `predicate`). */
+    interaction: string;
+    /**
+     * Expression URL to invoke, or `"this"` for the instance itself —
+     * the default everywhere but a constructor interaction (there is no
+     * instance yet, so a constructor interaction must name its `source`).
+     *
+     * The literal text `{language}` anywhere in the URL is a placeholder
+     * resolved to the mounting language's own address when the shape is
+     * built for `mount.classes` — e.g. `"{language}://class/MountThing"`.
+     * Outside a mount it stays literal.
+     */
+    source?: string;
+    /**
+     * Default interaction parameters — a JSON object the executor merges under
+     * the caller's values. Defaults to `{}` (emitted as `"{}"`).
+     */
+    params?: Record<string, unknown>;
 }
 
 /** Metadata stored for each relation via @HasMany / @HasOne / @BelongsToOne / @BelongsToMany */
@@ -38,6 +69,10 @@ export interface RelationMetadataEntry {
     getter?: string;
     /** No writer for this relation; see `RelationOptions.readOnly`. */
     readOnly?: boolean;
+    /** Language-interaction adder — see `RelationOptions.adder`. */
+    adder?: InteractionCommandOptions | InteractionCommandOptions[];
+    /** Language-interaction remover — see `RelationOptions.remover`. */
+    remover?: InteractionCommandOptions | InteractionCommandOptions[];
     /**
      * Whether to auto-generate a conformance filter when `target` is set.
      * Defaults to `true` — set to `false` to opt out of DB-level type filtering
@@ -220,7 +255,6 @@ export interface Ad4mModelLike {
     className?: string;
     /** Set by `@Model({ abstract: true })`. */
     isAbstract?: boolean;
-    generateSDNA?: () => any;
     generateSHACL?: () => any;
 }
 
@@ -324,14 +358,29 @@ export interface PropertyOptions {
     resolveLanguage?: string;
 
     /**
-     * Custom Prolog getter to get the value of the property. If not provided, the default getter will be used.
+     * Language-interaction setter: writes to this property invoke the given
+     * language interaction(s) instead of writing a link. Emitted as the
+     * property's `ad4m://setter` action list in place of the generated
+     * `setSingleTarget` link write. `source` defaults to `"this"`.
+     *
+     * This is the form mounted classes use (a language owns the record,
+     * so a write must reach the language, not the link graph). Example:
+     * `@Property({ through: "mounttest://title", setter: { interaction: "update" } })`.
+     *
+     * `save()` sends the value through `perspective.mutate`, which runs the
+     * stored interaction command as the writer. It requires `expression:update` and
+     * refuses caller-owned batches.
      */
-    prologGetter?: string;
+    setter?: InteractionCommandOptions | InteractionCommandOptions[];
 
     /**
-     * Custom Prolog setter to set the value of the property. Only available if the property is writable.
+     * Multi-valued property: the property shape is emitted as an
+     * `ad4m://CollectionShape` with no `sh:maxCount`, and hydration
+     * collects every linked value. Combine with `setter` for a single
+     * write action covering the whole collection (the mount form for
+     * lists, e.g. `mounttest://tag` with `collection: true`).
      */
-    prologSetter?: string;
+    collection?: boolean;
 
     /**
      * Custom getter to resolve the property value. Use this for custom graph traversals.
@@ -402,7 +451,7 @@ export interface PropertyOptions {
      * for properties with a `getter` (see `shacl-gen.ts`) because such
      * getters typically return URIs; setting `datatype` explicitly declares
      * that this getter returns literal values of the given XSD type
-     * (e.g. `"xsd://string"`) and enables the hydration decode gate.
+     * (e.g. `"http://www.w3.org/2001/XMLSchema#string"`) and enables the hydration decode gate.
      */
     datatype?: string;
 
@@ -431,8 +480,12 @@ function applyPropertyMetadata(opts: PropertyOptions) {
             throw new Error("SubjectProperty requires an 'initial' option if 'required' is true");
         }
 
-        if (!opts.through && !opts.prologGetter && !opts.getter) {
-            throw new Error("SubjectProperty requires either 'through' or 'prologGetter' or 'getter' option")
+        if (!opts.through && !opts.getter) {
+            throw new Error("SubjectProperty requires either 'through' or 'getter' option")
+        }
+
+        if (opts.setter && opts.readOnly) {
+            throw new Error("SubjectProperty: `setter` interaction commands need a writable property — they cannot combine with `readOnly`")
         }
 
         // Write to WeakMap registry (keyed by constructor)
@@ -533,9 +586,9 @@ export interface FlagOptions {
  * }
  * 
  * // Later you can query for specific types:
- * const messages = await Message.query(perspective)
- *   .where({ type: "ad4m://message" })
- *   .run();
+ * const messages = await Message.findAll(perspective, {
+ *   where: { type: "ad4m://message" }
+ * });
  * ```
  * 
  * @param {FlagOptions} opts - Flag configuration
@@ -618,6 +671,48 @@ export interface ModelConfig {
      * on `ModelShape.interpretation_hint` by the Rust model query.
      */
     interpretationHint?: string;
+
+    /**
+     * A mounted class: its shape describes the records a language projects
+     * into a perspective (`mount.classes` in `defineLanguage`), not
+     * link-backed model storage. Mount mode emits only what the mount
+     * contract reads:
+     *  - no `sh:datatype` inference (an explicit `datatype` still emits),
+     *  - `ad4m://writable` only when the property is actually writable,
+     *  - no link actions anywhere — constructor/destructor/setter/adder/
+     *    remover emit only their declared `interact` commands.
+     */
+    mount?: boolean;
+
+    /**
+     * The `sh:targetClass` IRI of the shape — the type the records carry.
+     * Defaults to `{namespace}{name}`. A mounted class whose record type
+     * differs from the name the mount exports it under sets it here (a
+     * `MountThing` mount of `mounttest://Thing` records).
+     */
+    targetClass?: string;
+
+    /**
+     * Language-interaction constructor actions: a create (`perspective.mutate`, `instance_create`)
+     * on this class invokes the interaction(s) instead of writing links —
+     * the mount form of construction (`{ action: "interact", source,
+     * predicate: interaction, target }`). A constructor has no instance
+     * for `"this"`, so each entry needs a `source` — the language's class
+     * URL, e.g. `"{language}://class/MountThing"` (the `{language}`
+     * placeholder resolves at `mountShapes()` time).
+     *
+     * Declaring an interaction constructor replaces the per-property `addLink`
+     * actions `initial` values would otherwise emit: the executor refuses
+     * action lists that mix `interact` and link writes.
+     */
+    constructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
+
+    /**
+     * Language-interaction destructor actions (`source` defaults to `"this"`).
+     * Same replacement rule as `constructorActions` for the auto
+     * `removeLink` actions.
+     */
+    destructorActions?: InteractionCommandOptions | InteractionCommandOptions[];
 }
 
 /**
@@ -689,9 +784,7 @@ function checkImplements(name: string, target: any, abstractClass: any) {
  * 
  *   // Static query methods from Ad4mModel:
  *   static async findByName(perspective: PerspectiveProxy, name: string) {
- *     return Recipe.query(perspective)
- *       .where({ name })
- *       .run();
+ *     return Recipe.findAll(perspective, { where: { name } });
  *   }
  * }
  * 
@@ -701,9 +794,9 @@ function checkImplements(name: string, target: any, abstractClass: any) {
  * await recipe.save();
  * 
  * // Querying instances:
- * const recipes = await Recipe.query(perspective)
- *   .where({ name: "Chocolate Cake" })
- *   .run();
+ * const recipes = await Recipe.findAll(perspective, {
+ *   where: { name: "Chocolate Cake" }
+ * });
  * 
  * // Registering the class in a perspective:
  * await Recipe.register(perspective);
@@ -721,15 +814,6 @@ export function Model(opts: ModelConfig) {
             checkImplements(opts.name, target, abstractClass);
         }
 
-        target.generateSDNA = function() {
-            return buildSDNA(
-                opts.name,
-                target.prototype,
-                getPropertiesMetadata(target),
-                getRelationsMetadata(target),
-            );
-        }
-
         target.generateSHACL = function() {
             return getMemoizedSHACL(target, (seed) => buildSHACL(
                 opts.name,
@@ -741,6 +825,12 @@ export function Model(opts: ModelConfig) {
                 opts.interpretationHint,
                 !!opts.abstract,
                 opts.namespace,
+                {
+                    mount: !!opts.mount,
+                    targetClass: opts.targetClass,
+                    constructorActions: opts.constructorActions,
+                    destructorActions: opts.destructorActions,
+                },
             ));
         }
 
@@ -810,8 +900,6 @@ export function Model(opts: ModelConfig) {
  * @param {boolean} [opts.required=false] - Whether the property is required (adds query filters and sentinel initial value)
  * @param {string} [opts.initial] - Initial value (defaults to "literal:string:uninitialized" when required)
  * @param {string} [opts.resolveLanguage] - Value-resolution language: unset (deterministic typed literal, the perf default), "literal" (signed envelope), or a custom language address
- * @param {string} [opts.prologGetter] - Custom Prolog code for getting the property value
- * @param {string} [opts.prologSetter] - Custom Prolog code for setting the property value
  * @param {boolean} [opts.local] - Whether the property should only be stored locally
  */
 export function Property(opts: PropertyOptions) {
@@ -881,7 +969,6 @@ export function Property(opts: PropertyOptions) {
  * @param {string} opts.through - The predicate URI for the property
  * @param {string} [opts.initial] - Initial value (if property should have one)
  * @param {string} [opts.resolveLanguage] - Value-resolution language: unset (deterministic typed literal, the perf default), "literal" (signed envelope), or a custom language address
- * @param {string} [opts.prologGetter] - Custom Prolog code for getting the property value
  * @param {boolean} [opts.local] - Whether the property should only be stored locally
  */
 export function ReadOnly(opts: PropertyOptions) {
@@ -946,6 +1033,28 @@ export interface RelationOptions {
      * still be the shape's path, so a subscription re-runs when one lands.
      */
     readOnly?: boolean;
+    /**
+     * Language-interaction adder: adding a member invokes the given language
+     * interaction(s) instead of writing a link — emitted as the relation's
+     * `ad4m://adder` action list in place of the generated `addLink`.
+     * `source` defaults to `"this"`; the executor hands the interaction
+     * `{ <relation>: [members] }` merged over `params`.
+     * Mutually exclusive with `readOnly` and with `getter`.
+     *
+     * Declaring either an interaction `adder` or an interaction `remover` drops BOTH
+     * generated link lists — the relation has no link-write path at all,
+     * not just the side that was declared. The SDK sends writes through
+     * `perspective.mutate`; the executor runs the declared interaction command.
+     * A whole-list set needs a setter; an interaction adder does not imply one.
+     */
+    adder?: InteractionCommandOptions | InteractionCommandOptions[];
+    /**
+     * Language-interaction remover: removing a member invokes the given language
+     * interaction(s) — emitted as `ad4m://remover` in place of `removeLink`.
+     * Mutually exclusive with `readOnly` and with `getter`. See
+     * `RelationOptions.adder`: declaring either drops both link lists.
+     */
+    remover?: InteractionCommandOptions | InteractionCommandOptions[];
     /** Whether the link is stored locally (not shared on the network) */
     local?: boolean;
     /**
@@ -957,7 +1066,7 @@ export interface RelationOptions {
     filter?: boolean;
     /**
      * Filter constraints on the linked target nodes, using the same query DSL
-     * as `Model.query().where(...)`. Property names reference the **target**
+     * as the `where` of `Model.findAll`. Property names reference the **target**
      * model's properties (resolved via target metadata).
      *
      * When `target` is set and `where` is omitted, conformance conditions are
@@ -1147,6 +1256,16 @@ function resolveRelationArgs(
         );
     }
 
+    // Interact adders/removers write through a language interaction; they need
+    // the predicate the interaction is keyed on and a writable relation. A getter
+    // relation is read-only, and `readOnly` already means "no write".
+    if ((opts.adder || opts.remover) && (opts.getter || opts.readOnly)) {
+        throw new Error(
+            'Relation decorator: `adder`/`remover` interaction commands need a writable ' +
+            'link predicate — they cannot combine with `getter` or `readOnly`.'
+        );
+    }
+
     // `datatype` makes the relation's values encoded literals; `target` makes
     // them model instances. `buildSHACL` would emit `sh:nodeKind sh:Literal`
     // and `sh:class` on the same property shape, so the executor would decode
@@ -1266,6 +1385,8 @@ export function HasMany(
             kind: 'hasMany',
             local: opts.local,
             ...(opts.getter && { getter: opts.getter }),
+            ...(opts.adder && { adder: opts.adder }),
+            ...(opts.remover && { remover: opts.remover }),
             ...(opts.filter !== undefined && { filter: opts.filter }),
             ...(opts.where && { where: opts.where }),
             ...(opts.datatype && { datatype: opts.datatype }),
@@ -1345,6 +1466,8 @@ export function HasOne(
             kind: 'hasOne',
             maxCount: 1,
             local: opts.local,
+            ...(opts.adder && { adder: opts.adder }),
+            ...(opts.remover && { remover: opts.remover }),
             ...(opts.filter !== undefined && { filter: opts.filter }),
             ...(opts.where && { where: opts.where }),
             ...(opts.datatype && { datatype: opts.datatype }),
@@ -1436,6 +1559,8 @@ export function BelongsToOne(
             kind: 'belongsToOne',
             maxCount: 1,
             local: opts.local,
+            ...(opts.adder && { adder: opts.adder }),
+            ...(opts.remover && { remover: opts.remover }),
             ...(opts.filter !== undefined && { filter: opts.filter }),
             ...(opts.where && { where: opts.where }),
             ...(opts.datatype && { datatype: opts.datatype }),
@@ -1500,6 +1625,8 @@ export function BelongsToMany(
             kind: 'belongsToMany',
             local: opts.local,
             ...(opts.getter && { getter: opts.getter }),
+            ...(opts.adder && { adder: opts.adder }),
+            ...(opts.remover && { remover: opts.remover }),
             ...(opts.filter !== undefined && { filter: opts.filter }),
             ...(opts.where && { where: opts.where }),
             ...(opts.datatype && { datatype: opts.datatype }),

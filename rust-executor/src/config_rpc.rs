@@ -69,8 +69,10 @@ pub struct ConfigKeyInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RuntimeConfig {
-    /// The file's keys and values: what the next start reads. The file holds no secret (a
-    /// secret is named by a `*_file` path), and a secret pasted into it is left out.
+    /// The file's keys and values: what the next start reads. The file holds no secret of the
+    /// executor's own (each is named by a `*_file` path), and one pasted into it is left out.
+    /// A TURN `credential` or shared `secret` in `sfu_ice_servers` is included: only the operator
+    /// reads this, and writing `sfu_ice_servers` back needs them.
     #[ts(type = "Record<string, unknown>")]
     pub values: Map<String, Value>,
     /// Every key `runtime.setConfig` knows, with its class.
@@ -156,8 +158,9 @@ pub const VALIDATOR_LIMIT: Duration = Duration::from_secs(10);
 
 /// The keys of the config file and their classes. Machine: paths, listening addresses and
 /// ports, the multi-user and TLS settings, the identity store's address and keys, the local AI
-/// store and device, and the AI endpoints (an endpoint names an environment variable whose
-/// value is sent to its URL).
+/// store and device, the AI endpoints (an endpoint names an environment variable whose
+/// value is sent to its URL), and the ICE servers (they say which relay callers' media goes
+/// through).
 const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("ai_defaults", KeyClass::Restart),
     ("ai_models", KeyClass::Restart),
@@ -170,6 +173,7 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("app_data_path", KeyClass::Machine),
     ("hc_admin_port", KeyClass::Machine),
     ("hc_app_port", KeyClass::Machine),
+    ("host", KeyClass::Machine),
     ("identity", KeyClass::Machine),
     ("local_ai_device", KeyClass::Machine),
     ("local_ai_dir", KeyClass::Machine),
@@ -177,8 +181,10 @@ const BUILT_IN_KEYS: &[(&str, KeyClass)] = &[
     ("log_dir", KeyClass::Machine),
     ("multi_user_config", KeyClass::Machine),
     ("port", KeyClass::Machine),
+    ("public_origins", KeyClass::Machine),
     ("run_dapp_server", KeyClass::Machine),
     ("sfu_bind_addr", KeyClass::Machine),
+    ("sfu_ice_servers", KeyClass::Machine),
     ("sfu_public_addr", KeyClass::Machine),
     ("sfu_stun_server", KeyClass::Machine),
     ("sfu_udp_port", KeyClass::Machine),
@@ -330,8 +336,8 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
     merged.extend(start.config_overrides.clone());
     let file: ExecutorConfigFile =
         serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
-    let secrets = ExecutorSecrets::from_env(|name| std::env::var(name).ok(), &file)
-        .map_err(|e| e.to_string())?;
+    let secrets =
+        ExecutorSecrets::from_env(crate::config_file::process_env).map_err(|e| e.to_string())?;
     let mut next = file.to_ad4m_config(&secrets).map_err(|e| e.to_string())?;
     // `run` stops on SFU addresses it cannot use.
     crate::sfu::server::sfu_media_addrs(
@@ -339,14 +345,22 @@ fn next_start_accepts(values: &Map<String, Value>, start: &Ad4mConfig) -> Result
         next.sfu_udp_port,
         next.sfu_public_addr.as_deref(),
     )?;
-    crate::config::refuse_custody_channel_with_multi_user(
+    // `run` stops on a public origin that is not an origin.
+    crate::identity::key_login::Audiences::new(
+        next.public_origins.as_deref().unwrap_or_default(),
+        next.port,
+        next.listens_on_network(),
+    )?;
+    crate::config::refuse_custody_channel_without_loopback_listener(
         start.custody_channel == Some(true),
-        next.enable_multi_user == Some(true),
+        next.localhost,
+        &next.tls,
     )?;
     // The credential and the flag that allows none are not in the file: this start's.
     next.admin_credential.clone_from(&start.admin_credential);
     next.insecure_no_admin_credential = start.insecure_no_admin_credential;
-    next.check_admin_credential()
+    next.check_admin_credential()?;
+    next.check_public_service_urls()
 }
 
 /// Writes `values` to `file`: a temporary file in the same folder, mode 0600, `fsync`, then a
@@ -547,9 +561,11 @@ mod tests {
             "localhost",
             "log_dir",
             "multi_user_config",
+            "public_origins",
             "ai_endpoints",
             "local_ai_dir",
             "local_ai_device",
+            "sfu_ice_servers",
         ] {
             assert_eq!(class(key), Some(KeyClass::Machine), "{key}");
         }
@@ -572,8 +588,11 @@ mod tests {
             sfu_udp_port: Some(1),
             sfu_public_addr: Some("a".into()),
             sfu_stun_server: Some("a".into()),
+            sfu_ice_servers: Some(Vec::new()),
             identity: Some(Default::default()),
             log_dir: Some("a".into()),
+            public_origins: Some(vec!["https://a.example".into()]),
+            host: Some(Default::default()),
             ai_endpoints: Some(Vec::new()),
             ai_models: Some(Vec::new()),
             ai_defaults: Some(Default::default()),
@@ -745,6 +764,43 @@ mod tests {
         assert_eq!(read_values(&path).unwrap().get("port"), Some(&json!(12100)));
     }
 
+    /// A public origin that is not an origin (a path) is refused; a list of origins is written.
+    #[tokio::test]
+    async fn a_public_origin_the_next_start_stops_on_is_invalid() {
+        let (_dir, path) = config_file(r#"{"port": 12000}"#);
+        let result = set_config(
+            &started(Some(&path), &[]),
+            true,
+            set(json!({ "public_origins": ["https://a.example/api"] })),
+            VALIDATOR_LIMIT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reasons(&result),
+            vec![("public_origins".to_string(), RefusalReason::Invalid)]
+        );
+        assert!(result.refused[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("public_origins")));
+        assert!(!read_values(&path).unwrap().contains_key("public_origins"));
+
+        let result = set_config(
+            &started(Some(&path), &[]),
+            true,
+            set(json!({ "public_origins": ["https://a.example", "http://127.0.0.1:12000"] })),
+            VALIDATOR_LIMIT,
+        )
+        .await
+        .unwrap();
+        assert!(result.refused.is_empty(), "{result:?}");
+        assert_eq!(
+            read_values(&path).unwrap().get("public_origins"),
+            Some(&json!(["https://a.example", "http://127.0.0.1:12000"]))
+        );
+    }
+
     /// An SFU bind address that `run` would stop on is refused: with a fixed UDP port it must
     /// be an IP of this machine.
     #[tokio::test]
@@ -770,15 +826,15 @@ mod tests {
     fn runtime_config_leaves_out_a_secret_pasted_into_the_file() {
         let (_dir, path) = config_file(
             r#"{"port": 12000, "admin_credential": "pasted",
-                "multi_user_config": {"smtp_config": {"password": "pasted", "port": 465}}}"#,
+                "custody_credential": "pasted", "multi_user_config": {"enabled": true}}"#,
         );
         let config = runtime_config(Some(&path), &[]).unwrap();
         let text = serde_json::to_string(&config.values).unwrap();
         assert!(!text.contains("pasted"), "{text}");
         assert_eq!(config.values.get("port"), Some(&json!(12000)));
         assert_eq!(
-            Value::Object(config.values).pointer("/multi_user_config/smtp_config/port"),
-            Some(&json!(465))
+            Value::Object(config.values).pointer("/multi_user_config/enabled"),
+            Some(&json!(true))
         );
     }
 
@@ -809,7 +865,7 @@ mod tests {
     #[tokio::test]
     async fn the_next_start_is_checked_with_the_flags_of_this_start() {
         let (_dir, path) = config_file("{}");
-        let tls = json!({ "multi_user_config": { "enabled": false, "smtp_config": null,
+        let tls = json!({ "multi_user_config": { "enabled": false,
             "tls_config": { "enabled": true, "cert_file_path": "/tls/cert.pem",
             "key_file_path": "/tls/key.pem" } } });
         let mut start = started(Some(&path), &["port"]);
@@ -831,14 +887,12 @@ mod tests {
     }
 
     /// The checks the CLI applies before `run`, with this start's flags: multi-user mode needs
-    /// an admin credential, and never runs with the custody channel.
+    /// an admin credential; the custody channel (owner's main agent only) does not stop it.
     #[tokio::test]
     async fn multi_user_mode_is_invalid_where_the_next_start_refuses_it() {
         let (_dir, path) = config_file("{}");
-        let multi_user = set(
-            json!({ "multi_user_config": { "enabled": true, "smtp_config": null,
-                "tls_config": null } }),
-        );
+        let multi_user = set(json!({ "multi_user_config": { "enabled": true,
+                "tls_config": null } }));
         let without_credential = started(Some(&path), &[]);
         let mut custody = started(Some(&path), &[]);
         custody.admin_credential = Some("operator".to_string().into());
@@ -846,16 +900,10 @@ mod tests {
         let mut with_credential = custody.clone();
         with_credential.custody_channel = None;
 
-        for (start, why) in [
-            (
-                &without_credential,
-                crate::config::MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR,
-            ),
-            (
-                &custody,
-                crate::config::CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR,
-            ),
-        ] {
+        for (start, why) in [(
+            &without_credential,
+            crate::config::MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR,
+        )] {
             let result = set_config(start, true, multi_user.clone(), VALIDATOR_LIMIT)
                 .await
                 .unwrap();
@@ -866,7 +914,42 @@ mod tests {
             assert_eq!(result.refused[0].detail.as_deref(), Some(why));
             assert!(read_values(&path).unwrap().is_empty());
         }
-        let written = set_config(&with_credential, true, multi_user, VALIDATOR_LIMIT)
+        let written = set_config(&with_credential, true, multi_user.clone(), VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert!(written.refused.is_empty(), "{written:?}");
+        // Custody serves the owner's main agent only, so multi-user mode passes with it.
+        let with_custody = set_config(&custody, true, multi_user, VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert!(with_custody.refused.is_empty(), "{with_custody:?}");
+    }
+
+    /// The custody channel needs a loopback listener: with it, a file that would bind only the
+    /// network is refused before it is written, as the next start would refuse it.
+    #[tokio::test]
+    async fn a_network_only_listener_is_invalid_with_the_custody_channel() {
+        let (_dir, path) = config_file("{}");
+        let network_only = set(json!({ "localhost": false }));
+        let mut custody = started(Some(&path), &[]);
+        custody.admin_credential = Some("operator".to_string().into());
+        custody.custody_channel = Some(true);
+
+        let refused = set_config(&custody, true, network_only.clone(), VALIDATOR_LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(
+            reasons(&refused),
+            vec![("localhost".to_string(), RefusalReason::Invalid)]
+        );
+        assert_eq!(
+            refused.refused[0].detail.as_deref(),
+            Some(crate::config::CUSTODY_CHANNEL_WITHOUT_LOOPBACK_ERROR)
+        );
+        assert!(read_values(&path).unwrap().is_empty());
+
+        custody.custody_channel = None;
+        let written = set_config(&custody, true, network_only, VALIDATOR_LIMIT)
             .await
             .unwrap();
         assert!(written.refused.is_empty(), "{written:?}");

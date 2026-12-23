@@ -1,5 +1,5 @@
+use crate::rt::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
 use ts_rs::TS;
 
 #[derive(Debug, Serialize, Deserialize, Clone, TS)]
@@ -21,6 +21,12 @@ pub struct AuthInfo {
     /// The user a multi-user token is minted for: the login name of a managed agent's
     /// account. The token's `sub` carries the agent's DID; this stays as the account's name.
     pub user_email: Option<String>,
+    /// The app's own name for itself, set by a web key login from the app id the person's key
+    /// signed (never by an `AuthInfoInput`). Only its shape is checked; no registry lists it.
+    /// A renewal holds a web grant to its origin (`app_url`) and refuses a native statement
+    /// for a grant that has one.
+    #[serde(default)]
+    pub app_id: Option<String>,
 }
 
 impl TryFrom<crate::types::AuthInfoInput> for AuthInfo {
@@ -40,6 +46,7 @@ impl TryFrom<crate::types::AuthInfoInput> for AuthInfo {
             app_icon_path: input.app_icon_path,
             capabilities,
             user_email: None, // Will be set by login process
+            app_id: None,     // Will be set by a web key login
         })
     }
 }
@@ -114,6 +121,33 @@ impl Claims {
             iat: unix_timestamp,
             nonce,
         }
+    }
+
+    /// Claims for a token expiring at `expires_at` (Unix seconds) exactly; `iat` is now.
+    pub fn expiring_at(
+        issuer: String,
+        audience: String,
+        expires_at: u64,
+        sub: Option<String>,
+    ) -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Time went backwards")
+            .as_secs();
+
+        Claims {
+            iss: issuer,
+            sub,
+            aud: audience,
+            exp: expires_at,
+            iat: now,
+            nonce: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    /// These claims with `nonce` as the token's id: a renewed token names the grant it renews.
+    pub(crate) fn with_nonce(self, nonce: String) -> Self {
+        Claims { nonce, ..self }
     }
 
     /// The DID of the key that signed the token.

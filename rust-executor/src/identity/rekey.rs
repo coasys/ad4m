@@ -15,6 +15,7 @@
 //! | perspective owners | each retired main DID is replaced by the new one (`update_perspective_with`); again at start-up |
 //! | notification owners | from each retired main DID (`DbBackend::move_notification_owner`); again at start-up |
 //! | flow bookkeeping (`flow_replica_state`, `flow_fired_mark`) | from each retired main DID (`DbBackend::move_flow_rows`); again at start-up |
+//! | tasks, AI sessions, compute log, payment requests (owned by DID; the main agent's `NULL` owner stays) | from each retired main DID (`DbBackend::move_agent_owned_rows`); again at start-up |
 //! | the claims the old key made (`identity.joinStatus`) | forgotten (`DbBackend::clear_joins`) |
 //! | the published agent profile | published again under the new DID |
 //!
@@ -131,20 +132,36 @@ async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
     super::custody::main_device_keys()
 }
 
-/// Moves the perspective owners, the notification owners and the flow bookkeeping of every DID
-/// in `retired` to `new`. Returns the places that did not move; the others still move.
-async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
+/// Moves the perspective owners, the notification owners, the flow bookkeeping, and the tasks,
+/// AI sessions, compute log and payment requests of every DID in `retired` to `new`. Returns the places that did not move; the others still move.
+pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     let mut failed: Vec<String> = Vec::new();
+    // A turn still running for `did` could not settle its rows once the session is `new`'s:
+    // each is ended (and its destructors have run) before anything of `did` moves, and no send
+    // for `did` is admitted until the move is done. A DID whose turns cannot be ended moves
+    // nothing at all and is reported undone, so the start-up pass (or the rejoin's retry) runs
+    // it again from the same place.
+    let mut movable: Vec<&String> = Vec::new();
+    let mut guards = Vec::new();
+    for did in retired {
+        match crate::ai_sessions::service::cancel_turns_of(did).await {
+            Ok(guard) => {
+                movable.push(did);
+                guards.push(guard);
+            }
+            Err(e) => failed.push(format!("the AI turns of {did} did not end: {e:#}")),
+        }
+    }
     for instance in crate::perspectives::all_perspectives() {
-        let handle = instance.persisted.lock().await.clone();
-        if !retired.iter().any(|did| handle.is_owned_by(did)) {
+        let handle = instance.persisted.snapshot();
+        if !movable.iter().any(|did| handle.is_owned_by(did)) {
             continue;
         }
         let moved = crate::perspectives::update_perspective_with(&handle.uuid, |h| {
             if let Some(owners) = h.owners.as_mut() {
                 let mut moved: Vec<String> = Vec::with_capacity(owners.len());
                 for owner in owners.drain(..) {
-                    let owner = if retired.contains(&owner) {
+                    let owner = if movable.contains(&&owner) {
                         new.to_string()
                     } else {
                         owner
@@ -163,14 +180,20 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     }
 
     let db = db_backend();
-    for did in retired {
+    for did in movable {
         if let Err(e) = db.move_notification_owner(did, new) {
             failed.push(format!("the notifications of {did}: {e}"));
         }
         if let Err(e) = db.move_flow_rows(did, new) {
             failed.push(format!("the flow bookkeeping of {did}: {e}"));
         }
+        if let Err(e) = db.move_agent_owned_rows(did, new) {
+            failed.push(format!(
+                "the tasks, AI sessions and billing rows of {did}: {e}"
+            ));
+        }
     }
+    drop(guards);
     failed
 }
 
@@ -241,6 +264,7 @@ mod tests {
     /// old key's state), and the old key still signs nothing.
     #[tokio::test]
     async fn a_rekey_moves_every_place_that_holds_the_main_agents_did() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ad4m")).unwrap();
         crate::test_utils::setup_wallet();
@@ -299,9 +323,11 @@ mod tests {
                 true,
             )?;
             db.add_join(&JoinRow {
+                agent: None,
                 offer_id: "rekey-offer".into(),
                 scid: "rekey-scid".into(),
                 claimed_at: 1,
+                accept: crate::db::JoinAccept::NotNeeded,
             })?;
             // Its flow bookkeeping on the perspective.
             db.record_flow_replica_pass(&owned.uuid, &old, "flow", Some("open"), &[], "t")
@@ -323,10 +349,10 @@ mod tests {
         assert!(user.check().is_err(), "a managed user's grant ends too");
         // Perspective owners: the main agent's perspective moved, the user's did not.
         let mine = crate::perspectives::get_perspective(&owned.uuid).unwrap();
-        let mine = mine.persisted.lock().await.clone();
+        let mine = mine.persisted.snapshot();
         assert_eq!(mine.owners, Some(vec![new.clone()]));
         let theirs = crate::perspectives::get_perspective(&users.uuid).unwrap();
-        let theirs = theirs.persisted.lock().await.clone();
+        let theirs = theirs.persisted.snapshot();
         assert_eq!(theirs.owners, Some(vec!["did:key:rekey-user".to_string()]));
         // Notifications and claims.
         let (owners, join, flow) = Ad4mDb::with_global_instance(|db| {
@@ -357,6 +383,7 @@ mod tests {
     /// The operator record names the operator's identity, not this key: a re-key leaves it.
     #[tokio::test]
     async fn a_rekey_leaves_the_operator_record() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         crate::test_utils::setup_wallet();
         crate::test_utils::setup_agent();
         let dir = tempfile::tempdir().unwrap();
@@ -406,14 +433,17 @@ mod tests {
 
     async fn owners_of(uuid: &str) -> Option<Vec<String>> {
         let instance = crate::perspectives::get_perspective(uuid).unwrap();
-        let owners = instance.persisted.lock().await.owners.clone();
-        owners
+
+        instance.persisted.load().owners.clone()
     }
 
     /// A second re-key waits until the first has moved every place, so the owners end on the
-    /// last key. A test that holds the perspective stops the first re-key after its key change.
+    /// last key. Holding the writer mutex stops owner migration in
+    /// `update_perspective_with`, after the first re-key changed the wallet key.
+    /// Snapshot readers remain available while that migration is paused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_rekeys_run_one_after_the_other() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let old = main_agent_in(&dir);
         let owned = PerspectiveHandle::new_with_owner("serial".into(), old.clone());
@@ -422,12 +452,15 @@ mod tests {
             .unwrap();
         let instance = crate::perspectives::get_perspective(&owned.uuid).unwrap();
 
-        let held = instance.persisted.lock().await;
+        let held = instance.persisted.hold_writer().await;
         let first = tokio::spawn(rekey_main());
         let first_key = key_after(&old).await;
         let second = tokio::spawn(rekey_main());
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let during = crate::agent::did();
+        let owners_during = instance.persisted.load().owners.clone();
+        let first_waiting = !first.is_finished();
+        let second_waiting = !second.is_finished();
         drop(held);
         let first = first.await.unwrap().unwrap();
         let second = second.await.unwrap().unwrap();
@@ -435,6 +468,9 @@ mod tests {
         crate::perspectives::remove_perspective(&owned.uuid).await;
         crate::test_utils::setup_agent();
 
+        assert_eq!(owners_during, Some(vec![old]), "owner migration is paused");
+        assert!(first_waiting, "the first re-key waits for its owner write");
+        assert!(second_waiting, "the second re-key waits for the first");
         assert_eq!(during, first_key, "the second re-key waits for the first");
         assert_eq!(first.sign, first_key);
         assert_ne!(second.sign, first_key);
@@ -444,6 +480,7 @@ mod tests {
     /// A caller that goes away after the key changed does not stop the moves.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rekey_whose_caller_goes_away_still_moves_every_place() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let old = main_agent_in(&dir);
         let owned = PerspectiveHandle::new_with_owner("dropped".into(), old.clone());
@@ -452,11 +489,13 @@ mod tests {
             .unwrap();
         let instance = crate::perspectives::get_perspective(&owned.uuid).unwrap();
 
-        let held = instance.persisted.lock().await;
+        let held = instance.persisted.hold_writer().await;
         let call = tokio::spawn(rekey_main());
         let new = key_after(&old).await;
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
+        // The caller is gone but the detached migration is still paused on its write.
+        let owners_during = instance.persisted.load().owners.clone();
         drop(held);
         let mut owners = None;
         for _ in 0..500 {
@@ -471,12 +510,14 @@ mod tests {
         crate::perspectives::remove_perspective(&owned.uuid).await;
         crate::test_utils::setup_agent();
 
+        assert_eq!(owners_during, Some(vec![old]), "owner migration was paused");
         assert_eq!(owners, Some(vec![new]));
     }
 
     /// Places an earlier re-key left on its old key move on the next one.
     #[tokio::test]
     async fn the_next_rekey_moves_what_an_earlier_one_left_behind() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let old = main_agent_in(&dir);
         let owned = PerspectiveHandle::new_with_owner("left".into(), old.clone());
@@ -522,6 +563,7 @@ mod tests {
     /// pass changes nothing.
     #[tokio::test]
     async fn the_start_up_pass_finishes_the_moves_of_an_interrupted_rekey() {
+        let _op = crate::test_utils::OPERATOR_RECORD.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let old = main_agent_in(&dir);
         let owned = PerspectiveHandle::new_with_owner("interrupted".into(), old.clone());

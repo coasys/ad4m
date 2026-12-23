@@ -3,13 +3,13 @@
 
 use ad4m_hash_chain::{Hash, Multikey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use crate::event::{BotScope, Kind};
+use crate::event::{KeyLife, Kind};
 use crate::KeyId;
 
 /// The replayed state of one log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyState {
     pub did: String,
@@ -21,6 +21,10 @@ pub struct KeyState {
     pub next: Option<Hash>,
     /// Every device key ever added, bot keys included.
     pub keys: BTreeMap<KeyId, KeyRecord>,
+    /// The `enc` of every key in `keys`, so rule K9 looks a new one up without a scan. Not part
+    /// of the serialized state, which `keys` already holds.
+    #[serde(skip)]
+    pub encs: HashSet<Multikey>,
     pub ended: bool,
 }
 
@@ -34,15 +38,34 @@ pub struct KeyRecord {
     pub enc: Option<Multikey>,
     /// The seq that added it.
     pub added: u64,
-    /// The seq that revoked it, replaced it (a master at a `rotate`) or ended the log.
+    /// The seq that revoked it, rotated it out (a master at a `rotate`) or ended the log.
     pub revoked: Option<u64>,
-    /// A bot key: `(seq, scope)` per `add` or `scope`, in seq order. Empty for every other key.
-    pub scopes: Vec<(u64, BotScope)>,
+    /// The seq of the `unlink` that stopped it signing anything new. A revoke may follow.
+    pub unlinked: Option<u64>,
+    /// The `since` (ms since the epoch) of the `revoke` that ended it: the time from which the
+    /// person no longer trusts the key. `None` for a revoke without one, and for any other end.
+    pub revoked_since: Option<u64>,
+    /// The bot flag: the `add` that listed the key marked it `kind: "bot"`.
+    pub bot: bool,
+    /// The sign-in mark: the `add` that listed the key marked it `kind: "sign-in"`.
+    #[serde(default)]
+    pub sign_in: bool,
 }
 
 impl KeyRecord {
+    /// The mark the log gives the key (a master has none).
+    pub fn life(&self) -> KeyLife {
+        match (self.bot, self.sign_in) {
+            (true, _) => KeyLife::Bot,
+            (_, true) => KeyLife::SignIn,
+            _ => KeyLife::Standing,
+        }
+    }
+
     fn valid_at(&self, seq: u64) -> bool {
-        self.added <= seq && self.revoked.is_none_or(|r| seq < r)
+        self.added <= seq
+            && self.revoked.is_none_or(|r| seq < r)
+            && self.unlinked.is_none_or(|u| seq < u)
     }
 }
 
@@ -62,30 +85,27 @@ impl KeyState {
     }
 
     /// True when `key` (a key id or a signing multikey) was added at or before `seq`
-    /// and not revoked or replaced at or before `seq`. It reads no expiry.
+    /// and not revoked, rotated out or unlinked at or before `seq`.
     pub fn key_valid_at(&self, key: &str, seq: u64) -> bool {
         self.record(key).is_some_and(|r| r.valid_at(seq))
     }
 
-    /// `key_valid_at`, and for a bot key `now` (the caller's trusted time, unix seconds) before
-    /// the `expires` of the scope in force at `seq`.
-    pub fn key_valid_at_time(&self, key: &str, seq: u64, now: u64) -> bool {
-        let Some(record) = self.record(key) else {
-            return false;
-        };
-        if !record.valid_at(seq) {
-            return false;
-        }
-        if !record.scopes.is_empty() {
-            return scope_at(record, seq).is_some_and(|s| now < s.expires);
-        }
-        true
+    /// True when `key` (a key id or a signing multikey) carries the bot flag.
+    pub fn is_bot(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| r.bot)
     }
 
-    /// The bot scope of `key` in force at `seq`: the latest `add` or `scope` at or before it.
-    /// `None` for every key without the bot mark.
-    pub fn bot_scope_at(&self, key: &str, seq: u64) -> Option<&BotScope> {
-        scope_at(self.record(key)?, seq)
+    /// True when `key` (a key id or a signing multikey) carries the sign-in mark.
+    pub fn is_sign_in(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| r.sign_in)
+    }
+
+    /// Whether what `key` signs counts as the person's word (links, records, native logins): a
+    /// key with neither mark. A bot is not the person, and a sign-in key only proves the person is here.
+    /// Validity at a seq is `key_valid_at`, and a master is no content signer either
+    /// ([`KeyState::device_key_id_of`]).
+    pub fn speaks_for_person(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| !r.bot && !r.sign_in)
     }
 
     /// The master key in force at the head; `None` once the log has ended.
@@ -109,7 +129,8 @@ impl KeyState {
     /// Use this, not `key_id_of`, to find who signed content (links, records, logins): a master
     /// never signs for the person (spec section 9). It signs log events and offers only, and the
     /// DID document omits it. A content signature under a master key is not the person's. The
-    /// caller still checks validity at its seq (`key_valid_at`) and a bot key's scope.
+    /// caller still checks validity at its seq (`key_valid_at`) and the marks
+    /// (`speaks_for_person`).
     pub fn device_key_id_of(&self, sign: &Multikey) -> Option<&KeyId> {
         self.keys.values().find(|r| &r.sign == sign).map(|r| &r.id)
     }
@@ -130,17 +151,8 @@ impl KeyState {
     pub fn encryption_keys_at(&self, seq: u64) -> Vec<(&KeyId, &Multikey)> {
         self.keys
             .values()
-            .filter(|r| r.valid_at(seq) && r.scopes.is_empty())
+            .filter(|r| r.valid_at(seq) && !r.bot)
             .filter_map(|r| r.enc.as_ref().map(|enc| (&r.id, enc)))
             .collect()
     }
-}
-
-fn scope_at(record: &KeyRecord, seq: u64) -> Option<&BotScope> {
-    record
-        .scopes
-        .iter()
-        .rev()
-        .find(|(at, _)| *at <= seq)
-        .map(|(_, s)| s)
 }

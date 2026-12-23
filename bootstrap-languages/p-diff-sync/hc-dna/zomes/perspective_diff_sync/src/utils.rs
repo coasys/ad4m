@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use hdk::prelude::*;
 use std::hash::Hash;
 
@@ -9,10 +9,7 @@ pub fn get_now() -> SocialContextResult<DateTime<Utc>> {
     match sys_time() {
         Ok(time) => {
             let now = time.as_seconds_and_nanos();
-            Ok(DateTime::<Utc>::from_utc(
-                NaiveDateTime::from_timestamp(now.0, now.1),
-                Utc,
-            ))
+            Ok(DateTime::<Utc>::from_timestamp(now.0, now.1).unwrap())
         }
         Err(_err) => Ok(Utc::now()),
     }
@@ -41,6 +38,7 @@ pub fn create_link_expression(source: &str, target: &str) -> LinkExpression {
         proof: ExpressionProof {
             signature: String::from("sig"),
             key: String::from("key"),
+            anchor: None,
         },
     }
 }

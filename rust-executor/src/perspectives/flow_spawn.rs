@@ -1,10 +1,8 @@
 //! Deterministic flow-spawn candidate selection.
 //!
-//! Design authority: `docs/flow-interpretation-hints-design.md` §8 (available
-//! actions — the spawn pass) and §10, which puts **"simple deterministic
-//! flow-spawn (on new instance matching any `inputTypes` URI)"** in v1 and
-//! defers **"LLM-driven flow *creation* via `creationHint`"** to v1.5+. So
-//! nothing here consults `creationHint` or an LLM: a candidate is decided
+//! Spawning is simple and deterministic: a flow starts on a new instance that
+//! matches any of its `inputTypes` URIs. LLM-driven flow creation via
+//! `creationHint` is not part of it. So nothing here consults `creationHint` or an LLM: a candidate is decided
 //! entirely from the item's registered subject classes and the live instances
 //! already on the graph.
 //!
@@ -49,7 +47,7 @@ pub struct SpawnCandidate {
 /// 2. no live `FlowInstance` already pairs that flow with that subject.
 ///
 /// `subject_classes` is what
-/// [`subject_classes_of`](super::subject_classes_of::subject_classes_of)
+/// [`PerspectiveInstance::subject_classes_of`]
 /// returns for the item — most-specific first, and *absent* (here: empty) when
 /// the URI matches no registered class. An item of no known class spawns
 /// nothing, which is the same answer as an item whose classes no flow accepts.
@@ -655,7 +653,7 @@ mod tests {
         // sees exactly what a real run hands it.
         let base = "ad4m://task/onboarding".to_string();
         perspective
-            .create_subject(
+            .create_subject_raw(
                 crate::perspectives::perspective_instance::SubjectClassOption {
                     class_name: Some("Task".to_string()),
                     query: None,
@@ -696,7 +694,7 @@ mod tests {
             "states must round-trip in value order"
         );
         let classes = perspective
-            .subject_classes_of(&[base.clone()])
+            .subject_classes_of(std::slice::from_ref(&base))
             .expect("subject_classes_of");
         assert_eq!(
             classes.get(&base).map(|v| v.as_slice()),
@@ -704,7 +702,7 @@ mod tests {
             "the created item must classify as Task, got {classes:?}"
         );
 
-        let live = load_flow_instances(&perspective, &[base.clone()]).await;
+        let live = load_flow_instances(&perspective, std::slice::from_ref(&base)).await;
         let candidates = spawn_candidates(
             &catalogue_on_graph,
             live.as_deref().unwrap_or(&[]),
@@ -717,7 +715,8 @@ mod tests {
             "the pure rule must produce a candidate on these exact inputs; live={live:?}"
         );
 
-        let spawned = run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, None).await;
+        let spawned =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
 
         assert_eq!(
             spawned.len(),
@@ -732,7 +731,7 @@ mod tests {
         );
 
         // It's on the graph, not just in the return value.
-        let live = load_flow_instances(&perspective, &[base.clone()])
+        let live = load_flow_instances(&perspective, std::slice::from_ref(&base))
             .await
             .expect("load_flow_instances");
         assert_eq!(live.len(), 1, "the mint must be readable back");
@@ -754,7 +753,8 @@ mod tests {
         // Running again must not double-spawn — the live instance suppresses
         // the candidate. This is what makes the pass safe to call on every
         // interpretation run.
-        let again = run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, None).await;
+        let again =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
         assert!(
             again.is_empty(),
             "second pass must mint nothing, got {again:?}"
@@ -790,7 +790,7 @@ mod tests {
         seed_flow(&mut perspective, &ctx, &review, "Review").await;
         let base = format!("ad4m://task/{}", uuid::Uuid::new_v4());
         perspective
-            .create_subject(
+            .create_subject_raw(
                 crate::perspectives::perspective_instance::SubjectClassOption {
                     class_name: Some("Task".to_string()),
                     query: None,
@@ -828,7 +828,8 @@ mod tests {
         let (mut perspective, ctx, base) = two_flows_on_a_task().await;
 
         perspective.fail_next_commit_batch();
-        let spawned = run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, None).await;
+        let spawned =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
 
         assert!(spawned.is_empty(), "a failed commit spawns nothing");
         assert!(
@@ -880,7 +881,8 @@ mod tests {
 
         // The pass's first mint goes through; the second's first write fails.
         perspective.fail_next_add_link(per_mint);
-        let spawned = run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, None).await;
+        let spawned =
+            run_flow_spawn_pass(&mut perspective, std::slice::from_ref(&base), &ctx, None).await;
 
         assert!(spawned.is_empty(), "a failed mint discards the pass");
         assert!(
@@ -957,7 +959,7 @@ mod tests {
         .await;
         let base = "ad4m://task/selection".to_string();
         perspective
-            .create_subject(
+            .create_subject_raw(
                 crate::perspectives::perspective_instance::SubjectClassOption {
                     class_name: Some("Task".to_string()),
                     query: None,
@@ -974,7 +976,7 @@ mod tests {
         let none_selected: Vec<String> = vec![];
         let spawned = run_flow_spawn_pass(
             &mut perspective,
-            &[base.clone()],
+            std::slice::from_ref(&base),
             &ctx,
             Some(&none_selected),
         )
@@ -983,10 +985,15 @@ mod tests {
 
         // A selection naming some other flow spawns nothing either.
         let other = vec!["coasys://SomethingElseFlow".to_string()];
-        let spawned =
-            run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, Some(&other)).await;
+        let spawned = run_flow_spawn_pass(
+            &mut perspective,
+            std::slice::from_ref(&base),
+            &ctx,
+            Some(&other),
+        )
+        .await;
         assert!(spawned.is_empty(), "unrelated selection must not spawn");
-        let live = load_flow_instances(&perspective, &[base.clone()])
+        let live = load_flow_instances(&perspective, std::slice::from_ref(&base))
             .await
             .expect("load_flow_instances");
         assert!(
@@ -996,8 +1003,13 @@ mod tests {
 
         // Naming the flow spawns it.
         let selected = vec!["delivery://DeliveryFlow".to_string()];
-        let spawned =
-            run_flow_spawn_pass(&mut perspective, &[base.clone()], &ctx, Some(&selected)).await;
+        let spawned = run_flow_spawn_pass(
+            &mut perspective,
+            std::slice::from_ref(&base),
+            &ctx,
+            Some(&selected),
+        )
+        .await;
         assert_eq!(spawned.len(), 1, "selected flow must spawn: {spawned:?}");
         assert_eq!(spawned[0].flow_uri, "delivery://DeliveryFlow");
     }

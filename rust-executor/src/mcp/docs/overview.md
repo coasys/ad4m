@@ -67,7 +67,7 @@ assume they are there; prefer the static tools below.
 | `instance_create(perspective_id, class_name, properties, base_uri?, parent?)` | Create an instance; `parent` also puts it under that node (e.g. a Message into a Channel), the way the node holds children. Returns its `base_uri` |
 | `instance_query(perspective_id, class_name, filter?, parent?, limit?, offset?)` | List instances with property values; `filter` is a where clause, `parent` scopes to what one node contains |
 | `instance_get(perspective_id, class_name, base_uri)` | One instance, fully resolved |
-| `instance_update(perspective_id, class_name, base_uri, properties)` | Set single-valued properties |
+| `instance_update(perspective_id, class_name, base_uri, properties)` | Set properties; an array on a collection replaces its members |
 | `instance_add_to_collection(perspective_id, class_name, base_uri, collection, item_uri)` | Add an item to a collection property |
 | `instance_remove_from_collection(perspective_id, class_name, base_uri, collection, item_uri)` | Remove an item from a collection property (the item itself stays) |
 | `instance_remove(perspective_id, class_name, base_uri)` | Delete an instance and every link touching it |
@@ -110,7 +110,7 @@ makes it valid, and that its version moves with it — where a raw property writ
 | `add_flow` / `get_flows` / `flow_state` / `flow_actions` | Flows (state machines) declared on classes *(direct MCP only)* |
 | `generate_waker_query` / `get_mention_waker_config` | Build wake subscriptions by hand *(direct MCP only — hosts wrap these, see "Reacting to changes")* |
 | `language_meta(address)` | Metadata of a language *(direct MCP only)* |
-| `auth_status` / `login_email` / `signup` / `verify_email_code` | Authentication (see "Authentication" below) |
+| `auth_status` | Authentication (see "Authentication" below) |
 | `request_capability` / `generate_jwt` | Token-based auth for direct connections *(direct MCP only)* |
 
 ## Workflow
@@ -153,9 +153,8 @@ wins over the default.
 ### Authentication
 
 `auth_status()` reports on the session every other tool uses: the token in
-your `Authorization` header, or the one `generate_jwt` / `login_email` /
-`verify_email_code` stored. `authenticated: true` means a tool call would
-pass; the answer also names the `principal` (`operator`, `app` or `user`),
+your `Authorization` header, or the one `generate_jwt` stored. `authenticated: true` means a tool call would
+pass; the answer also names the `principal` (`operator`, `app`, `user` or `custody`),
 the `did` you act as and your `capabilities`. A token that stopped working
 (revoked, expired, logged out) answers `authenticated: false` with the
 reason in `error`. It and the other auth tools need no authentication
@@ -168,10 +167,9 @@ themselves.
   API. The first call that carries it stores it in the session.
 - **No admin credential** — on an executor started without one, a caller
   with no token on the executor's own machine is the operator; nothing to do.
-- **Multi-user executor** — `signup(email, password)` once, then
-  `login_email(email, password)` returns a JWT that authenticates the rest of
-  the session. `verify_email_code` is only needed if the executor enforces email
-  verification; try `login_email` first rather than assuming it does.
+- **Multi-user executor** — a person signs in with a key from their key log
+  (`user.loginWithKey`), not through an MCP tool; there is no email and password
+  sign-up or login. Send the resulting token in the `Authorization` header.
 - **Capability flow** (the executor's main agent, or the agent you name) —
   `request_capability(app_name, app_desc)` returns a `request_id`. When your
   session may grant capabilities (the operator), it also auto-permits the
@@ -181,8 +179,8 @@ themselves.
   the resulting JWT in the session for every later call.
 
 Both JWT paths need an unlocked executor: right after a restart the executor's
-operator has to run `agent.unlock` first, otherwise `login_email` and
-`generate_jwt` fail with a "key not found" error.
+operator has to run `agent.unlock` first, otherwise
+`generate_jwt` fails with a "key not found" error.
 
 ## Rules that keep data usable by humans and other agents
 

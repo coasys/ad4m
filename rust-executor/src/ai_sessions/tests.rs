@@ -27,6 +27,8 @@ use crate::agent::capabilities::{
 };
 use crate::agent::session::{Principal, Session};
 use crate::agent::AgentContext;
+use crate::ai_service::harness::provider::ToolSchema;
+use crate::ai_service::harness::{CompletionSource, HarnessCompletion};
 use crate::db::Ad4mDb;
 use crate::events::Topic;
 use crate::types::RequestContext;
@@ -60,7 +62,7 @@ async fn a_session_is_its_owners_alone() {
     assert!(listed(&operator).contains(&main_session.id));
     assert!(!listed(&operator).contains(&alice_session.id));
     for (owner, own) in [(&alice, &alice_session), (&operator, &main_session)] {
-        assert_eq!(service::get(owner, &own.id).unwrap().title, "test");
+        assert_eq!(get(owner, &own.id).unwrap().title, "test");
         assert!(service::messages(owner, &own.id, None, None)
             .unwrap()
             .is_empty());
@@ -239,7 +241,7 @@ async fn the_running_turn_rules() {
     until_asked(&model).await;
     assert!(service::delete(&alice, &session.id).unwrap());
     assert!(matches!(
-        service::get(&alice, &session.id),
+        get(&alice, &session.id),
         Err(SessionError::NotFound(_))
     ));
     assert!(service::messages(&alice, &session.id, None, None).is_err());
@@ -297,7 +299,7 @@ async fn only_its_owner_ends_a_sessions_running_turn() {
     let reply = settled(Some(did), &started.reply_id).await;
     assert_eq!(reply.status, Some(Done));
     assert_eq!(reply.content["text"], "done");
-    assert!(service::get(&alice, &session.id).is_ok());
+    assert!(get(&alice, &session.id).is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -312,7 +314,6 @@ async fn a_caller_who_may_only_read_changes_no_session_and_starts_no_turn() {
 
     for (method, params) in [
         ("ai.sessionList", json!({})),
-        ("ai.session", json!({ "id": session.id })),
         ("ai.sessionMessages", json!({ "sessionId": session.id })),
     ] {
         let answer = methods.dispatch(method, params, reader()).await;
@@ -339,7 +340,7 @@ async fn a_caller_who_may_only_read_changes_no_session_and_starts_no_turn() {
     }
 
     // The session is as Alice made it, with nothing said on it.
-    let kept = service::get(&alice, &session.id).unwrap();
+    let kept = get(&alice, &session.id).unwrap();
     assert_eq!(kept.title, "test");
     assert_eq!(service::list(&alice).unwrap().len(), 1);
     assert!(service::messages(&alice, &session.id, None, None)
@@ -869,8 +870,8 @@ fn account(credits: f64) -> String {
     let email = format!("user-{id}@example.org");
     let did = format!("did:key:user-{id}");
     Ad4mDb::with_global_instance(|db| {
-        db.add_user(&email, &did, "pw")?;
-        db.set_user_credits(&email, credits)?;
+        db.add_user(&did, Some(&email), Some("pw"))?;
+        db.set_agent_credits(&did, credits)?;
         Ok::<_, anyhow::Error>(())
     })
     .unwrap();
@@ -967,4 +968,600 @@ async fn a_turn_the_model_ends_silent_is_failed_not_done_and_empty() {
         "{:?}",
         reply.error
     );
+}
+
+// ── a failed or interrupted turn is one warn line ───────────────────────────
+
+/// Warn lines this session's turns produced. The capture sits next to the
+/// `log::warn!` because a test cannot install its own logger.
+fn warns_for(session_id: &str) -> Vec<String> {
+    service::ENDED_TURN_WARNS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains(session_id))
+        .cloned()
+        .collect()
+}
+
+/// A model whose completion fails with a fixed error. The turn then settles
+/// `failed` with that text.
+struct FailingModel {
+    error: String,
+}
+
+#[async_trait::async_trait]
+impl CompletionSource for FailingModel {
+    async fn complete(
+        &self,
+        _model_id: &str,
+        _messages: &[serde_json::Value],
+        _tools: Vec<ToolSchema>,
+    ) -> anyhow::Result<HarnessCompletion> {
+        anyhow::bail!("{}", self.error)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_logs_one_warn_line() {
+    setup();
+    let did = "did:key:alice-failed-log";
+    let alice = user(did, everything());
+    let session = create(&alice);
+    let prompt = "USER-PROMPT-DO-NOT-LOG";
+    // The cause sits up front; a second line and a long tail a log line must
+    // not carry.
+    let tail = "PROMPT-TAIL-SHOULD-BE-CUT";
+    let error = format!(
+        "the model server refused the turn {} {tail}\nSECOND-LINE",
+        "x".repeat(600)
+    );
+    let started = service::send(
+        &alice,
+        &session.id,
+        prompt,
+        deps(Arc::new(FailingModel { error })),
+    )
+    .await
+    .unwrap();
+    let reply = settled(Some(did), &started.reply_id).await;
+    assert_eq!(reply.status, Some(Failed));
+
+    // The row is marked failed just before the warn, on the turn's task.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let lines = loop {
+        let lines = warns_for(&session.id);
+        if !lines.is_empty() || std::time::Instant::now() >= deadline {
+            break lines;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        lines.len(),
+        1,
+        "one warn for the failed turn, got {lines:?}"
+    );
+    let line = &lines[0];
+    assert!(line.contains(&session.id), "{line}");
+    assert!(line.contains(&started.reply_id), "{line}");
+    assert!(line.contains("model=scripted"), "{line}");
+    assert!(line.contains("steps=0"), "{line}");
+    assert!(line.contains(" failed: "), "{line}");
+    assert!(line.contains("the model server refused the turn"), "{line}");
+    assert!(!line.contains("SECOND-LINE"), "{line}");
+    assert!(!line.contains(prompt), "{line}");
+    assert!(!line.contains(tail), "{line}");
+    assert!(!line.contains('\n'), "{line}");
+
+    // A turn that finishes adds nothing.
+    let _ = sent_reply(&alice, &session, deps(Scripted::answering(vec![]))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        warns_for(&session.id).len(),
+        1,
+        "a finished turn adds no warn"
+    );
+}
+
+/// An upstream 4xx is not retried, so the turn fails with that error. Its
+/// Display carries the response body. The row keeps that text; the warn must
+/// not.
+struct UpstreamBodyModel;
+
+#[async_trait::async_trait]
+impl CompletionSource for UpstreamBodyModel {
+    async fn complete(
+        &self,
+        _model_id: &str,
+        _messages: &[serde_json::Value],
+        _tools: Vec<ToolSchema>,
+    ) -> anyhow::Result<HarnessCompletion> {
+        Err(crate::ai_service::providers::http::UpstreamStatus {
+            url: "http://127.0.0.1:11434/api/chat".into(),
+            status: reqwest::StatusCode::BAD_REQUEST,
+            body: "user-prompt-echoed-by-upstream".into(),
+            retry_after: None,
+        }
+        .into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_warn_does_not_copy_the_upstream_body() {
+    setup();
+    let did = "did:key:alice-upstream-body";
+    let alice = user(did, everything());
+    let session = create(&alice);
+    let started = service::send(
+        &alice,
+        &session.id,
+        "ask",
+        deps(Arc::new(UpstreamBodyModel)),
+    )
+    .await
+    .unwrap();
+    let reply = settled(Some(did), &started.reply_id).await;
+    assert_eq!(reply.status, Some(Failed));
+    let stored = reply.error.as_deref().unwrap_or("");
+    assert!(
+        stored.contains("user-prompt-echoed-by-upstream"),
+        "the row keeps the upstream error, got {stored}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let lines = loop {
+        let lines = warns_for(&session.id);
+        if !lines.is_empty() || std::time::Instant::now() >= deadline {
+            break lines;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(lines.len(), 1, "one warn, got {lines:?}");
+    let line = &lines[0];
+    assert!(
+        line.contains("HTTP 400"),
+        "the warn names the status, got {line}"
+    );
+    assert!(
+        !line.contains("user-prompt-echoed-by-upstream"),
+        "the warn must not carry the upstream body: {line}"
+    );
+}
+
+#[test]
+fn an_interrupted_turn_logs_one_warn_line() {
+    setup();
+    let (ctx, session) = alice("interrupted-log");
+    let did = ctx.user_did().unwrap().to_string();
+    let store = ai_session_store();
+    for (id, role) in [
+        ("interrupted-log-turn", AiSessionMessageRole::Assistant),
+        ("interrupted-log-step", AiSessionMessageRole::Tool),
+    ] {
+        store
+            .append_message(
+                Some(did.as_str()),
+                id,
+                &session.id,
+                role,
+                &json!({"text": ""}),
+                Some(Running),
+            )
+            .unwrap();
+    }
+
+    service::startup_sweep();
+
+    let lines = warns_for(&session.id);
+    assert_eq!(
+        lines.len(),
+        1,
+        "the assistant turn, not its tool step: {lines:?}"
+    );
+    let line = &lines[0];
+    assert!(line.contains("interrupted-log-turn"), "{line}");
+    assert!(!line.contains("interrupted-log-step"), "{line}");
+    assert!(line.contains("model=scripted"), "{line}");
+    assert!(line.contains("steps=1"), "{line}");
+    assert!(line.contains(" interrupted: "), "{line}");
+    assert!(line.contains("restart"), "{line}");
+}
+
+#[test]
+fn a_late_failure_does_not_overwrite_an_interruption_or_warn_again() {
+    setup();
+    let (ctx, session) = alice("late-failure");
+    let did = ctx.user_did().unwrap().to_string();
+    let store = ai_session_store();
+    let reply_id = "late-failure-turn";
+    store
+        .append_message(
+            Some(did.as_str()),
+            reply_id,
+            &session.id,
+            AiSessionMessageRole::Assistant,
+            &json!({"text": ""}),
+            Some(Running),
+        )
+        .unwrap();
+
+    service::startup_sweep();
+    assert_eq!(warns_for(&session.id).len(), 1, "the cut-off warns once");
+
+    // The turn's task warns only for a row its own write ended.
+    let ended = service::settle(
+        &store,
+        &ctx.acts_as(),
+        reply_id,
+        Failed,
+        Some("http://127.0.0.1:9/v1/chat answered 500: late body"),
+        None,
+    );
+    assert!(ended.is_none(), "the late failure ended no row");
+
+    let row = store
+        .message(Some(did.as_str()), reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.status,
+        Some(Interrupted),
+        "a failure that lands after the cut-off must leave the row interrupted"
+    );
+    assert_eq!(
+        warns_for(&session.id).len(),
+        1,
+        "the late failure changed no row, so it adds no warn: {:?}",
+        warns_for(&session.id)
+    );
+}
+
+/// A turn that runs while its agent's sessions move to another DID (a re-key, a tenant's
+/// rejoin) ends `cancelled` before the move: after it the old owner's scope no longer finds the
+/// row, so the turn could never settle it, and it would stay `running`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_is_cancelled_before_its_sessions_move_to_another_did() {
+    setup();
+    let (old, new) = ("did:key:alice-a30", "did:key:alice-a30-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let started = send_held(&alice, &session, &hold).await;
+    assert!(running_for_test(&session.id));
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let store = ai_session_store();
+    let row = store
+        .message(Some(new), &started.reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, Some(Cancelled));
+    assert!(!running_for_test(&session.id));
+    hold.store(true, Ordering::SeqCst);
+}
+
+/// Every row of `session_id` as `owner` reads it, whatever its status.
+fn rows_of(owner: &str, session_id: &str) -> Vec<super::types::AiSessionMessage> {
+    ai_session_store()
+        .messages(Some(owner), session_id, 200, None)
+        .unwrap()
+}
+
+/// A turn inside a tool call that never returns, when its agent's sessions move to another DID:
+/// the move waits for the turn's destructors, so the open tool step is `interrupted` under the old
+/// owner and the moved transcript holds no `running` row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_inside_a_tool_call_leaves_no_running_step_when_its_sessions_move() {
+    setup();
+    let (old, new) = ("did:key:alice-a31", "did:key:alice-a31-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let started = send_go(
+        &alice,
+        &session,
+        tooling(
+            Scripted::answering(vec![calls("wait", json!({}))]),
+            Arc::new(Stuck),
+            None,
+        ),
+    )
+    .await;
+    let step = first_step(old, &session.id).await;
+    assert_eq!(step.status, Some(Running));
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(find(&started.reply_id).status, Some(Cancelled));
+    assert_eq!(find(&step.id).status, Some(Interrupted));
+    assert!(!running_for_test(&session.id));
+}
+
+/// A move dropped while it waits for the first of two turns has aborted both: no turn of the
+/// agent is left running with nothing to end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_dropped_mid_wait_has_aborted_every_turn_of_the_agent() {
+    setup();
+    let old = "did:key:alice-a40";
+    let alice = user(old, everything());
+    let sessions = [create(&alice), create(&alice)];
+    for session in &sessions {
+        send_go(
+            &alice,
+            session,
+            tooling(
+                Scripted::answering(vec![calls("wait", json!({}))]),
+                Arc::new(Stuck),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(first_step(old, &session.id).await.status, Some(Running));
+    }
+    let mut moving = Box::pin(service::cancel_turns_of(old));
+    let _ = futures::poll!(moving.as_mut());
+    drop(moving);
+    let store = ai_session_store();
+    for session in &sessions {
+        poll("a turn of the dropped move was not aborted", || {
+            store
+                .messages(Some(old), &session.id, 100, None)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.role == AiSessionMessageRole::Tool && m.status == Some(Interrupted))
+        })
+        .await;
+    }
+    // The next move finds nothing running.
+    drop(service::cancel_turns_of(old).await.unwrap());
+    assert!(sessions.iter().all(|s| !running_for_test(&s.id)));
+}
+
+/// A send paused after it created its reply and before its task registered, when its agent's
+/// sessions move: the move waits for the send, ends the turn it started, and refuses new sends
+/// meanwhile. The reply is not left `running` without a task, and the moved session takes
+/// sends again once the move is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_paused_before_it_registers_is_ended_before_the_sessions_move() {
+    setup();
+    let (old, new) = ("did:key:alice-a32", "did:key:alice-a32-new");
+    let alice = Arc::new(user(old, everything()));
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let (reached, open) = service::pause_send_before_registering();
+    let sending = {
+        let (alice, sid, hold) = (alice.clone(), session.id.clone(), hold.clone());
+        tokio::spawn(async move {
+            service::send(&alice, &sid, "go", deps(Scripted::holding(hold))).await
+        })
+    };
+    poll("the send reached its pause", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    poll("the move waited for the send", || {
+        (service::waits_for_send_for_test() > 0).then_some(())
+    })
+    .await;
+    // Another send for the same agent is refused while its sessions move.
+    let other = create(&alice);
+    let refused = service::send(&alice, &other.id, "go", deps(Scripted::answering(vec![]))).await;
+    assert!(matches!(refused, Err(SessionError::Moving)), "{refused:?}");
+
+    open.store(true, Ordering::SeqCst);
+    let started = sending.await.unwrap().expect("the send went through");
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let reply = rows.iter().find(|row| row.id == started.reply_id).unwrap();
+    assert_eq!(reply.status, Some(Cancelled));
+    assert!(!running_for_test(&session.id));
+
+    // The move is over: the new DID sends on the moved session.
+    let newcomer = user(new, everything());
+    let (_, reply) = sent_reply(&newcomer, &session, deps(Scripted::answering(vec![]))).await;
+    assert_eq!(reply.status, Some(Done));
+    hold.store(true, Ordering::SeqCst);
+}
+
+/// A turn inside a tool call that a `cancel` aborts, when its agent's sessions move right after:
+/// `cancel` does not wait for the aborted task, so the move waits for it — the observer marks the
+/// open tool step `interrupted` under the old owner, and the moved transcript holds no `running`
+/// row. One thread runs the test and the task: the aborted task is dropped only when the test
+/// yields, so a move that does not wait for it changes the owner first.
+#[tokio::test]
+async fn a_cancelled_turn_leaves_no_running_step_when_its_sessions_move_at_once() {
+    setup();
+    let (old, new) = ("did:key:alice-a33", "did:key:alice-a33-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let started = send_go(
+        &alice,
+        &session,
+        tooling(
+            Scripted::answering(vec![calls("wait", json!({}))]),
+            Arc::new(Stuck),
+            None,
+        ),
+    )
+    .await;
+    let step = first_step(old, &session.id).await;
+    assert_eq!(step.status, Some(Running));
+
+    assert!(service::cancel(&alice, &session.id).unwrap());
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let find = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(find(&started.reply_id).status, Some(Cancelled));
+    assert_eq!(find(&step.id).status, Some(Interrupted));
+}
+
+/// A send paused before its task registers, cancelled, and then its agent's sessions move: the
+/// cancel took the unregistered slot out of the registry, but the send still holds its session's
+/// lock to settle the reply under the old owner — the move waits for it, and the moved transcript
+/// holds no `running` reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_a_cancelled_send_that_has_not_registered() {
+    setup();
+    let (old, new) = ("did:key:alice-a34", "did:key:alice-a34-new");
+    let alice = Arc::new(user(old, everything()));
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let (reached, open) = service::pause_send_before_registering();
+    let sending = {
+        let (alice, sid, hold) = (alice.clone(), session.id.clone(), hold.clone());
+        tokio::spawn(async move {
+            service::send(&alice, &sid, "go", deps(Scripted::holding(hold))).await
+        })
+    };
+    poll("the send reached its pause", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+    assert!(service::cancel(&alice, &session.id).unwrap());
+    assert!(!running_for_test(&session.id), "the cancel took the slot");
+
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    poll("the move waited for the send", || {
+        (service::waits_for_send_for_test() > 0).then_some(())
+    })
+    .await;
+    open.store(true, Ordering::SeqCst);
+    let started = sending.await.unwrap().expect("the send went through");
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let rows = rows_of(new, &session.id);
+    assert!(
+        rows.iter().all(|row| row.status != Some(Running)),
+        "{rows:?}"
+    );
+    let reply = rows.iter().find(|row| row.id == started.reply_id).unwrap();
+    assert_eq!(reply.status, Some(Cancelled));
+    hold.store(true, Ordering::SeqCst);
+}
+
+/// A `cancel` that has taken the turn and not yet written `cancelled`, when its agent's sessions
+/// move: the move sees the turn until the write is done, so the final sweep cannot mark the
+/// reply `interrupted` first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_the_cancel_to_write_its_status() {
+    setup();
+    let (old, new) = ("did:key:alice-a35", "did:key:alice-a35-new");
+    let alice = Arc::new(user(old, everything()));
+    let session = create(&alice);
+    let hold = Arc::new(AtomicBool::new(false));
+    let started = send_held(&alice, &session, &hold).await;
+    let (reached, open) = service::pause_settle(Cancelled);
+    let cancelling = {
+        let (alice, sid) = (alice.clone(), session.id.clone());
+        tokio::task::spawn_blocking(move || service::cancel(&alice, &sid))
+    };
+    poll("the cancel reached its write", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+    assert!(
+        service::a_move_would_wait_for_test(&session.id),
+        "the move must see the turn until its reply is settled"
+    );
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    open.store(true, Ordering::SeqCst);
+    assert!(cancelling.await.unwrap().unwrap());
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let row = ai_session_store()
+        .message(Some(new), &started.reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, Some(Cancelled), "{row:?}");
+    hold.store(true, Ordering::SeqCst);
+}
+
+/// A turn that has its text and not yet written it, when its agent's sessions move: the move
+/// sees the turn until the write is done, so the reply ends `done` with its text, not
+/// `interrupted`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_a_finished_turn_to_save_its_reply() {
+    setup();
+    let (old, new) = ("did:key:alice-a36", "did:key:alice-a36-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    let (reached, open) = service::pause_settle(Done);
+    let started = send_go(&alice, &session, deps(Scripted::answering(vec![]))).await;
+    poll("the turn reached its write", || {
+        reached.load(Ordering::SeqCst).then_some(())
+    })
+    .await;
+    assert!(
+        service::a_move_would_wait_for_test(&session.id),
+        "the move must see the turn until its reply is settled"
+    );
+    let moving = tokio::spawn(async move {
+        crate::identity::rekey::move_from_retired(&[old.to_string()], new).await
+    });
+    open.store(true, Ordering::SeqCst);
+    let failed = moving.await.unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+
+    let row = ai_session_store()
+        .message(Some(new), &started.reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, Some(Done), "{row:?}");
+}
+
+/// A final sweep that fails stops the move of that agent's rows: the sessions stay with the
+/// old owner and the move reports it, so a retry runs it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_final_sweep_leaves_the_sessions_with_their_owner() {
+    use super::store::AiSessionStore;
+    setup();
+    let (old, new) = ("did:key:alice-a37", "did:key:alice-a37-new");
+    let alice = user(old, everything());
+    let session = create(&alice);
+    super::store::FAILING_SWEEPS.store(1, Ordering::SeqCst);
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(
+        failed.iter().any(|f| f.contains("the store is busy")),
+        "{failed:?}"
+    );
+    let store = super::store::DbAiSessionStore;
+    assert!(store.session(Some(old), &session.id).unwrap().is_some());
+    assert!(store.session(Some(new), &session.id).unwrap().is_none());
+    // The refusal of sends ended with the failed move.
+    assert!(service::MOVING.lock().unwrap().is_empty());
+
+    let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(store.session(Some(new), &session.id).unwrap().is_some());
 }

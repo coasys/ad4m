@@ -47,12 +47,14 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ad4mClient, Perspective, type MeshParticipant, type Session } from "@coasys/ad4m";
+import { t21ExecutorLogPath } from "../executor-log.js";
 import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
 import { specPeerConnection, syntheticAudio } from "./t20-mesh-manager-lossy.js";
 import {
   baseUrl, executorBinary, gracefulShutdown, pollUntil, runHcLocalServices, sleep, startExecutor,
 } from "../../../utils/utils.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../../ports.js";
+import { TenantFactory } from "../../tenants.js";
 
 const require_ = createRequire(import.meta.url);
 let wrtc: any;
@@ -115,7 +117,7 @@ export const t21ColocatedCall: Scenario = {
       throw new Error(`T21: executor binary not found at ${executor}. Build it or set EXECUTOR_PATH.`);
     }
 
-    const env = await startEnvironment(diffSyncHash);
+    const env = await startEnvironment(diffSyncHash, ctx.tmpDirBase);
     try {
       // The media runs in a child, as in T20: `@roamhq/wrtc` occasionally
       // segfaults in its own native teardown, and in-process that would end
@@ -176,8 +178,10 @@ function checkPreparedLanguages(): string {
   return hash;
 }
 
-/** Two executors with Holochain, three managed users, two shared neighbourhoods. */
-async function startEnvironment(diffSyncHash: string): Promise<{
+/** Two executors with Holochain, three managed users, two shared neighbourhoods.
+ *  Each executor's stdout and stderr go to `executor-node<N>.log` under `runDir`
+ *  (the harness run directory the nightly job copies). */
+async function startEnvironment(diffSyncHash: string, runDir: string): Promise<{
   config: Omit<T21Config, "branch" | "room">;
   stop: () => Promise<void>;
 }> {
@@ -185,22 +189,42 @@ async function startEnvironment(diffSyncHash: string): Promise<{
   registerPorts(ports);
   const procs: ChildProcess[] = [];
   let services: ChildProcess | null = null;
+  // The users join a node by a key of their own: a node has no email sign-up.
+  let tenants: TenantFactory | null = null;
   const stop = async () => {
     for (const proc of procs) await gracefulShutdown(proc, "t21 executor");
     await gracefulShutdown(services, "t21 local services");
     deregisterPorts(ports);
+    await tenants?.stop();
   };
 
   try {
     const local = await runHcLocalServices();
     services = local.process;
+    tenants = await TenantFactory.start("t21");
     const nodes: { port: number; admin: Ad4mClient }[] = [];
     for (const n of [0, 1]) {
       const [port, hcAdmin, hcApp] = ports.slice(n * 3, n * 3 + 3);
       procs.push(await startExecutor(
-        path.join(TST_TMP, "agents", `t21-node${n + 1}`), BOOTSTRAP_SEED,
+        path.join(TST_TMP, "agents", `t21-node${n + 1}`),
+        // The factory's seed: a host reads the people's logs through the centralized agent language.
+        tenants.seedPath,
         // Multi-user mode needs an admin credential.
-        port, hcAdmin, hcApp, false, "t21-admin", local.proxyUrl!, local.bootstrapUrl!,
+        port, hcAdmin, hcApp,
+        false,              // languageLanguageOnly
+        "t21-admin",
+        local.proxyUrl!,
+        local.bootstrapUrl!,
+        undefined,          // relayUrl
+        false,              // enableMcp
+        undefined,          // mcpPort
+        false,              // dynamicClassTools
+        true,               // runHolochain
+        true,               // sharedStores
+        tenants.executorEnv(), // env
+        [],                 // initArgs
+        undefined,          // stdinFirstLine
+        t21ExecutorLogPath(runDir, n),
       ));
       const admin = new Ad4mClient(baseUrl(port), "t21-admin");
       await admin.agent.generate("passphrase");
@@ -209,14 +233,9 @@ async function startEnvironment(diffSyncHash: string): Promise<{
     }
 
     const user = async (node: { port: number; admin: Ad4mClient }, name: string) => {
-      const email = `t21-${name}@example.com`;
-      const created = await node.admin.agent.createUser(email, "password");
-      if (!created.success) throw new Error(`T21: creating ${name} failed: ${created.error}`);
-      await node.admin.runtime.setUserFreeAccess(email, true);
-      const token = await node.admin.agent.loginUser(email, "password");
-      const client = new Ad4mClient(baseUrl(node.port), token);
-      const did = (await client.agent.status()).did!;
-      return { client, user: { name, port: node.port, token, did } as CallUser };
+      const tenant = await tenants!.mint(node, `t21-${name}`);
+      await node.admin.runtime.setUserFreeAccess(tenant.did, true);
+      return { client: tenant.client, user: { name, port: node.port, token: tenant.token, did: tenant.did } as CallUser };
     };
     const alice = await user(nodes[0], "alice");
     const bob = await user(nodes[0], "bob");
@@ -309,7 +328,8 @@ async function joinWithAudio(user: CallUser, neighbourhoodUrl: string, room: str
     else count.unverified += 1;
     signals.set(link.author, count);
   };
-  await proxy.addSignalHandler(countSignal);
+  // createSession is a call on this client, so the signal subscription is on the wire ahead of it.
+  proxy.addSignalHandler(countSignal);
   const session = await proxy.createSession(room);
   const audio = syntheticAudio(toneHz);
   const call: Call = {
@@ -557,7 +577,7 @@ export async function runColocatedCall(config: T21Config): Promise<ScenarioResul
     samples,
     summary: passed
       ? `co-located pair found each other in ${metrics["colocated_roster_ms"]} ms with audio both ways, leave seen in ${metrics["leave_ms"]} ms; ` +
-        `mixed trio in ${metrics["mixed_roster_ms"]} ms with audio on every pair`
+        `mixed trio in ${metrics["mixed_roster_ms"]} ms with audio on every pair in ${metrics["mixed_audio_ms"]} ms`
       : `FAILED: ${failures.join("; ")} — ${JSON.stringify(metrics)}`,
   };
 }

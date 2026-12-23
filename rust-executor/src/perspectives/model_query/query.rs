@@ -14,14 +14,15 @@ use super::getters::evaluate_getters;
 use super::hydration::{
     filter_properties, group_results_by_source, hydrate_instances, ALWAYS_KEPT,
 };
+use super::index_path;
 use super::link_author::refuse_unanswerable_link_author;
 use super::links::{attach_links, resolve_link_keys};
 use super::projection::resolve_projections;
 use super::relations::{resolve_includes_recursive, resolve_reverse_relations};
 use super::sparql_builder::{
-    all_where_pushable, build_count_sparql, build_instance_sparql, level_limits,
-    link_status_filter, local_status_filter, per_anchor_limit, proof_valid_filter, LinkGuard,
-    ANCHOR_VAR,
+    all_where_pushable, build_count_sparql, build_instance_sparql, created_at_query, ids_query,
+    level_limits, link_status_filter, local_status_filter, per_anchor_limit, proof_valid_filter,
+    LinkGuard, ANCHOR_VAR,
 };
 use super::types::{
     InstanceQueryPlan, ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, Scope,
@@ -219,12 +220,13 @@ pub(super) fn order_fully_pushable(
         Some(order) => {
             order.len() == 1 && {
                 let name = &order[0].0;
-                if name == "timestamp" || name == "createdAt" || name == "updatedAt" {
-                    true
-                } else if shape
-                    .properties
-                    .iter()
-                    .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
+                if name == "timestamp"
+                    || name == "createdAt"
+                    || name == "updatedAt"
+                    || shape
+                        .properties
+                        .iter()
+                        .any(|p| p.name == *name && !p.is_collection && !p.predicate.is_empty())
                 {
                     true
                 } else if name.starts_with('$') {
@@ -464,7 +466,24 @@ pub async fn execute_model_query_stopped(
     query_input: &ModelQueryInput,
     resolver: &dyn ShapeResolver,
 ) -> Result<ModelQueryResult, Error> {
-    execute_model_query_inner(stop, store, shape, query_input, resolver, 0).await
+    // `query_timing` (see `SparqlStore::query`): the input is formatted only when it is logged.
+    let started =
+        log::log_enabled!(target: "query_timing", log::Level::Debug).then(std::time::Instant::now);
+    let result = execute_model_query_inner(stop, store, shape, query_input, resolver, 0).await;
+    if let Some(started) = started {
+        // The input is not logged: its `where` values and ids stay out of the call diagnostics.
+        // `rpc.slow` has the query's shape.
+        crate::call_diag::emit(
+            log::Level::Debug,
+            "query_timing",
+            "model.query",
+            &[
+                ("ms", started.elapsed().as_millis().to_string()),
+                ("class", shape.target_class.to_string()),
+            ],
+        );
+    }
+    result
 }
 
 /// Refuse a scope that combines options with no single meaning.
@@ -531,10 +550,9 @@ fn refuse_unanswerable_scope(query_input: &ModelQueryInput) -> Result<(), Error>
 
 /// The id phase of [`execute_model_query_inner`] on its own: every record in
 /// scope that passes `where`, as the rows of the two-phase plan's first query
-/// with no window — `?source` and the binding `sort_key` sorts on
-/// (`?_first_ts` for [`SortKey::Timestamp`] and [`SortKey::CreatedAt`],
-/// `?_sort_num` / `?_sort_str` for
-/// [`SortKey::Property`]). Nothing is hydrated. A union over several classes
+/// with no window — `?source` and the binding the order sorts on: `?_sort_num` /
+/// `?_sort_str` for the value of `property`, or `?_first_ts`, the creation time, with
+/// none (see [`created_at_query`]). Nothing is hydrated. A union over several classes
 /// pages on these and hydrates only its page.
 ///
 /// `None` when the store cannot answer the read on its own: a `where` that is
@@ -546,7 +564,7 @@ pub(super) async fn select_ids(
     shape: &ModelShape,
     query_input: &ModelQueryInput,
     resolver: &dyn ShapeResolver,
-    sort_key: SortKey,
+    property: Option<&str>,
 ) -> Result<Option<Vec<Value>>, Error> {
     refuse_unanswerable_scope(query_input)?;
     let walked_input = with_walk(stop, store, query_input)?;
@@ -558,8 +576,30 @@ pub(super) async fn select_ids(
     {
         return Ok(None);
     }
+    let Some(predicate) = property else {
+        // The kind's ids first, then their creation times (see `ids_query_of`).
+        let ids = match ids_query(shape, query_input, Some(resolver)) {
+            Some(ids_query) => {
+                let rows: Vec<Value> =
+                    serde_json::from_str(&store.query_async(stop, &ids_query).await?)?;
+                let ids: Vec<String> = rows
+                    .iter()
+                    .filter_map(|r| r["source"].as_str().map(str::to_string))
+                    .collect();
+                if ids.is_empty() {
+                    return Ok(Some(vec![]));
+                }
+                Some(ids)
+            }
+            None => None,
+        };
+        let sparql = created_at_query(shape, query_input, Some(resolver), ids.as_deref());
+        return Ok(Some(serde_json::from_str(
+            &store.query_async(stop, &sparql).await?,
+        )?));
+    };
     let pagination = SparqlPagination {
-        sort_key,
+        sort_key: SortKey::Property(predicate.to_string()),
         direction: OrderDirection::ASC,
         offset: None,
         limit: None,
@@ -589,6 +629,11 @@ pub(super) async fn execute_model_query_inner(
     resolver: &dyn ShapeResolver,
     depth: u8,
 ) -> Result<ModelQueryResult, Error> {
+    #[cfg(test)]
+    if depth == 0 {
+        let include_unverified = query_input.include_unverified == Some(true);
+        super::test_helpers::ensure_type_rules(store, &[shape], resolver, include_unverified);
+    }
     if depth > MAX_INCLUDE_DEPTH {
         log::warn!(
             "Include resolution depth {} exceeded for class '{}'; returning empty",
@@ -874,6 +919,8 @@ pub(super) async fn execute_model_query_inner(
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
     let mut pagination_source_order: Option<Vec<String>> = None;
+    // The scope's size when the scope index gave the page (see `index_path`).
+    let mut index_total: Option<usize> = None;
     // Cursor mode: size of the id page and its last `(first timestamp, id)`.
     let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
@@ -908,24 +955,44 @@ pub(super) async fn execute_model_query_inner(
                     .await?
                 }
                 _ => {
-                    let page_json = store.query_async(stop, &pagination_subquery).await?;
-                    let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
-                    if let Some(n) = anchor_limit {
-                        slice_per_anchor(&mut page_results, n);
+                    // The scope index gives the page when the store applies the
+                    // window and the query is one it answers exactly; otherwise
+                    // the SPARQL id phase does. The index does not page by a
+                    // cursor, so a cursor query always takes the id phase.
+                    let indexed = match &sparql_pagination {
+                        Some(pg)
+                            if window_pushed
+                                && anchor_limit.is_none()
+                                && walk.is_none()
+                                && keyset.is_none() =>
+                        {
+                            index_path::index_page(stop, store, shape, query_input, pg)?
+                        }
+                        _ => None,
+                    };
+                    if let Some(page) = indexed {
+                        index_total = page.total;
+                        page.ids
+                    } else {
+                        let page_json = store.query_async(stop, &pagination_subquery).await?;
+                        let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
+                        if let Some(n) = anchor_limit {
+                            slice_per_anchor(&mut page_results, n);
+                        }
+                        if keyset.is_some() {
+                            let last = page_results.last().and_then(|r| {
+                                Some((
+                                    r["_first_ts"].as_str()?.to_string(),
+                                    r["source"].as_str()?.to_string(),
+                                ))
+                            });
+                            page_tail = Some((page_results.len(), last));
+                        }
+                        page_results
+                            .iter()
+                            .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
+                            .collect()
                     }
-                    if keyset.is_some() {
-                        let last = page_results.last().and_then(|r| {
-                            Some((
-                                r["_first_ts"].as_str()?.to_string(),
-                                r["source"].as_str()?.to_string(),
-                            ))
-                        });
-                        page_tail = Some((page_results.len(), last));
-                    }
-                    page_results
-                        .iter()
-                        .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
-                        .collect()
                 }
             };
 
@@ -934,20 +1001,14 @@ pub(super) async fn execute_model_query_inner(
             if ordered_ids.is_empty() {
                 vec![]
             } else {
-                let source_ids: Vec<String> = ordered_ids
-                    .iter()
-                    .filter_map(|s| validate_iri(s).ok().map(|s| s.to_string()))
-                    .collect();
-
-                if source_ids.is_empty() {
-                    vec![]
-                } else {
-                    let source_constraint = values_or_str_filter("source", &source_ids);
-                    let local_status = local_status_filter(shape);
-                    let link_status = link_status_filter(query_input.link_status.as_ref());
-                    let proof_valid = proof_valid_filter(query_input.include_unverified);
-                    let property_sparql = format!(
-                        r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
+                // Every id the store answered, whatever its text: an id that cannot sit in `<…>`
+                // (a space, a quote) is matched by `STR`, escaped.
+                let source_constraint = values_or_str_filter("source", &ordered_ids);
+                let local_status = local_status_filter(shape);
+                let link_status = link_status_filter(query_input.link_status.as_ref());
+                let proof_valid = proof_valid_filter(query_input.include_unverified);
+                let property_sparql = format!(
+                    r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
     {source_constraint}
 {predicate_filter}    ?source ?predicate ?target .
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -955,10 +1016,9 @@ pub(super) async fn execute_model_query_inner(
     ?_reifier <ad4m://ontology/author> ?author .
     ?_reifier <ad4m://ontology/timestamp> ?timestamp .
 {link_status}{proof_valid}{local_status}}}"#
-                    );
-                    let result_json = store.query_async(stop, &property_sparql).await?;
-                    serde_json::from_str(&result_json)?
-                }
+                );
+                let result_json = store.query_async(stop, &property_sparql).await?;
+                serde_json::from_str(&result_json)?
             }
         }
     };
@@ -1071,6 +1131,8 @@ pub(super) async fn execute_model_query_inner(
     } else if walk.is_some() {
         Some(instances.len())
     } else if let Some(total) = page_total {
+        Some(total)
+    } else if let Some(total) = index_total {
         Some(total)
     } else if sparql_pagination.is_some() {
         if let Some(count_sparql) = build_count_sparql(shape, query_input, Some(resolver)) {
@@ -1309,6 +1371,7 @@ fn read_before_window(query: &ModelQueryInput) -> HashSet<String> {
 /// property with a non-`None` `resolve_language` falls in this bucket:
 ///   - `Some("literal")` → signed-envelope literal (per-value provenance).
 ///   - `Some(<addr>)`    → expression on that custom language.
+///
 /// Values stored as deterministic `literal:` IRIs (i.e. `resolve_language ==
 /// None`) are left untouched by the per-value check below.
 ///

@@ -50,7 +50,6 @@ import {
   extractMcpResultData,
   buildWakeMessage,
   postWake,
-  loginViaEmailVerification,
   type PluginConfig,
   type WakerSubscription,
   type McpTool,
@@ -78,6 +77,7 @@ import ad4mPlugin, {
   restoreSavedSubscriptions,
   retryParkedSubscriptions,
   savedByAnOlderExecutor,
+  DEPRECATED_CONFIG_KEYS,
 } from "./index";
 import { STATIC_TOOL_DEFS } from "./staticToolDefs";
 import { WakerSubscriptionManager, hintFor } from "./wakerSubscriptionManager";
@@ -1567,82 +1567,6 @@ describe("mcpCallTool", () => {
 // extractMcpResultData
 // ---------------------------------------------------------------------------
 
-describe("loginViaEmailVerification (auth-both fallback)", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("exchanges an email code for a JWT via verify_email_code", async () => {
-    let n = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      n++;
-      // 1: request_login_verification, 2: verify_email_code → token
-      const payload = n === 1 ? { success: true } : { token: "jwt-xyz" };
-      return fakeJsonResponse({
-        jsonrpc: "2.0",
-        id: 1,
-        result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
-      });
-    });
-    const token = await loginViaEmailVerification(
-      makeMockLogger(),
-      "http://localhost:3001/mcp",
-      "a@b.c",
-      "sess",
-      async () => "123456",
-    );
-    expect(token).toBe("jwt-xyz");
-    expect(n).toBe(2);
-  });
-
-  it("sends verification_type, not type, and skips the login request for a signup code", async () => {
-    const bodies: any[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init: any) => {
-      bodies.push(JSON.parse(init.body));
-      return fakeJsonResponse({
-        jsonrpc: "2.0",
-        id: 1,
-        result: { content: [{ type: "text", text: JSON.stringify({ token: "jwt-signup" }) }] },
-      });
-    });
-    const token = await loginViaEmailVerification(
-      makeMockLogger(),
-      "http://localhost:3001/mcp",
-      "a@b.c",
-      "sess",
-      async () => "123456",
-      "signup",
-    );
-    expect(token).toBe("jwt-signup");
-    // signup already emailed a signup-typed code — no login code is requested.
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0].params.name).toBe("verify_email_code");
-    expect(bodies[0].params.arguments).toMatchObject({
-      email: "a@b.c",
-      code: "123456",
-      verification_type: "signup",
-    });
-    expect(bodies[0].params.arguments.type).toBeUndefined();
-  });
-
-  it("returns null when no code is entered (does not call verify_email_code)", async () => {
-    let n = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      n++;
-      return fakeJsonResponse({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{}" }] } });
-    });
-    const token = await loginViaEmailVerification(
-      makeMockLogger(),
-      "http://localhost:3001/mcp",
-      "a@b.c",
-      "sess",
-      async () => "",
-    );
-    expect(token).toBeNull();
-    expect(n).toBe(1); // only request_login_verification, not verify_email_code
-  });
-});
-
 describe("extractMcpResultData", () => {
   it("extracts and parses JSON from content[0].text", () => {
     const result = {
@@ -1922,7 +1846,6 @@ describe("ad4mPlugin", () => {
     const neverResolves = vi.fn(() => new Promise(() => {}));
     vi.doMock("@coasys/ad4m", () => ({
       Ad4mClient: vi.fn(() => makeMockAd4mClient({ status: neverResolves })),
-      QuerySubscriptionProxy: vi.fn(),
     }));
 
     const mockApi = {
@@ -2022,6 +1945,52 @@ describe("ad4mPlugin", () => {
     await expect(withTimeout(Promise.resolve("ok"), 1000, "[test] fast")).resolves.toBe(
       "ok",
     );
+  });
+
+  it("accepts the removed multi-user keys in its schema, ignores them and warns", async () => {
+    // The schema is strict (additionalProperties false), and OpenClaw refuses a
+    // config that fails it, which stops the whole Gateway. `ad4m-setup` once
+    // wrote multiUser and email into configs, so the keys stay in the schema.
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "openclaw.plugin.json"), "utf8"),
+    );
+    expect(manifest.configSchema.additionalProperties).toBe(false);
+    for (const key of DEPRECATED_CONFIG_KEYS) {
+      expect(manifest.configSchema.properties[key]?.deprecated, key).toBe(true);
+    }
+    expect(manifest.uiHints.password?.sensitive).toBe(true);
+
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No executor"));
+    const quiet = makeMockLogger();
+    await ad4mPlugin({
+      pluginConfig: { mode: "external", mcpEndpoint: "http://localhost:3001/mcp", token: "test-cred" },
+      logger: quiet,
+      registerTool: vi.fn(),
+      registerService: vi.fn(),
+      registerCli: vi.fn(),
+    });
+    expect(quiet.warn.mock.calls.some((c: any[]) => String(c[0]).includes("multi-user"))).toBe(false);
+
+    const logger = makeMockLogger();
+    await ad4mPlugin({
+      pluginConfig: {
+        mode: "external",
+        mcpEndpoint: "http://localhost:3001/mcp",
+        token: "test-cred",
+        multiUser: true,
+        email: "bot@example.com",
+        password: "not-a-real-password",
+      },
+      logger,
+      registerTool: vi.fn(),
+      registerService: vi.fn(),
+      registerCli: vi.fn(),
+    });
+    const warned = logger.warn.mock.calls.map((c: any[]) => String(c[0]));
+    const warning = warned.find((w) => w.includes("multi-user"));
+    expect(warning).toContain("multiUser, email, password");
+    // The warning names the keys, never their values.
+    expect(warned.join("\n")).not.toContain("not-a-real-password");
   });
 
   it("registers expected tools and services", async () => {
@@ -2330,17 +2299,11 @@ describe("ad4mPlugin", () => {
 
     // A connected waker whose executor accepted the socket but never answers
     // the subscribe RPC: the subscribe tools used to hang here with no trace.
+    const hanging = makeLiveClient({}, { querySparql: vi.fn() });
+    hanging.gate.text = hanging.gate.mentions = () => new Promise(() => {});
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: { querySparql: vi.fn() },
+      perspectiveClient: hanging.client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: vi.fn(function () {
-        return {
-          initialized: Promise.resolve(),
-          subscribe: vi.fn(() => new Promise<void>(() => {})),
-          dispose: vi.fn(),
-          onResult: vi.fn(),
-        };
-      }),
       debounceMs: 10,
       subscribeTimeoutMs: 50,
       retryPendingMs: 60_000,
@@ -2358,7 +2321,7 @@ describe("ad4mPlugin", () => {
       });
       const text: string = result.content[0].text;
       expect(text).toMatch(
-        /^Error: Waker subscription mention-persp-uuid-1 failed: subscribe handshake timed out after 50ms/,
+        /^Error: Waker subscription mention-persp-uuid-1 failed: subscription opening timed out after 50ms/,
       );
       expect(text).toContain("re-attempting within 60s");
       expect(text).toContain("(waker executor: http://marvin.example:12200)");
@@ -2412,19 +2375,12 @@ describe("ad4mPlugin", () => {
       registerService: vi.fn(),
       registerCli: vi.fn(),
     });
-    const opened: any[][] = [];
+    const live = makeLiveClient({}, { modelQuery: vi.fn() });
+    // `[uuid, { className, queryJson }, options]` per live query opened.
+    const opened = live.client.subscribe.mock.calls;
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: { modelQuery: vi.fn() },
+      perspectiveClient: live.client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: vi.fn(function (...args: any[]) {
-        opened.push(args);
-        return {
-          initialized: Promise.resolve(),
-          subscribe: vi.fn(() => Promise.resolve()),
-          dispose: vi.fn(),
-          onResult: vi.fn(),
-        };
-      }),
       onWake: () => {},
     });
     _setSubscriptionManagerForTests(manager);
@@ -2451,7 +2407,7 @@ describe("ad4mPlugin", () => {
       did: "did:key:zTest",
       subscription: { id: "mention-persp-uuid-1", perspective: "persp-uuid-1", query },
     });
-    expect(opened.map((args) => [args[0], args[1], args[3]])).toEqual([
+    expect(opened.map(([uuid, target]) => [uuid, target.queryJson, target.className])).toEqual([
       ["persp-uuid-1", query, "ad4m://TextContent"],
       ["persp-uuid-1", mentionQuery, "ad4m://Mentioning"],
     ]);
@@ -2481,8 +2437,8 @@ describe("ad4mPlugin", () => {
       subscription: { id: "mention-persp-uuid-1", perspective: "persp-uuid-1", query },
     };
     try {
-      // Not saved: the manager decides, from the text query's opening result.
-      expect((await subscribeToMentions(config)).active.map((s) => s.textHistoryRead)).toEqual([undefined]);
+      // Not saved: the manager decides, from the text query's opening result, which it read.
+      expect((await subscribeToMentions(config)).active.map((s) => s.textHistoryRead)).toEqual([true]);
       // Saved after its text query read its history: a mention found only through its text
       // while the waker was down still wakes after the restart.
       parkSubscription(
@@ -2556,21 +2512,12 @@ describe("ad4mPlugin", () => {
       registerCli: vi.fn(),
     });
 
-    let deliver: ((result: any) => void) | undefined;
-    const constructed: any[][] = [];
+    const live = makeLiveClient({}, { modelQuery: vi.fn() });
+    const constructed = live.client.subscribe.mock.calls;
     const wakes: any[] = [];
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: { modelQuery: vi.fn() },
+      perspectiveClient: live.client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: vi.fn(function (...args: any[]) {
-        constructed.push(args);
-        return {
-          initialized: Promise.resolve(),
-          subscribe: vi.fn(() => Promise.resolve()),
-          dispose: vi.fn(),
-          onResult: vi.fn((cb: any) => { deliver = cb; }),
-        };
-      }),
       debounceMs: 10,
       onWake: (_sub, result) => { wakes.push(result); },
     });
@@ -2585,14 +2532,15 @@ describe("ad4mPlugin", () => {
       // No hard-coded child class.
       expect(asked[0].class_name).not.toBe("Message");
       // A model subscription over Container, not has_child SPARQL.
-      expect(constructed[0][1]).toBe(JSON.stringify({ where: { id: "we://call/1" }, properties: ["children"] }));
-      expect(constructed[0][3]).toBe("ad4m://Container");
+      expect(constructed[0][1]).toEqual({
+        className: "ad4m://Container",
+        queryJson: JSON.stringify({ where: { id: "we://call/1" }, properties: ["children"] }),
+      });
       expect(manager.getActive()[0].className).toBe("ad4m://Container");
 
       // A TextBlock (not a Message) lands under the call: it wakes.
-      deliver!({ instances: [{ id: "we://call/1", children: ["we://text-block/1"] }], totalCount: 1 });
-      await new Promise((r) => setTimeout(r, 50));
-      expect(wakes).toHaveLength(1);
+      live.deliver({ instances: [{ id: "we://call/1", children: ["we://text-block/1"] }], totalCount: 1 });
+      await vi.waitFor(() => expect(wakes).toHaveLength(1));
       expect(wakes[0].instances[0].children).toEqual(["we://text-block/1"]);
     } finally {
       manager.disposeAll();
@@ -2642,17 +2590,11 @@ describe("ad4mPlugin", () => {
     };
     ad4mPlugin(mockApi);
 
+    const hanging = makeLiveClient({}, { querySparql: vi.fn() });
+    hanging.gate.text = hanging.gate.mentions = () => new Promise(() => {});
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: { querySparql: vi.fn() },
+      perspectiveClient: hanging.client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: vi.fn(function () {
-        return {
-          initialized: Promise.resolve(),
-          subscribe: vi.fn(() => new Promise<void>(() => {})),
-          dispose: vi.fn(),
-          onResult: vi.fn(),
-        };
-      }),
       debounceMs: 10,
       subscribeTimeoutMs: 50,
       retryPendingMs: 60_000,
@@ -3261,272 +3203,7 @@ describe("ad4mPlugin", () => {
     mcpService!.stop();
   });
 
-  it("obtains JWT via email/password login using AD4M_PASSWORD env var (no plaintext in config)", async () => {
-    const registeredServices: Array<{
-      id: string;
-      start: Function;
-      stop: Function;
-    }> = [];
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, opts) => {
-      const body = JSON.parse((opts as any).body as string);
-      if (body.method === "initialize") {
-        return new Response(
-          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { serverInfo: { name: "ad4m" } } }),
-          { status: 200, headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-env" } },
-        );
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response(null, { status: 200 });
-      }
-      if (body.method === "tools/call" && body.params?.name === "login_email") {
-        return fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: { content: [{ type: "text", text: JSON.stringify({ token: "jwt-from-env" }) }] },
-        });
-      }
-      if (body.method === "tools/list") {
-        return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
-      }
-      return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: {} });
-    });
-
-    const priorEnv = process.env.AD4M_PASSWORD;
-    process.env.AD4M_PASSWORD = "env-secret";
-
-    try {
-      const mockApi = {
-        pluginConfig: {
-          mode: "external",
-          mcpEndpoint: "http://localhost:3001/mcp",
-          email: "bot@agent.local",
-          // NOTE: no `password` field — proves the env var alone is enough
-        },
-        logger: makeMockLogger(),
-        registerTool: vi.fn(),
-        registerService: vi.fn((svc: any) => registeredServices.push(svc)),
-        registerCli: vi.fn(),
-      };
-
-      await ad4mPlugin(mockApi);
-      const mcpService = registeredServices.find((s) => s.id === "ad4m-mcp");
-      await mcpService!.start(makeServiceCtx());
-
-      const loginCall = (globalThis.fetch as any).mock.calls.find((c: any[]) => {
-        const b = JSON.parse(c[1]?.body || "{}");
-        return b.method === "tools/call" && b.params?.name === "login_email";
-      });
-      expect(loginCall).toBeDefined();
-      expect(JSON.parse(loginCall[1].body).params.arguments.password).toBe("env-secret");
-
-      mcpService!.stop();
-    } finally {
-      if (priorEnv === undefined) delete process.env.AD4M_PASSWORD;
-      else process.env.AD4M_PASSWORD = priorEnv;
-    }
-  });
-
-  it("obtains JWT via email/password login when multiUser config has credentials", async () => {
-    const registeredServices: Array<{
-      id: string;
-      start: Function;
-      stop: Function;
-    }> = [];
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, opts) => {
-      const body = JSON.parse((opts as any).body as string);
-      if (body.method === "initialize") {
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: { serverInfo: { name: "ad4m" } },
-          }),
-          {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json",
-              "Mcp-Session-Id": "sess-mu",
-            },
-          },
-        );
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response(null, { status: 200 });
-      }
-      if (
-        body.method === "tools/call" &&
-        body.params?.name === "login_email"
-      ) {
-        return fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            content: [
-              { type: "text", text: JSON.stringify({ token: "jwt-multiuser" }) },
-            ],
-          },
-        });
-      }
-      if (body.method === "tools/list") {
-        return fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: { tools: [] },
-        });
-      }
-      return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: {} });
-    });
-
-    const mockApi = {
-      pluginConfig: {
-        mode: "external",
-        mcpEndpoint: "http://localhost:3001/mcp",
-        // email + password → triggers multi-user login in obtainJwtFromExecutor
-        email: "bot@agent.local",
-        password: "secret-pass",
-        // no token — forces JWT auto-auth
-      },
-      logger: makeMockLogger(),
-      registerTool: vi.fn(),
-      registerService: vi.fn((svc: any) => registeredServices.push(svc)),
-      registerCli: vi.fn(),
-    };
-
-    await ad4mPlugin(mockApi);
-
-    const mcpService = registeredServices.find((s) => s.id === "ad4m-mcp");
-    expect(mcpService).toBeDefined();
-    await mcpService!.start(makeServiceCtx());
-
-    const infoMsgs = mockApi.logger.info.mock.calls.map((c: any[]) => c[0]);
-    expect(infoMsgs.some((m: string) => m.includes("Email/password login successful"))).toBe(true);
-    expect(infoMsgs.some((m: string) => m.includes("Auth token ready"))).toBe(true);
-
-    // Verify login_email was called with the correct credentials
-    const fetchCalls = (globalThis.fetch as any).mock.calls;
-    const loginCall = fetchCalls.find((c: any[]) => {
-      const b = JSON.parse(c[1]?.body || "{}");
-      return b.method === "tools/call" && b.params?.name === "login_email";
-    });
-    expect(loginCall).toBeDefined();
-    const loginBody = JSON.parse(loginCall[1].body);
-    expect(loginBody.params.arguments.email).toBe("bot@agent.local");
-    expect(loginBody.params.arguments.password).toBe("secret-pass");
-
-    // Verify request_capability was NOT called (email/password took priority)
-    const capCall = fetchCalls.find((c: any[]) => {
-      const b = JSON.parse(c[1]?.body || "{}");
-      return b.method === "tools/call" && b.params?.name === "request_capability";
-    });
-    expect(capCall).toBeUndefined();
-
-    mcpService!.stop();
-  });
-
-  /**
-   * Drive the plugin's runtime email/password auth against a fake executor.
-   * `login` answers each login_email call in turn (the last answer repeats);
-   * `signup` answers every signup call. Returns the tool calls made, in order.
-   */
-  async function runEmailAuth(
-    login: Array<Record<string, unknown>>,
-    signup: Record<string, unknown>,
-  ) {
-    const registeredServices: Array<{ id: string; start: Function; stop: Function }> = [];
-    const calls: string[] = [];
-    let loginAttempt = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, opts) => {
-      const body = JSON.parse((opts as any).body as string);
-      if (body.method === "initialize") {
-        return new Response(
-          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { serverInfo: { name: "ad4m" } } }),
-          { status: 200, headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-su" } },
-        );
-      }
-      if (body.method === "notifications/initialized") {
-        return new Response(null, { status: 200 });
-      }
-      const reply = (data: Record<string, unknown>) =>
-        fakeJsonResponse({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: { content: [{ type: "text", text: JSON.stringify(data) }] },
-        });
-      if (body.method === "tools/call" && body.params?.name === "login_email") {
-        calls.push("login_email");
-        return reply(login[Math.min(loginAttempt++, login.length - 1)]);
-      }
-      if (body.method === "tools/call" && body.params?.name === "signup") {
-        calls.push("signup");
-        return reply(signup);
-      }
-      if (body.method === "tools/list") {
-        return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
-      }
-      return fakeJsonResponse({ jsonrpc: "2.0", id: body.id, result: {} });
-    });
-
-    const mockApi = {
-      pluginConfig: {
-        mode: "external",
-        mcpEndpoint: "http://localhost:3001/mcp",
-        email: "new-bot@agent.local",
-        password: "new-pass",
-      },
-      logger: makeMockLogger(),
-      registerTool: vi.fn(),
-      registerService: vi.fn((svc: any) => registeredServices.push(svc)),
-      registerCli: vi.fn(),
-    };
-    await ad4mPlugin(mockApi);
-    const mcpService = registeredServices.find((s) => s.id === "ad4m-mcp");
-    expect(mcpService).toBeDefined();
-    await mcpService!.start(makeServiceCtx());
-    mcpService!.stop();
-    return {
-      calls,
-      info: mockApi.logger.info.mock.calls.map((c: any[]) => String(c[0])),
-      warn: mockApi.logger.warn.mock.calls.map((c: any[]) => String(c[0])),
-    };
-  }
-
-  it("auto-signs up when login answers 'Invalid credentials' for an unknown user", async () => {
-    // The executor never says "user not found": login answers "Invalid
-    // credentials" whether the user is unknown or the password wrong (#989).
-    // e2e 2026-10-15: the plugin waited for "user not found" and never signed up.
-    const { calls, info } = await runEmailAuth(
-      [{ success: false, error: "Invalid credentials" }, { success: true, token: "jwt-after-signup" }],
-      { success: true, did: "did:key:z6Mk-new" },
-    );
-    expect(calls).toEqual(["login_email", "signup", "login_email"]);
-    expect(info.some((m) => m.includes("Signup successful"))).toBe(true);
-    expect(info.some((m) => m.includes("Login after signup successful"))).toBe(true);
-  });
-
-  it("reports the login error, not the signup one, when the user exists (wrong password)", async () => {
-    const { calls, info, warn } = await runEmailAuth(
-      [{ success: false, error: "Invalid credentials" }],
-      { success: false, error: "User already exists" },
-    );
-    // One signup probe, no second login, no loop.
-    expect(calls).toEqual(["login_email", "signup"]);
-    expect(info.some((m) => m.includes("Login after signup successful"))).toBe(false);
-    const failure = warn.find((m) => m.includes("Email login failed"));
-    expect(failure).toContain("Invalid credentials");
-    expect(failure).not.toContain("already exists");
-  });
-
-  it("does not sign up when login fails for a reason other than credentials", async () => {
-    const { calls } = await runEmailAuth(
-      [{ success: false, error: "Executor is locked" }],
-      { success: true, did: "did:key:z6Mk-new" },
-    );
-    expect(calls).toEqual(["login_email"]);
-  });
-
-  it("setup config snippet does NOT persist the password (security regression guard)", async () => {
+  it("setup config snippet does not log the token or the wake token (security regression guard)", async () => {
     const registeredClis: any[] = [];
     const registeredServices: any[] = [];
 
@@ -3556,14 +3233,14 @@ describe("ad4mPlugin", () => {
       if (body.method === "notifications/initialized") {
         return new Response(null, { status: 200 });
       }
-      if (body.method === "tools/call" && body.params?.name === "signup") {
+      if (body.method === "tools/call" && body.params?.name === "request_capability") {
         return fakeJsonResponse({
           jsonrpc: "2.0",
           id: body.id,
-          result: { content: [{ type: "text", text: JSON.stringify({ did: "did:key:z6Mkxyz" }) }] },
+          result: { content: [{ type: "text", text: JSON.stringify({ request_id: "req-1", code: "123456" }) }] },
         });
       }
-      if (body.method === "tools/call" && body.params?.name === "login_email") {
+      if (body.method === "tools/call" && body.params?.name === "generate_jwt") {
         return fakeJsonResponse({
           jsonrpc: "2.0",
           id: body.id,
@@ -3583,17 +3260,7 @@ describe("ad4mPlugin", () => {
     await runSetup(
       {
         hooks: { token: "wake-tok" },
-        plugins: {
-          entries: {
-            ad4m: {
-              config: {
-                multiUser: true,
-                email: "bot@test.local",
-                password: "super-secret-pass",
-              },
-            },
-          },
-        },
+        plugins: { entries: { ad4m: { config: {} } } },
       },
       setupLogger,
       "http://localhost:3001/mcp",
@@ -3615,25 +3282,13 @@ describe("ad4mPlugin", () => {
     // logging (redactForDisplay) and the log is asserted clean here.
     expect(allMsgs.some((m: string) => m.includes("jwt-secret"))).toBe(false);
     expect(allMsgs.some((m: string) => m.includes("wake-tok"))).toBe(false);
-    // The email is a setting, not a credential — it stays readable, otherwise
-    // the snippet is not useful to the operator.
-    expect(allMsgs.some((m: string) => m.includes("bot@test.local"))).toBe(true);
-
-    // The copyable config goes to a file. The file is the thing a user actually
-    // pastes from, so the password guard has to hold there too.
+    // The copyable config goes to a file: the thing a user actually pastes from.
     const snippetPath = path.join(snippetDir, "ad4m-setup-config.json");
     expect(fs.existsSync(snippetPath)).toBe(true);
     const written = fs.readFileSync(snippetPath, "utf-8");
     expect(written).toContain("jwt-secret");
-    expect(written).toContain("bot@test.local");
-    expect(written).not.toContain("super-secret-pass");
     // Owner-only: it holds a live JWT.
     expect(fs.statSync(snippetPath).mode & 0o777).toBe(0o600);
-
-    // And MUST NOT appear in any logged line either
-    for (const line of allMsgs) {
-      expect(line).not.toContain("super-secret-pass");
-    }
 
     if (prevConfigPath === undefined) {
       delete process.env.OPENCLAW_CONFIG_PATH;
@@ -3858,49 +3513,69 @@ const OLD_AND_LINK_ONLY = {
   },
 };
 
+type LivePath = "text" | "mentions";
+
 /**
- * A QuerySubscriptionProxy stand-in that opens on `opening`: the text query on `opening.text`,
- * the mention query (over Mentioning) on `opening.mentions`.
+ * The executor client a waker's live queries run over (the real `LiveQuery` on top): each
+ * `perspective.subscribe` replies with a value, `opening.text` for the text query and
+ * `opening.mentions` for the mention query (over Mentioning), once its `gate` (when set) settles:
+ * a gate that rejects fails the opening, one that never settles hangs it. `deliver` sends the
+ * text query's subscription an update, `deliverMentions` the mention query's. `base` is the rest
+ * of the client (`modelQuery`, ...).
  */
-const proxyOpeningOn = (opening: { text?: unknown; mentions?: unknown }) =>
-  vi.fn(function (...args: unknown[]) {
-    return {
-      initialized: Promise.resolve(),
-      subscribe: vi.fn(() => Promise.resolve()),
-      dispose: vi.fn(),
-      onResult: vi.fn(),
-      result: args[3] === "ad4m://Mentioning" ? opening.mentions : opening.text,
-    };
-  });
+function makeLiveClient(
+  opening: { text?: unknown; mentions?: unknown } = {},
+  base: Record<string, unknown> = {},
+) {
+  const updates: ((update: any) => void)[] = [];
+  const gate: Partial<Record<LivePath, () => Promise<unknown>>> = {};
+  const signals: AbortSignal[] = [];
+  const ids: Record<LivePath, string> = { text: "", mentions: "" };
+  const revisions: Record<LivePath, number> = { text: 0, mentions: 0 };
+  let opened = 0;
+  const empty = { instances: [], totalCount: 0 };
+  const client = {
+    ...base,
+    subscribe: vi.fn(async (_uuid: string, target: any, options?: { signal?: AbortSignal }) => {
+      const path: LivePath = target.className === "ad4m://Mentioning" ? "mentions" : "text";
+      if (options?.signal) signals.push(options.signal);
+      const subscriptionId = `${path}-${++opened}`;
+      await gate[path]?.();
+      ids[path] = subscriptionId;
+      revisions[path] = 0;
+      return { subscriptionId, revision: 0, result: opening[path] ?? empty };
+    }),
+    onQueryUpdate: vi.fn((listener: (update: any) => void) => {
+      updates.push(listener);
+      return () => {};
+    }),
+    onReconnect: vi.fn(() => () => {}),
+    disposeQuerySubscription: vi.fn(() => Promise.resolve(true)),
+    resyncSubscription: vi.fn(() => Promise.resolve()),
+  };
+  const send = (path: LivePath, result: unknown) => {
+    const update = { subscriptionId: ids[path], revision: ++revisions[path], result };
+    for (const listener of updates) listener(update);
+  };
+  return {
+    client,
+    gate,
+    /** Hand the text query's subscription `result` as its next value. */
+    deliver: (result: unknown) => send("text", result),
+    deliverMentions: (result: unknown) => send("mentions", result),
+    /** Whether a live query was disposed or an opening cancelled. */
+    ended: () => client.disposeQuerySubscription.mock.calls.length > 0 || signals.some((s) => s.aborted),
+  };
+}
 
 describe("WakerSubscriptionManager", () => {
   /**
-   * Create a mock QuerySubscriptionProxy that lets tests control onResult delivery: `deliver`
-   * reaches the subscription's query. A mention subscription's mention query gets a proxy of its
-   * own, which delivers nothing.
+   * A live-query client that lets tests control openings and updates ({@link makeLiveClient}):
+   * `deliver` reaches the subscription's text query. A mention subscription's mention query
+   * opens on its own: whether it opens decides whether the subscription opens (#1735).
    */
-  function makeMockProxy() {
-    let resultCallback: ((result: any) => void) | null = null;
-    const proxy = {
-      initialized: Promise.resolve(),
-      subscribe: vi.fn(() => Promise.resolve()),
-      dispose: vi.fn(),
-      onResult: vi.fn((cb: (result: any) => void) => {
-        resultCallback = cb;
-      }),
-    };
-    const mentionProxy = { ...proxy, onResult: vi.fn() };
-    return {
-      ProxyClass: vi.fn(function (...args: unknown[]) { return args[3] === "ad4m://Mentioning" ? mentionProxy : proxy; }),
-      proxy,
-      /** The mention query's proxy: whether it opens decides whether the subscription opens (#1735). */
-      mentionProxy,
-      /** Simulate the subscription delivering a result */
-      deliver: (result: any) => {
-        if (!resultCallback) throw new Error("onResult not registered yet");
-        resultCallback(result);
-      },
-    };
+  function makeMockLive(base: Record<string, unknown> = mockPerspectiveClientSimple) {
+    return makeLiveClient({}, base);
   }
 
   const noopLogger = {
@@ -3915,16 +3590,15 @@ describe("WakerSubscriptionManager", () => {
   };
 
   it("should throw when the executor rejects the subscription, and not keep it active", async () => {
-    const mock = makeMockProxy();
-    mock.proxy.subscribe = mock.mentionProxy.subscribe = vi.fn(() =>
+    const mock = makeMockLive();
+    mock.gate.text = mock.gate.mentions = vi.fn(() =>
       Promise.reject(new Error("RPC error 403: main key not found")),
     );
     const persisted: { subs: any[] } = { subs: [{ placeholder: true }] };
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       onWake: () => {},
       onPersist: (subs: any[]) => { persisted.subs = subs; },
@@ -3943,15 +3617,14 @@ describe("WakerSubscriptionManager", () => {
     expect(manager.has("mention-fail")).toBe(false);
     expect(manager.getActive()).toHaveLength(0);
     expect(persisted.subs).toHaveLength(0);
-    expect(mock.proxy.dispose).toHaveBeenCalled();
     // ...and it stays pending, because the caller asked to be enrolled
     expect(manager.getPending().map((s) => s.id)).toEqual(["mention-fail"]);
   });
 
   it("re-attempts a rejected subscription until the executor accepts it", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     let attempt = 0;
-    mock.mentionProxy.subscribe = vi.fn(() => {
+    mock.gate.mentions = vi.fn(() => {
       attempt += 1;
       // Fails while the wallet is locked, succeeds once it is unlocked.
       return attempt === 1
@@ -3960,9 +3633,8 @@ describe("WakerSubscriptionManager", () => {
     });
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       retryPendingMs: 20,
       onWake: () => {},
@@ -3988,15 +3660,14 @@ describe("WakerSubscriptionManager", () => {
   });
 
   it("stops re-attempting a subscription that was disposed", async () => {
-    const mock = makeMockProxy();
-    mock.proxy.subscribe = mock.mentionProxy.subscribe = vi.fn(() =>
+    const mock = makeMockLive();
+    mock.gate.text = mock.gate.mentions = vi.fn(() =>
       Promise.reject(new Error("RPC error 403: main key not found")),
     );
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       retryPendingMs: 20,
       onWake: () => {},
@@ -4014,23 +3685,22 @@ describe("WakerSubscriptionManager", () => {
     manager.dispose("mention-gone");
     expect(manager.getPending()).toHaveLength(0);
 
-    const attemptsAfterDispose = mock.proxy.subscribe.mock.calls.length;
+    const attemptsAfterDispose = mock.client.subscribe.mock.calls.length;
     await manager.retryPending();
-    expect(mock.proxy.subscribe.mock.calls.length).toBe(attemptsAfterDispose);
+    expect(mock.client.subscribe.mock.calls.length).toBe(attemptsAfterDispose);
   });
 
   it("times out a subscribe handshake the executor never answers, and keeps it pending (#1016)", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     // The executor accepted the socket but never replies to the subscribe
     // RPC. Nothing rejects, so before the deadline existed this await never
     // settled: the sub was neither active nor pending, the 30s re-attempt
     // never saw it, and the tool call died at the harness timeout instead.
-    mock.proxy.subscribe = mock.mentionProxy.subscribe = vi.fn(() => new Promise<void>(() => {}));
+    mock.gate.text = mock.gate.mentions = vi.fn(() => new Promise<void>(() => {}));
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       subscribeTimeoutMs: 50,
       retryPendingMs: 60_000,
@@ -4052,23 +3722,22 @@ describe("WakerSubscriptionManager", () => {
     expect(manager.getActive()).toHaveLength(0);
     expect(manager.getPending().map((s) => s.id)).toEqual(["mention-hang"]);
     // The proxy is dropped so a late answer backs out instead of registering.
-    expect(mock.proxy.dispose).toHaveBeenCalled();
+    expect(mock.ended()).toBe(true);
     manager.disposeAll();
   });
 
   it("re-attempts a timed-out subscription and enrolls it once the executor answers", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     let attempt = 0;
-    mock.mentionProxy.subscribe = vi.fn(() => {
+    mock.gate.mentions = vi.fn(() => {
       attempt += 1;
       // Hangs the first time, answers on the re-attempt.
       return attempt === 1 ? new Promise<void>(() => {}) : Promise.resolve();
     });
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       subscribeTimeoutMs: 30,
       retryPendingMs: 30,
@@ -4104,14 +3773,13 @@ describe("WakerSubscriptionManager", () => {
   });
 
   it("should ignore non-array results (e.g. false) and not store them as seen", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     const persisted: { seen: Record<string, string[]> } = { seen: {} };
     let wakeCount = 0;
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       onWake: () => { wakeCount++; },
       onPersist: (_subs, seenMessages) => { persisted.seen = seenMessages; },
@@ -4132,8 +3800,7 @@ describe("WakerSubscriptionManager", () => {
 
     // Deliver a real result — should fire
     mock.deliver(named('channel-1'));
-    await new Promise(r => setTimeout(r, 50));
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
     // Seen messages should contain the message address
     expect(persisted.seen["test-false"]).toContain("channel-1");
 
@@ -4141,13 +3808,12 @@ describe("WakerSubscriptionManager", () => {
   });
 
   it("should not re-wake for already-seen messages after restart", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     let wakeCount = 0;
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       onWake: () => { wakeCount++; },
       // Simulate persisted state with previously seen messages
@@ -4169,20 +3835,18 @@ describe("WakerSubscriptionManager", () => {
 
     // Deliver a new message — should wake
     mock.deliver(named('channel-1', 'channel-2'));
-    await new Promise(r => setTimeout(r, 50));
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
 
     manager.disposeAll();
   });
 
   it("should ignore null and undefined results", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     let wakeCount = 0;
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClientSimple,
+      perspectiveClient: mock.client,
       logger: { ...noopLogger },
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       onWake: () => { wakeCount++; },
     });
@@ -4204,14 +3868,13 @@ describe("WakerSubscriptionManager", () => {
 
     // Real result should still work after all the junk
     mock.deliver([{ target: "msg-1" }]);
-    await new Promise(r => setTimeout(r, 50));
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
 
     manager.disposeAll();
   });
 
   it("should resolve per-message parents via second query for mention subscriptions", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     let capturedMentions: any[] | undefined;
 
     // Mock perspectiveClient.modelQuery: the executor's Container answers
@@ -4231,13 +3894,12 @@ describe("WakerSubscriptionManager", () => {
     };
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClient,
+      perspectiveClient: Object.assign(mock.client, mockPerspectiveClient),
       logger: { ...noopLogger },
       debounceMs: 0,
       onWake: (_sub, _result, mentions) => {
         capturedMentions = mentions;
       },
-      QuerySubscriptionProxy: mock.ProxyClass,
     });
 
     await manager.subscribe({
@@ -4250,7 +3912,7 @@ describe("WakerSubscriptionManager", () => {
 
     // Mention rows name the mentioned record by `id`.
     mock.deliver(named('msg-1', 'msg-2'));
-    await new Promise(r => setTimeout(r, 50));
+    await vi.waitFor(() => expect(capturedMentions).toHaveLength(2));
 
     // Per message: one step in for its parents, one bounded walk for what is above them.
     expect(mockPerspectiveClient.modelQuery).toHaveBeenCalledTimes(4);
@@ -4268,7 +3930,7 @@ describe("WakerSubscriptionManager", () => {
   });
 
   it("should return empty parents array when parent resolution returns nothing", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     let capturedMentions: any[] | undefined;
 
     const mockPerspectiveClient = {
@@ -4276,13 +3938,12 @@ describe("WakerSubscriptionManager", () => {
     };
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClient,
+      perspectiveClient: Object.assign(mock.client, mockPerspectiveClient),
       logger: { ...noopLogger },
       debounceMs: 0,
       onWake: (_sub, _result, mentions) => {
         capturedMentions = mentions;
       },
-      QuerySubscriptionProxy: mock.ProxyClass,
     });
 
     await manager.subscribe({
@@ -4294,9 +3955,7 @@ describe("WakerSubscriptionManager", () => {
     });
 
     mock.deliver(named('msg-1'));
-    await new Promise(r => setTimeout(r, 50));
-
-    expect(capturedMentions).toHaveLength(1);
+    await vi.waitFor(() => expect(capturedMentions).toHaveLength(1));
     expect(capturedMentions![0].address).toBe("msg-1");
     expect(capturedMentions![0].parents).toEqual([]);
 
@@ -4304,7 +3963,7 @@ describe("WakerSubscriptionManager", () => {
   });
 
   it("should handle parent resolution failure gracefully with empty parents", async () => {
-    const mock = makeMockProxy();
+    const mock = makeMockLive();
     let capturedMentions: any[] | undefined;
     let wakeCount = 0;
 
@@ -4313,14 +3972,13 @@ describe("WakerSubscriptionManager", () => {
     };
 
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: mockPerspectiveClient,
+      perspectiveClient: Object.assign(mock.client, mockPerspectiveClient),
       logger: { ...noopLogger },
       debounceMs: 0,
       onWake: (_sub, _result, mentions) => {
         capturedMentions = mentions;
         wakeCount++;
       },
-      QuerySubscriptionProxy: mock.ProxyClass,
     });
 
     await manager.subscribe({
@@ -4332,10 +3990,9 @@ describe("WakerSubscriptionManager", () => {
     });
 
     mock.deliver(named('msg-1'));
-    await new Promise(r => setTimeout(r, 50));
 
     // Should still wake with empty parents for the message
-    expect(wakeCount).toBe(1);
+    await vi.waitFor(() => expect(wakeCount).toBe(1));
     expect(capturedMentions).toHaveLength(1);
     expect(capturedMentions![0].address).toBe("msg-1");
     expect(capturedMentions![0].parents).toEqual([]);
@@ -4352,17 +4009,13 @@ describe("WakerSubscriptionManager disposal races", () => {
     modelQuery: vi.fn(() => Promise.resolve({ instances: [], totalCount: 0 })),
   };
 
-  /** A proxy whose subscribe() only settles when the test says so. */
+  /** A client whose perspective.subscribe only answers when the test says so. */
   function makeSlowProxy() {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
-    const proxy = {
-      initialized: Promise.resolve(),
-      subscribe: vi.fn(() => gate),
-      dispose: vi.fn(),
-      onResult: vi.fn(),
-    };
-    return { ProxyClass: vi.fn(function () { return proxy; }), proxy, release };
+    const live = makeLiveClient({}, perspectiveClient);
+    live.gate.text = live.gate.mentions = () => gate;
+    return { ...live, release };
   }
 
   const sub: WakerSubscription = {
@@ -4376,9 +4029,8 @@ describe("WakerSubscriptionManager disposal races", () => {
   it("dispose() during subscribe() must not leave a live subscription behind", async () => {
     const mock = makeSlowProxy();
     const manager = new WakerSubscriptionManager({
-      perspectiveClient,
+      perspectiveClient: mock.client,
       logger: noopLogger(),
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       onWake: () => {},
     });
@@ -4390,15 +4042,14 @@ describe("WakerSubscriptionManager disposal races", () => {
 
     expect(manager.getActive()).toEqual([]);
     expect(manager.has(sub.id)).toBe(false);
-    expect(mock.proxy.dispose).toHaveBeenCalled();
+    expect(mock.ended()).toBe(true);
   });
 
   it("disposeAll() during subscribe() must not leave a live subscription behind", async () => {
     const mock = makeSlowProxy();
     const manager = new WakerSubscriptionManager({
-      perspectiveClient,
+      perspectiveClient: mock.client,
       logger: noopLogger(),
-      QuerySubscriptionProxy: mock.ProxyClass,
       debounceMs: 10,
       onWake: () => {},
     });
@@ -4410,22 +4061,17 @@ describe("WakerSubscriptionManager disposal races", () => {
 
     expect(manager.getActive()).toEqual([]);
     expect(manager.getPending()).toEqual([]);
-    expect(mock.proxy.dispose).toHaveBeenCalled();
+    expect(mock.ended()).toBe(true);
   });
 
   it("a subscription disposed mid-attempt is not re-queued as pending on failure", async () => {
     let reject!: (e: Error) => void;
     const gate = new Promise<void>((_r, rj) => { reject = rj; });
-    const proxy = {
-      initialized: Promise.resolve(),
-      subscribe: vi.fn(() => gate),
-      dispose: vi.fn(),
-      onResult: vi.fn(),
-    };
+    const live = makeLiveClient({}, perspectiveClient);
+    live.gate.text = live.gate.mentions = () => gate;
     const manager = new WakerSubscriptionManager({
-      perspectiveClient,
+      perspectiveClient: live.client,
       logger: noopLogger(),
-      QuerySubscriptionProxy: vi.fn(function () { return proxy; }),
       debounceMs: 10,
       onWake: () => {},
     });
@@ -4517,16 +4163,8 @@ describe("restoreSavedSubscription", () => {
     // the active nor the pending set, so the next persist deleted it.
     const persisted: { subs: WakerSubscription[] } = { subs: [] };
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: { querySparql: vi.fn() },
+      perspectiveClient: makeLiveClient({}, { querySparql: vi.fn() }).client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: vi.fn(function () {
-        return {
-          initialized: Promise.resolve(),
-          subscribe: vi.fn(() => Promise.resolve()),
-          dispose: vi.fn(),
-          onResult: vi.fn(),
-        };
-      }),
       debounceMs: 10,
       onWake: () => {},
       onPersist: (subs: WakerSubscription[]) => { persisted.subs = subs; },
@@ -4589,19 +4227,12 @@ describe("a mention subscription saved by an older executor", () => {
     persisted: { subs: WakerSubscription[]; seen?: Record<string, string[]> },
     previousSeenMessages: Record<string, string[]> = {},
   ) {
-    const constructed: any[][] = [];
+    const live = makeLiveClient({}, { querySparql: vi.fn(), modelQuery: vi.fn() });
+    // What was opened: `[uuid, { className, queryJson }, options]` per `perspective.subscribe`.
+    const constructed = live.client.subscribe.mock.calls;
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: { querySparql: vi.fn(), modelQuery: vi.fn() },
+      perspectiveClient: live.client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: vi.fn(function (...args: any[]) {
-        constructed.push(args);
-        return {
-          initialized: Promise.resolve(),
-          subscribe: vi.fn(() => Promise.resolve()),
-          dispose: vi.fn(),
-          onResult: vi.fn(),
-        };
-      }),
       debounceMs: 10,
       onWake: () => {},
       previousSeenMessages,
@@ -4638,13 +4269,14 @@ describe("a mention subscription saved by an older executor", () => {
         park,
       );
       // The text query over TextContent, and the mention query over Mentioning.
-      expect(constructed.map((args) => [args[1], args[3]])).toEqual([
+      expect(constructed.map(([, target]) => [target.queryJson, target.className])).toEqual([
         [current.query, "ad4m://TextContent"],
         [current.mentionQuery, "ad4m://Mentioning"],
       ]);
-      expect(manager.getActive()).toEqual([current]);
+      // It read the text query's opening result, so it is saved as having read its history.
+      expect(manager.getActive()).toEqual([{ ...current, textHistoryRead: true }]);
       expect(_parkedSubscriptionsForTests().size).toBe(0);
-      expect(persisted.subs).toEqual([current]);
+      expect(persisted.subs).toEqual([{ ...current, textHistoryRead: true }]);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("restoring it as saved"));
     } finally {
       manager.disposeAll();
@@ -4673,7 +4305,7 @@ describe("a mention subscription saved by an older executor", () => {
           );
         }
         // The manager would refuse it: nothing opens it.
-        expect(constructed.map((args) => args[3])).toEqual(["ad4m://Container"]);
+        expect(constructed.map(([, target]) => target.className)).toEqual(["ad4m://Container"]);
         expect(manager.getActive().map((s) => s.id)).toEqual(["children-p"]);
         expect(manager.getPending()).toEqual([]);
         // The children subscription's persist keeps the older one on disk.
@@ -4701,7 +4333,7 @@ describe("a mention subscription saved by an older executor", () => {
         ...MENTION_CONFIG,
       };
       await manager.subscribe(current);
-      expect(persisted.subs).toEqual([current]);
+      expect(persisted.subs).toEqual([{ ...current, textHistoryRead: true }]);
       expect(_parkedSubscriptionsForTests().size).toBe(0);
     } finally {
       manager.disposeAll();
@@ -4722,9 +4354,8 @@ describe("a mention subscription saved by an older executor", () => {
     // subscription opens and persists.
     let state = loadWakerState(stateDir);
     const first = new WakerSubscriptionManager({
-      perspectiveClient,
+      perspectiveClient: makeLiveClient({}, perspectiveClient).client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: proxyOpeningOn({}),
       debounceMs: 10,
       onWake: () => {},
       previousSeenMessages: state.seenMessages,
@@ -4760,9 +4391,8 @@ describe("a mention subscription saved by an older executor", () => {
       ...MENTION_CONFIG,
     };
     const second = new WakerSubscriptionManager({
-      perspectiveClient,
+      perspectiveClient: makeLiveClient(OLD_AND_LINK_ONLY, perspectiveClient).client,
       logger: makeMockLogger(),
-      QuerySubscriptionProxy: proxyOpeningOn(OLD_AND_LINK_ONLY),
       debounceMs: 10,
       onWake: (_sub, _result, mentions) => {
         woken.push((mentions ?? []).map((m) => m.address));
@@ -4796,9 +4426,8 @@ describe("a mention subscription saved by an older executor", () => {
       const state = loadWakerState(stateDir);
       const woken: string[][] = [];
       const manager = new WakerSubscriptionManager({
-        perspectiveClient: { querySparql: vi.fn(), modelQuery: vi.fn().mockResolvedValue([]) },
+        perspectiveClient: makeLiveClient(opening, { querySparql: vi.fn(), modelQuery: vi.fn().mockResolvedValue([]) }).client,
         logger: makeMockLogger(),
-        QuerySubscriptionProxy: proxyOpeningOn(opening),
         debounceMs: 10,
         onWake: (_sub, _result, mentions) => {
           woken.push((mentions ?? []).map((m) => m.address));
@@ -4859,10 +4488,9 @@ describe("a mention subscription saved by an older executor", () => {
     saveWakerState(stateDir, [textQuery, children], { [textQuery.id]: ["msg-old"] });
     const state = loadWakerState(stateDir);
     const manager = new WakerSubscriptionManager({
-      perspectiveClient: { querySparql: vi.fn(), modelQuery: vi.fn().mockResolvedValue([]) },
+      perspectiveClient: makeLiveClient(OLD_AND_LINK_ONLY, { querySparql: vi.fn(), modelQuery: vi.fn().mockResolvedValue([]) }).client,
       logger: makeMockLogger(),
       // msg-new holds no name, only the we://mention link to the DID.
-      QuerySubscriptionProxy: proxyOpeningOn(OLD_AND_LINK_ONLY),
       debounceMs: 10,
       onWake: (_sub, _result, mentions) => {
         woken.push((mentions ?? []).map((m) => m.address));
@@ -5136,7 +4764,6 @@ describe("hasLiveCredential", () => {
   it("is true for any live credential, not just a JWT", () => {
     expect(hasLiveCredential({ token: "eyJhbGciOi" })).toBe(true);
     expect(hasLiveCredential({ wakeToken: "ec066fed2525d2654ac9cdbd33eb0ec5" })).toBe(true);
-    expect(hasLiveCredential({ password: "hunter2" })).toBe(true);
     expect(hasLiveCredential({ agentPassphrase: "aRealGeneratedPassphrase" })).toBe(true);
   });
 
@@ -5151,12 +4778,11 @@ describe("hasLiveCredential", () => {
   it("agrees with the manifest about which fields are secret", () => {
     // Two lists answer "what is secret here": hasLiveCredential, which decides
     // whether a snippet may be printed, and uiHints.sensitive, which decides
-    // whether a UI masks the field. They drifted once — `password` was in the
-    // first and missing from the second. This fails if they drift again.
+    // whether a UI masks the field. This fails if they drift.
     const manifest = JSON.parse(
       fs.readFileSync(path.join(__dirname, "openclaw.plugin.json"), "utf8"),
     );
-    for (const field of ["token", "wakeToken", "password", "agentPassphrase"]) {
+    for (const field of ["token", "wakeToken", "agentPassphrase"]) {
       expect(hasLiveCredential({ [field]: "a-real-value" })).toBe(true);
       expect(manifest.uiHints?.[field]?.sensitive, `uiHints.${field}.sensitive`).toBe(true);
     }
@@ -5198,14 +4824,12 @@ describe("redactForDisplay", () => {
     const shown = redactForDisplay({
       token: "eyJhbGciOiJIUzI1NiJ9.real",
       wakeToken: realWakeToken,
-      password: "hunter2",
       agentPassphrase: "aRealGeneratedPassphrase",
     });
     const serialized = JSON.stringify(shown);
     for (const secret of [
       "eyJhbGciOiJIUzI1NiJ9.real",
       realWakeToken,
-      "hunter2",
       "aRealGeneratedPassphrase",
     ]) {
       expect(serialized).not.toContain(secret);

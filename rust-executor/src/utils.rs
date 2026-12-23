@@ -1,12 +1,24 @@
 use dirs::home_dir;
+#[cfg(not(target_arch = "wasm32"))]
 use portpicker;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 static LANGUAGES_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-pub(crate) fn ad4m_data_directory() -> PathBuf {
-    home_dir().unwrap().join(".ad4m")
+/// The data folder an executor uses when none is given: the folder of the selected universe
+/// (`init --universe`/`run --universe`, else the build's own universe).
+pub fn ad4m_data_directory() -> PathBuf {
+    ad4m_data_directory_for(crate::runtime_service::selected_universe())
+}
+
+/// The default data folder of `universe`: `~/.ad4m` for production, `~/.ad4m-staging` for
+/// staging, `~/.ad4m-dev` for development, so copies of different universes on one computer
+/// share no data.
+pub fn ad4m_data_directory_for(universe: ad4m_ldk::universe::Universe) -> PathBuf {
+    home_dir()
+        .unwrap()
+        .join(format!(".ad4m{}", universe.folder_suffix()))
 }
 
 /// Set the languages directory based on the app data path.
@@ -28,6 +40,7 @@ pub fn language_storage_directory(language_address: &str) -> PathBuf {
     languages_directory().join(language_address)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn find_port(start_port: u16, end_port: u16) -> Result<u16, String> {
     for x in start_port..end_port {
         if portpicker::is_free(x) {
@@ -111,4 +124,45 @@ pub(crate) fn other_literal_spelling(value: &str) -> Option<String> {
     }
     let rest = value.strip_prefix("literal:")?;
     rest.contains(':').then(|| format!("literal://{rest}"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod data_directory_tests {
+    use super::*;
+    use ad4m_ldk::universe::Universe;
+
+    /// A build keeps to the data folder of its own universe, so a hand-built development
+    /// executor never opens the production folder.
+    #[test]
+    fn the_default_data_folder_is_the_selected_universes() {
+        let name = match crate::runtime_service::selected_universe() {
+            Universe::Production => ".ad4m",
+            Universe::Staging => ".ad4m-staging",
+            Universe::Development => ".ad4m-dev",
+            Universe::Local => ".ad4m-local",
+        };
+        assert_eq!(ad4m_data_directory(), home_dir().unwrap().join(name));
+    }
+
+    /// Each universe has its own default folder, whichever universe the build defaults to.
+    #[test]
+    fn each_selectable_universe_has_its_own_data_folder() {
+        let home = home_dir().unwrap();
+        assert_eq!(
+            ad4m_data_directory_for(Universe::Production),
+            home.join(".ad4m")
+        );
+        assert_eq!(
+            ad4m_data_directory_for(Universe::Staging),
+            home.join(".ad4m-staging")
+        );
+        assert_eq!(
+            ad4m_data_directory_for(Universe::Development),
+            home.join(".ad4m-dev")
+        );
+        assert_eq!(
+            ad4m_data_directory_for(Universe::Local),
+            home.join(".ad4m-local")
+        );
+    }
 }

@@ -6,16 +6,17 @@ use std::sync::Arc;
 use ad4m_hash_chain::store::{SqliteChainStore, StoreError, StoredEntry};
 use ad4m_hash_chain::{verify_proof, ForkEvidence, Head, Multikey};
 use ad4m_identity_core::{
-    commitment, did_of, error_code, event_hash, pow, ChainError, ChainPolicy, DeviceKey, Event,
-    FoldError, FormatError, KelChain, KelPolicy, KeyLife, Op, KEL_DOMAIN,
+    commitment, did_of, error_code, event_hash, pow, ChainError, ChainPolicy, Event, FoldError,
+    FormatError, KelChain, KelPolicy, Op, KEL_DOMAIN,
 };
-use ad4m_ldk::identity::{AppendRequest, KeyIndexEntry, LogPage, SignedHead};
+use ad4m_ldk::identity::{AppendRequest, KeyIndexEntry, LogPage, SignedHead, VouchNote};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::db::{self, to_sql, KEL};
 use crate::error::ApiError;
 use crate::held::{fold_bytes_of, state_before, FoldBytes};
-use crate::offers;
+use crate::transfer::LogImport;
+use crate::{inbox, offers, vouch};
 use crate::{Fault, Store, Topic};
 
 /// Events per append.
@@ -27,8 +28,6 @@ pub const PAGE_EVENTS: u32 = ad4m_ldk::identity::LOG_PAGE_EVENTS;
 /// event past this bound would never reach a reader. An append that would grow a log past it is
 /// `400 log-full`.
 pub const MAX_LOG_EVENTS: u64 = 64 * PAGE_EVENTS as u64;
-/// The furthest ahead a bot scope's `expires` in an `incept` or `add` may lie: 400 days.
-pub const MAX_KEY_LIFE_S: u64 = 400 * 86_400;
 
 fn chain_error(e: &ChainError<FoldError>) -> ApiError {
     let code = error_code(e);
@@ -68,17 +67,35 @@ fn events_of(body: &[u8]) -> Result<Vec<Event>, ApiError> {
         .collect()
 }
 
-/// How a new log with no vouching note is admitted (section 14, host admission policy, of
-/// `docs-src/identity/did-scid-coasys-1.md`). There is no brake yet: no
-/// bucket per address, no store-wide ceiling and no required proof of work. A proof that is
-/// sent must still meet `POW_BITS`, so the request format and the client's work stay those
-/// of the format. The brake adds the buckets and makes the proof required here; it runs once
-/// event #0 has replayed and before the rest of the append replays.
+/// How an append of event #0 to a log the store does not hold is admitted (section 14, host
+/// admission policy, of `docs-src/identity/did-scid-coasys-1.md`).
+#[derive(Clone, Copy)]
+pub enum Admission<'a> {
+    /// No vouching token: a proof of work, which `Settings::vouch_required` refuses.
+    Open,
+    /// A vouching token not yet redeemed: every check of the append runs, nothing is committed.
+    VouchCheck,
+    /// A token the vouching service redeemed for `note`: the log is committed with it.
+    Vouched(&'a VouchNote),
+}
+
+/// How a new log with no vouching token is admitted. When the store requires a token
+/// (`Settings::vouch_required`) it is refused (`403 vouch-required`), a proof of work or none.
+/// Otherwise a proof that is sent must meet `pow_bits`, and none is needed: there is no brake yet
+/// (no bucket per address, no store-wide ceiling). It runs once event #0 has replayed and before
+/// the rest of the append replays.
 pub fn admit_new_log(
     scid: &str,
     proof: Option<&ad4m_ldk::identity::Pow>,
     bits: u8,
+    vouch_required: bool,
 ) -> Result<(), ApiError> {
+    if vouch_required {
+        return Err(ApiError::forbidden(
+            "vouch-required",
+            "this store admits a new log only with a vouching token (an email check)",
+        ));
+    }
     if let Some(proof) = proof {
         let proof = pow::Pow {
             nonce: proof.nonce.clone(),
@@ -94,35 +111,6 @@ pub fn admit_new_log(
     Ok(())
 }
 
-/// The store's own check of expiries (the core reads no clock): a bot scope's `expires` in an
-/// `incept` or `add` neither in the past nor more than 400 days ahead, by the store's clock.
-/// Only a bot key expires; the core refuses an `expires` without the bot mark on replay.
-fn check_expires(event: &Event, now: u64) -> Result<(), ApiError> {
-    let keys: &[DeviceKey] = match &event.op {
-        Op::Incept { add, .. } | Op::Add { add, .. } => add,
-        _ => return Ok(()),
-    };
-    for key in keys {
-        let KeyLife::Bot(scope) = &key.life else {
-            continue;
-        };
-        let expires = scope.expires;
-        if expires <= now {
-            return Err(ApiError::invalid(
-                "expires",
-                format!("{} expires in the past", key.id),
-            ));
-        }
-        if expires > now + MAX_KEY_LIFE_S {
-            return Err(ApiError::invalid(
-                "expires",
-                format!("{} expires more than 400 days ahead", key.id),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The signing keys an event lists: masters and device keys.
 fn listed_keys(event: &Event) -> Vec<&str> {
     match &event.op {
@@ -131,7 +119,7 @@ fn listed_keys(event: &Event) -> Vec<&str> {
             .collect(),
         Op::Add { add, .. } => add.iter().map(|k| k.sign.as_str()).collect(),
         Op::Rotate { master, .. } => vec![master.as_str()],
-        Op::Revoke { .. } | Op::Scope { .. } => Vec::new(),
+        Op::Revoke { .. } | Op::Unlink { .. } => Vec::new(),
     }
 }
 
@@ -139,8 +127,8 @@ fn listed_keys(event: &Event) -> Vec<&str> {
 /// replay): the master current before `event.seq`, or for a `rotate` the master it names, which
 /// must be the key the stored log rotated onto there or, at the current master, the key the
 /// stored next-key commitment names (its id the next master id). Only masters sign events after
-/// #0 (`KelPolicy`: `add`, `revoke` and `scope` by the current master, `rotate` by the master it
-/// reveals); a device key signs nothing of the log after #0. `Err` is the refusal the replay
+/// #0 (`KelPolicy`: `add`, `revoke` and `unlink` by the current master, `rotate` by the
+/// master it reveals); a device key signs only its own `unlink` ([`self_unlink_signer`]). `Err` is the refusal the replay
 /// would give: `Ended` past the end, `NextMismatch` for a `rotate` onto another key,
 /// `InceptAfterGenesis` for an `incept`.
 fn indexed_signer(
@@ -170,6 +158,70 @@ fn indexed_signer(
         }
         _ => Ok((at.id, at.sign)),
     })
+}
+
+/// The signer of an `unlink` that the key itself signs, by the key index: the key named by
+/// `unlink`, when `event` carries a proof by it and the index lists it, not revoked or unlinked
+/// at the stored head. `None` otherwise: the master's path then answers. Used for an event that
+/// continues the head only: a device key never makes a rival event (a fork is a master's).
+fn self_unlink_signer(
+    conn: &Connection,
+    scid: &str,
+    event: &Event,
+) -> Result<Option<(String, Multikey)>, ApiError> {
+    let Op::Unlink { unlink } = &event.op else {
+        return Ok(None);
+    };
+    let method = format!("{}#{unlink}", did_of(scid));
+    if !event.proof.iter().any(|p| p.verification_method == method) {
+        return Ok(None);
+    }
+    let signs = db::indexed_signs(conn, scid, unlink)?;
+    let [sign] = signs.as_slice() else {
+        return Ok(None);
+    };
+    let active = db::standing(conn, sign)?.is_some_and(|s| !s.revoked);
+    Ok(active.then(|| (unlink.clone(), sign.clone())))
+}
+
+/// The refusal of a `revoke`'s `since` (spec rule K17), by the store's clock `now` (unix
+/// seconds): not after `now`, not before the store appended the `add` of any key the event
+/// names (`added_at`, per key). `since` is in ms and compared by whole seconds, the grain of
+/// the store's clock and append times: a `since` later in the append second is accepted, so a
+/// client may send its own `Date.now()` without racing the store's second.
+fn check_since(
+    event: &Event,
+    state: &ad4m_identity_core::KeyState,
+    now: u64,
+    added_at: &mut dyn FnMut(u64) -> Result<Option<u64>, ApiError>,
+) -> Result<(), ApiError> {
+    let Op::Revoke {
+        revoke,
+        since: Some(since),
+    } = &event.op
+    else {
+        return Ok(());
+    };
+    let since_s = since / 1000;
+    if since_s > now {
+        return Err(ApiError::invalid(
+            "since",
+            "since is later than the store's time of the revoke",
+        ));
+    }
+    for id in revoke {
+        // A key the state does not hold is the replay's refusal (`UnknownKey`).
+        let Some(record) = state.keys.get(id) else {
+            continue;
+        };
+        if added_at(record.added)?.is_some_and(|added| since_s < added) {
+            return Err(ApiError::invalid(
+                "since",
+                format!("since is before the store appended the add of {id}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The proof by `id` (`<did>#<id>`) on `event` verifies under `key` in the `coasys:kel` domain:
@@ -321,9 +373,26 @@ impl Store {
                 }
             }
         }
+        self.authenticate_unfrozen(conn, scid, head, first)
+    }
+
+    /// [`Store::authenticate_first`] without its freeze guard: the checks of the event itself.
+    /// The import of a recorded fork (`import_log`) calls it directly: the guard asks whether the
+    /// identity is frozen at the head, and a fork filed while its signer was current is still a
+    /// genuine fork after the owner rotated on.
+    fn authenticate_unfrozen(
+        &self,
+        conn: &Connection,
+        scid: &str,
+        head: &Head,
+        first: &Event,
+    ) -> Result<First, ApiError> {
         if first.seq == head.seq + 1 && first.prev.as_ref() == Some(&head.hash) {
             let refusal = |e: FoldError| chain_error(&ChainError::Policy(e));
-            let (id, key) = indexed_signer(conn, scid, first)?.map_err(refusal)?;
+            let (id, key) = match self_unlink_signer(conn, scid, first)? {
+                Some(signer) => signer,
+                None => indexed_signer(conn, scid, first)?.map_err(refusal)?,
+            };
             check_proof(scid, first, &id, &key).map_err(refusal)?;
             return Ok(First::Continues);
         }
@@ -368,16 +437,109 @@ fn current_head(conn: &Connection, scid: &str) -> Result<SignedHead, ApiError> {
 }
 
 impl Store {
+    /// Records `first`, a rival the key index found signed by the master that signs at its seq
+    /// ([`First::Rival`]), as a fork of the stored log, and answers the fork's evidence; a rival
+    /// that does not replay on the stored events before it is `409` with the stored head.
+    fn record_rival(
+        &self,
+        tx: &Connection,
+        scid: &str,
+        first: &Event,
+    ) -> Result<ForkEvidence, ApiError> {
+        let Some((fork, signer)) = self.competing_event(tx, scid, first)? else {
+            return Err(ApiError::conflict(&current_head(tx, scid)?));
+        };
+        let theirs = ad4m_hash_chain::entry_json(first)
+            .map_err(|e| ApiError::invalid("malformed", e.to_string()))?;
+        db::record_fork(tx, fork, &theirs, &signer)
+    }
+
+    /// The per-log budget the append of `events` leaves `chain` within: the live part of the
+    /// fold (without the records of keys revoked at the head) at most `log_fold_bytes`, so after a
+    /// thief pads a log with the keys of a stolen master, the owner's `rotate` and the revocation
+    /// of those keys free the budget again; the whole fold at most twice it, so no log grows past
+    /// what one fold may take in memory by padding and revoking over and over: every log the
+    /// store takes can be held, and a miss on any of them costs a bounded replay. An append of
+    /// `rotate`s only is refused by neither: a `rotate` is the recovery from a stolen master,
+    /// which a thief holding that master could otherwise lock out by padding the log to the
+    /// budget. A `rotate` adds one master record to the fold, and the length cap bounds how many
+    /// there are.
+    pub(crate) fn check_fold_budget(
+        &self,
+        chain: &KelChain,
+        events: &[Event],
+    ) -> Result<(), ApiError> {
+        if events.iter().all(|e| matches!(e.op, Op::Rotate { .. })) {
+            return Ok(());
+        }
+        let budget = self.settings.log_fold_bytes;
+        let FoldBytes { total, live } = fold_bytes_of(chain);
+        if total > budget.saturating_mul(2) {
+            return Err(ApiError::invalid(
+                "log-too-large",
+                format!(
+                    "the log's whole fold would take {total} bytes, above twice the store's \
+                     budget of {budget} bytes per log"
+                ),
+            ));
+        }
+        if live > budget {
+            return Err(ApiError::invalid(
+                "log-too-large",
+                format!(
+                    "the live part of the log's fold (without revoked keys) would take {live} \
+                     bytes, above the store's budget of {budget} bytes per log"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// `POST /v1/logs/{scid}/events`.
     /// `body` is the text `req` was parsed from: the events are parsed again from their own
     /// text there, so an event that names a member twice is refused (`DuplicateMember`), which
     /// `req.events` (each a `Value`, holding only the last of the two) cannot show.
-    pub fn append(
+    ///
+    /// Event #0 with a vouching token: every check of the append runs first (nothing committed),
+    /// then the token is redeemed (`vouch.rs`), then the log is committed with its note
+    /// (`admitted_by = 'vouch'`): a token is spent only on an append that passes.
+    pub async fn append(
         &self,
         scid: &str,
         req: &AppendRequest,
         body: &[u8],
     ) -> Result<SignedHead, ApiError> {
+        let committed = |head: Option<SignedHead>| {
+            head.ok_or_else(|| ApiError::internal("the append committed no head"))
+        };
+        let Some(token) = &req.vouch else {
+            return self.append_without_token(scid, req, body);
+        };
+        self.append_admitted(scid, req, body, Admission::VouchCheck)?;
+        let note = self.redeem(token, &did_of(scid)).await?;
+        committed(self.append_admitted(scid, req, body, Admission::Vouched(&note))?)
+    }
+
+    /// The append of a request with no vouching token: no network call, so no await.
+    pub(crate) fn append_without_token(
+        &self,
+        scid: &str,
+        req: &AppendRequest,
+        body: &[u8],
+    ) -> Result<SignedHead, ApiError> {
+        self.append_admitted(scid, req, body, Admission::Open)?
+            .ok_or_else(|| ApiError::internal("the append committed no head"))
+    }
+
+    /// The append, with event #0 of a new log admitted by `admission`. `None` for
+    /// [`Admission::VouchCheck`], which commits nothing.
+    fn append_admitted(
+        &self,
+        scid: &str,
+        req: &AppendRequest,
+        body: &[u8],
+        admission: Admission<'_>,
+    ) -> Result<Option<SignedHead>, ApiError> {
         if req.events.is_empty() {
             return Err(ApiError::invalid(
                 "malformed",
@@ -414,6 +576,22 @@ impl Store {
         // The sender's authority before any replay: the first event must carry the proof of the
         // master the key index names for it (`authenticate_first`).
         if let Some(head) = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())? {
+            if let Admission::Vouched(_) = admission {
+                // The log was created while the token was redeemed.
+                return Err(ApiError::conflict(&current_head(&tx, scid)?));
+            }
+            if (req.vouch.is_some() || req.pow.is_some()) && first.seq == 0 {
+                // A resent event #0 that the store holds is a stored event, as without a token:
+                // `409` with the head, and the token is not redeemed again. The response of the
+                // first append may have been lost, and the sender recovers the head from this.
+                if let (Some(ours), Ok(theirs)) =
+                    (db::stored_hash(&tx, scid, 0)?, event_hash(first))
+                {
+                    if ours == theirs {
+                        return Err(ApiError::conflict(&current_head(&tx, scid)?));
+                    }
+                }
+            }
             if req.vouch.is_some() || req.pow.is_some() {
                 return Err(ApiError::invalid(
                     "malformed",
@@ -427,12 +605,7 @@ impl Store {
                 // current master (`db::freezing_fork`). One fork is kept per signing master:
                 // a further rival by the same master is answered with the recorded fork and
                 // adds nothing (`authenticate_first`). Anything else is a plain conflict.
-                let Some((fork, signer)) = self.competing_event(&tx, scid, first)? else {
-                    return Err(ApiError::conflict(&current_head(&tx, scid)?));
-                };
-                let theirs = ad4m_hash_chain::entry_json(first)
-                    .map_err(|e| ApiError::invalid("malformed", e.to_string()))?;
-                let fork = db::record_fork(&tx, fork, &theirs, &signer)?;
+                let fork = self.record_rival(&tx, scid, first)?;
                 let head = current_head(&tx, scid)?;
                 tx.commit()?;
                 drop(conn);
@@ -465,10 +638,13 @@ impl Store {
                     ));
                 }
                 chain = KelChain::genesis(&KelPolicy, first).map_err(|e| chain_error(&e))?;
-                admit_new_log(scid, req.pow.as_ref(), self.settings.pow_bits)?;
-                if req.vouch.is_some() {
-                    // No vouching service exists yet: nothing is committed.
-                    return Err(ApiError::unavailable("vouch-unavailable"));
+                if let Admission::Open = admission {
+                    admit_new_log(
+                        scid,
+                        req.pow.as_ref(),
+                        self.settings.pow_bits,
+                        self.settings.vouch_required,
+                    )?;
                 }
                 claim_checks.push(None);
                 rest = &events[1..];
@@ -497,49 +673,24 @@ impl Store {
                 )),
                 _ => None,
             });
+            check_since(event, chain.state(), now, &mut |seq| {
+                if seq >= first.seq {
+                    // added by this append
+                    Ok(Some(now))
+                } else {
+                    db::stored_at(&tx, scid, seq)
+                }
+            })?;
             chain = chain
                 .appended(&KelPolicy, event)
                 .map_err(|e| chain_error(&e))?;
         }
-        // The per-log budget, two bounds. The live part of the fold (without the records of
-        // keys revoked at the head) stays within `log_fold_bytes`, so after a thief pads a log
-        // with the keys of a stolen master, the owner's `rotate` and the revocation of those
-        // keys free the budget again. The whole fold stays within twice it, so no log grows
-        // past what one fold may take in memory by padding and revoking over and over: every
-        // log the store takes can be held, and a miss on any of them costs a bounded replay.
-        // An append of `rotate`s only is refused by neither: a `rotate` is the recovery from a
-        // stolen master, which a thief holding that master could otherwise lock out by padding
-        // the log to the budget. A `rotate` adds one master record to the fold, and the length
-        // cap bounds how many there are.
-        let only_rotates = events.iter().all(|e| matches!(e.op, Op::Rotate { .. }));
-        if !only_rotates {
-            let budget = self.settings.log_fold_bytes;
-            let FoldBytes { total, live } = fold_bytes_of(&chain);
-            if total > budget.saturating_mul(2) {
-                return Err(ApiError::invalid(
-                    "log-too-large",
-                    format!(
-                        "the log's whole fold would take {total} bytes, above twice the store's \
-                         budget of {budget} bytes per log"
-                    ),
-                ));
-            }
-            if live > budget {
-                return Err(ApiError::invalid(
-                    "log-too-large",
-                    format!(
-                        "the live part of the log's fold (without revoked keys) would take {live} \
-                         bytes, above the store's budget of {budget} bytes per log"
-                    ),
-                ));
-            }
-        }
+        self.check_fold_budget(&chain, &events)?;
 
-        // Expiries by the store's clock, the one-key check and the claim check.
+        // The one-key check and the claim check.
         let mut spends = Vec::new();
         let mut supersede = false;
         for (event, claim_check) in events.iter().zip(claim_checks) {
-            check_expires(event, now)?;
             for key in listed_keys(event) {
                 if db::key_owner(&tx, key)?.is_some() {
                     return Err(ApiError::key_taken(key));
@@ -555,8 +706,11 @@ impl Store {
             }
         }
 
-        // The one-transaction rule: the events, the head, the key index, the feed and the spent
-        // claims in one transaction.
+        if let Admission::VouchCheck = admission {
+            return Ok(None);
+        }
+        // The one-transaction rule: the events, the head, the key index, the feed, the spent
+        // claims and the purges in one transaction.
         let entries = events
             .iter()
             .map(|e| StoredEntry::from_entry(e, now))
@@ -586,12 +740,22 @@ impl Store {
         };
         self.fault_point(Fault::AfterEvents)?;
         if new_log {
+            let admitted_by = match admission {
+                Admission::Vouched(note) => {
+                    vouch::put_note(&tx, scid, note, now)?;
+                    "vouch"
+                }
+                Admission::Open => "brake",
+                Admission::VouchCheck => {
+                    return Err(ApiError::internal("a vouch check reached the commit"))
+                }
+            };
             tx.execute(
-                "INSERT INTO logs (scid, created_at, admitted_by) VALUES (?1, ?2, 'brake')",
-                params![scid, to_sql(now)?],
+                "INSERT INTO logs (scid, created_at, admitted_by) VALUES (?1, ?2, ?3)",
+                params![scid, to_sql(now)?, admitted_by],
             )?;
         }
-        db::put_keys(&tx, chain.state(), head.seq)?;
+        db::put_keys(&tx, chain.state())?;
         for entry in &entries {
             tx.execute(
                 "INSERT INTO feed (scid, seq, hash) VALUES (?1, ?2, ?3)",
@@ -604,6 +768,10 @@ impl Store {
         if supersede {
             offers::supersede(&tx, scid, now)?;
         }
+        // The inboxes and requests of keys this append ended, and the messages of a rotated-out
+        // master, go with it.
+        let first_seq = entries.first().map_or(head.seq, |e| e.seq);
+        inbox::purge_ended(&tx, chain.state(), first_seq, head.seq)?;
         let signed = self.key.sign_head(scid, head.seq, &head.hash, now);
         db::put_head(&tx, &signed)?;
         tx.commit()?;
@@ -616,6 +784,201 @@ impl Store {
             topics.extend(listed_keys(event).into_iter().map(Topic::key));
         }
         self.changed(&topics);
+        Ok(Some(signed))
+    }
+
+    /// Writes the log of an export (`transfer.rs`) into a store that holds none of `scid`, in one
+    /// transaction: `events` (seq 0 to the head) in appends of at most [`MAX_EVENTS`], each with
+    /// the time the old store appended it (`appended_at`, parallel to `events`), then the head
+    /// signed at `head_time`, then each of `rivals` recorded as a fork, in the order given.
+    /// Every check of [`Store::append`] that decides whether the events are genuine runs as in the
+    /// route: the genesis replay, the authentication of each batch's first event against the key
+    /// index, the full replay of every event, the revoke's `since` against the times the old
+    /// store recorded, the one-key check, and for a rival the fork rules (the signature of the
+    /// master that signs at its seq, the replay on the log below its seq, one fork per master:
+    /// `authenticate_unfrozen`, `competing_event`). What a replay cannot meet is replaced or
+    /// skipped, because the old store already ran the check at the moment of the write:
+    /// - Admission of event #0 (proof of work or a vouching token, `admit_new_log`): the old store
+    ///   admitted the log, so `admitted_by` keeps what it recorded.
+    /// - The clock: an event is stored at its own `appended_at` (the log page serves it), and a
+    ///   revoke's `since` is checked against that time and the times of the adds, not against
+    ///   the clock of the import. The head is signed at `head_time`, so it is the head the old
+    ///   store signed (the signature is deterministic) when the head key is the same.
+    /// - The claim check of an `add` against its offer and the offers a `rotate` supersedes:
+    ///   offers are not exported, so there is none to check or end. Inbox messages are not
+    ///   exported either, so no purge follows an event that ends a key.
+    /// - The per-log fold budget (`check_fold_budget`): the old store enforced it at each append,
+    ///   and the batches here are not its appends (a `rotate`-only append is exempt from it), so
+    ///   a log it took could be refused. The length cap (`MAX_LOG_EVENTS`) stays: a reader limit.
+    /// - The freeze guard of a rival (`409 forked` for a non-`rotate` while the master current at
+    ///   the head has a fork): the rivals are checked against the head of the whole log, not the
+    ///   head they were filed against, so a later rotation would refuse a fork the old store took.
+    ///   The freeze after the import is derived from the recorded forks and the log, as in the
+    ///   old store.
+    ///
+    /// Fails with `409 exists` when the store holds an event of `scid`.
+    pub(crate) fn import_log(&self, log: &LogImport<'_>) -> Result<SignedHead, ApiError> {
+        let LogImport {
+            scid,
+            events,
+            appended_at,
+            rivals,
+            admitted_by,
+            note,
+            created_at,
+            head_time,
+        } = *log;
+        if events.is_empty() || events.len() != appended_at.len() {
+            return Err(ApiError::invalid(
+                "malformed",
+                "an identity has at least one event, and one appendedAt per event",
+            ));
+        }
+        if appended_at.windows(2).any(|w| w[1] < w[0]) {
+            return Err(ApiError::invalid(
+                "malformed",
+                "appendedAt never goes back: the old store appended the events in order",
+            ));
+        }
+        if events.len() as u64 > MAX_LOG_EVENTS {
+            return Err(ApiError::invalid(
+                "log-full",
+                format!("a log holds at most {MAX_LOG_EVENTS} events"),
+            ));
+        }
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?.is_some() {
+            return Err(ApiError::conflict_with(
+                "exists",
+                serde_json::json!({ "scid": scid }),
+            ));
+        }
+        let mut chain: Option<KelChain> = None;
+        for (batch, times) in events
+            .chunks(MAX_EVENTS)
+            .zip(appended_at.chunks(MAX_EVENTS))
+        {
+            let first = &batch[0];
+            let genesis = chain.is_none();
+            let mut staged = match chain.take() {
+                None => {
+                    if first.seq != 0 || first.scid != scid {
+                        return Err(ApiError::invalid(
+                            "wrong-chain",
+                            format!(
+                                "event #0 must name {scid}, it is seq {} of {}",
+                                first.seq, first.scid
+                            ),
+                        ));
+                    }
+                    tx.execute(
+                        "INSERT INTO logs (scid, created_at, admitted_by) VALUES (?1, ?2, ?3)",
+                        params![scid, to_sql(created_at)?, admitted_by.as_str()],
+                    )?;
+                    KelChain::genesis(&KelPolicy, first).map_err(|e| chain_error(&e))?
+                }
+                Some(chain) => {
+                    let head = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?
+                        .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))?;
+                    match self.authenticate_first(&tx, scid, &head, first)? {
+                        First::Continues => chain,
+                        First::Rival => {
+                            return Err(ApiError::conflict(&current_head(&tx, scid)?));
+                        }
+                    }
+                }
+            };
+            // The genesis replay took event #0; every other event steps on the staged chain.
+            for (event, at) in batch.iter().zip(times).skip(usize::from(genesis)) {
+                check_since(event, staged.state(), *at, &mut |seq| {
+                    Ok(usize::try_from(seq)
+                        .ok()
+                        .and_then(|i| appended_at.get(i).copied()))
+                })?;
+                staged = staged
+                    .appended(&KelPolicy, event)
+                    .map_err(|e| chain_error(&e))?;
+            }
+            for event in batch {
+                for key in listed_keys(event) {
+                    if db::key_owner(&tx, key)?.is_some() {
+                        return Err(ApiError::key_taken(key));
+                    }
+                }
+            }
+            let entries = batch
+                .iter()
+                .zip(times)
+                .map(|(e, at)| StoredEntry::from_entry(e, *at))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ApiError::invalid("malformed", e.to_string()))?;
+            let expect = batch[0]
+                .prev
+                .as_ref()
+                .filter(|_| batch[0].seq > 0)
+                .map(|prev| Head {
+                    seq: batch[0].seq - 1,
+                    hash: prev.clone(),
+                });
+            match SqliteChainStore::append_in(
+                &tx,
+                KEL,
+                &scid.to_string(),
+                expect.as_ref(),
+                &entries,
+            ) {
+                Ok(_) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Err(ApiError::conflict(&current_head(&tx, scid)?))
+                }
+                Err(e) => return Err(e.into()),
+            }
+            db::put_keys(&tx, staged.state())?;
+            for entry in &entries {
+                tx.execute(
+                    "INSERT INTO feed (scid, seq, hash) VALUES (?1, ?2, ?3)",
+                    params![scid, to_sql(entry.seq)?, entry.hash],
+                )?;
+            }
+            chain = Some(staged);
+        }
+        let chain = chain.ok_or_else(|| ApiError::internal("no batch"))?;
+        let head = chain.head();
+        let signed = self.key.sign_head(scid, head.seq, &head.hash, head_time);
+        db::put_head(&tx, &signed)?;
+        if let Some(note) = note {
+            // Only a note that verifies under the keys known here: an exported note is data of
+            // the old file, and a note the store does not pass would read as `vouched: false`.
+            if vouch::note_vouches(note, &did_of(scid), &self.vouch_keys_known()) {
+                vouch::put_note(&tx, scid, note, created_at)?;
+            } else {
+                eprintln!(
+                    "identity-store: the note of {scid} does not verify under the known vouching \
+                     keys (VOUCH_KEYS); the log is imported without it"
+                );
+            }
+        }
+        for rival in rivals {
+            let head = SqliteChainStore::head_in(&tx, KEL, &scid.to_string())?
+                .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))?;
+            match self.authenticate_unfrozen(&tx, scid, &head, rival) {
+                Ok(First::Rival) => {
+                    self.record_rival(&tx, scid, rival)?;
+                }
+                Ok(First::Continues) => {
+                    return Err(ApiError::invalid(
+                        "malformed",
+                        "a rival event continues the log instead of competing with it",
+                    ))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        tx.commit()?;
+        self.held.put(scid, Arc::new(chain));
+        drop(conn);
+        self.changed(&[Topic::offers(scid)]);
         Ok(signed)
     }
 
@@ -627,14 +990,19 @@ impl Store {
         };
         let rows = db::events_from(&conn, scid, from, PAGE_EVENTS)?;
         let (events, appended_at) = rows.into_iter().unzip();
+        let note = vouch::stored_note(&conn, scid)?;
+        // `vouched` is the store's reading of the note under the keys it knows (`vouch.rs`); a
+        // reader with its own trusted keys checks `note` itself.
+        let trusted = self.vouch_keys_known();
+        let vouched = note
+            .as_ref()
+            .is_some_and(|n| vouch::note_vouches(n, &did_of(scid), &trusted));
         Ok(Some(LogPage {
             events,
             appended_at,
             head,
-            // No vouching notes yet: `vouched` reads false and `note` is empty.
-            note: None,
-            vouched: false,
-            pauses: Vec::new(),
+            note,
+            vouched,
         }))
     }
 

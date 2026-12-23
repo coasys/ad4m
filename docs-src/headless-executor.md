@@ -56,6 +56,35 @@ sha=$(git rev-parse --short HEAD) && install -D -m 0755 -t ~/.local/share/ad4m/r
 Expected: no output. `readlink ~/.local/share/ad4m/current` prints
 `releases/<sha>`.
 
+### Or download a release build
+
+Each release on GitHub carries the headless executor for Linux x86_64
+(`ad4m-cli-executor-linux-<version>-x64`) and macOS on Apple silicon
+(`ad4m-cli-executor-macos-<version>-aarch64`), each with a `.sha256` file
+beside it. There is no macOS Intel and no Windows build. Download the
+binary and its `.sha256` into one directory and check it there:
+
+```bash
+sha256sum -c ad4m-cli-executor-linux-<version>-x64.sha256
+```
+
+On macOS: `shasum -a 256 -c ad4m-cli-executor-macos-<version>-aarch64.sha256`.
+Expected: `ad4m-cli-executor-...: OK`. Anything else is a damaged or altered
+download; do not run it. Then install it under its version. On Linux:
+
+```bash
+v=<version> && install -D -m 0755 ad4m-cli-executor-linux-$v-x64 ~/.local/share/ad4m/releases/$v/ad4m-executor && ln -sfn releases/$v ~/.local/share/ad4m/current
+```
+
+On macOS (its `install` has no `-D`):
+
+```bash
+v=<version> && mkdir -p ~/.local/share/ad4m/releases/$v && install -m 0755 ad4m-cli-executor-macos-$v-aarch64 ~/.local/share/ad4m/releases/$v/ad4m-executor && ln -sfn releases/$v ~/.local/share/ad4m/current
+```
+
+The release build already holds the dapp and the Deno snapshot; the steps
+below are the same for both.
+
 ## First-time setup
 
 1. **Lingering**, so the user's units run without a login session:
@@ -76,9 +105,8 @@ Expected: no output. `readlink ~/.local/share/ad4m/current` prints
 
 3. **Executor config.** The keys are in `executor-config.mdx`; this one
    pins the ports, keeps every listener on loopback, turns the dapp server
-   off and multi-user on, with no TLS and no SMTP (a reverse proxy
-   terminates TLS, see below; without SMTP, accounts sign up with a
-   password, see "Accounts"):
+   off and multi-user on, with no TLS (a reverse proxy
+   terminates TLS, see below):
 
    ```bash
    cat > ~/.config/ad4m/executor-config.json <<EOF
@@ -90,7 +118,7 @@ Expected: no output. `readlink ~/.local/share/ad4m/current` prints
      "localhost": true,
      "run_dapp_server": false,
      "auto_permit_cap_requests": false,
-     "multi_user_config": { "enabled": true, "tls_config": null, "smtp_config": null },
+     "multi_user_config": { "enabled": true, "tls_config": null },
      "log_config": { "rust_executor": "info", "holochain": "warn" },
      "mcp_enabled": false
    }
@@ -274,7 +302,7 @@ and the old build cannot read it afterwards.
    old=$(readlink ~/.local/share/ad4m/current) && systemctl --user stop ad4m-executor.service && cp -a --reflink=auto ~/.ad4m ~/.ad4m.pre-$sha && ln -sfn releases/$sha ~/.local/share/ad4m/current && ~/.local/share/ad4m/current/ad4m-executor init --data-path ~/.ad4m && systemctl --user start ad4m-executor.service
    ```
 
-   Expected: no output. `init` writes the network seed of this build and
+   Expected: no output. `init` writes the universe seed of this build and
    clears state the build can no longer read, as the launcher does on every
    start. The copy takes a while on a large data directory; `--reflink=auto`
    makes it instant on btrfs and XFS.
@@ -331,25 +359,15 @@ directory aside, write a new passphrase file as in setup step 5, run
 the service and repeat setup step 9. All data and accounts of the executor are
 gone after that.
 
-## Accounts in multi-user mode without SMTP
+## Accounts in multi-user mode
 
-With `multi_user_config.enabled` and no `smtp_config`, sign-up sends no
-email and needs no code. A user connects a multi-user client to the executor
-and gives an email address and a password; no operator step is needed. Over
-the RPC the flow is:
-
-| Call (empty token) | Answer |
-|---|---|
-| `user.requestVerification {email}` for a new address | `requiresPassword: true`, "No account found yet. Provide a password to create one." |
-| `user.create {email, password}` | `success: true` and the user's `did:key` |
-| `user.requestVerification {email}` again | `requiresPassword: true`, "Email not configured. Please log in with your password." |
-| `user.login {email, password}` | a JWT; a wrong password gets `Invalid credentials` |
-
-Nothing checks that the address belongs to the person, so anyone who can
-reach the executor can create an account; the address is only a login name.
-An account holder gets a user agent of their own, not operator access. For
-a public executor, either configure SMTP or put the executor behind something that
-limits who can reach it.
+There is no email or password sign-up. A person joins with a key that sits in
+their key log (`host.join`) and signs in with it (`user.loginWithKey`), so
+they can always revoke it. Who may join is the host's sign-up policy
+(`host.info`, `host.setPolicy`). An account holder gets a user agent of
+their own, not operator access. For a public executor, set the policy to
+`ByInvite` or `NoOne`, or put the executor behind something that limits who
+can reach it.
 
 ## Behind a reverse proxy
 
@@ -377,31 +395,29 @@ running executor.
 
 1. Write the config file from the launcher's state: `app_data_path` = the
    path of the launcher's selected agent, the launcher's `port`,
-   `multi_user_config` (with the `tls_config` paths and `tls_port`, and
-   `smtp_config` with `password_file` in place of `password`),
+   `multi_user_config` (with the `tls_config` paths and `tls_port`),
    `mcp_enabled`, `mcp_port`, `run_dapp_server` and `log_config`. Show the
    non-secret launcher keys with:
 
    ```bash
-   jq '{multi_user_config: (.multi_user_config | del(.smtp_config.password)), mcp_enabled, mcp_port, log_config, selected_agent}' ~/.ad4m/launcher-state.json
+   jq '{multi_user_config: (.multi_user_config | del(.smtp_config)), mcp_enabled, mcp_port, log_config, selected_agent}' ~/.ad4m/launcher-state.json
    ```
 
-   Expected: the settings above; no password.
+   Expected: the settings above; no password. An old `smtp_config` in the
+   launcher's state is ignored; leave it out of the config file, which
+   refuses it.
 
 2. Put the secrets into `~/.config/ad4m/secrets/` (0700 / 0600): a new
    admin credential (setup step 4), the agent's existing passphrase as
    `unlock-passphrase` (typed into the file with an editor; it is not
-   generated), and, if SMTP is set, the SMTP password as `smtp-password`
-   (from the mail account; the launcher's copy is encrypted with a key in
-   the desktop keyring).
+   generated).
 
 3. Review what `run` would start with (setup step 7). Expected: the
    settings of step 1, every secret shown as `"<redacted>"`.
 
 4. Install the unit (setup step 6) with `ExecStart=` on an
    `ad4m-executor` built from the commit the launcher runs, so no data
-   migration happens during the switch; add a third `LoadCredential=` line
-   and `AD4M_SMTP_PASSWORD_FILE=%d/smtp-password` if SMTP is set, and drop
+   migration happens during the switch; drop
    `Environment=MCP_HOST=127.0.0.1` if MCP is meant to stay reachable from
    outside (it is behind the admin credential). Do not enable it yet.
 

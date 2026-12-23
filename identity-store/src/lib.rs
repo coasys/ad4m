@@ -1,16 +1,19 @@
 //! `identity-store`: the shared store of `did:scid:coasys:1` key logs with the offers and
-//! claims of device linking.
+//! claims of device linking, the device inbox, the private details record and the request box.
 //!
 //! One SQLite file holds the hash-chain module's tables (`chain_heads`, `chain_entries`,
 //! `chain_forks`, type `coasys:kel`) and the store's own (`logs`, `heads`, `keys`, `agents`,
-//! `nonces`, `feed`, `offers`, `claims`, `fork_signers`). The store replays every event with the identity core
-//! before it appends, and commits each append with its head, key-index rows, feed items and
-//! the claim it spends in one transaction (the one-transaction rule of
+//! `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`,
+//! `buckets`). The store replays every event with the identity core before it appends, and
+//! commits each append with its head, key-index rows, feed items, the claim it spends and the
+//! inbox messages and requests it ends in one transaction (the one-transaction rule of
 //! `identity-store/AGENTS.md`). It can withhold an event, never forge one: every client checks
-//! the events' own signatures again.
+//! the events' own signatures again. Of inbox messages and records it keeps only ciphertext.
 //!
-//! The store has no brake buckets, vouching notes or sign-up pairing yet:
-//! see [`log::admit_new_log`] for where the brake attaches.
+//! A new log is admitted by a vouching token the store redeems at the identity services
+//! (`vouch.rs`, table `notes`) or, where no token is required, by a proof of work. The store has
+//! no brake buckets or sign-up pairing yet: see [`log::admit_new_log`] for where the brake
+//! attaches.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -24,10 +27,16 @@ pub mod db;
 pub mod error;
 pub mod head;
 pub mod held;
+pub mod inbox;
+pub mod limits;
 pub mod log;
 pub mod offers;
+pub mod private;
 pub mod request;
+pub mod request_box;
 pub mod routes;
+pub mod transfer;
+pub mod vouch;
 
 pub use error::ApiError;
 pub use head::StoreKey;
@@ -54,8 +63,16 @@ pub struct Settings {
     pub pow_bits: u8,
     /// `FEED_TOKEN`: the mirror token of `GET /v1/feed`. None: the feed answers `401` to all.
     pub feed_token: Option<String>,
-    /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app).
+    /// `CORS_ORIGINS`: the origins allowed to call from a browser (the auth domain, the web app);
+    /// `*` allows any.
     pub cors_origins: Vec<String>,
+    /// `IDENTITY_BURST`: writes per identity at once (offer opens, inbox writes, record writes,
+    /// request posts), the identity bucket's size (default 10; 0 counts as 1). Each writing
+    /// key's bucket inside it holds 6/10 of that, at least 1 (`limits.rs`).
+    pub identity_burst: u32,
+    /// `IDENTITY_REFILL_S`: seconds per write the identity bucket refills (default 60); a
+    /// key's bucket takes twice as long. 0 counts as 1.
+    pub identity_refill_s: u64,
     /// `HELD_LOG_BYTES`: the most heap the logs held folded in memory take together, by
     /// `held::held_bytes_of` (default 256 MiB; `held.rs`). A log whose fold is larger is folded
     /// on every use. At least twice [`Settings::log_fold_bytes`] ([`Settings::check`]), so every
@@ -66,11 +83,25 @@ pub struct Settings {
     /// at most this, and the whole fold at most twice this. An append past either is
     /// `400 log-too-large`, unless all its events are `rotate`s (the recovery from a stolen
     /// master is never refused by it). A thief can pad the live part to the budget; after the
-    /// owner rotates and revokes the thief's keys, the live part drops and the owner appends
+    /// owner revokes the thief's keys (a rotation only unlinks, which keeps a record live), the live part drops and the owner appends
     /// again, up to the whole-fold bound. A log stolen and padded twice can reach that bound
     /// and stays full. It bounds what a miss in the held folds costs (the parse and hashing of
     /// one log) and keeps every log within it holdable.
     pub log_fold_bytes: usize,
+    /// `IDENTITY_SERVICES`: the base URL of the identity services of the universe (`runtime.info.network`'s
+    /// `identityServices`; no path). The store redeems vouching tokens at
+    /// `{IDENTITY_SERVICES}/api/vouch/redeem` and reads the note-signing key at
+    /// `{IDENTITY_SERVICES}/api/vouch/key`. None: a token gets `503 vouch-unavailable`.
+    pub identity_services: Option<String>,
+    /// `VOUCH_CREDENTIAL` (or the file `VOUCH_CREDENTIAL_FILE`): the store's own bearer at the
+    /// vouching service. Never logged.
+    pub vouch_credential: Option<vouch::Credential>,
+    /// `VOUCH_KEYS`: comma-separated multikeys of the vouching keys whose notes the store takes
+    /// and reads as `vouched`. Empty: the store takes the key the service answers at `GET /key`.
+    pub vouch_keys: Vec<String>,
+    /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
+    /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
+    pub vouch_required: bool,
 }
 
 impl Default for Settings {
@@ -79,21 +110,26 @@ impl Default for Settings {
             pow_bits: 22,
             feed_token: None,
             cors_origins: Vec::new(),
+            identity_burst: 10,
+            identity_refill_s: 60,
             held_log_bytes: DEFAULT_HELD_LOG_BYTES,
             log_fold_bytes: DEFAULT_LOG_FOLD_BYTES,
+            identity_services: None,
+            vouch_credential: None,
+            vouch_keys: Vec::new(),
+            vouch_required: false,
         }
     }
 }
 
-/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 670 000 events of the costliest
-/// common kind (a rotation, about 400 B held; `tests/held_memory.rs`), so a full log of
+/// The default of [`Settings::held_log_bytes`]: 256 MiB, about 600 000 events of the costliest
+/// common kind (a rotation, about 430 B held; `tests/held_memory.rs`), so a full log of
 /// rotations (`log::MAX_LOG_EVENTS`) takes under 3 % of it.
 pub const DEFAULT_HELD_LOG_BYTES: usize = 256 << 20;
 
 /// The default of [`Settings::log_fold_bytes`]: 16 MiB. A full log of rotations
-/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 6.5 MB, so no ordinary log
-/// comes near it; what reaches it is a log padded on purpose (a `scope` may name its actions
-/// many times over). The held folds' default bound holds 8 logs at the whole-fold bound
+/// (`log::MAX_LOG_EVENTS`, the costliest common kind) takes about 4.9 MB, so no ordinary log
+/// comes near it. The held folds' default bound holds 8 logs at the whole-fold bound
 /// (32 MiB each).
 pub const DEFAULT_LOG_FOLD_BYTES: usize = 16 << 20;
 
@@ -107,6 +143,19 @@ impl Settings {
                  fold to twice LOG_FOLD_BYTES and must fit in the held folds",
                 self.held_log_bytes, self.log_fold_bytes
             ));
+        }
+        if self.vouch_required && self.identity_services.is_none() {
+            return Err(
+                "VOUCH_REQUIRED needs IDENTITY_SERVICES: a token can only be redeemed there"
+                    .to_string(),
+            );
+        }
+        if let Some(bad) = self
+            .vouch_keys
+            .iter()
+            .find(|k| !ad4m_identity_core::is_ed25519_multikey(k))
+        {
+            return Err(format!("VOUCH_KEYS: {bad} is no Ed25519 multikey"));
         }
         Ok(())
     }
@@ -135,6 +184,13 @@ pub struct Store {
     started_at: u64,
     waits: Mutex<Waits>,
     fault: AtomicU8,
+    /// The client of the vouching service.
+    http: reqwest::Client,
+    /// The vouching key fetched from the service (`vouch.rs`), when `VOUCH_KEYS` lists none.
+    service_key: Mutex<Option<String>>,
+    /// Run once by [`Store::checked`].
+    #[cfg(test)]
+    after_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Store {
@@ -149,6 +205,10 @@ impl Store {
             started_at,
             waits: Mutex::new(Waits::default()),
             fault: AtomicU8::new(Fault::None as u8),
+            http: vouch::client(),
+            service_key: Mutex::new(None),
+            #[cfg(test)]
+            after_check: Mutex::new(None),
         })
     }
 
@@ -163,6 +223,14 @@ impl Store {
             return Err(ApiError::internal(format!("injected fault {at:?}")));
         }
         Ok(())
+    }
+
+    /// A write calls this between its request check and its write: a test acts there.
+    pub(crate) fn checked(&self) {
+        #[cfg(test)]
+        if let Some(act) = self.after_check.lock().ok().and_then(|mut a| a.take()) {
+            act()
+        }
     }
 
     /// Now by the store's clock (unix seconds).
@@ -275,7 +343,27 @@ impl Store {
             }
         }
     }
+
+    /// Deletes the inbox messages and requests whose time has passed, and nonces older than
+    /// their window. `serve` runs it every [`SWEEP_EVERY_S`]; reads never answer an expired
+    /// row in between. Answers the rows it deleted.
+    pub fn sweep(&self) -> Result<usize, ApiError> {
+        let now = db::to_sql(self.now())?;
+        let conn = self.db.lock()?;
+        let mut gone = conn.execute("DELETE FROM inbox WHERE expires <= ?1", [now])?;
+        gone += conn.execute("DELETE FROM requests WHERE expires <= ?1", [now])?;
+        let window = db::to_sql(request::NONCE_WINDOW_S)?;
+        gone += conn.execute("DELETE FROM nonces WHERE seen_at <= ?1 - ?2", [now, window])?;
+        Ok(gone)
+    }
 }
+
+/// The store tests' person (`tests/common/agent.rs`) names this crate from outside.
+#[cfg(test)]
+extern crate self as identity_store;
+
+#[cfg(test)]
+mod race_tests;
 
 #[cfg(test)]
 mod tests {
@@ -430,11 +518,13 @@ mod tests {
 
 /// The longest `wait` a read accepts: a language's `httpFetch` gives up after 10 s.
 pub const MAX_WAIT_S: u64 = 8;
-/// The most reads that wait on one topic (one identity's offers, one key) at a time. The
-/// state poll and the key lookup are unauthenticated, so the cap is per thing waited on, not
-/// per caller: behind a proxy every caller has one address. A read that finds its topic full
-/// takes the place of the oldest, which answers at once (as with `wait=0`): squatters who fill
-/// a topic cannot shut out a later read, they only shorten each other's waits.
+/// How often `serve` runs [`Store::sweep`].
+pub const SWEEP_EVERY_S: u64 = 60;
+/// The most reads that wait on one topic (one identity's offers, one key, one inbox) at a time.
+/// The state poll and the key lookup are unauthenticated, so the cap is per thing waited on, not
+/// per caller: behind a proxy every caller has one address. A read that finds its topic full takes the place of the oldest, which
+/// answers at once (as with `wait=0`): squatters who fill a topic cannot shut out a later read,
+/// they only shorten each other's waits.
 pub const MAX_WAITERS_PER_TOPIC: usize = 16;
 /// The most reads that wait across the store at a time.
 pub const MAX_WAITERS: usize = 4096;
@@ -450,6 +540,8 @@ pub enum Topic {
     OfferState(String),
     /// One signing key: an append that lists it.
     Key(String),
+    /// One inbox address (`pre:<a>` or `<scid>/<keyId>`): a message written to it.
+    Inbox(String),
 }
 
 impl Topic {
@@ -463,6 +555,10 @@ impl Topic {
 
     pub fn key(multikey: &str) -> Topic {
         Topic::Key(multikey.to_string())
+    }
+
+    pub fn inbox(address: &str) -> Topic {
+        Topic::Inbox(address.to_string())
     }
 }
 

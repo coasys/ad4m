@@ -1,17 +1,22 @@
 name: Publish snapshot packages
 
-# Every push to `dev` and every pull request publishes `@coasys/ad4m` and `@coasys/ad4m-connect`
+# Every push to `dev` and every pull request publishes `@coasys/ad4m`, `@coasys/ad4m-connect` (deprecated),
+# `@coasys/connect` and `@coasys/identity-wasm`
 # to pkg.pr.new, as a snapshot installable by URL:
 #
 #   pnpm add https://pkg.pr.new/@coasys/ad4m@<commit>
 #
 # A snapshot is not an npm release. Nothing reaches the npm registry, no version or tag moves, and
-# `npm install @coasys/ad4m` is unchanged. Releases stay with `publish_staging.yml` and
-# `publish.yml`. Snapshots let an app test and adopt a change to these packages minutes after it
+# `npm install @coasys/ad4m` is unchanged. Releases stay with `release.yml`. Snapshots let an app test and adopt a change to these packages minutes after it
 # merges, without waiting for the next staging release, and without building ad4m from source.
 #
 # Needs the pkg.pr.new GitHub App installed on this repository. Until it is, the publish step fails.
 
+# Draft pull requests publish a snapshot too when their head branch is in this repository (the
+# publish job skips fork pull requests), unlike the CI on CircleCI, which halts on a draft. A WE pull
+# request pairs with an ad4m pull request by pinning that pull request's snapshot, so without one
+# the paired work on a draft would not install. The job runs on a GitHub-hosted runner, not on the
+# CircleCI machine runners that the no-CI-on-drafts rule protects.
 on:
   push:
     branches:
@@ -57,11 +62,28 @@ jobs:
       - name: Install deps
         run: pnpm install --no-frozen-lockfile
 
-      # The same build as the npm release in `publish_staging.yml`: core, then connect.
+      # The same build as the npm release in `release.yml`: core, then both connect packages.
       - name: Build modules
         run: pnpm run build-npm-packages
 
-      # Both packages in one call, so the PR comment lists them together. Connect's snapshot matches
+      # `@coasys/identity-wasm` is Rust built for wasm32, which `build-npm-packages` (also run by the
+      # release workflows) does not build. The wasm-bindgen CLI must be the version `Cargo.lock`
+      # pins; the build script refuses another.
+      - name: Set up Rust for the identity wasm package
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+
+      - name: Build identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run build
+
+      # Loads the built package with `init()` under Node. Not a `test` script: the turbo test task
+      # runs without the wasm32 build.
+      - name: Smoke-test identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run smoke
+
+      # All four packages in one call, so the PR comment lists them together. Connect's snapshot matches
       # core's because connect's build bundles core from this checkout; core is only a
       # devDependency of connect, which an app installing connect does not get. An app installs
       # both snapshots from the same commit. `--pnpm` packs with `pnpm pack`, which, unlike
@@ -69,4 +91,6 @@ jobs:
       # `--commentWithSha` makes the PR comment link the commit's snapshot, which never changes,
       # rather than the PR's, which moves with every push.
       - name: Publish to pkg.pr.new
-        run: pnpm dlx pkg-pr-new@0.0.88 publish --pnpm --commentWithSha ./core ./connect
+        # The script runs the publish again when pkg.pr.new answers with a 500 and then a 404
+        # "no workflow defined" (3 runs at most); any other error fails at once.
+        run: bash .github/scripts/pkg-pr-new-publish.sh
