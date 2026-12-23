@@ -5,7 +5,7 @@ import * as chai from "chai";
 import { mkdtempSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_TOPOLOGY, activeCount, parseTopology, startTopology } from "../helpers/svc/topology";
+import { DEFAULT_TOPOLOGY, activeCount, parseTopology, planSharedSpaces, startTopology } from "../helpers/svc/topology";
 import { newCallLog } from "../helpers/svc/tenants";
 import { buildMetrics, writeSvcResults, type RunNumbers } from "../helpers/svc/results";
 
@@ -70,11 +70,25 @@ describe("svc-scale topology reader", () => {
     });
   }
 
-  it("fails shared spaces with a \"not built yet\" error", async () => {
-    const t = parseTopology('{"sharedSpaces": {"spaces": 2, "membersEach": 3}}');
-    let error: Error | null = null;
-    await startTopology(t, "unit").catch((e: Error) => (error = e));
-    expect(error!.message).to.contain("not built yet");
+  it("plans shared spaces: membersEach tenants in a row per space, wrapping round, the first publishes", () => {
+    expect(planSharedSpaces(parseTopology('{"tenants": 10}'))).to.deep.equal([]);
+    expect(planSharedSpaces(parseTopology('{"tenants": 10, "sharedSpaces": {"spaces": 1, "membersEach": 10}}'))).to.deep.equal([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+    expect(planSharedSpaces(parseTopology('{"tenants": 5, "sharedSpaces": {"spaces": 3, "membersEach": 2}}'))).to.deep.equal([[0, 1], [2, 3], [4, 0]]);
+  });
+
+  it("refuses a shared-space plan it cannot run before it starts a process", async () => {
+    const sharedProcess = parseTopology('{"isolation": "shared-process", "sharedSpaces": {"spaces": 2, "membersEach": 3}}');
+    expect(() => planSharedSpaces(sharedProcess)).to.throw("need isolation \"process-per-tenant\"");
+    const tooMany = parseTopology('{"tenants": 3, "sharedSpaces": {"spaces": 1, "membersEach": 4}}');
+    expect(() => planSharedSpaces(tooMany)).to.throw("topology.sharedSpaces.membersEach: 4 is not in [1, 3]");
+    const none = parseTopology('{"sharedSpaces": {"spaces": 1, "membersEach": 0}}');
+    expect(() => planSharedSpaces(none)).to.throw("membersEach");
+    for (const t of [sharedProcess, tooMany, none]) {
+      let error: Error | null = null;
+      await startTopology(t, "unit").catch((e: Error) => (error = e));
+      expect(error, "startTopology rejects").to.not.equal(null);
+      expect(error!.message).to.contain("topology.sharedSpaces");
+    }
   });
 });
 

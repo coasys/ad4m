@@ -68,6 +68,22 @@ export class TenantDriver {
     }
   }
 
+  /**
+   * Takes the tenant's shared spaces (`TenantHandle.sharedPerspectives`) among the perspectives
+   * the rounds drive, so that its writes go through the link server to the space's other members,
+   * and writes `links` links into each of them.
+   */
+  async adoptShared(links = 0): Promise<void> {
+    for (const uuid of this.handle.sharedPerspectives) {
+      const perspective = await this.handle.client.perspective.byUUID(uuid);
+      if (!perspective) throw new Error(`${this.handle.label} has no shared perspective ${uuid}`);
+      this.perspectives.push(perspective);
+      for (let from = 0; from < links; from += LINK_BATCH) {
+        await perspective.addLinks(this.batch(Math.min(LINK_BATCH, links - from)));
+      }
+    }
+  }
+
   private batch(size: number): Link[] {
     return Array.from({ length: size }, () => {
       const n = this.counter++;

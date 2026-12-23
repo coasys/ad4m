@@ -20,6 +20,13 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const LINK_SERVER_ENTRY = path.join(REPO_ROOT, "link-server", "dist", "index.js");
 
+export interface LinkServerOptions {
+    /** Do not echo the server's stdout and stderr to the test's own. */
+    quiet?: boolean;
+    /** Called with each line the server writes to stdout. */
+    onLine?: (line: string) => void;
+}
+
 export interface LinkServerHandle {
     url: string;
     port: number;
@@ -35,7 +42,7 @@ export interface LinkServerHandle {
  *
  * Callers should invoke `handle.kill()` in an `after()` hook.
  */
-export async function startLinkServer(readyTimeoutMs = 15000): Promise<LinkServerHandle> {
+export async function startLinkServer(readyTimeoutMs = 15000, opts: LinkServerOptions = {}): Promise<LinkServerHandle> {
     if (!fs.existsSync(LINK_SERVER_ENTRY)) {
         throw new Error(
             `link-server entry not found at ${LINK_SERVER_ENTRY} — run \`pnpm --filter @coasys/link-server build\` first`,
@@ -59,8 +66,19 @@ export async function startLinkServer(readyTimeoutMs = 15000): Promise<LinkServe
         },
     );
 
-    proc.stdout?.on("data", (b) => process.stdout.write(`[link-server:${port}] ${b}`));
-    proc.stderr?.on("data", (b) => process.stderr.write(`[link-server:${port}] ${b}`));
+    // Each stdout chunk is split into lines for `onLine` (the server logs one JSON line per
+    // request). `quiet` keeps the lines off the test's own stdout.
+    let partial = "";
+    proc.stdout?.on("data", (b) => {
+        if (!opts.quiet) process.stdout.write(`[link-server:${port}] ${b}`);
+        if (!opts.onLine) return;
+        const lines = (partial + b).split("\n");
+        partial = lines.pop() ?? "";
+        for (const line of lines) opts.onLine(line);
+    });
+    proc.stderr?.on("data", (b) => {
+        if (!opts.quiet) process.stderr.write(`[link-server:${port}] ${b}`);
+    });
 
     const url = `http://127.0.0.1:${port}`;
 
