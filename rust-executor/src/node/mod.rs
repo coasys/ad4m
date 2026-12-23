@@ -22,6 +22,11 @@
 //! What the agent keeps between runs is `node-state.json` in the data root: per tenant its
 //! epoch, whether it was drained, and the reference of its last snapshot. A tenant's data
 //! folder is `<data_root>/<tenant>`.
+//!
+//! With `snapshot_interval_secs` above 0 each running executor writes a live snapshot of its
+//! folder to `<data_root>/.live/<tenant>.tar.gz` every interval, and the agent uploads it as the
+//! tenant's snapshot while the node still owns the tenant ([`supervisor`]). A failover restores
+//! the newest of these; a move ([`crate::directory::mover`]) drains, which snapshots cold.
 
 pub mod fence;
 pub mod idle;
@@ -54,18 +59,28 @@ use supervisor::Supervisor;
     rename_all_fields = "camelCase"
 )]
 pub enum NodeRequest {
-    /// Wake or start the tenant; answers when its executor is ready.
+    /// Wake or start the tenant; answers when its executor is ready. With `from`, the tenant
+    /// is received from another node: the node sets aside any folder it holds for the tenant,
+    /// downloads that snapshot (checked against the reference) and starts the executor on it.
     Ensure {
         tenant: String,
         epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<SnapshotRef>,
     },
     /// Stop the tenant and snapshot it; its data stays on this node.
     Suspend {
         tenant: String,
         epoch: u64,
     },
-    /// Stop the tenant, snapshot it and remove its data from this node: it moves away.
+    /// Stop the tenant, snapshot it and refuse it from now on: it moves away. The data stays on
+    /// this node until a `Release`, so a move that fails can start the tenant here again.
     Drain {
+        tenant: String,
+        epoch: u64,
+    },
+    /// Remove the folder of a drained tenant: the tenant answered on its new node.
+    Release {
         tenant: String,
         epoch: u64,
     },
@@ -85,6 +100,7 @@ pub enum NodeReply {
     },
     Suspended(SnapshotRef),
     Drained(SnapshotRef),
+    Released,
     Status(NodeStatus),
 }
 
@@ -211,6 +227,7 @@ pub struct NodeConfig {
     pub backoff: Backoff,
     /// Starts in a row that end early or die before the tenant is `failed`.
     pub max_failures: u32,
+    /// Seconds between the live snapshots of a running tenant; 0 takes none.
     pub snapshot_interval_secs: u64,
     /// The directory this node holds a lease from. `None`: no directory, no fence.
     pub directory: Option<DirectoryLink>,
@@ -352,6 +369,7 @@ mod tests {
         let json = serde_json::to_string(&NodeRequest::Ensure {
             tenant: "acme".into(),
             epoch: 3,
+            from: None,
         })
         .unwrap();
         assert_eq!(json, r#"{"type":"ensure","tenant":"acme","epoch":3}"#);
@@ -361,6 +379,36 @@ mod tests {
         );
         let reply = serde_json::to_string(&NodeReply::Ready { api_port: 4000 }).unwrap();
         assert_eq!(reply, r#"{"type":"ready","apiPort":4000}"#);
+    }
+
+    #[test]
+    fn a_release_and_a_received_snapshot_are_on_the_wire() {
+        let release = NodeRequest::Release {
+            tenant: "acme".into(),
+            epoch: 4,
+        };
+        let json = serde_json::to_string(&release).unwrap();
+        assert_eq!(json, r#"{"type":"release","tenant":"acme","epoch":4}"#);
+        assert_eq!(serde_json::from_str::<NodeRequest>(&json).unwrap(), release);
+        assert_eq!(
+            serde_json::to_string(&NodeReply::Released).unwrap(),
+            r#"{"type":"released"}"#
+        );
+        let from = SnapshotRef {
+            tenant: "acme".into(),
+            bytes: 12,
+            sha256: "ab".into(),
+            files: 2,
+            excluded: Vec::new(),
+        };
+        let ensure = NodeRequest::Ensure {
+            tenant: "acme".into(),
+            epoch: 4,
+            from: Some(from),
+        };
+        let json = serde_json::to_string(&ensure).unwrap();
+        assert!(json.contains(r#""from":{"tenant":"acme""#), "{json}");
+        assert_eq!(serde_json::from_str::<NodeRequest>(&json).unwrap(), ensure);
     }
 
     #[test]

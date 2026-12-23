@@ -15,7 +15,7 @@ The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`
 - [Managed agents](managed-agents.md): multi-user mode: user accounts, sign-up and login, how a managed agent acts.
 - [Tenants](tenants.md): a multi-user executor serves a person's identity as a device: join gate, states, leave, usage, export and import.
 - [Node agent](node-agent.md): `ad4m-executor node` supervises one executor process per hosted tenant: limits, restart, idle suspend, wake through a proxy.
-- [Tenant directory](directory.md): `ad4m-executor directory` places tenants on node agents with leases and epochs, and moves them when a lease ends.
+- [Tenant directory](directory.md): `ad4m-executor directory` places tenants on node agents with leases and epochs, and moves them when a lease ends ([tenant move](tenant-move.md)).
 - [Gateway](gateway.md): `ad4m-executor gateway` checks a platform access token, finds the tenant's node through the directory and relays HTTP and WebSocket through the node's proxy, keeping a client's socket when the tenant moves.
 - [Executor services](services/README.md): the Rust modules that are not languages: AI, SFU, Holochain, billing, runtime service.
 - [Universes](universes.md): development, staging, production, local; the compiled seeds, universe selection and the seed hash.

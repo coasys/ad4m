@@ -61,18 +61,23 @@ pub struct DirectoryConfig {
     pub tick: Duration,
     /// How long a node may take to start a tenant.
     pub ensure_deadline_ms: u32,
+    /// How long a move may take from its begin to its finish. A move that takes longer is
+    /// abandoned and the tenant runs on its node again ([`super::mover`]).
+    pub move_deadline: Duration,
     /// Called for every failover that placed a tenant.
     pub on_failover: Arc<dyn Fn(&FailoverEvent) + Send + Sync>,
 }
 
 pub struct Directory {
-    cfg: DirectoryConfig,
-    store: DirectoryStore,
-    leases: Leases,
-    nodes: NodeClient,
+    pub(super) cfg: DirectoryConfig,
+    pub(super) store: DirectoryStore,
+    pub(super) leases: Leases,
+    pub(super) nodes: NodeClient,
     locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     admission: Admission,
     idempotent: Idempotent<DirectoryReply>,
+    /// When each move that is under way began, by tenant.
+    pub(super) moves: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 /// A running directory.
@@ -138,7 +143,15 @@ impl Directory {
         for (node, url) in store.nodes()? {
             leases.assume(&node, &url);
         }
+        // A move that was under way when the directory stopped gets one deadline from now.
+        let moves = store
+            .tenants()?
+            .into_iter()
+            .filter(|r| r.state == State::Moving)
+            .map(|r| (r.tenant, Instant::now()))
+            .collect();
         Ok(Directory {
+            moves: std::sync::Mutex::new(moves),
             nodes: NodeClient::new(&cfg.node_control_token),
             admission: Admission::new(cfg.max_in_flight),
             idempotent: Idempotent::new(4096),
@@ -149,7 +162,7 @@ impl Directory {
         })
     }
 
-    fn lock_of(&self, tenant: &str) -> Arc<AsyncMutex<()>> {
+    pub(super) fn lock_of(&self, tenant: &str) -> Arc<AsyncMutex<()>> {
         self.locks
             .lock()
             .unwrap()
@@ -158,7 +171,7 @@ impl Directory {
             .clone()
     }
 
-    fn refused(text: impl Into<String>) -> DirectoryReply {
+    pub(super) fn refused(text: impl Into<String>) -> DirectoryReply {
         DirectoryReply::Refused(text.into())
     }
 
@@ -167,6 +180,10 @@ impl Directory {
         match self.handle_request(request).await {
             DirectoryReply::Placement(view) => DirectoryReply::Placement(self.with_proxy(view)),
             DirectoryReply::Placed(view) => DirectoryReply::Placed(self.with_proxy(view)),
+            DirectoryReply::Moved(mut report) => {
+                report.placement = self.with_proxy(report.placement);
+                DirectoryReply::Moved(report)
+            }
             other => other,
         }
     }
@@ -186,6 +203,7 @@ impl Directory {
                 epoch,
                 data_version,
             } => self.finish_move(&tenant, epoch, data_version).await,
+            DirectoryRequest::MoveTenant { tenant, to } => self.move_tenant(&tenant, to).await,
             DirectoryRequest::NodeHeartbeat {
                 node,
                 control_url,
@@ -326,6 +344,11 @@ impl Directory {
     async fn begin_move(self: &Arc<Self>, tenant: &str, to: Option<String>) -> DirectoryReply {
         let lock = self.lock_of(tenant);
         let _held = lock.lock().await;
+        self.begin_move_locked(tenant, to)
+    }
+
+    /// [`Self::begin_move`] for a caller that holds the tenant's lock.
+    pub(super) fn begin_move_locked(&self, tenant: &str, to: Option<String>) -> DirectoryReply {
         let mut rec = match self.store.tenant(tenant) {
             Ok(Some(rec)) => rec,
             Ok(None) => return Self::refused(format!("tenant {tenant} is not placed")),
@@ -361,6 +384,10 @@ impl Directory {
         if let Err(e) = self.store.put(&rec) {
             return Self::refused(e);
         }
+        self.moves
+            .lock()
+            .unwrap()
+            .insert(tenant.to_string(), Instant::now());
         let mut view = rec.view();
         view.node = Some(target);
         DirectoryReply::Placed(view)
@@ -374,6 +401,16 @@ impl Directory {
     ) -> DirectoryReply {
         let lock = self.lock_of(tenant);
         let _held = lock.lock().await;
+        self.finish_move_locked(tenant, epoch, data_version)
+    }
+
+    /// [`Self::finish_move`] for a caller that holds the tenant's lock.
+    pub(super) fn finish_move_locked(
+        &self,
+        tenant: &str,
+        epoch: u64,
+        data_version: u64,
+    ) -> DirectoryReply {
         let mut rec = match self.store.tenant(tenant) {
             Ok(Some(rec)) => rec,
             Ok(None) => return Self::refused(format!("tenant {tenant} is not placed")),
@@ -402,7 +439,10 @@ impl Directory {
         rec.state = State::Running;
         rec.data_version = data_version;
         match self.store.put(&rec) {
-            Ok(()) => DirectoryReply::Placement(rec.view()),
+            Ok(()) => {
+                self.moves.lock().unwrap().remove(tenant);
+                DirectoryReply::Placement(rec.view())
+            }
             Err(e) => Self::refused(e),
         }
     }
@@ -526,7 +566,13 @@ impl Directory {
     }
 
     /// Places a tenant that lost its node. The caller holds the tenant's lock.
-    async fn replace(&self, rec: TenantRecord, from: &str, expired: Instant, detected: Instant) {
+    pub(super) async fn replace(
+        &self,
+        rec: TenantRecord,
+        from: &str,
+        expired: Instant,
+        detected: Instant,
+    ) {
         let tenant = rec.tenant.clone();
         match self.place_and_ensure(rec, State::FailedOver).await {
             Ok((rec, placed, ready)) => (self.cfg.on_failover)(&FailoverEvent {
@@ -575,6 +621,7 @@ async fn tick_loop(weak: std::sync::Weak<Directory>) {
             let this = directory.clone();
             tokio::spawn(async move { this.fail_over_node(&node, expired, detected).await });
         }
+        directory.abandon_overdue_moves().await;
         round += 1;
         if round % 10 == 0 {
             directory.retry_failed_over().await;

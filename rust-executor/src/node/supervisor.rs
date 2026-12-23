@@ -86,6 +86,9 @@ struct StateFile {
 
 const STATE_FILE: &str = "node-state.json";
 
+/// The folder of the data root the executors write their live snapshots to.
+const LIVE_DIR: &str = ".live";
+
 /// What a status reads without waiting for a transition.
 struct View {
     phase: Phase,
@@ -124,6 +127,11 @@ struct Tenant {
     persisted: StdMutex<Persisted>,
     /// A tenant with triggers is asked again no sooner than this.
     trigger_hold_until: StdMutex<Option<Instant>>,
+    /// Held while a snapshot of the tenant is uploaded, so a stop's snapshot is never
+    /// overtaken by an older live one. Taken before `inner`.
+    uploading: Mutex<()>,
+    /// The time of the live snapshot file last uploaded.
+    live_uploaded: StdMutex<Option<std::time::SystemTime>>,
 }
 
 pub struct Supervisor {
@@ -136,6 +144,7 @@ pub struct Supervisor {
     /// The directory's lease, when the node runs in a directory; `None` serves any request.
     fence: Option<Arc<Fence>>,
     fencer: StdMutex<Option<JoinHandle<()>>>,
+    uploader: StdMutex<Option<JoinHandle<()>>>,
 }
 
 fn error_text(e: &TenantUnitError) -> String {
@@ -163,6 +172,7 @@ impl Supervisor {
         let supervisor = Arc::new(Supervisor {
             fence,
             fencer: StdMutex::new(None),
+            uploader: StdMutex::new(None),
             cfg,
             capability,
             tenants: StdMutex::new(BTreeMap::new()),
@@ -183,6 +193,13 @@ impl Supervisor {
         let weak = Arc::downgrade(&supervisor);
         let sweeper = tokio::spawn(async move { sweep_loop(weak).await });
         *supervisor.sweeper.lock().unwrap() = Some(sweeper);
+        if supervisor.cfg.snapshot_interval_secs > 0 {
+            std::fs::create_dir_all(supervisor.cfg.data_root.join(LIVE_DIR))
+                .map_err(|e| NodeError::Other(format!("live snapshot folder: {e}")))?;
+            let weak = Arc::downgrade(&supervisor);
+            *supervisor.uploader.lock().unwrap() =
+                Some(tokio::spawn(async move { upload_loop(weak).await }));
+        }
         if supervisor.fence.is_some() {
             let weak = Arc::downgrade(&supervisor);
             *supervisor.fencer.lock().unwrap() =
@@ -223,6 +240,8 @@ impl Supervisor {
             }),
             persisted: StdMutex::new(persisted),
             trigger_hold_until: StdMutex::new(None),
+            uploading: Mutex::new(()),
+            live_uploaded: StdMutex::new(None),
         }
     }
 
@@ -236,6 +255,21 @@ impl Supervisor {
         self.cfg.data_root.join(tenant)
     }
 
+    /// Where the executor of `tenant` writes its live snapshot, when the node takes them.
+    fn live_path(&self, tenant: &str) -> PathBuf {
+        self.cfg
+            .data_root
+            .join(LIVE_DIR)
+            .join(format!("{tenant}.tar.gz"))
+    }
+
+    /// Removes the live snapshot of `tenant`: a later run must not upload an older one.
+    fn forget_live(&self, tenant: &str) {
+        let path = self.live_path(tenant);
+        let _ = std::fs::remove_file(crate::perspective_snapshot::live_files_path(&path));
+        let _ = std::fs::remove_file(path);
+    }
+
     fn unit_config(&self, t: &Tenant, launcher: Vec<String>) -> TenantUnitConfig {
         TenantUnitConfig {
             tenant: t.name.clone(),
@@ -243,6 +277,7 @@ impl Supervisor {
             run_holochain: false,
             hosting_backend_url: format!("{}/t/{}", self.cfg.hosting_backend_base, t.name),
             snapshot_interval_secs: self.cfg.snapshot_interval_secs,
+            live_snapshot: (self.cfg.snapshot_interval_secs > 0).then(|| self.live_path(&t.name)),
             executor_bin: self.cfg.executor_bin.clone(),
             internal_api_token: self.cfg.internal_api_token.clone(),
             admin_credential: t.admin_credential.clone(),
@@ -317,7 +352,11 @@ impl Supervisor {
     pub async fn handle(self: &Arc<Self>, request: NodeRequest) -> Result<NodeReply, NodeError> {
         match request {
             NodeRequest::Status => Ok(NodeReply::Status(self.status())),
-            NodeRequest::Ensure { tenant, epoch } => {
+            NodeRequest::Ensure {
+                tenant,
+                epoch,
+                from,
+            } => {
                 if let Some(fence) = &self.fence {
                     fence.grant(&tenant)?;
                 }
@@ -340,6 +379,9 @@ impl Supervisor {
                         self.set_view(&t, Phase::Suspended, None, None, None);
                         self.persist();
                     }
+                    if inner.running.is_none() {
+                        self.receive(&t, from)?;
+                    }
                 }
                 let api_port = self.ensure(&t, true).await?;
                 Ok(NodeReply::Ready { api_port })
@@ -358,6 +400,78 @@ impl Supervisor {
                     NodeError::Other("the tenant was active again".into())
                 })?))
             }
+            NodeRequest::Release { tenant, epoch } => {
+                let t = self.admit(&tenant, epoch, false)?;
+                self.release(&t).await?;
+                Ok(NodeReply::Released)
+            }
+        }
+    }
+
+    /// What a tenant that is about to start here starts from. With `from`, the snapshot of the
+    /// node it comes from: a folder held here is older and is set aside, never deleted. Without,
+    /// a tenant with no folder here starts from the newest snapshot the backend holds: a
+    /// reference kept from an earlier stay may be old.
+    fn receive(&self, t: &Tenant, from: Option<SnapshotRef>) -> Result<(), NodeError> {
+        let path = self.data_path(&t.name);
+        if let Some(snapshot) = from {
+            if path.exists() {
+                let epoch = t.persisted.lock().unwrap().epoch;
+                let mut aside = self
+                    .cfg
+                    .data_root
+                    .join(format!("{}.replaced-{epoch}", t.name));
+                if aside.exists() {
+                    aside = self.cfg.data_root.join(format!(
+                        "{}.replaced-{epoch}-{}",
+                        t.name,
+                        self.unit_seq.fetch_add(1, Ordering::Relaxed)
+                    ));
+                }
+                std::fs::rename(&path, &aside).map_err(|e| {
+                    NodeError::Other(format!("setting aside the folder of {}: {e}", t.name))
+                })?;
+            }
+            t.persisted.lock().unwrap().last_snapshot = Some(snapshot);
+            self.persist();
+        } else if !path.join("ad4m_db.sqlite").is_file() {
+            let cleared = t.persisted.lock().unwrap().last_snapshot.take().is_some();
+            if cleared {
+                self.persist();
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the folder of a drained tenant: it answered on its new node.
+    async fn release(&self, t: &Arc<Tenant>) -> Result<(), NodeError> {
+        let _inner = t.inner.lock().await;
+        if t.persisted.lock().unwrap().drained_at.is_none() {
+            return Err(NodeError::Other(format!(
+                "tenant {} is not drained on this node",
+                t.name
+            )));
+        }
+        let path = self.data_path(&t.name);
+        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path))
+            .await
+            .map_err(|e| NodeError::Other(e.to_string()))?
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
+            .map_err(|e| NodeError::Other(format!("removing the folder of {}: {e}", t.name)))
+    }
+
+    /// Whether the node may serve `tenant` now: always without a directory, else while the
+    /// lease holds and the directory places the tenant here.
+    pub fn admits(&self, tenant: &str) -> Result<(), NodeError> {
+        match &self.fence {
+            Some(fence) => fence.admits(tenant),
+            None => Ok(()),
         }
     }
 
@@ -451,6 +565,10 @@ impl Supervisor {
             if has_state { "start" } else { "restore" }
         );
         let began = Instant::now();
+        self.forget_live(&t.name);
+        if let Some(dir) = cfg.live_snapshot.as_ref().and_then(|p| p.parent()) {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let started = if has_state {
             tenant_unit::start(cfg).await
         } else if let Some(snapshot) = last_snapshot {
@@ -560,7 +678,7 @@ impl Supervisor {
 
     /// Stops the tenant, snapshots it and returns the reference. With `only_if_idle_for`, a
     /// tenant that was called since is left running and the answer is `None`. `drain` also
-    /// removes the data folder from this node once the snapshot is stored.
+    /// refuses the tenant from now on; its folder stays until [`Self::release`].
     async fn stop_tenant(
         self: &Arc<Self>,
         t: &Arc<Tenant>,
@@ -568,6 +686,7 @@ impl Supervisor {
         only_if_idle_for: Option<Duration>,
         drain: bool,
     ) -> Result<Option<SnapshotRef>, NodeError> {
+        let _uploading = t.uploading.lock().await;
         let mut inner = t.inner.lock().await;
         let drained = t.persisted.lock().unwrap().drained_at.is_some();
         if drained {
@@ -621,6 +740,7 @@ impl Supervisor {
         if let Some(monitor) = inner.monitor.take() {
             monitor.abort();
         }
+        self.forget_live(&t.name);
         {
             let mut persisted = t.persisted.lock().unwrap();
             persisted.last_snapshot = Some(snapshot.clone());
@@ -629,18 +749,6 @@ impl Supervisor {
             }
         }
         if drain {
-            let path = self.data_path(&t.name);
-            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path))
-                .await
-                .map_err(|e| NodeError::Other(e.to_string()))?
-                .or_else(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                })
-                .map_err(|e| NodeError::Other(format!("removing the folder of {}: {e}", t.name)))?;
             self.set_view(t, Phase::Drained, None, None, None);
         } else {
             self.set_view(t, Phase::Suspended, None, None, None);
@@ -752,6 +860,52 @@ impl Supervisor {
         }
     }
 
+    /// Uploads the live snapshot of each running tenant that wrote a new one, while the node
+    /// still owns the tenant: the upload is the tenant's snapshot for a failover. The upload
+    /// holds `uploading`, not the tenant's lock, so clients are not kept waiting for it.
+    async fn upload_live(self: &Arc<Self>) {
+        let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
+        for t in tenants {
+            let path = self.live_path(&t.name);
+            let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if *t.live_uploaded.lock().unwrap() == Some(modified) {
+                continue;
+            }
+            let _uploading = t.uploading.lock().await;
+            {
+                let Ok(inner) = t.inner.try_lock() else {
+                    continue;
+                };
+                let drained = t.persisted.lock().unwrap().drained_at.is_some();
+                let admitted = self
+                    .fence
+                    .as_ref()
+                    .is_none_or(|f| f.admits(&t.name).is_ok());
+                if inner.running.is_none() || drained || !admitted {
+                    continue;
+                }
+            }
+            let cfg = self.unit_config(&t, Vec::new());
+            let began = Instant::now();
+            match tenant_unit::upload_live_snapshot(&cfg, &path).await {
+                Ok(snapshot) => {
+                    log::info!(
+                        "node: tenant {} live snapshot uploaded ({} bytes, {:?})",
+                        t.name,
+                        snapshot.bytes,
+                        began.elapsed()
+                    );
+                    t.persisted.lock().unwrap().last_snapshot = Some(snapshot);
+                    *t.live_uploaded.lock().unwrap() = Some(modified);
+                    self.persist();
+                }
+                Err(e) => log::warn!("node: tenant {} live snapshot: {e}", t.name),
+            }
+        }
+    }
+
     /// Stops what the fence does not admit, without a snapshot: another node may hold the
     /// tenant's newer data, and an upload from here would overwrite it. While the lease is over
     /// every running tenant stops and keeps its folder (the lease may come back with the tenant
@@ -837,6 +991,9 @@ impl Supervisor {
         if let Some(fencer) = self.fencer.lock().unwrap().take() {
             fencer.abort();
         }
+        if let Some(uploader) = self.uploader.lock().unwrap().take() {
+            uploader.abort();
+        }
         let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
         let stops = tenants.iter().map(|t| async move {
             if let Err(e) = self.stop_tenant(t, StopReason::Shutdown, None, false).await {
@@ -849,6 +1006,20 @@ impl Supervisor {
 
 /// How often the fence is looked at: a lease that lapsed stops its tenants within this.
 const FENCE_POLL: Duration = Duration::from_millis(100);
+
+/// How often the live snapshot files are looked at.
+const UPLOAD_POLL: Duration = Duration::from_millis(500);
+
+async fn upload_loop(weak: Weak<Supervisor>) {
+    loop {
+        let Some(supervisor) = weak.upgrade() else {
+            return;
+        };
+        supervisor.upload_live().await;
+        drop(supervisor);
+        tokio::time::sleep(UPLOAD_POLL).await;
+    }
+}
 
 async fn fence_loop(weak: Weak<Supervisor>) {
     loop {

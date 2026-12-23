@@ -58,6 +58,10 @@ pub struct NodeArgs {
     /// Seconds between idle checks (default 10).
     #[arg(long)]
     pub sweep_secs: Option<u64>,
+    /// Seconds between the snapshots of a running tenant, which a failover restores from
+    /// (default: the config file's `snapshot_interval_secs`, else none).
+    #[arg(long)]
+    pub snapshot_interval_secs: Option<u64>,
     /// Write the bound addresses here as JSON once the node listens.
     #[arg(long)]
     pub ports_file: Option<PathBuf>,
@@ -173,7 +177,10 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
         },
         directory,
         max_failures: 5,
-        snapshot_interval_secs: section.snapshot_interval_secs.unwrap_or(0),
+        snapshot_interval_secs: args
+            .snapshot_interval_secs
+            .or(section.snapshot_interval_secs)
+            .unwrap_or(0),
     };
     Ok((config, args.ports_file))
 }

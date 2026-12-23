@@ -72,6 +72,16 @@ impl WsRpcError {
             data: None,
         }
     }
+
+    /// 503: the executor is stopping and takes no call that changes state.
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            code: 503,
+            message: msg.into(),
+            data: None,
+        }
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             code: 500,
@@ -537,6 +547,15 @@ impl HandlerMap {
         ctx: Arc<RequestContext>,
     ) -> Result<Value, WsRpcError> {
         let entry = self.entry(msg_type)?;
+        // A call that changes state is counted while it runs, and refused once the graceful stop
+        // has begun: the stop waits for the counted ones before it flushes the stores.
+        let _write = if entry.read {
+            None
+        } else {
+            Some(crate::exit::begin_write().ok_or_else(|| {
+                WsRpcError::unavailable("the executor is stopping and takes no writes")
+            })?)
+        };
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
             // An interaction command in it runs a language interaction, so a handler that

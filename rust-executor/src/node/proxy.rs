@@ -87,6 +87,10 @@ fn refusal(e: &NodeError) -> &'static str {
     }
 }
 
+fn fenced(e: NodeError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+}
+
 async fn relay(mut client: TcpStream, supervisor: Arc<Supervisor>) -> std::io::Result<()> {
     // The head, up to the blank line. Bytes after it (a client that sent more) go on.
     let mut buffer = Vec::with_capacity(2048);
@@ -153,6 +157,9 @@ async fn relay(mut client: TcpStream, supervisor: Arc<Supervisor>) -> std::io::R
             if n == 0 {
                 return std::io::Result::Ok(());
             }
+            // A connection opened under a lease outlives it: a node that was paused finds its
+            // lease over before it forwards another byte.
+            supervisor.admits(tenant).map_err(fenced)?;
             guard.touch();
             upstream_write.write_all(&chunk[..n]).await?;
         }
@@ -164,6 +171,7 @@ async fn relay(mut client: TcpStream, supervisor: Arc<Supervisor>) -> std::io::R
             if n == 0 {
                 return std::io::Result::Ok(());
             }
+            supervisor.admits(tenant).map_err(fenced)?;
             guard.touch();
             client_write.write_all(&chunk[..n]).await?;
         }
