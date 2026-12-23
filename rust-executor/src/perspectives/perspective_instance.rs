@@ -14874,19 +14874,34 @@ mod tests {
         create_ordered_parent(&mut perspective, parent).await;
         add_ordered_member_as(&mut perspective, parent, "we://a", false).await;
         add_ordered_member_as(&mut perspective, parent, "we://b", true).await;
-        perspective
-            .add_link(
-                Link {
-                    source: parent.to_string(),
-                    predicate: Some("we://children".to_string()),
-                    target: "we://b".to_string(),
-                },
-                LinkStatus::Shared,
-                None,
-                &AgentContext::main_agent(),
-            )
+        // A second write in the same millisecond, by the same author, is the
+        // same stored link, so the Shared link would replace the Local one.
+        // Plant it a second later, under another signer.
+        let local_stamp = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                target: Some("we://b".to_string()),
+                ..Default::default()
+            })
             .await
-            .expect("shared member link for B");
+            .unwrap()
+            .into_iter()
+            .find(|link| link.counts() && link.status.as_ref() == Some(&LinkStatus::Local))
+            .map(|link| link.timestamp)
+            .expect("B's Local link");
+        let shared_at = chrono::DateTime::parse_from_rfc3339(&local_stamp)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            + chrono::Duration::seconds(1);
+        store_counted_link(
+            &perspective,
+            &TestSigner::generate(),
+            parent,
+            "we://children",
+            "we://b",
+            shared_at,
+        );
         let member_links = perspective
             .get_links(&LinkQuery {
                 source: Some(parent.to_string()),
