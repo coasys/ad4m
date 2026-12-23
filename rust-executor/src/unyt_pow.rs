@@ -468,7 +468,7 @@ impl PowSolvers {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let mut threads = cpus.min(MAX_POW_THREADS).max(1);
+        let mut threads = cpus.clamp(1, MAX_POW_THREADS);
         while (threads as u64) * (challenge.memory_kib as u64) > POW_MEMORY_BUDGET_KIB {
             threads -= 1;
         }
@@ -513,7 +513,11 @@ impl PowSolvers {
             let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = runs.get(agent_key) {
                 let running = {
-                    let phase = existing.shared.phase.read().unwrap_or_else(|e| e.into_inner());
+                    let phase = existing
+                        .shared
+                        .phase
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     matches!(*phase, Phase::Running)
                 };
                 if running {
@@ -532,9 +536,7 @@ impl PowSolvers {
                 .spawn(move || worker_loop(idx, threads, salt, expires, challenge, shared))
             {
                 // The workers never spawned never decrement `alive` on exit.
-                run.shared
-                    .alive
-                    .fetch_sub(threads - idx, Ordering::SeqCst);
+                run.shared.alive.fetch_sub(threads - idx, Ordering::SeqCst);
                 stop_with(&run.shared, Phase::Failed(format!("pow worker: {e}")));
                 return Err(UnytPowError::Internal(format!(
                     "cannot spawn pow worker: {e}"
@@ -611,7 +613,7 @@ mod tests {
     fn hash_matches_the_index_and_libargon2_vectors() {
         // The server's own vector: 16-byte salt, nonce 0x01020304050607.
         assert_eq!(
-            hex(pow_hash(b"0123456789abcdef", 0x0102_0304_0506_07, 64, 1)),
+            hex(pow_hash(b"0123456789abcdef", 0x0001_0203_0405_0607, 64, 1)),
             "907a5fbec2e846726e163a4aa949b02aa0527c4a103077bbf67b72b67d273670"
         );
         assert_eq!(
@@ -743,11 +745,20 @@ mod tests {
                 "challenge_len",
                 Box::new(|c| c.challenge = "x".repeat(MAX_POW_STRING_LEN + 1)),
             ),
-            ("subject_len", Box::new(|c| c.subject = "x".repeat(MAX_POW_STRING_LEN + 1))),
-            ("agent_key_len", Box::new(|c| c.agent_key = "x".repeat(MAX_POW_STRING_LEN + 1))),
+            (
+                "subject_len",
+                Box::new(|c| c.subject = "x".repeat(MAX_POW_STRING_LEN + 1)),
+            ),
+            (
+                "agent_key_len",
+                Box::new(|c| c.agent_key = "x".repeat(MAX_POW_STRING_LEN + 1)),
+            ),
             ("solutions", Box::new(|c| c.solutions = 0)),
             ("memory_kib", Box::new(|c| c.memory_kib = 0)),
-            ("memory_kib_min", Box::new(|c| c.memory_kib = MIN_POW_MEMORY_KIB - 1)),
+            (
+                "memory_kib_min",
+                Box::new(|c| c.memory_kib = MIN_POW_MEMORY_KIB - 1),
+            ),
             ("passes", Box::new(|c| c.passes = 0)),
             ("difficulty", Box::new(|c| c.difficulty = 0)),
             ("expires_at", Box::new(|c| c.expires_at = "soon".into())),

@@ -685,7 +685,11 @@ async fn unyt_pow_start_refuses_bad_challenges_first() {
     ] {
         let _ = &mut c;
         let err = map
-            .dispatch("runtime.unytPowStart", json!({ "challenge": c }), ctx.clone())
+            .dispatch(
+                "runtime.unytPowStart",
+                json!({ "challenge": c }),
+                ctx.clone(),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code, 400, "{name}: {}", err.message);

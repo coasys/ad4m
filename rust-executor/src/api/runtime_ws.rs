@@ -1069,9 +1069,7 @@ async fn unyt_pow_cancel(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     let body: UnytPowKeyParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     let Some(key) = pow_agent_key(body.agent_key)? else {
-        return Err(WsRpcError::not_found(
-            "the executor has no unyt agent key",
-        ));
+        return Err(WsRpcError::not_found("the executor has no unyt agent key"));
     };
     let status = crate::unyt_pow::solvers().cancel(&key).map_err(pow_err)?;
     Ok(serde_json::to_value(status)?)

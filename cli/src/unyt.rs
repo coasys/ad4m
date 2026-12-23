@@ -1497,10 +1497,7 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             } else {
                 let s = load_session(&path)?;
                 let key: String = c.ws().call("runtime.unytAgentKey", json!({})).await?;
-                match IndexClient::new(&s.index)?
-                    .pow_challenge(&s, &key)
-                    .await?
-                {
+                match IndexClient::new(&s.index)?.pow_challenge(&s, &key).await? {
                     Some(challenge) => challenge,
                     None => {
                         println!(
