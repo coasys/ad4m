@@ -75,7 +75,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
   shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
-  `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+  `https://executor.ad4m.dev/<commit>/manifest.json`, and beside it `identity-store` and the
+  test `holder` (`identity-store.manifest.json`, `holder.manifest.json`). No job requires it.
 - `clippy` starts with the pipeline, beside `build`, and only lints
   (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
   artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
@@ -266,9 +267,9 @@ already that large is used as it is. The job also sets
 WE's real tier (we#468) registers them on the endpoint. The 900s limit
 includes time queued on the one slot. It uses this commit's executor and SDK:
 
-- The executor is the one the `publish-executor` job published for the commit
-  (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
-  the job builds it.
+- The executor, `identity-store` and the test `holder` are the ones the `publish-executor`
+  job published for the commit (`$EXECUTOR_PUBLISH_DIR/<sha>/`, sha256 checked). WE's suites
+  make their tenants with the last two. If one is missing, the job builds all three.
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
   points at the two tarballs.
 - WE comes from the pipeline parameter `we-ref` (branch, tag or full commit;

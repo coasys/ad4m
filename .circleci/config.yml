@@ -978,8 +978,11 @@ jobs:
   #
   # A consumer (coasys/we scripts/ad4m-executor-download.mjs) fetches the manifest, then the
   # file it names, and checks the sha256. The manifest schema is unchanged: commit, platform,
-  # file, sha256, glibc, size. Directories older than 35 days are removed, which covers the
-  # month a pkg.pr.new snapshot of the commit is kept. A missing file is a reason to compile.
+  # file, sha256, glibc, size. Beside it are identity-store and the identity test holder, each with
+  # a manifest of the same form (<name>.manifest.json): WE's nightly suites make their tenants with
+  # them (scripts/coasys-spaces.sh, scripts/feed-scale.sh). Directories older than 35 days are
+  # removed, which covers the month a pkg.pr.new snapshot of the commit is kept. A missing file is
+  # a reason to compile.
   #
   # zstd -19: about 90 MB from 370, against 130 MB with gzip. Debug symbols are kept.
   # gzip only if zstd is missing, so a missing tool cannot fail the job. The directory is
@@ -1010,23 +1013,30 @@ jobs:
               echo "publish dir $root is not writable"
               exit 1
             fi
-            bin=target/release/ad4m-executor
-            test -s "$bin"
             stage=$(mktemp -d "$root/.staging.XXXXXX")
             trap 'rm -rf "$stage"' EXIT
-            if command -v zstd >/dev/null; then
-              file=ad4m-executor.zst
-              zstd -19 -T0 -q -c "$bin" > "$stage/$file"
-            else
-              echo "zstd not installed: falling back to gzip"
-              file=ad4m-executor.gz
-              gzip -6 -c "$bin" > "$stage/$file"
-            fi
-            (cd "$stage" && sha256sum "$file" > "$file.sha256")
-            floor="$(objdump -T "$bin" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)"
-            printf '{\n  "commit": "%s",\n  "platform": "linux-x64",\n  "file": "%s",\n  "sha256": "%s",\n  "glibc": "%s",\n  "size": %s\n}\n' \
-              "$CIRCLE_SHA1" "$file" "$(cut -d' ' -f1 "$stage/$file.sha256")" "${floor#GLIBC_}" \
-              "$(stat -c %s "$bin")" > "$stage/manifest.json"
+            # publish <binary> <manifest>: the packed binary, its checksum and its manifest.
+            publish() {
+              local bin="$1" name file floor
+              name=$(basename "$bin")
+              test -s "$bin"
+              if command -v zstd >/dev/null; then
+                file=$name.zst
+                zstd -19 -T0 -q -c "$bin" > "$stage/$file"
+              else
+                echo "zstd not installed: falling back to gzip"
+                file=$name.gz
+                gzip -6 -c "$bin" > "$stage/$file"
+              fi
+              (cd "$stage" && sha256sum "$file" > "$file.sha256")
+              floor="$(objdump -T "$bin" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)"
+              printf '{\n  "commit": "%s",\n  "platform": "linux-x64",\n  "file": "%s",\n  "sha256": "%s",\n  "glibc": "%s",\n  "size": %s\n}\n' \
+                "$CIRCLE_SHA1" "$file" "$(cut -d' ' -f1 "$stage/$file.sha256")" "${floor#GLIBC_}" \
+                "$(stat -c %s "$bin")" > "$stage/$2"
+            }
+            publish target/release/ad4m-executor manifest.json
+            publish target/release/identity-store identity-store.manifest.json
+            publish target/release/examples/holder holder.manifest.json
             dest="$root/$CIRCLE_SHA1"
             if [ -e "$dest" ]; then
               old=$(mktemp -d "$root/.old.XXXXXX")
