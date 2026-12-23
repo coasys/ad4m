@@ -1169,12 +1169,30 @@ pub(crate) fn role_names_a_granter(role: &ModelQuery) -> bool {
         || role
             .r#where
             .as_ref()
-            .is_some_and(|w| w.contains_key("author"))
+            .and_then(|w| w.get("author"))
+            .is_some_and(names_only_listed_dids)
     {
         return true;
     }
     match role.or.as_deref() {
         Some(arms) if !arms.is_empty() => arms.iter().all(role_names_a_granter),
+        _ => false,
+    }
+}
+
+/// `true` when the condition accepts a fixed, non-empty list of values. Any
+/// other one (`equals: { not: … }`, `exists`, `matches`) lets in authors the
+/// rule does not name.
+fn names_only_listed_dids(condition: &PropertyCondition) -> bool {
+    let all_strings = |values: &[serde_json::Value]| {
+        !values.is_empty() && values.iter().all(serde_json::Value::is_string)
+    };
+    match condition {
+        PropertyCondition::Str(_) => true,
+        PropertyCondition::Equals { equals } => {
+            equals.is_string() || equals.as_array().is_some_and(|v| all_strings(v))
+        }
+        PropertyCondition::In { one_of } => all_strings(one_of),
         _ => false,
     }
 }
@@ -4426,6 +4444,28 @@ mod tests {
             (
                 r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":{"in":["did:key:admin","did:key:lead"]}}}}"#,
                 true,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":{"equals":"did:key:admin"}}}}"#,
+                true,
+            ),
+            // An author condition that lets in DIDs it does not list names
+            // no granter.
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":{"equals":{"not":"did:key:admin"}}}}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":{"exists":true}}}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":{"matches":"did:key:.*"}}}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":{"in":[]}}}}"#,
+                false,
             ),
         ];
         for (json, ok) in cases {
