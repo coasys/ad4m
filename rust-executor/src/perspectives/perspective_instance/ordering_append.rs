@@ -181,7 +181,7 @@ impl PerspectiveInstance {
 /// those peers never store. A target that also has a Shared link stays.
 /// Absent means the target is new in this write, and it stays in.
 /// A Local write stays on this executor and may chain on every member.
-pub(super) fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Option<bool>) -> bool {
+pub(crate) fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Option<bool>) -> bool {
     *write_status != LinkStatus::Shared || not_local.unwrap_or(true)
 }
 
@@ -191,7 +191,7 @@ pub(super) fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Opt
 /// passes the store's full list and asks for that. An append has already
 /// dropped non-counting persisted links and must keep a staged link whose
 /// in-memory judgement is not valid yet, so it passes `false`.
-pub(super) fn member_not_local(
+pub(crate) fn member_not_local(
     links: &[DecoratedLinkExpression],
     require_counts: bool,
 ) -> HashMap<String, bool> {

@@ -107,6 +107,7 @@ mod order_appended;
 // `addLink` on an ordered relation records the new member, and any raw
 // member before it, on the chain from the head.
 mod ordering_append;
+pub(crate) use ordering_append::{member_not_local, ordering_target_in_chain};
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
