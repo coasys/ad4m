@@ -1244,7 +1244,11 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
 
     // An `auto` kind's new records are kept at once, before the flow passes read them.
     for base in &adopted {
-        adopt_interpretation(perspective, base, context).await?;
+        // The batch and cursor are written already: a failure leaves the record a
+        // normal suggestion and must not end the pass before the flow passes.
+        if let Err(e) = adopt_interpretation(perspective, base, context).await {
+            log::warn!("interpretation: '{base}' stays a suggestion, adopting it failed: {e:#}");
+        }
     }
 
     let spawned = crate::perspectives::flow_spawn::run_flow_spawn_pass(

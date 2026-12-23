@@ -74,9 +74,12 @@ pub(crate) async fn adoption_of(perspective: &PerspectiveInstance, shape: &Model
         })
         .await;
     match links {
-        // `get_links` sorts by timestamp ascending: the last write wins.
+        // `get_links` sorts by timestamp ascending: the last write wins. A link
+        // whose signature could not be confirmed does not count, as for the
+        // shape reader: it must not switch a kind to `auto`.
         Ok(links) => links
-            .last()
+            .iter()
+            .rfind(|l| l.counts())
             .map(|l| Adoption::from_annotations_target(&l.data.target))
             .unwrap_or_default(),
         Err(e) => {
@@ -463,5 +466,58 @@ mod tests {
             .await
             .unwrap();
         assert!(ask_adopted.is_empty(), "the `ask` record is not adopted");
+    }
+
+    /// A newer annotations link that says `auto` but whose signature does not
+    /// verify does not count: the older link that counts (no `adoption` key)
+    /// still rules, so the kind stays `Ask`.
+    #[tokio::test]
+    async fn an_annotations_link_that_does_not_count_cannot_switch_a_kind_to_auto() {
+        use crate::agent::signatures::TestSigner;
+        use crate::types::LinkExpression;
+
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        let shape = &shapes[0];
+        perspective
+            .add_link(
+                Link {
+                    source: shape.shape_uri.clone(),
+                    predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
+                    target: literal_of(json!({"extractable": true})),
+                },
+                LinkStatus::Local,
+                None,
+                &ctx,
+            )
+            .await
+            .expect("write the annotations");
+        assert_eq!(adoption_of(&perspective, shape).await, Adoption::Ask);
+
+        // The signature covers another target: a peer without the key can gossip this.
+        let signer = TestSigner::generate();
+        let mut forged = LinkExpression::from(signer.sign_at(
+            Link {
+                source: shape.shape_uri.clone(),
+                predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
+                target: literal_of(json!({"extractable": true})),
+            },
+            chrono::Utc::now() + chrono::Duration::seconds(60),
+        ));
+        forged.status = Some(LinkStatus::Shared);
+        forged.data.target = literal_of(json!({"adoption": "auto"}));
+        assert!(!forged.compute_proof_valid(), "the fixture must not verify");
+        perspective.sparql_store.add_link(&forged).unwrap();
+
+        let all = perspective
+            .get_links(&LinkQuery {
+                source: Some(shape.shape_uri.clone()),
+                predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2, "the forged link is the newest read: {all:?}");
+        assert!(!all.last().unwrap().counts());
+        assert_eq!(adoption_of(&perspective, shape).await, Adoption::Ask);
     }
 }
