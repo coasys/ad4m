@@ -733,16 +733,16 @@ fn stale_logs_and_unproven_writes_are_said_in_plain_words() {
         other => panic!("{other:?}"),
     };
     let behind =
-        "This phone got an old copy of your key log. Nothing was signed. Try again in a moment.";
+        "This phone got an old copy of your identity. Nothing was signed. Try again in a moment.";
     assert_eq!(said(ClientError::ServedLog { served: 1, used: 2 }), behind);
     assert_eq!(said(ClientError::LogBehind { index: 2 }), behind);
     assert_eq!(
         said(ClientError::ForkedLog { seq: 2 }),
-        "Your key log doesn't match the one this phone saw before. Nothing was signed."
+        "Your identity doesn't match the one this phone saw before. Nothing was signed."
     );
     assert_eq!(
         said(ClientError::WriteReceipt(RecordError::NoEntry("d1".into()))),
-        "Saved, but this phone could not confirm it. Try again."
+        "Saved, but this phone couldn't confirm it. Try again."
     );
     assert_eq!(
         said(ClientError::Record(RecordError::StaleHolderFact {
