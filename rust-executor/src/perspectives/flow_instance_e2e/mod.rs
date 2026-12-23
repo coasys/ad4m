@@ -17,7 +17,7 @@ use super::flow_classes::LEGACY_FLOW_CURRENT_STATE_PREDICATE;
 use super::flow_context::load_shacl_flows;
 use super::flow_evaluator::recompute_evidence_hash;
 use super::flow_evaluator_e2e::{
-    literal, second_agent, seed_flow, seed_satisfied_fixture, Fixture,
+    literal, second_agent, seed_fixture_with_requires, seed_flow, seed_satisfied_fixture, Fixture,
 };
 use super::flow_instance::accept::{accept_flow_proposal, load_outputs, reject_flow_proposal};
 use super::flow_instance::atom::{
@@ -26,7 +26,7 @@ use super::flow_instance::atom::{
 };
 use super::flow_instance::fold::DerivedState;
 use super::flow_instance::pass::{run_flow_consensus_pass, FireOutcome};
-use super::flow_instance::propose::propose_flow_transition;
+use super::flow_instance::propose::{propose_flow_transition, ProposeOutcome};
 use super::flow_instance::replica_state::FlowReplicaState;
 use super::flow_instance::{fold_read_set, FlowInstance, ReadSet};
 use super::sparql_store::EvalStop;

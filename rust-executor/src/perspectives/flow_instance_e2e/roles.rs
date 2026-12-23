@@ -818,6 +818,106 @@ async fn a_changed_electorate_admits_a_fresh_proposal_and_an_unchanged_one_does_
     );
 }
 
+/// A flow that cites only [`TASK`], under [`every_owner`], with the role held
+/// on other Tasks: a grant then leaves the evidence seal, and so the open
+/// proposals a press finds, as they were.
+async fn seed_every_owner_with_separate_roles() -> Fixture {
+    let mut f = seed_fixture_with_requires(
+        serde_json::json!([{ "className": "ns://Task", "where": { "title": "Onboard Ana" } }]),
+        None,
+    )
+    .await;
+    f.seed_task(TASK, "Onboard Ana").await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
+    f
+}
+
+/// Grant the role to `did` on its own Task, `role`.
+async fn grant_on(f: &mut Fixture, role: &str, did: &str) {
+    f.seed_task(role, "A role").await;
+    f.link(role, "ns://owner", &literal(did), LinkStatus::Shared)
+        .await;
+    tick().await;
+}
+
+async fn press(f: &mut Fixture) -> ProposeOutcome {
+    let instance = f.instance_uri.clone();
+    let out = propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+        .await
+        .expect("a press");
+    tick().await;
+    out
+}
+
+/// The holders change and change back: {me, B}, then {me, C}, then {me, B}.
+/// The first proposal was measured with today's holders again, but the fold
+/// measures at the second one, where C counts and B does not. A press must
+/// therefore mint again: my own vote on the first is not "already voted", and
+/// B's vote settles the edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_electorate_that_came_back_is_measured_at_the_latest_proposal() {
+    let mut f = seed_every_owner_with_separate_roles().await;
+    let me = acting_did(&f);
+    let (b, c) = (TestSigner::generate(), TestSigner::generate());
+    grant_on(&mut f, "ad4m://role/me", &me).await;
+
+    let mut minted = Vec::new();
+    // A revoked grant stays closed on its instance: B comes back on another.
+    for (role, joins, leaves) in [
+        ("ad4m://role/1", &b, None),
+        ("ad4m://role/2", &c, Some(("ad4m://role/1", &b))),
+        ("ad4m://role/3", &b, Some(("ad4m://role/2", &c))),
+    ] {
+        if let Some((left, who)) = leaves {
+            let did = literal(&who.did);
+            f.link(left, ROLE_GRANT_REVOKED_PREDICATE, &did, LinkStatus::Shared)
+                .await;
+        }
+        grant_on(&mut f, role, &joins.did).await;
+        let pressed = press(&mut f).await;
+        assert!(pressed.minted, "press {} must mint", minted.len() + 1);
+        assert_eq!(pressed.derived_state, "identified", "1 of 2 holders");
+        minted.push(pressed.proposal_uri);
+    }
+
+    let again = press(&mut f).await;
+    assert!(!again.minted && !again.recorded_vote, "nothing changed");
+
+    sync_vote_from(&mut f, &b, &minted[2]).await;
+    assert_eq!(
+        f.derived().await.state,
+        "scoped",
+        "me and B are every holder"
+    );
+}
+
+/// I press before I hold the role, so that vote never counts. Once I am
+/// granted and another holder's proposal is open, my press must join it; as
+/// "already voted" it would write nothing and `every` could not settle.
+/// Without the role, a second press stays a no-op.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_cast_before_the_grant_does_not_lock_the_new_holder_out() {
+    let mut f = seed_every_owner_with_separate_roles().await;
+    let b = TestSigner::generate();
+    grant_on(&mut f, "ad4m://role/1", &b.did).await;
+    assert!(press(&mut f).await.minted);
+    let again = press(&mut f).await;
+    assert!(!again.minted && !again.recorded_vote, "no role: a no-op");
+
+    let me = acting_did(&f);
+    grant_on(&mut f, "ad4m://role/me", &me).await;
+    let seal = seal_for(&f, "scoped").await;
+    let theirs = sync_proposal_from(&mut f, &b, "b-1", "identified", "scoped", &seal).await;
+    tick().await;
+    assert_eq!(f.derived().await.state, "identified", "1 of 2 holders");
+
+    let joined = press(&mut f).await;
+    assert!(!joined.minted && joined.recorded_vote);
+    assert_eq!(joined.proposal_uri, theirs);
+    assert_eq!(joined.derived_state, "scoped");
+}
+
 /// The electorate counts the grants the rule's `author` wrote, also on an
 /// instance somebody else created. Here a peer's older link makes the peer
 /// the instance's author, and the admin grants the role to two agents on it.

@@ -27,12 +27,11 @@
 //!    it as the *same* agent stays a no-op — the acting DID is already among
 //!    the proposal's votes, and nothing is written.
 //!    The one exception is a `ratio` rule whose electorate moved since the
-//!    open proposal was written: its threshold stays anchored to the role as
-//!    it was, so a member the role lost can never cast the missing vote.
-//!    That proposal is stepped past — not joined, and the caller's own vote
-//!    on it does not count as having proposed — and a fresh one is minted,
-//!    which re-anchors the threshold at its own `proposed_at`
-//!    ([`ElectorateCheck`]).
+//!    latest open proposal on the edge: the fold still measures the role as it
+//!    was then, so a vote by a new holder would not count. Then no open
+//!    proposal is joined, the caller's own vote on one does not count as having
+//!    proposed, and a fresh proposal is minted, which moves the measurement to
+//!    its own `proposed_at` ([`ElectorateCheck`]).
 //! 5. **Into a terminal state, the caller names the run's outputs** as
 //!    `(class, id)` pairs, and the proposal signs `outputs_hash` over their
 //!    content next to the seal (#1104). Every named output must be an
@@ -79,6 +78,7 @@ use super::fold::{electorate_at, rule_for, ResolvedRule};
 use super::pass::{
     catch_up_before_own_vote, run_flow_consensus_pass, run_flow_pass_for_co_owners, FireOutcome,
 };
+use super::read_set::{fold_inputs, FoldInputs};
 use super::receipt::is_terminal_state;
 use super::refusal::{FlowError, FlowRefusal};
 use super::roles::RoleGrant;
@@ -90,13 +90,13 @@ use crate::perspectives::flow_context::{
     load_all_flow_instances, load_shacl_flows, reachable_next_states,
 };
 use crate::perspectives::flow_evaluator::{
-    find_live_proposals, recompute_evidence_seal, requires_query_input, write_proposal,
-    EvidenceSeal, SatisfiedTransition,
+    find_live_proposals, recompute_evidence_seal, write_proposal, EvidenceSeal, SatisfiedTransition,
 };
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::shacl_parser::{ConsensusRule, SHACLFlow};
 use crate::perspectives::sparql_store::EvalStop;
 use crate::types::LinkQuery;
+use chrono::{DateTime, Utc};
 
 /// What one `propose_flow_transition` call did, and where the flow stands
 /// after it.
@@ -300,7 +300,14 @@ pub async fn propose_flow_transition(
     let mut joinable = None;
     let mut other_outputs = Vec::new();
     let mut stale = Vec::new();
-    let electorate = electorate_check(flow, &read_set, &derived, to_state)?;
+    let electorate = electorate_check(
+        flow,
+        &read_set,
+        &derived,
+        to_state,
+        committed.as_deref(),
+        &acting_did,
+    )?;
     for uri in &live {
         match live_proposal_role(
             perspective,
@@ -336,8 +343,8 @@ pub async fn propose_flow_transition(
             // On this edge, committed to other outputs. Neither ours to
             // sign nor safe to twin; decided after the loop.
             LiveProposalRole::DifferentOutputs => other_outputs.push(uri.clone()),
-            // This edge, measured against an electorate that no longer
-            // exists — settled after the loop, by minting a fresh proposal.
+            // This edge, but the fold measures other holders than those of
+            // now — settled after the loop, by minting a fresh proposal.
             LiveProposalRole::StaleElectorate => stale.push(uri.clone()),
             LiveProposalRole::OtherEdge(why) => log::debug!(
                 "propose_flow_transition: {uri} shares the dedup key of \
@@ -471,12 +478,11 @@ enum LiveProposalRole {
     /// entirely. Checked before [`Self::AlreadyVoted`], so a re-press
     /// that names new outputs is not reported as a no-op.
     DifferentOutputs,
-    /// On this edge under a `ratio` rule, and the electorate the atom
-    /// measured when it was written is not the one a proposal minted now
-    /// would measure. It is neither joined nor `AlreadyVoted` — both would
-    /// leave the edge held to a role that no longer exists — so the call
-    /// mints a fresh proposal. Checked after `DifferentOutputs`: a rival
-    /// commitment refuses the same whether or not its electorate aged out.
+    /// On this edge under a `ratio` rule, and the fold would count a vote on
+    /// it against other holders than those of now, or does not count the acting
+    /// DID's vote on it although it holds the role now ([`ElectorateCheck`]). It is
+    /// neither joined nor `AlreadyVoted`; the call mints a fresh proposal.
+    /// Checked after `DifferentOutputs`: a rival commitment refuses the same.
     StaleElectorate,
     /// Same seal and target state, but not a proposal this call can join —
     /// including a terminal proposal no voter could sign. Carries the
@@ -561,76 +567,83 @@ async fn live_proposal_role(
             return Ok(LiveProposalRole::DifferentOutputs);
         }
     }
-    // A `ratio` proposal measured the role at the instant it was written.
-    // When the electorate since changed — a grant revoked, a new holder —
-    // its threshold refers to a population that is gone: joining it asks
-    // the fold to settle against the measurement taken NOW anyway (the
-    // fold re-measures at the latest `proposed_at` among the votes it
-    // reads), which the old atom can never have caused, and the leftover
-    // votes may exclude the very people the role now names. A fresh
-    // proposal is the only vote pool that can settle, so this atom is
-    // stepped past like a foreign one — `StaleElectorate` rather than
-    // `OtherEdge`, so the log can say why its own edge was minted around.
+    // The electorate the fold would use after a vote on this atom is not the
+    // one that holds the role now, so such a vote may not count. Asked of the
+    // whole pool, not of this atom alone: with an older proposal whose
+    // electorate came back and a newer one whose did not, the fold still
+    // measures at the newer one.
     if electorate.is_some_and(|check| check.changed(&atom.proposed_at)) {
         return Ok(LiveProposalRole::StaleElectorate);
     }
     if atom.votes.iter().any(|v| v.did == acting_did) {
+        // Cast before this DID held the role, so the fold never counts it.
+        // Calling it "already voted" would lock the new holder out.
+        if electorate.is_some_and(|check| check.vote_lapsed(proposal_uri)) {
+            return Ok(LiveProposalRole::StaleElectorate);
+        }
         return Ok(LiveProposalRole::AlreadyVoted);
     }
     Ok(LiveProposalRole::Joinable)
 }
 
-/// The electorate a `ratio` rule measures, held so each live proposal can
-/// be asked "is the electorate you measured still this one?".
+/// Answers, for a `ratio` rule, "would a vote on this proposal be counted
+/// against the people who hold the role now?".
 ///
-/// The question is asked by measuring twice — once at the instant the open
-/// atom claims (`proposed_at`), once at `now` — over ONE resolved
-/// population, exactly as `fold::settle_pool` does when it decides which
-/// atoms it counts: at `floor.max(at)`, where `floor` is the arrival at the
-/// state the edge leaves. Two measurements, one rule, one population: the
-/// comparison is pure and needs nothing beyond the read-set the fold
-/// already used. A `None` electorate (the population was empty or the
-/// timestamp unparseable — the fold's "cannot be determined") compares as
-/// changed only against a `Some`, which is the honest answer too: a
-/// proposal written while the population could not be counted is stale
-/// once it can be, and vice versa.
+/// It measures where `fold::settle_pool` measures: at the latest
+/// `proposed_at` among the proposals with a counted vote, no earlier than the
+/// arrival at the state the edge leaves. A proposal minted now would be the
+/// latest, so its electorate is the one at `now`.
 struct ElectorateCheck {
     rule: Box<ConsensusRule>,
     population: Option<Vec<RoleGrant>>,
-    after: String,
-    now: String,
+    /// The instant the fold measures at today: the arrival, or the latest
+    /// proposal of the pool. `None` when there is neither.
+    measured: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    acting_did: String,
+    /// The proposals on which a vote of `acting_did` counts.
+    counted_on: Vec<String>,
 }
 
 impl ElectorateCheck {
-    /// `true` when the electorate measured at `proposed_at` differs from the
-    /// one measured at `now` — the DID set a fresh proposal's threshold
-    /// would be a fraction of, against the set this atom's was.
+    /// `true` when a vote on a proposal written at `proposed_at` would be
+    /// measured against other holders than a fresh proposal would.
     fn changed(&self, proposed_at: &str) -> bool {
-        let measure = |at: &str| {
-            let at = parse_link_timestamp(at)?;
-            let at = parse_link_timestamp(&self.after).map_or(at, |floor| floor.max(at));
+        // `None` sorts first, so an absent instant never wins.
+        let then = parse_link_timestamp(proposed_at).max(self.measured);
+        let electorate = |at: DateTime<Utc>| {
             electorate_at(&self.rule, self.population.as_deref(), &at.to_rfc3339())
         };
-        measure(proposed_at) != measure(&self.now)
+        // A proposal dated after `now` (a peer's fast clock) stays the latest
+        // one, so a fresh proposal would not move the measurement.
+        then.is_some_and(|then| electorate(then) != electorate(then.max(self.now)))
+    }
+
+    /// `true` when the acting DID holds the role now but its vote on
+    /// `proposal_uri` does not count. For a DID that holds no role this is
+    /// `false`: a new vote would not count either, and each press would mint.
+    fn vote_lapsed(&self, proposal_uri: &str) -> bool {
+        let now = self.now.to_rfc3339();
+        !self.counted_on.iter().any(|uri| uri == proposal_uri)
+            && electorate_at(&self.rule, self.population.as_deref(), &now)
+                .is_some_and(|holders| holders.contains(self.acting_did.as_str()))
     }
 }
 
-/// `Some` only when the rule governing `to_state` divides by a role — a
+/// `Some` only when the rule governing `to_state` divides by a role: a
 /// fixed-`n` rule has no population, so its proposals never go stale.
 ///
-/// The population is resolved from the carried `role_populations` evidence
-/// the same way `fold_read_set` resolves it for the fold — `requires_query_input`
-/// then `RoleGrantEvidence::resolve` — so "the electorate then" and "the
-/// electorate now" are two dates on one view of the evidence, never two
-/// views that could disagree with the fold's. An empty resolved set maps to
-/// `None` because the fold keys populations by state: no entry is its
-/// "undeterminable", and an undeterminable electorate is what the atom was
-/// measured against too when the read-set carried nothing.
+/// The atoms and the population are the fold's own inputs
+/// ([`fold_inputs`]), and the pool is the one it settles: the unsettled
+/// proposals on this edge, into a terminal state only those that commit to
+/// the same outputs.
 fn electorate_check(
     flow: &SHACLFlow,
     read_set: &ReadSet,
     derived: &super::DerivedState,
     to_state: &str,
+    committed: Option<&str>,
+    acting_did: &str,
 ) -> anyhow::Result<Option<ElectorateCheck>> {
     let ResolvedRule::Rule(rule) = rule_for(flow, to_state) else {
         return Ok(None);
@@ -638,29 +651,39 @@ fn electorate_check(
     if rule.ratio.is_none() {
         return Ok(None);
     }
-    let Some(role) = rule.from_role.as_ref() else {
-        return Ok(None);
-    };
-    let record = read_set.as_record(flow);
-    let mut population = Vec::new();
-    for evidence in read_set
-        .role_populations
+    let FoldInputs {
+        atoms,
+        mut populations,
+    } = fold_inputs(flow, read_set)?;
+    let terminal = is_terminal_state(flow, to_state);
+    let arrived = derived
+        .settled
+        .last()
+        .and_then(|e| parse_link_timestamp(&e.settled_at));
+    let measured = atoms
         .iter()
-        .filter(|e| e.to_state == to_state)
-    {
-        population.push(
-            requires_query_input(role, &record, &evidence.did)
-                .and_then(|input| evidence.resolve(&input, role))?,
-        );
-    }
+        .filter(|v| v.atom.from_state == derived.state && v.atom.to_state == to_state)
+        .filter(|v| !v.eligible_votes.is_empty())
+        .filter(|v| !terminal || v.atom.outputs_hash.as_deref() == committed)
+        .filter(|v| {
+            !derived
+                .settled
+                .iter()
+                .any(|e| e.atom_uris.contains(&v.atom.uri))
+        })
+        .filter_map(|v| parse_link_timestamp(&v.atom.proposed_at))
+        .max()
+        .max(arrived);
     Ok(Some(ElectorateCheck {
         rule,
-        population: (!population.is_empty()).then_some(population),
-        after: derived
-            .settled
-            .last()
-            .map(|e| e.settled_at.clone())
-            .unwrap_or_default(),
-        now: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        population: populations.remove(to_state),
+        measured,
+        now: Utc::now(),
+        acting_did: acting_did.to_string(),
+        counted_on: atoms
+            .iter()
+            .filter(|v| v.eligible_votes.iter().any(|vote| vote.did == acting_did))
+            .map(|v| v.atom.uri.clone())
+            .collect(),
     }))
 }

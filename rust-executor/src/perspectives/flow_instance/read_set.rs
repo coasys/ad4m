@@ -408,8 +408,26 @@ pub fn fold_read_set(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Der
             initial
         );
     }
+    let inputs = fold_inputs(flow, read_set)?;
+    Ok(fold(
+        &read_set.genesis,
+        flow,
+        &inputs.atoms,
+        &inputs.populations,
+    ))
+}
+
+/// What [`fold_read_set`] hands to the fold.
+pub(super) struct FoldInputs {
+    /// Every proposal, with the votes on it that count.
+    pub(super) atoms: Vec<VouchedAtom>,
+    /// The grants on the role of each `ratio` rule, by target state.
+    pub(super) populations: HashMap<String, Vec<RoleGrant>>,
+}
+
+pub(super) fn fold_inputs(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<FoldInputs> {
     let views = role_grant_views(flow, read_set)?;
-    let vouched: Vec<VouchedAtom> = read_set
+    let atoms = read_set
         .atoms()
         .into_iter()
         .map(|atom| {
@@ -427,7 +445,10 @@ pub fn fold_read_set(flow: &SHACLFlow, read_set: &ReadSet) -> anyhow::Result<Der
             }
         })
         .collect();
-    Ok(fold(&read_set.genesis, flow, &vouched, &views.populations))
+    Ok(FoldInputs {
+        atoms,
+        populations: views.populations,
+    })
 }
 
 /// Resolve every carried [`RoleGrantEvidence`] into the [`RoleGrant`] view

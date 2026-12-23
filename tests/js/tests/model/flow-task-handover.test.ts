@@ -78,7 +78,7 @@
  *     `1/2` with `strict: true` is a majority, `1/1` is `every`. The
  *     holders are counted as of the proposal's time, or of the run's arrival
  *     in the state if that is later. A grant written after both does not move
- *     the bar of that proposal; a later proposal is counted anew (Part 6). A rule that sets both `n` and
+ *     the bar of that proposal; the next press makes a new one, counted anew (Part 6). A rule that sets both `n` and
  *     `ratio`, or neither, is malformed and refused the same way (Part 7).
  *
  *  7. GRANTING A ROLE IS ITSELF A FLOW  (the fractal stretch)
@@ -297,7 +297,7 @@ describe("flow task handover — WE-facing API with roles", function () {
   let agent: AgentHandle;
   let admin: Ad4mClient;
   let alice: Ad4mClient, bob: Ad4mClient;
-  let aliceDid: string, bobDid: string;
+  let aliceDid: string, aliceKey: string, bobDid: string;
 
   before(async () => {
     agent = await startAgent("flow-task-handover", { tenants: true });
@@ -309,6 +309,7 @@ describe("flow task handover — WE-facing API with roles", function () {
     alice = aliceTenant.client;
     // A tenant signs as its identity (did:scid), which the key it joined with is listed in.
     aliceDid = aliceTenant.didScid;
+    aliceKey = aliceTenant.did;
 
     // Admin is the second signer: ALL_CAPABILITY lets it read Alice's
     // perspective, and it has a distinct DID. Two managed users cannot
@@ -793,12 +794,13 @@ describe("flow task handover — WE-facing API with roles", function () {
 
   // ── Part 6: ratio — a threshold relative to the holders of the role ────
 
-  it("Part 6 — 'every' holder must sign; the electorate is counted as of the proposal", async () => {
+  it("Part 6 — 'every' holder must sign; a changed electorate needs a fresh proposal", async () => {
     const { aliceP, bobP } = await sharedPerspective("handover-ratio");
     // Done settles only when EVERY frontend reviewer signed: `ratio` in
     // place of `n` asks for num/den of the role's holders, measured as of
     // each proposal's time. `1/1` is `every`; nothing stricter exists, so
-    // `strict` is left off.
+    // `strict` is left off. A role names Alice by her key: role rules compare
+    // the key a link is signed with, not the person behind it.
     // Fail-on-old-code: an engine that does not know `ratio` refuses this
     // definition at addFlow — `ratio` is an unknown rule key there.
     await aliceP.addFlow(
@@ -808,7 +810,7 @@ describe("flow task handover — WE-facing API with roles", function () {
           ratio: { num: 1, den: 1 },
           fromRole: {
             className: "HandoverReviewerRole",
-            where: { domain: "frontend", author: aliceDid },
+            where: { domain: "frontend", author: aliceKey },
             didProperty: "agent",
           },
         },
@@ -841,14 +843,13 @@ describe("flow task handover — WE-facing API with roles", function () {
     expect(bobClick.outcomes[0].voters).to.have.members([bobDid]);
     expect(bobClick.derivedState).to.equal("Done");
 
-    // ── The electorate is counted as of the proposal ─────────────────────
+    // ── A holder who joins after the proposal ────────────────────────────
     // A second task while Bob is still the only holder. Alice opens the
-    // proposal FIRST (not a holder yet — her vote does not count), and only
-    // then is granted the role. When Bob co-signs the SAME atom, its bar is
-    // still measured as of Alice's press: {bob}, not {alice, bob}. If the
-    // fold counted the electorate at Bob's press instead, `every` of two
-    // holders would need both and this could not settle.
-    const second = (await (Task as any).create(aliceP, { title: "Bar fixed at proposal time" })) as Task;
+    // proposal FIRST (not a holder yet: her vote does not count), and only
+    // then is granted the role. The open proposal counts {bob}, but the role
+    // is {alice, bob} now, so Bob's press makes a fresh proposal, and `every`
+    // needs both. Alice's early click does not lock her out: she joins it.
+    const second = (await (Task as any).create(aliceP, { title: "A holder who came later" })) as Task;
     await FlowInstance.start(aliceP, "RatioTaskFlow", second.id);
     await advanceToInReview(aliceP, bobP, second.id);
     await createUnder<ReviewNote>(ReviewNote, aliceP, second.id, { body: "ok" });
@@ -859,15 +860,18 @@ describe("flow task handover — WE-facing API with roles", function () {
     expect(opens.proposalUri).to.be.a("string").and.not.be.empty;
 
     // The grant lands AFTER the proposal's mint.
-    await (ReviewerRole as any).create(aliceP, { agent: aliceDid, domain: "frontend" });
+    await (ReviewerRole as any).create(aliceP, { agent: aliceKey, domain: "frontend" });
 
-    const joins = await (await instanceOn(bobP, second.id)).proposeTransition("Done");
-    expect(joins.proposalUri, "Bob co-signed Alice's atom, not a twin").to.equal(opens.proposalUri);
-    expect(
-      joins.outcomes,
-      "the proposal predates Alice's grant: its electorate is {bob} and his vote reaches 1/1",
-    ).to.have.lengthOf(1);
-    expect(joins.outcomes[0].voters).to.have.members([bobDid]);
+    const fresh = await (await instanceOn(bobP, second.id)).proposeTransition("Done");
+    expect(fresh.minted, "the holders changed: a fresh proposal, not Alice's old one").to.be.true;
+    expect(fresh.proposalUri).to.not.equal(opens.proposalUri);
+    expect(fresh.outcomes, "one of two holders").to.have.lengthOf(0);
+
+    const joins = await (await instanceOn(aliceP, second.id)).proposeTransition("Done");
+    expect(joins.proposalUri, "Alice co-signs Bob's proposal").to.equal(fresh.proposalUri);
+    expect(joins.recordedVote).to.be.true;
+    expect(joins.outcomes, "both holders at 1/1 settle").to.have.lengthOf(1);
+    expect(joins.outcomes[0].voters).to.have.members([aliceDid, bobDid]);
     expect(joins.derivedState).to.equal("Done");
 
     // ── An electorate of two needs both votes ────────────────────────────
