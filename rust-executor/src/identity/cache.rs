@@ -2098,6 +2098,8 @@ pub(crate) mod tests {
     pub(crate) struct TestLog {
         pub master: SigningKey,
         pub device: SigningKey,
+        /// The key the log's `next` commits to: [`TestLog::rotate_master`] reveals it.
+        pub next_master: SigningKey,
         pub events: Vec<Event>,
     }
 
@@ -2111,7 +2113,8 @@ pub(crate) mod tests {
         /// did not mint here (this executor's own device key).
         pub(crate) fn with_device(seed: u8, device: SigningKey) -> Self {
             let master = SigningKey::from_bytes(&[seed; 32]);
-            let next = ad4m_identity_core::commitment(&master.key(), "salt");
+            let next_master = SigningKey::from_bytes(&[seed.wrapping_add(200); 32]);
+            let next = ad4m_identity_core::commitment(&next_master.key(), &Self::salt());
             let enc = crate::identity::device::enc_key_of(&device.key()).unwrap();
             let mut incept = incept_human(
                 &master,
@@ -2128,6 +2131,7 @@ pub(crate) mod tests {
             TestLog {
                 master,
                 device,
+                next_master,
                 events: vec![incept],
             }
         }
@@ -2143,6 +2147,29 @@ pub(crate) mod tests {
         /// Appends a `revoke` of d1 signed by m0.
         pub fn revoke_d1(&mut self) {
             self.revoke_d1_since(None);
+        }
+
+        /// The salt of the log's `next` commitments: base58 of 16 bytes, as a `rotate` reveals it.
+        fn salt() -> String {
+            bs58::encode([7u8; ad4m_identity_core::SALT_LEN]).into_string()
+        }
+
+        /// Appends the `rotate` that reveals [`TestLog::next_master`] (m1), which ends m0, and
+        /// makes it the log's `master`. Its own `next` is a key nobody holds.
+        pub fn rotate_master(&mut self) {
+            let after = ad4m_identity_core::commitment(
+                &SigningKey::from_bytes(&[250; 32]).key(),
+                &Self::salt(),
+            );
+            let event = ad4m_identity_core::build::rotate(
+                &self.chain(),
+                &self.next_master,
+                &Self::salt(),
+                Some(after),
+                &[],
+            )
+            .unwrap();
+            self.events.push(event);
         }
 
         /// [`TestLog::revoke_d1`] with the `since` (ms) of the revoke.

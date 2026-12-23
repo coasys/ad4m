@@ -152,22 +152,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   const [unytDnaInstalled, setUnytDnaInstalled] = useState(false);
   const [unytInstallError, setUnytInstallError] = useState<string | null>(null);
 
-  // ---- SMTP state ----
-  const [smtpConfig, setSmtpConfig] = useState<{
-    enabled: boolean;
-    host: string;
-    port: number;
-    username: string;
-    password: string;
-    from_address: string;
-  } | null>(null);
-  const [smtpChanged, setSmtpChanged] = useState(false);
-  const [smtpTestVisible, setSmtpTestVisible] = useState(false);
-  const [smtpTestLoading, setSmtpTestLoading] = useState(false);
-  const [smtpTestStatus, setSmtpTestStatus] = useState("");
-  const [smtpTestEmail, setSmtpTestEmail] = useState("");
-  const [showSmtpPassword, setShowSmtpPassword] = useState(false);
-
   // ---- AI Models state ----
   const [aiModels, setAiModels] = useState<any[]>([]);
 
@@ -188,7 +172,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
   const [unytExpanded, setUnytExpanded] = useState(false);
   const [hostingProfileExpanded, setHostingProfileExpanded] = useState(true);
   const [tlsExpanded, setTlsExpanded] = useState(false);
-  const [smtpExpanded, setSmtpExpanded] = useState(false);
   const [setupInfoExpanded, setSetupInfoExpanded] = useState(false);
   const prevMultiUserEnabled = useRef(multiUserEnabled);
 
@@ -691,36 +674,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     membraneProofAttempted.current = false;
   };
 
-  // ---- SMTP handlers ----
-
-  const handleSmtpConfigChange = async (newConfig: typeof smtpConfig) => {
-    if (!newConfig) return;
-    try {
-      await invoke<void>("set_smtp_config", { config: newConfig });
-      setSmtpConfig(newConfig);
-      setSmtpChanged(true);
-    } catch (error) {
-      alert("Failed to save SMTP config: " + error);
-    }
-  };
-
-  const handleSmtpTest = async () => {
-    if (!smtpConfig || !smtpTestEmail) return;
-    setSmtpTestLoading(true);
-    setSmtpTestStatus("");
-    try {
-      await invoke<void>("test_smtp_config", {
-        config: smtpConfig,
-        testEmail: smtpTestEmail,
-      });
-      setSmtpTestStatus("Test email sent successfully!");
-    } catch (error) {
-      setSmtpTestStatus("Failed: " + error);
-    } finally {
-      setSmtpTestLoading(false);
-    }
-  };
-
   // ---- TLS handlers ----
 
   const handleTlsConfigChange = async (newConfig: typeof tlsConfig) => {
@@ -1083,27 +1036,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
     loadTlsConfig();
   }, []);
 
-  useEffect(() => {
-    const loadSmtpConfig = async () => {
-      try {
-        const config = await invoke<typeof smtpConfig>("get_smtp_config");
-        setSmtpConfig(
-          config || {
-            enabled: true,
-            host: "",
-            port: 587,
-            username: "",
-            password: "",
-            from_address: "",
-          },
-        );
-      } catch (e) {
-        console.error("Failed to load SMTP config:", e);
-      }
-    };
-    loadSmtpConfig();
-  }, []);
-
   // ==== RENDER ====
 
   // Status message as a render function (not a component) to avoid remounting
@@ -1245,15 +1177,8 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
               }}
             >
               <j-text size="400" color="ui-500">
-                Allows remote users to sign up and log in via email and password.
+                Allows remote users to sign in with a key from their key log.
               </j-text>
-              <j-box mt="300">
-                <j-text size="400" color="ui-500">
-                  <strong>Email verification (optional):</strong> Configure an SMTP email service
-                  in the Settings tab below to enable verification codes.
-                  Without SMTP, users will sign in with just email and password.
-                </j-text>
-              </j-box>
               <j-box mt="300">
                 <j-text size="400" color="ui-500">
                   <strong>TLS certificate (required for security):</strong> You should obtain a TLS
@@ -1918,175 +1843,6 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                 )}
               </ExpandableSection>
 
-              {/* SMTP Settings */}
-              <ExpandableSection
-                title="Email Configuration (SMTP)"
-                expanded={smtpExpanded}
-                onToggle={() => setSmtpExpanded(!smtpExpanded)}
-                badge={
-                  smtpConfig?.enabled ? (
-                    <j-badge variant="success">Enabled</j-badge>
-                  ) : (
-                    <j-badge variant="gray">Disabled</j-badge>
-                  )
-                }
-              >
-                {smtpConfig && (
-                  <>
-                    <j-toggle
-                      checked={smtpConfig.enabled}
-                      onChange={(e: any) => {
-                        const newConfig = {
-                          ...smtpConfig,
-                          enabled: e.target.checked,
-                        };
-                        setSmtpConfig(newConfig);
-                        handleSmtpConfigChange(newConfig);
-                      }}
-                    >
-                      Enable Email/SMTP
-                    </j-toggle>
-
-                    {smtpConfig.enabled && (
-                      <div style={{ marginTop: "16px" }}>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            SMTP Host
-                          </j-text>
-                          <j-input
-                            value={smtpConfig.host}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                host: e.target.value,
-                              })
-                            }
-                            placeholder="smtp.gmail.com"
-                          />
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            Port
-                          </j-text>
-                          <j-input
-                            type="number"
-                            value={smtpConfig.port.toString()}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                port: parseInt(e.target.value) || 587,
-                              })
-                            }
-                          />
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            Username
-                          </j-text>
-                          <j-input
-                            value={smtpConfig.username}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                username: e.target.value,
-                              })
-                            }
-                          />
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            Password
-                          </j-text>
-                          <j-input
-                            type={showSmtpPassword ? "text" : "password"}
-                            value={smtpConfig.password}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                password: e.target.value,
-                              })
-                            }
-                          >
-                            <j-button
-                              onClick={() =>
-                                setShowSmtpPassword(!showSmtpPassword)
-                              }
-                              slot="end"
-                              variant="link"
-                              square
-                            >
-                              <j-icon
-                                name={showSmtpPassword ? "eye-slash" : "eye"}
-                                size="sm"
-                              ></j-icon>
-                            </j-button>
-                          </j-input>
-                        </div>
-                        <div style={{ marginBottom: "12px" }}>
-                          <j-text size="400" weight="500" mb="200">
-                            From Address
-                          </j-text>
-                          <j-input
-                            value={smtpConfig.from_address}
-                            onChange={(e: any) =>
-                              setSmtpConfig({
-                                ...smtpConfig,
-                                from_address: e.target.value,
-                              })
-                            }
-                            placeholder="noreply@example.com"
-                          />
-                        </div>
-
-                        <j-flex gap="300" mb="400">
-                          <j-button
-                            variant="primary"
-                            onClick={() => handleSmtpConfigChange(smtpConfig)}
-                          >
-                            Save
-                          </j-button>
-                          <j-button
-                            variant="subtle"
-                            onClick={() => {
-                              setSmtpTestEmail(hostSession?.email || "");
-                              setSmtpTestVisible(true);
-                            }}
-                          >
-                            Send Test
-                          </j-button>
-                        </j-flex>
-
-                        {smtpTestVisible && (
-                          <div style={{ marginBottom: "12px" }}>
-                            <j-flex gap="200">
-                              <j-input
-                                value={smtpTestEmail}
-                                onInput={(e: any) =>
-                                  setSmtpTestEmail(e.target.value)
-                                }
-                                placeholder="test@example.com"
-                              />
-                              <j-button
-                                variant="primary"
-                                onClick={handleSmtpTest}
-                                loading={smtpTestLoading}
-                              >
-                                Send
-                              </j-button>
-                            </j-flex>
-                            {smtpTestStatus && (
-                              <j-text size="300" mt="200">
-                                {smtpTestStatus}
-                              </j-text>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </>
-                )}
-              </ExpandableSection>
-
               {/* Host Index Registration - only shown for paid hosting */}
               {!freeHostingEnabled && (
               <ExpandableSection
@@ -2115,7 +1871,7 @@ const [userLogs, setUserLogs] = useState<Record<string, { entries: any[]; loadin
                   >
                     <j-box mb="400">
                       <j-text size="400" color="ui-500">
-                        Register to appear in ad4m-connect, receive wHOT payments, and enable earnings tracking.
+                        Register to appear in the host list, receive wHOT payments, and enable earnings tracking.
                         Registration is free and takes under a minute.
                       </j-text>
                     </j-box>

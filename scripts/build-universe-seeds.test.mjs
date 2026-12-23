@@ -107,6 +107,20 @@ test('a profile that lacks a field, or names a plain-http service, is refused', 
   assert.strictEqual(buildSeed('development', dev, languages).holochainBootstrap, dev.holochainBootstrap)
 })
 
+test("identityServices is each deployed universe's own https base URL, absent in local, and a plain-http one is refused", () => {
+  assert.deepStrictEqual(
+    ['development', 'staging', 'production'].map((n) => committed[n].identityServices),
+    ['https://dev.coasys.id', 'https://staging.coasys.id', 'https://coasys.id'],
+  )
+  assert.strictEqual(committed.local.identityServices, undefined)
+  const dev = manifest.universes.development
+  const languages = languagesOf('development')
+  assert.strictEqual(buildSeed('development', dev, languages).identityServices, 'https://dev.coasys.id')
+  assert.throws(() => buildSeed('development', { ...dev, identityServices: 'http://dev.coasys.id' }, languages), /identityServices is not https/)
+  assert.throws(() => buildSeed('development', { ...dev, identityServices: 'dev.coasys.id' }, languages), /identityServices is not a URL/)
+  assert.throws(() => buildSeed('development', { ...dev, identityServices: 'https://dev.coasys.id/api' }, languages), /identityServices has a path/)
+})
+
 test('build writes one universe into a folder and --check reports what differs', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'universe-seeds-'))
   const staging = languagesOf('staging')

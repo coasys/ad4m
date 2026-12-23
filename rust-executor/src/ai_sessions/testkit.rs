@@ -33,6 +33,7 @@ pub(super) fn ctx_for(session: Session) -> RequestContext {
         peer: None,
         client_ip: None,
         query_slots: None,
+        origin: None,
     }
 }
 

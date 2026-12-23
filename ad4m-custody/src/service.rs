@@ -49,7 +49,7 @@ use ad4m_identity_client::{
     ClientError, Clock, ExecutorRpc, OsRandom, Secret, Standing, SystemClock, VaultError, VaultId,
     ViaExecutor, WithEncKey,
 };
-use ad4m_identity_core::link::{DeviceString, OfferKind, CONFIRM_GRACE_S, OFFER_TTL_S};
+use ad4m_identity_core::link::{DeviceString, OfferKind, ShownBy, CONFIRM_GRACE_S, OFFER_TTL_S};
 use ad4m_identity_core::record::{
     claims_master, DeviceEntry, DeviceKind, HoldsMaster as Holds, Place,
 };
@@ -68,9 +68,9 @@ use crate::vault::{DesktopVault, Unlocking};
 // The steps the phone runs too (`ad4m-identity-steps`): make, restore, rotate with the words.
 pub use ad4m_identity_steps::RestoreDevice;
 use ad4m_identity_steps::{
-    enrol_again, finish_restore, joined, listed, lock_out_of, record_note, revoke_again,
-    rotate_with_words as rotate_words, without_denial, words_refused, MakeWords, PublishError,
-    NOT_THESE_WORDS, WRONG_CONFIRM,
+    enrol_again, finish_restore, joined, linked_entry, listed, lock_out_of, record_note,
+    revoke_again, rotate_with_words as rotate_words, without_denial, words_refused, MakeWords,
+    NewDevice, PublishError, NOT_THESE_WORDS, WRONG_CONFIRM,
 };
 
 static CLOCK: SystemClock = SystemClock;
@@ -257,6 +257,9 @@ pub enum Screen {
         #[serde(rename = "ownName")]
         own_name: bool,
         bot: bool,
+        /// The new device's string says it is a browser: it is listed as one, and never
+        /// keeps the master key.
+        browser: bool,
     },
     /// The device was added (`add` published). `master_sent`: the master key is in its inbox.
     /// `note`: what did not happen yet (the master key, the device's name), in words.
@@ -454,6 +457,14 @@ pub enum Screen {
     PendingRefused { did: String, message: String },
     /// The step stopped. Nothing was published unless the message says so.
     Failed { message: String },
+    /// The email check before a new identity: type an email address, to get a code at it.
+    /// `error`: why the last one did not go.
+    EnterEmail { error: Option<String> },
+    /// The code the vouching service sent to `email`. `error`: why the last code was refused.
+    EnterEmailCode {
+        email: String,
+        error: Option<String>,
+    },
 }
 
 impl Screen {
@@ -628,6 +639,18 @@ pub enum StepInput {
     /// On `MasterNotKept` (type the 12 words again) or `RestoreNotLinked` (link this computer
     /// again).
     TryAgain,
+    /// On `EnterEmail`: the address to send a code to.
+    Email {
+        email: String,
+    },
+    /// On `EnterEmailCode`: the code from the email.
+    EmailCode {
+        code: String,
+    },
+    /// On `EnterEmailCode`: send a new code to the same address.
+    NewCode,
+    /// On `EnterEmailCode`: go back to `EnterEmail`, to type another address.
+    ChangeEmail,
 }
 
 impl std::fmt::Debug for StepInput {
@@ -654,6 +677,10 @@ impl std::fmt::Debug for StepInput {
             StepInput::Remove => "remove",
             StepInput::Discard => "discard",
             StepInput::TryAgain => "try-again",
+            StepInput::Email { .. } => "email",
+            StepInput::EmailCode { .. } => "email-code",
+            StepInput::NewCode => "new-code",
+            StepInput::ChangeEmail => "change-email",
         };
         f.write_str(name)
     }
@@ -1415,12 +1442,13 @@ async fn idle(reads: &mut StateReads<'_>, rx: &mut Rx) -> Option<Next> {
 async fn finish_pending<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &Arc<DesktopVault>,
+    vouch_token: Option<&str>,
 ) -> Result<Option<Created>, PublishError> {
     // One publish of the incept at a time, and none again once the store has refused it for good:
     // both are the shared publish driver's, held by the vault.
     vault
         .publishing()
-        .finish(executor, &vault.unlocking(None))
+        .finish(executor, &vault.unlocking(None), vouch_token)
         .await
 }
 
@@ -1431,13 +1459,23 @@ fn own_pending(vault: &Arc<DesktopVault>, device_key: &str) -> Result<Option<Eve
     }))
 }
 
+/// The DID of the incept kept for this executor's device key.
+async fn pending_did<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &Arc<DesktopVault>,
+) -> Option<String> {
+    let status = executor.status().await.ok()?;
+    let incept = own_pending(vault, &status.device_key).ok().flatten()?;
+    Some(ad4m_identity_core::did_of(&incept.scid))
+}
+
 /// [`finish_pending`] for a step that is about something else: a failure is logged, and the step
 /// goes on with what the executor says.
 async fn finish_pending_quietly<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &Arc<DesktopVault>,
 ) {
-    if let Err(e) = finish_pending(executor, vault).await {
+    if let Err(e) = finish_pending(executor, vault, None).await {
         log::warn!("custody: the pending identity is not finished yet: {e}");
     }
 }
@@ -2047,7 +2085,24 @@ async fn create_on<R: ExecutorRpc>(
     }
     // An identity made here earlier whose publish was not confirmed is finished, never replaced:
     // its master key is already kept, and its words are the ones the person wrote down.
-    match finish_pending(executor, vault).await {
+    let mut finished = finish_pending(executor, vault, None).await;
+    // The store wants a vouching token for the pending identity (its first send was not
+    // committed, or never carried one): the email check is offered again for the same pending
+    // DID, and the incept goes out once more with the new token.
+    if let Err(PublishError::Failed(e)) = &finished {
+        if ad4m_identity_steps::needs_vouch(e) {
+            if let Some(did) = pending_did(executor, vault).await {
+                let Some(token) = vouch_token(executor, &did, vault, address, rx, reply).await
+                else {
+                    return;
+                };
+                if let Some(token) = token {
+                    finished = finish_pending(executor, vault, Some(token.as_str())).await;
+                }
+            }
+        }
+    }
+    match finished {
         Ok(Some(created)) => {
             // The resumed publish writes no record: the receipt the create kept says whether the
             // device list is still owed.
@@ -2074,7 +2129,7 @@ async fn create_on<R: ExecutorRpc>(
         }
     }
     // Refuse before showing words that would make nothing: this device speaks for someone already.
-    let device_key = match executor.status().await {
+    let status = match executor.status().await {
         Ok(status) if status.did.is_some() => {
             return answer(
                 reply,
@@ -2084,8 +2139,9 @@ async fn create_on<R: ExecutorRpc>(
             )
         }
         Err(e) => return answer(reply, Ok(failed(&ClientError::from(e)))),
-        Ok(status) => status.device_key,
+        Ok(status) => status,
     };
+    let device_key = status.device_key.clone();
     let mut flow = MakeWords::start(&RANDOM);
     let Some(words) = flow.words() else {
         return answer(
@@ -2143,6 +2199,20 @@ async fn create_on<R: ExecutorRpc>(
         }
     }
 
+    // The universe's identity services check an email address before a new identity: the token
+    // they give for the right code is bound to the DID the words make, and goes to the store
+    // with event #0.
+    let did = match flow.new_did(&status) {
+        Ok(did) => did,
+        Err(e) => return answer(reply, Ok(failed(&e))),
+    };
+    let Some(token) = vouch_token(executor, &did, vault, address, rx, reply).await else {
+        return;
+    };
+    if let Some(token) = token {
+        flow.vouched_by(token.as_str());
+    }
+
     // A new identity's item goes where a new item goes. The macOS keychain asks when the item is
     // written. A sealed item: the passphrase comes first.
     let mut passphrase: Option<Secret<String>> = None;
@@ -2183,6 +2253,191 @@ async fn create_on<R: ExecutorRpc>(
         Err(e) => failed(&e),
     };
     answer(reply, Ok(screen));
+}
+
+// ─── the email check ─────────────────────────────────────────────────────────────
+
+/// What the code screen says when the vouching service does not answer as it should.
+const CHECKS_UNAVAILABLE: &str = "Email checks are not available now. Try again later.";
+
+/// Why `email` is not an address to send a code to, or `None`. Only its form: the service says
+/// nothing of whether an address exists.
+fn email_problem(email: &str) -> Option<&'static str> {
+    let well_formed = email.len() <= 254
+        && !email.chars().any(char::is_whitespace)
+        && email.split_once('@').is_some_and(|(name, domain)| {
+            !name.is_empty()
+                && !domain.contains('@')
+                && domain.split('.').count() >= 2
+                && domain.split('.').all(|part| !part.is_empty())
+        });
+    (!well_formed).then_some("That is not an email address. Check it and try again.")
+}
+
+/// The code as the person typed it, without spaces or dashes; `None` when it is empty or longer
+/// than the service's codes.
+fn email_code(typed: &str) -> Option<String> {
+    let code: String = typed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    (!code.is_empty() && code.len() <= 32).then_some(code)
+}
+
+/// Words a person reads for an answer of the vouching service that is not one of the code's own
+/// refusals.
+fn platform_problem(e: &crate::platform::PlatformError) -> String {
+    use crate::platform::PlatformError;
+    match e {
+        PlatformError::Unreachable(why) => {
+            log::warn!("custody: the vouching service did not answer: {why}");
+            "Could not reach the email check service. Check your connection and try again.".into()
+        }
+        PlatformError::Refused { status: 400, .. } => {
+            "The email check service did not take that email address. Check it and try again."
+                .into()
+        }
+        PlatformError::Refused { status: 429, .. } => {
+            "Too many tries. Wait a few minutes and try again.".into()
+        }
+        PlatformError::Refused { status, error } => {
+            log::warn!("custody: the vouching service answered {status} {error:?}");
+            CHECKS_UNAVAILABLE.into()
+        }
+        PlatformError::WrongCode { .. }
+        | PlatformError::TooManyTries
+        | PlatformError::Expired
+        | PlatformError::AlreadyVouched => {
+            unreachable!("the code's own refusals are worded where verify is called")
+        }
+    }
+}
+
+/// The vouching token for `did`, from the universe's identity services' email check
+/// ([`check_email`]). `Some(None)` when the universe has no identity services; `None` when the
+/// step has ended (the person left, or a failure was answered).
+async fn vouch_token<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    did: &str,
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+    reply: &mut Reply,
+) -> Option<Option<zeroize::Zeroizing<String>>> {
+    match executor.identity_services().await {
+        Ok(Some(services)) => {
+            let platform = crate::platform::Platform::new(&services);
+            check_email(&platform, did, vault, address, rx, reply)
+                .await
+                .map(Some)
+        }
+        Ok(None) => Some(None),
+        Err(e) => {
+            answer(reply, Ok(failed(&ClientError::Rpc(e))));
+            None
+        }
+    }
+}
+
+/// The email check of a new identity `did`: an address, then the code the vouching service sends
+/// to it, then the service's one-use token, which the caller sends with event #0. `None` when the
+/// step ended first (a cancel, a closed window). The token goes nowhere but the executor.
+async fn check_email(
+    platform: &crate::platform::Platform,
+    did: &str,
+    vault: &Arc<DesktopVault>,
+    address: &ExecutorAddress,
+    rx: &mut Rx,
+    reply: &mut Reply,
+) -> Option<zeroize::Zeroizing<String>> {
+    use crate::platform::PlatformError;
+    answer(reply, Ok(Screen::EnterEmail { error: None }));
+
+    // The address the last code went to; `None` on `EnterEmail`.
+    let mut sent: Option<String> = None;
+    loop {
+        let input = next_input(vault, address, rx, reply).await?;
+        let screen = match (input, sent.clone()) {
+            (StepInput::Email { email }, None) => {
+                let email = email.trim().to_string();
+                if let Some(problem) = email_problem(&email) {
+                    Screen::EnterEmail {
+                        error: Some(problem.into()),
+                    }
+                } else {
+                    match platform.start(&email, did).await {
+                        Ok(()) => {
+                            sent = Some(email.clone());
+                            Screen::EnterEmailCode { email, error: None }
+                        }
+                        Err(e) => Screen::EnterEmail {
+                            error: Some(platform_problem(&e)),
+                        },
+                    }
+                }
+            }
+            (StepInput::ChangeEmail, Some(_)) => {
+                sent = None;
+                Screen::EnterEmail { error: None }
+            }
+            (StepInput::NewCode, Some(email)) => {
+                let error = platform.start(&email, did).await.err();
+                Screen::EnterEmailCode {
+                    email,
+                    error: error.map(|e| platform_problem(&e)),
+                }
+            }
+            (StepInput::EmailCode { code }, Some(email)) => {
+                let Some(code) = email_code(&code) else {
+                    answer(
+                        reply,
+                        Ok(Screen::EnterEmailCode {
+                            email,
+                            error: Some("Type the code from the email.".into()),
+                        }),
+                    );
+                    continue;
+                };
+                let refused = |error: String| Screen::EnterEmailCode {
+                    email: email.clone(),
+                    error: Some(error),
+                };
+                match platform.verify(&email, did, &code).await {
+                    Ok(token) => {
+                        // The window is told the check passed by the screen of the next step.
+                        return Some(token);
+                    }
+                    Err(PlatformError::WrongCode { tries_left }) => {
+                        refused(format!("That code is not right. {tries_left} tries left."))
+                    }
+                    Err(PlatformError::TooManyTries) => {
+                        sent = None;
+                        Screen::EnterEmail {
+                            error: Some("Too many wrong codes. Send a new code.".into()),
+                        }
+                    }
+                    Err(PlatformError::Expired) => refused(
+                        "That code has expired, or none is waiting. Send a new code.".into(),
+                    ),
+                    Err(PlatformError::AlreadyVouched) => {
+                        sent = None;
+                        Screen::EnterEmail {
+                            error: Some(
+                                "This email address already checks another identity. Use another address."
+                                    .into(),
+                            ),
+                        }
+                    }
+                    Err(e) => refused(platform_problem(&e)),
+                }
+            }
+            _ => {
+                answer(reply, Err(CustodyError::WrongInput));
+                continue;
+            }
+        };
+        answer(reply, Ok(screen));
+    }
 }
 
 /// After `finish_pending` failed in a create: whether the create goes on to new words.
@@ -2477,6 +2732,7 @@ async fn link_with<R: ExecutorRpc, H: ExecutorRpc>(
         rx,
         reply,
         bot,
+        false,
     )
     .await
 }
@@ -2907,9 +3163,10 @@ fn master_note(vault: &dyn ad4m_identity_client::Vault, key_id: &str) -> &'stati
 /// link also lists this computer, which made the identity before any record existed, under the
 /// name the person gives it then: the Devices page shows every device by name from then on.
 ///
-/// Its kind is a guess: ad4m's claim carries a name hint and whether the device may keep the
-/// master key, never what the device is. One that may keep it is written as a computer, any other
-/// as a server; a phone writes its own entry as a phone app once it reads its devices
+/// Its kind is partly a guess: ad4m's claim carries a name hint and whether the device may keep the
+/// master key, never what the device is. A device whose string says `browser` (`browser`) is
+/// written as a browser, which runs no executor and never keeps the master key. Of the others, one
+/// that may keep it is written as a computer, any other as a server; a phone writes its own entry as a phone app once it reads its devices
 /// (`ad4m-phone-custody`, `PhoneIdentity::devices`).
 #[allow(clippy::too_many_arguments)]
 async fn follow_link<R: ExecutorRpc>(
@@ -2923,6 +3180,7 @@ async fn follow_link<R: ExecutorRpc>(
     rx: &mut Rx,
     reply: &mut Reply,
     bot: bool,
+    browser: bool,
 ) {
     let own_listed = match (own_key, record::read(executor, unlocking, did).await) {
         (Some(key), Ok(opened)) => opened.is_some_and(|o| o.record.devices.contains_key(key)),
@@ -2946,9 +3204,10 @@ async fn follow_link<R: ExecutorRpc>(
                         let screen = Screen::Match {
                             code: claim.match_code.clone(),
                             hint: claim.hint.clone(),
-                            can_keep: flow.may_keep(&claim),
+                            can_keep: flow.may_keep(&claim) && !browser,
                             own_name: !own_listed,
                             bot,
+                            browser,
                         };
                         claimed = Some(claim);
                         answer(reply, Ok(screen));
@@ -2963,25 +3222,13 @@ async fn follow_link<R: ExecutorRpc>(
                 this_name,
             } if claimed.is_some() => {
                 let claim = claimed.take().expect("checked above");
-                let app = flow.may_keep(&claim);
-                let entry = DeviceEntry {
-                    name: given_name(name)
-                        .or_else(|| claim.hint.clone())
-                        .unwrap_or_else(|| if bot { "A bot" } else { "Another device" }.into()),
-                    kind: match (bot, app) {
-                        (true, _) => DeviceKind::Bot,
-                        (false, true) => DeviceKind::DesktopApp,
-                        (false, false) => DeviceKind::Server,
-                    },
-                    place: (!bot).then_some(if app { Place::Computer } else { Place::Server }),
-                    address: None,
-                    runs_executor: !bot,
-                    holds_master: Holds::No,
-                    master_index: None,
-                    vault: None,
-                    operator: None,
-                    holder_fact: None,
+                let app = flow.may_keep(&claim) && !browser;
+                let device = match (bot, browser) {
+                    (true, _) => NewDevice::Bot,
+                    (false, true) => NewDevice::Browser,
+                    (false, false) => NewDevice::Other,
                 };
+                let entry = linked_entry(given_name(name), claim.hint.clone(), device, app);
                 let linked = match flow.confirm(&claim, entry, keep_master && app).await {
                     Ok(linked) => linked,
                     Err(e) => return answer(reply, Ok(failed(&e))),
@@ -3189,7 +3436,7 @@ async fn run_scan(
             continue;
         };
         match check_code(&code, &store_url, CLOCK.now()) {
-            Ok(device) => break device,
+            Ok(checked) => break checked,
             Err(error) => answer(reply, Ok(Screen::EnterCode { error: Some(error) })),
         }
     };
@@ -3213,7 +3460,8 @@ async fn run_scan(
             &executor,
             &unlocking,
             &did,
-            OfferKind::Device,
+            // A page's string says so, and its key goes into the log marked as a sign-in key.
+            device.kind.offer_kind(),
             &device,
             &store_url,
             &CLOCK,
@@ -3245,14 +3493,16 @@ async fn run_scan(
         rx,
         reply,
         false,
+        device.kind == ShownBy::SignIn,
     )
     .await
 }
 
-/// The device string in `code` (its link, or the bare string), when it can be linked now through
-/// `store_url`; else what to tell the person.
+/// The device string in `code`, when it can be linked now through `store_url`; else what to tell
+/// the person. `code` is the string, or the link a browser shows around it
+/// (`https://<auth domain>/link#<device string>`). Its `kind` says what shows it, never the form.
 fn check_code(code: &str, store_url: &str, now: u64) -> Result<DeviceString, String> {
-    let device = DeviceString::parse(code).map_err(|_| {
+    let device = DeviceString::parse_link(code).map_err(|_| {
         "That isn't a device code. Copy the whole code from the new device.".to_string()
     })?;
     if now >= device.exp {
@@ -6578,6 +6828,9 @@ mod tests {
         device: KeySigner,
         held: RefCell<Option<String>>,
         refuse_publish: Cell<bool>,
+        /// A store that wants a vouching token: a publish without `vouchToken` answers
+        /// `vouch-required`.
+        vouch_required: Cell<bool>,
         /// A refusal every publish answers with, as a store that never takes this incept.
         refuse_for_good: RefCell<Option<(u16, String)>>,
         /// Every `identity.publish` the executor was asked for, taken or refused.
@@ -6632,6 +6885,7 @@ mod tests {
                 device: KeySigner::new(&[5u8; 32], 0),
                 held: RefCell::new(None),
                 refuse_publish: Cell::new(false),
+                vouch_required: Cell::new(false),
                 refuse_for_good: RefCell::new(None),
                 publish_attempts: Cell::new(0),
                 refuse_after: RefCell::new(None),
@@ -6903,6 +7157,12 @@ mod tests {
                             message: "the store did not answer".into(),
                         });
                     }
+                    if self.vouch_required.get() && p.get("vouchToken").is_none() {
+                        return Err(RpcError {
+                            code: 400,
+                            message: "invalid: vouch-required".into(),
+                        });
+                    }
                     let event = Event::from_json(&p["events"][0]).unwrap();
                     self.events.borrow_mut().push(p["events"][0].clone());
                     self.publishes.set(self.publishes.get() + 1);
@@ -7017,6 +7277,8 @@ mod tests {
                 {
                     Ok(json!({ "state": "ended", "cancelled": [] }))
                 }
+                // A universe with no identity services (a test cans `runtime.info` to give it).
+                "runtime.info" => Ok(json!({ "universe": { "name": "local" } })),
                 other => Err(RpcError {
                     code: 404,
                     message: format!("no {other}"),
@@ -7574,7 +7836,7 @@ mod tests {
         assert!(message.contains(did.as_str()), "{message}");
 
         // Finishing it publishes the same incept, with no unlock, and forgets it.
-        let created = finish_pending(&executor, &vault).await.unwrap();
+        let created = finish_pending(&executor, &vault, None).await.unwrap();
         let created = created.expect("a pending identity");
         assert_eq!(created.did, did_of(&scid));
         assert_eq!(created.device_key_id, "d1");
@@ -7589,7 +7851,10 @@ mod tests {
 
         // Nothing left: finishing again asks the executor nothing.
         let calls = executor.rpc().calls.get();
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(executor.rpc().calls.get(), calls);
     }
 
@@ -7645,6 +7910,293 @@ mod tests {
         assert!(vault
             .holds(ad4m_identity_core::scid_of(&created.did).unwrap())
             .unwrap());
+    }
+
+    /// A create in a universe with identity services: the words, then the email check, then the
+    /// identity, whose event #0 goes out with the service's token, bound to the DID the words
+    /// make.
+    #[tokio::test]
+    async fn a_create_checks_the_email_and_publishes_with_the_services_token() {
+        let (services, taken) = crate::platform::tests::fake_service(vec![
+            (202, json!({})),
+            (400, json!({ "error": "code", "triesLeft": 4 })),
+            (200, json!({ "token": "t-1" })),
+        ])
+        .await;
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        executor.rpc().answer(
+            "runtime.info",
+            json!({ "universe": { "name": "development", "identityServices": services } }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let Screen::ShowWords { words } = first else {
+                panic!("{first:?}");
+            };
+            let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
+            else {
+                panic!("expected the confirm screen");
+            };
+            let answers = [
+                words[positions[0] - 1].clone().into(),
+                words[positions[1] - 1].clone().into(),
+            ];
+            let mut seen = vec![window.step(StepInput::Words { answers }).await];
+            for input in [
+                StepInput::Email {
+                    email: "not an address".into(),
+                },
+                StepInput::Email {
+                    email: " a@example.org ".into(),
+                },
+                StepInput::EmailCode {
+                    code: "000000".into(),
+                },
+                StepInput::EmailCode {
+                    code: "123 456".into(),
+                },
+            ] {
+                seen.push(window.step(input).await);
+            }
+            seen
+        })
+        .await;
+        assert_eq!(screens[0], Screen::EnterEmail { error: None });
+        assert!(
+            matches!(&screens[1], Screen::EnterEmail { error: Some(e) } if e.contains("not an email")),
+            "{screens:?}"
+        );
+        assert_eq!(
+            screens[2],
+            Screen::EnterEmailCode {
+                email: "a@example.org".into(),
+                error: None
+            }
+        );
+        assert!(
+            matches!(&screens[3], Screen::EnterEmailCode { error: Some(e), .. } if e.contains("4 tries left")),
+            "{screens:?}"
+        );
+        let Screen::IdentityReady { did, .. } = &screens[4] else {
+            panic!("{screens:?}");
+        };
+        let taken = taken.lock().unwrap().clone();
+        assert_eq!(
+            taken,
+            vec![
+                (
+                    "/api/vouch/email/start".to_string(),
+                    json!({ "email": "a@example.org", "did": did })
+                ),
+                (
+                    "/api/vouch/email/verify".to_string(),
+                    json!({ "email": "a@example.org", "did": did, "code": "000000" })
+                ),
+                (
+                    "/api/vouch/email/verify".to_string(),
+                    json!({ "email": "a@example.org", "did": did, "code": "123456" })
+                ),
+            ]
+        );
+        let published = executor.rpc().called("identity.publish");
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0]["vouchToken"], json!("t-1"));
+    }
+
+    /// A universe with no identity services asks for no email, and publishes with no token.
+    #[tokio::test]
+    async fn a_create_without_identity_services_asks_for_no_email() {
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let Screen::ShowWords { words } = first else {
+                panic!("{first:?}");
+            };
+            let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
+            else {
+                panic!("expected the confirm screen");
+            };
+            let answers = [
+                words[positions[0] - 1].clone().into(),
+                words[positions[1] - 1].clone().into(),
+            ];
+            vec![window.step(StepInput::Words { answers }).await]
+        })
+        .await;
+        assert!(
+            matches!(&screens[0], Screen::IdentityReady { .. }),
+            "{screens:?}"
+        );
+        let published = executor.rpc().called("identity.publish");
+        assert_eq!(published.len(), 1);
+        assert!(published[0].get("vouchToken").is_none(), "{published:?}");
+    }
+
+    /// A pending identity whose first send carried no token the store took (`vouch-required`) is
+    /// not refused for good: the create offers the email check again for the same pending DID,
+    /// and publishes the kept incept with the new token.
+    #[tokio::test]
+    async fn a_pending_incept_the_store_wants_a_token_for_gets_a_new_email_check() {
+        let (services, taken) = crate::platform::tests::fake_service(vec![
+            (202, json!({})),
+            (200, json!({ "token": "t-2" })),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        executor.rpc().answer(
+            "runtime.info",
+            json!({ "universe": { "name": "development", "identityServices": services } }),
+        );
+        executor.rpc().refuse_publish.set(true);
+        executor.rpc().vouch_required.set(true);
+        let vault = open_vault(dir.path());
+        let failed_create = confirmed(41)
+            .finish(
+                &executor,
+                &vault.unlocking(pass()),
+                this_computer(None, true, Some((0, VaultId([1; 16])))),
+                &CLOCK,
+                &RANDOM,
+            )
+            .await;
+        assert!(failed_create.is_err(), "{failed_create:?}");
+        let scid = vault.pending_incepts().unwrap()[0].scid.clone();
+        let did = did_of(&scid);
+
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let mut seen = vec![first];
+            for input in [
+                StepInput::Email {
+                    email: "a@example.org".into(),
+                },
+                StepInput::EmailCode {
+                    code: "123456".into(),
+                },
+            ] {
+                seen.push(window.step(input).await);
+            }
+            seen
+        })
+        .await;
+        assert_eq!(
+            screens[0],
+            Screen::EnterEmail { error: None },
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[1], Screen::EnterEmailCode { .. }),
+            "{screens:?}"
+        );
+        assert!(
+            matches!(&screens[2], Screen::IdentityReady { did: made, .. } if *made == did),
+            "{screens:?}"
+        );
+        let taken = taken.lock().unwrap().clone();
+        assert_eq!(taken[0].1["did"], json!(did));
+        let published = executor.rpc().called("identity.publish");
+        assert_eq!(published.last().unwrap()["vouchToken"], json!("t-2"));
+        assert!(vault.pending_incepts().unwrap().is_empty());
+    }
+
+    /// The email check's own refusals: a spent code or an address that vouches another identity
+    /// sends the person back to the address, an expired code asks for a new one to the same
+    /// address, the address can be changed, and a service that fails is not the person's fault.
+    #[tokio::test]
+    async fn the_email_check_words_each_refusal_of_the_service() {
+        let (services, taken) = crate::platform::tests::fake_service(vec![
+            (202, json!({})),
+            (429, json!({ "error": "tries" })),
+            (202, json!({})),
+            (409, json!({ "error": "already-vouched" })),
+            (202, json!({})),
+            (202, json!({})),
+            (410, json!({ "error": "expired" })),
+            (202, json!({})),
+            (503, json!({ "error": "vouch-unavailable" })),
+        ])
+        .await;
+        let executor = ViaExecutor::new(FakeExecutor::new());
+        executor.rpc().answer(
+            "runtime.info",
+            json!({ "universe": { "name": "development", "identityServices": services } }),
+        );
+        let vault = memory_vault(crate::store::StoreKind::Keychain);
+        let screens = run_create_on(&executor, &vault, |window, first| async move {
+            let Screen::ShowWords { words } = first else {
+                panic!("{first:?}");
+            };
+            let Screen::ConfirmWords { positions, .. } = window.step(StepInput::WordsWritten).await
+            else {
+                panic!("expected the confirm screen");
+            };
+            let answers = [
+                words[positions[0] - 1].clone().into(),
+                words[positions[1] - 1].clone().into(),
+            ];
+            let mut seen = vec![window.step(StepInput::Words { answers }).await];
+            let email = || StepInput::Email {
+                email: "a@example.org".into(),
+            };
+            let code = || StepInput::EmailCode {
+                code: "111111".into(),
+            };
+            for input in [
+                email(),
+                code(),
+                email(),
+                code(),
+                email(),
+                StepInput::NewCode,
+                code(),
+                StepInput::ChangeEmail,
+                email(),
+                code(),
+            ] {
+                seen.push(window.step(input).await);
+            }
+            seen
+        })
+        .await;
+        let code_error = |screen: &Screen| match screen {
+            Screen::EnterEmailCode { error, .. } => error.clone(),
+            other => panic!("{other:?}"),
+        };
+        let address_error = |screen: &Screen| match screen {
+            Screen::EnterEmail { error } => error.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(screens.len(), 11, "{screens:?}");
+        assert!(matches!(
+            screens[1],
+            Screen::EnterEmailCode { error: None, .. }
+        ));
+        assert!(address_error(&screens[2])
+            .unwrap()
+            .contains("Too many wrong codes"));
+        assert!(address_error(&screens[4])
+            .unwrap()
+            .contains("already checks another identity"));
+        assert_eq!(
+            code_error(&screens[6]),
+            None,
+            "a new code went to the address"
+        );
+        assert!(code_error(&screens[7]).unwrap().contains("expired"));
+        assert_eq!(address_error(&screens[8]), None);
+        assert!(matches!(
+            screens[9],
+            Screen::EnterEmailCode { error: None, .. }
+        ));
+        assert!(code_error(&screens[10]).unwrap().contains("not available"));
+        let paths: Vec<String> = taken
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert_eq!(paths.len(), 9);
+        assert!(executor.rpc().called("identity.publish").is_empty());
     }
 
     #[test]
@@ -7729,6 +8281,31 @@ mod tests {
             (screen["screen"].as_str(), screen["keyId"].as_str()),
             (Some("unlinked"), Some("d2"))
         );
+        let screen = serde_json::to_value(Screen::EnterEmailCode {
+            email: "a@example.org".into(),
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(
+            (screen["screen"].as_str(), screen["email"].as_str()),
+            (Some("enter-email-code"), Some("a@example.org"))
+        );
+        assert_eq!(
+            serde_json::to_value(Screen::EnterEmail { error: None }).unwrap()["screen"],
+            "enter-email"
+        );
+        let input: StepInput =
+            serde_json::from_str(r#"{"kind":"email","email":"a@example.org"}"#).unwrap();
+        assert!(matches!(input, StepInput::Email { .. }));
+        let input: StepInput =
+            serde_json::from_str(r#"{"kind":"email-code","code":"123456"}"#).unwrap();
+        assert!(matches!(input, StepInput::EmailCode { .. }));
+        for (kind, want) in [("new-code", true), ("change-email", false)] {
+            let input: StepInput =
+                serde_json::from_str(&format!(r#"{{"kind":"{kind}"}}"#)).unwrap();
+            assert_eq!(matches!(input, StepInput::NewCode), want, "{kind}");
+            assert_eq!(matches!(input, StepInput::ChangeEmail), !want, "{kind}");
+        }
         let step: IdentityStep = serde_json::from_str(r#"{"kind":"add-device"}"#).unwrap();
         assert_eq!(step, IdentityStep::AddDevice);
         let step: IdentityStep = serde_json::from_str(r#"{"kind":"retry-send"}"#).unwrap();
@@ -8417,7 +8994,10 @@ mod tests {
 
         // Meanwhile this computer came to speak for another identity.
         *executor.rpc().held.borrow_mut() = Some("QmAnotherIdentity".into());
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert!(vault.pending_incepts().unwrap().is_empty());
         assert_eq!(executor.rpc().publishes.get(), 0);
         // Only the incept is forgotten: the master key stays where it rests.
@@ -8442,13 +9022,16 @@ mod tests {
         let scid = vault.pending_incepts().unwrap()[0].scid.clone();
         *executor.rpc().refuse_for_good.borrow_mut() =
             Some((409, "conflict: the store's head is seq 2 (h)".into()));
-        let first = finish_pending(&executor, &vault).await;
+        let first = finish_pending(&executor, &vault, None).await;
         assert!(matches!(first, Err(PublishError::Refused(_))), "{first:?}");
         let tried = executor.rpc().publish_attempts.get();
 
         // Then this computer came to speak for another identity: the refusal is moot.
         *executor.rpc().held.borrow_mut() = Some("QmAnotherIdentity".into());
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert!(vault.pending_incepts().unwrap().is_empty());
         assert_eq!(vault.publishing().refusal_of(&scid), None);
         assert_eq!(executor.rpc().publish_attempts.get(), tried);
@@ -8554,12 +9137,12 @@ mod tests {
         let before = executor.rpc().publish_attempts.get();
 
         // The first finish asks the store and is refused for good.
-        let first = finish_pending(&executor, &vault).await;
+        let first = finish_pending(&executor, &vault, None).await;
         assert!(matches!(first, Err(PublishError::Refused(_))), "{first:?}");
         assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
 
         // Neither a step nor any number of state reads publish it again.
-        let again = finish_pending(&executor, &vault).await;
+        let again = finish_pending(&executor, &vault, None).await;
         assert!(matches!(again, Err(PublishError::Refused(_))), "{again:?}");
         for _ in 0..3 {
             let public = public_state_on(Some(&executor), &vault).await;
@@ -8570,7 +9153,10 @@ mod tests {
         // Discarded, it is forgotten: nothing is pending and the executor is asked nothing.
         vault.forget_pending(&scid).unwrap();
         vault.publishing().forget(&scid);
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(executor.rpc().publish_attempts.get(), before + 1);
     }
 
@@ -8671,7 +9257,10 @@ mod tests {
         let vault = open_vault(dir.path());
 
         // Not this executor's to publish.
-        assert!(finish_pending(&executor, &vault).await.unwrap().is_none());
+        assert!(finish_pending(&executor, &vault, None)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(executor.rpc().publishes.get(), 0);
         assert_eq!(vault.pending_incepts().unwrap(), vec![foreign.clone()]);
 
@@ -11686,10 +12275,12 @@ mod tests {
 
     #[test]
     fn a_device_code_is_checked_before_any_unlock() {
-        let device = DeviceString {
+        let mut device = DeviceString {
+            kind: ShownBy::Device,
             sign: Signer::key(&KeySigner::new(&[7u8; 32], 0)),
             enc: ad4m_identity_core::encode_x25519_multikey(&[8u8; 32]),
             r: bs58::encode([1u8; ad4m_identity_core::link::DEVICE_R_LEN]).into_string(),
+            commit: ad4m_identity_core::link::CodeChain::new([1u8; 32]).commit(),
             exp: 1_000,
             hint: None,
             store: "https://store.example/".into(),
@@ -11697,7 +12288,20 @@ mod tests {
         let code = device.encode();
         // The same store with or without its trailing slash, and the code pasted with spaces.
         let checked = check_code(&format!("  {code}\n"), "https://store.example", 999).unwrap();
-        assert_eq!(checked.sign, device.sign);
+        assert_eq!(checked, device);
+        // An app shows no link.
+        let link = |code: &str| format!("https://id.coasys.example/link#{code}");
+        assert!(check_code(&link(&code), "https://store.example", 999).is_err());
+        // A browser says so inside the string: it is one as a link and as the bare string.
+        device.kind = ShownBy::SignIn;
+        let code = device.encode();
+        let link = link(&code);
+        for shown in [&code, &link] {
+            let checked = check_code(shown, "https://store.example", 999).unwrap();
+            assert_eq!(checked.kind.offer_kind(), OfferKind::SignIn);
+        }
+        assert!(check_code(&format!("{link}x"), "https://store.example", 999).is_err());
+        assert!(check_code(&format!("ftp://x/#{code}"), "https://store.example", 999).is_err());
         assert!(check_code(&code, "https://store.example", 1_000)
             .unwrap_err()
             .contains("expired"));
@@ -12498,12 +13102,14 @@ mod tests {
             can_keep: true,
             own_name: true,
             bot: false,
+            browser: false,
         })
         .unwrap();
         assert_eq!(
             (&screen["screen"], &screen["canKeep"], &screen["ownName"]),
             (&json!("match"), &json!(true), &json!(true))
         );
+        assert_eq!(screen["browser"], false);
         let screen = serde_json::to_value(Screen::Request {
             id: "r1".into(),
             kind: "send-master",

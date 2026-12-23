@@ -550,21 +550,29 @@ struct Computer {
 }
 
 fn computer(world: &World, seed: u8) -> Computer {
+    computer_claiming(world, seed, true)
+}
+
+/// [`computer`] whose claims say `can_keep_master`.
+fn computer_claiming(world: &World, seed: u8, can_keep_master: bool) -> Computer {
     let key = SigningKey::from_bytes(&[seed; 32]);
     let enc = SoftEncKey::from_ed25519(&key);
     Computer {
-        exec: ViaExecutor::new(ViaStore::new(
-            Box::new(RouterHttp(world.router.clone())),
-            Box::new(key),
-            Box::new(enc),
-            Box::new(SystemClock),
-            Box::new(OsRandom),
-            StoreEndpoint {
-                url: STORE_URL.into(),
-                keys: store_keys(),
-            },
-            None,
-        )),
+        exec: ViaExecutor::new(
+            ViaStore::new(
+                Box::new(RouterHttp(world.router.clone())),
+                Box::new(key),
+                Box::new(enc),
+                Box::new(SystemClock),
+                Box::new(OsRandom),
+                StoreEndpoint {
+                    url: STORE_URL.into(),
+                    keys: store_keys(),
+                },
+                None,
+            )
+            .with_can_keep_master(can_keep_master),
+        ),
         vault: MemoryVault::new(),
     }
 }
@@ -1186,6 +1194,95 @@ fn the_phone_adds_a_device_by_its_code() {
     assert!(me.may_keep_master);
 }
 
+// A browser's device string says it is a browser's. The phone that scans it, as a link or bare,
+// marks the key in the log and lists the device as a browser. It offers no master key and sends none.
+#[test]
+fn the_phone_adds_a_browser_from_its_string_and_lists_it_as_one() {
+    for bare in [false, true] {
+        add_a_browser(bare);
+    }
+}
+
+fn add_a_browser(bare: bool) {
+    let world = world();
+    let laptop = computer(&world, 1);
+    let did = create(&world, &laptop, 48);
+    let phone = phone(&world, "strongbox");
+    join(&world, &laptop, &phone, &did, true);
+    phone.identity.take_master(false).unwrap().unwrap();
+
+    let browser = computer_claiming(&world, 5, false);
+    let prepared = world
+        .on(browser.exec.rpc().call("identity.prepareDevice", json!({})))
+        .unwrap();
+    use ad4m_identity_core::link::{DeviceString, ShownBy};
+    let mut string = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+    // An app's string is no browser's link.
+    assert!(phone.identity.scan_device(string.link()).is_err());
+    string.kind = ShownBy::SignIn;
+    let shown = if bare { string.encode() } else { string.link() };
+    let link = phone.identity.scan_device(shown).unwrap();
+    assert!(matches!(link.next().unwrap(), LinkStep::TicketSent { .. }));
+    // The browser reads its inbox, which sends the claim.
+    world
+        .on(browser.exec.rpc().call("identity.inbox", json!({})))
+        .unwrap();
+    let LinkStep::Claimed {
+        can_keep_master,
+        browser,
+        ..
+    } = link.next().unwrap()
+    else {
+        panic!("expected the claim");
+    };
+    assert!(!can_keep_master && browser);
+
+    // Asked to keep the master key, it still gets none.
+    link.confirm(None, true).unwrap();
+    let LinkStep::Linked {
+        key_id,
+        master_sent,
+        ..
+    } = link.next().unwrap()
+    else {
+        panic!("expected the link");
+    };
+    assert_eq!(key_id, "d3");
+    assert!(!master_sent);
+
+    let devices = phone.identity.devices().unwrap();
+    let added = devices.iter().find(|d| d.key_id == "d3").unwrap();
+    assert_eq!(added.kind.as_deref(), Some("browser"));
+    assert_eq!(added.name, "Browser");
+    assert_eq!(added.holds_master, "no");
+
+    // The record, which any device writes, calls it a phone app: the log's mark decides.
+    let mut entry = world
+        .on(record::read(&laptop.exec, &laptop.vault, &did))
+        .unwrap()
+        .unwrap()
+        .record
+        .devices["d3"]
+        .clone();
+    entry.kind = DeviceKind::PhoneApp;
+    let change = record::Change::Describe {
+        key_id: "d3".into(),
+        entry,
+    };
+    world
+        .on(record::write(
+            &laptop.exec,
+            &laptop.vault,
+            &did,
+            &[change],
+            &OsRandom,
+        ))
+        .unwrap();
+    let devices = phone.identity.devices().unwrap();
+    let added = devices.iter().find(|d| d.key_id == "d3").unwrap();
+    assert_eq!(added.kind.as_deref(), Some("browser"));
+}
+
 // The store takes no inbox message while the phone adds a computer, so the master key push stays
 // on the retry list. The next flow the person confirms on the phone sends it, behind a prompt of
 // its own; a read of the phone's screens sends nothing and asks nothing.
@@ -1637,12 +1734,14 @@ fn a_device_code_of_another_store_is_refused() {
     join(&world, &laptop, &phone, &did, true);
 
     let other = ad4m_identity_core::link::DeviceString {
+        kind: ad4m_identity_core::link::ShownBy::Device,
         sign: ad4m_identity_core::build::Signer::key(&SigningKey::from_bytes(&[9; 32])),
         enc: ad4m_identity_core::x25519_multikey_of(&ad4m_identity_core::X25519Secret::from(
             [9; 32],
         )),
         // 16 zero bytes in base58btc.
         r: "1111111111111111".into(),
+        commit: ad4m_identity_core::link::CodeChain::new([9; 32]).commit(),
         exp: 4_000_000_000,
         hint: None,
         store: "https://elsewhere.example".into(),

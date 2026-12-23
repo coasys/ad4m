@@ -14,7 +14,7 @@ The **wallet** stores every Ed25519 key of the executor by name: `main` for the 
 | Key name | Owner | Created by |
 |---|---|---|
 | `main` (`KEY_NAME_MAIN`) | main agent | `AgentService::create_new_keys` on `agent.generate` |
-| the managed agent's DID | managed agent | `AgentService::create_managed_agent_key` on `user.create` |
+| the managed agent's DID | managed agent | `AgentService::create_managed_agent_key` on `host.join` |
 | the user's email (shared wallet only) | managed agent | same, through `get_or_create_keypair` |
 | `retired-main:<did>` | an earlier main key, kept for history (local wallet only) | `rekey_main_key` on `identity.rekey`, which then makes a new `main` |
 | `retired-agent:<did>` | a managed agent's ended device key (local wallet only) | `retire_managed_key` |

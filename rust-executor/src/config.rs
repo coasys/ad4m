@@ -1,15 +1,11 @@
 use crate::secret::Secret;
 use crate::utils;
 use crate::wallet::{KEY_NAME_MAIN, KEY_NAME_PLATFORM};
-use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 lazy_static::lazy_static! {
-    /// Global SMTP configuration for sending emails
-    pub static ref SMTP_CONFIG: Arc<Mutex<Option<SmtpConfig>>> = Arc::new(Mutex::new(None));
-
     /// Global Ad4mConfig instance, set once during startup
     pub static ref GLOBAL_AD4M_CONFIG: Arc<Mutex<Option<Ad4mConfig>>> = Arc::new(Mutex::new(None));
 }
@@ -77,34 +73,11 @@ pub fn get_global_config() -> Ad4mConfig {
         .expect("GLOBAL_AD4M_CONFIG not initialized")
 }
 
-/// Set the global SMTP config (called during server initialization)
-pub fn set_smtp_config(config: Option<SmtpConfig>) -> Result<(), AnyError> {
-    let mut smtp_config = SMTP_CONFIG.lock().map_err(|e| {
-        AnyError::from(std::io::Error::other(format!(
-            "Failed to acquire SMTP config mutex lock: {}",
-            e
-        )))
-    })?;
-    *smtp_config = config;
-    Ok(())
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TlsConfig {
     pub cert_file_path: String,
     pub key_file_path: String,
     pub tls_port: u16, // Port for the HTTPS/WSS server
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SmtpConfig {
-    pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub password: String,
-    pub from_address: String,
 }
 
 /// `Debug` prints [`Ad4mConfig::redacted_json`], so a logged config never
@@ -147,7 +120,6 @@ pub struct Ad4mConfig {
     pub tls: Option<TlsConfig>,
     pub log_holochain_metrics: Option<bool>,
     pub enable_multi_user: Option<bool>,
-    pub smtp_config: Option<SmtpConfig>,
     /// Log level per crate over [`crate::logging::get_default_log_config`];
     /// `RUST_LOG` overrides it.
     pub log_config: Option<std::collections::HashMap<String, String>>,
@@ -514,7 +486,6 @@ impl Ad4mConfig {
             "/adminCredential",
             "/custodyCredential",
             "/internalApiToken",
-            "/smtpConfig/password",
         ] {
             if let Some(value) = json.pointer_mut(pointer) {
                 redact(value);
@@ -557,19 +528,6 @@ impl Ad4mConfig {
 impl std::fmt::Debug for Ad4mConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Ad4mConfig {}", self.redacted_json())
-    }
-}
-
-impl std::fmt::Debug for SmtpConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SmtpConfig")
-            .field("enabled", &self.enabled)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("username", &self.username)
-            .field("password", &crate::config_file::REDACTED)
-            .field("from_address", &self.from_address)
-            .finish()
     }
 }
 
@@ -856,7 +814,6 @@ impl Ad4mConfig {
             tls: None,
             log_holochain_metrics: None,
             enable_multi_user: None,
-            smtp_config: None,
             log_config: None,
             enable_mcp: None,
             mcp_port: None,
@@ -1220,24 +1177,14 @@ mod tests {
         let config = Ad4mConfig {
             admin_credential: Some("admin-secret".into()),
             internal_api_token: Some("internal-secret".into()),
-            smtp_config: Some(SmtpConfig {
-                enabled: true,
-                host: "smtp.example".into(),
-                port: 465,
-                username: "u".into(),
-                password: "smtp-secret".into(),
-                from_address: "f".into(),
-            }),
             ..Default::default()
         };
         let debug = format!("{config:?}");
-        for secret in ["admin-secret", "internal-secret", "smtp-secret"] {
+        for secret in ["admin-secret", "internal-secret"] {
             assert!(!debug.contains(secret), "{debug}");
         }
-        assert!(debug.contains("smtp.example"), "{debug}");
         let json = config.redacted_json();
         assert_eq!(json["adminCredential"], "<redacted>");
-        assert_eq!(json["smtpConfig"]["password"], "<redacted>");
         assert!(Ad4mConfig::default().redacted_json()["adminCredential"].is_null());
     }
 

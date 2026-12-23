@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { InstrumentedClient } from "./client.js";
+import { TenantFactory } from "../tenants.js";
 import { ISOLATED_HOLOCHAIN_ARGS } from "./executor.js";
 import { getFreePorts, registerPorts, deregisterPorts } from "../ports.js";
 
@@ -68,6 +69,11 @@ export interface CascadeCluster {
   /** Short random id of this cluster; part of every node DID and directory name. */
   runId: string;
   nodes: CascadeNode[];
+  /**
+   * Mints the tenants of the nodes (`provisionClusterPeers`): a node has no email sign-up, so
+   * the nodes run with its identity-store settings and a tenant joins with an identity of its own.
+   */
+  tenants: TenantFactory;
   shutdown(): Promise<void>;
 }
 
@@ -167,11 +173,12 @@ export async function startCluster(opts: CascadeClusterOptions): Promise<Cascade
 
   // Spawn every node first so the gossip mesh can form before any
   // node tries to do heavy init (agent.generate needs main-key
-  // creation; user.login needs that main key).  Doing the
+  // creation; a tenant's login needs that main key).  Doing the
   // spawn → wait-health pass concurrently across nodes is fine since
   // each binds a different port.
   const spawnedProcs: ChildProcess[] = [];
   const spawnedClients: InstrumentedClient[] = [];
+  const tenants = await TenantFactory.start(`cascade-${runId}`);
   try {
     for (let i = 0; i < plannedNodes.length; i++) {
       const planned = plannedNodes[i];
@@ -200,7 +207,7 @@ export async function startCluster(opts: CascadeClusterOptions): Promise<Cascade
       }
 
       // Capture executor stdout+stderr to the node's log file — when
-      // agent.generate or user.create hangs on a cascade node, the
+      // agent.generate or a tenant's host.join hangs on a cascade node, the
       // executor log is the only place we can see what state it's
       // wedged on.  The log lives in the node's directory under the
       // scenario's `ad4m-sfu-test-*` run dir, which CI collects on
@@ -208,7 +215,12 @@ export async function startCluster(opts: CascadeClusterOptions): Promise<Cascade
       const proc = spawn(bin, args, {
         stdio: ["ignore", "pipe", "pipe"],
         // Ends with this process, however it ends (see spawnExecutor in utils/utils.ts).
-        env: { ...process.env, RUST_LOG: "info", AD4M_EXIT_WITH_PARENT: "true" },
+        env: {
+          ...process.env,
+          RUST_LOG: "info",
+          AD4M_EXIT_WITH_PARENT: "true",
+          ...tenants.executorEnv(),
+        },
       });
       spawnedProcs.push(proc);
       try {
@@ -268,6 +280,7 @@ export async function startCluster(opts: CascadeClusterOptions): Promise<Cascade
     await stopProcesses(spawnedProcs);
     removeDataDirs(plannedNodes.map((p) => p.dataPath));
     deregisterPorts(ports);
+    await tenants.stop();
     throw e;
   }
 
@@ -289,6 +302,7 @@ export async function startCluster(opts: CascadeClusterOptions): Promise<Cascade
   return {
     runId,
     nodes,
+    tenants,
     async shutdown(): Promise<void> {
       for (const n of nodes) {
         try {
@@ -300,6 +314,7 @@ export async function startCluster(opts: CascadeClusterOptions): Promise<Cascade
       await stopProcesses(nodes.map((n) => n.process));
       removeDataDirs(nodes.map((n) => n.dataPath));
       deregisterPorts(ports);
+      await tenants.stop();
     },
   };
 }

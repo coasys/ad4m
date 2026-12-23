@@ -10,6 +10,7 @@
  *
  * Needs `pnpm run prepare-test-local` first (the centralized agent language).
  */
+import WS from "ws";
 import { expect } from "chai";
 import fs from "fs";
 import path from "path";
@@ -149,6 +150,21 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         expect(await refusal(() => anyone.host.join(did, opened.offerString))).to.match(/signups-closed/);
         // The refusal made no tenant.
         expect(await h.client.host.tenants()).to.have.length(0);
+    });
+
+    it("answers the open `host.*` calls to a page on another origin, as the coasys.id site needs", async () => {
+        // A socket that opens with a page's `Origin` header, as a browser on that page would.
+        class FromSite extends WS {
+            constructor(url: string) {
+                super(url, { headers: { origin: "https://coasys.id" } });
+            }
+        }
+        const site = new Ad4mClient(baseUrl(h.ports[0]), undefined, { webSocketImpl: FromSite as any });
+        expect((await site.host.info()).multiUser).to.equal(true);
+        const opened = await holder.send({ cmd: "open", did, store: store.url });
+        expect(await refusal(() => site.host.join(did, opened.offerString))).to.match(/signups-closed/);
+        expect((await site.host.joinStatus("no-such-handle")).state).to.equal("expired");
+        site.close();
     });
 
     it("asks for an invite once the operator sets `by invite`, and an invite works once", async () => {

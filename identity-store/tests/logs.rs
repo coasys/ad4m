@@ -798,14 +798,15 @@ async fn a_new_log_with_no_note_passes_without_a_proof_and_a_sent_proof_must_mee
     t.publish(&bob).await;
     let page = t.get(&format!("/v1/logs/{}", bob.scid())).await.body;
     assert_eq!(page["vouched"], false);
-    // A proof on a log that exists: 400.
+    // A proof with a resent event #0 of a log that exists: the plain 409 with the head.
     let reply = t
         .post(
             &path,
             &json!({ "events": events, "pow": { "nonce": proof.nonce, "bits": 8 } }),
         )
         .await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(reply.body["error"], "conflict");
 
     let pow_params = t.get("/v1/pow").await.body;
     assert_eq!(pow_params["bits"], 8);
@@ -1043,6 +1044,24 @@ async fn a_did_scid_record_signed_by_a_bot_key_is_refused() {
     let d1 = alice.device_key(1);
     let path = format!("/v1/agents/{}", alice.did());
     // The person's own request carries it; the record is the bot's, valid at its anchor.
+    let record = alice.agent_record(&bot.key, json!({ "perspective": { "links": [] } }), 1);
+    let body = serde_json::to_vec(&record).unwrap();
+    let header = alice.request("d1", &d1, "PUT", &path, &body, t.now() + 60);
+    let reply = t.send("PUT", &path, Some(body), Some(header)).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(reply.body["error"], "signer");
+}
+
+#[tokio::test]
+async fn a_did_scid_record_signed_by_a_sign_in_key_is_refused() {
+    let t = TestStore::new();
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let bot = Device::new("alice browser");
+    t.link(&mut alice, &bot, OfferKind::SignIn).await;
+    let d1 = alice.device_key(1);
+    let path = format!("/v1/agents/{}", alice.did());
+    // The person's own request carries it; the record is the browser's, valid at its anchor.
     let record = alice.agent_record(&bot.key, json!({ "perspective": { "links": [] } }), 1);
     let body = serde_json::to_vec(&record).unwrap();
     let header = alice.request("d1", &d1, "PUT", &path, &body, t.now() + 60);
