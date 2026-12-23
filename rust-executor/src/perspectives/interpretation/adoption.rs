@@ -18,9 +18,9 @@
 
 use super::{class_label, InterpretationOp};
 use crate::perspectives::model_query::types::ModelShape;
+use crate::perspectives::model_query::utils::parse_literal_value;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::types::LinkQuery;
-use ad4m_literal::{Literal, LiteralValue};
 use std::collections::HashSet;
 
 /// The predicate of the shape's annotations literal.
@@ -49,13 +49,15 @@ impl Adoption {
             Some(rest) => format!("literal:{rest}"),
             None => target.to_string(),
         };
-        let Ok(literal) = Literal::from_url(url) else {
+        // Only a `literal:json:` target holds an object: any other literal
+        // decodes to a scalar, which has no `adoption` key.
+        if !url.starts_with("literal:json:") {
             return Self::Ask;
-        };
-        let Ok(LiteralValue::Json(json)) = literal.get() else {
-            return Self::Ask;
-        };
-        match json.get("adoption").and_then(|v| v.as_str()) {
+        }
+        match parse_literal_value(&url)
+            .get("adoption")
+            .and_then(|v| v.as_str())
+        {
             Some("auto") => Self::Auto,
             Some("never") => Self::Never,
             _ => Self::Ask,
@@ -172,6 +174,7 @@ mod tests {
     use crate::perspectives::interpretation_test_support::{
         shape_from_sdna, QUESTION_SDNA, TASK_SDNA, VISION_SDNA,
     };
+    use ad4m_literal::Literal;
     use serde_json::{json, Map};
 
     use crate::perspectives::interpretation::{

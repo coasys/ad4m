@@ -73,7 +73,13 @@ pub(super) async fn gate_update(
     serde_json::Map<String, serde_json::Value>,
     BTreeMap<String, serde_json::Value>,
 )> {
-    let real = read_real_values(perspective, class, base, values).await?;
+    let real = read_real_values(
+        perspective,
+        &crate::perspectives::interpretation::registered_class(class, shapes),
+        base,
+        values,
+    )
+    .await?;
     let inferred_now = read_inferred_values(perspective, base).await?;
     let has_overlay = overlay_exists(perspective, base).await?;
 

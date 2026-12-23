@@ -5,9 +5,9 @@ use super::{
     build_interpretation_input_showing, build_speaker_name_map, class_label,
     ensure_interpretation_task_for_model, existing_instance_context, existing_relation_links,
     identity_property, mint_scope_parents, normalize_identity, parse_interpretation_output,
-    plan_interpretation_ops_resolved, resolve_already_present_with_strategy, retain_offered_ops,
-    AdoptionPlan, DedupStrategy, ExistingInstances, ExistingLinks, InterpretationOp,
-    InterpretationOutput, InterpretationRunCursor, TranscriptTurn,
+    plan_interpretation_ops_resolved, registered_class, resolve_already_present_with_strategy,
+    retain_offered_ops, AdoptionPlan, DedupStrategy, ExistingInstances, ExistingLinks,
+    InterpretationOp, InterpretationOutput, InterpretationRunCursor, TranscriptTurn,
 };
 use crate::agent::AgentContext;
 use crate::ai_service::harness::flow_propose::{FlowProposalBuffer, FlowTransitionProposeProvider};
@@ -206,9 +206,12 @@ pub async fn strip_noop_updates(
         // row for this base.
         let props: Vec<&str> = values.keys().map(String::as_str).collect();
         let query = serde_json::json!({ "properties": props }).to_string();
-        let result_json = perspective.model_query(class, &query).await.map_err(|e| {
-            anyhow::anyhow!("strip_noop_updates: model_query({class}) failed: {e:#}")
-        })?;
+        let result_json = perspective
+            .model_query(&registered_class(class, shapes), &query)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("strip_noop_updates: model_query({class}) failed: {e:#}")
+            })?;
         let result: serde_json::Value = serde_json::from_str(&result_json).map_err(|e| {
             anyhow::anyhow!("strip_noop_updates: bad model_query result for {class}: {e:#}")
         })?;

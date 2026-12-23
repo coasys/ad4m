@@ -288,36 +288,52 @@ pub(crate) async fn accept_interpretation(
     property: Option<&str>,
     context: &AgentContext,
 ) -> anyhow::Result<()> {
+    close_overlay(perspective, base, property, true, context).await
+}
+
+/// Close the overlay on `base`: drop each targeted `inferred/<p>` snapshot
+/// and, once none remains, the overlay's `kind`/`run` shell, so the base reads
+/// as plain human-owned data (delete = lock). `materialize` first copies the
+/// staged value onto the real predicate (a user's accept). Without it the real
+/// values stay as the class setters wrote them: an adoption keeps a collection
+/// saved as separate members and a property whose target is an expression URL.
+async fn close_overlay(
+    perspective: &mut PerspectiveInstance,
+    base: &str,
+    property: Option<&str>,
+    materialize: bool,
+    context: &AgentContext,
+) -> anyhow::Result<()> {
     let all = links_from(perspective, base).await?;
     if first_target(&all, OVERLAY_KIND_PRED).is_none() {
         anyhow::bail!("accept_interpretation: no overlay on `{base}`");
     }
 
-    // Materialize each targeted `inferred/<p>` into the real value, then drop it.
     for l in inferred_links(&all, property) {
-        let real_pred = l
-            .data
-            .predicate
-            .as_deref()
-            .and_then(|p| p.strip_prefix(INFERRED_PREFIX))
-            .expect("filtered to inferred links");
-        // Copy the staged literal target verbatim onto the real predicate — same
-        // encoding the interpreter writes for a literal-valued property. Accept
-        // is a user-triggered single-property operation, so no caller-owned
-        // batch to thread — `None` matches every other one-shot call site.
-        replace_link(perspective, base, real_pred, &l.data.target, None, context).await?;
+        if materialize {
+            let real_pred = l
+                .data
+                .predicate
+                .as_deref()
+                .and_then(|p| p.strip_prefix(INFERRED_PREFIX))
+                .expect("filtered to inferred links");
+            // Copy the staged literal target verbatim onto the real predicate — same
+            // encoding the interpreter writes for a literal-valued property. Accept
+            // is a user-triggered single-property operation, so no caller-owned
+            // batch to thread — `None` matches every other one-shot call site.
+            replace_link(perspective, base, real_pred, &l.data.target, None, context).await?;
+        }
         perspective
             .remove_links(vec![LinkExpression::from(l.clone())], None)
             .await?;
     }
 
-    // If no staged suggestion remains, the overlay has done its job — remove its
-    // `kind`/`run` so the base reads as plain human-owned data (delete = lock).
     prune_overlay_shell_if_empty(perspective, base).await
 }
 
-/// Adopt `base` at once, as the adoption rule `auto` asks: accept its whole
-/// overlay ([`accept_interpretation`]) and keep the pass that wrote it in an
+/// Adopt `base` at once, as the adoption rule `auto` asks: close its whole
+/// overlay without rewriting the values the class setters wrote
+/// ([`close_overlay`]) and keep the pass that wrote it in an
 /// [`OVERLAY_ADOPTED_PRED`] link to the run the overlay named. The run node
 /// stays as the overlay wrote it, so the record's provenance (model, prompt
 /// version, time) is the same as for a record the user accepted by hand.
@@ -327,7 +343,7 @@ pub(crate) async fn adopt_interpretation(
     context: &AgentContext,
 ) -> anyhow::Result<()> {
     let run = first_target(&links_from(perspective, base).await?, OVERLAY_RUN_PRED);
-    accept_interpretation(perspective, base, None, context).await?;
+    close_overlay(perspective, base, None, false, context).await?;
     if let Some(run) = run {
         replace_link(perspective, base, OVERLAY_ADOPTED_PRED, &run, None, context).await?;
     }
@@ -564,6 +580,77 @@ mod tests {
                 || x == OVERLAY_KIND_PRED
                 || x == OVERLAY_RUN_PRED),
             "no overlay links remain"
+        );
+    }
+
+    async fn targets_of(p: &PerspectiveInstance, base: &str, pred: &str) -> Vec<String> {
+        let mut targets: Vec<String> = p
+            .get_links(&LinkQuery {
+                source: Some(base.into()),
+                predicate: Some(pred.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.target)
+            .collect();
+        targets.sort();
+        targets
+    }
+
+    /// The class setters wrote the record before the adoption: a collection
+    /// saved as separate members and a property whose target is an expression
+    /// URL. Adopting closes the overlay and leaves both as written; the overlay's
+    /// inferred literals (one JSON list, one plain string) must not replace them.
+    #[tokio::test]
+    async fn adopt_keeps_the_saved_values_and_closes_the_overlay() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
+        let base = "soa://ext/Task/adopt";
+        let title = "QmExpressionUrlOfTheTitle";
+        add(&mut p, base, "soa://title", title, &ctx).await;
+        add(&mut p, base, "soa://tags", "literal:string:a", &ctx).await;
+        add(&mut p, base, "soa://tags", "literal:string:b", &ctx).await;
+        add(&mut p, base, OVERLAY_KIND_PRED, "create", &ctx).await;
+        add(&mut p, base, OVERLAY_RUN_PRED, "ad4m://interp/run/r9", &ctx).await;
+        add(
+            &mut p,
+            base,
+            &format!("{INFERRED_PREFIX}soa://title"),
+            "literal:string:Fix",
+            &ctx,
+        )
+        .await;
+        add(
+            &mut p,
+            base,
+            &format!("{INFERRED_PREFIX}soa://tags"),
+            &ad4m_literal::Literal::from_json(serde_json::json!(["a", "b"]))
+                .to_url()
+                .unwrap(),
+            &ctx,
+        )
+        .await;
+
+        adopt_interpretation(&mut p, base, &ctx).await.unwrap();
+
+        assert_eq!(targets_of(&p, base, "soa://title").await, [title]);
+        assert_eq!(
+            targets_of(&p, base, "soa://tags").await,
+            ["literal:string:a", "literal:string:b"],
+            "the members stay separate links"
+        );
+        assert!(overlay_of(&p, base).await.unwrap().is_none());
+        let preds = preds_on(&p, base).await;
+        assert!(
+            !preds.iter().any(|x| x.starts_with(INFERRED_PREFIX)
+                || x == OVERLAY_KIND_PRED
+                || x == OVERLAY_RUN_PRED),
+            "no overlay links remain: {preds:?}"
+        );
+        assert_eq!(
+            targets_of(&p, base, OVERLAY_ADOPTED_PRED).await,
+            ["ad4m://interp/run/r9"]
         );
     }
 
