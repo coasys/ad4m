@@ -334,11 +334,13 @@ ad4m host invite revoke <id>
 ```
 
 The link is `https://<identity site>/invite#host=<host origin>&secret=<secret>`: the identity site
-is the one of the executor's network (`https://coasys.id`, `https://staging.coasys.id` or
+is the one of the executor's universe (`https://coasys.id`, `https://staging.coasys.id` or
 `https://dev.coasys.id`), and the host and the secret are both in the fragment, which a browser
 never sends to a server. The host origin is `--public-url`, else the first `public_origins` entry of
-the executor's config file. A loopback or non-`https` origin gets no link: `create` prints the
-secret alone and asks for `--public-url`. The secret is shown once, and the invite works once.
+the executor's config file. A `--public-url` that is loopback or not `https` stops `create` before
+it makes an invite. A configured origin that is loopback or not `https`, or none, gets no link:
+`create` prints the secret alone and asks for `--public-url`. `list` shows an invite past its time
+as expired. The secret is shown once, and the invite works once.
 
 ### Hosting payments in HoloFuel (`ad4m unyt`)
 
