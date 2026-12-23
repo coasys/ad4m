@@ -1,0 +1,9 @@
+{
+  "topology": "single",
+  "gateways": 1, "nodes": 1, "nodeMemoryMb": 16384,
+  "tenants": 50, "activeShare": 0.1,
+  "perspectivesPerTenant": 5, "holochain": false,
+  "isolation": "shared-process",
+  "sharedSpaces": { "spaces": 0, "membersEach": 0 },
+  "durationSecs": 60
+}
