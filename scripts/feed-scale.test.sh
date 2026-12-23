@@ -89,6 +89,7 @@ const mode = process.env.FAKE_SUITE ?? 'pass';
 mkdtempSync(join(tmpdir(), 'we-live-web-'));
 writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'env.json'), JSON.stringify({
   TMPDIR: process.env.TMPDIR, AD4M_EXECUTOR: process.env.AD4M_EXECUTOR,
+  AD4M_IDENTITY_STORE: process.env.AD4M_IDENTITY_STORE, AD4M_HOLDER: process.env.AD4M_HOLDER,
   FEED_SCALE_MESSAGES: process.env.FEED_SCALE_MESSAGES, FEED_SCALE_RUNS: process.env.FEED_SCALE_RUNS,
   AD4M_DEVTOOLS_INJECT: process.env.AD4M_DEVTOOLS_INJECT ?? null,
   data: readdirSync(process.env.TMPDIR),
@@ -204,6 +205,8 @@ test_suite_runs_with_its_data_in_the_work_dir() {
     local env="$FEED_SCALE_ARTIFACTS/env.json"
     [ "$(jq -r .TMPDIR "$env")" = "$FEED_SCALE_WORK/tmp" ] || fail "the suite's TMPDIR is $(jq -r .TMPDIR "$env")"
     [ "$(jq -r .AD4M_EXECUTOR "$env")" = "$FEED_SCALE_WORK/ad4m-executor" ] || fail "the suite ran another executor"
+    [ "$(jq -r .AD4M_IDENTITY_STORE "$env")" = "$FEED_SCALE_WORK/identity-store" ] || fail "the suite got another identity-store"
+    [ "$(jq -r .AD4M_HOLDER "$env")" = "$FEED_SCALE_WORK/holder" ] || fail "the suite got another holder"
     [ "$(jq -r .FEED_SCALE_MESSAGES "$env")" = 10000 ] || fail "FEED_SCALE_MESSAGES did not reach the suite"
     [ "$(jq -r .FEED_SCALE_RUNS "$env")" = 2 ] || fail "FEED_SCALE_RUNS did not pass through"
     # The stale dir was gone before the suite started; the suite's own was gone after it ended.
@@ -316,9 +319,11 @@ test_cleanup_kills_only_this_runs_processes() {
 }
 
 # The executor is matched as the whole program name: a binary whose name only starts with it lives.
-test_cleanup_kills_the_executor_not_a_longer_named_sibling() {
+test_cleanup_kills_the_programs_not_a_longer_named_sibling() {
     make_installed_we
-    local exe="$FEED_SCALE_WORK/ad4m-executor" mine other i
+    local exe="$FEED_SCALE_WORK/ad4m-executor" mine other store i
+    bash -c 'exec -a "$0" sleep 600' "$FEED_SCALE_WORK/identity-store" &
+    store=$!
     # `exec -a` makes the path the program name, so the command line starts with it, as the
     # executor's does.
     bash -c 'exec -a "$0" sleep 600' "$exe" &
@@ -331,6 +336,11 @@ test_cleanup_kills_the_executor_not_a_longer_named_sibling() {
     if kill -0 "$mine" 2>/dev/null; then
         fail "cleanup left the executor running"
         kill "$mine" 2>/dev/null
+    fi
+    for i in $(seq 50); do kill -0 "$store" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$store" 2>/dev/null; then
+        fail "cleanup left the identity-store running"
+        kill "$store" 2>/dev/null
     fi
     if kill -0 "$other" 2>/dev/null; then
         kill "$other" 2>/dev/null
@@ -616,11 +626,17 @@ test_executor_step_uses_its_own_work_dir() {
     local dest="$EXECUTOR_PUBLISH_DIR/$SHA"
     mkdir -p "$dest"
     head -c 10000 /dev/urandom >"$TMP/exe"
-    gzip -c "$TMP/exe" >"$dest/ad4m-executor.gz"
-    printf '{"commit": "%s", "file": "ad4m-executor.gz", "sha256": "%s", "size": %s}\n' \
-        "$SHA" "$(sha256sum "$dest/ad4m-executor.gz" | cut -d' ' -f1)" "$(stat -c %s "$TMP/exe")" >"$dest/manifest.json"
+    local program manifest
+    for program in ad4m-executor identity-store holder; do
+        manifest=$program.manifest.json
+        [ "$program" != ad4m-executor ] || manifest=manifest.json
+        gzip -c "$TMP/exe" >"$dest/$program.gz"
+        printf '{"commit": "%s", "file": "%s", "sha256": "%s", "size": %s}\n' \
+            "$SHA" "$program.gz" "$(sha256sum "$dest/$program.gz" | cut -d' ' -f1)" "$(stat -c %s "$TMP/exe")" >"$dest/$manifest"
+    done
     out="$(bash "$SCRIPT" executor 2>&1)" || fail "executor failed: $out"
     cmp -s "$TMP/exe" "$FEED_SCALE_WORK/ad4m-executor" || fail "the executor is not in the feed-scale work dir: $out"
+    cmp -s "$TMP/exe" "$FEED_SCALE_WORK/holder" || fail "the holder is not in the feed-scale work dir: $out"
     rm -r "$dest"
     out="$(bash "$SCRIPT" executor 2>&1)" && fail "executor passed with nothing published and FEED_SCALE_NO_BUILD=1"
     grep -qF "COASYS_SPACES_NO_BUILD=1" <<<"$out" || fail "FEED_SCALE_NO_BUILD did not reach coasys-spaces.sh: $out"

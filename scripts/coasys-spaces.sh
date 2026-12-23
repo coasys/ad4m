@@ -5,7 +5,8 @@
 #
 #   scripts/coasys-spaces.sh preflight   exit 10 when this ad4m commit and this WE commit already
 #                                        passed (the job then halts green); clears the artifacts
-#   scripts/coasys-spaces.sh executor    the executor for the commit: the published one, or a build
+#   scripts/coasys-spaces.sh executor    the executor, identity-store and the test holder for the commit:
+#                                        the published ones, or a build of all three
 #   scripts/coasys-spaces.sh sdk         build core and connect-lib, and pack them
 #   scripts/coasys-spaces.sh we          clone WE at WE_REF, override its ad4m pin with the packed
 #                                        SDK, install with WE's pnpm, install Chromium
@@ -43,12 +44,12 @@
 #   COASYS_SPACES_ARTIFACTS     screenshots, traces and logs (<work>/artifacts); preflight empties it
 #   COASYS_SPACES_STATE         the last passed commit pair (~/.local/state/ad4m-ci/coasys-spaces)
 #   COASYS_SPACES_FORCE=1       preflight never skips
-#   COASYS_SPACES_NO_BUILD=1    fail instead of building an executor that is not published
+#   COASYS_SPACES_NO_BUILD=1    fail instead of building programs that are not published
 #   AD4M_DEVTOOLS_REF           the coasys/ad4m-devtools commit whose page-inject.js and rpc-report.mjs
 #                               the trace uses (a pinned full commit)
 #   PERF_HISTORY_*              where scripts/perf keeps the history (see scripts/perf/perf.mjs).
 #                               PERF_ARTIFACTS_DIR: <artifacts>/perf
-#   EXECUTOR_PUBLISH_DIR        the published executors (/mnt/hdd/executor-artifacts), the layout
+#   EXECUTOR_PUBLISH_DIR        the published programs (/mnt/hdd/executor-artifacts), the layout
 #                               the publish-executor job's "Publish the executor on this host" step writes
 #   COASYS_SPACES_TIER          real (host model, Whisper) or stub; default real
 #   COASYS_SPACES_LLM_BASE_URL  OpenAI-compatible base URL. The nightly job sets staging's
@@ -84,6 +85,8 @@ LLM_NUM_CTX="${COASYS_SPACES_LLM_NUM_CTX-16384}"
 WE_DIR="$WORK/we"
 SDK_DIR="$WORK/sdk"
 EXECUTOR="$WORK/ad4m-executor"
+IDENTITY_STORE="$WORK/identity-store"
+HOLDER="$WORK/holder"
 WE_PACKAGE="@we/app-web"
 DEVTOOLS_REPO="https://github.com/coasys/ad4m-devtools.git"
 DEVTOOLS_REF="${AD4M_DEVTOOLS_REF:-116f3a50c67bbd9a9fd25ffbb0a885d66b64275d}"
@@ -158,13 +161,13 @@ cmd_preflight() {
     log "ad4m $AD4M_SHA with WE $we_sha (last passed: ${last:-none}); running"
 }
 
-# Copies the executor published for AD4M_SHA to $EXECUTOR. Returns 1, with the reason, when there
-# is none or it does not match its manifest.
-fetch_published_executor() {
-    local dir="$PUBLISH_DIR/$AD4M_SHA" manifest file sum size commit tmp
-    manifest="$dir/manifest.json"
+# Copies the program published for AD4M_SHA as `$1` to `$2`; `$3` is its manifest. Returns 1, with
+# the reason, when there is none or it does not match its manifest.
+fetch_published() {
+    local name="$1" out="$2" dir="$PUBLISH_DIR/$AD4M_SHA" manifest file sum size commit tmp
+    manifest="$dir/$3"
     if [ ! -r "$manifest" ]; then
-        log "no published executor at $manifest"
+        log "no published $name at $manifest"
         return 1
     fi
     commit="$(jq -r '.commit // ""' "$manifest")"
@@ -176,7 +179,7 @@ fetch_published_executor() {
         return 1
     fi
     case "$file" in
-        ad4m-executor.zst | ad4m-executor.gz) ;;
+        "$name.zst" | "$name.gz") ;;
         *)
             log "manifest names an unknown file '$file'"
             return 1
@@ -190,7 +193,7 @@ fetch_published_executor() {
         log "$dir/$file does not match the manifest's sha256 $sum"
         return 1
     fi
-    tmp="$EXECUTOR.tmp"
+    tmp="$out.tmp"
     case "$file" in
         *.zst) zstd -d -q -c "$dir/$file" >"$tmp" ;;
         *.gz) gzip -d -c "$dir/$file" >"$tmp" ;;
@@ -200,18 +203,28 @@ fetch_published_executor() {
         return 1
     }
     if [ -n "$size" ] && [ "$(stat -c %s "$tmp")" != "$size" ]; then
-        log "decompressed executor is $(stat -c %s "$tmp") bytes, the manifest says $size"
+        log "decompressed $name is $(stat -c %s "$tmp") bytes, the manifest says $size"
         rm -f "$tmp"
         return 1
     fi
     chmod 755 "$tmp"
-    mv "$tmp" "$EXECUTOR"
-    log "executor from $dir (glibc $(jq -r '.glibc // "?"' "$manifest"))"
+    mv "$tmp" "$out"
+    log "$name from $dir (glibc $(jq -r '.glibc // "?"' "$manifest"))"
 }
 
-# The executor half of the config's `build_adam`: dapp, Deno snapshot, executor. No Holochain CLIs
-# and no bootstrap languages: the executor does not need them, and the publish step publishes
-# exactly this binary.
+# The executor and the two identity programs WE's suites make their tenants with (`@we/e2e`,
+# identity-tools.mjs). All three or none: the suite does not start without one of them.
+fetch_published_programs() {
+    fetch_published ad4m-executor "$EXECUTOR" manifest.json &&
+        fetch_published identity-store "$IDENTITY_STORE" identity-store.manifest.json &&
+        fetch_published holder "$HOLDER" holder.manifest.json && return 0
+    rm -f "$EXECUTOR" "$IDENTITY_STORE" "$HOLDER"
+    return 1
+}
+
+# The executor half of the config's `build_adam`: dapp, Deno snapshot, executor, and then the
+# identity programs, with that job's command. No Holochain CLIs and no bootstrap languages: these
+# programs do not need them, and the publish step publishes exactly these binaries.
 build_executor() {
     checkout_is_ad4m_sha
     log "building the executor (pnpm run build-libs)"
@@ -222,23 +235,31 @@ build_executor() {
     rm -f target/release/ad4m target/release/ad4m-executor
     CI_ARTIFACT_DIR="${CI_ARTIFACT_DIR:-/var/lib/ci-artifacts}" pnpm run build-libs
     test -s target/release/ad4m-executor || die "build-libs made no target/release/ad4m-executor"
+    # One graph with `ad4m`: only it vendors the OpenSSL that the holder's client needs.
+    cargo build --release -p ad4m -p identity-store -p ad4m-identity-client \
+        --bin identity-store --example holder \
+        --features ad4m-identity-client/ws,ad4m-identity-client/test-vault
     cp target/release/ad4m-executor "$EXECUTOR.tmp"
     mv "$EXECUTOR.tmp" "$EXECUTOR"
+    cp target/release/identity-store "$IDENTITY_STORE.tmp"
+    mv "$IDENTITY_STORE.tmp" "$IDENTITY_STORE"
+    cp target/release/examples/holder "$HOLDER.tmp"
+    mv "$HOLDER.tmp" "$HOLDER"
 }
 
 cmd_executor() {
     is_sha "$AD4M_SHA" || die "AD4M_SHA '$AD4M_SHA' is not 40 hex"
     mkdir -p "$WORK"
-    rm -f "$EXECUTOR" "$EXECUTOR.tmp"
-    if fetch_published_executor; then
+    rm -f "$EXECUTOR" "$EXECUTOR.tmp" "$IDENTITY_STORE" "$IDENTITY_STORE.tmp" "$HOLDER" "$HOLDER.tmp"
+    if fetch_published_programs; then
         echo published >"$WORK/executor.source"
     elif [ "${COASYS_SPACES_NO_BUILD:-}" = 1 ]; then
-        die "no usable published executor for $AD4M_SHA, and COASYS_SPACES_NO_BUILD=1"
+        die "no usable published executor and identity programs for $AD4M_SHA, and COASYS_SPACES_NO_BUILD=1"
     else
         build_executor
         echo built >"$WORK/executor.source"
     fi
-    ls -l "$EXECUTOR"
+    ls -l "$EXECUTOR" "$IDENTITY_STORE" "$HOLDER"
 }
 
 cmd_sdk() {
@@ -577,6 +598,8 @@ cmd_test() {
     cd "$WE_DIR"
     local rc=0
     AD4M_EXECUTOR="$EXECUTOR" \
+        AD4M_IDENTITY_STORE="$IDENTITY_STORE" \
+        AD4M_HOLDER="$HOLDER" \
         COASYS_SPACES_TIER="$TIER" \
         COASYS_SPACES_LLM_BASE_URL="$LLM_BASE_URL" \
         COASYS_SPACES_LLM_MODEL="$(served_model)" \
