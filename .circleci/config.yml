@@ -2370,6 +2370,41 @@ jobs:
           path: test-artifacts
           destination: agent-scale-logs
 
+  # What N tenants cost on one node, and how fast they answer (tests/js/tests/svc-scale.test.ts), for
+  # the topology file in SVC_TOPOLOGY (tests/js/helpers/svc/topologies/): one executor per tenant or
+  # one multi-user executor, `topology: single` only. It records RSS, threads, fds, idle CPU and the
+  # p50/p95/p99 of write, read and subscribe calls, judged by the `svc-scale` rules in
+  # scripts/perf/thresholds.json. DISABLED: no workflow lists it. Hosted-executors spike; add it to
+  # `nightly-llm-e2e` (its own serial group `nightly-svc-scale`) once the baseline is accepted.
+  svc-scale:
+    machine: true
+    resource_class: coasys/marvin
+    environment:
+      SVC_TOPOLOGY: tests/js/helpers/svc/topologies/single-process-per-tenant.json
+    steps:
+      - setup_integration_test_environment:
+          local: true
+          build_binaries: true
+      - run:
+          name: Prepare the local test languages
+          command: cd ./tests/js && pnpm run prepare-test-local
+      - perf_setup
+      - run:
+          # The test writes $PERF_RESULTS_DIR/svc-scale.json and prints its table.
+          name: Run the svc-scale wind tunnel
+          command: |
+            mkdir -p "${TEST_ARTIFACTS:?}"
+            set -o pipefail
+            export SVC_TOPOLOGY="$PWD/$SVC_TOPOLOGY"
+            cd ./tests/js && pnpm run test:svc-scale 2>&1 | tee "$TEST_ARTIFACTS/svc-scale.log"
+          no_output_timeout: 40m
+      - perf_finish:
+          job: svc-scale
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: svc-scale-logs
+
   # Hosting billed in HoloFuel on a private Unyt network (tests/js/tests/unyt-billing.test.ts): a
   # host and a payer executor, a kitsune2 bootstrap server, a stub of the joining service's
   # `/now` and a signer of our own, the bundled alliance DNA. The progenitor sets the network up

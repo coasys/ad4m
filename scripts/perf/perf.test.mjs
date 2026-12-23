@@ -195,6 +195,21 @@ describe("thresholds.json", () => {
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });
 
+  test("the svc-scale rules: a p95 jitters, calls that fail have a ceiling of 0, the node's memory a ceiling of 0.8", () => {
+    const rules = loadThresholds();
+    const limits = (metric) => limitsFor({ job: "svc-scale", metric }, rules);
+    assert.deepEqual(limits("svc_scale.read_ms.p50"), { factor: 1.5, min_delta: 5 });
+    assert.equal(limits("svc_scale.write_ms.p95").min_delta, 50);
+    assert.equal(limits("svc_scale.subscribe_ms.p99").min_delta, 100);
+    assert.equal(limits("svc_scale.start.ready_ms").min_delta, 2000);
+    assert.equal(limits("svc_scale.write.failures").ceiling, 0);
+    assert.equal(limits("svc_scale.load.rss_fraction_of_node").ceiling, 0.8);
+    assert.equal(limits("svc_scale.seeded.rss_per_tenant_mib").factor, 1.3);
+    assert.equal(limits("svc_scale.booted.fd_table").min_delta, 64);
+    // Another job's metrics are not touched.
+    assert.deepEqual(limitsFor({ job: "agent-scale", metric: "svc_scale.read_ms.p50" }, rules), { factor: 1.5, min_delta: 0 });
+  });
+
   test("the s2 cascade's download per peer depends on where the peers land: 3x for its mean and median, 100x for its minimum", () => {
     const rules = loadThresholds();
     const limits = (metric) => limitsFor({ job: "integration-tests-sfu", metric }, rules);
@@ -515,4 +530,19 @@ describe("report", () => {
     assert.ok(!html.includes("<b>"));
     assert.ok(!html.includes("<i>"));
   });
+});
+
+test("svc-scale-summary: median and spread over the runs", async () => {
+  const { collect, table } = await import("./svc-scale-summary.mjs");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "svc-summary-"));
+  const files = [10, 30, 20].map((v, i) => {
+    const file = join(dir, `run${i}.json`);
+    writeFileSync(file, JSON.stringify({ metrics: [{ metric: "svc_scale.booted.rss_mib", value: v, unit: "MiB", better: "lower", params: {} }] }));
+    return file;
+  });
+  const text = table(collect(files), 3);
+  assert.match(text, /\| booted\.rss_mib \| MiB \| 20 \| 10 \| 30 \| 3\/3 \|/);
 });
