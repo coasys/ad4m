@@ -399,10 +399,16 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `identity::prepare_link_signers` fills the key map first (`persist_link_diff`, the
   re-check). A signal an agent of this executor signs and routes to its own agents
   (`sendSignal`, `sendBroadcast`: the local delivery and the loopback) is judged on the own
-  exemption (`PerspectiveExpression::verify_own_signatures`, `check_signed_own`), and
-  `build_signed_perspective` decorates its links the same way, so the envelope the receiver
-  recomputes matches. Any other telepresence signal is judged the same way as a link: `handle_telepresence_signal_from_link_language`
-  verifies on the key map at once, and a signal whose signature holds but is not `valid`
+  exemption (`PerspectiveExpression::verify_own_signatures`, `check_signed_own`). The signal's
+  own signature covers its links in their plain form (`Perspective::plain`: no verdict, person,
+  validity or status), which the sender signs (`PerspectiveExpression::signed`) and the
+  receiver recomputes (`PerspectiveExpression::signature_holds`) whatever a link language
+  kept of the decoration. Any other telepresence signal is judged the same way as a link:
+  `handle_telepresence_signal_from_link_language` first checks the signal's own signature with
+  no key log (`PerspectiveExpression::signature_holds`): one that fails never joins a queue
+  (the queue key is the author the signal names, so a forger would fill the victim's 64 places)
+  and is published at once as invalid, on the cached handle or through the perspective lookup.
+  Then it verifies on the key map at once, and a signal whose signature holds but is not `valid`
   (`PerspectiveExpression::awaits_signer_logs`) is judged again after
   `identity::prepare_signers` read its signers' logs. That happens in
   `perspectives/signal_queue.rs`: per sender (link language + author DID) one queue and one
