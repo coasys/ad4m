@@ -62,7 +62,7 @@ use crate::perspectives::model_query::builtin_classes::CONTAINER_URI;
 use crate::perspectives::perspective_instance::{
     LinksChanged, MergeOutcome, PerspectiveInstance, Staged,
 };
-use crate::types::{Link, LinkStatus};
+use crate::types::{Link, LinkQuery, LinkStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -128,7 +128,8 @@ pub enum ParentRef {
         #[ts(optional)]
         model: Option<String>,
     },
-    /// One plain link `parent --predicate--> child`.
+    /// One link `parent --predicate--> child`. When the parent's class orders
+    /// that predicate, the link is followed by its ordering entry.
     Predicate { id: String, predicate: String },
     /// Under the parent's own `children` relation, else `ad4m://has_child`.
     Contained { id: String },
@@ -920,13 +921,52 @@ async fn run_op(
                 }
                 Some(ParentRef::Predicate { id, predicate }) => {
                     let parent_uri = instance_uri("parent", &id)?;
+                    let source = link_target(&parent_uri);
+                    // Members before this child, on the batch, as `add_to_collection` reads
+                    // them. `order_appended` writes nothing when the class does not order
+                    // the predicate.
+                    let existing = perspective
+                        .get_links_effective(
+                            &LinkQuery {
+                                source: Some(source.clone()),
+                                predicate: Some(predicate.clone()),
+                                ..Default::default()
+                            },
+                            batch.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| InstanceError::Failed {
+                            class_name: created.class_name.clone(),
+                            step: WriteStep::AddToParent { parent: id.clone() },
+                            error,
+                        })?;
+                    let members: Vec<(String, String)> = existing
+                        .iter()
+                        .map(|e| (e.link.data.target.clone(), e.link.timestamp.clone()))
+                        .collect();
                     let link = Link {
-                        source: link_target(&parent_uri),
-                        predicate: Some(predicate),
+                        source: source.clone(),
+                        predicate: Some(predicate.clone()),
                         target: created.base_uri.clone(),
                     };
                     perspective
-                        .add_link(link, LinkStatus::Shared, batch, agent)
+                        .add_link(link, LinkStatus::Shared, batch.clone(), agent)
+                        .await
+                        .map_err(|error| InstanceError::Failed {
+                            class_name: created.class_name.clone(),
+                            step: WriteStep::AddToParent { parent: id.clone() },
+                            error,
+                        })?;
+                    perspective
+                        .order_appended(
+                            &source,
+                            &predicate,
+                            &members,
+                            &[created.base_uri.clone()],
+                            LinkStatus::Shared,
+                            batch,
+                            agent,
+                        )
                         .await
                         .map_err(|error| InstanceError::Failed {
                             class_name: created.class_name.clone(),

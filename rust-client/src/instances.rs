@@ -64,7 +64,8 @@ pub enum ParentRef {
         relation: String,
         model: String,
     },
-    /// One plain link `parent --predicate--> child`.
+    /// One link `parent --predicate--> child`. When the parent's class orders
+    /// that predicate, the executor also writes the ordering entry.
     Predicate { id: String, predicate: String },
     /// Under the parent's own `children` relation, else `ad4m://has_child`.
     Contained { id: String },
