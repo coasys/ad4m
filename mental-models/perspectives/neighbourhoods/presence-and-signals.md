@@ -18,7 +18,7 @@
 | `neighbourhood.sendBroadcast` | publish locally to each owner (the main agent for an unowned perspective), the sender's own agent included, then answer; the send through the link language runs after that, in order, from a per-perspective queue of at most 8 (`MAX_PENDING_BROADCASTS`; a full queue fails the RPC; a newer call presence beat of the same sender, device and call replaces a queued one), and is skipped when every member is verified local; with `loopback` it is also published to every owner as if it came from the link language |
 | `neighbourhood.hasTelepresence` | whether the link language has a telepresence adapter (`has_telepresence_adapter`); `false` before the link language loads |
 
-Payloads: with `signed: true` (default) the caller sends link expressions and the executor signs the perspective around them. With `signed: false` the caller sends bare links; the executor signs each link and then the perspective (`build_signed_perspective`).
+Payloads: with `signed: true` (default) the caller sends link expressions and the executor signs the perspective around them. With `signed: false` the caller sends bare links; the executor signs each link and then the perspective (`build_signed_perspective`). The perspective's signature covers its links in their plain form (signature, key and anchor in the proof; no verdict, person, validity or status), the form a link language keeps, so the receiver checks it whatever it did to the links (`PerspectiveExpression::signed`, `Perspective::plain`).
 
 `hosted_status` is a process-wide map in memory. After a restart, it is empty until each agent sets a status again.
 

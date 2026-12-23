@@ -399,9 +399,11 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   `identity::prepare_link_signers` fills the key map first (`persist_link_diff`, the
   re-check). A signal an agent of this executor signs and routes to its own agents
   (`sendSignal`, `sendBroadcast`: the local delivery and the loopback) is judged on the own
-  exemption (`PerspectiveExpression::verify_own_signatures`, `check_signed_own`), and
-  `build_signed_perspective` decorates its links the same way, so the envelope the receiver
-  recomputes matches. Any other telepresence signal is judged the same way as a link:
+  exemption (`PerspectiveExpression::verify_own_signatures`, `check_signed_own`). The signal's
+  own signature covers its links in their plain form (`Perspective::plain`: no verdict, person,
+  validity or status), which the sender signs (`PerspectiveExpression::signed`) and the
+  receiver recomputes (`PerspectiveExpression::signature_holds`) whatever a link language
+  kept of the decoration. Any other telepresence signal is judged the same way as a link:
   `handle_telepresence_signal_from_link_language` first checks the signal's own signature with
   no key log (`PerspectiveExpression::signature_holds`): one that fails never joins a queue
   (the queue key is the author the signal names, so a forger would fill the victim's 64 places)

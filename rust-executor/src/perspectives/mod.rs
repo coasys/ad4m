@@ -758,13 +758,16 @@ pub fn handle_telepresence_signal_from_link_language(
 }
 
 /// [`handle_telepresence_signal_from_link_language`] on `queues`, reading key logs with `read`.
+/// Returns the task that delivers a forged signal whose perspective is not cached, so a test can
+/// wait for it.
 fn handle_telepresence_signal_on<R, RF>(
     queues: &std::sync::Arc<signal_queue::SignalQueues>,
     mut signal: PerspectiveExpression,
     language_address: String,
     recipient_did: Option<String>,
     read: R,
-) where
+) -> Option<crate::rt::JoinHandle<()>>
+where
     R: Fn(Vec<signal_queue::Signer>) -> RF + Send + 'static,
     RF: std::future::Future<Output = crate::identity::cache::PendingHold> + Send + 'static,
 {
@@ -777,17 +780,19 @@ fn handle_telepresence_signal_on<R, RF>(
     // the author's queue, not another person's.
     if !signal.signature_holds() {
         signal.verify_signatures();
-        match cached_perspective_handle(&language_address) {
-            Some(handle) => publish_telepresence_signal(handle, signal, recipient_did),
-            None => {
-                crate::rt::spawn(handle_telepresence_signal_from_link_language_impl(
+        return match cached_perspective_handle(&language_address) {
+            Some(handle) => {
+                publish_telepresence_signal(handle, signal, recipient_did);
+                None
+            }
+            None => Some(crate::rt::spawn(
+                handle_telepresence_signal_from_link_language_impl(
                     signal,
                     language_address,
                     recipient_did,
-                ));
-            }
-        }
-        return;
+                ),
+            )),
+        };
     }
     let sender = signal_queue::SenderKey::new(&language_address, &signal.author);
     // Fast path: if we have a cached PerspectiveHandle and the sender has no signal waiting
@@ -800,7 +805,7 @@ fn handle_telepresence_signal_on<R, RF>(
             signal.verify_signatures();
             if !signal.awaits_signer_logs() {
                 publish_telepresence_signal(handle, signal, recipient_did);
-                return;
+                return None;
             }
         }
     }
@@ -821,6 +826,7 @@ fn handle_telepresence_signal_on<R, RF>(
             )
         },
     );
+    None
 }
 
 /// The `signal` event that carries `signal` on `handle` to the sessions of `recipient`. The

@@ -441,6 +441,55 @@ mod tests {
             }
         }
 
+        /// The `n`th signal of the device key with one link of the device key, as the sender
+        /// builds it: the link carries the verdict, person and validity this executor put on it,
+        /// and the signature of the signal covers the links in their plain form.
+        fn signal_with_link(&self, n: u32) -> PerspectiveExpression {
+            use crate::identity::verdict::LinkVerdict;
+            let key = self.log.device.key();
+            let author = format!("did:key:{key}");
+            let timestamp = format!("2026-01-01T00:00:00.{n:03}Z");
+            let data = crate::types::Link {
+                predicate: Some("ad4m://test".to_string()),
+                source: "test://source".to_string(),
+                target: format!("test://target/{n}"),
+            };
+            let link_bytes =
+                crate::agent::signatures::anchored_signing_bytes(&data, &timestamp, 0).unwrap();
+            let link = crate::types::DecoratedLinkExpression {
+                author: author.clone(),
+                timestamp: timestamp.clone(),
+                data,
+                proof: DecoratedExpressionProof {
+                    key: format!("{author}#{key}"),
+                    signature: hex::encode(self.log.device.sign(&link_bytes)),
+                    valid: Some(true),
+                    invalid: Some(false),
+                    anchor: Some(0),
+                },
+                status: Some(crate::types::LinkStatus::Shared),
+                verdict: Some(LinkVerdict::Valid),
+                person: Some("did:scid:coasys:test".to_string()),
+                by_bot: Some(true),
+            };
+            let data = Perspective { links: vec![link] };
+            let bytes =
+                crate::agent::signatures::anchored_signing_bytes(&data.plain(), &timestamp, 0)
+                    .unwrap();
+            PerspectiveExpression {
+                author,
+                data,
+                proof: DecoratedExpressionProof {
+                    key: format!("did:key:{key}#{key}"),
+                    signature: hex::encode(self.log.device.sign(&bytes)),
+                    valid: None,
+                    invalid: None,
+                    anchor: Some(0),
+                },
+                timestamp,
+            }
+        }
+
         fn sender(&self) -> SenderKey {
             self.sender_in("language")
         }
@@ -911,13 +960,18 @@ mod tests {
             }
         };
         // No handle cached: the lookup path finds no perspective and drops it, unqueued.
-        crate::perspectives::handle_telepresence_signal_on(
+        let lookup = crate::perspectives::handle_telepresence_signal_on(
             &queues,
             forged.clone(),
             language.clone(),
             None,
             read.clone(),
-        );
+        )
+        .expect("the lookup of the perspective runs as a task");
+        tokio::time::timeout(Duration::from_secs(30), lookup)
+            .await
+            .expect("the lookup ends")
+            .expect("the lookup does not panic");
         assert!(!queues.is_waiting(&world.sender_in(&language)));
         // A handle cached: published at once.
         let perspective = register_space(&language);
@@ -939,6 +993,177 @@ mod tests {
         assert_eq!(world.reads.load(Ordering::SeqCst), 0);
         assert_eq!(world.store.log_calls.load(Ordering::SeqCst), 0);
         assert_eq!(world.store.key_owner_calls.load(Ordering::SeqCst), 0);
+        crate::perspectives::unregister_perspective(&perspective);
+    }
+
+    /// A signal as p-diff-sync's zome hands it over: its links are plain link expressions, with
+    /// no verdict, person or bot mark, and `valid` and `invalid` null.
+    fn through_the_zome(signal: &PerspectiveExpression) -> PerspectiveExpression {
+        let mut value = serde_json::to_value(signal).unwrap();
+        value["data"] = serde_json::to_value(signal.data.plain()).unwrap();
+        for link in value["data"]["links"].as_array_mut().unwrap() {
+            link["proof"]["valid"] = serde_json::Value::Null;
+            link["proof"]["invalid"] = serde_json::Value::Null;
+        }
+        let received: PerspectiveExpression = serde_json::from_value(value).unwrap();
+        let link = &received.data.links[0];
+        assert_eq!(
+            (&link.verdict, &link.person, &link.by_bot, &link.proof.valid),
+            (&None, &None, &None, &None),
+            "what the zome does not carry is gone"
+        );
+        received
+    }
+
+    /// Handles `signal` of `language` on `queues` with a read through this world's resolver.
+    fn handle(
+        world: &World,
+        queues: &Arc<SignalQueues>,
+        language: &str,
+        signal: PerspectiveExpression,
+    ) -> Option<crate::rt::JoinHandle<()>> {
+        let (resolver, reads) = (world.resolver.clone(), world.reads.clone());
+        crate::perspectives::handle_telepresence_signal_on(
+            queues,
+            signal,
+            language.to_string(),
+            None,
+            move |signers| {
+                let (resolver, reads) = (resolver.clone(), reads.clone());
+                async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    crate::identity::with_test_resolver(resolver, async move {
+                        crate::identity::prepare_signers(&signers).await
+                    })
+                    .await
+                }
+            },
+        )
+    }
+
+    /// The first call messages of a person from another executor: the signal carries a link,
+    /// the zome strips it to its plain form, and the signer's log is not read yet. The signal's
+    /// own signature holds, so it is queued, starts one log read and comes out valid.
+    #[tokio::test]
+    async fn a_signal_with_a_link_through_the_zome_is_queued_and_verified_after_the_log_read() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let world = World::new(182);
+        let language = format!("zome-one-{}", uuid::Uuid::new_v4());
+        let perspective = register_space(&language);
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let queues = SignalQueues::new();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *world.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+        let received = through_the_zome(&world.signal_with_link(1));
+        assert!(
+            received.signature_holds(),
+            "the envelope holds on the plain links"
+        );
+        assert!(handle(&world, &queues, &language, received).is_none());
+        entered.notified().await;
+        assert!(queues.is_waiting(&world.sender_in(&language)), "queued");
+        release.notify_one();
+
+        let seen = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let event = events.recv().await.expect("the channel is open");
+                if let Some(seen) = signal_of(&event, &perspective) {
+                    return seen;
+                }
+            }
+        })
+        .await
+        .expect("the signal is published");
+        assert_eq!(seen, ("2026-01-01T00:00:00.001Z".to_string(), Some(true)));
+        assert_eq!(world.reads.load(Ordering::SeqCst), 1, "one log read");
+        assert_eq!(world.store.log_calls.load(Ordering::SeqCst), 1);
+        wait_until_free(&queues, &world.sender_in(&language)).await;
+        crate::perspectives::unregister_perspective(&perspective);
+    }
+
+    /// The same signal behind an earlier one of its sender that waits for the log: it queues
+    /// behind it, and they come out in arrival order.
+    #[tokio::test]
+    async fn a_signal_with_a_link_through_the_zome_keeps_its_place_behind_an_earlier_one() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let world = World::new(183);
+        let language = format!("zome-order-{}", uuid::Uuid::new_v4());
+        let perspective = register_space(&language);
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let queues = SignalQueues::new();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *world.store.pause_store.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+        assert!(handle(&world, &queues, &language, world.signal(1)).is_none());
+        entered.notified().await;
+        for n in 2..=3 {
+            let received = through_the_zome(&world.signal_with_link(n));
+            assert!(handle(&world, &queues, &language, received).is_none());
+        }
+        release.notify_one();
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while seen.len() < 3 {
+                let event = events.recv().await.expect("the channel is open");
+                if let Some(one) = signal_of(&event, &perspective) {
+                    seen.push(one);
+                }
+            }
+        })
+        .await
+        .expect("the signals are published");
+        assert_eq!(
+            seen,
+            (1..=3)
+                .map(|n| (format!("2026-01-01T00:00:00.{n:03}Z"), Some(true)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(world.reads.load(Ordering::SeqCst), 1);
+        wait_until_free(&queues, &world.sender_in(&language)).await;
+        crate::perspectives::unregister_perspective(&perspective);
+    }
+
+    /// A forged envelope that reuses a real link of the person is forged: a link that holds
+    /// is no pass for the signal. Neither a made-up signature nor the real signature of another
+    /// signal over other links holds, and neither joins a queue or starts a read.
+    #[tokio::test]
+    async fn a_forged_envelope_that_reuses_a_real_link_of_the_person_is_forged() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let world = World::new(184);
+        let language = format!("zome-forged-{}", uuid::Uuid::new_v4());
+        let perspective = register_space(&language);
+        let mut events = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let queues = SignalQueues::new();
+
+        let real = world.signal_with_link(1);
+        let mut made_up = through_the_zome(&real);
+        made_up.proof.signature = hex::encode([7u8; 64]);
+        // The real signature of a signal, over its own link, around another link of the person.
+        let mut swapped = through_the_zome(&real);
+        swapped.data.links = through_the_zome(&world.signal_with_link(2)).data.links;
+        for forged in [made_up, swapped] {
+            assert!(!forged.signature_holds());
+            assert!(
+                crate::types::LinkExpression::from(forged.data.links[0].clone()).signature_holds(),
+                "the link is a real one"
+            );
+            assert!(handle(&world, &queues, &language, forged).is_none());
+            let event = events.try_recv().expect("published at once");
+            assert_eq!(
+                signal_of(&event, &perspective).map(|(_, valid)| valid),
+                Some(Some(false))
+            );
+        }
+        assert!(!queues.is_waiting(&world.sender_in(&language)));
+        assert_eq!(queues.reads_in_flight(), 0);
+        assert_eq!(world.reads.load(Ordering::SeqCst), 0);
         crate::perspectives::unregister_perspective(&perspective);
     }
 }
