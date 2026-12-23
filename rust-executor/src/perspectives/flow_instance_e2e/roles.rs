@@ -752,6 +752,72 @@ async fn the_electorate_is_counted_as_of_the_proposal() {
     );
 }
 
+/// A `ratio` proposal measured the electorate when it was written, and the
+/// fold anchors its threshold there. When the role changed since — here a
+/// revocation — joining that proposal can never settle: its bar still
+/// counts the ex-member, whose vote will never arrive. The manual path
+/// steps past such a proposal and mints a fresh one, whose later
+/// `proposed_at` makes the fold re-measure — and the votes already pooled
+/// settle under the smaller electorate. While nothing changed, a press on
+/// the same edge still co-signs or no-ops instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_electorate_admits_a_fresh_proposal_and_an_unchanged_one_does_not() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
+    grant_owner_role(&mut f).await;
+    let peer = TestSigner::generate();
+    f.link(TASK, "ns://owner", &literal(&peer.did), LinkStatus::Local)
+        .await;
+    let instance = f.instance_uri.clone();
+
+    // Me and the peer: `every` is two votes. The mint carries mine.
+    let first = propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+        .await
+        .expect("the first press mints");
+    assert!(first.minted);
+    assert_eq!(
+        f.derived().await.state,
+        "identified",
+        "1 of 2 holders is short of `every`"
+    );
+
+    // Nothing changed: pressing again stays a no-op, not a twin.
+    let repress =
+        propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+            .await
+            .expect("a re-press while the electorate stands is a no-op");
+    assert!(
+        !repress.minted,
+        "the electorate is unmoved — join, not mint"
+    );
+    assert_eq!(repress.proposal_uri, first.proposal_uri);
+
+    // Revoke the peer: the electorate the open proposal measured is gone.
+    // The tombstone must postdate the proposal or it changes nothing there.
+    tick().await;
+    f.link(
+        TASK,
+        ROLE_GRANT_REVOKED_PREDICATE,
+        &literal(&peer.did),
+        LinkStatus::Shared,
+    )
+    .await;
+
+    let fresh = propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+        .await
+        .expect("a moved electorate admits a fresh proposal");
+    assert!(
+        fresh.minted,
+        "the open proposal measured a role that no longer exists — a fresh one must be minted"
+    );
+    assert_ne!(fresh.proposal_uri, first.proposal_uri);
+    assert_eq!(
+        fresh.derived_state, "scoped",
+        "re-measured at the fresh proposal, `every` is my vote alone — the edge settles"
+    );
+}
+
 /// The electorate counts the grants the rule's `author` wrote, also on an
 /// instance somebody else created. Here a peer's older link makes the peer
 /// the instance's author, and the admin grants the role to two agents on it.
