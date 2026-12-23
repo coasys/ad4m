@@ -7,7 +7,8 @@
 **Parent:** [Executor interfaces](../README.md)
 
 ## Parts
-- [ad4m-connect](ad4m-connect.md): the library that finds an executor, runs a login flow and gives an app a connected `Ad4mClient`.
+- [Connect](connect.md): the app's side of Coasys Connect on the web. It asks the app's signer to sign in and gives the app a connected `Ad4mClient`.
+- [ad4m-connect](ad4m-connect.md): deprecated; the older library that finds an executor, runs a login flow and gives an app a connected `Ad4mClient`.
 - [Model classes](model-classes.md): `Ad4mModel` and its decorators: how an app class becomes a subject class, and how its queries and live updates map to RPC calls.
 - [Client data mirror](client-mirror.md): the values and live queries a client reads once and keeps fresh from executor events.
 
@@ -19,7 +20,7 @@
 4. Reconnect uses backoff (0.5 s to 30 s). A socket that does not answer a ping within a ping interval (10 s) counts as closed and reconnects the same way. `Ad4mClient.reconnectNow()` ends a pending wait and dials at once; in a browser the client calls it itself on `online` and when the page becomes visible. Calls in `READ_METHODS` are retried after a reconnect, and `onReconnect` callbacks fire.
 5. Close code 1008, or the close of a socket that answered a call with 401 (a safety timer ends the wait if no close comes) → `onAuthFailed(reason)`: every call fails with 401, and the client stops reconnecting. A 401 reply rejects only its own call, so a call that ends its own session (`host.leave`) still gets its reply; a call made meanwhile fails with 401 at once, while `on()` still registers its handler, and a network change does not redial the draining socket. Close code 1013 (locked) → reconnect and keep the token. `Ad4mClient.setToken(token)` clears the failure and moves the client to a new socket for the token, which opens as a reconnect does. The token must act as the same principal (a renewed session); another principal needs a new client.
 6. Each sub-client takes `baseUrl` and `token`. When no `ApiClient` is passed in, it builds its own, so a sub-client created alone opens its own socket (`AgentClient` constructor).
-7. Sub-clients map methods to RPC names, e.g. `agent.requestCapability` → `agent.requestCapability`, `agent.loginUser` → `user.login`, `agent.revokeToken(requestId)` → `agent.revokeToken { token: requestId }`.
+7. Sub-clients map methods to RPC names, e.g. `agent.requestCapability` → `agent.requestCapability`, `agent.loginWithKey` → `user.loginWithKey`, `agent.revokeToken(requestId)` → `agent.revokeToken { token: requestId }`.
 
 </details>
 

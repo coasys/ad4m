@@ -661,7 +661,7 @@ async fn request_capability(params: Value, _ctx: Arc<RequestContext>) -> Result<
 
         // Dev-mode auto-permit needs `rand` to call agent.generateJwt.
         // Print it to stdout ONLY when AD4M_LOG_SECRETS=1 (dev opt-in),
-        // matching the gate used by email_service/mcp-auth. Wire response
+        // matching the gate used by the MCP auth tools. Wire response
         // stays Value::String(request_id) so existing clients and the
         // integration tests are unaffected. Non-opt-in operators still see
         // a diagnostic log line telling them how to obtain the value.

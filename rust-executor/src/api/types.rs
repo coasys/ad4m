@@ -384,14 +384,6 @@ pub struct FriendsListRequest {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct CreateUserRequest {
-    pub email: String,
-    pub password: String,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct SetMultiUserRequest {
     pub enabled: bool,
 }

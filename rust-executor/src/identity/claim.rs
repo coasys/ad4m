@@ -106,21 +106,22 @@ impl ClaimService<'_> {
         custody_enc: Option<&str>,
         hint: Option<String>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
-        self.claim_with_r(agent, offer, custody_enc, hint, None)
+        self.claim_scanned(agent, offer, custody_enc, hint, None)
             .await
     }
 
-    /// [`ClaimService::claim`] for a ticket of the device-string path: `r` is the
-    /// device string's `r`, and the match code covers it, so a ticket sender without the QR
-    /// code cannot grind a code equal to the one the person's other device shows (1635-N1).
-    /// `None` on the offer-string path.
-    pub async fn claim_with_r(
+    /// [`ClaimService::claim`] for a ticket of the device-string path: `scanned` is the device
+    /// string's `r` and the `reveal` of its code chain for this offer. The claim carries the
+    /// `reveal` and the match code covers both, so a ticket sender cannot search for an offer
+    /// whose code equals the one the person's other device shows (1635-N1). `None` on the
+    /// offer-string path.
+    pub async fn claim_scanned(
         &self,
         agent: &AgentContext,
         offer: &OfferString,
         custody_enc: Option<&str>,
         hint: Option<String>,
-        r: Option<&str>,
+        scanned: Option<link::Scanned<'_>>,
     ) -> Result<ClaimOfferResult, WsRpcError> {
         if custody_enc.is_some() {
             super::custody::require_main_agent(agent)?;
@@ -161,7 +162,7 @@ impl ClaimService<'_> {
             None => enc_key_of(&key).map_err(WsRpcError::internal)?,
         };
         let signer = WalletSigner::new(agent).map_err(WsRpcError::internal)?;
-        let claim = link::make_claim(
+        let mut claim = link::make_claim(
             &offer.scid,
             &offer.offer_id,
             *secret,
@@ -172,6 +173,7 @@ impl ClaimService<'_> {
         )
         .map_err(|e| WsRpcError::bad_request(format!("invalid: {e}")))?;
         signer.check().map_err(WsRpcError::internal)?;
+        claim.reveal = scanned.map(|scanned| scanned.reveal.to_string());
         let claim: ad4m_ldk::identity::Claim =
             convert(&claim).map_err(|e| WsRpcError::internal(e.to_string()))?;
         // The row goes in before the store call: when the store commits the claim and its
@@ -228,8 +230,13 @@ impl ClaimService<'_> {
         Ok(ClaimOfferResult {
             did: offer_did,
             // On the offer-string path (`identity.claimOffer`) this device scanned the holder's
-            // offer, so the offer id was fixed first and `r` is `None`.
-            match_code: link::match_code(&offer.scid, &offer.offer_id, signer.key().as_str(), r),
+            // offer, so the offer id was fixed first and `scanned` is `None`.
+            match_code: link::match_code(
+                &offer.scid,
+                &offer.offer_id,
+                signer.key().as_str(),
+                scanned,
+            ),
             offer_id: offer.offer_id.clone(),
             kind: convert(&receipt.kind).map_err(|e| WsRpcError::internal(e.to_string()))?,
             expires: receipt.expires,

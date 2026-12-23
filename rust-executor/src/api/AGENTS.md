@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-276 methods: Cap 91, CapAnyPointer 3, Executor 43, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+272 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -474,23 +474,19 @@ the guard checked:
 | `sfu.startRoom` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.status` | `Cap(neighbourhood:READ)` |
 | `sfu.stopRoom` | `Cap(neighbourhood:UPDATE)` |
-| `user.create` | `Cap(runtime.user_management:CREATE)` |
 | `user.credits` | `Operator` |
 | `user.currentSession` | `Open` |
-| `user.emailTest` | `Executor(*:*)` |
 | `user.endAllSessions` | `Open` |
 | `user.freeAccess` | `Operator` |
 | `user.list` | `Executor(runtime.user_management:READ)` |
-| `user.login` | `Cap(runtime.user_management:LOGIN)` |
 | `user.loginWithKey` | `Cap(agent:AUTHENTICATE)` |
 | `user.logout` | `Open` |
 | `user.multiUserEnabled` | `Cap(runtime.user_management[enabled]:READ)` |
+| `user.redeemCode` | `Cap(agent:AUTHENTICATE)` |
 | `user.renewSession` | `Open` |
-| `user.requestVerification` | `Cap(runtime.user_management:VERIFY)` |
 | `user.revokeAllSessions` | `Cap(agent:UPDATE)` |
 | `user.sessionChallenge` | `Open` |
 | `user.setMultiUserEnabled` | `Operator` |
-| `user.verifyEmail` | `Cap(runtime.user_management:VERIFY)` |
 | `user.wallet` | `Executor(runtime.user_management:READ)` |
 
 <!-- guard-table:end -->

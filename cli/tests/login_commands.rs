@@ -716,10 +716,11 @@ async fn capability_login_stores_a_token_and_commands_use_it() {
     admin.close().await;
 }
 
-/// Multi-user: email and a password create the account (email test mode, so
-/// no SMTP). The stored token is that user's, and the commands run with it.
+/// Multi-user: the host signs people in with a key from their key log, which
+/// the CLI does not hold. `ad4m login` fails and says so, and stores no token.
+/// `--email` is no longer an option.
 #[tokio::test(flavor = "multi_thread")]
-async fn email_login_stores_a_token_and_commands_use_it() {
+async fn login_to_a_multi_user_host_is_refused_and_stores_nothing() {
     let _serial = SERIAL.lock().await;
     let executor = Executor::start("cli-1779-admin-mail");
     let admin = admin_ws(&executor.url, "cli-1779-admin-mail").await;
@@ -731,40 +732,38 @@ async fn email_login_stores_a_token_and_commands_use_it() {
         .call::<bool>("user.setMultiUserEnabled", json!({ "enabled": true }))
         .await
         .unwrap_or_else(|e| panic!("setMultiUserEnabled: {e}"));
-    admin
-        .call::<bool>("user.emailTest", json!({ "action": "enable" }))
-        .await
-        .unwrap_or_else(|e| panic!("emailTest enable: {e}"));
 
     let token_dir = tempfile::tempdir().unwrap();
-    let mut cli = spawn_cli(
-        token_dir.path(),
-        &["login", &executor.url, "--email", "ada@example.com"],
-    );
-    // New account: one password prompt. The line is already in the pipe
-    // when the prompt reads stdin.
-    cli.write_line("correct horse");
-    let out = cli.finish(Duration::from_secs(90));
-    assert_ok(&out, "email login");
+    let out = run_cli(token_dir.path(), &["login", &executor.url]);
     assert!(
-        out.stdout.contains("Logged in"),
-        "login output:\n{}\nstderr:\n{}",
+        !out.status.success(),
+        "login to a multi-user host succeeded\nstdout:\n{}\nstderr:\n{}",
         out.stdout,
         out.stderr
     );
-    let stored = token_for(token_dir.path(), &executor.url);
-    assert!(!stored.is_empty());
-    assert_ne!(stored, "cli-1779-admin-mail");
+    assert!(
+        out.stderr.contains("key from their key log"),
+        "stderr:\n{}",
+        out.stderr
+    );
+    assert!(
+        !token_dir
+            .path()
+            .join(ad4m_client::connect::SESSIONS_FILE)
+            .exists(),
+        "a refused login stored a token"
+    );
 
-    assert_ok(
-        &run_cli(token_dir.path(), &["agent", "me"]),
-        "remembered login target",
+    let with_email = run_cli(
+        token_dir.path(),
+        &["login", &executor.url, "--email", "ada@example.com"],
     );
-    assert_ok(
-        &run_cli(token_dir.path(), &["runtime", "info"]),
-        "remembered runtime target",
+    assert!(!with_email.status.success());
+    assert!(
+        with_email.stderr.contains("--email"),
+        "clap must name the removed option\nstderr:\n{}",
+        with_email.stderr
     );
-    main_commands(token_dir.path(), &executor.url);
     admin.close().await;
 }
 

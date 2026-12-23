@@ -91,7 +91,6 @@ export { WakerSubscriptionManager } from "./wakerSubscriptionManager";
 export type { WakerSubscriptionManagerOptions, WakerLogger } from "./wakerSubscriptionManager";
 export {
   runSetup,
-  loginViaEmailVerification,
   hasLiveCredential,
   redactForDisplay,
   explainCapabilityFailure,
@@ -501,6 +500,9 @@ export function _resetModuleState(): void {
 // Plugin Export
 // ---------------------------------------------------------------------------
 
+/** Config keys of the removed multi-user login: accepted by the schema, ignored, warned about. */
+export const DEPRECATED_CONFIG_KEYS = ["multiUser", "email", "password"] as const;
+
 export default function ad4mPlugin(api: any) {
   const logger = api.logger;
 
@@ -518,6 +520,17 @@ export default function ad4mPlugin(api: any) {
     providedConfig.allowInsecureHttp === true,
   );
   if (endpointRefusal) logger.error(`[ad4m] ${endpointRefusal}`);
+
+  // The schema still accepts the keys of the removed multi-user login, so a
+  // config that `ad4m-setup` wrote with them does not stop the OpenClaw Gateway.
+  const ignored = DEPRECATED_CONFIG_KEYS.filter(
+    (key) => (providedConfig as Record<string, unknown>)[key] !== undefined,
+  );
+  if (ignored.length > 0) {
+    logger.warn(
+      `[ad4m] The config sets ${ignored.join(", ")}: the multi-user login is removed, so these keys are ignored. Remove them from the config; external mode uses \`token\`.`,
+    );
+  }
 
   // Resolve executorUrl once — used by both ensureAgentReady and waker service
   const executorUrl =
@@ -819,21 +832,6 @@ export default function ad4mPlugin(api: any) {
   }
 
   /**
-   * Whether a login error may mean "this user does not exist yet".
-   *
-   * The executor answers "Invalid credentials" both for an unknown email and
-   * for a wrong password, on purpose: login must not reveal which emails are
-   * registered (#989). So that answer alone cannot tell the plugin to sign up;
-   * it only says signup is worth one try. Other failures (executor locked,
-   * shared DB down) are not about the account and never trigger a signup.
-   */
-  function mayBeUnknownUser(error: string | undefined): boolean {
-    if (!error) return false;
-    const lower = error.toLowerCase();
-    return lower.includes("invalid credentials") || lower.includes("user not found");
-  }
-
-  /**
    * External mode marks the agent as a bot only when `token` is an account of the plugin's own
    * ({@link declareBotIfOwnAccount}), asked of `auth_status` on every start, so a token from the
    * config counts as one from a fresh login. The question goes over a session of its own opened
@@ -857,82 +855,14 @@ export default function ad4mPlugin(api: any) {
   /**
    * Obtain a JWT token from a running executor.
    *
-   * When email/password credentials are available, tries multi-user login first
-   * (login_email, with one signup attempt when login fails on credentials).
-   * Falls back to the capability-request flow (6-digit code from launcher UI).
-   *
-   * Password is resolved from `AD4M_PASSWORD` env var (preferred, headless-safe)
-   * or `providedConfig.password` (discouraged: plaintext-at-rest). At runtime we
+   * Uses the capability-request flow (6-digit code from launcher UI). At runtime we
    * never prompt on stdin — the service starts headless.
    *
    * Returns the JWT string or empty string on failure.
    */
   async function obtainJwtFromExecutor(): Promise<string> {
-    const email = providedConfig.email;
-    const password = process.env.AD4M_PASSWORD || providedConfig.password;
-    const multiUser = providedConfig.multiUser === true;
-
-    if (multiUser && email && !password) {
-      logger.warn(
-        `[ad4m] Multi-user re-auth needed for ${email} but no password available. ` +
-          `Export AD4M_PASSWORD in the environment that starts OpenClaw so the plugin ` +
-          `can obtain a fresh JWT when the current one expires.`,
-      );
-    }
-
     try {
       const initResp = await mcpInitialize(endpoint);
-
-      // Multi-user: try email/password login first
-      if (email && password) {
-        logger.info(`[ad4m] Attempting email/password login for ${email}...`);
-
-        const loginResult = await mcpCallTool(
-          endpoint,
-          "login_email",
-          { email, password },
-          initResp.sessionId,
-        );
-        const loginData = extractMcpResultData(loginResult);
-
-        if (loginData?.token) {
-          logger.info("[ad4m] Email/password login successful!");
-          return loginData.token;
-        }
-
-        // Maybe the user doesn't exist yet: try signup once, then log in again.
-        // If signup says the user exists, the password was wrong, and the login
-        // error below is the one to report.
-        if (mayBeUnknownUser(loginData?.error)) {
-          logger.info("[ad4m] Login failed; trying signup in case the user does not exist yet...");
-          const signupResult = await mcpCallTool(
-            endpoint,
-            "signup",
-            { email, password },
-            initResp.sessionId,
-          );
-          const signupData = extractMcpResultData(signupResult);
-          if (!signupData?.did) {
-            logger.info(`[ad4m] Signup not possible: ${JSON.stringify(signupData?.error ?? signupData)}`);
-          } else {
-            logger.info(`[ad4m] Signup successful! DID: ${signupData.did}`);
-            const retryLogin = await mcpCallTool(
-              endpoint,
-              "login_email",
-              { email, password },
-              initResp.sessionId,
-            );
-            const retryData = extractMcpResultData(retryLogin);
-            if (retryData?.token) {
-              logger.info("[ad4m] Login after signup successful!");
-              return retryData.token;
-            }
-          }
-        }
-
-        logger.warn(`[ad4m] Email login failed: ${JSON.stringify(loginData?.error ?? loginData)}`);
-        return "";
-      }
 
       // Default: capability request flow (6-digit code from launcher UI)
       const capResult = await mcpCallTool(

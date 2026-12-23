@@ -39,22 +39,29 @@ setup() {
     mkdir -p "$EXECUTOR_PUBLISH_DIR"
 }
 
-# Publishes a fake executor for $SHA as the build job does. $1: zst or gz.
+# Publishes a fake executor and fake identity programs for $SHA as the build job does. $1: zst or gz.
 publish() {
+    publish_one "$1" ad4m-executor manifest.json
+    publish_one "$1" identity-store identity-store.manifest.json
+    publish_one "$1" holder holder.manifest.json
+}
+
+# $1: zst or gz. $2: the program. $3: its manifest.
+publish_one() {
     local dest="$EXECUTOR_PUBLISH_DIR/$SHA" file
     mkdir -p "$dest"
-    head -c 100000 /dev/urandom >"$TMP/ad4m-executor"
+    head -c 100000 /dev/urandom >"$TMP/$2"
     if [ "$1" = zst ] && command -v zstd >/dev/null; then
-        file=ad4m-executor.zst
-        zstd -19 -q -c "$TMP/ad4m-executor" >"$dest/$file"
+        file=$2.zst
+        zstd -19 -q -c "$TMP/$2" >"$dest/$file"
     else
-        file=ad4m-executor.gz
-        gzip -6 -c "$TMP/ad4m-executor" >"$dest/$file"
+        file=$2.gz
+        gzip -6 -c "$TMP/$2" >"$dest/$file"
     fi
     (cd "$dest" && sha256sum "$file" >"$file.sha256")
     printf '{\n  "commit": "%s",\n  "platform": "linux-x64",\n  "file": "%s",\n  "sha256": "%s",\n  "glibc": "%s",\n  "size": %s\n}\n' \
         "$SHA" "$file" "$(cut -d' ' -f1 "$dest/$file.sha256")" "2.39" \
-        "$(stat -c %s "$TMP/ad4m-executor")" >"$dest/manifest.json"
+        "$(stat -c %s "$TMP/$2")" >"$dest/$3"
 }
 
 # Rewrites one field of the manifest.
@@ -90,8 +97,29 @@ expect_refused() {
     [ ! -e "$COASYS_SPACES_WORK/ad4m-executor" ] || fail "an executor was left at $COASYS_SPACES_WORK/ad4m-executor"
 }
 
+# The identity programs come with the executor, and a commit that has one of the three missing or
+# damaged has none: WE's suites do not start without them.
+test_identity_programs_come_with_the_executor() {
+    local program
+    publish zst
+    out="$(bash "$SCRIPT" executor 2>&1)" || fail "executor step failed: $out"
+    for program in identity-store holder; do
+        cmp -s "$TMP/$program" "$COASYS_SPACES_WORK/$program" || fail "$program is not the published one"
+        [ -x "$COASYS_SPACES_WORK/$program" ] || fail "$program is not executable"
+    done
+    # The next run finds a commit published before the programs were: nothing of this run stays.
+    rm "$EXECUTOR_PUBLISH_DIR/$SHA/holder.manifest.json"
+    expect_refused "no published holder"
+    [ ! -e "$COASYS_SPACES_WORK/identity-store" ] || fail "an identity-store was left behind"
+    publish zst
+    local packed
+    packed="$(jq -r .file "$EXECUTOR_PUBLISH_DIR/$SHA/identity-store.manifest.json")"
+    printf x >>"$EXECUTOR_PUBLISH_DIR/$SHA/$packed"
+    expect_refused "does not match the manifest's sha256"
+}
+
 test_executor_missing() {
-    expect_refused "no published executor"
+    expect_refused "no published ad4m-executor"
 }
 
 test_executor_checksum_mismatch() {
@@ -495,6 +523,7 @@ test_llm_context_window() {
 }
 
 for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
+    test_identity_programs_come_with_the_executor \
     test_executor_checksum_mismatch test_executor_other_commit test_executor_size_mismatch \
     test_executor_unknown_file test_preflight test_dirty_checkout_is_not_recorded test_record_needs_we_sha test_record_needs_a_passed_suite test_rpc_report_stopped_leaves_no_calls test_we_ref_must_be_a_name \
     test_sdk_needs_the_checkout_at_ad4m_sha test_chromium_package test_test_records_llm_registration \

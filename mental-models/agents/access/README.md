@@ -37,7 +37,7 @@ token ──► Session::open ──► Principal  ─┐
 | Whose data? | the `Guard`: `Owns` (`guards::owns`, `can_access_perspective_with_did`), `Executor`, `UserOrOperator`, `Operator` |
 | Who may hear? | the audience and capability of each event, checked by `Session::may_receive` ([Events](../interfaces/events.md)) |
 
-The MCP server opens one `Session` per MCP session with the same `Session::open`, and its tools run the same guards ([Access checks](checks.md)). In multi-user mode a password or email-code login gives a fixed capability set (`get_user_default_capabilities`, [Capabilities](capabilities.md)), and a user approves apps for its own agent ([App grants](app-grants.md)). A device key also opens a session ([Key login](../identity/key-login.md)).
+The MCP server opens one `Session` per MCP session with the same `Session::open`, and its tools run the same guards ([Access checks](checks.md)). In multi-user mode a grant on a user's agent holds at most a fixed capability set (`get_user_default_capabilities`, [Capabilities](capabilities.md)), and a user approves apps for its own agent ([App grants](app-grants.md)). A device key also opens a session ([Key login](../identity/key-login.md)).
 
 </details>
 

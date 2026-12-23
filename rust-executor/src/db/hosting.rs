@@ -267,7 +267,7 @@ impl Ad4mDb {
         tenant: &TenantRow,
         spend: Option<(&str, u64)>,
     ) -> Ad4mDbResult<Promotion> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         if insert_tenant_on(&tx, tenant)? == TenantInsert::LiveExists {
             return Ok(Promotion::RowChanged);
         }
@@ -292,7 +292,7 @@ impl Ad4mDb {
         email: &str,
         password_hash: &str,
     ) -> Ad4mDbResult<TenantInsert> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let inserted = insert_tenant_on(&tx, tenant)?;
         if inserted == TenantInsert::Inserted {
             tx.execute(
@@ -404,7 +404,7 @@ impl Ad4mDb {
         to: &TenantRow,
         spend: Option<(&str, u64)>,
     ) -> Ad4mDbResult<Promotion> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         if let Some((invite_id, now)) = spend {
             if !self::spend(&tx, invite_id, id, now)? {
                 return Ok(Promotion::InviteUnavailable);
@@ -434,7 +434,7 @@ impl Ad4mDb {
         release: Option<&str>,
     ) -> Ad4mDbResult<bool> {
         let id = attempt.id.as_str();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let changed = match back {
             Some(back) => update_tenant(&tx, id, &["pending"], Some(attempt), back)?,
             None => delete_pending(&tx, id, Some(attempt))?,
@@ -609,7 +609,7 @@ impl Ad4mDb {
     /// pending Unyt settlement need it, and it names no person once the `users` row is gone.
     /// Answers how many rows went.
     pub fn delete_agent_rows(&self, did: &str) -> Ad4mDbResult<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let mut gone = tx.execute(
             "DELETE FROM ai_messages WHERE session_id IN
                  (SELECT id FROM ai_sessions WHERE owner_did = ?1)",
@@ -686,6 +686,55 @@ mod tests {
             pending_expires_at: Some(610),
             moving_to: None,
         }
+    }
+
+    /// The key-log cache writes the executor's database file through connections of its own
+    /// while joins write it through `Ad4mDb`'s: a read-then-write transaction of `Ad4mDb` that
+    /// begins deferred fails at once with `database is locked` (no wait for the busy timeout)
+    /// when the other connection is about to commit, so a join under load failed.
+    #[test]
+    fn tenant_writes_wait_for_a_writer_on_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ad4m_db.sqlite");
+        let db = Ad4mDb::new(path.to_str().unwrap()).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch("CREATE TABLE IF NOT EXISTS chain_scratch (n INTEGER)")
+            .unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut other = other;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tx = other
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .unwrap();
+                    tx.execute("INSERT INTO chain_scratch VALUES (1)", [])
+                        .unwrap();
+                    tx.commit().unwrap();
+                }
+            })
+        };
+        let mut failures = Vec::new();
+        for i in 0..400 {
+            let tenant = row(
+                &format!("t{i}"),
+                &format!("did:scid:coasys:1:Qm{i}"),
+                "pending",
+            );
+            if let Err(e) = db.insert_tenant_spending(&tenant, None) {
+                failures.push(e.to_string());
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(
+            failures.is_empty(),
+            "{} of 400 inserts failed: {:?}",
+            failures.len(),
+            failures.first()
+        );
     }
 
     #[test]

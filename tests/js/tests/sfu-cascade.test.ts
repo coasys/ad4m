@@ -23,7 +23,8 @@ describe("SFU: Cascade", function () {
   sfuScenario(t7SfuCascadeMedia, 300_000);
   sfuScenario(t11CascadeRebalance, 300_000);
   sfuScenario(t15SimulcastCascade, 300_000);
-  sfuScenario(s2SfuCascade4Node, 300_000);
+  // 160 tenants (4 nodes x 40 peers), about 2.5 s each: the minting alone takes over 5 minutes.
+  sfuScenario(s2SfuCascade4Node, 900_000);
   sfuScenario(s3MaxParticipantsEnforced);
   sfuScenario(m3CascadeFailover, 300_000);
   sfuScenario(f4NetworkPartition, 300_000);

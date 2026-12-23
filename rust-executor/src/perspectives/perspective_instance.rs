@@ -2140,12 +2140,15 @@ impl PerspectiveInstance {
         Ok(())
     }
 
+    /// Publishes `signal` to the recipients of this perspective. The caller judged it
+    /// (`verify_signatures`): the telepresence queue after the signers' key logs were read; a
+    /// signal this executor's own agent signed (`sendSignal`, `sendBroadcast`) on that agent's own
+    /// key (`verify_own_signatures`).
     pub async fn telepresence_signal_from_link_language(
         &self,
-        mut signal: PerspectiveExpression,
+        signal: PerspectiveExpression,
         recipient_did: Option<String>,
     ) {
-        signal.verify_signatures();
         let handle = self.persisted.snapshot();
 
         log::debug!("telepresence_signal_from_link_language: perspective={}, recipient_did={:?}, signal_author={}",
@@ -5319,7 +5322,7 @@ impl PerspectiveInstance {
                 handle.shared_url
             );
             let mut signal = payload;
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             super::publish_telepresence_signal(handle, signal, Some(remote_agent_did));
             return Ok(());
         }
@@ -5355,7 +5358,8 @@ impl PerspectiveInstance {
 
         if loopback {
             // send back to all clients through neighbourhood signal subscription
-            let payload_clone = payload.clone();
+            let mut payload_clone = payload.clone();
+            payload_clone.verify_own_signatures();
             let self_clone = self.clone();
             crate::rt::spawn(async move {
                 self_clone
@@ -5370,7 +5374,7 @@ impl PerspectiveInstance {
         // it, and a client drops its own messages. With `loopback` every owner gets it twice.
         if current_perspective_handle.shared_url.is_some() {
             let mut signal = payload.clone();
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             for recipient in super::event_recipients(&current_perspective_handle) {
                 super::publish_telepresence_signal(
                     current_perspective_handle.clone(),

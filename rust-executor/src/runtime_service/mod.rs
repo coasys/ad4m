@@ -48,6 +48,14 @@ pub struct BootstrapSeed {
     pub link_server: String,
     #[serde(rename = "bootstrapStoreGateway")]
     pub bootstrap_store_gateway: String,
+    /// The base URL (no path) of the universe's identity services: `{url}/api/vouch` checks the
+    /// email address a new identity needs. The local universe has none.
+    #[serde(
+        rename = "identityServices",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_services: Option<String>,
     #[serde(rename = "unytTrustedSigners")]
     pub unyt_trusted_signers: Vec<String>,
     /// Unyt transport URLs for a trusted signer that is not the MainNet signer (optional; only
@@ -288,6 +296,7 @@ pub fn universe_info() -> crate::types::UniverseDescriptor {
         }),
         link_server: public_url(&seed.link_server),
         bootstrap_store_gateway: public_url(&seed.bootstrap_store_gateway),
+        identity_services: seed.identity_services.as_deref().map(public_url),
         unyt_trusted_signers: seed.unyt_trusted_signers.clone(),
         unyt_bootstrap_url: seed.unyt_bootstrap_url.as_deref().map(public_url),
         unyt_relay_url: seed.unyt_relay_url.as_deref().map(public_url),
@@ -796,6 +805,38 @@ mod tests {
         }
         assert!(info.identity_store.is_some());
         assert!(!info.unyt_trusted_signers.is_empty());
+    }
+
+    /// Each deployed universe's seed names its own identity services (the email check a new
+    /// identity needs), the local universe none, and `runtime.info` reports the seed's.
+    #[test]
+    fn the_seed_names_the_identity_services_and_the_descriptor_reports_them() {
+        let services = |universe| {
+            let seed: BootstrapSeed = serde_json::from_str(embedded_seed(universe)).unwrap();
+            seed.identity_services
+        };
+        assert_eq!(
+            services(Universe::Development).as_deref(),
+            Some("https://dev.coasys.id")
+        );
+        assert_eq!(
+            services(Universe::Staging).as_deref(),
+            Some("https://staging.coasys.id")
+        );
+        assert_eq!(
+            services(Universe::Production).as_deref(),
+            Some("https://coasys.id")
+        );
+        assert_eq!(services(Universe::Local), None);
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::mem::replace(
+            &mut *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap(),
+            None,
+        );
+        let reported = universe_info().identity_services;
+        *crate::config::GLOBAL_AD4M_CONFIG.lock().unwrap() = previous;
+        assert_eq!(reported, services(selected_universe()));
+        assert!(reported.is_some() || selected_universe() == Universe::Local);
     }
 
     /// `runtime.info` is open to anonymous callers: no URL it publishes may carry the user

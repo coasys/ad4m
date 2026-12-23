@@ -39,7 +39,7 @@ fd-lock = "4"
 tempfile = "3"
 
 [dev-dependencies]
-# The connect example reads passwords and codes without echo.
+# The connect example reads the approval code without echo.
 rpassword = "7"
 
 [target.'cfg(unix)'.dev-dependencies]
