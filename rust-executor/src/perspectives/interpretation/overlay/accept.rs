@@ -343,11 +343,12 @@ pub(crate) async fn adopt_interpretation(
     context: &AgentContext,
 ) -> anyhow::Result<()> {
     let run = first_target(&links_from(perspective, base).await?, OVERLAY_RUN_PRED);
-    close_overlay(perspective, base, None, false, context).await?;
+    // The provenance first: if writing it fails, nothing has changed and the
+    // record is still a whole suggestion a person can keep or skip.
     if let Some(run) = run {
         replace_link(perspective, base, OVERLAY_ADOPTED_PRED, &run, None, context).await?;
     }
-    Ok(())
+    close_overlay(perspective, base, None, false, context).await
 }
 
 /// Reject the overlay's suggestion(s) on `base`. `property = Some(p)` drops just
