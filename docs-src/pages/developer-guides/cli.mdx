@@ -381,6 +381,28 @@ ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt join
 ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt status
 ```
 
+### Proof of work before the proof
+
+A hosting index may ask the host to solve an argon2id proof of work before it
+issues a joining provision. `ad4m unyt pow-start` asks the index for the
+challenge of the executor's Unyt agent key and starts the solve on the
+executor's own worker threads (or takes a challenge directly with
+`--challenge`/`--challenge-file`); a host the index does not ask stops there.
+`pow-status` shows the run — solutions found of the total, tries and elapsed —
+and a solved run carries `proof`, the body the index's proof request takes as
+`pow`. `pow-cancel` stops a running solve:
+
+```bash
+ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt pow-start --wait
+ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt pow-status
+ad4m --admin-credential "$AD4M_ADMIN_CREDENTIAL" unyt pow-cancel
+```
+
+`pow-start --wait` and `pow-status --watch` poll until the run leaves
+`running`. `--agent-key` names another key's run for `pow-status`/`pow-cancel`.
+Start and cancel need the local admin credential and an executor on this
+machine; `pow-status` also answers an explicit `--no-capability` loopback read.
+
 ### Reset only Unyt
 
 To re-register without creating a new AD4M identity:
