@@ -6,6 +6,11 @@
  * `multi-node` need the tenant unit, the node agent, the directory and the gateway, which later
  * workstreams build; `startTopology` refuses them with a clear error instead of faking them.
  *
+ * `sharedSpaces.spaces > 0` (`process-per-tenant` only) starts a link server and opens each space
+ * as a neighbourhood on the server-link-language: the first member of a space publishes it and the
+ * other members join it from its URL, so every member holds the space's perspective and the room
+ * is open for guests (`RunningTopology.spaces`, helpers/svc/guest-load.ts).
+ *
  * `/proc` sampling (`ProcSampler`) is here too, as the numbers of the run are the processes of
  * the topology.
  */
@@ -14,7 +19,10 @@ import { ChildProcess } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Ad4mClient } from "@coasys/ad4m";
+import { Ad4mClient, Perspective } from "@coasys/ad4m";
+import { v4 as uuidv4 } from "uuid";
+import { startLinkServer, type LinkServerHandle } from "../../utils/linkServer";
+import { RequestCounter } from "./link-server-probe";
 import { baseUrl, gracefulShutdown, startExecutor } from "../../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../ports.js";
 import { parseCpuTicks, parseStatus } from "../agent-scale.js";
@@ -136,15 +144,94 @@ export function activeCount(topology: Topology): number {
 export interface TenantHandle {
   label: string;
   client: Ad4mClient;
+  /** The uuids of the tenant's perspectives that are shared spaces. */
+  sharedPerspectives: string[];
+}
+
+/** A shared space a topology opened: one neighbourhood on the link server. */
+export interface SharedSpace {
+  /** The room on the link server (the language's `UID`). */
+  roomId: string;
+  /** The neighbourhood URL. */
+  url: string;
+  /** The tenants that hold it, by index; the first one published it. */
+  members: number[];
+}
+
+/** The link server of a topology with shared spaces, and what counts its requests. */
+export interface LinkServerOfRun {
+  handle: LinkServerHandle;
+  requests: RequestCounter;
 }
 
 export interface RunningTopology {
   tenants: TenantHandle[];
   /** The pids of every executor process that holds tenants. */
   pids(): number[];
+  /** The link server; null when the topology has no shared space. */
+  linkServer: LinkServerOfRun | null;
+  /** The shared spaces, in order. */
+  spaces: SharedSpace[];
   /** Milliseconds from the start of `startTopology` until every tenant answered a call. */
   readyMs: number;
   stop(): Promise<void>;
+}
+
+/**
+ * Which tenants hold which shared space: space `s` is held by `membersEach` tenants in a row from
+ * tenant `s * membersEach`, wrapping round, and the first of them publishes it. Throws, before any
+ * process starts, for a plan the topology cannot run.
+ */
+export function planSharedSpaces(topology: Topology): number[][] {
+  const { spaces, membersEach } = topology.sharedSpaces;
+  if (spaces === 0) return [];
+  if (topology.isolation !== "process-per-tenant") {
+    throw new Error(`topology.sharedSpaces: shared spaces need isolation "process-per-tenant" (one executor per tenant publishes or joins the space); "${topology.isolation}" is not built`);
+  }
+  if (membersEach < 1 || membersEach > topology.tenants) {
+    throw new Error(`topology.sharedSpaces.membersEach: ${membersEach} is not in [1, ${topology.tenants}] (the tenants)`);
+  }
+  return Array.from({ length: spaces }, (_, s) => Array.from({ length: membersEach }, (_, k) => (s * membersEach + k) % topology.tenants));
+}
+
+/** The hash of the server-link-language `prepare-test-local` published. */
+function serverLinkLanguageHash(): string {
+  const file = path.join(__dirname, "..", "..", "scripts", "server-link-language-hash");
+  let hash = "";
+  try {
+    hash = readFileSync(file, "utf8").trim();
+  } catch {
+    // Reported below with the path.
+  }
+  if (!hash) throw new Error(`${file} is missing or empty: run \`pnpm run prepare-test-local\` first (it publishes the server-link-language)`);
+  return hash;
+}
+
+/**
+ * Opens `members.length` spaces on `serverUrl`: the first member of each publishes a neighbourhood
+ * on a fresh room, and the others join it from its URL.
+ */
+async function openSharedSpaces(plan: number[][], tenants: TenantHandle[], serverUrl: string, name: string): Promise<SharedSpace[]> {
+  const languageHash = serverLinkLanguageHash();
+  const spaces: SharedSpace[] = [];
+  for (let s = 0; s < plan.length; s++) {
+    const members = plan[s];
+    const roomId = uuidv4();
+    const owner = tenants[members[0]];
+    const language = await owner.client.languages.applyTemplateAndPublish(
+      languageHash,
+      JSON.stringify({ SERVER_URL: serverUrl, UID: roomId, name: `${name} space ${s}` }),
+    );
+    const perspective = await owner.client.perspective.add(`${name} space ${s}`);
+    const url = await owner.client.neighbourhood.publishFromPerspective(perspective.uuid, language.address, new Perspective());
+    owner.sharedPerspectives.push(perspective.uuid);
+    for (const m of members.slice(1)) {
+      const joined = await tenants[m].client.neighbourhood.joinFromUrl(url);
+      tenants[m].sharedPerspectives.push(joined.uuid);
+    }
+    spaces.push({ roomId, url, members });
+  }
+  return spaces;
 }
 
 /** The dir of one run's data folders. */
@@ -160,9 +247,7 @@ export async function startTopology(topology: Topology, name: string): Promise<R
   if (topology.topology !== "single") {
     throw new Error(`topology "${topology.topology}" is not built yet: it needs ${NOT_BUILT[topology.topology]}. Only "single" runs in this wave.`);
   }
-  if (topology.sharedSpaces.spaces > 0) {
-    throw new Error("topology.sharedSpaces: not built yet: shared spaces need a link server in the topology (later workstream)");
-  }
+  planSharedSpaces(topology);
   return topology.isolation === "shared-process" ? startSharedProcess(topology, name) : startProcessPerTenant(topology, name);
 }
 
@@ -172,9 +257,13 @@ async function startProcessPerTenant(topology: Topology, name: string): Promise<
   const clients: Ad4mClient[] = [];
   const allPorts: number[] = [];
   const tenants: TenantHandle[] = new Array(topology.tenants);
+  const plan = planSharedSpaces(topology);
+  let linkServer: LinkServerOfRun | null = null;
+  let spaces: SharedSpace[] = [];
   const stop = async () => {
     for (const client of clients) client.close();
     await Promise.all(processes.map((p, i) => gracefulShutdown(p, `tenant executor ${i}`, 30_000)));
+    await linkServer?.handle.kill();
     deregisterPorts(allPorts);
   };
   try {
@@ -195,15 +284,20 @@ async function startProcessPerTenant(topology: Topology, name: string): Promise<
         const client = new Ad4mClient(baseUrl(ports[0]), ADMIN_CREDENTIAL);
         clients.push(client);
         await client.agent.generate(PASSPHRASE);
-        tenants[i] = { label: `tenant-${i}`, client };
+        tenants[i] = { label: `tenant-${i}`, client, sharedPerspectives: [] };
       }
     }));
     await Promise.all(tenants.map((t) => t.client.agent.status()));
+    if (plan.length > 0) {
+      const requests = new RequestCounter();
+      linkServer = { handle: await startLinkServer(15_000, { quiet: true, onLine: requests.onLine }), requests };
+      spaces = await openSharedSpaces(plan, tenants, linkServer.handle.url, name);
+    }
   } catch (e) {
     await stop();
     throw e;
   }
-  return { tenants, pids: () => processes.map((p) => p.pid!).filter(Boolean), readyMs: performance.now() - started, stop };
+  return { tenants, pids: () => processes.map((p) => p.pid!).filter(Boolean), linkServer, spaces, readyMs: performance.now() - started, stop };
 }
 
 async function startSharedProcess(topology: Topology, name: string): Promise<RunningTopology> {
@@ -234,8 +328,10 @@ async function startSharedProcess(topology: Topology, name: string): Promise<Run
     await Promise.all(minted.map((t) => t.client.agent.status()));
     const pid = host.pid!;
     return {
-      tenants: minted.map((t) => ({ label: t.label, client: t.client })),
+      tenants: minted.map((t) => ({ label: t.label, client: t.client, sharedPerspectives: [] })),
       pids: () => [pid],
+      linkServer: null,
+      spaces: [],
       readyMs: performance.now() - started,
       stop,
     };
@@ -284,6 +380,30 @@ export function sampleProcs(pids: readonly number[]): ProcSample {
     }
   }
   return sum;
+}
+
+/**
+ * Resolves with the milliseconds it waited, once the processes in `pids` used less than `maxPct`
+ * percent of one core over two samples in a row, 500 ms apart: the signal that what a step set
+ * going (key grants after a join, a catch-up) has ended. Resolves with `timeoutMs` when they never
+ * went quiet; the caller records that.
+ */
+export async function waitQuiet(pids: () => number[], maxPct: number, timeoutMs: number): Promise<number> {
+  const started = performance.now();
+  let quiet = 0;
+  let last = sampleProcs(pids()).cpuTicks;
+  let lastAt = performance.now();
+  while (performance.now() - started < timeoutMs) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const now = sampleProcs(pids()).cpuTicks;
+    const at = performance.now();
+    const pct = ((now - last) / 100 / ((at - lastAt) / 1000)) * 100;
+    last = now;
+    lastAt = at;
+    quiet = pct < maxPct ? quiet + 1 : 0;
+    if (quiet >= 2) return performance.now() - started;
+  }
+  return timeoutMs;
 }
 
 /** Keeps the largest `sampleProcs` of a window, sampled every second. */

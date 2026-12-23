@@ -129,8 +129,12 @@ reads a topology file (`SVC_TOPOLOGY`, `helpers/svc/topology.ts`, examples in
 an idle window, then a load window where `activeShare` of the tenants make rounds of a write, a
 read and an event (`helpers/svc/tenants.ts`). Only `topology: "single"` runs: `isolation:
 "process-per-tenant"` starts N executors with a data folder each, `"shared-process"` one
-multi-user executor with N users. `one-node`, `multi-node` and `sharedSpaces` fail with a "not
-built yet" error. `PERF_RESULTS_DIR` writes `svc-scale.json` (same shape as `agent-scale.json`);
+multi-user executor with N users. `one-node` and `multi-node` fail with a "not built yet"
+error. `sharedSpaces: {spaces, membersEach}` works with `process-per-tenant` only (the other
+isolation fails at once): the topology starts a link server, the first member of each space
+publishes it, and the other members join it. Space `s` has the tenants `s*membersEach ...`
+(wrapping round). `RunningTopology.spaces` lists the spaces; `TenantDriver.adoptShared` makes
+the tenant use them. `PERF_RESULTS_DIR` writes `svc-scale.json` (same shape as `agent-scale.json`);
 the `svc-scale` rules in `scripts/perf/thresholds.json` judge it; the CircleCI job `svc-scale` is
 defined and in no workflow. `scripts/svc-scale-baseline.sh <out>` runs the baseline cases 3 times
 and `scripts/perf/svc-scale-summary.mjs` gives median and spread.
@@ -141,6 +145,40 @@ and `scripts/perf/svc-scale-summary.mjs` gives median and spread.
   root only: without root the fd count is not recorded and `fd_table` (`FDSize`, an upper bound)
   stands in for it.
 - Unit tests: `tests/svc-scale.unit.test.ts` (in `pnpm run test-perf-unit`).
+
+### Svc guest load
+
+`pnpm run svc-guest-load` (`tests/svc-guest-load.test.ts`) shows what guests cost the link
+server and whether they slow the paid tenants. 10 paid tenants (every one active) share one
+space. For each count in `GUEST_LOAD_COUNTS` (default `0,10,50,200`), repeated
+`GUEST_LOAD_REPEATS` times (default 3), a fresh topology and link server start, the guests join,
+the processes go quiet, and the tenants run a load window of `GUEST_LOAD_SECONDS` (default 30).
+It reports the tenants' write, read and subscribe p50, p95 and p99, and the link server's CPU,
+RSS, connections, requests per second and bytes. `PERF_RESULTS_DIR` gets `svc-guest-load.json`
+(median of the repeats, with `.min` and `.max`) and `svc-guest-load.web-guests.json`. The test
+fails when the write p95 with 50 guests is more than 1.5 times that with none. It also fails when
+the link server gets less than half the commits of the 0-guest run at some count: a tenant's
+write returns before the server has it, so a stalled replication gives a fast but false write p95.
+There is no CI job.
+
+- The guests' key requests make each tenant grant keys. This pushes each tenant over the server
+  limit of 300 requests per minute per JWT, and replication stops for about a minute. The test
+  waits `GUEST_LOAD_COOLDOWN_SECS` (default 75) after the guests join, so the window shows the
+  steady state. Set it to 0 to measure the flash crowd.
+
+- The guests are protocol-level clients (`helpers/svc/guest-load.ts`, `ProtocolGuest`): they
+  authenticate, open the WebSocket and fetch `/sync`, as the server link language does. Each
+  guest binds its own loopback address, because the server limits each IP to 100 auth requests
+  per minute.
+- The web executor (wasm) of this tree cannot join a neighbourhood: it has no language runtime
+  (`neighbourhood.join` answers `404 Unknown type`) and it contacts no outside host. The case
+  `GUEST_LOAD_WEB` (default `10,50`) boots that many web executors in worker threads
+  (`helpers/svc/web-guest-worker.mjs`), records the hosts they contact and checks the memory. It
+  needs `bash scripts/web-executor/build.sh node`. Each web executor uses about 160 MiB.
+- The link server has no metrics endpoint. `helpers/svc/link-server-probe.ts` counts its request
+  log lines, its sockets in `/proc/net/tcp` and its bytes in `/proc/<pid>/io`. The bytes are an
+  upper bound: they include the SQLite file. The server does not tell tenants and guests apart.
+- Unit tests: `tests/svc-guest-load.unit.test.ts` (in `pnpm run test-perf-unit`).
 
 ## Link-scale wind tunnel
 
