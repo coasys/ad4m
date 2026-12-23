@@ -104,15 +104,25 @@ pub fn main_incept_check(
 /// That is the identity `identity_agents` binds the main agent's device key to,
 /// the `did` [`crate::identity::service::IdentityService::status`] reports.
 /// `Ok(None)` when the main agent has no device key yet, or the table binds it
-/// to nobody: then nobody is the operator person. The operator record is not
-/// this. `init --operator` can name a person the main agent does not speak for yet.
+/// to nobody: then nobody is the operator person. Also `Ok(None)` when that
+/// device key has a pending unlink intent. The binding stays until the wallet
+/// unlocks and the main agent is rekeyed (`end_dead_key` while the wallet is
+/// locked), and until then this person is not the operator. The operator record
+/// is not this. `init --operator` can name a person the main agent does not
+/// speak for yet.
 pub(crate) fn operator_person() -> Result<Option<String>, anyhow::Error> {
     let main_did = match crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()) {
         Ok(did) => did,
         // No main agent yet. The executor holds no operator person.
         Err(_) => return Ok(None),
     };
-    let Some(scid) = crate::db_backend::db_backend().agent_identity(&main_did)? else {
+    let db = crate::db_backend::db_backend();
+    // Read before the binding. A locked wallet stores the intent and leaves
+    // the row (`end_dead_key`); the person stops being the operator then.
+    if db.unlink_intent(&main_did)?.is_some() {
+        return Ok(None);
+    }
+    let Some(scid) = db.agent_identity(&main_did)? else {
         return Ok(None);
     };
     if scid.is_empty() {
@@ -251,5 +261,86 @@ mod tests {
         let msg = record_operator_at_init(&db, B, 3).unwrap_err().to_string();
         assert!(msg.contains("Only that identity can change it"), "{msg}");
         assert_eq!(operator_at(&db).unwrap().scid, A);
+    }
+
+    /// The device key `identity_agents` records as this executor's main agent for one test.
+    /// Restores the service and drops that binding and any unlink intent, even on panic.
+    struct MainSpeak {
+        previous: Option<crate::agent::AgentService>,
+    }
+
+    const MAIN_DID: &str = "did:key:z6MkOpUnlinkMain";
+    const SPEAKS_FOR: &str = "QmOpUnlinkPerson00000000000000000000001";
+
+    impl MainSpeak {
+        fn bound() -> Self {
+            if crate::db::Ad4mDb::global_instance()
+                .lock()
+                .unwrap()
+                .is_none()
+            {
+                crate::db::Ad4mDb::init_global_instance(":memory:").unwrap();
+            }
+            let previous = crate::agent::AgentService::global_instance()
+                .lock()
+                .expect("agent service")
+                .clone();
+            if previous.is_none() {
+                crate::agent::AgentService::init_global_instance(
+                    "operator-unlink-intent-test".into(),
+                );
+            }
+            crate::agent::AgentService::with_mutable_global_instance(|service| {
+                service.did = Some(MAIN_DID.to_string());
+            });
+            let db = crate::db_backend::db_backend();
+            db.clear_unlink_intent(MAIN_DID).unwrap();
+            crate::db::Ad4mDb::with_global_instance(|db| {
+                db.clear_agent_identity_for_test(MAIN_DID)
+            })
+            .unwrap();
+            db.set_agent_identity(MAIN_DID, SPEAKS_FOR, 1).unwrap();
+            Self { previous }
+        }
+    }
+
+    impl Drop for MainSpeak {
+        fn drop(&mut self) {
+            let _ = crate::db_backend::db_backend().clear_unlink_intent(MAIN_DID);
+            let _ = crate::db::Ad4mDb::with_global_instance(|db| {
+                db.clear_agent_identity_for_test(MAIN_DID)
+            });
+            if let Ok(mut service) = crate::agent::AgentService::global_instance().lock() {
+                *service = self.previous.take();
+            }
+        }
+    }
+
+    // The trusted log has ended the main key and the wallet is locked: `end_dead_key` stores
+    // an unlink intent and leaves the `identity_agents` binding. That person is not the
+    // operator until the intent is gone. Without an intent the binding still is.
+    #[test]
+    fn a_pending_unlink_of_the_main_key_is_not_the_operator_person() {
+        let _main = MainSpeak::bound();
+        let db = crate::db_backend::db_backend();
+        let person = ad4m_identity_core::did_of(SPEAKS_FOR);
+
+        assert_eq!(db.unlink_intent(MAIN_DID).unwrap(), None);
+        assert_eq!(
+            db.agent_identity(MAIN_DID).unwrap().as_deref(),
+            Some(SPEAKS_FOR)
+        );
+        assert_eq!(operator_person().unwrap().as_deref(), Some(person.as_str()));
+
+        db.set_unlink_intent(MAIN_DID, SPEAKS_FOR, 1).unwrap();
+        assert_eq!(
+            db.agent_identity(MAIN_DID).unwrap().as_deref(),
+            Some(SPEAKS_FOR),
+            "the binding stays while the unlink intent is stored"
+        );
+        assert_eq!(operator_person().unwrap(), None);
+
+        db.clear_unlink_intent(MAIN_DID).unwrap();
+        assert_eq!(operator_person().unwrap().as_deref(), Some(person.as_str()));
     }
 }
