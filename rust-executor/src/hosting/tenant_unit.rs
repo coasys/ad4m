@@ -56,12 +56,31 @@ pub struct TenantUnitConfig {
     pub internal_api_token: String,
     /// The tenant executor's admin credential. (Added: `run` refuses to start without one.)
     pub admin_credential: String,
+    /// A command that wraps the executor child, program first: `systemd-run --user --scope
+    /// -p MemoryMax=...`, `prlimit --nofile=...`. Empty runs the child as it is. (Added for the
+    /// node agent's limits: both programs exec the child, so [`TenantHandle::pid`] stays the
+    /// executor's.) `init` runs unwrapped.
+    pub launcher: Vec<String>,
+}
+
+/// Where the time of a [`start`] went, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartTimings {
+    /// `init` of the folder (stamps the seed and version marker).
+    pub init_ms: u64,
+    /// From the spawn of the executor to the first answer of `/health`: process start, the
+    /// database open, the other services, the API listening.
+    pub listen_ms: u64,
+    /// From that answer until every perspective the database lists is open.
+    pub perspectives_ms: u64,
 }
 
 /// A running tenant executor.
 pub struct TenantHandle {
     pub api_port: u16,
     pub pid: u32,
+    pub timings: StartTimings,
     child: Child,
     config: TenantUnitConfig,
 }
@@ -69,6 +88,12 @@ pub struct TenantHandle {
 impl TenantHandle {
     pub fn data_path(&self) -> &Path {
         &self.config.data_path
+    }
+
+    /// The child's exit status when it has ended (reaping it), else `None`. Lets a supervisor
+    /// notice a child that died without stopping it.
+    pub fn try_exited(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
     }
 }
 
@@ -157,8 +182,20 @@ fn run_args(cfg: &TenantUnitConfig) -> Vec<String> {
 }
 
 fn command(cfg: &TenantUnitConfig, args: &[String]) -> Command {
+    command_with(cfg, args, &[])
+}
+
+/// [`command`] behind `launcher` (program first), when it is not empty.
+fn command_with(cfg: &TenantUnitConfig, args: &[String], launcher: &[String]) -> Command {
     let base = crate::perspective_snapshot::base_of_backend_url(&cfg.hosting_backend_url);
-    let mut cmd = Command::new(&cfg.executor_bin);
+    let mut cmd = match launcher.split_first() {
+        Some((program, rest)) => {
+            let mut cmd = Command::new(program);
+            cmd.args(rest).arg(&cfg.executor_bin);
+            cmd
+        }
+        None => Command::new(&cfg.executor_bin),
+    };
     cmd.args(args)
         .env("AD4M_ADMIN_CREDENTIAL", &cfg.admin_credential)
         .env("INTERNAL_API_TOKEN", &cfg.internal_api_token)
@@ -227,6 +264,7 @@ pub async fn start(cfg: TenantUnitConfig) -> Result<TenantHandle, TenantUnitErro
         }
     }
     // `init` stamps the seed and the version marker; it keeps the state of an existing folder.
+    let init_started = Instant::now();
     let init = command(
         &cfg,
         &[
@@ -249,6 +287,8 @@ pub async fn start(cfg: TenantUnitConfig) -> Result<TenantHandle, TenantUnitErro
             String::from_utf8_lossy(&init.stderr)
         )));
     }
+
+    let init_ms = init_started.elapsed().as_millis() as u64;
 
     // A stale port file of a killed executor would be read as the new one.
     let port_file = cfg.data_path.join("executor-port");
@@ -274,7 +314,7 @@ pub async fn start(cfg: TenantUnitConfig) -> Result<TenantHandle, TenantUnitErro
     };
 
     let log = std::fs::File::create(cfg.data_path.join(CHILD_LOG))?;
-    let mut child = command(&cfg, &run_args(&cfg))
+    let mut child = command_with(&cfg, &run_args(&cfg), &cfg.launcher)
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -282,6 +322,7 @@ pub async fn start(cfg: TenantUnitConfig) -> Result<TenantHandle, TenantUnitErro
     let pid = child.id().unwrap_or(0);
 
     let started = Instant::now();
+    let mut listening_after: Option<u64> = None;
     let http = reqwest::Client::new();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -301,12 +342,21 @@ pub async fn start(cfg: TenantUnitConfig) -> Result<TenantHandle, TenantUnitErro
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await;
-            if health.map(|r| r.status().is_success()).unwrap_or(false)
-                && perspectives_open(port, &cfg.admin_credential, &expected).await
-            {
+            let listening = health.map(|r| r.status().is_success()).unwrap_or(false);
+            if listening && listening_after.is_none() {
+                listening_after = Some(started.elapsed().as_millis() as u64);
+            }
+            if listening && perspectives_open(port, &cfg.admin_credential, &expected).await {
+                let total = started.elapsed().as_millis() as u64;
+                let listen_ms = listening_after.unwrap_or(total);
                 return Ok(TenantHandle {
                     api_port: port,
                     pid,
+                    timings: StartTimings {
+                        init_ms,
+                        listen_ms,
+                        perspectives_ms: total.saturating_sub(listen_ms),
+                    },
                     child,
                     config: cfg,
                 });
@@ -396,25 +446,40 @@ pub async fn restore(
     cfg: TenantUnitConfig,
     snapshot: SnapshotRef,
 ) -> Result<TenantHandle, TenantUnitError> {
+    restore_checked(cfg, Some(snapshot)).await
+}
+
+/// [`restore`] of the latest snapshot the backend holds for `cfg.tenant`, for a node that
+/// holds no reference to it (a tenant moved here). Nothing to check the bytes against.
+pub async fn restore_latest(cfg: TenantUnitConfig) -> Result<TenantHandle, TenantUnitError> {
+    restore_checked(cfg, None).await
+}
+
+async fn restore_checked(
+    cfg: TenantUnitConfig,
+    snapshot: Option<SnapshotRef>,
+) -> Result<TenantHandle, TenantUnitError> {
     let base = crate::perspective_snapshot::base_of_backend_url(&cfg.hosting_backend_url);
     let token = cfg.internal_api_token.clone();
-    let tenant = snapshot.tenant.clone();
+    let tenant = cfg.tenant.clone();
     let bytes = tokio::task::spawn_blocking(move || {
         download_snapshot(&base, &token, SnapshotKind::Folder, &tenant)
     })
     .await
     .map_err(|e| TenantUnitError::Other(e.to_string()))?
     .map_err(|e| TenantUnitError::Other(e.to_string()))?
-    .ok_or_else(|| TenantUnitError::NoSnapshot(snapshot.tenant.clone()))?;
-    let sha = hex::encode(Sha256::digest(&bytes));
-    if sha != snapshot.sha256 || bytes.len() as u64 != snapshot.bytes {
-        return Err(TenantUnitError::SnapshotMismatch(format!(
-            "expected {} bytes {}, got {} bytes {}",
-            snapshot.bytes,
-            snapshot.sha256,
-            bytes.len(),
-            sha
-        )));
+    .ok_or_else(|| TenantUnitError::NoSnapshot(cfg.tenant.clone()))?;
+    if let Some(snapshot) = snapshot {
+        let sha = hex::encode(Sha256::digest(&bytes));
+        if sha != snapshot.sha256 || bytes.len() as u64 != snapshot.bytes {
+            return Err(TenantUnitError::SnapshotMismatch(format!(
+                "expected {} bytes {}, got {} bytes {}",
+                snapshot.bytes,
+                snapshot.sha256,
+                bytes.len(),
+                sha
+            )));
+        }
     }
     let path = cfg.data_path.clone();
     let missing = tokio::task::spawn_blocking(move || restore_folder_snapshot(&path, &bytes))
