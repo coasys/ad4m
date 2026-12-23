@@ -1,7 +1,7 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytPowChallenge, UnytPowStatus, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
 import type { JsonValue } from "../generated/api/serde_json/JsonValue"
 import type { SfuStatus } from "../generated/api/SfuStatus"
@@ -302,6 +302,30 @@ export class RuntimeClient {
      *  Moves funds: needs the admin credential. Returns the commitment hash. */
     async unytCommit(proposal: string): Promise<string> {
         return this.#apiClient.call('runtime.unytCommit', { proposal })
+    }
+
+    /** Starts solving the hosting index's proof of work `challenge` (as
+     *  `POST /hosts/:id/pow-challenge` answered it) for this executor's Unyt agent
+     *  key, on the executor's worker threads. Answers the run status; poll
+     *  {@link unytPowStatus} until `state` leaves `running` and read
+     *  `proof` from the solved status. Only the operator on the executor's
+     *  machine, with the admin credential. */
+    async unytPowStart(challenge: UnytPowChallenge): Promise<UnytPowStatus> {
+        return this.#apiClient.call('runtime.unytPowStart', { challenge })
+    }
+
+    /** The status of the executor's pow run (`null` when none was started).
+     *  `agentKey` names another key's run; without it the executor's stored
+     *  Unyt key is used. Only the operator. */
+    async unytPowStatus(agentKey?: string): Promise<UnytPowStatus | null> {
+        return this.#apiClient.call('runtime.unytPowStatus', agentKey === undefined ? {} : { agentKey })
+    }
+
+    /** Stops the pow run for the executor's Unyt key (or `agentKey`'s) at every
+     *  worker's next nonce and answers its status. Only the operator on the
+     *  executor's machine, with the admin credential. */
+    async unytPowCancel(agentKey?: string): Promise<UnytPowStatus> {
+        return this.#apiClient.call('runtime.unytPowCancel', agentKey === undefined ? {} : { agentKey })
     }
 
     async setUserCredits(did: string, amount: number): Promise<boolean> {
