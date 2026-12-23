@@ -1102,6 +1102,15 @@ fn consensus_ratio_ok(
                 .to_string(),
         );
     }
+    if !role_names_a_granter(role) {
+        return Err(
+            "a `ratio` threshold needs `fromRole` to name a granter — add a `where.author` \
+             condition naming who may grant the role (on the role, or on every `or` arm), or \
+             use `didProperty: \"author\"` for a self-grant. Without one any member can write \
+             the member field for DIDs it chooses, so its electorate never stands still"
+                .to_string(),
+        );
+    }
     if crate::perspectives::flow_evaluator::cardinality_satisfied(role.count.as_ref(), 0) {
         return Err(
             "a `ratio` threshold needs a `fromRole` that holds only with a grant, and its `count` \
@@ -1141,6 +1150,30 @@ pub(crate) fn role_names_member_field(role: &ModelQuery) -> bool {
     role.did_property
         .as_deref()
         .is_some_and(|field| arms_keep(role, field))
+}
+
+/// `true` when the role constrains who may write a grant — the authority
+/// [`granter_authorised`](crate::perspectives::flow_instance::roles::evidence::granter_authorised)
+/// reads back. Without one, a grant link's author is anybody, so any member
+/// can keep naming new holders and a `ratio` electorate never stands still
+/// long enough to meet its fraction.
+///
+/// Two forms name a granter everywhere they reach: `where.author`, which the
+/// translator scopes over every `or` arm below it, and `didProperty:
+/// "author"` — the member is the instance's own author, a self-grant nobody
+/// else can write. An `or` whose arms carry their own granters counts too,
+/// but only when every arm does: the arm without one grants whoever writes
+/// the link.
+pub(crate) fn role_names_a_granter(role: &ModelQuery) -> bool {
+    if role.did_property.as_deref() == Some("author")
+        || role.r#where.as_ref().is_some_and(|w| w.contains_key("author"))
+    {
+        return true;
+    }
+    match role.or.as_deref() {
+        Some(arms) if !arms.is_empty() => arms.iter().all(role_names_a_granter),
+        _ => false,
+    }
 }
 
 /// The predicate a flow definition's `consensusRule` is written on, at the
@@ -4277,80 +4310,81 @@ mod tests {
     /// `{ n: 1 }`. The write-side gate runs the same decode, so these are
     /// also the forms `addFlow` rejects before storing.
     #[test]
+    #[rustfmt::skip]
     fn consensus_rule_ratio_forms_decode_or_refuse() {
         let cases: &[(&str, bool)] = &[
             // Well-formed.
             (r#"{"n":2}"#, true),
             (
-                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 true,
             ),
             (
-                r#"{"ratio":{"num":1,"den":2,"strict":true},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"ratio":{"num":1,"den":2,"strict":true},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 true,
             ),
             (
-                r#"{"ratio":{"num":2,"den":3},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"ratio":{"num":2,"den":3},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 true,
             ),
             // Exactly one threshold: both set, or neither.
             (
-                r#"{"n":1,"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"n":1,"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 false,
             ),
             (r#"{}"#, false),
             (
-                r#"{"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 false,
             ),
             // A malformed fraction.
             (
-                r#"{"ratio":{"num":1,"den":0},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"ratio":{"num":1,"den":0},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 false,
             ),
             (
-                r#"{"ratio":{"num":0,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"ratio":{"num":0,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 false,
             ),
             (
-                r#"{"ratio":{"num":3,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"ratio":{"num":3,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 false,
             ),
             // Strictly more than all of them: no vote count reaches it.
             (
-                r#"{"ratio":{"num":2,"den":2,"strict":true},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                r#"{"ratio":{"num":2,"den":2,"strict":true},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}}}"#,
                 false,
             ),
             // One member field for the whole role: arms may repeat or
             // inherit it, not replace it, and it must be at the top level.
             (
-                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","or":[{"className":"Reviewer","where":{"kind":"a"}},{"className":"Reviewer","didProperty":"agent"}]}}"#,
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"},"or":[{"className":"Reviewer","where":{"kind":"a"}},{"className":"Reviewer","didProperty":"agent"}]}}"#,
                 true,
             ),
             (
-                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","or":[{"className":"Reviewer","didProperty":"lead"}]}}"#,
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"},"or":[{"className":"Reviewer","didProperty":"lead"}]}}"#,
                 false,
             ),
             (
-                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","or":[{"className":"Reviewer","didProperty":"agent"},{"className":"Reviewer","where":{"kind":"a"}}]}}"#,
+                r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","or":[{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"}},{"className":"Reviewer","where":{"author":"did:key:admin","kind":"a"}}]}}"#,
                 false,
             ),
             // A `count` satisfied by zero grants lets agents vote whom no
             // query can enumerate.
             (
-                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"min":2}}}"#,
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"},"count":{"min":2}}}"#,
                 true,
             ),
             (
-                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"max":0}}}"#,
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"},"count":{"max":0}}}"#,
                 false,
             ),
             (
-                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"min":0}}}"#,
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"},"count":{"min":0}}}"#,
                 false,
             ),
             (
-                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","count":{"max":3}}}"#,
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":"did:key:admin"},"count":{"max":3}}}"#,
                 false,
             ),
             // A ratio is a fraction of a population: `fromRole` required,
@@ -4363,6 +4397,32 @@ mod tests {
             (
                 r#"{"ratio":{"num":1,"den":2},"fromRole":{"className":"Reviewer","where":{"agent":"$did"}}}"#,
                 false,
+            ),
+            // The role must say who may grant it: without a granter any
+            // member writes the member field for DIDs it chooses, and the
+            // electorate the threshold divides by never stands still. The
+            // granter is `where.author` — scoped over every `or` arm — or
+            // `didProperty: "author"`, a self-grant; an `or` whose arms each
+            // name one is a granter only when every arm does.
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent"}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"author","where":{"title":"lead"}}}"#,
+                true,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","or":[{"className":"Reviewer","where":{"author":"did:key:admin"}},{"className":"Reviewer","where":{"author":"did:key:lead"}}]}}"#,
+                true,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","or":[{"className":"Reviewer","where":{"author":"did:key:admin"}},{"className":"Reviewer","where":{"kind":"a"}}]}}"#,
+                false,
+            ),
+            (
+                r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"Reviewer","didProperty":"agent","where":{"author":{"in":["did:key:admin","did:key:lead"]}}}}"#,
+                true,
             ),
         ];
         for (json, ok) in cases {

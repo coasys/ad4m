@@ -193,7 +193,7 @@ await aliceP.addFlow(
 
 `fromRole` is a model query. `didProperty` names the property whose value is the voter's DID. For each voter the engine asks: is there a `HandoverReviewerRole` with `domain = "frontend"` and `agent = <this DID>`?
 
-The `n: 1` counts votes. A threshold can instead count the role: `ratio: { num: 1, den: 2, strict: true }` in place of `n` asks for a majority of the reviewers — whoever they are when the proposal is written, or when the run reaches the state if that is later — and `ratio: { num: 1, den: 1 }` asks for all of them. Reviewers count per DID and signers per person, so a person who is a reviewer under two DIDs raises the threshold but signs once. `ratio` requires `didProperty` (the engine must be able to enumerate the electorate) and accepts no `$did` form; [the Flows page](/flows#a-threshold-relative-to-the-role-ratio) has the rules.
+The `n: 1` counts votes. A threshold can instead count the role: `ratio: { num: 1, den: 2, strict: true }` in place of `n` asks for a majority of the reviewers — whoever they are when the proposal is written, or when the run reaches the state if that is later — and `ratio: { num: 1, den: 1 }` asks for all of them. Reviewers count per DID and signers per person, so a person who is a reviewer under two DIDs raises the threshold but signs once. `ratio` requires `didProperty` (the engine must be able to enumerate the electorate), accepts no `$did` form, and needs the role to name a granter — a `where.author`, or `didProperty: "author"` for a self-grant; [the Flows page](/flows#a-threshold-relative-to-the-role-ratio) has the rules.
 
 Bob gets a role instance. Alice does not:
 

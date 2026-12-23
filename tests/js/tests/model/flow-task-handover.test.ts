@@ -808,7 +808,7 @@ describe("flow task handover — WE-facing API with roles", function () {
           ratio: { num: 1, den: 1 },
           fromRole: {
             className: "HandoverReviewerRole",
-            where: { domain: "frontend" },
+            where: { domain: "frontend", author: aliceDid },
             didProperty: "agent",
           },
         },

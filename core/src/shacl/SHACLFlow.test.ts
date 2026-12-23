@@ -1196,7 +1196,11 @@ describe('SHACLFlow', () => {
       const flow = new SHACLFlow('Review', 'ns://');
       const rule: ConsensusRule = {
         ratio: { num: 1, den: 2, strict: true },
-        fromRole: { className: 'ns://Reviewer', didProperty: 'agent' },
+        fromRole: {
+          className: 'ns://Reviewer',
+          didProperty: 'agent',
+          where: { author: 'did:key:admin' },
+        },
       };
       flow.consensusRule = rule;
 
@@ -1234,6 +1238,8 @@ describe('SHACLFlow', () => {
       ['ratio role with count.min 0', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', count: { min: 0 } } }],
       ['ratio role with count.max and no min', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', count: { max: 3 } } }],
       ['ratio not an object', { ratio: 0.5, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['ratio role that names no granter', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent' } }],
+      ['ratio role whose or arm names no granter', { ratio: { num: 1, den: 1 }, fromRole: { className: 'ns://R', didProperty: 'agent', or: [{ className: 'ns://R', where: { author: 'did:key:admin' } }, { className: 'ns://R', where: { kind: 'a' } }] } }],
     ])('keeps a ratio consensusRule the executor refuses, so a re-add cannot remove the gate: %s', (_name, badRule) => {
       const flow = SHACLFlow.fromJSON({
         name: 'BadRatio',

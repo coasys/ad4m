@@ -660,9 +660,13 @@ async fn carried_role_evidence_has_no_status() {
 // Ratio thresholds
 // ---------------------------------------------------------------------------
 
-/// `every` — a `1/1` ratio — over the task's owners.
-const EVERY_OWNER: &str =
-    r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"ns://Task","didProperty":"owner"}}"#;
+/// `every` — a `1/1` ratio — over the task's owners, where `admin` alone
+/// may grant the role: a `ratio` rule refuses a role that names no granter.
+fn every_owner(admin: &str) -> String {
+    format!(
+        r#"{{"ratio":{{"num":1,"den":1}},"fromRole":{{"className":"ns://Task","didProperty":"owner","where":{{"author":"{admin}"}}}}}}"#
+    )
+}
 
 /// A `ratio` rule divides by the `fromRole` electorate the read-set carries,
 /// including members who never vote. Over one holder, `every` settles on the
@@ -672,7 +676,8 @@ const EVERY_OWNER: &str =
 async fn every_member_of_the_role_must_sign() {
     // One holder: `every` is their own vote.
     let mut f = seed_satisfied_fixture(None).await;
-    set_consensus_rule(&mut f, "delivery://Delivery.scoped", EVERY_OWNER).await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
     grant_owner_role(&mut f).await;
     tick().await;
     f.mint_one().await;
@@ -701,7 +706,8 @@ async fn every_member_of_the_role_must_sign() {
     // Two holders: this agent's vote is not `every` — the other member's
     // synced vote settles it.
     let mut g = seed_satisfied_fixture(None).await;
-    set_consensus_rule(&mut g, "delivery://Delivery.scoped", EVERY_OWNER).await;
+    let me = acting_did(&g);
+    set_consensus_rule(&mut g, "delivery://Delivery.scoped", &every_owner(&me)).await;
     grant_owner_role(&mut g).await;
     let peer = TestSigner::generate();
     g.link(TASK, "ns://owner", &literal(&peer.did), LinkStatus::Local)
@@ -728,7 +734,8 @@ async fn every_member_of_the_role_must_sign() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_electorate_is_counted_as_of_the_proposal() {
     let mut f = seed_satisfied_fixture(None).await;
-    set_consensus_rule(&mut f, "delivery://Delivery.scoped", EVERY_OWNER).await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
     grant_owner_role(&mut f).await;
     tick().await;
     f.mint_one().await;

@@ -174,7 +174,9 @@ export interface ProducedByFlow {
  *
  * Exactly one of `n` and `ratio` is set. `ratio` needs a `fromRole` whose
  * members the engine can enumerate (`didProperty`, not the per-candidate
- * `$did` form) and whose `count`, when set, has a `min` of at least 1. The
+ * `$did` form), whose `count`, when set, has a `min` of at least 1, and
+ * whose grants carry an authority: a `where.author` (on the role or on
+ * every `or` arm) or `didProperty: "author"`. The
  * holders are counted as of the proposal's time, but not before the flow
  * reached the state the transition leaves, and only their votes count; over
  * several proposals, those of the latest one voted on. A size of zero, or one
