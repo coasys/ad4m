@@ -379,7 +379,7 @@ async fn a_note_request_by_the_master_is_201_and_by_a_key_revoked_at_the_head_40
 
 /// A web page's key takes no note slot of the identity, and spends no token on trying.
 #[tokio::test]
-async fn a_note_request_by_a_browsers_key_is_403_and_redeems_nothing() {
+async fn a_note_request_by_a_sign_in_key_is_403_and_redeems_nothing() {
     let (t, server) = world().await;
     server.give("t-alice", "alice@example.org");
     let mut alice = Person::new("alice");
@@ -389,7 +389,7 @@ async fn a_note_request_by_a_browsers_key_is_403_and_redeems_nothing() {
         .link(
             &mut alice,
             &page_key,
-            ad4m_identity_core::link::OfferKind::Browser,
+            ad4m_identity_core::link::OfferKind::SignIn,
         )
         .await;
     let refused = ask_note(&t, &alice, &id, &page_key.key, "t-alice").await;

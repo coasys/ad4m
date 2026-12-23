@@ -128,8 +128,10 @@ impl CreateFlow {
     }
 
     /// The vouching token of the person's checked email, bound to this identity's DID, that
-    /// `finish` sends with event #0. A retry that finds the incept kept publishes it without
-    /// the token: the store redeems a token once, with the first send.
+    /// `finish` sends with event #0, and sends again with a retry that finds the incept kept: a
+    /// send the store did not commit leaves the token good (the vouching service answers the same
+    /// note for the same address and DID, also after it redeemed the token), and a send it did
+    /// not get leaves it unspent.
     pub fn vouched_by(&mut self, token: impl Into<String>) {
         self.vouch_token = Some(token.into());
     }
@@ -334,7 +336,7 @@ async fn publish_from_seed<R: ExecutorRpc>(
             }
             _ => None,
         };
-        let created = publish_kept(executor, vault, &status, pending, None).await?;
+        let created = publish_kept(executor, vault, &status, pending, vouch_token).await?;
         return Ok((created, installed));
     }
     if let Some(did) = status.did {
@@ -400,16 +402,19 @@ fn install(
 
 /// Finishes a `create` whose publish failed or went unanswered: publishes the incept the vault
 /// keeps for this executor again (the executor answers a repeat of a held log with its head).
-/// `None` when the vault keeps no such incept.
+/// `None` when the vault keeps no such incept. `vouch_token` goes with the incept, as in
+/// [`CreateFlow::vouched_by`]: a store that asks for one (`vouch-required`) is answered with a
+/// token for this incept's DID.
 pub async fn resume<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
     vault: &dyn Vault,
+    vouch_token: Option<&str>,
 ) -> Result<Option<Created>, ClientError> {
     let status = executor.status().await?;
     let Some(pending) = pending_for(vault, &status.device_key)? else {
         return Ok(None);
     };
-    publish_kept(executor, vault, &status, pending, None)
+    publish_kept(executor, vault, &status, pending, vouch_token)
         .await
         .map(Some)
 }

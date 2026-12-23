@@ -318,6 +318,9 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - New directory ⇒ add an `AGENTS.md` (≤ 40 lines: purpose, files, entry points, invariants,
   "do not"). No `CLAUDE.md` (see the root `AGENTS.md`).
 - Mechanical moves and behaviour changes in separate commits.
+- A transaction of `Ad4mDb` begins with `db::begin_write` (immediate), never `unchecked_transaction`:
+  the key-log cache writes `ad4m_db.sqlite` through connections of its own, and a deferred
+  read-then-write transaction fails at once with `database is locked` while one of them commits.
 
 ## Lib-test prerequisites and target dirs
 

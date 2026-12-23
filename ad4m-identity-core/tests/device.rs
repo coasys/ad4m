@@ -37,7 +37,7 @@ fn sealed_ticket(log: &Log) -> (String, String) {
         log,
         ad4m_identity_core::link::Offer {
             device_key: Some(mk(&browser())),
-            ..link_offer(log, OfferKind::Browser)
+            ..link_offer(log, OfferKind::SignIn)
         },
     );
     let body = InboxBody::OfferTicket(Box::new(OfferTicket {
@@ -239,7 +239,7 @@ fn a_store_request_and_a_statement_are_signed_over_their_bytes() {
     assert_eq!(signed["statement"], statement);
     assert!(device::signed_statement(&statement, "nope").is_err());
     assert!(device::statement_bytes(&Value::Null).is_err());
-    // A browser's key signs no native statement.
+    // A sign-in key signs no native statement.
     let mut native = statement.clone();
     native["client"] = json!({"kind": "native"});
     assert_eq!(

@@ -824,9 +824,7 @@ async fn get_trusted_agents(
     _params: Value,
     _ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
-    let agents = crate::runtime_service::RuntimeService::with_global_instance(|runtime| {
-        runtime.get_trusted_agents()
-    });
+    let agents = crate::runtime_service::RuntimeService::trusted_agents();
     Ok(serde_json::to_value(agents)?)
 }
 
@@ -839,9 +837,7 @@ async fn add_trusted_agents(params: Value, _ctx: Arc<RequestContext>) -> Result<
         runtime.add_trusted_agent(body.agents);
     });
 
-    let result = crate::runtime_service::RuntimeService::with_global_instance(|runtime| {
-        runtime.get_trusted_agents()
-    });
+    let result = crate::runtime_service::RuntimeService::trusted_agents();
     Ok(serde_json::to_value(result)?)
 }
 
@@ -857,9 +853,7 @@ async fn delete_trusted_agents(
         runtime.remove_trusted_agent(body.agents);
     });
 
-    let result = crate::runtime_service::RuntimeService::with_global_instance(|runtime| {
-        runtime.get_trusted_agents()
-    });
+    let result = crate::runtime_service::RuntimeService::trusted_agents();
     Ok(serde_json::to_value(result)?)
 }
 

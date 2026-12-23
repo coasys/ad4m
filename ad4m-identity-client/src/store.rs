@@ -972,7 +972,7 @@ impl ViaStore {
 
     /// This device key's position in its identity's log: `scid`, `key_id` and the verified
     /// head a signed request names. `409 no-identity` when the key speaks for no log's
-    /// identity, or is no longer valid without the bot or the browser mark at its head — as the executor's
+    /// identity, or is no longer valid without the bot or the sign-in mark at its head — as the executor's
     /// `bound_position`.
     async fn position(&self) -> Result<Position, RpcError> {
         if !self.trusted() {

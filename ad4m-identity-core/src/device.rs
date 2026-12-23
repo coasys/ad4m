@@ -17,8 +17,8 @@
 //! inbox ([`open_message`]) and the record key ([`open_record`]). The Ed25519 signing key never
 //! comes here: no function takes or returns its private bytes.
 //!
-//! A browser's key signs web logins only: [`statement_bytes`] gives no bytes for a native
-//! statement, and the log marks the key as a browser's, so an executor refuses one.
+//! A sign-in key signs web logins only (the host's rule): [`statement_bytes`] gives no bytes for a native
+//! statement, and the log marks the key as a sign-in key, so an executor refuses one.
 
 use std::fmt;
 
@@ -143,7 +143,7 @@ pub fn new_code_chain<R: CryptoRng + RngCore>(rng: &mut R) -> link::CodeChain {
     link::CodeChain::new(seed)
 }
 
-/// The device string the holder scans: `coasys:device:1:…`. It says `kind: "browser"`. `commit` is [`link::CodeChain::commit`]
+/// The device string the holder scans: `coasys:device:1:…`. It says `kind: "sign-in"`. `commit` is [`link::CodeChain::commit`]
 /// of the chain the device keeps for this string. `hint` is cut to 64 characters.
 #[allow(clippy::too_many_arguments)]
 pub fn device_string(
@@ -156,7 +156,7 @@ pub fn device_string(
     store: &str,
 ) -> Result<String, Failure> {
     let string = DeviceString {
-        kind: ShownBy::Browser,
+        kind: ShownBy::SignIn,
         sign: sign.to_string(),
         enc: enc.to_string(),
         r: r.to_string(),
@@ -251,8 +251,8 @@ pub fn open_message(
 
 /// What `payload` asks of the device `me` (its signing multikey), checked against the log `chain`
 /// of the identity the payload names, at `now`: the sender is a master key of the log and its
-/// signature verifies, and a ticket's signed offer holds, is bound to `me` and adds a browser's key
-/// (`NotABrowserOffer`): a page takes no key that acts as the person.
+/// signature verifies, and a ticket's signed offer holds, is bound to `me` and adds a sign-in key
+/// (`NotASignInOffer`): a page takes no key that acts as the person.
 pub fn check_message(
     payload: &InboxPayload,
     me: &str,
@@ -261,11 +261,11 @@ pub fn check_message(
 ) -> Result<Accept, Failure> {
     let accept = inbox::check_payload(payload, me, chain, now)?;
     if let Accept::ClaimOffer(ticket) = &accept {
-        if ticket.signed_offer.offer.kind != OfferKind::Browser {
+        if ticket.signed_offer.offer.kind != OfferKind::SignIn {
             return Err(Failure {
                 code: "link",
-                reason: "NotABrowserOffer".into(),
-                detail: "the offer adds a key that is not marked as a browser's".into(),
+                reason: "NotASignInOffer".into(),
+                detail: "the offer adds a key that is not marked as a sign-in key".into(),
             });
         }
     }
@@ -341,7 +341,7 @@ pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str, reveal:
         offer_id,
         device_key,
         Some(link::Scanned {
-            kind: ShownBy::Browser,
+            kind: ShownBy::SignIn,
             r,
             reveal,
         }),
@@ -350,7 +350,7 @@ pub fn match_code(scid: &str, offer_id: &str, device_key: &str, r: &str, reveal:
 
 /// The bytes the device key signs for a key statement (`coasys:session`): a login or a renewal
 /// at an executor. `statement` is the executor's `KeyStatement`, absent members left out. Refused
-/// unless it is a `client: web` statement (`NotWeb`): a browser's key signs no native login.
+/// unless it is a `client: web` statement (`NotWeb`): a sign-in key signs no native login.
 pub fn statement_bytes(statement: &Value) -> Result<Vec<u8>, Failure> {
     web_only(statement)?;
     signing_bytes(SESSION_DOMAIN, statement).map_err(malformed)
@@ -362,7 +362,7 @@ fn web_only(statement: &Value) -> Result<(), Failure> {
         return Err(Failure {
             code: "statement",
             reason: "NotWeb".into(),
-            detail: "a browser's key signs a web login only, never a native one".into(),
+            detail: "a sign-in key signs a web login only, never a native one".into(),
         });
     }
     if !matches!(member("/purpose"), Some("login" | "renew")) {

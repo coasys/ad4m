@@ -418,7 +418,7 @@ impl<'a> Sealer<'a> {
 
 /// The device key `key_id` of `chain` that may be sent the master key: valid at the head,
 /// with an `enc` key, and let keep it by the log `events` (`chain`'s events,
-/// [`may_keep_master`], which lets no bot's and no browser's key). Answers its signing key and `enc` key.
+/// [`may_keep_master`], which lets no bot's and no sign-in key). Answers its signing key and `enc` key.
 fn keeper<'c>(
     events: &[Event],
     chain: &'c KelChain,

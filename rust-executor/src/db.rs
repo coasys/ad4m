@@ -240,6 +240,15 @@ fn model_from_row(row: &rusqlite::Row) -> rusqlite::Result<Model> {
     })
 }
 
+/// A transaction on `conn` that takes the write lock when it begins. The executor's database
+/// file is written by other connections too (the key-log cache's), and a deferred transaction
+/// that reads first and writes later fails at once with `database is locked` when another
+/// connection is about to commit: SQLite does not wait for a lock it could deadlock on. An
+/// immediate transaction waits for the other writer up to the busy timeout.
+pub(crate) fn begin_write(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+}
+
 lazy_static! {
     static ref AD4M_DB_INSTANCE: Arc<Mutex<Option<Ad4mDb>>> = Arc::new(Mutex::new(None));
 }
@@ -1073,7 +1082,7 @@ impl Ad4mDb {
             [],
             |row| row.get(0),
         )?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         if has_user_email {
             tx.execute(
                 "UPDATE notifications SET owner_did = (SELECT NULLIF(did, '') FROM users WHERE email = user_email)
@@ -1541,7 +1550,7 @@ impl Ad4mDb {
     /// nothing: a failed delete leaves the handle row too, so a caller that looks for the handle
     /// finds the perspective is not gone.
     pub fn remove_perspective(&self, uuid: &str) -> Ad4mDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         delete_perspective_rows(&tx, uuid)?;
         tx.commit()?;
         Ok(())
@@ -1551,7 +1560,7 @@ impl Ad4mDb {
     /// transaction on the owners as they are now. The last owner is not taken out: the caller
     /// deletes the perspective, and a delete that fails leaves the owner for the retry to find.
     pub fn leave_perspective_owner(&self, uuid: &str, did: &str) -> Ad4mDbResult<OwnerLeave> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         let owners_json: Option<String> = tx
             .query_row(
                 "SELECT owners FROM perspective_handle WHERE uuid = ?1",
@@ -1666,7 +1675,7 @@ impl Ad4mDb {
         fired: &[String],
         at: &str,
     ) -> Ad4mDbResult<(Option<FlowReplicaStateRow>, Vec<String>)> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         let before = tx
             .query_row(
                 FLOW_REPLICA_ROW_SQL,
@@ -2983,7 +2992,7 @@ impl Ad4mDb {
             || data.contains_key("unyt_settlements")
             || data.contains_key("payment_requests");
         if restores_billing {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = begin_write(&self.conn)?;
             self.import_billing(data, &mut result)?;
             tx.commit()?;
         }
@@ -3917,7 +3926,7 @@ impl Ad4mDb {
         summary: Option<&str>,
     ) -> Ad4mDbResult<(i64, f64)> {
         Self::validate_credit_amount(amount)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
 
         // Deduct credits, clamped to 0 (never negative).
         // Any user with credits > 0 is charged; the balance floors at 0.
@@ -4094,7 +4103,7 @@ impl Ad4mDb {
     // Host rates management functions
 
     pub fn set_host_rates(&self, rates: &[(String, f64)]) -> Ad4mDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         tx.execute("DELETE FROM host_rates", [])?;
         let mut stmt =
             tx.prepare("INSERT INTO host_rates (description, price_in_hot) VALUES (?1, ?2)")?;
@@ -4361,7 +4370,7 @@ impl Ad4mDb {
     /// Delete `remove` and upsert `write` in one transaction: a failure part-way
     /// leaves no half-written settings.
     pub fn replace_settings(&self, remove: &[&str], write: &[(&str, &str)]) -> Ad4mDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_write(&self.conn)?;
         for key in remove {
             Self::delete_setting_on(&tx, key)?;
         }

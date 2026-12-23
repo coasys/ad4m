@@ -18,7 +18,7 @@ impl Ad4mDb {
     /// (`ai_sessions.owner_did`; their messages follow by session), compute log and payment
     /// requests. The main agent's rows have no DID (`NULL`) and stay. Answers how many moved.
     pub fn move_agent_owned_rows(&self, old: &str, new: &str) -> Ad4mDbResult<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let mut moved = 0;
         for (table, column) in [
             ("tasks", "agent_did"),
@@ -40,7 +40,7 @@ impl Ad4mDb {
     /// row `new` already has is newer (the key changed before `new` wrote anything): it stays,
     /// and the old one beside it goes, so a later re-key does not carry it over the newer one.
     pub fn move_flow_rows(&self, old: &str, new: &str) -> Ad4mDbResult<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let mut moved = 0;
         for (table, key) in [
             ("flow_replica_state", "instance"),

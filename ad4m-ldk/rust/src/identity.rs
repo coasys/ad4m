@@ -225,7 +225,9 @@ pub enum OfferKind {
     Device,
     Node,
     Bot,
-    Browser,
+    /// A key that only proves the person is here; serialised `"sign-in"`.
+    #[serde(rename = "sign-in")]
+    SignIn,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -455,7 +457,7 @@ pub struct SealedRecord {
     pub recovery_attestation: Option<RecoveryAttestation>,
     pub nonce: String,
     pub ciphertext: String,
-    /// The writer's key id: a device key without the bot or the browser mark, or the current master.
+    /// The writer's key id: a device key without the bot or the sign-in mark, or the current master.
     pub signer: String,
     /// That key over the envelope (`coasys:private-record`).
     pub sig: String,

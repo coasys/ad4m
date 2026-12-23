@@ -38,7 +38,7 @@ const sign = async (bytes) =>
   proofValue(new Uint8Array(await crypto.subtle.sign("Ed25519", key.privateKey, bytes)));
 const me = ed25519Multikey(new Uint8Array(await crypto.subtle.exportKey("raw", key.publicKey)));
 const enc = EncKey.generate(), r = newR(), codes = new CodeChain(); // `codes`: one per device string
-const qr = deviceLink(deviceString(me, enc.multikey(), r, codes.commit, now + 300, "Firefox", storeUrl)); // 1; the string says it is a browser's
+const qr = deviceLink(deviceString(me, enc.multikey(), r, codes.commit, now + 300, "Firefox", storeUrl)); // 1; the string says `kind: "sign-in"`
 // 3. Poll GET /v1/inbox/pre/{address} with the header X-Coasys-Inbox:
 const address = preInboxAddress(me, r);
 const auth = { address, sign: me, store, method: "GET", path, nonce: newR(), expires: now + 60 };

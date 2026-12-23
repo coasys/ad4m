@@ -137,7 +137,7 @@ fn the_typed_code_adds_the_browsers_own_key_and_a_revoke_ends_it() {
     let chain = fold_json(&events).unwrap();
     assert_eq!(verify_offer(&requests.signed_offer, &chain, NOW), Ok(()));
     let offer = &requests.signed_offer.offer;
-    assert_eq!(offer.kind, OfferKind::Browser);
+    assert_eq!(offer.kind, OfferKind::SignIn);
     assert_eq!(offer.device_key, Some(computer.key.key()));
     assert_eq!(link.offer_id(), offer.offer_id);
     assert_eq!(link.expires(), NOW + BROWSER_LINK_TTL_S);
@@ -160,8 +160,8 @@ fn the_typed_code_adds_the_browsers_own_key_and_a_revoke_ends_it() {
         .unwrap()
         .clone();
     assert!(chain.state().key_valid_at(&id, chain.head().seq));
-    // The master key signed the browser mark with it: what the key signs is not the person's word.
-    assert!(chain.state().is_browser(&id) && !chain.state().speaks_for_person(&id));
+    // The master key signed the sign-in mark with it: what the key signs is not the person's word.
+    assert!(chain.state().is_sign_in(&id) && !chain.state().speaks_for_person(&id));
     // The log does not let this key keep the master key.
     let typed_events: Vec<Event> = linked
         .iter()
@@ -296,7 +296,7 @@ fn a_store_cannot_swap_the_key_or_skip_the_code() {
         link.check_claim(&swapped, NOW + 1).unwrap_err().reason,
         "bound"
     );
-    // The host path, which asks for no code, takes no scanned browser's offer.
+    // The host path, which asks for no code, takes no scanned sign-in offer.
     for refused in [
         holder::check_claim(&requests.signed_offer, &view).err(),
         holder::sign_add(&master, &events, &requests.signed_offer, &view).err(),
@@ -312,12 +312,12 @@ fn an_unmarked_key_has_no_way_through_this_link() {
     let (master, events) = phone();
     let computer = Computer::new(11);
     let mut string = DeviceString::parse(&computer.string(NOW + 300)).unwrap();
-    assert_eq!(string.kind, ShownBy::Browser);
+    assert_eq!(string.kind, ShownBy::SignIn);
     string.kind = ShownBy::Device;
     let refused = open(&master, &events, &string.encode(), false)
         .err()
         .unwrap();
-    assert_eq!(refused.reason, "NotABrowser");
+    assert_eq!(refused.reason, "NotASignIn");
 
     let (_, requests) = open(&master, &events, &computer.string(NOW + 300), false).unwrap();
     let chain = fold_json(&events).unwrap();
@@ -347,7 +347,7 @@ fn an_unmarked_key_has_no_way_through_this_link() {
         &signer,
     );
     let refused = device::check_message(&payload.unwrap(), &me, &chain, NOW).unwrap_err();
-    assert_eq!(refused.reason, "NotABrowserOffer");
+    assert_eq!(refused.reason, "NotASignInOffer");
 }
 
 /// An attacker reads the real QR code and shows the phone its own. It needs the real computer to

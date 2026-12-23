@@ -117,7 +117,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
     /// the offer is bound to its signing key: only that key may claim it, its
     /// [`LinkFlow::ticket`] goes to the device's pre-join inbox ([`LinkFlow::scan`] does both),
     /// and the claim must open the string's `commit`, which the match code covers. A `device` string
-    /// of another kind than the offer's (`kind` is `Browser` for a browser's string, and only for
+    /// of another kind than the offer's (`kind` is `SignIn` for a browser's string, and only for
     /// one: [`link::ShownBy::offer_kind`]) opens no offer. A `device` string past its `exp` opens no
     /// offer.
     #[allow(clippy::too_many_arguments)]
@@ -388,7 +388,7 @@ impl<'a, R: ExecutorRpc> LinkFlow<'a, R> {
 
     /// Waits until the offer is claimed; fails when it ends unclaimed (expired, cancelled,
     /// superseded) or expires. A claim whose co-signature does not cover the view the store
-    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`; a browser's
+    /// answered (another `encKey` or `canKeepMaster`) is `ClientError::Link(LinkError::CoSig)`; a sign-in
     /// claim that asks for the master key is `LinkError::KeepMaster`.
     pub async fn wait_for_claim(&self) -> Result<Claimed, ClientError> {
         let (_, mut chain) = master_log_of(self.executor, self.vault, &self.did).await?;

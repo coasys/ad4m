@@ -76,7 +76,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   lives in the pending entry); a wrong try spends the code. **A web login never holds the
   operator role**, also on the operator record's identity: it gets the grant of the agent that
   speaks for the identity, within the capabilities it asked for (`not-known` when none does).
-  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. A web statement is signed by a master key (`SessionKey::master`): `may_sign_for` admits a master only for a web statement, so a native statement from it is refused and a master never gets the operator role. A linked browser's key carries the browser mark in the log (`SessionKey::browser`): `may_sign_for` and `role_for` treat it like a master, and `KeyState::speaks_for_person` is false for it, so no link or agent record under it counts as the person's. A rotated-away master reads as revoked and ends its grants. A web renewal statement
+  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. A web statement is signed by a master key (`SessionKey::master`): `may_sign_for` admits a master only for a web statement, so a native statement from it is refused and a master never gets the operator role. A linked browser's sign-in key carries the sign-in mark in the log (`SessionKey::sign_in`): `may_sign_for` and `role_for` treat it like a master, and `KeyState::speaks_for_person` is false for it, so no link or agent record under it counts as the person's. A rotated-away master reads as revoked and ends its grants. A web renewal statement
   must name that origin (`grant`; a native statement never renews a web grant).
   A login for a key the cached log does not list reads the store once more, at most once per
   identity per `UNLISTED_READ_FLOOR` (`Resolver::unlisted_read_due`). `agent.signSessionStatement`
@@ -331,8 +331,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   profile's verdict: a revocation the refresh brings in does not touch a profile anchored
   before it. Offline policy: when that refresh fails (the store unreachable or behind, a
   conflict, a fork) the cached trusted head
-  answers, and the failed attempt counts as the window's read, so an unreachable store is tried
-  once per window per log, not on every read.
+  answers. `Resolver::prepare` reads a log whose head the store confirmed once per window; one it
+  did not confirm (a failed read, an unreachable store) again after `REFRESH_RETRY` (5 s), so a
+  signal waits for no more than that, and a store down is not asked on every batch.
 - An agent keeps the first identity it joined (`identity_agents`); `agent.status` and
   `agent.get` carry it as `identity` only while the agent speaks for it
   (`IdentityService::identity_of`: `key_speaks_for` at the trusted seq, no store read), so after
@@ -396,7 +397,25 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   bytes the proof names, then `verdict::judge` on what the key map holds. The check does no
   I/O, so it runs the same in the store, in flows and in every recompute.
   `identity::prepare_link_signers` fills the key map first (`persist_link_diff`, the
-  re-check).
+  re-check). A signal an agent of this executor signs and routes to its own agents
+  (`sendSignal`, `sendBroadcast`: the local delivery and the loopback) is judged on the own
+  exemption (`PerspectiveExpression::verify_own_signatures`, `check_signed_own`), and
+  `build_signed_perspective` decorates its links the same way, so the envelope the receiver
+  recomputes matches. Any other telepresence signal is judged the same way as a link: `handle_telepresence_signal_from_link_language`
+  verifies on the key map at once, and a signal whose signature holds but is not `valid`
+  (`PerspectiveExpression::awaits_signer_logs`) is judged again after
+  `identity::prepare_signers` read its signers' logs. That happens in
+  `perspectives/signal_queue.rs`: per sender (link language + author DID) one queue and one
+  drain task, so signals of a sender with one waiting queue behind it and publish in arrival
+  order. Each read runs in a task of its own that nothing aborts, with one read per signer
+  in flight for the whole executor (`Resolver::prepare` does not coalesce concurrent reads
+  of one key; the queue does): a drain that needs a signer being read waits on that read.
+  At most 64 signals wait per sender, 64 senders per link language and 1024 senders at once
+  (the newest signal over a limit is dropped). The 3 s limit bounds only the drain's wait:
+  past it the signals still waiting publish in order as the key map judges them
+  (unverified), and the read goes on, caches the log and notes a failure in the resolver, so
+  the next signal of that signer needs no read. The read's `PendingHold` goes to each drain
+  that waited for it, which keeps it while it judges its signal.
 - **The rules** (`judge`). A bad signature: `invalid`. No anchor and no log that lists the
   key: `valid`, as before key logs. No anchor and a log lists the key: judged as anchored at
   the seq that added the key. With an anchor: no log lists the key, `invalid`; nothing known
@@ -431,7 +450,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   counts (`valid`) only when the store confirmed the signer's trusted head (`accept`,
   `KeyMap::note_confirmed`) less than `ADMIT_FRESHNESS` ago, whatever its anchor: an older
   head may miss a revocation of the key. Otherwise the link is `cantCheck`, and `prepare`
-  re-reads the log (at most once per window); with the store unreachable it stays
+  re-reads the log (once per window, or every `REFRESH_RETRY` while the head stays
+  unconfirmed); with the store unreachable it stays
   `cantCheck` and the 60 s re-check tries again. Exempt: a link this executor signs during
   the call that writes it (`addLink`, `addLinks`, `linkMutations`, `updateLink`, `commitBatch`
   and the paths through them — `check_signed_own`, the store's `own` write), so local links

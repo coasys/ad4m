@@ -236,13 +236,13 @@ fn the_json_ld_form_has_a_fixed_member_order() {
 }
 
 #[test]
-fn a_browsers_key_authenticates_and_asserts_nothing() {
+fn a_sign_in_key_authenticates_and_asserts_nothing() {
     let mut log = Log::new();
-    log.add(KeyLife::Browser);
+    log.add(KeyLife::SignIn);
     let (doc, _) = did_document(&log.chain, None, &[]).unwrap();
     let id = format!("#d{}", log.chain.state().keys.len());
     let marked = serde_json::to_value(method(&doc, &id)).unwrap();
-    assert_eq!(marked["coasys:browser"], json!(true));
+    assert_eq!(marked["coasys:signIn"], json!(true));
     assert!(doc.authentication.contains(&id));
     assert!(!doc.assertion_method.contains(&id) && !doc.capability_invocation.contains(&id));
 }
@@ -268,7 +268,7 @@ fn the_context_file_defines_every_extension_term_under_the_context_url() {
     assert_eq!(context["coasys"], json!(format!("{COASYS_CONTEXT}#")));
 
     // Every member a method carries beyond the DID Core and Multikey contexts is defined.
-    for name in ["coasys:bot", "coasys:browser"] {
+    for name in ["coasys:bot", "coasys:signIn"] {
         let term = &context[name];
         assert_eq!(term["@id"], json!(name));
         assert_eq!(

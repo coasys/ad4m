@@ -7,8 +7,8 @@
       "@id": "coasys:bot",
       "@type": "http://www.w3.org/2001/XMLSchema#boolean"
     },
-    "coasys:browser": {
-      "@id": "coasys:browser",
+    "coasys:signIn": {
+      "@id": "coasys:signIn",
       "@type": "http://www.w3.org/2001/XMLSchema#boolean"
     }
   }

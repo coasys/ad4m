@@ -1,7 +1,7 @@
 # @coasys/connect
 
 Sign a web app in with the person's master key. A web-only person's key is sealed on the coasys.id
-site (or signs with a linked browser's own key; the app's page never holds a key). The library makes the PKCE verifier, opens
+site (or signs with a linked browser's own sign-in key; the app's page never holds a key). The library makes the PKCE verifier, opens
 `{authDomain}/connect` in a popup from the app's click, takes the one-time code the site answers
 by `postMessage`, redeems it at the executor and renews the session. The app gets an
 authenticated `Ad4mClient`. The token stays in memory.

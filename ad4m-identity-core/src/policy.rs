@@ -88,8 +88,8 @@ pub enum FoldError {
     KeyIdOrder { want: KeyId, got: KeyId },
     #[error("BotInIncept: an incept lists no bot key")]
     BotInIncept,
-    #[error("BrowserInIncept: an incept lists no browser key")]
-    BrowserInIncept,
+    #[error("SignInInIncept: an incept lists no sign-in key")]
+    SignInInIncept,
     #[error("AddNotOne: an add lists exactly one key")]
     AddNotOne,
     #[error("NextMismatch: master and salt do not hash to the committed next key")]
@@ -159,7 +159,7 @@ impl FoldError {
             FoldError::DuplicateKey(_) => "DuplicateKey",
             FoldError::KeyIdOrder { .. } => "KeyIdOrder",
             FoldError::BotInIncept => "BotInIncept",
-            FoldError::BrowserInIncept => "BrowserInIncept",
+            FoldError::SignInInIncept => "SignInInIncept",
             FoldError::AddNotOne => "AddNotOne",
             FoldError::NextMismatch => "NextMismatch",
             FoldError::Ended => "Ended",
@@ -261,7 +261,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
             unlinked: None,
             revoked_since: None,
             bot: false,
-            browser: false,
+            sign_in: false,
         }],
         next: Some(next.clone()),
         keys: BTreeMap::new(),
@@ -272,7 +272,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         match key.life {
             KeyLife::Standing => {}
             KeyLife::Bot => return Err(FoldError::BotInIncept),
-            KeyLife::Browser => return Err(FoldError::BrowserInIncept),
+            KeyLife::SignIn => return Err(FoldError::SignInInIncept),
         }
         insert_key(&mut state, key, 0, replay)?;
     }
@@ -374,7 +374,7 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 unlinked: None,
                 revoked_since: None,
                 bot: false,
-                browser: false,
+                sign_in: false,
             });
             state.next = next.clone();
             if next.is_none() {
@@ -463,7 +463,7 @@ fn insert_key(
             unlinked: None,
             revoked_since: None,
             bot: key.life == KeyLife::Bot,
-            browser: key.life == KeyLife::Browser,
+            sign_in: key.life == KeyLife::SignIn,
         },
     );
     Ok(())

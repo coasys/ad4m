@@ -240,7 +240,7 @@ pub fn verify(text: &str, scid: Option<&str>, trusted: &[Multikey]) -> Result<Ke
                 key: k.sign.clone(),
                 kind: match k.life() {
                     KeyLife::Standing => "device",
-                    KeyLife::Browser => "browser",
+                    KeyLife::SignIn => "sign-in",
                     KeyLife::Bot => "bot",
                 },
             })

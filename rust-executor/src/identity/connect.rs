@@ -1,7 +1,7 @@
 //! Connect on the web: what a browser login (`client: web`) needs beyond a native one.
 //!
 //! A web page never gets its token from `user.loginWithKey`. The app's signer (in the
-//! app's own page) signs the statement with the person's browser key, the executor checks it as any key login
+//! app's own page) signs the statement with the person's sign-in key, the executor checks it as any key login
 //! and mints the grant, but keeps the token: the answer is a one-time code. The app's
 //! connect library holds a PKCE `codeVerifier` the signer never saw, and `user.redeemCode` gives the token for
 //! the code only with the verifier whose SHA-256 is the statement's `codeChallenge`.

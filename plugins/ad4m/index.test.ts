@@ -77,6 +77,7 @@ import ad4mPlugin, {
   restoreSavedSubscriptions,
   retryParkedSubscriptions,
   savedByAnOlderExecutor,
+  DEPRECATED_CONFIG_KEYS,
 } from "./index";
 import { STATIC_TOOL_DEFS } from "./staticToolDefs";
 import { WakerSubscriptionManager, hintFor } from "./wakerSubscriptionManager";
@@ -1944,6 +1945,52 @@ describe("ad4mPlugin", () => {
     await expect(withTimeout(Promise.resolve("ok"), 1000, "[test] fast")).resolves.toBe(
       "ok",
     );
+  });
+
+  it("accepts the removed multi-user keys in its schema, ignores them and warns", async () => {
+    // The schema is strict (additionalProperties false), and OpenClaw refuses a
+    // config that fails it, which stops the whole Gateway. `ad4m-setup` once
+    // wrote multiUser and email into configs, so the keys stay in the schema.
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "openclaw.plugin.json"), "utf8"),
+    );
+    expect(manifest.configSchema.additionalProperties).toBe(false);
+    for (const key of DEPRECATED_CONFIG_KEYS) {
+      expect(manifest.configSchema.properties[key]?.deprecated, key).toBe(true);
+    }
+    expect(manifest.uiHints.password?.sensitive).toBe(true);
+
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No executor"));
+    const quiet = makeMockLogger();
+    await ad4mPlugin({
+      pluginConfig: { mode: "external", mcpEndpoint: "http://localhost:3001/mcp", token: "test-cred" },
+      logger: quiet,
+      registerTool: vi.fn(),
+      registerService: vi.fn(),
+      registerCli: vi.fn(),
+    });
+    expect(quiet.warn.mock.calls.some((c: any[]) => String(c[0]).includes("multi-user"))).toBe(false);
+
+    const logger = makeMockLogger();
+    await ad4mPlugin({
+      pluginConfig: {
+        mode: "external",
+        mcpEndpoint: "http://localhost:3001/mcp",
+        token: "test-cred",
+        multiUser: true,
+        email: "bot@example.com",
+        password: "not-a-real-password",
+      },
+      logger,
+      registerTool: vi.fn(),
+      registerService: vi.fn(),
+      registerCli: vi.fn(),
+    });
+    const warned = logger.warn.mock.calls.map((c: any[]) => String(c[0]));
+    const warning = warned.find((w) => w.includes("multi-user"));
+    expect(warning).toContain("multiUser, email, password");
+    // The warning names the keys, never their values.
+    expect(warned.join("\n")).not.toContain("not-a-real-password");
   });
 
   it("registers expected tools and services", async () => {

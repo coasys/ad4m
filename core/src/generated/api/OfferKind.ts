@@ -3,4 +3,4 @@
 /**
  * What an offer is for: `node` is an executor.
  */
-export type OfferKind = "device" | "node" | "bot" | "browser";
+export type OfferKind = "device" | "node" | "bot" | "sign-in";
