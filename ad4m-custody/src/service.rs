@@ -2468,7 +2468,9 @@ fn answer_ended(reply: &mut Reply, message: &str) {
 }
 
 /// What a cancelled email check says.
-const EMAIL_CANCELLED: &str = "The email check was cancelled. Nothing was made.";
+// Neutral on purpose: a check for a kept identity, or after a refused token, leaves that identity
+// kept, so "nothing was made" would not always be true.
+const EMAIL_CANCELLED: &str = "The email check was cancelled.";
 
 /// What the window is told when the store refused the token and the check starts again.
 const TOKEN_REFUSED: &str = "The email check ran out of time. Check your email address again.";

@@ -102,7 +102,6 @@ pub struct EmailListener {
     url: String,
     port: u16,
     answer: oneshot::Receiver<PageAnswer>,
-    deadline: Instant,
     task: JoinHandle<()>,
 }
 
@@ -142,12 +141,11 @@ impl EmailListener {
         let state = new_state();
         let url = page_url(site, did, &state, port)?;
         let (tx, answer) = oneshot::channel();
-        let task = tokio::spawn(serve(listener, port, state, tx));
+        let task = tokio::spawn(serve(listener, port, state, tx, Instant::now() + lifetime));
         Ok(EmailListener {
             url,
             port,
             answer,
-            deadline: Instant::now() + lifetime,
             task,
         })
     }
@@ -162,13 +160,11 @@ impl EmailListener {
         self.port
     }
 
-    /// Waits for the answer or the end of the listener's time. Safe to drop and call again
-    /// until it has answered; not to be called after it has.
+    /// Waits for the answer or the end of the listener's time, when the serving task closes the
+    /// port whether or not anyone waits. Safe to drop and call again until it has answered; not
+    /// to be called after it has.
     pub async fn answer(&mut self) -> PageAnswer {
-        tokio::select! {
-            answer = &mut self.answer => answer.unwrap_or(PageAnswer::TimedOut),
-            () = tokio::time::sleep_until(self.deadline) => PageAnswer::TimedOut,
-        }
+        (&mut self.answer).await.unwrap_or(PageAnswer::TimedOut)
     }
 }
 
@@ -217,17 +213,20 @@ pub fn page_url(site: &str, did: &str, state: &str, port: u16) -> Result<String,
 }
 
 /// Accepts connections until one carries the right answer, sends it, and returns, which closes
-/// the port. Each connection is read on its own, so a slow client holds no one up.
+/// the port. Each connection is read on its own, so a slow client holds no one up. At `deadline`
+/// it returns without an answer: the port closes, and the dropped sender reads as `TimedOut`.
 async fn serve(
     listener: TcpListener,
     port: u16,
     state: Zeroizing<String>,
     tx: oneshot::Sender<PageAnswer>,
+    deadline: Instant,
 ) {
     let host = format!("127.0.0.1:{port}");
     let mut connections: JoinSet<Option<(PageAnswer, TcpStream)>> = JoinSet::new();
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(deadline) => return,
             accepted = listener.accept() => {
                 // No limit on connections: with one, slow local clients could crowd out the
                 // browser's answer. Each connection ends within `IO_TIMEOUT`.
@@ -617,6 +616,22 @@ pub(crate) mod tests {
         let port = listener.port();
         drop(listener);
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_port_closes_at_the_deadline_with_nobody_waiting() {
+        // Nobody polls `answer()` and the handle is kept: the serving task still closes the port.
+        let listener = EmailListener::bind_for(
+            "https://dev.coasys.id",
+            "did:scid:coasys:1:abc",
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        let port = listener.port();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        drop(listener);
     }
 
     #[tokio::test]
