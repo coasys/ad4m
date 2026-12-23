@@ -227,6 +227,20 @@ The executor's agent language has to serve identity: the default mainnet agent l
 publish with "the agent language does not serve identity-append". ad4m's identity suite, and
 `tests/live.rs`, run the executor with the centralized agent language for that reason.
 
+## The email check
+
+`create` checks an email address before it makes the identity, when the executor's universe sets
+`identityServices` (`runtime.info`; `Platform` in `src/platform.rs` calls its
+`/api/vouch/email/start` and `/verify`). The check follows the confirmed words, because the DID is
+known from them and the executor's device key, and the vouching token is bound to the DID. Screens
+`enter-email` and `enter-email-code` take the inputs `email`, `email-code`, `new-code` and
+`change-email`. The one-use token goes with event #0 as `identity.publish`'s `vouchToken`. A
+universe without `identityServices` (`local`) asks for no email. A kept incept that is published
+again (see below) goes without a token, until the store answers `vouch-required` or `vouch` (not
+refused for good): `create` then offers the email check again for the pending DID and publishes
+the incept with the new token. The vouching service answers the same note for the same address
+and DID, so this always gets the person out.
+
 ## Pending identities
 
 `create` keeps the identity's incept in `<custody dir>/pending-incepts.json` until its publish is
@@ -310,21 +324,21 @@ still kept: without it the record cannot be read.
 The steps the main window may open (`IdentityStep`) besides `create`, `unlink` and `revoke`
 (of another device):
 
-| Step             | Where                          | What it does                                                                                                                                                    |
-| ---------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `add-device`     | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                           |
-| `add-bot`        | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                               |
-| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address) as a device: asks for an invite where the host wants one, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts) |
-| `scan-device`    | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer                                                                      |
-| `show-code`      | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                          |
-| `take-master`    | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                              |
-| `retry-send`     | a computer with the master key | "Send master key": unlocks and sends again each master key on the retry list                                                                                    |
-| `ask-master`     | a linked device                | "Ask for master key": posts a `send-master` request for a holder to answer                                                                                      |
-| `answer-request` | a computer with the master key | answers another device's `send-master` or `confirm-revoke` request, on the person's yes                                                                         |
-| `rename`         | a computer with the master key | names a device in the identity's private record                                                                                                                 |
-| `rotate-master`  | a device of the identity       | "Rotate master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                               |
-| `restore`        | a computer of no identity yet  | "Restore with recovery phrase": finds the identity, ticks its devices to lock out (with the "Missing since" time), rotates, revokes them and adds this computer |
-| `remove-master`  | a computer with the master key | on sign out: forgets this computer's copy of the master key; refused when it is the only copy                                                                   |
+| Step               | Where                          | What it does                                                                                                                                                                                                                                                                      |
+| ------------------ | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `add-device`       | a computer with the master key | gives a server an offer link (QR and text), then the match code, then signs the `add`                                                                                                                                                                                             |
+| `add-bot`          | a computer with the master key | `add-device` with a bot offer, which the bot claims itself; its key joins the log marked as a bot                                                                                                                                                                                 |
+| `add-cloud-device` | a computer with the master key | adds a host (Coasys cloud, or one by address) as a device: asks for an invite where the host wants one, then the host's managed agent claims the offer, the match code, and the `add` (see Cloud devices and hosts)                                                               |
+| `scan-device`      | a computer with the master key | "Enter code": takes the `coasys:device:1:…` code a new device shows and sends it the offer Also takes a browser's link (`https://<auth domain>/link#<code>`). The code says what shows it (`DeviceString::kind`): for a browser's the match screen carries `browser: true`, and the device is listed as a Browser that never gets the master key |
+| `show-code`        | a computer of no identity yet  | "Show code": its device code as a QR code and a copyable link, until a holder links it                                                                                                                                                                                            |
+| `take-master`      | a linked device                | "Accept master key": keeps the master key another device sent here                                                                                                                                                                                                                |
+| `retry-send`       | a computer with the master key | "Send master key": unlocks and sends again each master key on the retry list                                                                                                                                                                                                      |
+| `ask-master`       | a linked device                | "Ask for master key": posts a `send-master` request for a holder to answer                                                                                                                                                                                                        |
+| `answer-request`   | a computer with the master key | answers another device's `send-master` or `confirm-revoke` request, on the person's yes                                                                                                                                                                                           |
+| `rename`           | a computer with the master key | names a device in the identity's private record                                                                                                                                                                                                                                   |
+| `rotate-master`    | a device of the identity       | "Rotate master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                                                                                                                                                 |
+| `restore`          | a computer of no identity yet  | "Restore with recovery phrase": finds the identity, ticks its devices to lock out (with the "Missing since" time), rotates, revokes them and adds this computer                                                                                                                   |
+| `remove-master`    | a computer with the master key | on sign out: forgets this computer's copy of the master key; refused when it is the only copy                                                                                                                                                                                     |
 
 `restore` asks the executor whether this computer speaks for an identity twice: when the step starts,
 and again once the devices to lock out are chosen, right before the rotation. A computer that joined

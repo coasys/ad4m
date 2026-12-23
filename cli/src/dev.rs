@@ -69,7 +69,6 @@ pub async fn run(command: DevFunctions) -> Result<()> {
                 enable_multi_user: None,
                 enable_mcp: None,
                 mcp_port: None,
-                smtp_config: None,
                 pid_file: None,
                 ..Default::default()
             }));
@@ -236,7 +235,6 @@ pub async fn run(command: DevFunctions) -> Result<()> {
                 enable_multi_user: None,
                 enable_mcp: None,
                 mcp_port: None,
-                smtp_config: None,
                 pid_file: None,
                 ..Default::default()
             }));

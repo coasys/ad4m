@@ -51,7 +51,7 @@ fi
 # ── Agent auto-generation + auto-unlock ─────────────────────────────────────
 # On first boot, if AGENT_PASSPHRASE is set, auto-generate the agent.
 # On subsequent boots (agent already initialised), auto-unlock with the same
-# passphrase so multi-user signup/login (which requires the wallet's `main`
+# passphrase so multi-user key login (which requires the wallet's `main`
 # secret key to sign JWTs) works without a manual `agent unlock` step.
 # If AGENT_PASSPHRASE is not set and the agent is not yet initialised, the
 # container fails fast so the operator knows they forgot to supply it.
@@ -267,7 +267,7 @@ setup_global_space() {
     fi
 }
 
-# ── Auto-auth: inject ad4m-connect credentials into WE so it skips interactive login ──
+# ── Auto-auth: inject the admin credential into WE so it skips interactive login ──
 inject_we_auth() {
     local we_dist="/opt/ad4m/we-dist"
 
@@ -284,7 +284,9 @@ inject_we_auth() {
     local safe_cred
     safe_cred=$(printf '%s' "${ADMIN_CREDENTIAL}" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g" | sed 's/[\\&|]/\\&/g')
 
-    sed -i "s|</head>|<script id=\"__AD4M_AUTO_AUTH\">localStorage.setItem('ad4m-token','${safe_cred}');localStorage.setItem('ad4m-url',window.location.origin);</script></head>|" \
+    # WE's boot session (apps/we-web/src/platform/bootSession.ts): read once at start, never stored.
+    # Caddy serves the executor API on the page's origin.
+    sed -i "s|</head>|<script id=\"__AD4M_AUTO_AUTH\">window.__WE_AD4M_SESSION={url:window.location.origin,token:'${safe_cred}'};</script></head>|" \
       "${we_dist}/index.html"
     echo "Injected auto-auth credentials into WE frontend."
 }

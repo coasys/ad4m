@@ -53,8 +53,6 @@ pub mod ai_service;
 pub mod ai_sessions;
 #[path = "web/stubs/config_rpc.rs"]
 pub mod config_rpc;
-#[path = "web/stubs/email_service.rs"]
-pub mod email_service;
 #[path = "entanglement_service/mod.rs"]
 pub mod entanglement_service;
 #[path = "web/stubs/holochain_service.rs"]

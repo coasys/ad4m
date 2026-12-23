@@ -94,7 +94,7 @@ jobs:
             fi
           fi
 
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue; do
             NAME="$(node -p "require('./$dir/package.json').name")"
             if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
               PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"
@@ -305,6 +305,18 @@ jobs:
       - name: Build modules
         run: pnpm run build-npm-packages
 
+      # `@coasys/identity-wasm` is Rust built for wasm32, which `build-npm-packages` does not
+      # build. The wasm-bindgen CLI must be the version `Cargo.lock` pins; the build script
+      # refuses another.
+      - name: Set up Rust for the identity wasm package
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+
+      - name: Build identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run build
+
       - name: Change Package Visibility to Public
         run: |
           cd core
@@ -321,7 +333,7 @@ jobs:
           REPO_URL: https://github.com/${{ github.repository }}
         run: |
           GIT_HEAD="$(git rev-parse HEAD)"
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue; do
             GIT_HEAD="$GIT_HEAD" node -e "
               const fs = require('fs');
               const file = '$dir/package.json';
@@ -353,7 +365,7 @@ jobs:
           VERSION: ${{ steps.extract_version.outputs.version }}
         run: |
           COMMIT="$(git rev-parse HEAD)"
-          for dir in core ad4m-hooks/helpers connect ad4m-hooks/react ad4m-hooks/vue; do
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue; do
             NAME="$(node -p "require('./$dir/package.json').name")"
             if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
               PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"

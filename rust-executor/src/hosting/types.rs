@@ -23,7 +23,6 @@ pub enum HostRefusal {
     PinnedByConfig,
     NotAdmitted,
     NotATenant,
-    KeepDataUnavailable,
     Internal(String),
 }
 
@@ -47,7 +46,6 @@ impl HostRefusal {
             HostRefusal::PinnedByConfig => "pinned-by-config",
             HostRefusal::NotAdmitted => "not-admitted",
             HostRefusal::NotATenant => "not-a-tenant",
-            HostRefusal::KeepDataUnavailable => "keep-data-unavailable",
             HostRefusal::Internal(_) => "internal",
         }
     }
@@ -60,9 +58,7 @@ impl HostRefusal {
             | HostRefusal::InviteInvalid
             | HostRefusal::NotAdmitted
             | HostRefusal::NotATenant => 403,
-            HostRefusal::AlreadyATenant
-            | HostRefusal::PinnedByConfig
-            | HostRefusal::KeepDataUnavailable => 409,
+            HostRefusal::AlreadyATenant | HostRefusal::PinnedByConfig => 409,
             HostRefusal::HostFull | HostRefusal::StoreUnreachable => 503,
             HostRefusal::OfferInvalid => 400,
             HostRefusal::RateLimited { .. } => 429,
@@ -90,9 +86,6 @@ impl std::fmt::Display for HostRefusal {
             HostRefusal::PinnedByConfig => "the config file fixes this field",
             HostRefusal::NotAdmitted => "this tenant is held: only reads, exports, usage and leave",
             HostRefusal::NotATenant => "the session is the operator or the main agent",
-            HostRefusal::KeepDataUnavailable => {
-                "an email account has no key log to reattach kept data to: leave without keepData"
-            }
             HostRefusal::Internal(text) => text,
         };
         write!(f, "{}: {text}", self.code())

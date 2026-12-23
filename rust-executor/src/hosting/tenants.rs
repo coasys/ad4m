@@ -104,9 +104,6 @@ pub enum JoinRoute {
     },
     /// A guest's "Keep this" on this host.
     GuestClaim,
-    /// An email and password sign-up (`user.create`): an agent of this host with no key log,
-    /// so the sweep never asks the store about it.
-    Email,
 }
 
 impl JoinRoute {
@@ -126,7 +123,6 @@ impl JoinRoute {
             JoinRoute::Invite { .. } => "invite",
             JoinRoute::Rejoin { .. } => "rejoin",
             JoinRoute::GuestClaim => "guest-claim",
-            JoinRoute::Email => "email",
         }
     }
 }
@@ -296,17 +292,24 @@ impl RateLimiter {
     }
 }
 
-/// The `user.create` limiter of this executor: new email sign-ups per network address, as many
-/// as `host.join` allows.
-pub fn signup_limiter() -> &'static RateLimiter {
-    static LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| RateLimiter::new(JOINS_PER_HOUR, 3600))
+/// The environment variable that sets the joins per address and hour of a host, for a test
+/// host that takes in more people than a real address would bring.
+pub const JOINS_PER_HOUR_ENV: &str = "AD4M_JOINS_PER_HOUR";
+
+/// `value` (the variable's) as a join budget; `JOINS_PER_HOUR` when it is unset or not a number.
+pub(crate) fn joins_per_hour(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(JOINS_PER_HOUR)
 }
 
 /// The `host.join` limiter of this executor.
 pub fn join_limiter() -> &'static RateLimiter {
     static LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| RateLimiter::new(JOINS_PER_HOUR, 3600))
+    LIMITER.get_or_init(|| {
+        let value = std::env::var(JOINS_PER_HOUR_ENV).ok();
+        RateLimiter::new(joins_per_hour(value.as_deref()), 3600)
+    })
 }
 
 // ---- Invites --------------------------------------------------------------------------
@@ -688,6 +691,9 @@ fn activate_and_bind(
     }
     let promoted = promoted?;
     if promoted == Promotion::Done {
+        if let Some(device) = &row.device_did {
+            env.publish_profile(device);
+        }
         env.emit(HostEvent::TenantJoined {
             tenant_id: row.id.clone(),
             did_scid: row.did_scid.clone(),
@@ -1099,9 +1105,7 @@ async fn sweep_row(
                 report.expired.push(t.row.id.clone());
             }
         }
-        TenantState::Active | TenantState::Held
-            if check_active && JoinRoute::of(&t.row)? != JoinRoute::Email =>
-        {
+        TenantState::Active | TenantState::Held if check_active => {
             if let Some(device) = t.row.device_did.clone() {
                 if env.key_standing(&t.row.did_scid, &device).await == KeyStanding::Gone {
                     detach(env, &t.row, "revoked").await?;
@@ -1176,10 +1180,6 @@ pub async fn leave(
     let t = tenant(tenant_id)?.ok_or(HostRefusal::NotATenant)?;
     if !matches!(t.state, TenantState::Active | TenantState::Held) {
         return Err(HostRefusal::NotATenant);
-    }
-    // An email account has no key log to reattach kept data to: its leave deletes.
-    if keep_data && JoinRoute::of(&t.row)? == JoinRoute::Email {
-        return Err(HostRefusal::KeepDataUnavailable);
     }
     let Some(_running) = begin_leaving(tenant_id) else {
         return Err(HostRefusal::NotATenant);
@@ -1288,163 +1288,43 @@ fn tombstone(row: &TenantRow, now: u64) -> Result<(), HostRefusal> {
 
 /// `host.removeTenant` (AR-05 4.13.1): deletes a `Detached` tenant's data. `false` when there
 /// is no such record or it is deleted already; an `Active`, `Held` or `Pending` one is
-/// refused: the person leaves or revokes the key first.
+/// refused: the person leaves or revokes the key first. The one exception is a live record
+/// whose identity is no `did:scid`: an email account from before key logins, which nobody can
+/// sign in to or leave. Its removal ends its sessions and wallet key and deletes its data in
+/// one step, so the operator decides for each such tenant (after an export).
 pub async fn remove_tenant(env: &dyn HostEnv, tenant_id: &str) -> Result<bool, HostRefusal> {
     let Some(t) = tenant(tenant_id)? else {
         return Ok(false);
     };
-    match t.state {
-        TenantState::Deleted => Ok(false),
-        TenantState::Detached => {
-            let Some(_running) = begin_leaving(tenant_id) else {
-                return Err(HostRefusal::AlreadyATenant);
-            };
-            // The record leaves `detached` before any data is touched: a rejoin that got there
-            // first (the record is `pending` now) is not undone, and one that comes later finds
-            // a live record and joins nothing. The sweep finishes a removal that stops half way.
-            let removing = TenantRow {
-                state: TenantState::LeavingDelete.as_str().into(),
-                ..t.row.clone()
-            };
-            if !db_backend()
-                .transition_tenant(&t.row.id, &["detached"], &removing)
-                .map_err(db_err)?
-            {
-                return Err(HostRefusal::AlreadyATenant);
-            }
-            complete_leave(env, &t.row, false, "removed").await?;
-            Ok(true)
+    let from: &[&str] = match t.state {
+        TenantState::Deleted => return Ok(false),
+        TenantState::Detached => &["detached"],
+        TenantState::Active | TenantState::Held if !t.row.did_scid.starts_with("did:scid:") => {
+            &["active", "held"]
         }
-        _ => Err(HostRefusal::AlreadyATenant),
+        _ => return Err(HostRefusal::AlreadyATenant),
+    };
+    let Some(_running) = begin_leaving(tenant_id) else {
+        return Err(HostRefusal::AlreadyATenant);
+    };
+    // The record leaves its state before any data is touched: a rejoin that got there first
+    // (the record is `pending` now) is not undone, and one that comes later finds a live record
+    // and joins nothing. The sweep finishes a removal that stops half way.
+    let removing = TenantRow {
+        state: TenantState::LeavingDelete.as_str().into(),
+        ..t.row.clone()
+    };
+    if !db_backend()
+        .transition_tenant(&t.row.id, from, &removing)
+        .map_err(db_err)?
+    {
+        return Err(HostRefusal::AlreadyATenant);
     }
+    complete_leave(env, &t.row, false, "removed").await?;
+    Ok(true)
 }
 
 // ---- A claimed guest ----------------------------------------------------------------------
-
-/// The gate for a guest who kept their work (AR-05 4.5.7): checks 1, 3, 5, then 6 (only
-/// `Anyone` admits: a claim carries no invite) and 7. Called by the guest claim inside the
-/// executor, not an RPC method. The record keeps the guest's `users` account and wallet key;
-/// the guest's DID is its id.
-/// The admission of a person who signs up by email and password (`user.create`): the
-/// setting and the cap `host.join` checks, so both entrances admit the same people. An
-/// executor whose operator chose no policy is no host yet and keeps its sign-up open, as
-/// multi-user mode always had it.
-pub fn admit_email_signup() -> Result<(), HostRefusal> {
-    let Some(policy) = policy::chosen()? else {
-        return Ok(());
-    };
-    if policy.signup != SignupPolicy::Anyone {
-        // A sign-up carries no invite.
-        return Err(HostRefusal::SignupsClosed);
-    }
-    capacity_gate(policy.max_tenants, 0)
-}
-
-/// The `Active` record of the email sign-up `agent_did`, so it counts against the cap and
-/// `admit_call` sees it as every other tenant. Its identity is the agent's own DID. Not written
-/// here: `create_local_user` writes it in the transaction of the account's login, so a stop
-/// between the two leaves neither. `AlreadyATenant` when the identity has a live record.
-fn email_tenant_row(env: &dyn HostEnv, agent_did: &str) -> Result<TenantRow, HostRefusal> {
-    let now = env.now();
-    // The wallet key of the account, so a leave ends its sessions and destroys it.
-    let (key_name, _) = env.guest_device(agent_did).map_err(HostRefusal::internal)?;
-    if live_tenant_of(agent_did)?.is_some() {
-        return Err(HostRefusal::AlreadyATenant);
-    }
-    Ok(TenantRow {
-        id: format!("t-{}", uuid::Uuid::new_v4()),
-        did_scid: agent_did.to_string(),
-        device_key_name: Some(key_name),
-        device_did: Some(agent_did.to_string()),
-        state: TenantState::Active.as_str().into(),
-        joined_via: JoinRoute::Email.json(),
-        created_at: now,
-        activated_at: Some(now),
-        detached_at: None,
-        pending_expires_at: None,
-        moving_to: None,
-    })
-}
-
-/// The email sign-up as one step: the setting and the cap (unless `operator` adds the account),
-/// `create` (the account, which answers its DID and what `publish` needs) and the tenant
-/// record, all under the lock `host.join` takes its slot with, so concurrent sign-ups cannot
-/// pass the cap together. `create` makes the account's key, calls `record` with its DID for the
-/// tenant record, and writes that record and the login (the password row) in one transaction: a
-/// sign-up whose record is refused leaves no account anyone can sign in to, even when taking its
-/// key back out fails too, and a stop between the two writes leaves neither. `publish` (the
-/// account's shared records) runs only when every write is done.
-pub async fn sign_up_email_tenant<P, T>(
-    env: &dyn HostEnv,
-    operator: bool,
-    prepare: impl FnOnce() -> Result<(String, P), String>,
-    create: impl FnOnce(
-        P,
-        &mut dyn FnMut(&str) -> Result<Option<TenantRow>, String>,
-    ) -> Result<(String, T), String>,
-    publish: impl FnOnce(&str, T),
-) -> Result<String, HostRefusal> {
-    // A sign-up the setting refuses or the host is full for makes no key; the check is made
-    // again under the lock, which is the one that counts.
-    if !operator {
-        admit_email_signup()?;
-    }
-    // The account's key and its password hash take time and need no slot: they are made before
-    // the lock, which is held only around the cap check and the write.
-    let (prepared_did, prepared) = prepare().map_err(HostRefusal::internal)?;
-    let one_at_a_time = admission().await;
-    let admitted = || -> Result<(String, T), (Option<String>, HostRefusal)> {
-        if !operator {
-            admit_email_signup().map_err(|e| (Some(prepared_did.clone()), e))?;
-        }
-        // What `record` saw: the account's DID, or why it refused.
-        let mut account = None;
-        let mut refused = None;
-        let made = create(prepared, &mut |did| {
-            account = Some(did.to_string());
-            match email_tenant_row(env, did) {
-                Ok(row) => Ok(Some(row)),
-                Err(e) => {
-                    let message = e.to_string();
-                    refused = Some(e);
-                    Err(message)
-                }
-            }
-        });
-        made.map_err(|e| (account, refused.unwrap_or_else(|| HostRefusal::internal(e))))
-    };
-    let admitted = admitted();
-    drop(one_at_a_time);
-    match admitted {
-        Ok((did, made)) => {
-            publish(&did, made);
-            Ok(did)
-        }
-        Err((account, refusal)) => {
-            if let Some(did) = account {
-                undo_email_account(env, &did).await;
-            }
-            Err(refusal)
-        }
-    }
-}
-
-/// Removes the account and the key of an email sign-up whose record was not written. A wallet
-/// that names keys by email may have handed out a key another account holds (the sign-up
-/// cannot know), and destroys no key: the undo leaves it, as no login and no record of the
-/// sign-up was written.
-async fn undo_email_account(env: &dyn HostEnv, did: &str) {
-    if !env.owns_new_keys() {
-        return;
-    }
-    let undone = match env.guest_device(did) {
-        Ok((key_name, _)) => env.undo_first_join(did, Some((did, &key_name))).await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = undone {
-        log::error!("the account {did} of a failed sign-up was not removed: {e}");
-    }
-}
 
 /// Admits a guest whose claim of an identity was read. Under the admission lock it binds the
 /// guest's key first and writes the record second, and takes the bind out again when the record

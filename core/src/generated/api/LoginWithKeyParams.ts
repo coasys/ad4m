@@ -8,6 +8,8 @@ import type { SignedKeyStatement } from "./SignedKeyStatement";
 export type LoginWithKeyParams = { proof: SignedKeyStatement, 
 /**
  * The app the session is for: its name and the capabilities it asks for. The operator
- * role holds every capability whatever it asks.
+ * role holds every capability whatever it asks. For a web statement the capabilities
+ * and the app id are the signed statement's (`app`); this one carries the name,
+ * description and icon only, and no capabilities.
  */
 app: AuthInfoInput, };

@@ -184,28 +184,6 @@ macro_rules! ad4m_db_methods {
             fn ignore_unyt_settlement(&self, id: &str) -> Ad4mDbResult<()>;
             fn note_unyt_settlement_attempt(&self, id: &str) -> Ad4mDbResult<()>;
 
-            // Email verification and rate limits
-            fn create_verification_code(
-                &self,
-                email: &str,
-                verification_type: &str
-            ) -> Ad4mDbResult<String>;
-            fn verify_code(
-                &self,
-                email: &str,
-                code: &str,
-                verification_type: &str
-            ) -> Ad4mDbResult<bool>;
-            fn cleanup_expired_codes(&self) -> Ad4mDbResult<()>;
-            fn has_verification_code(&self, email: &str) -> Ad4mDbResult<bool>;
-            fn check_and_update_rate_limit(&self, email: &str) -> Ad4mDbResult<()>;
-            fn set_verification_code_expiry(
-                &self,
-                email: &str,
-                verification_type: &str,
-                expires_at: i64
-            ) -> Ad4mDbResult<()>;
-
             // Grants: one row per token the executor issued (db/grants.rs)
             fn add_grant(&self, grant: &GrantRow) -> Ad4mDbResult<()>;
             fn grants(&self) -> Ad4mDbResult<Vec<GrantRow>>;

@@ -308,32 +308,13 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
 }
 
 /// What a caller without a token may do: request a capability and read whether multi-user
-/// mode is on, plus sign up, log in and verify an email when it is. Reading users is left out,
-/// so anonymous callers cannot list them.
+/// mode is on. Reading users is left out, so anonymous callers cannot list them. An account
+/// opens by a key (`user.loginWithKey`, `host.join`), never by a call open to everyone.
 pub fn anonymous_capabilities() -> Vec<Capability> {
-    anonymous_capabilities_when(
-        crate::db_backend::db_backend()
-            .get_multi_user_enabled()
-            .unwrap_or(false),
-    )
-}
-
-/// [`anonymous_capabilities`] with multi-user mode on or off.
-pub fn anonymous_capabilities_when(multi_user_enabled: bool) -> Vec<Capability> {
-    if multi_user_enabled {
-        vec![
-            AGENT_AUTH_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_LOGIN_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_VERIFY_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY.clone(),
-        ]
-    } else {
-        vec![
-            AGENT_AUTH_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY.clone(),
-        ]
-    }
+    vec![
+        AGENT_AUTH_CAPABILITY.clone(),
+        RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY.clone(),
+    ]
 }
 
 /// The agent that a capability request names (#1399, D11, D16): `agent` is a managed user's
@@ -765,14 +746,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_user_management_login_capability_is_expected() {
-        let capability = &RUNTIME_USER_MANAGEMENT_LOGIN_CAPABILITY;
-        assert_eq!(capability.with.domain, "runtime.user_management");
-        assert_eq!(capability.with.pointers, vec!["*"]);
-        assert_eq!(capability.can, vec!["LOGIN"]);
-    }
-
-    #[test]
     fn agent_create_capability_is_expected() {
         let agent_create_capability = &AGENT_CREATE_CAPABILITY;
         assert_eq!(agent_create_capability.with.domain, "agent");
@@ -918,19 +891,17 @@ mod tests {
         assert!(session.may(&AGENT_READ_CAPABILITY));
     }
 
-    // A caller without a token may always check the multi-user setting and request a
-    // capability, and may log in, sign up and verify an email only in multi-user mode.
+    // A caller without a token may check the multi-user setting and request a capability, in
+    // either mode; nothing else, and no call that makes or opens an email account.
     #[test]
-    fn anonymous_callers_may_check_the_mode_and_log_in_only_in_multi_user_mode() {
-        for multi_user in [false, true] {
-            let caps = anonymous_capabilities_when(multi_user);
-            let may = |cap: &Capability| check_capability(&Ok(caps.clone()), cap).is_ok();
-            assert!(may(&RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY));
-            assert!(may(&AGENT_AUTH_CAPABILITY));
-            assert_eq!(may(&RUNTIME_USER_MANAGEMENT_LOGIN_CAPABILITY), multi_user);
-            assert_eq!(may(&RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY), multi_user);
-            assert!(!may(&AGENT_READ_CAPABILITY));
-        }
+    fn anonymous_callers_may_only_check_the_mode_and_request_a_capability() {
+        let caps = anonymous_capabilities();
+        let may = |cap: &Capability| check_capability(&Ok(caps.clone()), cap).is_ok();
+        assert!(may(&RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY));
+        assert!(may(&AGENT_AUTH_CAPABILITY));
+        assert!(!may(&RUNTIME_USER_MANAGEMENT_READ_CAPABILITY));
+        assert!(!may(&AGENT_READ_CAPABILITY));
+        assert_eq!(caps.len(), 2);
     }
 }
 
@@ -950,6 +921,7 @@ mod app_token_tests {
             app_icon_path: None,
             capabilities: Some(vec![ALL_CAPABILITY.clone()]),
             user_email: None,
+            app_id: None,
         }
     }
 
