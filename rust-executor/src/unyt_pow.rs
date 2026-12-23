@@ -25,10 +25,12 @@
 //! start while one runs is refused, and `cancel` drops every worker at its next
 //! nonce.
 
+use argon2::{Algorithm, Argon2, Version};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use ts_rs::TS;
@@ -78,7 +80,6 @@ pub const MAX_POW_NONCE: u64 = (1 << 53) - 1;
 /// keeps a hostile challenge from making the salt input unbounded.
 pub const MAX_POW_STRING_LEN: usize = 512;
 
-#[allow(dead_code)] // Skeleton commit: the implementation lands with the solver.
 const POW_SALT_PREFIX: &str = "coasys:host-pow:1";
 
 // ── Contracts ────────────────────────────────────────────────────────────────
@@ -177,34 +178,116 @@ impl std::error::Error for UnytPowError {}
 
 /// The Argon2 salt of a challenge: SHA-256 over the four tagged strings, each as
 /// a 4-byte big-endian length followed by its UTF-8 bytes.
-pub fn pow_salt(_challenge: &str, _subject: &str, _agent_key: &str) -> [u8; 32] {
-    unimplemented!()
+pub fn pow_salt(challenge: &str, subject: &str, agent_key: &str) -> [u8; 32] {
+    let mut sha = Sha256::new();
+    for part in [POW_SALT_PREFIX, challenge, subject, agent_key] {
+        sha.update((part.len() as u32).to_be_bytes());
+        sha.update(part.as_bytes());
+    }
+    sha.finalize().into()
+}
+
+fn pow_params(memory_kib: u32, passes: u32) -> Result<argon2::Params, argon2::Error> {
+    argon2::Params::new(memory_kib, passes, 1, Some(32))
 }
 
 /// The Argon2id v1.3 raw hash of one nonce under `salt`: `nonce` as 8 big-endian
 /// bytes, `lanes` 1, 32 bytes out. Workers keep one buffer and call
 /// `hash_password_into_with_memory` on it.
-pub fn pow_hash(_salt: &[u8], _nonce: u64, _memory_kib: u32, _passes: u32) -> [u8; 32] {
-    unimplemented!()
+pub fn pow_hash(salt: &[u8], nonce: u64, memory_kib: u32, passes: u32) -> [u8; 32] {
+    let params = pow_params(memory_kib, passes).expect("pow params are within argon2's bounds");
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon
+        .hash_password_into(&nonce.to_be_bytes(), salt, &mut out)
+        .expect("pow hash on checked params");
+    out
 }
 
 /// The index's difficulty test: the hash's first 8 bytes as a big-endian `u64`,
 /// times `difficulty`, below 2^64.
-pub fn meets_difficulty(_hash: &[u8; 32], _difficulty: u64) -> bool {
-    unimplemented!()
+pub fn meets_difficulty(hash: &[u8; 32], difficulty: u64) -> bool {
+    let head = u64::from_be_bytes(hash[..8].try_into().unwrap());
+    (head as u128) * (difficulty as u128) < (1u128 << 64)
 }
 
 /// The checks a challenge passes before any hashing: shape, the `MAX_POW_*`
 /// bounds and not-yet-expired. It does not check `agent_key` — that belongs to
 /// the key the run starts for (`PowSolvers::start`).
-pub fn check_challenge(_challenge: &UnytPowChallenge) -> Result<(), UnytPowError> {
-    unimplemented!()
+pub fn check_challenge(challenge: &UnytPowChallenge) -> Result<(), UnytPowError> {
+    let bad = |m: String| UnytPowError::BadRequest(m);
+    if challenge.algorithm != POW_ALGORITHM {
+        return Err(bad(format!(
+            "pow algorithm must be {POW_ALGORITHM}, not {:?}",
+            challenge.algorithm
+        )));
+    }
+    for (name, value) in [
+        ("challenge", &challenge.challenge),
+        ("subject", &challenge.subject),
+        ("agent_key", &challenge.agent_key),
+    ] {
+        if value.is_empty() {
+            return Err(bad(format!("pow {name} is empty")));
+        }
+        if value.len() > MAX_POW_STRING_LEN {
+            return Err(bad(format!(
+                "pow {name} is {} bytes, over the {MAX_POW_STRING_LEN} limit",
+                value.len()
+            )));
+        }
+    }
+    if !(MIN_POW_MEMORY_KIB..=MAX_POW_MEMORY_KIB).contains(&challenge.memory_kib) {
+        return Err(bad(format!(
+            "pow memory_kib {} is outside {MIN_POW_MEMORY_KIB}..={MAX_POW_MEMORY_KIB}",
+            challenge.memory_kib
+        )));
+    }
+    if challenge.passes == 0 || challenge.passes > MAX_POW_PASSES {
+        return Err(bad(format!(
+            "pow passes {} is outside 1..={MAX_POW_PASSES}",
+            challenge.passes
+        )));
+    }
+    if challenge.difficulty == 0 || challenge.difficulty > MAX_POW_DIFFICULTY {
+        return Err(bad(format!(
+            "pow difficulty {} is outside 1..={MAX_POW_DIFFICULTY}",
+            challenge.difficulty
+        )));
+    }
+    if challenge.solutions == 0 || challenge.solutions > MAX_POW_SOLUTIONS {
+        return Err(bad(format!(
+            "pow solutions {} is outside 1..={MAX_POW_SOLUTIONS}",
+            challenge.solutions
+        )));
+    }
+    challenge_expiry(challenge)?;
+    Ok(())
+}
+
+/// `expires_at` parsed and still ahead: refused as malformed when it does not
+/// parse and as expired when the challenge's window is over.
+fn challenge_expiry(challenge: &UnytPowChallenge) -> Result<DateTime<Utc>, UnytPowError> {
+    let expires = DateTime::parse_from_rfc3339(&challenge.expires_at)
+        .map_err(|_| {
+            UnytPowError::BadRequest(format!(
+                "pow expires_at {:?} is not RFC 3339",
+                challenge.expires_at
+            ))
+        })?
+        .with_timezone(&Utc);
+    if expires <= Utc::now() {
+        return Err(UnytPowError::BadRequest(format!(
+            "pow challenge expired at {}",
+            challenge.expires_at
+        )));
+    }
+    Ok(expires)
 }
 
 // ── One run ──────────────────────────────────────────────────────────────────
 
 /// What a run's workers write to and a status read reports.
-#[allow(dead_code)] // Skeleton commit: the implementation lands with the solver.
 struct RunShared {
     /// Set by `cancel`, by the worker that finds the last solution and by a
     /// worker that sees the challenge expire: every worker stops at its next
@@ -214,12 +297,11 @@ struct RunShared {
     found: Mutex<Vec<u64>>,
     phase: RwLock<Phase>,
     /// Workers still inside their loop. The last to leave settles the phase if
-    /// nothing else did (all nonce space spent).
+    /// nothing else did (all nonce space spent, or a poisoned lock).
     alive: AtomicUsize,
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // Skeleton commit: the implementation lands with the solver.
 enum Phase {
     Running,
     Solved(Vec<u64>),
@@ -228,7 +310,91 @@ enum Phase {
     Failed(String),
 }
 
-#[allow(dead_code)] // Skeleton commit: the implementation lands with the solver.
+/// Take the phase from `Running` to `phase`; a terminal state already written
+/// (say a cancel that landed first) is kept.
+fn settle(shared: &RunShared, phase: Phase) {
+    let mut p = shared.phase.write().unwrap_or_else(|e| e.into_inner());
+    if matches!(*p, Phase::Running) {
+        *p = phase;
+    }
+}
+
+/// Stops the run's workers and leaves `phase` as the run's state.
+fn stop_with(shared: &RunShared, phase: Phase) {
+    shared.stop.store(true, Ordering::SeqCst);
+    settle(shared, phase);
+}
+
+/// One strided nonce space: worker `idx` of `threads` hashes `idx, idx+threads,
+/// idx+2*threads, ...` until the run stops, it finds the last nonce the
+/// challenge needs, or the nonce space runs out.
+fn worker_loop(
+    idx: usize,
+    threads: usize,
+    salt: [u8; 32],
+    expires: DateTime<Utc>,
+    challenge: UnytPowChallenge,
+    shared: Arc<RunShared>,
+) {
+    // Decrementing `alive` runs on panic too: the last worker out settles the
+    // run so it can never be reported Running forever.
+    struct Alive(Arc<RunShared>);
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            if self.0.alive.fetch_sub(1, Ordering::SeqCst) == 1 {
+                settle(
+                    &self.0,
+                    Phase::Failed("pow workers stopped without a proof".into()),
+                );
+            }
+        }
+    }
+    let _alive = Alive(shared.clone());
+    let run = || -> Result<(), String> {
+        let params = pow_params(challenge.memory_kib, challenge.passes)
+            .map_err(|e| format!("pow params: {e}"))?;
+        // The one buffer this worker costs: `block_count` 1 KiB blocks, held for
+        // the whole run and reused by every try.
+        let mut blocks = vec![argon2::Block::default(); params.block_count()];
+        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let mut out = [0u8; 32];
+        let mut nonce = idx as u64;
+        while !shared.stop.load(Ordering::Relaxed) {
+            if Utc::now() >= expires {
+                // The index would refuse a proof started now; stop spending.
+                shared.stop.store(true, Ordering::SeqCst);
+                settle(&shared, Phase::Expired);
+                return Ok(());
+            }
+            if nonce > MAX_POW_NONCE {
+                return Ok(()); // the last worker out settles `Failed`
+            }
+            argon
+                .hash_password_into_with_memory(&nonce.to_be_bytes(), &salt, &mut out, &mut blocks)
+                .map_err(|e| format!("argon2: {e}"))?;
+            shared.tries.fetch_add(1, Ordering::Relaxed);
+            if meets_difficulty(&out, challenge.difficulty) {
+                let mut found = shared.found.lock().unwrap_or_else(|e| e.into_inner());
+                found.push(nonce);
+                if found.len() as u32 >= challenge.solutions {
+                    let mut nonces = found.clone();
+                    nonces.sort_unstable();
+                    nonces.truncate(challenge.solutions as usize);
+                    shared.stop.store(true, Ordering::SeqCst);
+                    drop(found);
+                    settle(&shared, Phase::Solved(nonces));
+                    return Ok(());
+                }
+            }
+            nonce = nonce.saturating_add(threads as u64);
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        stop_with(&shared, Phase::Failed(e));
+    }
+}
+
 struct Run {
     agent_key: String,
     challenge: UnytPowChallenge,
@@ -238,10 +404,39 @@ struct Run {
     started_at: DateTime<Utc>,
 }
 
-#[allow(dead_code)] // Skeleton commit: the implementation lands with the solver.
 impl Run {
     fn status(&self) -> UnytPowStatus {
-        unimplemented!()
+        let found = self
+            .shared
+            .found
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len() as u32;
+        let phase = self.shared.phase.read().unwrap_or_else(|e| e.into_inner());
+        let (state, nonces, error) = match &*phase {
+            Phase::Running => (UnytPowState::Running, None, None),
+            Phase::Solved(nonces) => (UnytPowState::Solved, Some(nonces.clone()), None),
+            Phase::Cancelled => (UnytPowState::Cancelled, None, None),
+            Phase::Expired => (UnytPowState::Expired, None, None),
+            Phase::Failed(e) => (UnytPowState::Failed, None, Some(e.clone())),
+        };
+        let proof = nonces.map(|nonces| UnytPowProof {
+            challenge: self.challenge.challenge.clone(),
+            nonces,
+        });
+        UnytPowStatus {
+            state,
+            agent_key: self.agent_key.clone(),
+            challenge: self.challenge.challenge.clone(),
+            solutions_found: found.min(self.challenge.solutions),
+            solutions_total: self.challenge.solutions,
+            tries: self.shared.tries.load(Ordering::Relaxed),
+            threads: self.threads as u32,
+            started_at: self.started_at.to_rfc3339(),
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            proof,
+            error,
+        }
     }
 }
 
@@ -249,7 +444,6 @@ impl Run {
 
 /// Every run in flight or finished, keyed by agent key. [`solvers`] is the one
 /// instance; runs are held nowhere else.
-#[allow(dead_code)] // Skeleton commit: the implementation lands with the solver.
 pub struct PowSolvers {
     runs: Mutex<HashMap<String, Arc<Run>>>,
 }
@@ -262,15 +456,23 @@ pub fn solvers() -> &'static PowSolvers {
     })
 }
 
-#[allow(dead_code)] // Skeleton commit: the implementation lands with the solver.
 impl PowSolvers {
-    /// `start` with the bounded default thread count.
+    /// `start` with the bounded default thread count: at most `MAX_POW_THREADS`,
+    /// and few enough that `threads * memory_kib` stays under
+    /// `POW_MEMORY_BUDGET_KIB`.
     pub fn start(
         &self,
-        _agent_key: &str,
-        _challenge: UnytPowChallenge,
+        agent_key: &str,
+        challenge: UnytPowChallenge,
     ) -> Result<UnytPowStatus, UnytPowError> {
-        unimplemented!()
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let mut threads = cpus.min(MAX_POW_THREADS).max(1);
+        while (threads as u64) * (challenge.memory_kib as u64) > POW_MEMORY_BUDGET_KIB {
+            threads -= 1;
+        }
+        self.start_with_threads(agent_key, challenge, threads)
     }
 
     /// Start a run for `agent_key` on `threads` workers. Refuses a malformed,
@@ -278,21 +480,103 @@ impl PowSolvers {
     /// second run while one is already running.
     fn start_with_threads(
         &self,
-        _agent_key: &str,
-        _challenge: UnytPowChallenge,
-        _threads: usize,
+        agent_key: &str,
+        challenge: UnytPowChallenge,
+        threads: usize,
     ) -> Result<UnytPowStatus, UnytPowError> {
-        unimplemented!()
+        check_challenge(&challenge)?;
+        if challenge.agent_key != agent_key {
+            return Err(UnytPowError::BadRequest(format!(
+                "pow challenge is for agent key {:?}, not {:?}",
+                challenge.agent_key, agent_key
+            )));
+        }
+        let expires = challenge_expiry(&challenge)?;
+        let salt = pow_salt(&challenge.challenge, &challenge.subject, agent_key);
+
+        let run = Arc::new(Run {
+            agent_key: agent_key.to_string(),
+            challenge: challenge.clone(),
+            shared: Arc::new(RunShared {
+                stop: AtomicBool::new(false),
+                tries: AtomicU64::new(0),
+                found: Mutex::new(Vec::new()),
+                phase: RwLock::new(Phase::Running),
+                alive: AtomicUsize::new(threads),
+            }),
+            threads,
+            started: Instant::now(),
+            started_at: Utc::now(),
+        });
+
+        {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = runs.get(agent_key) {
+                let running = {
+                    let phase = existing.shared.phase.read().unwrap_or_else(|e| e.into_inner());
+                    matches!(*phase, Phase::Running)
+                };
+                if running {
+                    return Err(UnytPowError::Conflict(format!(
+                        "a pow solve is already running for {agent_key}"
+                    )));
+                }
+            }
+            runs.insert(agent_key.to_string(), run.clone());
+        }
+
+        for idx in 0..threads {
+            let (shared, challenge) = (run.shared.clone(), run.challenge.clone());
+            if let Err(e) = std::thread::Builder::new()
+                .name(format!("unyt-pow-{idx}"))
+                .spawn(move || worker_loop(idx, threads, salt, expires, challenge, shared))
+            {
+                // The workers never spawned never decrement `alive` on exit.
+                run.shared
+                    .alive
+                    .fetch_sub(threads - idx, Ordering::SeqCst);
+                stop_with(&run.shared, Phase::Failed(format!("pow worker: {e}")));
+                return Err(UnytPowError::Internal(format!(
+                    "cannot spawn pow worker: {e}"
+                )));
+            }
+        }
+        Ok(run.status())
     }
 
     /// The status of `agent_key`'s run, or `None` when none was ever started.
-    pub fn status(&self, _agent_key: &str) -> Option<UnytPowStatus> {
-        unimplemented!()
+    pub fn status(&self, agent_key: &str) -> Option<UnytPowStatus> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_key)
+            .map(|run| run.status())
     }
 
     /// Stop `agent_key`'s run at every worker's next nonce.
-    pub fn cancel(&self, _agent_key: &str) -> Result<UnytPowStatus, UnytPowError> {
-        unimplemented!()
+    pub fn cancel(&self, agent_key: &str) -> Result<UnytPowStatus, UnytPowError> {
+        let run = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_key)
+            .cloned();
+        let Some(run) = run else {
+            return Err(UnytPowError::NotFound(format!(
+                "no pow run for {agent_key}"
+            )));
+        };
+        {
+            let mut phase = run.shared.phase.write().unwrap_or_else(|e| e.into_inner());
+            if !matches!(*phase, Phase::Running) {
+                return Err(UnytPowError::NotFound(format!(
+                    "no pow run in progress for {agent_key}"
+                )));
+            }
+            run.shared.stop.store(true, Ordering::SeqCst);
+            *phase = Phase::Cancelled;
+        }
+        Ok(run.status())
     }
 }
 
