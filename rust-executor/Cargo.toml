@@ -170,6 +170,8 @@ tower-service = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Signs with ring 0.16 (C), which does not link for wasm32; wasm32 has its own line below.
 jsonwebtoken = "8.3.0"
+# The gateway's upstream sockets (src/gateway); the version axum's `ws` feature uses.
+tokio-tungstenite = "0.29"
 # coasys/deno v2.9.5-coasys-1 folds deno_core + rusty_v8 into the monorepo
 # (libs/core/, libs/deno_v8/). All deno-family crates now come from a single
 # coasys/deno tag. Underlying v8 pulled from coasys/rusty_v8 v150.4.0-coasys
@@ -341,8 +343,6 @@ tower = { version = "0.5", features = ["util"] }
 tower-service = "0.3"
 http-body-util = "0.1"
 mockito = "1"
-# Same version axum's `ws` feature uses: a real client for socket-level tests.
-tokio-tungstenite = "0.29"
 
 # The web executor's tests run under Node with wasm-bindgen-test (src/web/AGENTS.md).
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

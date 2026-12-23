@@ -298,6 +298,10 @@ pub struct ExecutorConfigFile {
     /// are not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<crate::node::NodeConfigSection>,
+    /// The gateway's settings (`ad4m-executor gateway --config`); `run` ignores them. Secrets
+    /// are not in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<crate::gateway::GatewayConfigSection>,
     /// AI endpoints registered at startup, by name. A key comes from the
     /// environment variable an entry's `api_key_env` names.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -16,6 +16,7 @@ The **executor** is the ADAM process (crate `ad4m-executor`, lib `rust_executor`
 - [Tenants](tenants.md): a multi-user executor serves a person's identity as a device: join gate, states, leave, usage, export and import.
 - [Node agent](node-agent.md): `ad4m-executor node` supervises one executor process per hosted tenant: limits, restart, idle suspend, wake through a proxy.
 - [Tenant directory](directory.md): `ad4m-executor directory` places tenants on node agents with leases and epochs, and moves them when a lease ends.
+- [Gateway](gateway.md): `ad4m-executor gateway` checks a platform access token, finds the tenant's node through the directory and relays HTTP and WebSocket through the node's proxy, keeping a client's socket when the tenant moves.
 - [Executor services](services/README.md): the Rust modules that are not languages: AI, SFU, Holochain, billing, runtime service.
 - [Universes](universes.md): development, staging, production, local; the compiled seeds, universe selection and the seed hash.
 - [Executor runtime](runtime.md): `crate::rt`, the tasks, clocks and timers. Native uses tokio. The web executor uses the JS event loop.

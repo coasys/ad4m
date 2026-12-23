@@ -69,7 +69,12 @@ fn retry_backoff(renew_every: Duration) -> Backoff {
 
 /// Renews the node's lease until the task is aborted. Each reply goes to the fence; the lease
 /// counts from the moment the heartbeat was sent.
-pub async fn run_heartbeats(link: DirectoryLink, supervisor: Arc<Supervisor>, control_url: String) {
+pub async fn run_heartbeats(
+    link: DirectoryLink,
+    supervisor: Arc<Supervisor>,
+    control_url: String,
+    proxy_url: String,
+) {
     let client = DirectoryClient::new(&link.url, &link.token);
     let backoff = retry_backoff(link.renew_every);
     let mut failures = 0u32;
@@ -78,6 +83,7 @@ pub async fn run_heartbeats(link: DirectoryLink, supervisor: Arc<Supervisor>, co
         let request = DirectoryRequest::NodeHeartbeat {
             node: link.node_id.clone(),
             control_url: control_url.clone(),
+            proxy_url: proxy_url.clone(),
             status: supervisor.status(),
         };
         let deadline_ms = link.renew_every.as_millis().min(u128::from(u32::MAX)) as u32;

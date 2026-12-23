@@ -82,6 +82,10 @@ pub struct TenantRecordView {
     pub epoch: u64,
     /// Which version of the tenant's data the node holds; a mover raises it with `FinishMove`.
     pub data_version: u64,
+    /// Where the proxy of `node` listens (`/t/<tenant>/<path>`), when the directory knows it:
+    /// the node's last heartbeat said so. A gateway connects clients there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
 }
 
 /// What a tenant needs of the node that runs it.
@@ -112,10 +116,12 @@ pub enum DirectoryRequest {
         epoch: u64,
         data_version: u64,
     },
-    /// A node renews its lease. `control_url` is where the directory reaches its control socket.
+    /// A node renews its lease. `control_url` is where the directory reaches its control socket;
+    /// `proxy_url` is where gateways reach its proxy.
     NodeHeartbeat {
         node: String,
         control_url: String,
+        proxy_url: String,
         status: NodeStatus,
     },
     /// A node that stopped its tenants gives up its lease: they are placed again at once.
@@ -163,9 +169,11 @@ mod tests {
             state: TenantPlacement::Running,
             epoch: 3,
             data_version: 0,
+            proxy_url: Some("http://127.0.0.1:9".into()),
         });
         let json = serde_json::to_string(&reply).unwrap();
         assert!(json.starts_with(r#"{"type":"placed","value":{"tenant":"acme""#));
+        assert!(json.contains(r#""proxyUrl":"http://127.0.0.1:9""#));
         assert_eq!(
             serde_json::from_str::<DirectoryReply>(&json).unwrap(),
             reply

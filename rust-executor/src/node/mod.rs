@@ -272,10 +272,12 @@ impl NodeAgent {
         let mut tasks = vec![control_task, proxy_task];
         if let Some(link) = directory.clone() {
             let control_url = format!("http://127.0.0.1:{}", control_addr.port());
+            let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
             tasks.push(tokio::spawn(crate::directory::client::run_heartbeats(
                 link,
                 supervisor.clone(),
                 control_url,
+                proxy_url,
             )));
         }
         Ok(NodeAgent {

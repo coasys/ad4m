@@ -6,6 +6,8 @@ The **node agent** (`ad4m-executor node`) supervises one executor process per ho
 
 **Parent:** [Executor](README.md)
 
+**Used by:** the [gateway](gateway.md) dials the proxy (`/t/<tenant>/<path>`); the node heartbeat tells the directory where that proxy listens.
+
 <details><summary>How it works</summary>
 
 1. A placement layer sends `NodeRequest` (`ensure`, `suspend`, `drain`, `status`) with the tenant and an epoch to the control socket (`POST /node`, bearer token). A request with an epoch below the one held for the tenant is refused (409 `staleEpoch`). The node keeps epochs, the last snapshot and drains in `node-state.json`.
