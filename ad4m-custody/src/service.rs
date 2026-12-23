@@ -127,8 +127,8 @@ pub enum IdentityStep {
     /// The holder adds a host (Coasys cloud, or one by its address) as a device: the host's
     /// managed agent claims an offer, the person confirms the match code, and the key log lists the
     /// host's key (AR-05 4.5). Asks for an invite where the host wants one; the host's sign-up
-    /// policy alone decides who joins. `invite`: the secret of the invite link the person pasted
-    /// (the client reads the link and names the host in `host`); it goes with the join only when
+    /// policy alone decides who joins. `invite`: the invite link the person pasted, or its secret
+    /// (`cloud::invite_secret_for` reads it, and refuses a link for another host); its secret goes with the join only when
     /// the host wants an invite, so the invite screen shows only when the host refuses it.
     AddCloudDevice {
         host: crate::cloud::CloudHost,
