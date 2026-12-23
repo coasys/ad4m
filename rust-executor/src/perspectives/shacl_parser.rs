@@ -1166,7 +1166,10 @@ pub(crate) fn role_names_member_field(role: &ModelQuery) -> bool {
 /// the link.
 pub(crate) fn role_names_a_granter(role: &ModelQuery) -> bool {
     if role.did_property.as_deref() == Some("author")
-        || role.r#where.as_ref().is_some_and(|w| w.contains_key("author"))
+        || role
+            .r#where
+            .as_ref()
+            .is_some_and(|w| w.contains_key("author"))
     {
         return true;
     }

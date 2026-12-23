@@ -818,7 +818,11 @@ mod tests {
         let encoded = format!("literal:string:{}", urlencoding::encode(did));
         let legacy = format!("literal://string:{}", urlencoding::encode(did));
         for target in [did, encoded.as_str(), legacy.as_str()] {
-            assert_eq!(did_named_by_target(target).as_deref(), Some(did), "{target}");
+            assert_eq!(
+                did_named_by_target(target).as_deref(),
+                Some(did),
+                "{target}"
+            );
         }
         for target in [
             "",
