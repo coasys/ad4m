@@ -254,6 +254,14 @@ test_chromium_package() {
         fail "an @we/e2e that depends on playwright-core is not used: $(bash "$SCRIPT" chromium-package)"
 }
 
+# What the identity-tools step leaves: two programs the test step hands to WE's identity tools.
+fake_identity_tools() {
+    mkdir -p "$COASYS_SPACES_WORK/identity-tools"
+    : >"$COASYS_SPACES_WORK/identity-tools/identity-store"
+    : >"$COASYS_SPACES_WORK/identity-tools/holder"
+    chmod 755 "$COASYS_SPACES_WORK/identity-tools/identity-store" "$COASYS_SPACES_WORK/identity-tools/holder"
+}
+
 # The test step records the registration the suite will send, before it looks for pnpm.
 # On the script before this, that line is absent, so the assertion fails there.
 test_test_records_llm_registration() {
@@ -261,6 +269,7 @@ test_test_records_llm_registration() {
     echo '{"name":"we"}' >"$COASYS_SPACES_WORK/we/package.json"
     echo '{"name":"@we/app-web","scripts":{"test:spaces":"true"}}' >"$COASYS_SPACES_WORK/we/apps/we-web/package.json"
     : >"$COASYS_SPACES_WORK/ad4m-executor" && chmod 755 "$COASYS_SPACES_WORK/ad4m-executor"
+    fake_identity_tools
     out="$(
         COASYS_SPACES_LLM_ENDPOINT_KIND=LLAMA_SERVER \
             COASYS_SPACES_LLM_NATIVE_TOOLS=true \
@@ -278,6 +287,7 @@ test_test_records_llm_registration() {
 test_test_needs_the_suite() {
     mkdir -p "$COASYS_SPACES_WORK/we/apps/we-web"
     : >"$COASYS_SPACES_WORK/ad4m-executor" && chmod 755 "$COASYS_SPACES_WORK/ad4m-executor"
+    fake_identity_tools
     for pkg in '{"name":"@we/app-web","scripts":{}}' '{"name":"@we/web","scripts":{"test:spaces":"x"}}'; do
         echo "$pkg" >"$COASYS_SPACES_WORK/we/apps/we-web/package.json"
         out="$(bash "$SCRIPT" test 2>&1)" && fail "test passed with $pkg"
@@ -330,9 +340,12 @@ test_test_hands_the_inject_to_the_suite_and_notes_the_exit() {
     echo '{"name":"we","packageManager":"pnpm@1.0.0"}' >"$work/we/package.json"
     echo '{"name":"@we/app-web","scripts":{"test:spaces":"true"}}' >"$work/we/apps/we-web/package.json"
     : >"$work/ad4m-executor" && chmod 755 "$work/ad4m-executor"
-    printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo 1.0.0; exit 0; }\necho "${AD4M_DEVTOOLS_INJECT:-none}" >"%s/seen"\nexit "${FAKE_EXIT:-0}"\n' "$TMP" >"$bin/pnpm"
+    fake_identity_tools
+    printf '#!/usr/bin/env bash\n[ "$1" = --version ] && { echo 1.0.0; exit 0; }\necho "${AD4M_DEVTOOLS_INJECT:-none}" >"%s/seen"\necho "$AD4M_IDENTITY_STORE $AD4M_HOLDER" >"%s/identity"\nexit "${FAKE_EXIT:-0}"\n' "$TMP" "$TMP" >"$bin/pnpm"
     chmod +x "$bin/pnpm"
     bash "$SCRIPT" test >/dev/null 2>&1 || fail "test failed with a passing suite"
+    [ "$(cat "$TMP/identity")" = "$work/identity-tools/identity-store $work/identity-tools/holder" ] ||
+        fail "the suite did not get AD4M_IDENTITY_STORE and AD4M_HOLDER: $(cat "$TMP/identity")"
     [ "$(cat "$TMP/seen")" = none ] || fail "the suite got an inject that was not built: $(cat "$TMP/seen")"
     [ "$(cat "$COASYS_SPACES_ARTIFACTS/test.exit")" = 0 ] || fail "test.exit of a passing suite"
     : >"$work/inject.js"
@@ -340,6 +353,14 @@ test_test_hands_the_inject_to_the_suite_and_notes_the_exit() {
     FAKE_EXIT=3 bash "$SCRIPT" test >/dev/null 2>&1 && fail "test passed with a failing suite"
     [ "$(cat "$TMP/seen")" = "$work/inject.js" ] || fail "the suite did not get the inject: $(cat "$TMP/seen")"
     [ "$(cat "$COASYS_SPACES_ARTIFACTS/test.exit")" = 3 ] || fail "test.exit of a failing suite: $(cat "$COASYS_SPACES_ARTIFACTS/test.exit")"
+}
+
+# Without identity-store and the holder the test step stops, as WE's identity tools would.
+test_test_needs_the_identity_tools() {
+    mkdir -p "$COASYS_SPACES_WORK"
+    : >"$COASYS_SPACES_WORK/ad4m-executor" && chmod 755 "$COASYS_SPACES_WORK/ad4m-executor"
+    out="$(bash "$SCRIPT" test 2>&1)" && fail "test passed without the identity tools"
+    grep -qF "identity-tools step" <<<"$out" || fail "did not name the missing step: $out"
 }
 
 # The call report: totals line, metrics for the history under `rpc.*`, a record of a passed or failed
@@ -500,7 +521,7 @@ for t in test_executor_from_zst test_executor_from_gz test_executor_missing \
     test_sdk_needs_the_checkout_at_ad4m_sha test_chromium_package test_test_records_llm_registration \
     test_test_needs_the_suite test_check_override_missing_package test_llm_check \
     test_llm_context_window test_devtools_step_never_fails_and_builds_once \
-    test_test_hands_the_inject_to_the_suite_and_notes_the_exit test_rpc_report_and_perf; do
+    test_test_hands_the_inject_to_the_suite_and_notes_the_exit test_test_needs_the_identity_tools test_rpc_report_and_perf; do
     echo "$t"
     setup
     "$t"

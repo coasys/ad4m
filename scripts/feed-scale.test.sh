@@ -69,6 +69,9 @@ make_installed_we() {
     mkdir -p "$work/we/apps/we-web" "$work/pnpm/node_modules/.bin"
     printf '#!/bin/sh\nexit 0\n' >"$work/ad4m-executor"
     chmod +x "$work/ad4m-executor"
+    mkdir -p "$work/identity-tools"
+    printf '#!/bin/sh\nexit 0\n' | tee "$work/identity-tools/identity-store" >"$work/identity-tools/holder"
+    chmod +x "$work/identity-tools/identity-store" "$work/identity-tools/holder"
     echo "$WE_SHA" >"$work/we.sha"
     echo published >"$work/executor.source"
     cat >"$work/pnpm/node_modules/.bin/pnpm" <<'EOF'
@@ -89,6 +92,7 @@ const mode = process.env.FAKE_SUITE ?? 'pass';
 mkdtempSync(join(tmpdir(), 'we-live-web-'));
 writeFileSync(join(process.env.FEED_SCALE_ARTIFACTS, 'env.json'), JSON.stringify({
   TMPDIR: process.env.TMPDIR, AD4M_EXECUTOR: process.env.AD4M_EXECUTOR,
+  AD4M_IDENTITY_STORE: process.env.AD4M_IDENTITY_STORE, AD4M_HOLDER: process.env.AD4M_HOLDER,
   FEED_SCALE_MESSAGES: process.env.FEED_SCALE_MESSAGES, FEED_SCALE_RUNS: process.env.FEED_SCALE_RUNS,
   AD4M_DEVTOOLS_INJECT: process.env.AD4M_DEVTOOLS_INJECT ?? null,
   data: readdirSync(process.env.TMPDIR),
@@ -204,6 +208,8 @@ test_suite_runs_with_its_data_in_the_work_dir() {
     local env="$FEED_SCALE_ARTIFACTS/env.json"
     [ "$(jq -r .TMPDIR "$env")" = "$FEED_SCALE_WORK/tmp" ] || fail "the suite's TMPDIR is $(jq -r .TMPDIR "$env")"
     [ "$(jq -r .AD4M_EXECUTOR "$env")" = "$FEED_SCALE_WORK/ad4m-executor" ] || fail "the suite ran another executor"
+    [ "$(jq -r .AD4M_IDENTITY_STORE "$env")" = "$FEED_SCALE_WORK/identity-tools/identity-store" ] || fail "the suite got no identity-store"
+    [ "$(jq -r .AD4M_HOLDER "$env")" = "$FEED_SCALE_WORK/identity-tools/holder" ] || fail "the suite got no holder"
     [ "$(jq -r .FEED_SCALE_MESSAGES "$env")" = 10000 ] || fail "FEED_SCALE_MESSAGES did not reach the suite"
     [ "$(jq -r .FEED_SCALE_RUNS "$env")" = 2 ] || fail "FEED_SCALE_RUNS did not pass through"
     # The stale dir was gone before the suite started; the suite's own was gone after it ended.

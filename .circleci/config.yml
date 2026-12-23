@@ -2102,6 +2102,8 @@ jobs:
   # The shell steps are in scripts/coasys-spaces.sh, which also runs by hand (`all`):
   # - the executor published on this host for the commit (the `build` job's publish step),
   #   checked against its manifest; a build only when there is none;
+  # - identity-store and the identity test holder, built with cargo for the commit (the
+  #   published artifact is the executor only); WE's identity tools run them;
   # - core built and packed, and WE's ad4m pin (root pnpm.overrides) pointed at the
   #   tarball; WE installs with its own pnpm (its packageManager, pnpm 10);
   # - we-web built with WE_SEED=seeds/coasys.seed.json, then `test:spaces` in the real tier:
@@ -2164,6 +2166,10 @@ jobs:
       - run:
           name: Get the executor for this commit (published, else build)
           command: bash scripts/coasys-spaces.sh executor
+          no_output_timeout: 30m
+      - run:
+          name: Build identity-store and the identity test holder (WE's tenants sign in through them)
+          command: bash scripts/coasys-spaces.sh identity-tools
           no_output_timeout: 30m
       - run:
           name: Build and pack core
@@ -2271,6 +2277,10 @@ jobs:
       - run:
           name: Get the executor for this commit (published, else build)
           command: bash scripts/feed-scale.sh executor
+          no_output_timeout: 30m
+      - run:
+          name: Build identity-store and the identity test holder (WE's tenants sign in through them)
+          command: bash scripts/feed-scale.sh identity-tools
           no_output_timeout: 30m
       - run:
           name: Build and pack core

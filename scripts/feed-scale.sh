@@ -14,8 +14,11 @@
 #                                     last run's leftovers, clears the artifacts and pins the
 #                                     resolved WE commit (<work>/we.pinned) for the we step
 #   scripts/feed-scale.sh executor    \
+#   scripts/feed-scale.sh identity-tools |
 #   scripts/feed-scale.sh sdk          | coasys-spaces.sh's steps of the same names, in this job's
-#   scripts/feed-scale.sh we           | own work dir: the executor for the commit, the packed SDK,
+#   scripts/feed-scale.sh we           | own work dir: the executor for the commit, identity-store and
+#                                      | the identity test holder (WE's tenants sign in through them),
+#                                      | the packed SDK,
 #   scripts/feed-scale.sh devtools     | WE with that SDK, the AD4M DevTools' page-inject.js (a
 #   scripts/feed-scale.sh build-web   /  failure is logged: the suite then runs without a trace),
 #                                     we-web built with the Coasys seed and source maps
@@ -86,6 +89,7 @@ JOB=feed-scale
 
 WE_DIR="$WORK/we"
 EXECUTOR="$WORK/ad4m-executor"
+IDENTITY_TOOLS="$WORK/identity-tools"
 DATA="$WORK/tmp"
 RESULTS="$ARTIFACTS/results.json"
 # The same run's metrics alone, as scripts/perf/record reads them ({"metrics": [...]}).
@@ -251,6 +255,8 @@ suite_cleanup() {
 
 cmd_test() {
     [ -x "$EXECUTOR" ] || die "no executor at $EXECUTOR (run the executor step)"
+    [ -x "$IDENTITY_TOOLS/identity-store" ] && [ -x "$IDENTITY_TOOLS/holder" ] ||
+        die "no identity-store and holder in $IDENTITY_TOOLS (run the identity-tools step)"
     # `pnpm --filter` that matches no package, or a package without the script, runs nothing and
     # exits 0.
     node -e '
@@ -297,6 +303,8 @@ cmd_test() {
     trap 'exit 130' INT
     TMPDIR="$DATA" \
     AD4M_EXECUTOR="$EXECUTOR" \
+    AD4M_IDENTITY_STORE="$IDENTITY_TOOLS/identity-store" \
+    AD4M_HOLDER="$IDENTITY_TOOLS/holder" \
     FEED_SCALE_MESSAGES="$MESSAGES" \
     FEED_SCALE_ARTIFACTS="$ARTIFACTS" \
         setsid -w timeout --kill-after=30 "$TEST_TIMEOUT" bash -c '
@@ -399,7 +407,7 @@ cmd_summary() {
 
 case "${1:-}" in
     preflight) cmd_preflight ;;
-    executor | sdk | devtools | build-web) coasys_spaces "$1" ;;
+    executor | identity-tools | sdk | devtools | build-web) coasys_spaces "$1" ;;
     rpc-report) coasys_spaces rpc-report "$WE_REF" "$JOB" ;;
     we) cmd_we ;;
     test) cmd_test ;;
@@ -410,6 +418,7 @@ case "${1:-}" in
     all)
         FEED_SCALE_FORCE=1 cmd_preflight
         coasys_spaces executor
+        coasys_spaces identity-tools
         coasys_spaces sdk
         cmd_we
         coasys_spaces devtools

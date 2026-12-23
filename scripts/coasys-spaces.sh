@@ -6,6 +6,10 @@
 #   scripts/coasys-spaces.sh preflight   exit 10 when this ad4m commit and this WE commit already
 #                                        passed (the job then halts green); clears the artifacts
 #   scripts/coasys-spaces.sh executor    the executor for the commit: the published one, or a build
+#   scripts/coasys-spaces.sh identity-tools   build identity-store and the identity test holder (the
+#                                        ad4m-identity-client example) for the commit with cargo, into
+#                                        <work>/identity-tools: WE's tenants sign in through them. The
+#                                        published artifact has the executor only, so this always builds
 #   scripts/coasys-spaces.sh sdk         build core and connect-lib, and pack them
 #   scripts/coasys-spaces.sh we          clone WE at WE_REF, override its ad4m pin with the packed
 #                                        SDK, install with WE's pnpm, install Chromium
@@ -84,6 +88,7 @@ LLM_NUM_CTX="${COASYS_SPACES_LLM_NUM_CTX-16384}"
 WE_DIR="$WORK/we"
 SDK_DIR="$WORK/sdk"
 EXECUTOR="$WORK/ad4m-executor"
+IDENTITY_TOOLS="$WORK/identity-tools"
 WE_PACKAGE="@we/app-web"
 DEVTOOLS_REPO="https://github.com/coasys/ad4m-devtools.git"
 DEVTOOLS_REF="${AD4M_DEVTOOLS_REF:-116f3a50c67bbd9a9fd25ffbb0a885d66b64275d}"
@@ -239,6 +244,26 @@ cmd_executor() {
         echo built >"$WORK/executor.source"
     fi
     ls -l "$EXECUTOR"
+}
+
+# identity-store and the holder, the two programs WE's e2e identity tools run (packages/e2e/src/
+# identity-tools.mjs reads AD4M_IDENTITY_STORE and AD4M_HOLDER). The same two cargo targets and
+# features as the config's build_adam step, so they are the commit's own.
+cmd_identity_tools() {
+    checkout_is_ad4m_sha
+    cd "$REPO"
+    log "building identity-store and the identity test holder"
+    cargo build --release -p identity-store -p ad4m-identity-client \
+        --bin identity-store --example holder \
+        --features ad4m-identity-client/ws,ad4m-identity-client/test-vault
+    local target="${CARGO_TARGET_DIR:-$REPO/target}/release"
+    test -x "$target/identity-store" || die "cargo made no $target/identity-store"
+    test -x "$target/examples/holder" || die "cargo made no $target/examples/holder"
+    rm -rf "$IDENTITY_TOOLS"
+    mkdir -p "$IDENTITY_TOOLS"
+    cp "$target/identity-store" "$IDENTITY_TOOLS/identity-store"
+    cp "$target/examples/holder" "$IDENTITY_TOOLS/holder"
+    ls -l "$IDENTITY_TOOLS"
 }
 
 cmd_sdk() {
@@ -551,6 +576,8 @@ cmd_perf() {
 
 cmd_test() {
     [ -x "$EXECUTOR" ] || die "no executor at $EXECUTOR (run the executor step)"
+    [ -x "$IDENTITY_TOOLS/identity-store" ] && [ -x "$IDENTITY_TOOLS/holder" ] ||
+        die "no identity-store and holder in $IDENTITY_TOOLS (run the identity-tools step)"
     # `pnpm --filter` that matches no package, or a package without the script, runs nothing and
     # exits 0; record would then mark a pass.
     node -e '
@@ -577,6 +604,8 @@ cmd_test() {
     cd "$WE_DIR"
     local rc=0
     AD4M_EXECUTOR="$EXECUTOR" \
+        AD4M_IDENTITY_STORE="$IDENTITY_TOOLS/identity-store" \
+        AD4M_HOLDER="$IDENTITY_TOOLS/holder" \
         COASYS_SPACES_TIER="$TIER" \
         COASYS_SPACES_LLM_BASE_URL="$LLM_BASE_URL" \
         COASYS_SPACES_LLM_MODEL="$(served_model)" \
@@ -611,6 +640,7 @@ cmd_record() {
 case "${1:-}" in
     preflight) cmd_preflight ;;
     executor) cmd_executor ;;
+    identity-tools) cmd_identity_tools ;;
     sdk) cmd_sdk ;;
     we) cmd_we ;;
     chromium-package) chromium_package ;;
@@ -625,6 +655,7 @@ case "${1:-}" in
     all)
         COASYS_SPACES_FORCE=1 cmd_preflight
         (cmd_executor)
+        (cmd_identity_tools)
         (cmd_sdk)
         (cmd_we)
         (cmd_llm_check)

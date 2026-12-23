@@ -291,6 +291,11 @@ the key still loads and the `perf` step pushes the failed run's record. The suit
 `test.exit`, and the `record` step fails the job unless it is 0 (`feed-scale` also needs passed
 results). The jobs that use `perf_setup` still load the key before their tests.
 
+The `identity-tools` step builds `identity-store` and the identity test holder with cargo
+(the published artifact is the executor only) into `<work>/identity-tools`; the `test`
+step hands them to WE's e2e identity tools as `AD4M_IDENTITY_STORE` and `AD4M_HOLDER`, and
+fails without them. WE's suites (`signUp` is gone) sign tenants in through them.
+
 Each step is a subcommand of `scripts/coasys-spaces.sh`. `bash
 scripts/coasys-spaces.sh all` runs the whole job. The real tier needs the model
 server named by `COASYS_SPACES_LLM_*` (the nightly job uses staging's
@@ -355,7 +360,7 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
   `scripts/perf/thresholds.json`. The records and the trend page are in the artifacts
   under `feed-scale/perf/`. The `rpc-report` step (see above) runs before `perf`, and `perf`
   records its `rpc-report/rpc-metrics.json` in the same record.
-- The executor, SDK, WE and we-web steps are `coasys-spaces.sh`'s, run in
+- The executor, identity-tools, SDK, WE and we-web steps are `coasys-spaces.sh`'s, run in
   `~/.cache/ad4m-ci/feed-scale`. The executor's data goes there too, not to /tmp
   (a shared tmpfs): a million messages take tens of GB.
 - The test step ends the suite after `FEED_SCALE_TEST_TIMEOUT` (60m) and exits 124; the
