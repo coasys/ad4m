@@ -1009,13 +1009,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 let free_access = if global_free {
                     true
                 } else {
-                    match crate::db_backend::db_backend().get_agent_free_access(did) {
+                    match crate::billing::account_is_free(did) {
                         Ok(v) => v,
                         Err(e) => {
-                            error!(
-                                "Credit flush: get_agent_free_access failed for {}: {}",
-                                did, e
-                            );
+                            error!("Credit flush: account_is_free failed for {}: {}", did, e);
                             continue;
                         }
                     }

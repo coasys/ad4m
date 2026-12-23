@@ -148,8 +148,7 @@ pub(super) fn check_credits(agent_did: Option<&str>) -> Result<(), WsRpcError> {
         return Ok(());
     }
     if let Some(did) = agent_did {
-        let free = crate::db_backend::db_backend()
-            .get_agent_free_access(did)
+        let free = crate::billing::account_is_free(did)
             .map_err(|e| WsRpcError::internal(e.to_string()))?;
         if !free {
             let credits = crate::db_backend::db_backend()
@@ -174,8 +173,7 @@ pub(super) fn reserve_credits(agent_did: Option<&str>, amount: f64) -> Result<()
         return Ok(());
     }
     if let Some(did) = agent_did {
-        let free = crate::db_backend::db_backend()
-            .get_agent_free_access(did)
+        let free = crate::billing::account_is_free(did)
             .map_err(|e| WsRpcError::internal(e.to_string()))?;
         if !free {
             crate::db_backend::db_backend()

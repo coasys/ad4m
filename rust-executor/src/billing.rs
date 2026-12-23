@@ -214,6 +214,27 @@ impl AiRate {
     }
 }
 
+/// Whether the account of `agent_did` is free on its own.
+///
+/// True when its stored `free_access` flag is set, or its device key speaks for
+/// the person this executor's main agent speaks for
+/// ([`crate::identity::operator::is_operator_person`]). The global free-hosting
+/// switch is not read here: a failed read of it is an error in billing and is
+/// treated as free by `hosting.info` and the credit flush, and that difference
+/// stays with those callers. The exemption is read here, not written onto the
+/// user row, so it follows a new main-agent identity or a tenant binding
+/// written again.
+pub(crate) fn account_is_free(agent_did: &str) -> Result<bool, anyhow::Error> {
+    let db = crate::db_backend::db_backend();
+    if db.get_agent_free_access(agent_did)? {
+        return Ok(true);
+    }
+    let Some(scid) = db.agent_identity(agent_did)? else {
+        return Ok(false);
+    };
+    crate::identity::operator::is_operator_person(&scid)
+}
+
 /// How many units of `model_id` the agent `agent_did` can pay for at the rate
 /// [`bill_ai_operation`] bills: its credits divided by the model's rate. `None` when it
 /// pays nothing: free hosting, free access, or a model without a price.
@@ -222,7 +243,7 @@ pub fn affordable_ai_units(
     model_id: &str,
 ) -> Result<Option<usize>, anyhow::Error> {
     let db = crate::db_backend::db_backend();
-    if db.get_free_hosting_enabled()? || db.get_agent_free_access(agent_did)? {
+    if db.get_free_hosting_enabled()? || account_is_free(agent_did)? {
         return Ok(None);
     }
     let rate = AiRate::of(model_id)?.rate;
@@ -249,7 +270,7 @@ pub fn check_credits_cover(agent_did: &str, amount: f64) -> Result<(), anyhow::E
     if global_free {
         return Ok(());
     }
-    let free = crate::db_backend::db_backend().get_agent_free_access(agent_did)?;
+    let free = account_is_free(agent_did)?;
     if free {
         return Ok(());
     }
@@ -287,7 +308,7 @@ pub fn bill_compute(
     if global_free {
         return Ok(());
     }
-    let free = crate::db_backend::db_backend().get_agent_free_access(agent_did)?;
+    let free = account_is_free(agent_did)?;
     if free {
         return Ok(());
     }

@@ -99,6 +99,42 @@ pub fn main_incept_check(
     }
 }
 
+/// The person (`did:scid:coasys:1:…`) this executor's main agent speaks for.
+///
+/// That is the identity `identity_agents` binds the main agent's device key to,
+/// the `did` [`crate::identity::service::IdentityService::status`] reports.
+/// `Ok(None)` when the main agent has no device key yet, or the table binds it
+/// to nobody: then nobody is the operator person. The operator record is not
+/// this. `init --operator` can name a person the main agent does not speak for yet.
+pub(crate) fn operator_person() -> Result<Option<String>, anyhow::Error> {
+    let main_did = match crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()) {
+        Ok(did) => did,
+        // No main agent yet. The executor holds no operator person.
+        Err(_) => return Ok(None),
+    };
+    let Some(scid) = crate::db_backend::db_backend().agent_identity(&main_did)? else {
+        return Ok(None);
+    };
+    if scid.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ad4m_identity_core::did_of(super::cache::scid_from(
+        &scid,
+    ))))
+}
+
+/// Whether `did` is the person this executor's main agent speaks for.
+///
+/// A `did:scid` and its bare SCID name the same person. A device `did:key` does not.
+pub(crate) fn is_operator_person(did: &str) -> Result<bool, anyhow::Error> {
+    let Some(operator) = operator_person()? else {
+        return Ok(false);
+    };
+    let asked = super::cache::scid_from(did);
+    let held = super::cache::scid_from(&operator);
+    Ok(!asked.is_empty() && asked == held)
+}
+
 /// Why `init --operator` did not record the operator.
 #[derive(Debug, thiserror::Error)]
 pub enum OperatorInitError {

@@ -34,9 +34,7 @@ async fn get_hosting_info(_params: Value, ctx: Arc<RequestContext>) -> Result<Va
         let free_access = if global_free {
             true
         } else {
-            crate::db_backend::db_backend()
-                .get_agent_free_access(&did)
-                .unwrap_or(false)
+            crate::billing::account_is_free(&did).unwrap_or(false)
         };
         Some(HostingInfoUser {
             did,
