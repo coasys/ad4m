@@ -478,11 +478,20 @@ impl PerspectiveInstance {
                     .map(|l| l.data)
                     .collect();
                 match shape_from_links(&class, &own) {
-                    Some(shape) => retained_triples.extend(
-                        shape_links(shape, &class_name_of(&class))?
-                            .iter()
-                            .map(triple),
-                    ),
+                    Some(shape) => match shape_links(shape, &class_name_of(&class)) {
+                        Ok(links) => retained_triples.extend(links.iter().map(triple)),
+                        // The stored shape parses but does not rebuild —
+                        // declarations another class's writes merged onto a
+                        // shared node. Keep the whole of its links, as the
+                        // unreadable case does.
+                        Err(error) => {
+                            log::warn!(
+                                "register_shapes: '{class}' is stored but does not rebuild: \
+                                 {error:#}"
+                            );
+                            retained_triples.extend(own.iter().map(triple));
+                        }
+                    },
                     // A class whose stored links do not parse keeps the whole
                     // of them: nothing else can say which are its shape's.
                     None => retained_triples.extend(own.iter().map(triple)),

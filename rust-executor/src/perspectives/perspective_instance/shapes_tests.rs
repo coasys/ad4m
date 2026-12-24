@@ -1905,6 +1905,78 @@ async fn dropping_a_class_keeps_a_shared_property_node() {
     );
 }
 
+#[tokio::test]
+async fn an_unrelated_drop_keeps_a_class_whose_shared_node_does_not_rebuild() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    // `a://Thing` property `x.y` and `a://Thing.x` property `y` both own the
+    // node `a://Thing.x.y`. Each class registers: alone each shape is valid,
+    // but merged the node reads as one property with both `datatype` and
+    // `class`, which `shape_links` refuses to re-encode.
+    let thing: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing",
+        "properties": [
+            {"path": "a://title", "name": "x.y", "datatype": "xsd:string", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    let nested: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing.x",
+        "properties": [
+            {"path": "a://owner", "name": "y", "class": "a://OwnerShape", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    let gone: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "b://Gone",
+        "properties": [
+            {"path": "b://title", "name": "title", "datatype": "xsd:string", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    perspective
+        .register_shapes(vec![thing, nested, gone], &ctx)
+        .await
+        .unwrap();
+
+    perspective
+        .register_shapes_with(
+            vec![],
+            crate::types::LinkMutations::default(),
+            &["b://Gone".to_string()],
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // The drop ran and the merged node's declarations all stay: stripping
+    // either class's copy would leave its shape unreadable.
+    assert_eq!(
+        count(
+            &perspective,
+            "b://Gone",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
+        0
+    );
+    assert!(
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_STRING
+        ) >= 1
+    );
+    assert!(
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            "http://www.w3.org/ns/shacl#class",
+            "a://OwnerShape"
+        ) >= 1
+    );
+}
+
 /// A class in `bench{i}://` with 5 string properties, as an app's model
 /// registration builds it.
 fn bench_class(i: usize) -> SHACLShape {
