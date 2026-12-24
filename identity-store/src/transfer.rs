@@ -17,8 +17,7 @@
 //! names the scid on stderr. Set `VOUCH_KEYS` for the `import` run to keep the notes.
 //!
 //! With the feature `format-2`, a line also carries the `pending` rows of the identity
-//! (`ExportedPending`, with their times), and `import` refuses format 2 while the store does
-//! not accept it. A log with a `recover` needs the logs of its guardians: a line they refuse
+//! (`ExportedPending`, with their times). A log with a `recover` needs the logs of its guardians: a line they refuse
 //! for a missing guardian log is tried again after the whole input, so the order of the lines
 //! does not matter.
 //!

@@ -113,8 +113,6 @@ fn settings() -> Result<Settings, String> {
             "MAX_PENDING_PER_IDENTITY",
             defaults.max_pending_per_identity,
         )?,
-        // `true` or `false`.
-        accept_format_2: number("ACCEPT_FORMAT_2", defaults.accept_format_2)?,
     };
     settings.check()?;
     Ok(settings)

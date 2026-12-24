@@ -201,7 +201,7 @@ makes `format_number("coasys/2")` return 2. Without it every build refuses forma
 the structure only, so a host that appends events itself calls `verify_recovers_from` for the
 event it appended (`verify_recover` for a log it never saw) next. An
 `Approval` names the head of the guardian's log (`GuardianHead`), the guardian signs it, and
-`LogLookup::key_listed` answers as of that head. A format-2 `rotate` may carry `recovery`, which
+`LogLookup::key_listed` answers as of that head, and its `KeyListing::Valid` carries the `Kind` of the guardian's log: `verify_recover` refuses a guardian that is not a person (`GuardianNotAPerson`; `Kind::Group` is reserved, no log has it yet). A format-2 `rotate` may carry `recovery`, which
 replaces the policy hash at once; without it the hash stays. `KNOWS_FORMAT_2` tells a crate whether
 the core was built with the feature (`identity-store` refuses to compile when the core has it
 and the store's own `format-2` feature is off).

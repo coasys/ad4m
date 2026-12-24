@@ -896,8 +896,7 @@ impl Store {
     /// - The per-log fold budget (`check_fold_budget`): the old store enforced it at each append,
     ///   and the batches here are not its appends (a `rotate`-only append is exempt from it), so
     ///   a log it took could be refused. The length cap (`MAX_LOG_EVENTS`) stays: a reader limit.
-    /// - Format 2 is not skipped: an event of format 2 is refused while `accept_format_2` is off,
-    ///   and every `recover` passes `verify_recover` against the guardians' logs the store holds
+    /// - Format 2 is not skipped: every `recover` passes `verify_recover` against the guardians' logs the store holds
     ///   (the checks a file cannot vouch for). The pending rows of the old store are written in
     ///   the same transaction, with their times.
     /// - The freeze guard of a rival (`409 forked` for a non-`rotate` while the master current at
@@ -1039,7 +1038,7 @@ impl Store {
         let chain = chain.ok_or_else(|| ApiError::internal("no batch"))?;
         #[cfg(feature = "format-2")]
         {
-            self.check_import_format_2(&tx, &chain, events, pending)?;
+            self.check_import_format_2(&tx, &chain)?;
             self.import_pending(&tx, scid, pending)?;
         }
         let head = chain.head();

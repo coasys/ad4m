@@ -145,6 +145,8 @@ pub enum FoldError {
         "GuardianHeadNotInLog: the head the approval of {0} names is not in the guardian's log"
     )]
     GuardianHeadNotInLog(String),
+    #[error("GuardianNotAPerson: the log of {0} is not of kind person")]
+    GuardianNotAPerson(String),
     #[error("GuardianLookupFailed: {0}")]
     GuardianLookupFailed(String),
 }
@@ -234,6 +236,7 @@ impl FoldError {
             FoldError::GuardianKeyUnlisted(_) => "GuardianKeyUnlisted",
             FoldError::GuardianLogUnavailable(_) => "GuardianLogUnavailable",
             FoldError::GuardianHeadNotInLog(_) => "GuardianHeadNotInLog",
+            FoldError::GuardianNotAPerson(_) => "GuardianNotAPerson",
             FoldError::GuardianLookupFailed(_) => "GuardianLookupFailed",
         }
     }

@@ -298,7 +298,9 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   log). The key must be a device key that the log listed at `head.seq` (added at or before it,
   not a bot key, not a sign-in key). A key that the guardian revoked or unlinked at a seq up to
   `head.seq` is refused (`GuardianKeyRevoked`). A key revoked after `head.seq` stays valid for
-  this approval. The fold checks the structure only; the guardians' logs are checked by
+  this approval. The guardian's log must be of kind person (the `Kind` of its `incept` is
+  `Human`), else `GuardianNotAPerson`; the policy is a hash until a `recover` reveals it, so the
+  rule cannot be checked at `guard`. The fold checks the structure only; the guardians' logs are checked by
   `verify_recover` (every `recover` of a log) or `verify_recovers_from` (those from a seq on;
   see `format-2-guardian-check.md`).
 - **`rotate`.** A `rotate` by the committed next key stays valid at any seq, also after a
@@ -321,8 +323,7 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   a waiting event with a `PendingNotice` in their inbox. The store signs it with its store key
   (`by.keyId` is that key; a reader checks it against the store keys it trusts and refuses it
   without one) and lists it with the writer kind `store`. A notice is a hint: `GET /pending`
-  gives the truth. The store's import and export carry the waiting events with their times, and
-  an import of format 2 is refused while the store does not accept it. The fold reads no clock: the delay is the store's rule
+  gives the truth. The store's import and export carry the waiting events with their times. The fold reads no clock: the delay is the store's rule
   (`identity-store/AGENTS.md`, "Pending events").
 - **The executor and the client.** An executor built with the feature `format-2` folds a log
   that holds a `recover` with the logs of the approving guardians, read from the store; a

@@ -17,7 +17,7 @@ use crate::request::Incoming;
 use crate::{Settings, Store, StoreKey};
 
 #[path = "../tests/common/agent.rs"]
-mod agent;
+pub(crate) mod agent;
 
 use agent::{Device, Person, TEST_STORE_SECRET, UNOPENABLE_SEALED};
 
@@ -263,10 +263,7 @@ fn no_append_commits_between_the_sweeps_check_and_its_write_of_a_pending_event()
             Db::open(dir.path().join("store.sqlite")).unwrap(),
             StoreKey::from_secret(TEST_STORE_SECRET),
             Arc::new(move || read.load(Ordering::SeqCst)),
-            Settings {
-                accept_format_2: true,
-                ..Settings::default()
-            },
+            Settings::default(),
         )
     };
     let store = open(&dir);

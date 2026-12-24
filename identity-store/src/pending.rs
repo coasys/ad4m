@@ -38,8 +38,7 @@ use ad4m_hash_chain::Head;
 use ad4m_identity_core::inbox::{seal, InboxAddress, InboxBody, JOINED_TTL_S};
 use ad4m_identity_core::{
     did_of, event_hash, scid_of, verify_recover, verify_recovers_from, Approval, ChainLookup,
-    Event, FoldError, FormatError, GuardianHead, KelChain, KelPolicy, KeyListing, LogLookup,
-    LookupError, Op, FORMAT,
+    Event, FoldError, GuardianHead, KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -225,26 +224,18 @@ fn end_row(
     Ok(())
 }
 
-/// The refusal of an event of format 2 while the store does not accept it: the answer of a
-/// store that does not know the format.
-fn format_2_off(event: &Event) -> ApiError {
-    let refused = FormatError::Version {
-        format: event.format.clone(),
-        seq: Some(event.seq),
-    };
-    ApiError::invalid(refused.name(), refused.to_string())
-}
-
 /// The guardians' logs the store holds, asked for the approvals of one `recover`. The plain
 /// lookup answers for the key at the head the approval names (a key that ended after it still
 /// counts, so an old `recover` stays valid). For an approval of the `recover` that is checked
 /// now, the key must also be valid at the head of the guardian's log the store holds: a thief
 /// with a guardian's key cannot name a head from before the guardian revoked it. Approvals of
 /// older `recover`s of the same log are not asked: the store checked them at their append.
-struct CurrentGuardians<'a> {
-    logs: &'a BTreeMap<String, KelChain>,
-    inner: ChainLookup<'a>,
-    checking: &'a [Approval],
+pub(crate) struct CurrentGuardians<'a> {
+    pub(crate) logs: &'a BTreeMap<String, KelChain>,
+    /// The plain lookup. A store passes a [`ChainLookup`]; a test passes one that answers for a
+    /// kind of log that no JSON log has yet.
+    pub(crate) inner: &'a dyn LogLookup,
+    pub(crate) checking: &'a [Approval],
 }
 
 impl LogLookup for CurrentGuardians<'_> {
@@ -362,15 +353,7 @@ pub(crate) fn export_pending(
 }
 
 impl Store {
-    /// Whether the store takes key log format 2: the one place `Settings::accept_format_2` is
-    /// read.
-    pub(crate) fn accepts_format_2(&self) -> bool {
-        self.settings.accept_format_2
-    }
-
-    /// The checks of an import of the log `chain` that holds `events` and the pending rows
-    /// `pending`, in the transaction `conn` of the import. An event of format 2 while the store
-    /// does not accept it is refused as a store that does not know the format refuses it. Every
+    /// The check of an import of the log `chain`, in the transaction `conn` of the import: every
     /// `recover` of the log passes [`verify_recover`] against the guardians' logs the store
     /// holds: the old store checked each when it appended it, but an import takes a file, and a
     /// file is no store. A `recover` whose guardian logs are missing is refused with
@@ -379,18 +362,7 @@ impl Store {
         &self,
         conn: &Connection,
         chain: &KelChain,
-        events: &[Event],
-        pending: &[ExportedPending],
     ) -> Result<(), ApiError> {
-        if !self.accepts_format_2() {
-            let found = events
-                .iter()
-                .chain(pending.iter().map(|row| &row.event))
-                .find(|e| e.format != FORMAT);
-            if let Some(event) = found {
-                return Err(format_2_off(event));
-            }
-        }
         let mut logs = BTreeMap::new();
         for recover in &chain.state().recovers {
             for approval in &recover.approvals {
@@ -464,15 +436,9 @@ impl Store {
         Ok(())
     }
 
-    /// The refusals of `POST /v1/logs/{scid}/events` for format 2: an event of format 2 while
-    /// the store does not accept it answers as a store that does not know the format; a `guard`
+    /// The refusals of `POST /v1/logs/{scid}/events` for format 2: a `guard`
     /// or `recover` never appends here, it waits (`POST /v1/logs/{scid}/pending`).
     pub(crate) fn check_events_format_2(&self, events: &[Event]) -> Result<(), ApiError> {
-        if !self.accepts_format_2() {
-            if let Some(event) = events.iter().find(|e| e.format != FORMAT) {
-                return Err(format_2_off(event));
-            }
-        }
         if events
             .iter()
             .any(|e| matches!(e.op, Op::Guard { .. } | Op::Recover { .. }))
@@ -521,9 +487,10 @@ impl Store {
                 logs.insert(approval.guardian.clone(), KelChain::clone(&held));
             }
         }
+        let plain = ChainLookup::new(&logs);
         let lookup = CurrentGuardians {
             logs: &logs,
-            inner: ChainLookup::new(&logs),
+            inner: &plain,
             checking: approvals,
         };
         Ok(verify_recovers_from(chain, event.seq, &lookup))
@@ -537,9 +504,6 @@ impl Store {
         let text =
             std::str::from_utf8(body).map_err(|e| ApiError::invalid("malformed", e.to_string()))?;
         let event = parse_event(text)?;
-        if !self.accepts_format_2() {
-            return Err(format_2_off(&event));
-        }
         let kind = kind_of(&event)?;
         if event.scid != scid {
             return Err(ApiError::invalid(
