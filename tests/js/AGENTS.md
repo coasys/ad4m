@@ -30,6 +30,21 @@ the clock only goes forward, whole seconds. Against a default store they fail wi
 names the missing feature. `scripts/social-demo.ts` runs the cast for a human and prints each step
 (`pnpm run social-demo`; same prerequisites as the suite).
 
+The store and the executors are built with the `format-2` features (`identity-store/format-2`,
+`ad4m/format-2`, `ad4m-identity-client/format-2`), so the social suites read and write key log
+format 2. `Cast.start(names, dir, { storeSettings })` sets the store's env (`ACCEPT_FORMAT_2`,
+`CHANGE_DELAY_S`, `MIN_RECOVER_DELAY_S`, `MAX_RECOVER_DELAY_S`). `cast.addExecutor(name, initArgs,
+{ executable, env, custodyCredential, credential })` starts one more executor, with no holder: for a
+device that joins later, or an executor of another build (`executable`).
+
+`tests/identity-recovery.test.ts` runs a social recovery (owner, four guardians, a reader, a new
+device) on real executors. It needs `AD4M_OLD_EXECUTOR`, the path of an `ad4m-executor` built
+from origin/dev (no `format-2` feature): the suite fails when it is unset, and checks that this build
+reports `newerFormat` for the recovered identity. The test crosses the delays with `fastForward`
+and then waits for the store's sweep (every 60 s). A signed store request is good for 60 s on the
+store's clock, so the moves of the clock stay under 60 s in all, and signed calls (`cancel`,
+`identity.pending`) run before the clock is far ahead.
+
 Where a two-executor test belongs: if it only needs one executor to see
 languages, neighbourhoods or agent profiles the other published, the local
 suite — `startExecutor` points the local language-language, neighbourhood store
