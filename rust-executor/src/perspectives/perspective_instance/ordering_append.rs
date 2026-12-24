@@ -9,6 +9,34 @@ use anyhow::Error as AnyError;
 use std::collections::HashMap;
 
 impl PerspectiveInstance {
+    /// The shape of `class_name`, or `None` when nothing is stored for it.
+    ///
+    /// A removal whose type-index refresh did not install new rules leaves the
+    /// previous `rdf:type` rows in place, so the index can still name a class
+    /// that has no shape. That class is not this predicate's ordering: log it
+    /// and go on. A shape that is stored and cannot be read is an error.
+    pub(super) fn shape_unless_missing(
+        &self,
+        class_name: &str,
+        source: &str,
+        predicate: &str,
+    ) -> Result<Option<std::sync::Arc<crate::perspectives::model_query::types::ModelShape>>, AnyError>
+    {
+        match self.get_shape(class_name) {
+            Ok(shape) => Ok(Some(shape)),
+            Err(e)
+                if e.downcast_ref::<crate::perspectives::model_query::MissingShape>()
+                    .is_some() =>
+            {
+                log::warn!(
+                    "ordering: class '{class_name}' has no shape stored; not read for '{predicate}' on '{source}'"
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Ordering links that place `item` at the end of the ordered collection
     /// `source --predicate-->`. Empty when that predicate is not ordered, or
     /// when `item` is already last and every neighbour already says so.

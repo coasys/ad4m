@@ -3954,33 +3954,6 @@ impl PerspectiveInstance {
         Ok(None)
     }
 
-    /// The shape of `class_name`, or `None` when nothing is stored for it.
-    ///
-    /// A removal whose type-index refresh did not install new rules leaves the
-    /// previous `rdf:type` rows in place, so the index can still name a class
-    /// that has no shape. That class is not this predicate's ordering: log it
-    /// and go on. A shape that is stored and cannot be read is an error.
-    fn shape_unless_missing(
-        &self,
-        class_name: &str,
-        source: &str,
-        predicate: &str,
-    ) -> Result<Option<Arc<ModelShape>>, AnyError> {
-        match self.get_shape(class_name) {
-            Ok(shape) => Ok(Some(shape)),
-            Err(e)
-                if e.downcast_ref::<super::model_query::MissingShape>()
-                    .is_some() =>
-            {
-                log::warn!(
-                    "ordering: class '{class_name}' has no shape stored; not read for '{predicate}' on '{source}'"
-                );
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     /// The `(source, predicate, target)` triples an open batch has staged for
     /// `source`, for classifying a subject that does not exist in the store yet.
     ///
