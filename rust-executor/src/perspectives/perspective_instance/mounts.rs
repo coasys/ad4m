@@ -490,7 +490,6 @@ impl PerspectiveInstance {
     /// Remove `doomed` mirror links of `lang_address` from the owner's private
     /// store (admitted or not), and nothing from the shared store. Returns how
     /// many were removed.
-    #[cfg(not(target_arch = "wasm32"))]
     async fn remove_mirror_links(
         &mut self,
         lang_address: &str,
