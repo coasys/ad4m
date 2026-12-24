@@ -9,6 +9,9 @@ rollback) is [`docs-src/headless-executor.md`](../../docs-src/headless-executor.
 this file is what is specific to staging: its hosts, paths, the update
 script, its status values and the ways to recover from a failed deploy.
 
+The dev executor on this machine reuses this script through environment
+variables ([`deploy/dev/README.md`](../dev/README.md)).
+
 Every step is one command with the output to expect. Run them as `marvin`,
 from a checkout of this repository. **Never print a secret.** Secrets are
 generated straight into their files; the executor and `agent.mjs` read them
@@ -28,7 +31,6 @@ from there.
 | Builds | `~/.local/share/ad4m-staging/releases/<sha>/`, links `current` and `previous` |
 | Data | `~/.ad4m-staging`; snapshots in `~/.local/share/ad4m-staging/snapshots/` |
 | Source | `~/ad4m-staging-src`, a detached worktree of `~/nico/ad4m` (never of a CI workdir), own `target/` |
-| Email | none: SMTP is off, accounts sign up with a password (guide, "Accounts in multi-user mode without SMTP") |
 
 | File | Installed to | What it does |
 |---|---|---|
@@ -37,7 +39,7 @@ from there.
 | `ad4m-staging-update.timer` | `~/.config/systemd/user/` | Starts the update 10 minutes after the last one finished |
 | `update.sh` | `~/.local/share/ad4m-staging/bin/` | Fetch, build, snapshot, swap, gate, roll back; writes `status.json`. `update.sh rollback` goes back one build by hand |
 | `agent.mjs` | `~/.local/share/ad4m-staging/bin/` | `status` / `generate` over the WebSocket RPC, secrets read from files |
-| `executor-config.json` | `~/.config/ad4m-staging/` | Ports 12400/12401/12402, MCP 12403, all on 127.0.0.1; multi-user on; no SMTP; no dapp server; SFU on `MARVIN_LAN_IP`, UDP 40000 |
+| `executor-config.json` | `~/.config/ad4m-staging/` | Ports 12400/12401/12402, MCP 12403, all on 127.0.0.1; multi-user on; no dapp server; SFU on `MARVIN_LAN_IP`, UDP 40000 |
 | `nginx.conf.example` | `/etc/nginx/sites-available/staging-ad4m-dev` (root) | TLS vhost proxying to 127.0.0.1:12400, `/status.json` from `/var/www/ad4m-staging` |
 | `test/update.test.sh` | — | Runs `update.sh` against a throwaway remote with stubbed build and systemd |
 
@@ -142,7 +144,7 @@ service user without root.
    changes.
 
 6. **Executor config.** The file sets the data directory, the ports,
-   multi-user on, no SMTP, no TLS, no dapp server and the SFU (see "SFU").
+   multi-user on, no TLS, no dapp server and the SFU (see "SFU").
    Its `app_data_path` is `/home/marvin/.ad4m-staging` and its
    `sfu_bind_addr` the placeholder `MARVIN_LAN_IP`; the `sed` makes them the
    current user's and the box's LAN address:
@@ -589,20 +591,18 @@ Expected: no output.
 
 The team node runs today inside the ADAM Launcher on the same box: TLS on
 `0.0.0.0:12100`, MCP on `0.0.0.0:3001`, RPC on `127.0.0.1:12000`, the dapp
-server on `127.0.0.1:8080`, multi-user on, SMTP set. Follow the guide's
+server on `127.0.0.1:8080`, multi-user on. Follow the guide's
 "Moving an executor off the launcher" with these values:
 
 - Config: `~/.config/ad4m-team/executor-config.json` with `port: 12000`,
   `tls_config` (certificate and key paths, `tls_port: 12100`),
-  `smtp_config` with `password_file`, `mcp_enabled: true`, `mcp_port: 3001`,
+  `mcp_enabled: true`, `mcp_port: 3001`,
   `run_dapp_server: true`.
 - Secrets: `~/.config/ad4m-team/secrets/` with `admin-credential` (new),
-  `unlock-passphrase` (the existing one) and `smtp-password`.
+  `unlock-passphrase` (the existing one).
 - Unit: `~/.config/systemd/user/ad4m-team.service`, a copy of
   `ad4m-staging.service` with the `ad4m-team` paths, `ExecStart=` on an
-  `ad4m-executor` built from the commit the launcher runs, a third
-  `LoadCredential=` line for `smtp-password` with
-  `AD4M_SMTP_PASSWORD_FILE=%d/smtp-password`, and without
+  `ad4m-executor` built from the commit the launcher runs, and without
   `Environment=MCP_HOST=127.0.0.1` (MCP stays on `0.0.0.0:3001`, now behind
   the admin credential).
 - Ports to check free after quitting the launcher: 12000, 12100, 3001, 8080.

@@ -392,6 +392,14 @@ impl DecoratedLinkExpression {
         self.set_judgement(checked);
     }
 
+    /// [`DecoratedLinkExpression::verify_signature`] for a link this executor's own agent signs
+    /// in the call that carries it ([`crate::identity::check_signed_own`]): a signal the
+    /// executor signs and routes to its own agents. Never for a link that arrives signed.
+    pub fn verify_signature_own(&mut self) {
+        let checked = self.check_with(|expr| crate::identity::check_signed_own(expr, None, None));
+        self.set_judgement(checked);
+    }
+
     fn set_judgement(&mut self, checked: crate::identity::resolver::CheckedLink) {
         let valid = checked.verdict.counts();
         self.proof.valid = Some(valid);
@@ -402,11 +410,24 @@ impl DecoratedLinkExpression {
     }
 }
 
-impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
-    fn from((expr, status): (LinkExpression, LinkStatus)) -> Self {
+impl DecoratedLinkExpression {
+    /// A link this executor's own agent signs in the call that carries it, judged as
+    /// [`DecoratedLinkExpression::verify_signature_own`] judges it: the verdict a signal made of
+    /// it later verifies to, whatever the age of its log's last confirmation.
+    pub fn own(expr: LinkExpression, status: LinkStatus) -> Self {
+        Self::judged(expr, status, |expr| {
+            crate::identity::check_signed_own(expr, None, None)
+        })
+    }
+
+    fn judged(
+        expr: LinkExpression,
+        status: LinkStatus,
+        check: impl FnOnce(&Expression<Link>) -> crate::identity::resolver::CheckedLink,
+    ) -> Self {
         let mut expr: Expression<Link> = expr.into();
         expr.data = expr.data.normalize();
-        let checked = crate::identity::check_signed(&expr);
+        let checked = check(&expr);
         DecoratedLinkExpression {
             proof: expr.proof.decorated(checked.verdict.counts()),
             author: expr.author,
@@ -417,6 +438,12 @@ impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
             by_bot: checked.by_bot.then_some(true),
             person: checked.person,
         }
+    }
+}
+
+impl From<(LinkExpression, LinkStatus)> for DecoratedLinkExpression {
+    fn from((expr, status): (LinkExpression, LinkStatus)) -> Self {
+        Self::judged(expr, status, crate::identity::check_signed)
     }
 }
 

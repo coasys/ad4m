@@ -10,7 +10,7 @@
 # `verify` builds nothing to release: it runs WE's live tests (`pnpm verify:ad4m`) against the
 # executor.
 #
-# Every `@coasys/*` package comes from this checkout (scripts/link-we.cjs), the phone's Rust is
+# Every ad4m `@coasys/*` package comes from this checkout (scripts/link-we.cjs), the phone's Rust is
 # built from this checkout's ad4m-phone-custody, and the desktop app carries the executor and
 # custody binaries built from it. No tracked file in `we/` is edited: the lockfiles a build
 # rewrites are put back on exit.
@@ -19,9 +19,10 @@
 # scripts/universe-seed.cjs seals it for a staging or production release, and the committed default is
 # development's). This script gives it to WE as WE_UNIVERSE, so the app's name,
 # application id and executor data folder are the universe's, and the Android app is built with the
-# identity store of that seed (scripts/we-store-config.cjs). Nothing in the build reads the universe
+# identity store of that seed (scripts/we-store-config.cjs). It gives it as COASYS_ENV too, so the
+# app's origin and identity site are the universe's. Nothing in the build reads the universe
 # from anywhere else. The build fails when the built app, or the executor in it, does not hold the
-# universe's store, name and id.
+# universe's store, name and id, or when the web build does not open the universe's identity site.
 # The files to release are copied to target/we/<target>/ (the web build stays in
 # we/apps/we-web/dist).
 #
@@ -32,6 +33,10 @@
 #   AD4M_EXECUTOR    electron, verify: the executor to package or test (default
 #                    target/release/ad4m-executor, from `pnpm build-libs`)
 #   AD4M_CUSTODY     electron: the ad4m-custody to package (default: built here)
+#   AD4M_TARGET_DIR  verify: the folder with identity-store and examples/holder, which the live
+#                    tests use to make a tenant (default: target/release)
+#   WASM_BINDGEN_BIN the wasm-bindgen CLI for @coasys/identity-wasm (default: the release that
+#                    Cargo.lock pins, fetched into target/)
 #   WE_VERSION_NAME  the release version of the desktop and Android apps
 #   WE_VERSION_CODE  Android versionCode (default: from WE_VERSION_NAME,
 #                    scripts/we-version-code.cjs)
@@ -111,6 +116,9 @@ if [ -n "${WE_UNIVERSE:-}" ] && [ "$WE_UNIVERSE" != "$seed_universe" ]; then
   fail "WE_UNIVERSE is $WE_UNIVERSE, and the seed of this checkout is a $seed_universe seed: a build has the universe of its seed"
 fi
 export WE_UNIVERSE="$seed_universe"
+# WE takes the app's origin and the identity site's origin from apps/we-web/config/<COASYS_ENV>.json,
+# whose names are the universes', and falls back to staging's when it is unset.
+export COASYS_ENV="$WE_UNIVERSE"
 case "$target" in
   android)
     store="$(node "$root/scripts/we-store-config.cjs")"
@@ -166,6 +174,28 @@ echo "── build-we: ad4m client packages"
   # CI=true: pnpm must redo a developer's install without stopping to ask.
   CI=true pnpm install --no-frozen-lockfile
   pnpm run build-npm-packages
+  # Not in build-npm-packages: it needs the wasm32 target and the wasm-bindgen CLI that Cargo.lock
+  # pins (identity-wasm/scripts/build.mjs), which the other users of that task do not have. The CLI
+  # is that release, fetched into target/, never the one on PATH: other builds on the same machine
+  # can replace a shared one while this build runs.
+  rustup target add wasm32-unknown-unknown
+  if [ -z "${WASM_BINDGEN_BIN:-}" ]; then
+    version="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')"
+    [ -n "$version" ] || fail "Cargo.lock pins no wasm-bindgen"
+    case "$(uname -sm)" in
+      "Linux x86_64") triple=x86_64-unknown-linux-musl ;;
+      "Darwin arm64") triple=aarch64-apple-darwin ;;
+      *) fail "no wasm-bindgen $version: cargo install wasm-bindgen-cli --version $version --locked, then set WASM_BINDGEN_BIN" ;;
+    esac
+    bindgen="$root/target/wasm-bindgen-$version"
+    if [ ! -x "$bindgen/wasm-bindgen" ]; then
+      mkdir -p "$bindgen"
+      curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/wasm-bindgen-$version-$triple.tar.gz" |
+        tar xz -C "$bindgen" --strip-components=1
+    fi
+    export WASM_BINDGEN_BIN="$bindgen/wasm-bindgen"
+  fi
+  pnpm --filter @coasys/identity-wasm run build
 )
 
 echo "── build-we: install WE"
@@ -190,6 +220,12 @@ case "$target" in
   web)
     export WE_DEV_FEATURES="${WE_DEV_FEATURES:-false}"
     build_we build
+    # The value WE compiles in, quoted as JSON or as the minifier writes it, not any mention of the
+    # origin: https://coasys.id is also in the DID context and the CSP of every build.
+    identity_origin="$(node -p 'require(process.argv[1]).identityOrigin' "$we/apps/we-web/config/$COASYS_ENV.json")"
+    quote="[\"'\`]"
+    grep -rqE "identityOrigin${quote}?:${quote}${identity_origin//./\\.}${quote}" "$we/apps/we-web/dist" ||
+      fail "the web build does not open $identity_origin, the identity site of the $WE_UNIVERSE universe"
     AD4M_SHA="$(git -C "$root" rev-parse HEAD)" WE_SHA="$(git -C "$we" rev-parse HEAD)" \
       node "$root/scripts/we-build-info.cjs" "$we"
     echo "── build-we: web build in $we/apps/we-web/dist"
@@ -200,7 +236,10 @@ case "$target" in
     pnpm --filter "@we/backend-ad4m^..." --filter "@we/backend-conformance..." build
     # A downloaded or restored executor may have lost its executable bit.
     chmod +x "$executor"
-    AD4M_EXECUTOR="$executor" AD4M_COMMIT="$(git -C "$root" rev-parse HEAD)" pnpm verify:ad4m
+    # The live tests sign in as a tenant, which WE's @we/e2e mints with this build's identity-store and
+    # test holder (`restore_binaries` puts them beside the executor, the holder in examples/).
+    AD4M_TARGET_DIR="${AD4M_TARGET_DIR:-$cargo_target/release}" \
+      AD4M_EXECUTOR="$executor" AD4M_COMMIT="$(git -C "$root" rev-parse HEAD)" pnpm verify:ad4m
     ;;
 
   electron-*)

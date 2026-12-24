@@ -1,5 +1,7 @@
 # ad4m-connect
 
+**Deprecated.** [Connect](connect.md) (`@coasys/connect`, `connect-lib/`) replaces this package. It is still built and published. Its email sign-in does not work with an executor from this release on, because the executor no longer has the email calls. New apps use `@coasys/connect`.
+
 `@coasys/ad4m-connect` (directory `connect/`) is the browser and Node library that gives an app a connected, authenticated `Ad4mClient`. It finds the executor (local port 12000 by default, or a remote URL), runs a login flow, keeps the token in `localStorage`, and shows the connection UI. In **embedded mode** a host page sends the executor URL and the token by `postMessage`, and can proxy the socket.
 
 **Why:** Every app needs the same steps: find the executor, get a grant, keep it, and react when the executor refuses it. One library does them. Embedded mode lets a host page own the credential, so an app inside it does not ask the person again.

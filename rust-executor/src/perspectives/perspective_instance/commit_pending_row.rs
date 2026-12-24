@@ -6,6 +6,16 @@ use crate::languages::language::Language;
 use crate::types::PerspectiveDiff;
 use anyhow::Error as AnyError;
 
+/// Whether a failed commit got no answer: the host's `httpFetch` (js_core/host.js) timed
+/// out or failed on the network. Such a failure says nothing about the diff, so it never
+/// parks one. A language passes the host's error on as text, so the text is all there is
+/// to read. Any other error counts as a refusal.
+pub(super) fn is_transport_failure(error: &AnyError) -> bool {
+    let text = format!("{error:#}");
+    text.split_once("httpFetch ")
+        .is_some_and(|(_, rest)| rest.contains(" timed out after ") || rest.contains(" failed: "))
+}
+
 impl PerspectiveInstance {
     /// Send queued row `id` to the language: the whole row when it fits the cap, else
     /// its first batch. `Ok(Some(rest))` is the part not sent yet, `Ok(None)` a row sent

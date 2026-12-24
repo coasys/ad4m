@@ -239,27 +239,6 @@ export class RuntimeClient {
         return this.#apiClient.call('user.wallet', { did })
     }
 
-    async emailTestModeEnable(): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'enable' })) === true
-    }
-
-    async emailTestModeDisable(): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'disable' })) === true
-    }
-
-    async emailTestGetCode(email: string): Promise<string | null> {
-        const code = await this.#apiClient.call('user.emailTest', { action: 'get-code', email })
-        return typeof code === 'string' ? code : null
-    }
-
-    async emailTestClearCodes(): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'clear-codes' })) === true
-    }
-
-    async emailTestSetExpiry(email: string, verificationType: string, expiresAt: number): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'set-expiry', email, verificationType, expiresAt })) === true
-    }
-
     // ---- Unyt / HoloFuel (HF) methods ----
 
     async unytAgentKey(): Promise<string> {

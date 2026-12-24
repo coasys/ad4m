@@ -27,5 +27,8 @@
   "unytTrustedSigners": [
     "uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"
   ],
-  "webApp": "https://dev.coasys.app"
+  "webApp": "https://dev.coasys.app",
+  "identityServices": "https://dev.coasys.id",
+  "unytBootstrapUrl": "http://bootstrap.ad4m.dev:4433",
+  "unytRelayUrl": "http://bootstrap.ad4m.dev:4433"
 }

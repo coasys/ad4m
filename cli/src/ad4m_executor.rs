@@ -657,11 +657,10 @@ mod tests {
         }
     }
 
-    /// A config file's SMTP block, with the password from the environment,
-    /// reaches the executor's `Ad4mConfig.smtp_config`, so a headless node
-    /// can send verification emails like the launcher does.
+    /// The executor sends no email, so a config file's SMTP block is a key `run` does not
+    /// know: the start stops and names it, rather than ignoring a setting that does nothing.
     #[test]
-    fn run_config_takes_smtp_from_the_config_file() {
+    fn run_config_refuses_an_smtp_block_in_the_config_file() {
         let _env = lock_env();
         let dir = std::env::temp_dir().join(format!("ad4m-cli-smtp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -684,24 +683,16 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("AD4M_CONFIG", &path);
-        std::env::set_var("AD4M_SMTP_PASSWORD", "smtp-secret");
         let config = parse_run(&["ad4m-executor", "run"])
             .resolve(crate::run_config::process_env)
             .map(|resolved| resolved.config);
         std::env::remove_var("AD4M_CONFIG");
-        std::env::remove_var("AD4M_SMTP_PASSWORD");
         let _ = std::fs::remove_dir_all(&dir);
 
-        let config = config.expect("the config resolves");
-        assert_eq!(config.enable_multi_user, Some(true));
-        let smtp = config
-            .smtp_config
-            .expect("the config file's SMTP settings reach Ad4mConfig");
-        assert!(smtp.enabled);
-        assert_eq!(smtp.host, "smtp.example");
-        assert_eq!(smtp.port, 465);
-        assert_eq!(smtp.username, "ad4m@example");
-        assert_eq!(smtp.from_address, "ad4m@example");
-        assert_eq!(smtp.password, "smtp-secret");
+        let error = format!("{:#}", config.err().expect("an SMTP block stops the start"));
+        assert!(
+            error.contains("unknown key `multi_user_config.smtp_config`"),
+            "{error}"
+        );
     }
 }

@@ -21,7 +21,7 @@ Each of these values has this one getter.
   that had opened (`ApiClient._onClose`), its replacement by `ApiClient.setToken`
   (its events stop; the token stays the same principal's, so the caches kept through a
   loss stay too), a refused token (`ApiClient._failAuth`:
-  close code 1008 or a 401, after which no reconnect comes) and `closeAll()`
+  close code 1008, or the close of a socket that answered 401 (at the latest 2 s after that reply), after which no reconnect comes) and `closeAll()`
   (`Mirror.reset`) mark every value stale and send **no request**
   (`markAllStale(false)`, `invalidate(false)`, `markStale(false)`). Every socket
   open (`ApiClient._onOpen`, a reused client's first open included) then calls

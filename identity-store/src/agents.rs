@@ -106,7 +106,7 @@ fn check_scid_record(
         ));
     }
     let state = chain.state();
-    let valid_at = |id, seq| !state.is_bot(id) && state.key_valid_at(id, seq);
+    let valid_at = |id, seq| state.speaks_for_person(id) && state.key_valid_at(id, seq);
     // Device keys only, never a master: the master never signs for the person.
     let device_id = state.device_key_id_of(&key.to_string());
     let valid =
@@ -114,7 +114,7 @@ fn check_scid_record(
     if !valid {
         return Err(ApiError::forbidden(
             "signer",
-            "signedBy is not a non-bot device key of this log valid at the anchor and at the head",
+            "signedBy is not a device key that speaks for the person, valid at the anchor and at the head",
         ));
     }
     if !record_signed_by(record, key) {

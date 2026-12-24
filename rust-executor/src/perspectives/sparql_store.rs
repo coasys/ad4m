@@ -1700,6 +1700,29 @@ fn signed_link_of(
     Ok(Some((link, status)))
 }
 
+/// Bound on the RocksDB write-ahead log (WAL) of one perspective store, in bytes.
+///
+/// RocksDB deletes a WAL file only when every column family with data in it has flushed that
+/// data. Oxigraph's 13 column families each hold 128 MiB write buffers (up to 6 per family), and
+/// RocksDB's default bound on the log is 4 times their sum, tens of GiB. A column family that
+/// is rarely written keeps its first unflushed write in the oldest WAL, so every later WAL
+/// stays too: one store held 8 WAL files of 155-614 MB next to 212 MB of data, because every
+/// shape-rule change rewrites the derived graphs in one transaction. With this bound RocksDB
+/// flushes the families that hold the oldest WAL once the log passes it, then deletes that
+/// WAL. The option also makes Oxigraph flush all families atomically: flushed one by one,
+/// concurrent flushes left the oldest WAL marked as needed, and the bound never freed it.
+///
+/// A store opened with an older version holds its old log until open: RocksDB's recovery
+/// flushes it and drops the files, so the store shrinks on the first start with no other step.
+///
+/// 256 MiB is twice a write buffer: a flush it forces writes at most about that much, and
+/// ordinary writes (a link is a few hundred bytes of log) never reach it between the flushes
+/// that RocksDB makes anyway. The bound is on the sum of the store's WAL files, not on one
+/// file, and RocksDB checks it only when a write arrives. One transaction is never split
+/// across files, so a single write larger than this leaves one file above it, and a store
+/// that only reads keeps its logs until its next write.
+pub const MAX_TOTAL_WAL_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Floor of [`table_cache_files`]: the old default `max_open_files`.
 ///
 /// Oxigraph's default derives `max_open_files` from the process fd limit
@@ -2998,10 +3021,14 @@ impl SparqlStore {
     /// If `data_path` is `Some`, opens a persistent RocksDB-backed store at that path.
     /// If `data_path` is `None`, creates an in-memory store (useful for tests).
     pub fn new(data_path: Option<&str>) -> Result<Self, Error> {
-        let this = Self::open(data_path, None)?;
+        let this = Self::open(data_path, None, MAX_TOTAL_WAL_BYTES)?;
         // The private stores a restart finds beside the shared one.
         for (did, dir) in this.private.on_disk() {
-            match Self::open(Some(&dir.to_string_lossy()), Some(this.as_peer())) {
+            match Self::open(
+                Some(&dir.to_string_lossy()),
+                Some(this.as_peer()),
+                MAX_TOTAL_WAL_BYTES,
+            ) {
                 Ok(store) => this.private.insert(&did, store),
                 Err(e) => log::error!("Skipping private store {:?}: {}", dir, e),
             }
@@ -3017,9 +3044,15 @@ impl SparqlStore {
         }
     }
 
-    /// Open the store under `data_path` (in memory without one). A private store is opened with
-    /// the `peer` it sits beside.
-    fn open(data_path: Option<&str>, peer: Option<Peer>) -> Result<Self, Error> {
+    /// Open the store under `data_path` (in memory without one), its write-ahead log bounded
+    /// by `max_total_wal_size`. A private store is opened with the `peer` it sits beside.
+    // The web executor has no RocksDB store, so the bound has no use there.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    fn open(
+        data_path: Option<&str>,
+        peer: Option<Peer>,
+        max_total_wal_size: u64,
+    ) -> Result<Self, Error> {
         let private_dir = data_path.map(std::path::PathBuf::from);
         let (held, store_dir) = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
@@ -3067,7 +3100,9 @@ impl SparqlStore {
                     let grant = budget.claim(derived, soft);
                     match Store::open_with_options(
                         &store_path,
-                        StoreOptions::default().with_max_open_files(grant.allowance()),
+                        StoreOptions::default()
+                            .with_max_open_files(grant.allowance())
+                            .with_max_total_wal_size(max_total_wal_size),
                     ) {
                         Ok(store) => break (store, grant),
                         Err(e)
@@ -3836,6 +3871,7 @@ impl SparqlStore {
             let store = Self::open(
                 dir.map(|d| d.to_string_lossy()).as_deref(),
                 Some(self.as_peer()),
+                MAX_TOTAL_WAL_BYTES,
             )?;
             *store.type_rules.write().unwrap_or_else(|e| e.into_inner()) = self.type_rules();
             Ok(store)
@@ -4695,7 +4731,7 @@ impl SparqlStore {
     /// [`Self::query_links_top_n_by_timestamp`] so the (gnarly) RocksDB
     /// reifier walk lives in exactly one place.
     #[allow(clippy::too_many_arguments)]
-    fn for_each_matched_link<F>(
+    pub(crate) fn for_each_matched_link<F>(
         &self,
         stop: &EvalStop,
         source: Option<&str>,
@@ -6164,6 +6200,138 @@ mod tests {
         assert!(holds_reifier(&s.store, &shared).unwrap());
         assert!(!holds_reifier(&s.private.get("alice").unwrap().store, &local).unwrap());
     }
+
+    /// Sum of the sizes of the RocksDB write-ahead log files in a perspective's data directory.
+    fn wal_bytes(data_dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(data_dir.join("sparql_store"))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+            .map(|e| match e.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => panic!("{e}"),
+            })
+            .sum()
+    }
+
+    /// Adds `links` subjects with a `t://text` link each, then changes the shape rules `rebuilds`
+    /// times (each change rewrites every derived quad in one transaction). Returns the largest
+    /// WAL total seen after any write, and the WAL total of the last rebuild alone.
+    fn max_wal_over_rule_changes(wal_bound: u64, links: usize, rebuilds: usize) -> (u64, u64) {
+        let signer = TestSigner::generate();
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let dir = tempfile::tempdir().unwrap();
+        let svc = SparqlStore::open(Some(dir.path().to_str().unwrap()), None, wal_bound).unwrap();
+        let rules = |class: &str| TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: class.into(),
+                flags: vec![],
+                required: vec!["t://text".into()],
+                single: vec![current::SingleProperty {
+                    predicate: "t://text".into(),
+                    local: false,
+                }],
+            }],
+            ..Default::default()
+        };
+        svc.set_type_rules(rules("t://Post0")).unwrap();
+        let mut max_wal = 0;
+        for chunk in (0..links).collect::<Vec<_>>().chunks(100) {
+            for i in chunk {
+                let text = format!("t://text-{i}-{}", "x".repeat(100));
+                svc.add_link(&make_link(&signer, &format!("t://s{i}"), "t://text", &text))
+                    .unwrap();
+            }
+            max_wal = max_wal.max(wal_bytes(dir.path()));
+        }
+        let mut last_rebuild = 0;
+        for n in 1..=rebuilds {
+            let before = wal_bytes(dir.path());
+            svc.set_type_rules(rules(&format!("t://Post{n}"))).unwrap();
+            let after = wal_bytes(dir.path());
+            last_rebuild = after.saturating_sub(before);
+            max_wal = max_wal.max(after);
+        }
+        (max_wal, last_rebuild)
+    }
+
+    /// The write-ahead log stays bounded under link writes and repeated type-index rebuilds, which
+    /// rewrite every derived quad in one transaction. Without the bound RocksDB keeps every log
+    /// file until the memtables fill (128 MiB each), so the log grows with every rebuild.
+    #[test]
+    fn the_write_ahead_log_stays_bounded_over_link_writes_and_rule_changes() {
+        const BOUND: u64 = 2 * 1024 * 1024;
+        // 0 is RocksDB's own default bound (tens of GiB), with atomic flush on. This test never
+        // reaches it, so the last rebuild's growth is one rebuild's log.
+        let (unbounded, rebuild) = max_wal_over_rule_changes(0, 3000, 8);
+        let (bounded, _) = max_wal_over_rule_changes(BOUND, 3000, 8);
+        eprintln!(
+            "wal bytes: unbounded {unbounded}, bounded {bounded}, bound {BOUND}, one rebuild {rebuild}"
+        );
+        // One transaction's log cannot be split, and the log it fills lives until the flush it
+        // triggers ends, while the next rebuild's log is already filling: up to the bound plus
+        // two rebuilds, with the same again as slack for the background flush.
+        let limit = 2 * BOUND + 3 * rebuild;
+        assert!(
+            bounded <= limit,
+            "bounded log {bounded} bytes passed {limit} (bound {BOUND}, one rebuild {rebuild})"
+        );
+        assert!(
+            unbounded > limit,
+            "the unbounded log only reached {unbounded} bytes, so the test does not show the growth"
+        );
+    }
+
+    /// A store written before the bound existed holds a large log. Opening it flushes what the log
+    /// holds and drops the log, with no manual step.
+    #[test]
+    fn reopening_a_store_with_a_large_write_ahead_log_shrinks_it() {
+        const BOUND: u64 = 2 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("sparql_store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join("AD4M_FORMAT"), "1").unwrap();
+        {
+            // The options before the bound: RocksDB's default flushes nothing here.
+            let old = Store::open(&store_dir).unwrap();
+            let graph = NamedNode::new_unchecked("ad4m://derived/all");
+            let payload = "x".repeat(200);
+            for batch in 0..50 {
+                old.extend((0..500).map(|i| {
+                    Quad::new(
+                        NamedNode::new_unchecked(format!("t://s{batch}-{i}")),
+                        NamedNode::new_unchecked("t://p"),
+                        Literal::new_simple_literal(format!("{payload}{batch}-{i}")),
+                        graph.clone(),
+                    )
+                }))
+                .unwrap();
+            }
+        }
+        let before = wal_bytes(dir.path());
+        assert!(
+            before > 4 * BOUND,
+            "the old store's log is only {before} bytes"
+        );
+        let svc = SparqlStore::open(Some(dir.path().to_str().unwrap()), None, BOUND).unwrap();
+        let after = wal_bytes(dir.path());
+        eprintln!("wal bytes: before reopen {before}, after {after}, bound {BOUND}");
+        assert!(after <= BOUND, "the reopened store's log is {after} bytes");
+        let graph = NamedNode::new_unchecked("ad4m://derived/all");
+        let kept = svc
+            .store
+            .quads_for_pattern(
+                None,
+                None,
+                None,
+                Some(GraphNameRef::NamedNode(graph.as_ref())),
+            )
+            .map(|quad| quad.unwrap())
+            .count();
+        assert_eq!(kept, 25_000, "the flushed data must survive the reopen");
+    }
+
     fn make_link(
         signer: &TestSigner,
         source: &str,

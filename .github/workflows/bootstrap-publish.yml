@@ -1,17 +1,25 @@
 # Keeps each universe's seed equal to the bootstrap languages built for that
-# universe, with no person in the loop. A push to dev builds for development,
-# to staging for staging, to main for production (scripts/build-universe-seeds.mjs
-# universe-of). On every such push that touches cli/seed_proto.json or a language
-# it references, it builds those languages with AD4M_UNIVERSE set, so their
+# universe. It runs on the branch of its universe (scripts/build-universe-seeds.mjs
+# universe-of): dev builds for development, staging for staging, main for production.
+# It starts two ways:
+#   - a push to dev that touches cli/seed_proto.json or a language it references;
+#   - a call (`uses:`) from the release workflow, release.yml (on staging and main),
+#     as the first job of every release, so a release ships the languages its seed
+#     names. The caller passes `secrets: inherit` and the permissions of `commit`;
+#     `changed` tells it whether the seed on the branch is behind: when it is, this
+#     run has put the new seed on the branch (or opened its PR) and the release
+#     waits for the push that brings the seed in.
+# It builds those languages with AD4M_UNIVERSE set, so their
 # bundles carry that universe's service URLs from universes.json and a banner
 # naming it, and its DNAs its `network_seed` value (bootstrap-languages/universe-build.ts,
 # hc-dna-build.sh); publishes them with the trusted agent of that universe's
 # environment, bootstrap-publish-<universe> (`ad4m-executor dev --universe <universe>
 # generate-bootstrap`, which writes seeds/<universe>.json); and commits that one
 # seed to the same branch. The other universes' seeds are not touched: each holds
-# its own language hashes. The release workflows refuse a seed whose languages
-# are not in its gateway (.github/actions/check-seed-published). The production
-# seal (scripts/universe-seed.cjs production) is unchanged: the committed
+# its own language hashes. The release workflow refuses a seed whose languages
+# are not in its gateway (.github/actions/check-seed-published, run here on the
+# seed this workflow wrote, which is the committed seed when `changed` is false).
+# The production seal (scripts/universe-seed.cjs production) is unchanged: the committed
 # production seed has no store keys; the release fills them.
 #
 #   languages ─┐                       (no secrets, Actions cache)
@@ -31,14 +39,22 @@
 #   without the App or when the branch refuses the push, opens or updates one
 #   "bootstrap seed" PR into that branch (bootstrap-seed/<branch>).
 #
-# The seed files are not in the path filter, so the seed commit does not start
-# another run.
+# The release path relies on reproducible language builds: a rebuild of the same
+# source must give the same addresses, so the release run on a seed commit finds
+# nothing to change. Without the GitHub App every new seed waits for a human merge;
+# with the App, a build that is not reproducible would loop without one. So before
+# the App is configured, check that a second run on the same commit writes nothing.
+#
+# The seed files are not in the path filter, so on dev the seed commit does not start
+# another run. On staging and main the seed commit starts the release workflow, which
+# calls this one again: the languages are published, so nothing changes and the release
+# goes ahead on that commit.
 
 name: Bootstrap seed
 
 on:
   push:
-    branches: [dev, staging, main]
+    branches: [dev]
     # cli/seed_proto.json, every language directory it references, and what
     # their builds read. The `languages` job fails when the proto names a
     # language whose directory is missing here.
@@ -62,6 +78,11 @@ on:
       - .github/workflows/bootstrap-publish.yml
       - .github/actions/check-seed-published/**
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      changed:
+        description: "'true' when the seed on the branch did not pin these languages and has now been pushed or put in a PR."
+        value: ${{ jobs.publish.outputs.changed }}
 
 permissions:
   contents: read
@@ -70,9 +91,11 @@ env:
   CI_IMAGE: &ci-image coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
 
 # One run at a time per branch, and a started run always finishes: cancelling
-# would not undo a publish.
+# would not undo a publish. A called run is its caller's first job: a group shared
+# with the next release would cancel that release while it waits, so a called run
+# (github.workflow is then the caller's name) gets a group of its own.
 concurrency:
-  group: bootstrap-seed-${{ github.ref_name }}
+  group: ${{ github.workflow == 'Bootstrap seed' && format('bootstrap-seed-{0}', github.ref_name) || format('bootstrap-seed-{0}-{1}', github.ref_name, github.run_id) }}
   cancel-in-progress: false
 
 defaults:
@@ -196,10 +219,17 @@ jobs:
 
   executor:
     if: ${{ contains(fromJSON('["refs/heads/dev","refs/heads/staging","refs/heads/main"]'), github.ref) }}
-    runs-on: ubuntu-latest
+    # The release branches use the larger runner named by the repository variable RELEASE_RUNNER_LINUX
+    # when it is set; dev keeps the standard one.
+    runs-on: ${{ (github.ref_name != 'dev' && vars.RELEASE_RUNNER_LINUX) || 'ubuntu-latest' }}
     timeout-minutes: 180
     container:
       image: *ci-image
+    # The build of build-apps.yml's executor-linux (same env, so cargo's profile and the cache key
+    # match), which shares this job's cache entry.
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
         with:
@@ -212,15 +242,17 @@ jobs:
       # target/ without the workspace crates, and ~/.cargo. The key also holds
       # the rustc version, Cargo.lock and the manifests; after a lock change
       # the entry of the previous lock comes back and cargo rebuilds only
-      # what changed.
+      # what changed. build-apps.yml's executor-linux job uses the same key. Only a push to dev
+      # saves it, so staging and main restore dev's entry and keep one Linux entry in the cache.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ env.CI_IMAGE }}
+          shared-key: linux-executor-${{ env.CI_IMAGE }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - run: pnpm install --no-frozen-lockfile
 
       - name: Build the executor
-        # The release workflows' build.
+        # The release workflow's build.
         env:
           RUSTY_V8_MIRROR: https://github.com/coasys/rusty_v8/releases/download
         run: pnpm build-libs
@@ -302,11 +334,21 @@ jobs:
         with:
           seed: seeds/${{ steps.universe.outputs.universe }}.json
 
+      # Changed means the language pins differ, nothing else: the same merge the commit job
+      # makes (only the language fields of the published seed, onto the committed one). A
+      # field generate-bootstrap writes differently from the committed seed would otherwise
+      # stop a release with no new seed to bring in.
       - name: Did the seed change?
         id: diff
+        env:
+          UNIVERSE: ${{ steps.universe.outputs.universe }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          if git diff --quiet -- seeds/; then
+          published="$RUNNER_TEMP/published-$UNIVERSE.json"
+          cp "seeds/$UNIVERSE.json" "$published"
+          git checkout -- "seeds/$UNIVERSE.json"
+          node scripts/build-universe-seeds.mjs "$UNIVERSE" --languages "$published"
+          if git diff --quiet -- "seeds/$UNIVERSE.json"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "The seed did not change: $GITHUB_REF_NAME already pins these languages." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -326,6 +368,14 @@ jobs:
     if: ${{ needs.publish.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Called runs build in parallel, but only one at a time writes the branch or
+    # its seed PR: two writers from one head would make the second push fail.
+    # GitHub keeps one waiting job per group, the one queued last, and cancels the
+    # older. If that one was built from an older head, the next release finds the
+    # pins changed and opens a new seed PR before it releases.
+    concurrency:
+      group: bootstrap-seed-commit-${{ github.ref_name }}
+      cancel-in-progress: false
     # Holds AD4M_SEED_APP_ID and AD4M_SEED_APP_PRIVATE_KEY: the GitHub App on
     # the bypass list of dev, staging and main.
     environment: bootstrap-publish
@@ -367,6 +417,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          if [ "$BRANCH" != dev ]; then
+            note="Nothing is released from this commit: its seed did not pin these languages. The push that brings the new seed to $BRANCH runs the release."
+            echo "::notice::$note"
+            echo "### $note" >> "$GITHUB_STEP_SUMMARY"
+          fi
           files=("$UNIVERSE.json")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
