@@ -463,6 +463,31 @@ const cases = [
       async () => (!(await hasTarget(perspA, 'test://s13/target-b-to-a'))) || null, 5000);
     return 'gone on A';
   }],
+  ['a stored validity flag never survives the read', async () => {
+    // The joined handle carries the expression's proof — native recomputes
+    // `proof.valid`/`proof.invalid` on every read. A store that writes
+    // `valid: true` beside a signature that does not hold must not reach
+    // the client: the joined handle says false, the honest one true.
+    const honest = await handleOf(ad4mB, perspB.uuid);
+    if (honest.neighbourhood.proof.valid !== true) {
+      fail(`honest neighbourhood proof: ${JSON.stringify(honest.neighbourhood.proof)}`);
+    }
+    const published = JSON.parse(readFileSync(
+      path.join(neighbourhoodStoreDir, `neighbourhood-${honest.sharedUrl.slice('neighbourhood://'.length)}.json`),
+      'utf8',
+    ));
+    published.proof.signature = '00ff';
+    const forgedAddress = 'forged-neighbourhood-flag';
+    writeFileSync(
+      path.join(neighbourhoodStoreDir, `neighbourhood-${forgedAddress}.json`),
+      JSON.stringify(published),
+    );
+    const forged = await ad4mB.neighbourhood.joinFromUrl(`neighbourhood://${forgedAddress}`);
+    if (forged.neighbourhood.proof.valid !== false || forged.neighbourhood.proof.invalid !== true) {
+      fail(`forged neighbourhood proof: ${JSON.stringify(forged.neighbourhood.proof)}`);
+    }
+    return 'honest reads valid, forged reads invalid';
+  }],
   ['a bafk (CIDv1) address installs, as a Qm one does', async () => {
     if (cidv1Hash('hello world') !== NATIVE_CIDV1_HELLO_WORLD) {
       fail(`cidv1 helper drifted from native: ${cidv1Hash('hello world')}`);
