@@ -15,6 +15,9 @@ use std::sync::atomic::AtomicUsize;
 /// to this target.
 const REFUSED: &str = "refused";
 
+/// A diff that adds a link to this target times out (`slow_timeouts`).
+const SLOW: &str = "slow";
+
 #[derive(Default)]
 struct FakeLanguage {
     attempts: AtomicUsize,
@@ -23,6 +26,8 @@ struct FakeLanguage {
     fail_next: AtomicUsize,
     /// Fail the commit attempt with this number (the first is 1); 0 fails none.
     fail_attempt: AtomicUsize,
+    /// Time out this many of the next commits that add a link to `SLOW`.
+    slow_timeouts: AtomicUsize,
     /// Serialized size of each accepted commit, in order.
     bytes: std::sync::Mutex<Vec<usize>>,
     committed: std::sync::Mutex<Vec<String>>,
@@ -45,6 +50,16 @@ impl FakeLanguage {
                 .is_ok()
         {
             return Err(anyhow!("link server unreachable"));
+        }
+        if diff.additions.iter().any(|l| l.data.target == SLOW)
+            && self
+                .slow_timeouts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(anyhow!(
+                "httpFetch POST https://link.example/rooms/r/commit timed out after 10000 ms"
+            ));
         }
         if diff.additions.iter().any(|l| l.data.target == REFUSED) {
             return Err(anyhow!("link server refused the diff"));
@@ -438,6 +453,68 @@ async fn a_restart_sends_the_diffs_the_language_did_not_accept() {
     );
 }
 
+/// The status's outbound figures follow the queue: a failed commit queues its diff and
+/// records the error; the drain empties the queue, parks the refused diff and records the
+/// accepted commit in place of the error.
+#[tokio::test(start_paused = true)]
+async fn the_status_counts_follow_commits_and_refusals() {
+    let fake = Arc::new(FakeLanguage::default());
+    let perspective = neighbourhood_perspective(&fake).await;
+    perspective.set_immediate_commits(10).await;
+    let empty = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
+    assert_eq!(empty, status::OutboundStatus::default());
+
+    fake.down.store(true, Ordering::SeqCst);
+    perspective.commit(&add("first")).await.unwrap();
+    perspective.commit(&add(REFUSED)).await.unwrap();
+    let failing = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
+    assert_eq!((failing.queued_diffs, failing.parked_diffs), (2, 0));
+    assert!(failing.queued_bytes > 0);
+    assert_eq!(failing.last_commit_at, None);
+    assert!(
+        failing
+            .last_commit_error
+            .as_deref()
+            .is_some_and(|e| e.contains("link server unreachable")),
+        "{failing:?}"
+    );
+
+    enqueue(&perspective, &add("after"));
+    fake.down.store(false, Ordering::SeqCst);
+    let task = start_loop(&perspective);
+    let drained = run_until(Duration::from_secs(60), || pending(&perspective) == 0).await;
+    task.abort();
+    assert!(drained.is_some(), "{} still pending", pending(&perspective));
+
+    let drained = perspective
+        .status(&crate::perspectives::sparql_store::EvalStop::none())
+        .await
+        .unwrap()
+        .outbound;
+    assert_eq!(
+        (
+            drained.queued_diffs,
+            drained.queued_bytes,
+            drained.parked_diffs
+        ),
+        (0, 0, 1),
+        "the refused diff is parked, the others went"
+    );
+    assert!(drained.last_commit_at.is_some());
+    assert_eq!(
+        drained.last_commit_error, None,
+        "an accepted commit clears the error"
+    );
+}
+
 /// A success resets the backoff: a second outage starts again from 100 ms
 /// instead of the 30 s the first one reached.
 #[tokio::test(start_paused = true)]
@@ -494,6 +571,64 @@ async fn a_refused_diff_does_not_block_the_diffs_behind_it() {
     assert_eq!(fake.committed(), vec!["+before", "+after", "+later"]);
     assert_eq!(pending(&perspective), 0);
     assert_eq!(parked_targets(&perspective), vec![REFUSED]);
+}
+
+/// A diff that times out is not refused: it is never parked, even when the
+/// diff after it goes through. It stays at the front of the queue and goes
+/// before the diffs behind it once the server answers (#2251).
+#[tokio::test(start_paused = true)]
+async fn a_diff_that_times_out_is_not_parked() {
+    for slow_bytes in [None, Some(MAX_COMMIT_BYTES * 9 / 10)] {
+        let fake = Arc::new(FakeLanguage::default());
+        fake.slow_timeouts.store(4, Ordering::SeqCst);
+        let perspective = neighbourhood_perspective(&fake).await;
+        let slow = match slow_bytes {
+            None => add(SLOW),
+            Some(bytes) => padded(SLOW, "pad", bytes),
+        };
+        let after = match slow_bytes {
+            None => add("after"),
+            Some(_) => padded("after", "after-pad", MAX_COMMIT_BYTES / 5),
+        };
+        enqueue(&perspective, &slow);
+        enqueue(&perspective, &after);
+        let task = start_loop(&perspective);
+
+        let drained = run_until(Duration::from_secs(120), || pending(&perspective) == 0).await;
+        task.abort();
+
+        assert!(drained.is_some(), "{:?}: diffs still pending", slow_bytes);
+        assert_eq!(
+            parked_targets(&perspective),
+            Vec::<String>::new(),
+            "{:?}: a timeout parked a diff",
+            slow_bytes
+        );
+        let committed = fake.committed();
+        assert_eq!(committed.first().map(String::as_str), Some("+slow"));
+        assert_eq!(
+            committed.len(),
+            slow.additions.len() + after.additions.len(),
+            "{:?}",
+            slow_bytes
+        );
+    }
+}
+
+/// The host's two no-answer errors are transport failures, also under the context
+/// a send adds; an answer that refuses the diff is not.
+#[test]
+fn only_a_missing_answer_is_a_transport_failure() {
+    let sent = |message: &str| anyhow!(message.to_string()).context("2 links of pending diff 1");
+    let post = "httpFetch POST https://link.example/rooms/r/commit";
+    assert!(is_transport_failure(&sent(&format!(
+        "{post} timed out after 10000 ms"
+    ))));
+    assert!(is_transport_failure(&sent(&format!(
+        "{post} failed: error sending request"
+    ))));
+    assert!(!is_transport_failure(&sent("commit failed: 403 forbidden")));
+    assert!(!is_transport_failure(&sent("link server refused the diff")));
 }
 
 /// Padding for a large test link: a thousandth of the cap, so a link is about

@@ -19,7 +19,7 @@
 //!   [`WithEncKey`] (`enc`'s `take_from`).
 //! - [`flows::revoke`]: a `revoke` signed by the current master key, published, with an
 //!   optional `since` for a lost or stolen key; or, with the 12 words, a `rotate` to master *n*+1
-//!   first and then that `revoke` signed by *n*+1 ("Also replace my master key"; a frozen log
+//!   first and then that `revoke` signed by *n*+1 ("Also rotate my master key"; a frozen log
 //!   accepts only a `rotate`).
 //! - [`flows::unlink`]: an `unlink` signed by the key itself (it then destroys the key) or by
 //!   the current master key.
@@ -32,7 +32,7 @@
 //! - [`flows::requests`]: the holder's answer to a device's request (send the master key,
 //!   confirm a revocation, with the words when it asks for a rotation) and the device's post.
 //! - [`flows::master`] also removes the master key from a device that is not its only holder,
-//!   and gets a device whose key a rotation replaced the new one.
+//!   and gets a device holding a rotated-out key the new one.
 //! - [`record`]: the private details record, opened, merged and written in one place.
 //!
 //! No custody key: no service keeps a copy of a master key for the person. The library has no
@@ -128,7 +128,12 @@ pub enum ClientError {
     #[error("vault: {0}")]
     Vault(#[from] VaultError),
     #[error("executor: {0}")]
-    Rpc(#[from] RpcError),
+    Rpc(RpcError),
+    /// The identity's log holds an event of a later format than this build reads (the
+    /// executor's `newer-format:` refusal, or the same core error on the direct store path).
+    /// Nothing was signed after the read that found it; `detail` says which event.
+    #[error("this identity uses a newer version of Coasys; install the latest Coasys on this device ({detail})")]
+    NewerFormat { detail: String },
     #[error("words: {0}")]
     Words(#[from] ad4m_identity_core::words::WordsError),
     #[error("building the event: {0}")]
@@ -163,16 +168,16 @@ pub enum ClientError {
     #[error("{0} may not keep the master key")]
     NotAKeeper(String),
     /// A rotation that precedes a revocation is published (master #`index` is current), and
-    /// the revoke is not: the master key is replaced but the devices are not yet revoked.
+    /// the revoke is not: the master key is rotated but the devices are not yet revoked.
     /// `pending` names what is left: [`flows::revoke::finish_revoke`] publishes only the revoke,
     /// with a `since` the caller may correct (a call that starts over would rotate again).
     #[error(
-        "the master key is replaced (master #{}) but the devices are not yet revoked: {cause}",
+        "the master key is rotated (master #{}) but the devices are not yet revoked: {cause}",
         pending.index
     )]
     RotatedNotRevoked {
         pending: flows::revoke::PendingRevoke,
-        cause: String,
+        cause: Box<ClientError>,
     },
     /// A request asks for a rotation, which needs the 12 words.
     #[error("the request asks for a rotation, which needs the 12 words")]
@@ -202,7 +207,7 @@ pub enum ClientError {
     #[error("the store served version {served} of the record, under version {seen} read before")]
     ServedRecordVersion { served: u64, seen: u64 },
     /// Not written: the stored record's recovery key waits for the current master to re-attest
-    /// it — its attestation is by a master a rotation replaced — and a device write would seal
+    /// it — its attestation is by a master a rotation rotated out — and a device write would seal
     /// the record without it, which the store takes as no recovery key, so the words could no
     /// longer open it. A device holding the current master re-attests it with a master-signed
     /// write (`flows::master::reattest_recovery`, which `flows::master::refresh_master` makes
@@ -271,10 +276,63 @@ pub enum ClientError {
     Protocol(String),
 }
 
+/// Every executor refusal becomes a `ClientError` here: `newer-format:` is one named error, the
+/// rest stay `Rpc`.
+impl From<RpcError> for ClientError {
+    fn from(e: RpcError) -> Self {
+        match e.message.strip_prefix("newer-format:") {
+            Some(detail) if e.code == 409 => ClientError::NewerFormat {
+                detail: detail.trim().to_string(),
+            },
+            _ => ClientError::Rpc(e),
+        }
+    }
+}
+
+impl From<ad4m_identity_core::rotate_past::RotatePastError> for ClientError {
+    fn from(e: ad4m_identity_core::rotate_past::RotatePastError) -> Self {
+        use ad4m_identity_core::rotate_past::RotatePastError::*;
+        match e {
+            Words(e) => e.into(),
+            Build(e) => e.into(),
+            Log(e) => ClientError::Fold(ad4m_identity_core::error_code(&e).to_string()),
+        }
+    }
+}
+
 /// `fold` of `events`, as the client checks every log it reads.
 pub(crate) fn fold(
     events: &[ad4m_identity_core::Event],
 ) -> Result<ad4m_identity_core::KelChain, ClientError> {
     ad4m_identity_core::fold(events)
         .map_err(|e| ClientError::Fold(ad4m_identity_core::error_code(&e).to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc(code: u16, message: &str) -> RpcError {
+        RpcError {
+            code,
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn only_a_409_newer_format_is_the_named_error() {
+        assert!(matches!(
+            ClientError::from(rpc(409, "newer-format: event 1 uses coasys/2")),
+            ClientError::NewerFormat { detail } if detail == "event 1 uses coasys/2"
+        ));
+        // Another 409, and the text under another code, stay what the executor said.
+        assert!(matches!(
+            ClientError::from(rpc(409, "stale: another device changed it")),
+            ClientError::Rpc(e) if e.code == 409
+        ));
+        assert!(matches!(
+            ClientError::from(rpc(503, "newer-format: x")),
+            ClientError::Rpc(_)
+        ));
+    }
 }

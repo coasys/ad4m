@@ -35,7 +35,6 @@ import { expect } from "chai";
 import { Ad4mClient, FlowInstance, LinkQuery, PerspectiveProxy, SHACLFlow } from "@coasys/ad4m";
 import { startAgent, waitUntil } from "../../helpers/index.js";
 import type { AgentHandle } from "../../helpers/executor.js";
-import { baseUrl } from "../../utils/utils.js";
 
 /** Ready → Done, guard-free, settled by one vote. */
 function makeFlow(): SHACLFlow {
@@ -58,14 +57,13 @@ describe("flow replica state — flowStates, flowFired, flow-state-changed", fun
   let aliceDid: string, adminDid: string;
 
   before(async () => {
-    agent = await startAgent("flow-replica-state");
+    agent = await startAgent("flow-replica-state", { tenants: true });
     admin = agent.client;
     await admin.runtime.setMultiUserEnabled(true);
 
-    await admin.agent.createUser("alice@replica-state.local", "pass");
-    await admin.runtime.setUserFreeAccess("alice@replica-state.local", true);
-    const aliceToken = await admin.agent.loginUser("alice@replica-state.local", "pass");
-    alice = new Ad4mClient(baseUrl(agent.apiPort), aliceToken);
+    const aliceTenant = await agent.mintTenant("alice");
+    await admin.runtime.setUserFreeAccess(aliceTenant.did, true);
+    alice = aliceTenant.client;
     aliceDid = (await alice.agent.me()).did;
     // The admin client acts as the main agent. Its credential can open
     // Alice's perspectives by UUID, but it is not their owner or a member, so

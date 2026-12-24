@@ -955,7 +955,7 @@ where
 /// * `None` → default (`NormalizedString`).
 /// * `{"kind":"normalized"}` → `NormalizedString`.
 /// * `{"kind":"semantic","base_url":..., "model":..., "threshold":<f32>}`
-///    → `Semantic { .. }`.
+///   → `Semantic { .. }`.
 ///
 /// Hand-rolled rather than `serde` derive on the enum so this PR does not
 /// add a serde dependency to the interpretation module — the dedup enum

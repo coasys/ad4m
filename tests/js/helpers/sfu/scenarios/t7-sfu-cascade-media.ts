@@ -83,6 +83,7 @@ export const t7SfuCascadeMedia: Scenario = {
 
       // Provision 2 users across the cluster.
       sessions = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.id,
           admin: n.client,

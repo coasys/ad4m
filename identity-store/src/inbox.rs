@@ -18,12 +18,13 @@
 //!
 //! Listing never deletes; an acknowledgement does. Messages go, in the transaction that ends
 //! them, when their offer leaves `open`, when the receiving key is revoked, and when a
-//! `rotate` replaces the master key that wrote them.
+//! `rotate` rotates out the master key that wrote them.
 
 use ad4m_identity_core::inbox::{
     check_sealed, verify_pre_auth, InboxAddress, PreInboxAuth, JOINED_TTL_S, MAX_JOINED_MESSAGES,
     MAX_PRE_MESSAGES, MAX_SEALED_BYTES, PRE_AUTH_MAX_AHEAD_S,
 };
+use ad4m_identity_core::link::life_may_keep_master;
 use ad4m_identity_core::KeyState;
 use ad4m_ldk::identity::{InboxMessage, InboxWrite, InboxWriter, MAX_INBOX_PAGE_BYTES};
 use rusqlite::{params, Connection};
@@ -297,13 +298,14 @@ impl Store {
         if state.current_master().map(|m| &m.id) != Some(&verified.key_id) {
             return Err(writer_refused("only the current master key writes"));
         }
-        let receiver = state
-            .keys
-            .get(key_id)
-            .filter(|r| !r.bot && state.key_valid_at(&r.id, chain.head().seq));
+        // A joined inbox carries master keys and nothing else, so only a key that may keep one
+        // has one.
+        let receiver = state.keys.get(key_id).filter(|r| {
+            life_may_keep_master(r.life()) && state.key_valid_at(&r.id, chain.head().seq)
+        });
         if receiver.is_none() {
             return Err(ApiError::not_found(
-                "no device key of that id valid at the head without the bot mark",
+                "no device key of that id valid at the head that may keep a master key",
             ));
         }
         let address = joined_address(scid, key_id);

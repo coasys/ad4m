@@ -34,6 +34,24 @@ proofs). Neither format carries both: KERI's encodings are its own, and did:webv
 device keys added by offer and no committed next key held by the words alone. `coasys/1` is
 KERI's rules in did:webvh's encoding, with no witnesses, no consensus and no service endpoints.
 
+### What a change of host may not do
+
+A DID names no host, and a log is valid wherever it is read. So a host can move, change its
+storage or change its policy, and every identity stays the same. A change to any of these
+needs a new format version. A later format continues the same log, so a person keeps the same
+DID: the `1` in `did:scid:coasys:1:<scid>` is the format of event #0, not of the whole log
+(section 5, "Later formats"):
+
+- the events, the hashes, the SCID, the proofs, the replay rules and the key encodings
+  (sections 2–7);
+- an address of a host or a store inside the DID or inside an event: hosts are named only by
+  `src` (section 8) and by a resolver's configuration;
+- a key type that format 1 refuses (the passkey key, section 2).
+
+Parts B and C, a host's storage and a host's admission policy can change without a new format
+version. A host moves its identities to new storage by replaying their logs: the Coasys
+identity store does it with `identity-store export` and `identity-store import`.
+
 ## 2. Identifier and encodings
 
 | Item | Encoding |
@@ -74,21 +92,28 @@ members, and no others:
 
 | `op` | Members | Signed by |
 |---|---|---|
-| `incept` | `kind: "human"`, `master` (signing multikey), `next` (commitment), `add` (one or more device keys, no bot key) | master #0 and each listed device key |
+| `incept` | `kind: "human"`, `master` (signing multikey), `next` (commitment), `add` (the device keys the person starts with, none or more, no bot key) | master #0 and each listed device key |
 | `add` | `add` (exactly one device key), `offer` (offer id), `coSig` (the claim co-signature of device linking) | the current master key |
 | `revoke` | `revoke` (one or more device key ids), `since` (integer ms since the epoch; left out when absent) | the current master key |
 | `unlink` | `unlink` (one device key id) | the current master key, or the named key itself |
 | `rotate` | `master` (the revealed key), `salt`, `next` (commitment or `null`), `unlink` (device key ids; left out when empty) | the revealed key |
 
-A device key has one of two flat forms, and no other member:
+A device key has one of three flat forms, and no other member:
 
 ```json
 { "id": "d1", "sign": "z6Mk…", "enc": "z6LS…" }
 { "id": "d2", "sign": "z6Mk…", "enc": "z6LS…", "kind": "bot" }
+{ "id": "d3", "sign": "z6Mk…", "enc": "z6LS…", "kind": "sign-in" }
 ```
 
-The first is a standing key, the second a bot key: a device key with the bot mark. Both are
-valid until an event ends them: a key's validity over time comes from the log's ordered
+The first is a standing key, the second a bot key: a device key with the bot mark. The third is
+a sign-in key: a device key with the sign-in mark. It only proves that the person is here: it
+signs logins and reads at the store, and nothing it signs besides counts as the person's word.
+The three keys are named for what they may do: the master key changes the ID, a device key acts
+as the person, a sign-in key only proves that the person is here. The name says nothing of where
+the key is stored. The key log keeps the mark for good, so it names the key's power, never its
+place. Which logins a host admits a sign-in key for is the host's rule (an executor admits it for
+a web login only, section 11); it is no part of the name. All are valid until an event ends them: a key's validity over time comes from the log's ordered
 events, never from a reader's clock. A log holds nothing else: no names, device
 models, addresses, endpoints, emails or free text. The private record, kept outside the log,
 holds names. `fold` does not read `offer` or
@@ -119,12 +144,15 @@ rule. Each rule names the error that the reference implementation returns
 
 - **P1** No floating-point number (`Format(Float)`) and no integer at or above 2^53
   (`Format(BigInteger)`) anywhere in the event.
-- **P2** `format` is `"coasys/1"` (`Format(Version)`).
+- **P2** `format` is `"coasys/1"` (`Format(Version)`). A format-1 verifier reads `format`
+  first, before the other rules, so a later format is named with its `seq` whatever else the
+  event holds (later formats, below).
 - **P3** `op` is one of the five (`Format(UnknownOp)`); the event holds only the members of section 3
   for its op (`Format(UnknownField)`); each member has its type (`Format(Missing)`,
   `Format(Type)`).
 - **P4** A device key holds only `id`, `sign`, `enc`, `kind` (`Format(UnknownField)`);
-  `kind` is `bot` or absent (`Format(UnsupportedKind)`).
+  `kind` is `bot`, `sign-in` or absent (`Format(UnsupportedKind)`); any other value, including
+  `browser`, is refused.
 - **P5** `kind` of an `incept` is `human`; `group` is reserved (`Format(UnsupportedKind)`).
 - **P6** The event serialises back to exactly the JSON it came from: an empty `proof` or an
   empty `unlink` on `rotate` is left out, never written as `[]` (`Format(NotCanonical)`).
@@ -148,8 +176,10 @@ rule. Each rule names the error that the reference implementation returns
 - **K1** It is an `incept` (`Format(NotIncept)`), and its `scid` is the SCID of section 4
   (`Format(Scid)`).
 - **K2** `master` is an Ed25519 signing key (`UnsupportedKeyType`); `next` is a SHA-256
-  multihash (`Format(BadHash)`); `add` lists at least one key (`Format(EmptyAdd)`).
-- **K3** No listed key carries the bot mark (`BotInIncept`).
+  multihash (`Format(BadHash)`). `add` may list no key: a person who starts at the coasys.id site
+  has no device key until a host makes one.
+- **K3** No listed key carries the bot mark (`BotInIncept`) or the sign-in mark
+  (`SignInInIncept`).
 - **K4** It carries one proof by `m0` and one by each listed key, and no other
   (`MissingProof`, `BadProof`).
 
@@ -157,7 +187,7 @@ rule. Each rule names the error that the reference implementation returns
 
 - **K5** Nothing follows a `rotate` with `next: null` (`Ended`).
 - **K6** `format` is `coasys/1` (`Format(Version)`); an `incept` appears only at #0
-  (`Format(InceptAfterGenesis)`).
+  (`Format(InceptAfterGenesis)`). Event #0 is always `coasys/1`.
 - **K7** Key ids: device keys take `d1`, `d2`, … in order of addition across the whole log
   (`KeyIdOrder`); masters take `m0`, `m1`, … in order of rotation. No id returns.
 - **K8** One key, one place: a signing multikey appears at most once in a log, as a master or a
@@ -209,13 +239,33 @@ rule. Each rule names the error that the reference implementation returns
   an `unlink` (never revoked: links anchored before it stay valid); `next` is
   replaced. With `next: null` the log ends: every key stops at that seq.
 
+### Later formats
+
+Each event names its own format, `"format": "coasys/<n>"`. A later format `coasys/<n>` (n > 1) may
+follow `coasys/1` events in the same log and never precedes one; along a log the number never
+goes down. One hash chain, one seq space, one DID. Each event's hash is defined by its own
+format, and the next event's `prev` is the hash of the event before it under that definition.
+Frozen for every later format, because a format-1 build reads only these members to name it
+(and otherwise sees a broken log and gives final verdicts):
+
+- each event is a JSON object, one per entry of the store's page;
+- it has a top-level string member `format` with the value `coasys/<n>`, n from 2 to 9999 in
+  decimal without a leading zero;
+- it has a top-level integer member `seq`, above 0.
+
+Example: `{"format":"coasys/2","seq":5,...}` names format 2 at seq 5; `{"format":"coasys/2","seq":"5"}`,
+`{"format":"coasys/02","seq":5}` and `{"format":"coasys/2","body":{"seq":5}}` do not.
+
+Nothing else is frozen across formats. The rules of format 1 (P1–P7, K1–K15) apply to the
+events of format 1; a later format defines its own for its events.
+
 ## 6. Key validity
 
 `fold` gives the state after the head: every master and device key with the seq that added it
-and the seq that ended it, whether a key carries the bot mark, `next`, and `ended`.
+and the seq that ended it, whether a key carries the bot or the sign-in mark, `next`, and `ended`.
 
 - `key_valid_at(k, s)`: `k` (a key id or a signing multikey) was added at or before `s` and not
-  revoked, replaced, unlinked or ended at or before `s`. A key revoked or unlinked at *N* stays
+  revoked, rotated out, unlinked or ended at or before `s`. A key revoked or unlinked at *N* stays
   valid below *N*.
 - The current master is the last master, until the log ends.
 
@@ -303,15 +353,17 @@ reference is `ad4m_identity_core::did_document`.
 |---|---|---|
 | Standing device key `dN` valid at *s* (`key_valid_at`) | `verificationMethod` `#dN`: `Multikey`, `publicKeyMultibase` = its `sign`. Listed in `authentication` and `assertionMethod` | devices sign as the person: links, records, logins |
 | Bot key valid at *s* | `verificationMethod` `#dN` with `"coasys:bot": true`. Listed only in `capabilityInvocation`, never in `authentication` or `assertionMethod` | a bot is not the person: a generic verifier must not take a bot's statement as the person's |
-| The `enc` key of each standing key | `verificationMethod` `#dN-enc`: `Multikey`, `publicKeyMultibase` = its `enc`. Listed in `keyAgreement` | where messages to the person are sealed. A bot's `enc` key is absent: a bot has no inbox, and a message to the person must not reach one |
-| A key revoked, replaced, unlinked or ended at or before *s* | absent | a document describes one state; a document of an earlier version lists it |
+| Sign-in key valid at *s* | `verificationMethod` `#dN` with `"coasys:signIn": true`. Listed only in `authentication` | it logs the person in on a page; it asserts nothing for them |
+| The `enc` key of each standing key and each sign-in key | `verificationMethod` `#dN-enc`: `Multikey`, `publicKeyMultibase` = its `enc`. Listed in `keyAgreement` | where messages to the person are sealed. A bot's `enc` key is absent: a bot has no inbox, and a message to the person must not reach one |
+| A key revoked, rotated out, unlinked or ended at or before *s* | absent | a document describes one state; a document of an earlier version lists it |
 | Masters `mN` | absent | masters control the log, not the subject's statements; the log never lets them sign for the person |
 | Next-key commitment | absent | a log parameter, not a key |
 | Ended log | no verification methods, every relationship empty; metadata `deactivated: true` | DID Core's deactivation |
 | `id`, `controller`, each method's `controller` | the DID | self-controlled |
 | `alsoKnownAs` | the DID URLs with `src` the caller gives (other hosts of this DID) | where else to look |
 
-A content signature by the person (a link, a record, a login) is valid only under a device key.
+A content signature by the person (a link, a record, a native login) is valid only under a
+standing device key (`KeyState::speaks_for_person`).
 A master key signs log events and offers only, so a verifier that finds the signer of content
 must not accept a master key (`KeyState::device_key_id_of`, not `key_id_of`).
 
@@ -320,7 +372,7 @@ its `-enc` method. Method ids are relative DID URLs (`#d1`), resolved against `i
 JSON-LD form has `@context` first, then `id`, `controller`, `verificationMethod`,
 `authentication`, `assertionMethod`, `keyAgreement`, `capabilityInvocation` (each written even
 when empty) and `alsoKnownAs` (left out when empty). A method has `id`, `type`, `controller`,
-`publicKeyMultibase`, then `coasys:bot` on a bot key.
+`publicKeyMultibase`, then `coasys:bot` on a bot key or `coasys:signIn` on a sign-in key.
 
 Example: the log of `vectors/log.json` at `versionId=3` (`vectors/document.json`):
 
@@ -367,7 +419,7 @@ Example: the log of `vectors/log.json` at `versionId=3` (`vectors/document.json`
 Its metadata: `{"versionId": "3", "nextVersionId": "4", "deactivated": true}` (the log of
 the vectors ends at seq 6).
 
-The context `https://coasys.id/ns/did-scid-coasys/v1` defines the extension property. The
+The context `https://coasys.id/ns/did-scid-coasys/v1` defines the extension properties. The
 identity site serves the file `docs-src/identity/did-scid-coasys-v1.jsonld` of the AD4M
 repository, unchanged, at that URL (media type `application/ld+json`):
 
@@ -380,12 +432,16 @@ repository, unchanged, at that URL (media type `application/ld+json`):
     "coasys:bot": {
       "@id": "coasys:bot",
       "@type": "http://www.w3.org/2001/XMLSchema#boolean"
+    },
+    "coasys:signIn": {
+      "@id": "coasys:signIn",
+      "@type": "http://www.w3.org/2001/XMLSchema#boolean"
     }
   }
 }
 ```
 
-`coasys:bot` marks a bot key. No other method carries it.
+`coasys:bot` marks a bot key, `coasys:signIn` a sign-in key. No other method carries them.
 
 ## 10. Where `src` goes
 
@@ -442,6 +498,31 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
 - Forks (two valid events at one seq) are detected, never resolved, by the hash-chain module;
   a shorter peer log never truncates a held one, and is no fork unless it holds a valid
   different event at a seq both hold.
+- A format-1 verifier that meets the first later-format event of a log refuses it (a
+  `Format(Version)` that names the event's `seq`, as `later_format` does for `coasys/<n>`, n > 1,
+  at a seq above 0) and keeps the log before it. It signs no key-log event on that identity:
+  an event signed against the earlier prefix would rival the later-format event at the same
+  seq. A signature by a key that only the later events list is "can't check" (the key is not
+  found), never "not listed", and is judged again once the log reads. The effect is wider than
+  those keys: no refresh of that log succeeds on a format-1 build, so the store never confirms
+  the head again. A failed refresh does not clear the last confirmation, so a new link from a
+  peer by a key the cached log lists stays valid until that confirmation is 60 s old
+  (`ADMIT_FRESHNESS`); after that, every new such link (also by keys the format-1 events list)
+  is "can't check" on that build. Links it counted before stay valid, a link already judged
+  invalid stays invalid, and a link this executor signs itself in the write call needs no
+  fresh head. Format-1 events on the same page as the first later-format event are not appended
+  (a page is read as a whole), so a format-1 `revoke` on that page does not reach the old build:
+  it judges the links of that key by the cached log, under the rules above. Rollout rule: a person's log gets a later-format event only once the builds in
+  the network read that format. Another format at seq 0, or a
+  `format` that is not `coasys/<n>`, is a plain invalid event.
+- That refusal trusts bytes a format-1 verifier cannot check: it cannot verify a later-format
+  event, so it reads the `format` and `seq` before any signature. So whoever serves the log
+  (the store) can make old builds stop signing key-log events for an identity with one fake
+  event such as `{"format":"coasys/9","seq":N}`. This is a denial of service only: the fake
+  event never moves the held head, never appends, and never makes the log before it invalid,
+  and the old build tells the person to update. Updating ends it, as the new build checks the
+  event. A `<n>` of more than 4 digits is not a later format (it is a plain invalid event), so
+  the text shown to a person stays short.
 - Only the words make master *n*+1, so whoever holds master *n* cannot rotate alone.
 - `fold` refuses unknown fields so that no personal data enters a log by accident. `offer` and
   `coSig` are opaque to `fold`.
@@ -456,6 +537,46 @@ DID URL from the identity, the anchor and the key id that the log lists for the 
   single claim an offer takes, and, for a scanned device string, the offer bound to that
   device's key; the match code catches a claim by another device than the one in front of
   the person.
+- **A browser linked by a phone's page** ("link this browser") shows its device string as a link,
+  `https://coasys.id/d#<device string>`. The page that scans it holds the master key, so it asks
+  the person to type the code the other screen shows, and never shows a code itself: whoever
+  forwarded the QR code must also get the person to type a code. One typed code per scan, within
+  180 seconds. The asking browser cannot know the code before the scan (the phone draws the
+  offer id after it) and can change nothing in it afterwards; the host never sees `r`, so it
+  cannot compute the code. The page refuses a device string that does not say `kind: "sign-in"`. One attack stays: an attacker who talks to the person live can pass on
+  both the QR code and the code. So the computer's page names the identity it is about to join
+  before it shows the code.
+- **The device string commits to its codes.** An attacker who replaces the QR code on its way,
+  and has read the real one, needs the real device to show the code the holder expects. Without
+  more it could try offers of its own identity until one gives that code (2^30 hashes, seconds).
+  So the device string's `commit` ends a hash chain of 16 steps
+  (`x -> sha256("coasys:code-step" ‖ x)`) over 32 random bytes that stay on the device. The claim
+  on an offer carries the next step (`reveal`), a new one for each offer, and the match code
+  covers it. The sender of an offer learns the step only after the device claimed, and the next
+  step does not follow from it. The holder refuses a claim whose `reveal` does not lead to the
+  scanned `commit`, so a claimant cannot choose its step after it saw the offer. This holds for
+  every device that shows a device string: a computer, a phone and a browser. An offer string (the
+  device scans the holder's code) has no such step.
+- **The device string says what shows it** (`kind`: `device` or `sign-in`), and the match code
+  covers it. The holder opens an offer of kind `sign-in` for a sign-in string and never another
+  one, whether the string is scanned as a link or bare. If another party changes `kind` on its
+  way, the two screens show different codes, and a page refuses a ticket whose offer is of another
+  kind. A link around a string that says `device` is refused: an app shows the bare string.
+  `kind` is the word of what shows the string, so a hostile page can write `device`. No format
+  can stop this: a page and an app can make the same bytes. The person is the only check. So for a
+  `device` string the holder's screen must say, before the person confirms, that the new device
+  can act as the person, and that a code on a web page does not come from the app. It must not
+  preselect "keep my master key". For a `sign-in` string it says that the browser can sign
+  the person in on web pages only.
+- **A sign-in key never holds the master key.** The log rule refuses it whatever its claim says
+  (`link::life_may_keep_master`). A holder and the host refuse a claim that says `canKeepMaster`
+  on an offer of kind `sign-in`. No rotation, push or answered request sends it the master key.
+- The master key signs the sign-in mark: the holder's offer is of kind `sign-in`, and a host
+  refuses the `add` of a key without the mark for it. An executor refuses a native login, and so
+  the operator role, to a marked key: that is a rule of the host, not part of what the sign-in key
+  is called or may prove. No verifier counts a link or a record under it as the
+  person's. Only `canKeepMaster` in the claim, which the key's co-signature in the `add` covers,
+  sets apart a standing key that may be sent the master key.
 - The core reads no clock. Expiries are compared with the caller's trusted time.
 - A generic DID Core verifier ignores `coasys:bot`. Bot keys sit outside `authentication` and
   `assertionMethod`, so such a verifier never takes a bot's signature as the person's.
@@ -530,6 +651,9 @@ GET /v1/logs/<scid>?from=<n>
     and no part of the verifiable history.
 
   A host may add members; a resolver ignores members it does not know.
+- A person can save the log as a file: a `LogPage` with the whole log, also above 256 events, and
+  the member `keyLogFile: 1` (`ad4m-identity-core/src/key_log_file.rs`). A reader folds its events as
+  in section 8 and trusts nothing else in it.
 - The route allows cross-origin reads, so a browser resolves with no server of its own.
 - A full page (256 events) that ends below the head never changes, because a host never
   replaces a stored event: it may be cached as immutable. The page that holds the head changes
@@ -582,6 +706,14 @@ Coasys identity store adds these checks:
   someone who holds the 12 words (the recovery secret, and so the committed next key) a freeze
   lasts only until they append that `rotate` themselves; this is inherent to pre-rotation, where
   whoever holds the next key is the owner as far as the log can tell.
+- **A refused rotation spends its master.** A `rotate` that another event beat to its seq is such
+  a fork, by master *n*+1. A wallet that sent a `rotate` which the log does not hold (refused, or
+  its answer lost) must not rotate to *n*+1 alone after it: it sends two `rotate`s in one append,
+  to *n*+1 and on to *n*+2. Else anyone who holds master *n* can freeze the identity with one event
+  at the moment the owner rotates.
+  A second device with the same 12 words does not know about a refused `rotate` of the first. When
+  it rotates to that spent master, the identity is frozen until one more `rotate`. To prevent this,
+  the store would have to tell a client which masters are spent; it does not yet.
 - **Length cap.** The store holds at most 16 384 events per log (seqs 0 to 16 383), the most
   the executor's resolver reads (64 pages of 256 events, section 13), and refuses an append
   whose last event would lie past it (`400 log-full`). A log that reaches the cap can take no
@@ -591,7 +723,7 @@ Coasys identity store adds these checks:
   what a log costs a host to hold or replay. The budget (default 16 MiB, configurable; a log
   of 16 384 rotations takes under 7 MB) has two bounds on the replayed state of the log in
   memory: its live part, the state without the records of keys revoked at the head (device
-  keys revoked, masters replaced by a `rotate`), may take at most the budget, and the whole
+  keys revoked, masters rotated out by a `rotate`), may take at most the budget, and the whole
   state, revoked keys included, at most twice it. The store refuses an append after which
   either bound would be passed, and stores none of the append's events (`400 log-too-large`).
   A log that reaches the budget may still take an event small enough to fit. Revoking keys
@@ -616,7 +748,32 @@ Coasys identity store adds these checks:
   first event's proof against the key that signs at its seq, from its key index at the head
   (the master current there; for a `rotate`, the key the stored next-key commitment names).
   Someone without a master key of the log cannot make the store replay it.
-- **Proof of work for a log with no vouching note**, below.
+- **A vouching note for a new log**, below, or a proof of work when the host does not require
+  a note.
+
+### Vouching notes
+
+A vouching note says that a service checked an email address for one identity:
+`{ did, method: "email", time, voucher: "did:key:<multikey>", sig }`. `sig` is an Ed25519
+signature of `JCS({did, method, time, voucher})` in the signing domain `coasys:vouch`, by the
+key `voucher` names. A note verifies for a log when `did` is the log's `did:scid` and `voucher`
+is a key the host trusts.
+
+A client that holds a one-use token from the vouching service sends it as `vouch` with event #0
+(`AppendRequest`), and never together with `pow` (`400 vouch-and-pow`). The host redeems the
+token with the service (`POST /redeem {token, did}`, bound to the log's DID), checks the note,
+and stores it beside the log in the same commit; it spends the token only for an append that
+would otherwise be taken. A token the service refuses is `403 vouch`; a service that is down, or
+answers a note that does not verify, is `503 vouch-unavailable`. A host trusts the service's
+key from its configuration, or fetches it from the service (`GET /key`).
+
+A host may require a note for every new log: without a `vouch`, a new log is `403
+vouch-required`, a proof of work included. `POST /notes/{scid} {token}`, signed by a device key
+without the bot or the sign-in mark valid at the head or by the current master, attaches a note to a log the
+host holds (`201` and the note; `409 already-vouched` when the log has one, checked before the
+token is redeemed). A log page that holds the head carries `note` and `vouched` (true when the
+note verifies under a trusted key); a page below the head carries neither, since pages below
+the head are cached for good.
 
 ### Proof of work for a log with no vouching note
 
@@ -656,7 +813,7 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
 `coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
-`coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:wrap:1`, `coasys:auth:1`,
+`coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
 prefix: `coasys:offer` (the offer commit) and `coasys:inbox` (the inbox seal, section 17).
 
@@ -677,10 +834,11 @@ binds the recipient's bytes, so its holder could not open a seal to another enco
 
 **Inbox addresses.** Before a device joins, its device string gives the pre-join address
 `base58btc(sha256(JCS({"domain": "coasys:inbox-address", "r": r, "sign": sign})))` (raw digest), written
-`pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot mark has no
+`pre:<address>`; after, the device's key id: `<scid>/<keyId>`. A key with the bot or the sign-in mark has no
 inbox. The device string's `r` (16 random bytes) is the secret that the QR code carries from the
 device to the holder that scans it: it enters the pre-join seal (below) and, on this path, the match code
-both devices show (`match_input` adds `"r"`; vector `link.json` `matchDeviceString`), and a
+both devices show (`match_input` adds the string's `"kind"`, `"r"` and the claim's `"reveal"`, section 11; vector
+`link.json` `matchDeviceString`), and a
 device never sends it to a host.
 
 **Inbox payloads.** The plaintext of a message is `JCS(InboxPayload)`:
@@ -758,12 +916,12 @@ null, "keyHash": keyHash})`, ciphertext in base64url. `keyHash` is the hash (sec
 32-byte record key: a reader refuses a wrap that holds any other key, so a writer cannot wrap
 different keys to different readers and give them different plaintexts under one envelope (the
 cipher's tag does not commit to its key). The writer signs the whole envelope: `signer` is its key id,
-a device key without the bot mark valid at the head or the current master, and `sig` (base58btc
+a device key without the bot or the sign-in mark valid at the head or the current master, and `sig` (base58btc
 multibase) is that key over `signing_bytes("coasys:private-record", {scid, version, wrapped,
 keyHash, recoveryKey, recoveryAttestation, nonce, ciphertext, signer})`, an absent `recoveryKey` or
 `recoveryAttestation` as `null`. A host checks the signature against the log at its head before
 it keeps a write: anyone can seal to the log's public keys, so an unsigned or wrongly signed
-envelope, or one by a key revoked, replaced or with the bot mark, is refused. A host also
+envelope, or one by a key revoked, rotated out or with either mark, is refused. A host also
 refuses an envelope with no reader (no wrap and no recovery key), a ciphertext of 16 bytes or
 less, a wrap that does not decode to 80 bytes (32-byte key, 32-byte record key, 16-byte tag), a
 reader's key (the recovery key included) that is also the `enc` of another key the log has ever
@@ -782,7 +940,7 @@ over `signing_bytes("coasys:record-receipt", {scid, version, envelope, seq, kelH
 field, that the receipt names this identity, the record's version and this envelope, that a
 store key it trusts for heads signed it, that its log has reached `seq` (else it reads
 the log first) and that its log's event at `seq` has the hash `kelHash` (else the store admitted
-the write on another branch of the log, and the reader refuses it); then that the envelope's `signer` was a device key without the bot mark or the
+the write on another branch of the log, and the reader refuses it); then that the envelope's `signer` was a device key without the bot or the sign-in mark or the
 master key valid at `seq`, and signed it, and that no `revoke` of a writing device key names a
 `since` (K17, in ms) with `floor(since / 1000) <= time`: from `since` on the person does not
 trust the key, so what the host accepted from it then does not count. A `revoke` that omits
@@ -826,7 +984,8 @@ only by the operation that keeps the key, never by an earlier unlock — a vault
 outlives the kept slot it was taken from, so a mark written from it could re-advertise a copy
 a removal on the shared vault already took. The record
 key is sealed (above) with `info = "coasys:record" ‖ 0x00 ‖ scid` to the `enc` key of every
-device key valid at the head without the bot mark (`wrapped[keyId]`), and to `recoveryKey` when
+device key valid at the head without the bot mark, a linked browser's among them: it reads the
+record and never writes it (`wrapped[keyId]`), and to `recoveryKey` when
 set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log. A later version is not
 sealed to a device key the log has revoked. It is still sealed to the recovery key when one
 counts. `version` rises by one with each write (a host refuses any
@@ -956,7 +1115,7 @@ masterIndex, vault, n, sig, masterSig}`, where `sig` (base58btc multibase) is de
 `holdsMaster` is a boolean with `masterIndex`, `vault` (the vault id of the copy) and `masterSig` left out when it is `false`, and
 `masterSig` is master `masterIndex` over the same bytes. A fact is the word of the device of
 `keyId` when `scid` is this identity, `sig` verifies against that device key, and the key is
-valid at the head and has no bot mark. It says the device keeps a master key only when, besides,
+valid at the head and has neither the bot nor the sign-in mark. It says the device keeps a master key only when, besides,
 `holdsMaster` is `true`, `masterIndex` names a master the log lists and `masterSig` verifies
 against that master's key. A device that removed the master key still has its device key, so
 `sig` alone is no proof of custody: `masterSig` is. An executor signs `sig`
@@ -1004,7 +1163,7 @@ A pending revocation's `reason` is `left-host` or `account-deleted`. A device
 entry's `operator` is absent, `null` or a bare `did:scid`, never a DID URL: a writer seals no
 record with another value, and a reader refuses to open one.
 
-**The request box.** A device key without the bot mark posts `{body, expires}` with `body`
+**The request box.** A device key without the bot or the sign-in mark posts `{body, expires}` with `body`
 `{kind: "send-master"}` or `{kind: "confirm-revoke", keyIds, rotate}`; `expires` lies at most 7
 days ahead. A poster sends the post as `JCS({body, expires})`, the bytes its signed store
 request's `bodyHash` covers; a host refuses any other bytes (`400 canonical`), even when they
@@ -1013,7 +1172,7 @@ with the signed store request it came with, so a reader checks the poster itself
 (`verify_posted` in the core): the request names the identity, `POST /v1/requests/<scid>`,
 the poster's key id as `keyId` and the hash of `JCS({body, expires})` as `bodyHash`; its
 `kelSeq` and `kelHash` name a position of the reader's log (a reader whose log has not
-reached `kelSeq` reads the log first); the poster is a device key without the bot mark valid
+reached `kelSeq` reads the log first); the poster is a device key without the bot or the sign-in mark valid
 at `kelSeq` and at the reader's head, so a request of a key revoked since does not count, as
 the host drops it with the revocation; and its `coasys:store-request` signature verifies. The
 store request's own `expires` and `store` are not read. A host keeps at most 16 open requests
@@ -1421,7 +1580,7 @@ current master key:
   through, a repeat confirms the same offer while it runs, since the executor accepts no other
   claim. When the log already lists the device key and its executor records no identity, the
   app publishes the listing event again, which the host already holds, so the executor records it.
-- *Refreshes a replaced master key* by taking the current one from its joined inbox, else
+- *Refreshes a rotated-out master key* by taking the current one from its joined inbox, else
   asking a holder with `send-master` and then forgetting its own key, so a request that fails
   to post is made again at the next refresh. It forgets its key only when
   the vault can tell the key's index (authenticated with the key, not a note beside it) and
@@ -1446,7 +1605,7 @@ current master key:
   posted the request (its signed store request, by that device key at a position the log
   holds, covers `JCS({body, expires})`) and that it still holds (not past `expires`; a
   `confirm-revoke` names keys valid at the head): `send-master` as above, `confirm-revoke` with a
-  `revoke` signed by the master key that carries the `since` the person names, if any (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed, or with the log moved to another master before it, is reported as such (the master is replaced, the keys are not revoked), and a separate resume publishes only the revoke, for the identity the pending revoke names, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
+  `revoke` signed by the master key that carries the `since` the person names, if any (one with `rotate` needs the 12 words: a `rotate` that unlinks the keys to revoke that are still valid comes first, so the log itself shows them ended at the rotation (a key already unlinked ended earlier), then the `revoke` of all of them signed by master *n*+1 (a revoke wins over an unlink), so a log a rival event froze, which accepts only a `rotate`, recovers; the keys being revoked are not sent master *n*+1. A rotation that landed with the `revoke` failed, or with the log moved to another master before it, is reported as such (the master is rotated, the keys are not revoked), and a separate resume publishes only the revoke, for the identity the pending revoke names, signed by the master that rotation made current, with a `since` the caller may correct; once the log moved to another master the resume is refused and a new revoke-with-rotation starts over. A restore's device is enrolled only after its lock-out is revoked). It then deletes the
   request with a store request the master key signs (after a rotation, master *n*+1). A deletion
   that fails (an unlock that expired by then signs none) does not undo the answer: the app
   reports both, and the request stays in the box. After a rotation that landed with the `revoke`
