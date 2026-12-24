@@ -864,6 +864,7 @@ mod tests {
     impl Drop for ClearShapeFault {
         fn drop(&mut self) {
             super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(None));
+            super::super::FAIL_CLASSIFICATION.with(|cell| cell.set(false));
         }
     }
 
@@ -904,6 +905,54 @@ mod tests {
         assert!(
             err.to_string().contains("could not be loaded"),
             "the error names the failed load, got {err}"
+        );
+        assert!(
+            member_link_status(&perspective, parent, "we://b")
+                .await
+                .is_none(),
+            "the member is not stored when its position cannot be recorded"
+        );
+        let links = ordering_links_with_status(&perspective, parent).await;
+        assert!(
+            links.iter().all(|(entry, _)| entry.item != "we://b"),
+            "no ordering entry is written for B: {links:?}"
+        );
+    }
+
+    /// A classification that fails (a deadline, a store read error) fails the
+    /// add, and the member is not stored. It does not read as "not ordered".
+    #[tokio::test]
+    async fn a_classification_that_fails_fails_the_add_and_stores_nothing() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/classification-fails";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member(&mut perspective, parent, "we://a").await;
+
+        super::super::FAIL_CLASSIFICATION.with(|cell| cell.set(true));
+        let _clear = ClearShapeFault;
+
+        let err = perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: None,
+                    action: Action::AddLink,
+                }],
+                parent.to_string(),
+                vec![Parameter {
+                    name: "value".to_string(),
+                    value: serde_json::Value::String("we://b".to_string()),
+                }],
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect_err("a classification that fails fails the add");
+        assert!(
+            err.to_string().contains("classification failed"),
+            "the error names the classification, got {err}"
         );
         assert!(
             member_link_status(&perspective, parent, "we://b")

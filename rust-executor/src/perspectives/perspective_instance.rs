@@ -73,6 +73,13 @@ use uuid::Uuid;
 mod abstract_classes;
 #[cfg(test)]
 thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+// When set, the ordering lookup's classification fails: the failure a deadline
+// or a store read error would be.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_CLASSIFICATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 // When set, `get_shape` fails for this class name: with `MissingShape` when the
 // flag is true (no shape stored), else with a load error. Classification loads
 // shapes through the resolver, so this is the failure the ordering lookup sees
@@ -3874,6 +3881,12 @@ impl PerspectiveInstance {
     /// class declares an ordering for this predicate — is the ordinary case.
     /// A shape that will not load is an error, so the write does not report
     /// success and then store the member with no position.
+    ///
+    /// A classification that fails (an `EvalStop` deadline, a store read error)
+    /// is an error too: the add fails and stores nothing, where it used to
+    /// answer "not ordered" and store the member with no position. While such a
+    /// failure lasts, every add on an ordered predicate fails with it. A class
+    /// with no shape stored at all is skipped with a warning instead.
     async fn ordering_strategy_for(
         &self,
         source: &str,
@@ -3899,6 +3912,10 @@ impl PerspectiveInstance {
         }
         let pending = self.staged_triples_for(source, batch_id).await;
         let resolver = self.shape_resolver();
+        #[cfg(test)]
+        if FAIL_CLASSIFICATION.with(|cell| cell.get()) {
+            return Err(anyhow!("ordering: classification failed"));
+        }
         let classes = super::subject_classes_of::subject_classes_of_with_pending(
             &EvalStop::none(),
             &self.sparql_store,
