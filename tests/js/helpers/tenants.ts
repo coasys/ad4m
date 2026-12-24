@@ -140,6 +140,7 @@ export class TenantFactory {
         let process: ChildProcess | null = null;
         let holder: Holder | null = null;
         let person: Ad4mClient | null = null;
+        let anonymous: Ad4mClient | null = null;
         try {
             process = await startExecutor(
                 dataPath, this.seedPath, ports[0], ports[1], ports[2],
@@ -155,9 +156,8 @@ export class TenantFactory {
             const didScid: string = (await holder.send({ cmd: "create" })).did;
 
             const opened = await holder.send({ cmd: "open", did: didScid, store: this.store.url });
-            const anonymous = new Ad4mClient(baseUrl(host.port));
+            anonymous = new Ad4mClient(baseUrl(host.port));
             const joined = await anonymous.host.join(didScid, opened.offerString);
-            anonymous.close();
             await holder.send({ cmd: "waitClaim" });
             await holder.send({ cmd: "confirm", name: label, kind: "server", keepMaster: false });
             await pollUntil(async () => (await host.admin.host.joinStatus(joined.joinHandle)).state === "active", {
@@ -172,6 +172,7 @@ export class TenantFactory {
         } finally {
             // Before the executor stops: a client left open redials the dead port for the rest of the run.
             person?.close();
+            anonymous?.close();
             await holder?.stop();
             if (process) await quitExecutor(process, ports[0]);
             deregisterPorts(ports);
