@@ -223,6 +223,17 @@ const DEDUPE_SOURCE = [
   'export async function teardown() {}',
 ].join('\n');
 
+// The did-gate bundle: `init` reads the agent DID — an error before
+// `agent.generate` made one — and records it in its storagePath. A boot-time
+// install of it can only fail; an install that runs once the agent exists
+// writes the file.
+const DID_GATE_SOURCE = [
+  'import { agentDid, writeStorageFile } from "ad4m:host"',
+  'export const name = "did-gate"',
+  'export async function init() { writeStorageFile("init-did", agentDid()) }',
+  'export async function teardown() {}',
+].join('\n');
+
 // The init-gate bundle: `init` marks `init-started` inside its own
 // storagePath, then waits on a `gate-open` file there — a language whose
 // pending-init window the test can observe from the outside. Its storage
@@ -799,6 +810,51 @@ const cases = [
     const handle = await ad4mB.languages.byAddress(retried);
     if (handle.address !== retried) fail(`retry handle ${handle.address}`);
     return 'second call installed';
+  }],
+  ['a known link language whose init needs the agent installs at generate', async () => {
+    // The seed's knownLinkLanguages are agent-dependent languages (a link
+    // language's `init` reads the agent DID). A boot-time install of one
+    // fails there and the seed entry was never retried; the install runs
+    // from the system-language wait `agent.generate` makes instead. The
+    // signal is the init's own storage write — it can only appear once an
+    // agent exists.
+    const didDir = mkdtempSync(path.join(tmpdir(), 'ad4m-did-gate-'));
+    rmDirs.push(didDir);
+    const didAddress = languageHash(DID_GATE_SOURCE);
+    store.putBundle(didAddress, DID_GATE_SOURCE);
+    const c = await startWebExecutor({
+      config: {
+        seed: {
+          languageLanguageBundle: sources.languageLanguage,
+          agentLanguage: '',
+          neighbourhoodLanguage: '',
+          perspectiveLanguage: '',
+          directMessageLanguage: '',
+          trustedAgents: [publisher.did],
+          knownLinkLanguages: [didAddress],
+          languageSettings: {
+            [addresses.languageLanguage]: { storagePath: store.dir },
+            [didAddress]: { storagePath: didDir },
+          },
+        },
+      },
+      logLevel: process.env.INSTALL_TEST_LOG || 'error',
+    });
+    try {
+      const ad4mC = new Ad4mClient(URL_, '', { webSocketImpl: c.WorkerSocket });
+      await ad4mC.agent.generate('install-c-pass');
+      const written = await waitFor(
+        'the seed link language to install once the agent exists',
+        () => (existsSync(path.join(didDir, 'init-did'))
+          ? readFileSync(path.join(didDir, 'init-did'), 'utf8')
+          : null),
+        30000,
+      );
+      if (!written.startsWith('did:key:')) fail(`init recorded: ${written}`);
+      return `installed with the agent: ${written.slice(0, 36)}…`;
+    } finally {
+      await c.terminate();
+    }
   }],
   ['a missing extension fails the call, never the load', async () => {
     // `holochainCall` inside init: the load itself makes the call, so the

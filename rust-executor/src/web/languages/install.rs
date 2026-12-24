@@ -296,13 +296,42 @@ pub fn start_system_languages() {
 /// language language's failure ends it failed (native errors the same way);
 /// a system language that fails installs is logged, never propagated —
 /// native's per-language `error!`s.
+///
+/// The seed's known link languages start here, not in the boot-time load:
+/// their `init` can read the agent DID (server-link's does), which has no
+/// answer until `agent.generate`/`agent.unlock` — the calls that reach this
+/// wait — made one. Native installs them the same way, in the background
+/// after generate/unlock (`conductor_languages.rs`); a failed one retries on
+/// the next wait (`ensure_install` re-runs a `Failed` record).
 pub async fn wait_system_languages() -> Result<(), String> {
     start_system_languages();
     let record = SYSTEM_LOAD.with(|slot| slot.borrow().clone());
     let Some(record) = record else {
         return Ok(());
     };
-    wait_ready(&record).await
+    wait_ready(&record).await?;
+    crate::rt::spawn(start_known_link_languages());
+    Ok(())
+}
+
+/// `load_link_and_installed_languages`' share the web runs: the seed's
+/// `knownLinkLanguages`, in parallel, each failure logged and never
+/// propagated — native's `warn!`s. Awaited nowhere: a `generate`/`unlock`
+/// reply does not wait on them.
+async fn start_known_link_languages() {
+    let Some(seed) = boot::seed() else {
+        return;
+    };
+    let records: Vec<(String, Arc<InstallRecord>)> = seed
+        .known_link_languages
+        .iter()
+        .map(|address| (address.clone(), ensure_install(address, Pipeline::HashOnly)))
+        .collect();
+    for (address, record) in records {
+        if let Err(error) = wait_ready(&record).await {
+            log::warn!("known link language {address} failed to install: {error}");
+        }
+    }
 }
 
 async fn run_system_load(record: Arc<InstallRecord>) {
@@ -343,21 +372,17 @@ async fn run_system_load_inner() -> Result<(), String> {
 
     // The seed's system addresses install in native's order (agent,
     // neighbourhood, perspective — here sequential, each failure logged as
-    // native logs it and never stopping the rest), then the known link
-    // languages. Each address's slot is set whatever the outcome, as
-    // `sys.*_language = Some(...)` is set unconditionally on native.
+    // native logs it and never stopping the rest). Each address's slot is
+    // set whatever the outcome, as `sys.*_language = Some(...)` is set
+    // unconditionally on native. The known link languages are not here:
+    // their `init` can need the agent, so `wait_system_languages` starts
+    // them, as `load_link_and_installed_languages` does on native.
     for (slot, address) in system_slots(&seed) {
         let record = ensure_install(&address, Pipeline::HashOnly);
         if let Err(error) = wait_ready(&record).await {
             log::error!("system language {address} failed to install: {error}");
         }
         set_system_language(slot, address);
-    }
-    for address in &seed.known_link_languages {
-        let record = ensure_install(address, Pipeline::HashOnly);
-        if let Err(error) = wait_ready(&record).await {
-            log::error!("known link language {address} failed to install: {error}");
-        }
     }
     Ok(())
 }
