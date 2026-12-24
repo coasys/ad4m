@@ -35,7 +35,7 @@ fn open_store(dir: &tempfile::TempDir) -> Arc<Store> {
 fn append(store: &Store, scid: &str, event: &Event) -> Result<(), ApiError> {
     let body = serde_json::to_vec(&json!({ "events": [event] })).unwrap();
     let request: AppendRequest = serde_json::from_slice(&body).unwrap();
-    store.append(scid, &request, &body).map(drop)
+    store.append_without_token(scid, &request, &body).map(drop)
 }
 
 fn bytes(value: &Value) -> Vec<u8> {

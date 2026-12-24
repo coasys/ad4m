@@ -699,7 +699,7 @@ const cases = [
     // production. `transportOf` answering 'relay' is the proof the call's
     // media crossed it; the tiles on both pages prove frames flowed.
     if (!existsSync(path.join(root, 'link-server/dist/index.js'))) {
-      throw new Skip('link-server/dist missing (cd link-server && npm ci && npm run build)');
+      fail('link-server/dist missing (cd link-server && npm ci && npm run build): the TURN case needs it');
     }
     let buildServerLinkBundle, spawnLinkServer, Turn;
     try {
@@ -709,7 +709,7 @@ const cases = [
     } catch (err) {
       if (err.code === 'ERR_MODULE_NOT_FOUND' || err.code === 'MODULE_NOT_FOUND' ||
           /Cannot find package|Cannot find module/.test(err.message)) {
-        throw new Skip(`call prerequisites missing (${err.message.split('\n')[0]})`);
+        fail(`call prerequisites missing (${err.message.split('\n')[0]}): the TURN case needs them`);
       }
       throw err;
     }
@@ -1031,7 +1031,7 @@ const cases = [
   // registers the endpoint and its models (LLM + transcription defaults).
   ['connect: the AI section detects a local server and registers its models', async () => {
     if (!existsSync(path.join(out, 'connect.js'))) {
-      throw new Skip("connect/ deps missing (pnpm install at the root): Connect's page was not built");
+      fail("connect/ deps missing (pnpm install at the root): Connect's page was not built");
     }
     // `ai.detectEndpoints` probes the well-known local ports only: the CORS-open stub is
     // found, the CORS-closed one comes back BLOCKED (its `no-cors` probe saw it answer).
@@ -1041,7 +1041,11 @@ const cases = [
     const shot = async (page, name) => {
       if (!shots) return;
       await mkdir(shots, { recursive: true });
-      await page.waitForTimeout(300);
+      // Ready to capture: fonts loaded and two animation frames drawn after the last change.
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
       await page.screenshot({ path: path.join(shots, `connect-${name}.png`) });
     };
     const context = await diskContext();

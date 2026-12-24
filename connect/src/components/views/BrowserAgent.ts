@@ -11,16 +11,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** `index of total` for a counted step — the count when the total is still unknown. */
-function countOf(p: BrowserProgress, unit: string): string {
-  const index = p.index?.toLocaleString() ?? "?";
-  return p.total ? `${index} of ${p.total.toLocaleString()} ${unit}` : `${index} ${unit}`;
-}
-
 /**
  * What the boot is doing now, in one line — `null` when there is nothing to say.
  * The step's `index`/`total` joins the line when it counts: download bytes, a
- * perspective's place in the boot, its rows and proofs, a language's place in
+ * perspective's place in the boot, a language's place in
  * the seed's plan.
  */
 export function bootStepText(p: BrowserProgress): string | null {
@@ -29,11 +23,9 @@ export function bootStepText(p: BrowserProgress): string | null {
   const plan = p.total ? ` (${p.index ?? "?"} of ${p.total})` : "";
   if (p.phase.startsWith("perspective ")) {
     const space = p.phase.slice(12);
-    switch (p.status) {
-      case "restoring": return `Restoring ${space} — ${countOf(p, "rows")}…`;
-      case "verifying": return `Rechecking ${space} signatures — ${countOf(p, "proofs")}…`;
-      default: return `Restoring ${space}${plan}…`;
-    }
+    // The executor reports a perspective's place in the boot, not row or proof counts
+    // inside one (no producer emits them), so no status changes this line.
+    return `Restoring ${space}${plan}…`;
   }
   if (p.phase.startsWith("sync ")) {
     const space = p.phase.slice(5);

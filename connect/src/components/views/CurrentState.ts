@@ -59,6 +59,10 @@ export class CurrentState extends LitElement {
   @property({ type: String }) iceServersSource: "override" | "default" | "none" = "none";
   /** What the in-tab executor reports (see `browserStatus()`), for the ADAM status panel. */
   @property({ attribute: false }) adamStatus: BrowserStatus | null = null;
+  /** This tab follows another one, read locally from the tab's role (a frozen leader never answers the status call). */
+  @property({ type: Boolean }) follower = false;
+  /** The error of the last "Save" the page could not store (storage full or blocked). */
+  @property({ type: String }) iceSaveError = "";
   /** A status refresh is being answered. */
   @property({ type: Boolean }) adamRefreshing = false;
   /** "Copy diagnostics" feedback: 'idle' | 'busy' | 'copied' | 'failed'. */
@@ -477,8 +481,10 @@ export class CurrentState extends LitElement {
     let servers: unknown;
     try {
       servers = JSON.parse(text || "[]");
-    } catch (e) {
-      this.iceServersError = `Invalid JSON: ${e instanceof Error ? e.message : e}`;
+    } catch {
+      // The engine's message may quote the input, which can hold a credential: say only
+      // that it does not parse.
+      this.iceServersError = "Invalid JSON: the text is not valid JSON (check brackets, quotes and commas).";
       return;
     }
     const v = validateIceServers(servers);
@@ -506,9 +512,18 @@ export class CurrentState extends LitElement {
       this.iceServersError = "The configured ICE servers are not valid JSON — fix or reset them first";
       return;
     }
+    // The EFFECTIVE list (the app's defaults or the saved setting) goes through the same
+    // validator as a save, before any RTCPeerConnection exists: an entry the executor would
+    // refuse (an empty secret, a bad URL) shows its error and probes nothing.
+    const v = validateIceServers(servers);
+    if (v.error !== null) {
+      this.iceProbeResults = [];
+      this.iceServersError = `The configured ICE servers are invalid — ${v.error}`;
+      return;
+    }
     this.iceServersError = "";
     this.iceProbeResults = [];
-    this.iceProbeResults = await probeIceServers(Array.isArray(servers) ? servers : []);
+    this.iceProbeResults = await probeIceServers(v.servers);
   }
 
   private get iceServersInput(): HTMLTextAreaElement | null {
@@ -636,6 +651,7 @@ export class CurrentState extends LitElement {
           aria-label="ICE servers, as a JSON array"
           placeholder='[{"urls": ["turn:…"], "username": "…", "credential": "…"}]'
           .value=${this.iceServers}></textarea>
+        ${this.iceSaveError ? html`<p class="hint error" data-testid="ice-save-error">${this.iceSaveError}</p>` : ''}
         ${this.iceServersError ? html`<p class="hint error" data-testid="ice-servers-error">${this.iceServersError}</p>` : ''}
         <div class="row">
           <button class="secondary" @click=${this.saveIceServers}>Save</button>
@@ -667,7 +683,7 @@ export class CurrentState extends LitElement {
 
   private renderAdvanced() {
     const s = this.browserStorage;
-    const follower = !!this.adamStatus && !this.adamStatus.leader;
+    const follower = this.follower || (!!this.adamStatus && !this.adamStatus.leader);
     return html`
       <div class="box" data-testid="advanced">
         <div class="box-header">

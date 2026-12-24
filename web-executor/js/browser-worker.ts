@@ -1,8 +1,9 @@
 // The web executor's dedicated Worker in a browser (started by browser.ts as a module Worker).
 // It loads the browser glue from web-executor/pkg/web (`bash scripts/web-executor/build.sh web`).
-// The Worker's `name` is the JSON browser.ts gives it: `{"name": "<executor name>", "persist":
-// true}` restores the core's files from the IndexedDB database of that name, writes them through
-// to it and opens the OPFS database of that name (`identity.ts`); `"persist": false` keeps both
+// browser.ts names the executor in its first message, `{op: 'identity', name, persist}` (a bundler
+// needs constant Worker options, so they cannot carry it); a Worker `name` with the same JSON is
+// the fallback. `{"name": "<executor name>", "persist": true}` restores the core's files from the
+// IndexedDB database of that name, writes them through to it and opens the OPFS database of that name (`identity.ts`); `"persist": false` keeps both
 // in memory. `"assets"` is the real URL of each file this script sits next to, for when
 // the script itself is a blob: URL (a package or cross-origin worker.js runs from one): a blob:
 // URL is no base, so each Wasm URL goes to its init explicitly and the `ad4m:host` shim is made
@@ -29,8 +30,6 @@ const workerName: { name?: string; persist?: boolean; assets?: Record<string, st
   try { return JSON.parse(scope.name || '{}') } catch { return {} }
 })()
 const assets = setWorkerAssets(workerName.assets)
-const executorName = typeof workerName.name === 'string' ? workerName.name : DEFAULT_EXECUTOR_NAME
-const names = executorNames(executorName)
 
 // Every line this Worker writes to the console, kept (bounded), for Connect's
 // "Copy diagnostics". Installed before anything logs: the Wasm load's lines land too.
@@ -95,6 +94,29 @@ async function holdStorageLock(lockName: string, waitMs = STORAGE_WAIT_MS): Prom
   }
 }
 
+// The identity message comes first, before anything the core sees: this listener is the first one.
+let identity: { name?: unknown; persist?: unknown } | null = null
+let resolveIdentityReady!: () => void
+const identityReady = new Promise<void>((resolve) => { resolveIdentityReady = resolve })
+scope.addEventListener('message', (event) => {
+  if (event.data?.op !== 'identity') return
+  identity = event.data
+  resolveIdentityReady()
+  event.stopImmediatePropagation()
+})
+
+// `{name, persist}` the executor was opened under: the identity message's, else the Worker
+// `name`'s JSON, else the defaults. `opened`, the storage lock and the channel all take this
+// one answer, so the early store read names the same store the boot restores.
+async function resolvedIdentity(): Promise<{ name: string; persist: boolean }> {
+  await identityReady
+  const named = identity ?? workerName
+  return {
+    name: typeof named.name === 'string' ? named.name : DEFAULT_EXECUTOR_NAME,
+    persist: named.persist !== false,
+  }
+}
+
 // The agent file's path on the core's virtual fs (rust-executor `web::boot`'s
 // VIRTUAL_APP_PATH + ad4m/agent.json): what `agent.peek` and `restore_files` read.
 const AGENT_FILE = '/ad4m-web/ad4m/agent.json'
@@ -102,8 +124,9 @@ const UTF8 = new TextDecoder()
 
 export interface AgentPeek { initialized: boolean; did: string | null }
 
-// The file store, opened at once — its read runs beside the Wasm fetch, so `agent.peek`
-// answers even while the executor itself still downloads. That early read is for the peek
+// The file store, opened as soon as the executor's name is known — its read runs beside the
+// Wasm fetch, so `agent.peek` answers even while the executor itself still downloads. That
+// early read is for the peek
 // only: `files` hands `restore_files` the store itself, which loads again once the storage
 // lock is held — a previous owner may still flush until it lets go, and a restore from the
 // early read would bring back the older image and later write it over the newer one. A store
@@ -111,10 +134,11 @@ export interface AgentPeek { initialized: boolean; did: string | null }
 // awaits this), as before — a page that asked for persistence must not run on an empty agent
 // it would write over the stored one.
 const opened = (async (): Promise<{ store: FileStore | null; peek: AgentPeek }> => {
-  if (workerName.persist === false || typeof indexedDB === 'undefined') {
+  const { name, persist } = await resolvedIdentity()
+  if (!persist || typeof indexedDB === 'undefined') {
     return { store: null, peek: { initialized: false, did: null } }
   }
-  const store = await indexedDbFileStore(names.files)
+  const store = await indexedDbFileStore(executorNames(name).files)
   const entries = await store.load()
   const agent = entries.find(([path]) => path === AGENT_FILE)?.[1]
   let did: string | null = null
@@ -133,6 +157,7 @@ void opened.catch(() => {})
 // out of the queue too: the unlock prompt asks it while the Wasm still fetches.
 const queued: MessageEvent[] = []
 const queue = (event: MessageEvent) => {
+  resolveIdentityReady()
   const message = event.data
   if (message?.op === 'call' && message.call === 'agent.peek') {
     void peek.then(
@@ -190,6 +215,8 @@ const served = serveCore(glue as unknown as WebExecutorCore, {
   },
 }, async () => {
   const { store } = await opened
+  const { name } = await resolvedIdentity()
+  const names = executorNames(name)
   await holdStorageLock(names.storageLock)
   // Before `open_storage`: the OPFS pool this executor's database lives in.
   glue.set_database_directory(names.database)
@@ -214,12 +241,14 @@ const served = serveCore(glue as unknown as WebExecutorCore, {
 // of the way: it flushes, ends every connection and closes, letting go of the storage lock
 // and the OPFS handles. (The page must not pong back on this channel; the follower would
 // read it as the leader being alive.)
-const takeover = typeof BroadcastChannel === 'function' ? new BroadcastChannel(names.channel) : null
 let steppingDown = false
-takeover?.addEventListener('message', (event) => {
-  if (steppingDown || (event.data as { t?: string })?.t !== 'stepdown') return
-  steppingDown = true
-  void served.stop('the leader tab was taken over')
+void resolvedIdentity().then(({ name }) => {
+  const takeover = typeof BroadcastChannel === 'function' ? new BroadcastChannel(executorNames(name).channel) : null
+  takeover?.addEventListener('message', (event) => {
+    if (steppingDown || (event.data as { t?: string })?.t !== 'stepdown') return
+    steppingDown = true
+    void served.stop('the leader tab was taken over')
+  })
 })
 
 // A trap in a task of the core surfaces as an uncaught error or rejection of the Worker.

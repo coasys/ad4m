@@ -22,7 +22,7 @@ use ad4m_identity_client::{
 use ad4m_identity_core::link::{match_code, may_keep_master};
 use ad4m_identity_core::record::{claims_master, DeviceEntry, DeviceKind, HoldsMaster};
 use ad4m_identity_core::{did_of, Event, KelChain};
-use ad4m_identity_steps::rpc_sentence;
+use ad4m_identity_steps::{rpc_sentence, NEWER_FORMAT};
 use ad4m_ldk::identity::DeviceRequestBody;
 use futures_executor::block_on;
 
@@ -270,6 +270,9 @@ pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
                 }
             }
         }
+        ClientError::NewerFormat { .. } => PhoneKeyError::Refused {
+            reason: NEWER_FORMAT.into(),
+        },
         ClientError::OfferEnded(reason) => ended(reason),
         ClientError::NotAKeeper(key) => PhoneKeyError::NotAKeeper { key },
         ClientError::NeedsWords => PhoneKeyError::NeedsWords,
@@ -341,7 +344,7 @@ pub(crate) fn vault_error(e: VaultError) -> PhoneKeyError {
 }
 
 pub(crate) fn rpc(e: RpcError) -> PhoneKeyError {
-    phone_error(ClientError::Rpc(e))
+    phone_error(e.into())
 }
 
 /// "ABCD EFGH": the last eight characters of a signing key, as the desktop shows them.
@@ -469,7 +472,8 @@ pub struct DeviceView {
     pub key_id: String,
     pub fingerprint: String,
     pub name: String,
-    /// The record's kind (`phone-app`, `desktop-app`, …); `None` when the record does not list it.
+    /// `browser` for a key the log marks as a sign-in key (listed as the browser it is); else the record's kind (`phone-app`,
+    /// `desktop-app`, …), `None` when the record does not list it.
     pub kind: Option<String>,
     pub added_seq: u64,
     pub revoked_seq: Option<u64>,
@@ -841,7 +845,12 @@ impl PhoneIdentity {
                     key_id: key.id.clone(),
                     fingerprint: fingerprint(&key.sign),
                     name: device_name(&devices, &key.id),
-                    kind: entry.map(|e| kind_name(e.kind)),
+                    // The log's mark goes before the record's word, which any device writes.
+                    kind: if key.sign_in {
+                        Some(kind_name(DeviceKind::Browser))
+                    } else {
+                        entry.map(|e| kind_name(e.kind))
+                    },
                     added_seq: key.added,
                     revoked_seq: key.revoked,
                     this_device: Some(&key.id) == status.key_id.as_ref(),
@@ -900,12 +909,12 @@ impl PhoneIdentity {
         }))
     }
 
-    /// Adds the device whose `coasys:device:1:` code this phone scanned: puts its ticket in the
-    /// device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
+    /// Adds the device whose `coasys:device:1:` code (or a browser's link to it) this phone scanned. The code
+    /// says whether a browser shows it; its key then carries the sign-in mark. Puts its ticket in the device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
     /// link's own.
     pub fn scan_device(&self, code: String) -> Result<Arc<HolderLink>, PhoneKeyError> {
         let (_, did) = self.parts.member(&self.vault)?;
-        let device = ad4m_identity_core::link::DeviceString::parse(code.trim())
+        let device = ad4m_identity_core::link::DeviceString::parse_link(&code)
             .map_err(|e| crate::invalid(format!("that is not a device code: {e}")))?;
         HolderLink::start(self.parts.clone(), self.vault.clone(), did, device)
     }
@@ -1016,6 +1025,18 @@ mod tests {
                 reason,
                 "Another change to your identity finished first. Nothing was sent. Try again."
             ),
+            other => panic!("a refusal, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_later_format_is_told_as_an_upgrade_not_as_a_store_text() {
+        let from_executor = ClientError::from(RpcError {
+            code: 409,
+            message: "newer-format: event 3 of this identity uses coasys/2".into(),
+        });
+        match phone_error(from_executor) {
+            PhoneKeyError::Refused { reason } => assert_eq!(reason, NEWER_FORMAT),
             other => panic!("a refusal, not {other:?}"),
         }
     }

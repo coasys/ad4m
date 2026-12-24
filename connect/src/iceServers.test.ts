@@ -20,6 +20,7 @@ describe('validateIceServers', () => {
     ['non-string username', [{ urls: ['stun:a:1'], username: 3 }]],
     ['non-string credential', [{ urls: ['stun:a:1'], credential: {} }]],
     ['array entry', [[]]],
+    ['empty secret', [{ urls: 'turn:r.example:3478', secret: '' }]],
     ['numeric secret', [{ urls: 'turn:r.example:3478', secret: 123 }]],
     ['port too big', [{ urls: 'turn:relay.example:99999' }]],
     ['port zero', [{ urls: 'turn:relay.example:0' }]],

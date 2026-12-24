@@ -437,7 +437,7 @@ pub(crate) mod eval_count {
 use super::model_query::types::ModelShape;
 use super::scope_index::build::{self, BuildMark, BuildProgress, BuildState};
 use super::scope_index::import::{index_import, link_candidates, Candidates};
-use super::scope_index::writer::{ClassRule, ScopeDelta, VerifiedDiff};
+use super::scope_index::writer::{ClassRule, QuadReader, ScopeDelta, VerifiedDiff};
 use super::scope_index::ClassId;
 use super::scope_index::{Readiness, ScopeIndex, ScopeReader};
 
@@ -1167,24 +1167,24 @@ fn proof_write(
     })
 }
 
-/// The values stored under `predicate` on `reifier`, as text ([`fact_text`]), as `tx` reads
-/// them.
-fn annotation_values(
-    tx: &Transaction<'_>,
+/// The values stored under `predicate` on `reifier`, as text ([`fact_text`]), as `reader`
+/// (a transaction or the store) holds them.
+fn annotation_values<R: QuadReader + ?Sized>(
+    reader: &R,
     reifier: &NamedNode,
     predicate: &str,
 ) -> Result<Vec<String>, Error> {
-    tx.quads_for_pattern(
-        Some(reifier.as_ref().into()),
-        Some(NamedNodeRef::new_unchecked(predicate)),
-        None,
-        Some(GraphNameRef::DefaultGraph),
-    )
-    .map(|q| {
-        q.map(|quad| fact_text(&quad.object).unwrap_or_else(|| quad.object.to_string()))
-            .map_err(Error::from)
-    })
-    .collect()
+    reader
+        .quads(
+            Some(reifier.as_ref().into()),
+            Some(NamedNodeRef::new_unchecked(predicate)),
+            None,
+        )
+        .map(|q| {
+            q.map(|quad| fact_text(&quad.object).unwrap_or_else(|| quad.object.to_string()))
+                .map_err(Error::from)
+        })
+        .collect()
 }
 
 /// Whether the store, as `tx` reads it, holds `link` (by its reifier) with
@@ -1680,6 +1680,29 @@ fn signed_link_of(
     Ok(Some((link, status)))
 }
 
+/// Bound on the RocksDB write-ahead log (WAL) of one perspective store, in bytes.
+///
+/// RocksDB deletes a WAL file only when every column family with data in it has flushed that
+/// data. Oxigraph's 13 column families each hold 128 MiB write buffers (up to 6 per family), and
+/// RocksDB's default bound on the log is 4 times their sum, tens of GiB. A column family that
+/// is rarely written keeps its first unflushed write in the oldest WAL, so every later WAL
+/// stays too: one store held 8 WAL files of 155-614 MB next to 212 MB of data, because every
+/// shape-rule change rewrites the derived graphs in one transaction. With this bound RocksDB
+/// flushes the families that hold the oldest WAL once the log passes it, then deletes that
+/// WAL. The option also makes Oxigraph flush all families atomically: flushed one by one,
+/// concurrent flushes left the oldest WAL marked as needed, and the bound never freed it.
+///
+/// A store opened with an older version holds its old log until open: RocksDB's recovery
+/// flushes it and drops the files, so the store shrinks on the first start with no other step.
+///
+/// 256 MiB is twice a write buffer: a flush it forces writes at most about that much, and
+/// ordinary writes (a link is a few hundred bytes of log) never reach it between the flushes
+/// that RocksDB makes anyway. The bound is on the sum of the store's WAL files, not on one
+/// file, and RocksDB checks it only when a write arrives. One transaction is never split
+/// across files, so a single write larger than this leaves one file above it, and a store
+/// that only reads keeps its logs until its next write.
+pub const MAX_TOTAL_WAL_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Floor of [`table_cache_files`]: the old default `max_open_files`.
 ///
 /// Oxigraph's default derives `max_open_files` from the process fd limit
@@ -1708,7 +1731,8 @@ pub const SPARQL_STORE_TABLE_CACHE_CEILING: u32 = 4106;
 /// [`table_cache_allowance`]. The cap limits how many SST files RocksDB may
 /// keep open. It does not reserve them: a store holds one descriptor per SST
 /// it keeps open, plus its fixed files. The number is chosen at open and
-/// stays for that open.
+/// stays for that open, unless a bulk import widens it
+/// (`HeldStore::widen_table_cache`).
 pub fn table_cache_files(sst_count: u64) -> u32 {
     let scaled = sst_count
         .saturating_mul(3)
@@ -1832,6 +1856,29 @@ impl TableCacheGrant {
     fn allowance(&self) -> u32 {
         SPARQL_STORE_MAX_OPEN_FILES.saturating_add(u32::try_from(self.extra).unwrap_or(0))
     }
+
+    /// Raise this grant toward `derived`, as a claim would if this grant's own extra were
+    /// back in the pool. Returns whether the extra grew.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn widen(&mut self, derived: u32, soft_limit: Option<u64>) -> bool {
+        loop {
+            let held = self.pool.extras.load(Ordering::Acquire);
+            let others = held.saturating_sub(self.extra);
+            let (_, extra) = table_cache_allowance(derived, soft_limit, others);
+            if extra <= self.extra {
+                return false;
+            }
+            if self
+                .pool
+                .extras
+                .compare_exchange(held, others + extra, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.extra = extra;
+                return true;
+            }
+        }
+    }
 }
 
 impl Drop for TableCacheGrant {
@@ -1859,18 +1906,43 @@ impl Drop for TableCacheGrant {
 /// build, a compaction) keeps the grant for the whole time the files are
 /// open. A same-path re-open that claims while this value is still closing
 /// sees a pool that still counts it and may get less than its derived value.
-/// That allowance stays until the next open.
+/// That allowance stays until the next open, or until a bulk load widens it
+/// ([`HeldStore::widen_table_cache`]).
 struct HeldStore<S = Store> {
     store: S,
-    _grant: TableCacheGrant,
+    grant: Mutex<TableCacheGrant>,
 }
 
 impl<S> HeldStore<S> {
     fn new(store: S, grant: TableCacheGrant) -> Self {
         Self {
             store,
-            _grant: grant,
+            grant: Mutex::new(grant),
         }
+    }
+}
+
+impl HeldStore<Store> {
+    /// Give the open database the table cache an open would give it now, if that is larger:
+    /// a store opened small (a new perspective) and then bulk loaded holds far more SST
+    /// files than its cache, and reopens a file on almost every read. Returns the
+    /// `max_open_files` in force.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn widen_table_cache(
+        &self,
+        store_dir: &std::path::Path,
+        soft_limit: Option<u64>,
+    ) -> Result<u32, Error> {
+        let derived = table_cache_files(sst_file_count(store_dir)?);
+        let mut grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
+        // Widen the grant first: RocksDB resizes the cache before it writes the OPTIONS
+        // file, so a failed write can leave the wider cache in force. Keeping the wider
+        // grant then counts at most the extra a successful call would hold.
+        if !grant.widen(derived, soft_limit) {
+            return Ok(grant.allowance());
+        }
+        self.store.set_max_open_files(grant.allowance())?;
+        Ok(grant.allowance())
     }
 }
 
@@ -1998,6 +2070,8 @@ pub struct SparqlStore {
     type_epoch: Arc<std::sync::Mutex<(u64, bool)>>,
     /// Bulk loads bypass incremental maintenance. Only a committed rebuild resets this.
     rebuild_after_import: Arc<std::sync::atomic::AtomicBool>,
+    /// The RocksDB directory; `None` for an in-memory store.
+    store_dir: Option<Arc<std::path::Path>>,
     type_rules: Arc<std::sync::RwLock<Arc<TypeRules>>>,
     /// Counts this store as open (`ad4m_sparql_stores_open`) until its last clone drops.
     _open: Arc<crate::metrics::OpenStore>,
@@ -2025,6 +2099,10 @@ pub struct SparqlStore {
     /// clones. They do not go through the query log.
     #[cfg(test)]
     link_scans: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only: a batch of authors whose [`SparqlStore::links_by_authors`] scan fails when
+    /// it names all of them, shared across clones, so a test can make one re-check batch fail.
+    #[cfg(test)]
+    failing_authors: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// The SELECT behind [`SparqlStore::get_all_links`] and other link reads that
@@ -2860,7 +2938,14 @@ impl SparqlStore {
     /// If `data_path` is `Some`, opens a persistent RocksDB-backed store at that path.
     /// If `data_path` is `None`, creates an in-memory store (useful for tests).
     pub fn new(data_path: Option<&str>) -> Result<Self, Error> {
-        let held = match data_path {
+        Self::open(data_path, MAX_TOTAL_WAL_BYTES)
+    }
+
+    /// [`Self::new`] with the bound on the store's write-ahead log as a parameter.
+    // The web executor has no RocksDB store, so the bound has no use there.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    fn open(data_path: Option<&str>, max_total_wal_size: u64) -> Result<Self, Error> {
+        let (held, store_dir) = match data_path {
             #[cfg(not(target_arch = "wasm32"))]
             Some(path) => {
                 let store_path = std::path::PathBuf::from(path).join("sparql_store");
@@ -2906,7 +2991,9 @@ impl SparqlStore {
                     let grant = budget.claim(derived, soft);
                     match Store::open_with_options(
                         &store_path,
-                        StoreOptions::default().with_max_open_files(grant.allowance()),
+                        StoreOptions::default()
+                            .with_max_open_files(grant.allowance())
+                            .with_max_total_wal_size(max_total_wal_size),
                     ) {
                         Ok(store) => break (store, grant),
                         Err(e)
@@ -2948,7 +3035,7 @@ impl SparqlStore {
                     sst_count,
                     allowance
                 );
-                HeldStore::new(store, grant)
+                (HeldStore::new(store, grant), Some(Arc::from(store_path)))
             }
             #[cfg(target_arch = "wasm32")]
             Some(path) => {
@@ -2957,7 +3044,7 @@ impl SparqlStore {
                     path
                 ))
             }
-            None => HeldStore::new(Store::new()?, TableCacheGrant::none()),
+            None => (HeldStore::new(Store::new()?, TableCacheGrant::none()), None),
         };
         let scope_index = Arc::new(ScopeIndex::open(&held)?);
         let this = SparqlStore {
@@ -2966,6 +3053,7 @@ impl SparqlStore {
             scope_index,
             type_epoch: Default::default(),
             rebuild_after_import: Default::default(),
+            store_dir,
             type_rules: Arc::new(std::sync::RwLock::new(Arc::new(TypeRules::default()))),
             _open: Arc::new(crate::metrics::OpenStore::open()),
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -2977,6 +3065,8 @@ impl SparqlStore {
             query_rows: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             link_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            failing_authors: Default::default(),
         };
         // Builds a restart interrupted go on from their marks.
         for rule in this.scope_index.unfinished(&this.store)? {
@@ -3315,16 +3405,27 @@ impl SparqlStore {
     }
 
     fn install_rules_locked(&self, rules: TypeRules) -> Result<usize, Error> {
-        let mut tx = self.store.start_transaction()?;
-        if !self
+        let after_import = self
             .rebuild_after_import
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && *self.type_rules() == rules
-        {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !after_import && *self.type_rules() == rules {
             return Ok(0);
         }
-        let held = type_index::rebuild(&mut tx, &rules)?;
-        tx.commit()?;
+        let held = if after_import {
+            // The import marked the index dirty before its load committed, and the mark and
+            // `rebuild_after_import` stay until this rebuild succeeds. So readers already test
+            // the links, and the graphs may be cleared and written chunk by chunk: one
+            // transaction would slow every read of the rebuild, and its commit, faster than
+            // linearly.
+            type_index::rebuild_committed(&self.store, &rules)?
+        } else {
+            // A shape change: readers may trust the index, so the old graphs stay until the
+            // new ones commit with them.
+            let mut tx = self.store.start_transaction()?;
+            let held = type_index::rebuild(&mut tx, &rules)?;
+            tx.commit()?;
+            held
+        };
         self.rebuild_after_import
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.type_rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
@@ -3799,6 +3900,13 @@ impl SparqlStore {
         if authors.is_empty() {
             return Ok(vec![]);
         }
+        #[cfg(test)]
+        {
+            let failing = self.failing_authors.lock().unwrap();
+            if !failing.is_empty() && failing.iter().all(|f| authors.contains(f)) {
+                return Err(anyhow::anyhow!("test: scan of a failing author"));
+            }
+        }
         let values = authors
             .iter()
             .map(|a| fact_term(ONT_AUTHOR, a).to_string())
@@ -4108,7 +4216,7 @@ impl SparqlStore {
     /// [`Self::query_links_top_n_by_timestamp`] so the (gnarly) RocksDB
     /// reifier walk lives in exactly one place.
     #[allow(clippy::too_many_arguments)]
-    fn for_each_matched_link<F>(
+    pub(crate) fn for_each_matched_link<F>(
         &self,
         stop: &EvalStop,
         source: Option<&str>,
@@ -4897,8 +5005,8 @@ impl SparqlStore {
     /// loader of [`Self::import_links_file`] only adds quads, so it cannot
     /// do this.
     ///
-    /// `reload` is for import and recovery only. It
-    /// rebuilds the store from the supplied link list, and
+    /// `reload` is for import and recovery only. Its one production caller
+    /// is boot rebuilding an empty store from the persisted link list, and
     /// it keeps nothing of the store it replaces: no earlier admission
     /// order survives it. Every re-inserted link is judged fresh, exactly
     /// like a link arriving through `import_perspective` — a rebuilt link
@@ -4928,6 +5036,29 @@ impl SparqlStore {
         links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
     ) -> Result<(), Error> {
         self.reload_rows_progress(links, None::<fn(usize)>)
+    }
+
+    /// Puts back the receipts removed links kept (`(proof key, signature, received_at)`),
+    /// each set once: a later write of the same proof keeps its first receipt time.
+    pub fn restore_receipts(&self, receipts: &[(String, String, u64)]) -> Result<(), Error> {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+        let mut tx = self.store.start_transaction()?;
+        for (key, signature, at) in receipts {
+            let proof = ExpressionProof {
+                key: key.clone(),
+                signature: signature.clone(),
+                anchor: None,
+            };
+            restore_receipt(&mut tx, &proof, RowReceipt::At(*at))?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// [`Self::reload_rows`] that reports the rows it wrote: `progress` gets
@@ -5249,6 +5380,16 @@ impl SparqlStore {
             loader.commit()?;
             Ok((stats, candidates))
         })?;
+        // Each segment's load wrote its own SST files, so a store opened small (a new
+        // perspective) can now hold far more than its table cache. Size the cache from them
+        // before the index step and the type rebuild read every imported subject.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = self.store_dir.as_deref().filter(|_| stats.imported > 0) {
+            match self.store.widen_table_cache(dir, soft_nofile_limit()) {
+                Ok(n) => log::info!("Perspective import: table cache at max_open_files {n}"),
+                Err(e) => log::warn!("Perspective import: table cache not widened: {e}"),
+            }
+        }
         // The load is committed: its links stand whether or not the index step
         // works. A failure leaves the marks building, and the builds that
         // `import_links_file` starts bring the index level.
@@ -5381,6 +5522,15 @@ impl SparqlStore {
             .unwrap_or_default()
     }
 
+    /// Test-only: makes every [`Self::links_by_authors`] scan that names all of `authors` fail.
+    #[cfg(test)]
+    pub(crate) fn fail_scans_of(&self, authors: &[String]) {
+        self.failing_authors
+            .lock()
+            .unwrap()
+            .extend(authors.iter().cloned());
+    }
+
     /// Test-only: how many link index scans this store (and its clones) ran so far.
     #[cfg(test)]
     pub(crate) fn link_scans_run(&self) -> usize {
@@ -5449,6 +5599,137 @@ mod tests {
             assert_eq!(status_from_str(status_str(&status)), Some(status));
         }
         assert_eq!(status_from_str(""), None);
+    }
+
+    /// Sum of the sizes of the RocksDB write-ahead log files in a perspective's data directory.
+    fn wal_bytes(data_dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(data_dir.join("sparql_store"))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+            .map(|e| match e.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => panic!("{e}"),
+            })
+            .sum()
+    }
+
+    /// Adds `links` subjects with a `t://text` link each, then changes the shape rules `rebuilds`
+    /// times (each change rewrites every derived quad in one transaction). Returns the largest
+    /// WAL total seen after any write, and the WAL total of the last rebuild alone.
+    fn max_wal_over_rule_changes(wal_bound: u64, links: usize, rebuilds: usize) -> (u64, u64) {
+        let signer = TestSigner::generate();
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let dir = tempfile::tempdir().unwrap();
+        let svc = SparqlStore::open(Some(dir.path().to_str().unwrap()), wal_bound).unwrap();
+        let rules = |class: &str| TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: class.into(),
+                flags: vec![],
+                required: vec!["t://text".into()],
+                single: vec![current::SingleProperty {
+                    predicate: "t://text".into(),
+                    local: false,
+                }],
+            }],
+            ..Default::default()
+        };
+        svc.set_type_rules(rules("t://Post0")).unwrap();
+        let mut max_wal = 0;
+        for chunk in (0..links).collect::<Vec<_>>().chunks(100) {
+            for i in chunk {
+                let text = format!("t://text-{i}-{}", "x".repeat(100));
+                svc.add_link(&make_link(&signer, &format!("t://s{i}"), "t://text", &text))
+                    .unwrap();
+            }
+            max_wal = max_wal.max(wal_bytes(dir.path()));
+        }
+        let mut last_rebuild = 0;
+        for n in 1..=rebuilds {
+            let before = wal_bytes(dir.path());
+            svc.set_type_rules(rules(&format!("t://Post{n}"))).unwrap();
+            let after = wal_bytes(dir.path());
+            last_rebuild = after.saturating_sub(before);
+            max_wal = max_wal.max(after);
+        }
+        (max_wal, last_rebuild)
+    }
+
+    /// The write-ahead log stays bounded under link writes and repeated type-index rebuilds, which
+    /// rewrite every derived quad in one transaction. Without the bound RocksDB keeps every log
+    /// file until the memtables fill (128 MiB each), so the log grows with every rebuild.
+    #[test]
+    fn the_write_ahead_log_stays_bounded_over_link_writes_and_rule_changes() {
+        const BOUND: u64 = 2 * 1024 * 1024;
+        // 0 is RocksDB's own default bound (tens of GiB), with atomic flush on. This test never
+        // reaches it, so the last rebuild's growth is one rebuild's log.
+        let (unbounded, rebuild) = max_wal_over_rule_changes(0, 3000, 8);
+        let (bounded, _) = max_wal_over_rule_changes(BOUND, 3000, 8);
+        eprintln!(
+            "wal bytes: unbounded {unbounded}, bounded {bounded}, bound {BOUND}, one rebuild {rebuild}"
+        );
+        // One transaction's log cannot be split, and the log it fills lives until the flush it
+        // triggers ends, while the next rebuild's log is already filling: up to the bound plus
+        // two rebuilds, with the same again as slack for the background flush.
+        let limit = 2 * BOUND + 3 * rebuild;
+        assert!(
+            bounded <= limit,
+            "bounded log {bounded} bytes passed {limit} (bound {BOUND}, one rebuild {rebuild})"
+        );
+        assert!(
+            unbounded > limit,
+            "the unbounded log only reached {unbounded} bytes, so the test does not show the growth"
+        );
+    }
+
+    /// A store written before the bound existed holds a large log. Opening it flushes what the log
+    /// holds and drops the log, with no manual step.
+    #[test]
+    fn reopening_a_store_with_a_large_write_ahead_log_shrinks_it() {
+        const BOUND: u64 = 2 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("sparql_store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join("AD4M_FORMAT"), "1").unwrap();
+        {
+            // The options before the bound: RocksDB's default flushes nothing here.
+            let old = Store::open(&store_dir).unwrap();
+            let graph = NamedNode::new_unchecked("ad4m://derived/all");
+            let payload = "x".repeat(200);
+            for batch in 0..50 {
+                old.extend((0..500).map(|i| {
+                    Quad::new(
+                        NamedNode::new_unchecked(format!("t://s{batch}-{i}")),
+                        NamedNode::new_unchecked("t://p"),
+                        Literal::new_simple_literal(format!("{payload}{batch}-{i}")),
+                        graph.clone(),
+                    )
+                }))
+                .unwrap();
+            }
+        }
+        let before = wal_bytes(dir.path());
+        assert!(
+            before > 4 * BOUND,
+            "the old store's log is only {before} bytes"
+        );
+        let svc = SparqlStore::open(Some(dir.path().to_str().unwrap()), BOUND).unwrap();
+        let after = wal_bytes(dir.path());
+        eprintln!("wal bytes: before reopen {before}, after {after}, bound {BOUND}");
+        assert!(after <= BOUND, "the reopened store's log is {after} bytes");
+        let graph = NamedNode::new_unchecked("ad4m://derived/all");
+        let kept = svc
+            .store
+            .quads_for_pattern(
+                None,
+                None,
+                None,
+                Some(GraphNameRef::NamedNode(graph.as_ref())),
+            )
+            .map(|quad| quad.unwrap())
+            .count();
+        assert_eq!(kept, 25_000, "the flushed data must survive the reopen");
     }
 
     fn make_link(
@@ -6451,6 +6732,130 @@ mod tests {
             .unwrap();
         let rows: Vec<serde_json::Value> = serde_json::from_str(&result).unwrap();
         assert_eq!(rows.len(), 2);
+    }
+
+    // ── Sync / reload tests ──
+
+    #[test]
+    fn test_sync_existing_links_to_sparql() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let links = vec![
+            make_link(&signer, "ad4m://a", "ad4m://p1", "ad4m://t1"),
+            make_link(&signer, "ad4m://b", "ad4m://p2", "ad4m://t2"),
+            make_link(&signer, "ad4m://c", "ad4m://p3", "ad4m://t3"),
+        ];
+        svc.reload(links).unwrap();
+
+        let all = svc.get_all_links(&EvalStop::none()).unwrap();
+        assert_eq!(all.len(), 3);
+    }
+
+    /// A reload is one transaction: one that fails part way (here on a link
+    /// without a status, which the store refuses) leaves the store as it was.
+    #[test]
+    fn a_reload_that_fails_leaves_the_old_contents() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let old = make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://t");
+        svc.add_link(&old).unwrap();
+
+        let new = make_link(&signer, "ad4m://new", "ad4m://p", "ad4m://t");
+        let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
+        no_status.status = None;
+        assert!(svc.reload(vec![new, no_status]).is_err());
+
+        let sources: Vec<String> = svc
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect();
+        assert_eq!(sources, vec!["ad4m://old".to_string()]);
+    }
+
+    /// A reader running beside a reload sees the links from before it or the
+    /// links after it, never an empty or partly written store.
+    #[test]
+    fn a_reader_never_sees_a_reload_half_done() {
+        const OLD: usize = 50;
+        const NEW: usize = 1000;
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        for i in 0..OLD {
+            svc.add_link(&make_link(
+                &signer,
+                &format!("ad4m://old/{i}"),
+                "ad4m://p",
+                "ad4m://t",
+            ))
+            .unwrap();
+        }
+        let new: Vec<LinkExpression> = (0..NEW)
+            .map(|i| make_link(&signer, &format!("ad4m://new/{i}"), "ad4m://p", "ad4m://t"))
+            .collect();
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (looked, first_look) = std::sync::mpsc::channel();
+        let reader = {
+            let svc = svc.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    seen.push(svc.get_all_links(&EvalStop::none()).unwrap().len());
+                    // The receiver takes the first one only.
+                    let _ = looked.send(());
+                }
+                seen
+            })
+        };
+        // The reader's first look comes before the reload.
+        first_look.recv().unwrap();
+        svc.reload(new).unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let seen = reader.join().unwrap();
+
+        assert!(!seen.is_empty());
+        let torn: Vec<usize> = seen
+            .into_iter()
+            .filter(|n| *n != OLD && *n != NEW)
+            .collect();
+        assert!(
+            torn.is_empty(),
+            "a reader saw a reload half done: link counts {torn:?}"
+        );
+        assert_eq!(svc.get_all_links(&EvalStop::none()).unwrap().len(), NEW);
+    }
+
+    /// A reload replaces the links, not the receipts: as after `clear`, a
+    /// statement keeps the time it was first received.
+    #[test]
+    fn a_reload_keeps_the_receipts() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let link = make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t");
+        svc.add_link(&link).unwrap();
+        let first = svc.received_at(&link).unwrap().expect("a receipt");
+
+        svc.reload(vec![]).unwrap();
+
+        assert_eq!(svc.received_at(&link).unwrap(), Some(first));
+    }
+
+    /// A fresh store (a restart) given a removed link's kept receipt stamps that time, not
+    /// its own clock, when the same proof arrives again.
+    ///
+    /// Turns red on: `restore_receipts` not writing the receipt, or a later write replacing it.
+    #[test]
+    fn a_restored_receipt_of_a_removed_link_holds_when_the_proof_arrives_again() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let link = make_link(&signer, "ad4m://a", "ad4m://p", "ad4m://t");
+        svc.restore_receipts(&[(link.proof.key.clone(), link.proof.signature.clone(), 1_234)])
+            .unwrap();
+        svc.add_link(&link).unwrap();
+        assert_eq!(svc.received_at(&link).unwrap(), Some(1_234));
     }
 
     #[test]
@@ -7581,6 +7986,27 @@ mod tests {
             assert_eq!(links[0].data.predicate.as_deref(), Some("ad4m://pred"));
             assert_eq!(links[0].data.target, "ad4m://tgt");
         }
+    }
+
+    /// #2087 merge regression: `reload_rows` must build and run on the current
+    /// (flush-less) store API, natively and persistently, and survive a reopen.
+    #[test]
+    fn test_reload_rows_persists_without_flush() {
+        let signer = TestSigner::generate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        {
+            let store = SparqlStore::new(Some(path)).unwrap();
+            store
+                .add_link(&make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://x"))
+                .unwrap();
+            let row = make_link(&signer, "ad4m://src", "ad4m://pred", "ad4m://tgt");
+            store.reload_rows(vec![(row, true)]).unwrap();
+        }
+        let store = SparqlStore::new(Some(path)).unwrap();
+        let links = store.get_all_links(&EvalStop::none()).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].data.source, "ad4m://src");
     }
 
     #[test]
@@ -10936,6 +11362,101 @@ mod tests {
         );
         assert_eq!(stats.imported, n);
     }
+
+    /// Manual timing check of the type index rebuild after a bulk import, which
+    /// the perspective runs right after the load. Sizes (subjects) come from
+    /// `TYPE_REBUILD_SIZES`, comma separated; the default is 10000,50000,100000:
+    /// `cargo test --release --lib -- --ignored --nocapture type_rebuild_after_import_timing`
+    #[test]
+    #[ignore]
+    fn type_rebuild_after_import_timing() {
+        use rayon::prelude::*;
+        let signer = TestSigner::generate();
+        crate::identity::cache::global_key_map().note_no_log(&signer.multikey());
+        let rules = TypeRules {
+            classes: vec![type_index::ClassRule {
+                class: "t://Message".into(),
+                flags: vec![("t://entry_type".into(), "t://message".into())],
+                required: vec!["t://body".into()],
+                single: ["t://body", "t://edited"]
+                    .map(|p| current::SingleProperty {
+                        predicate: p.into(),
+                        local: false,
+                    })
+                    .to_vec(),
+            }],
+            abstracts: vec![("t://Entry".into(), vec!["t://Message".into()])],
+            ..Default::default()
+        };
+        let sizes = std::env::var("TYPE_REBUILD_SIZES").unwrap_or("10000,50000,100000".into());
+        for n in sizes.split(',').map(|s| s.trim().parse::<usize>().unwrap()) {
+            assert!(n > 0, "TYPE_REBUILD_SIZES: every size must be above 0");
+            let links: Vec<DecoratedLinkExpression> = (0..n * 3)
+                .into_par_iter()
+                .map(|i| {
+                    let (subject, predicate, target) = match i % 3 {
+                        0 => (i / 3, "t://entry_type", "t://message".to_string()),
+                        1 => (i / 3, "t://body", format!("literal:string:body {i}")),
+                        _ => (i / 3, "t://edited", format!("literal:string:edit {i}")),
+                    };
+                    let signed = signer.sign_at(
+                        Link {
+                            source: format!("t://m/{subject}"),
+                            predicate: Some(predicate.to_string()),
+                            target,
+                        }
+                        .normalize(),
+                        "2026-01-01T00:00:00Z".parse().unwrap(),
+                    );
+                    (
+                        LinkExpression {
+                            author: signed.author,
+                            timestamp: signed.timestamp,
+                            data: signed.data,
+                            proof: signed.proof,
+                            status: Some(LinkStatus::Shared),
+                        },
+                        LinkStatus::Shared,
+                    )
+                        .into()
+                })
+                .collect();
+            let file = export_file(links);
+            let dir = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+            let svc = SparqlStore::new(Some(dir.path().to_str().unwrap())).unwrap();
+            svc.set_type_rules(rules.clone()).unwrap();
+            let t = Instant::now();
+            svc.import_links_file(file.path(), &ImportSigners::default())
+                .unwrap();
+            let ssts = sst_file_count(&dir.path().join("sparql_store")).unwrap();
+            eprintln!(
+                "import: {n} subjects in {:?}, {ssts} SST files",
+                t.elapsed()
+            );
+            assert!(svc.types_dirty());
+            // The rebuild in one transaction, as the republish did before it read the
+            // committed store: the reference the bulk path is measured against.
+            if std::env::var("TYPE_REBUILD_TX").is_ok() {
+                let t = Instant::now();
+                let mut tx = svc.store.start_transaction().unwrap();
+                type_index::rebuild(&mut tx, &rules).unwrap();
+                let built = t.elapsed();
+                tx.commit().unwrap();
+                eprintln!(
+                    "type rebuild in a transaction: {n} subjects, build {built:?}, with commit {:?}",
+                    t.elapsed()
+                );
+            }
+            let t = Instant::now();
+            svc.publish_types(svc.invalidate_types(), Ok(rules.clone()))
+                .unwrap();
+            eprintln!("type rebuild: {n} subjects in {:?}", t.elapsed());
+            assert_eq!(
+                type_index::types_of(&svc, type_index::ALL_GRAPH, &format!("t://m/{}", n - 1)),
+                vec!["t://Entry", "t://Message"]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11113,6 +11634,164 @@ mod table_cache_files_tests {
             after.allowance(),
             SPARQL_STORE_TABLE_CACHE_CEILING,
             "after the drop the full share is back"
+        );
+    }
+
+    /// A grant that already holds an extra widens against the pool with its own extra
+    /// counted as free, as an open would: a pool of exactly one ceiling funds the full
+    /// ceiling for a store that holds part of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grant_widens_with_its_own_extra_counted_as_free() {
+        let ceiling_extra =
+            u64::from(SPARQL_STORE_TABLE_CACHE_CEILING - SPARQL_STORE_MAX_OPEN_FILES);
+        let limit = Some(super::TABLE_CACHE_NON_STORE_RESERVE + ceiling_extra);
+        assert_eq!(table_cache_extra_pool(limit), ceiling_extra);
+        let pool = TableCachePool::new();
+        let mut grant = pool.claim(1000, limit);
+        assert_eq!(grant.allowance(), 1000);
+
+        assert!(grant.widen(SPARQL_STORE_TABLE_CACHE_CEILING, limit));
+        assert_eq!(grant.allowance(), SPARQL_STORE_TABLE_CACHE_CEILING);
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            ceiling_extra
+        );
+        assert!(!grant.widen(SPARQL_STORE_TABLE_CACHE_CEILING, limit));
+        drop(grant);
+        assert_eq!(pool.extras.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// A store opened at the floor, whose directory then holds more SST files than the
+    /// floor covers, gets the table cache that an open would give it now. The swap
+    /// returns the old grant, so the pool holds only the new extra. A second call with
+    /// no new files changes nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn new_sst_files_widen_the_table_cache_of_the_open_store() {
+        use oxigraph::model::{GraphName, NamedNode, Quad};
+        use oxigraph::store::{Store, StoreOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = TableCachePool::new();
+        let limit = Some(65_536);
+        let grant = pool.claim(super::table_cache_files(0), limit);
+        assert_eq!(grant.allowance(), SPARQL_STORE_MAX_OPEN_FILES);
+        let store = Store::open_with_options(
+            dir.path(),
+            StoreOptions::default().with_max_open_files(grant.allowance()),
+        )
+        .unwrap();
+        let held = super::HeldStore::new(store, grant);
+        let subjects: Vec<NamedNode> = (0..64)
+            .map(|i| NamedNode::new(format!("urn:s:{i}")).unwrap())
+            .collect();
+        let mut loader = held.bulk_loader();
+        loader
+            .load_quads(subjects.iter().map(|s| {
+                Quad::new(
+                    s.clone(),
+                    NamedNode::new("urn:p").unwrap(),
+                    NamedNode::new("urn:o").unwrap(),
+                    GraphName::DefaultGraph,
+                )
+            }))
+            .unwrap();
+        loader.commit().unwrap();
+        // RocksDB compacts small loads, so a test cannot cheaply reach 200 real SSTs.
+        // Names RocksDB does not parse as its own table files (`000123.sst`): the
+        // counter still sees the `.sst` suffix, as in `sparql_store_fd_tests`.
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("extra-{i}.sst")), b"").unwrap();
+        }
+
+        let derived = table_cache_files(super::sst_file_count(dir.path()).unwrap());
+        assert!(derived > SPARQL_STORE_MAX_OPEN_FILES);
+        assert_eq!(held.widen_table_cache(dir.path(), limit).unwrap(), derived);
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            u64::from(derived - SPARQL_STORE_MAX_OPEN_FILES)
+        );
+        let options = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                name.starts_with("OPTIONS-")
+                    .then(|| std::fs::read_to_string(path).unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            options
+                .iter()
+                .any(|o| o.contains(&format!("max_open_files={derived}"))),
+            "RocksDB holds the wider limit"
+        );
+
+        assert_eq!(held.widen_table_cache(dir.path(), limit).unwrap(), derived);
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            u64::from(derived - SPARQL_STORE_MAX_OPEN_FILES)
+        );
+        for subject in &subjects {
+            assert!(held
+                .quads_for_pattern(Some(subject.as_ref().into()), None, None, None)
+                .next()
+                .is_some());
+        }
+    }
+
+    /// RocksDB resizes the table cache before it writes the OPTIONS file. A read-only
+    /// store directory makes that write fail after the resize, so the call errors with
+    /// the wider cache in force: the pool must still count the wider grant.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_options_write_keeps_the_wider_grant() {
+        use oxigraph::store::{Store, StoreOptions};
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions.
+        assert_ne!(
+            unsafe { libc::geteuid() },
+            0,
+            "run this test as a non-root user: root writes a read-only directory"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pool = TableCachePool::new();
+        let limit = Some(65_536);
+        let grant = pool.claim(super::table_cache_files(0), limit);
+        let store = Store::open_with_options(
+            dir.path(),
+            StoreOptions::default().with_max_open_files(grant.allowance()),
+        )
+        .unwrap();
+        let held = super::HeldStore::new(store, grant);
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("extra-{i}.sst")), b"").unwrap();
+        }
+        let derived = table_cache_files(super::sst_file_count(dir.path()).unwrap());
+        assert!(derived > SPARQL_STORE_MAX_OPEN_FILES);
+
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o555);
+        let result = held.widen_table_cache(dir.path(), limit);
+        set_mode(0o755);
+
+        assert!(
+            result.is_err(),
+            "the OPTIONS write fails in a read-only directory"
+        );
+        assert_eq!(
+            held.grant.lock().unwrap().allowance(),
+            derived,
+            "the store keeps the wider grant"
+        );
+        assert_eq!(
+            pool.extras.load(std::sync::atomic::Ordering::Acquire),
+            u64::from(derived - SPARQL_STORE_MAX_OPEN_FILES),
+            "the pool counts the wider grant"
         );
     }
 }

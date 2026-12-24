@@ -7,13 +7,14 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 
 | File | Real (native file by `#[path]`) | Stubbed |
 |---|---|---|
-| `languages/` | `capability`, `error`, `literal`, `byte_array`, `report` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
+| `languages/` | `capability`, `error`, `literal`, `byte_array`, `mount_types`, `report` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; `expression_interact` stays `NotAvailable` — the host channel has no interact call; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
 | `ai_service/` | all of it (the real module compiles: the `ai.*` RPCs, the OpenAI-compatible providers over `fetch`, the utterance feed) — declared in `lib_wasm.rs`, not here | `ai_harness.rs`: the tool-calling loop (`interpretation`/`agent_session` never run, so only the `CreditGate` ring 2 names is here). `ai_local.rs`: `local/` (child processes, model files — a tab runs no model server); every `local::` item the shared files name answers as native does when nothing is installed. Both declared by `#[path]` inside `ai_service/mod.rs` |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
-| `identity_wasm.rs` | — | `identity` itself is real on wasm32 (see below); the stub covers only the service-level items ring 2 names: `service()` 503s (no identity service — rekey, inbox, custody, claims), `anchor_for`/`check`/`settings` the native absent answer, `fork`/`verified_profiles_of` the same |
+| `identity_wasm.rs` | all of `identity/` (the real module compiles: `resolver`, `cache`, `backend`, `head`, `verdict`, `types` — a signer's key log is resolved through the agent language's `identityLog`/`identityKeyOwner` exports on the [web language host](../languages/mod.rs) channel, and `judge` reads the key map as native) — declared by path inside `identity/mod.rs` | `service` (the `identity.*` API — always the native "not started" answer), `inbox`, `custody`, `rekey`, key login, `src` resolution |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
-| `holochain_service.rs`, `email_service.rs` | — | errors |
+| `holochain_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
+| `hosting.rs` | `hosting/types.rs` | `tenants::admit_call` admits every call (no tenants); `meter::count_ai_run` counts nothing (no tenants) |
 | `mcp.rs` | `shacl` | — |
 | `interpretation.rs`, `agent_session.rs` | `interpretation/types.rs` | every run and overlay call an error; two pure helpers copied |
 | `mod.rs` | — | `NotAvailable` and `not_available()` (an `anyhow::Error` that holds that value) |
@@ -28,6 +29,9 @@ Rules:
   holds one.
   Exceptions — work the native path does in pure Rust, without the runtime being
   stubbed, so an "absent" answer would invent behaviour native never had:
+  - `identity::check_signed*` and `verdict::judge` do real work (they verify the
+    signature and judge it against the signer's resolved log) and so return
+    verdicts, not an "absent" answer.
   - `LanguageController::expression_create` and `get_expression` for the literal
     language: `literal` is a URL codec, not a language runtime, and the signature
     is `crate::agent`'s (ring 2). The signed envelope is the stored value itself —
@@ -41,23 +45,14 @@ Rules:
     so a marker the URL carried never survives. Every other language address is
     refused.
 
-## `identity` on wasm32
+## Link verdicts on wasm32 (`identity_wasm.rs`)
 
-The identity module is not a stub: `resolver`, `cache` (`KelCache` on
-`SqliteChainStore`), `backend`, `head`, `verdict` and `types` compile for wasm32 and run
-the native code. `IdentityBackend` calls the agent language's `identityLog` /
-`identityKeyOwner` exports over the host channel (`crate::language_host::call_answer` —
-the agent language is the seed's `agentLanguage` pin), `prepare_link_signers` fills the
-key map before a write's links are judged, and `check_signed*` are the native functions.
-The store's trust comes from the seed's `identityStore` (`IdentitySettings::from_config`
-reads it on either target); heads verify against `identityStore.keys` as on native. What
-is cfg'd out is only what has no meaning in a tab: `src_fetch`/the DID-document `resolve`
-family (no reqwest DNS), `service`/`key_login`/`inbox`/`claim`/`rekey`/`custody` (no
-identity service behind `identity.*`), `unlink`/`resume_pending_unlinks`, the script-call
-machinery of `call_export` (the host serves flat exports by name, never scripts) and the
-in-flight `Envelope` writer. One wire difference the decode must preserve: the host's
-`{ok, undefined}` reply keeps `undefined` apart from `null` — `identityLog` answering
-`undefined` is `Refused` (an error), while `null` is "no log" (`NoLog`), exactly as
-`read_answer` judges it natively.
+The real `identity` module compiles on wasm32: `prepare_link_signers` resolves each
+signer's key log through the agent language's `identityLog`/`identityKeyOwner` exports over
+the web language host channel (`AgentLanguageBackend` in `identity/backend.rs`), the cache
+holds the logs the seed's `identityStore` trusts, and `verdict::judge` reads the key map as
+on native. Booted without a seed's `identityStore` there is no store to trust, so no log
+speaks for anyone and every signer resolves to `NoLog`.
+- A copied helper says which native function it copies; keep the two the same.
 
 Check: `bash scripts/web-executor/check.sh` (from the repo root).

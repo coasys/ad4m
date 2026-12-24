@@ -93,18 +93,12 @@ impl PerspectiveInstance {
             };
         // A tombstone ends only a Shared link (`monotonic::ends`), so its
         // removals need no Local check; `fold_into` publishes them.
-        let mut retracted = 0;
         let mut retracted_removed = Vec::with_capacity(effects.retracted.len());
-        for link in &effects.retracted {
-            let link = LinkExpression::from(link.clone());
+        for retracted in &effects.retracted {
+            let link = LinkExpression::from(retracted.clone());
             match self.sparql_store.remove_link(&link) {
-                Ok(held) => {
-                    retracted += usize::from(held);
-                    // Only a link the store held has rows for the mirror to drop.
-                    if held {
-                        retracted_removed.push(link);
-                    }
-                }
+                Ok(true) => retracted_removed.push(link),
+                Ok(false) => {}
                 Err(e) => log::warn!("Failed to remove retracted link from SPARQL store: {:?}", e),
             }
         }
@@ -122,7 +116,11 @@ impl PerspectiveInstance {
             .collect();
         // Synced links count like a local write, for no caller: the
         // perspective's added/removed counters, no user's.
-        crate::metrics::record_link_writes(&self.metrics, changed.get(), removed + retracted);
+        crate::metrics::record_link_writes(
+            &self.metrics,
+            changed.get(),
+            removed + retracted_removed.len(),
+        );
         let applied = PerspectiveDiff {
             additions,
             removals,

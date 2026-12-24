@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import './CurrentState';
 import type { CurrentState } from './CurrentState';
 import type { BrowserStatus, BrowserStorage } from '../../browserExecutor';
@@ -198,6 +198,16 @@ describe('<current-state> Calls', () => {
     expect(query(element, '[data-testid="ice-servers-error"]')?.textContent).toMatch(/Invalid JSON/);
     expect(saved).toEqual([]);
 
+    // A malformed entry holding a credential: the parser's own message may quote it back.
+    field.value = '[{"urls": ["turn:t.example"], "credential": "sentinel-secret-9", ]';
+    (query(element, '[data-testid="calls"] button') as HTMLButtonElement).click();
+    await element.updateComplete;
+    const shown = query(element, '[data-testid="ice-servers-error"]')?.textContent ?? '';
+    expect(shown).toMatch(/Invalid JSON/);
+    expect(shown).not.toContain('sentinel-secret-9');
+    expect(shown).not.toContain('credential');
+    expect(saved).toEqual([]);
+
     field.value = '[{"urls": ["turn:turn.example"]}]';
     (query(element, '[data-testid="calls"] button') as HTMLButtonElement).click();
     await element.updateComplete;
@@ -241,6 +251,27 @@ describe('<current-state> Calls', () => {
     expect(query(element, '[data-testid="ice-source"]')?.textContent?.trim()).toBe('none');
     expect(query(element, '[data-testid="ice-empty"]')).toBeTruthy();
     expect((query(element, '[data-testid="ice-probe"]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('refuses to probe an invalid default list: the error shows and no RTCPeerConnection is created', async () => {
+    const ctor = vi.fn();
+    vi.stubGlobal('RTCPeerConnection', ctor);
+    try {
+      element = await mount({
+        inBrowser: true, authState: 'authenticated',
+        iceServers: JSON.stringify([{ urls: ['turn:turn.example:3478'], secret: '' }]),
+        iceServersSource: 'default',
+      });
+      tab(element, 'calls').click();
+      await element.updateComplete;
+      (query(element, '[data-testid="ice-probe"]') as HTMLButtonElement).click();
+      await vi.waitFor(() => {
+        expect(query(element!, '[data-testid="ice-servers-error"]')?.textContent).toContain('must not be empty');
+      });
+      expect(ctor).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
