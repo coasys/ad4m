@@ -349,6 +349,9 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   and the same hash. A property node is `{ns}{Class}.{name}`. A new shape field needs the
   Rust field, a link here, and `SHACLShape.fromLinks` in core; `fixtures/shacl_writer_golden.json`
   pins the links and the SDK test decodes the same file, so update it in the same change.
+  `adoption` is the one field whose absence means "leave the stored value": `register_shapes`
+  neither compares nor removes the `ad4m://adoption` link of a shape without it; an explicit
+  `ask` writes no link and removes the stored one.
 - Flow transition URIs are `{ns}{flow}.transition/{from}/{to}/{action}`, each part
   percent-encoded; `SHACLFlow.transitionUri` in core builds the same string.
 

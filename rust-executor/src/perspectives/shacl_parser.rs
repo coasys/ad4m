@@ -61,10 +61,12 @@ pub struct SHACLShape {
     )]
     #[ts(as = "Option<bool>")]
     pub is_abstract: bool,
-    /// What an interpretation pass does with items it finds of this class:
-    /// `auto` or `never`; absent or any other value is `ask`. Emitted as one
-    /// [`ADOPTION_PREDICATE`] link on the shape node. See
-    /// `perspectives::interpretation::adoption`.
+    /// What an interpretation pass does with items it finds of this class.
+    /// `auto` or `never` is emitted as one [`ADOPTION_PREDICATE`] link on the
+    /// shape node; `ask` emits none and, registered, removes the stored link.
+    /// Absent leaves the stored rule untouched: the rule is the space's
+    /// choice, not the app's code. A shape read back carries the rule stored.
+    /// See `perspectives::interpretation::adoption`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<String>,
 }
@@ -72,6 +74,23 @@ pub struct SHACLShape {
 /// The adoption rule of a node shape (`literal:string:auto` or
 /// `literal:string:never`).
 pub const ADOPTION_PREDICATE: &str = "ad4m://adoption";
+
+/// The adoption link that rules among `links`: the newest one that counts
+/// (equal timestamps: the greater target). The pass (`adoption_of`) and the
+/// shape registry both read the rule through this.
+pub(crate) fn newest_counting_adoption(
+    links: &[crate::types::DecoratedLinkExpression],
+) -> Option<&crate::types::DecoratedLinkExpression> {
+    links
+        .iter()
+        .filter(|l| l.data.predicate.as_deref() == Some(ADOPTION_PREDICATE) && l.counts())
+        .max_by_key(|l| {
+            (
+                chrono::DateTime::parse_from_rfc3339(&l.timestamp).unwrap_or_default(),
+                l.data.target.clone(),
+            )
+        })
+}
 
 /// Marks a node shape as an abstract class (#1435).
 pub const ABSTRACT_PREDICATE: &str = "ad4m://abstract";
@@ -1849,7 +1868,7 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         });
     }
 
-    if let Some(adoption) = &shape.adoption {
+    if let Some(adoption) = shape.adoption.as_ref().filter(|a| a.as_str() != "ask") {
         links.push(Link {
             source: shape_uri.clone(),
             predicate: Some(ADOPTION_PREDICATE.to_string()),
@@ -2911,6 +2930,29 @@ mod tests {
                 case["name"]
             );
         }
+    }
+
+    /// `ask` is the absence of the link: it writes none (registration then
+    /// removes a stored one), `auto` and `never` write one.
+    #[test]
+    fn an_explicit_ask_writes_no_adoption_link() {
+        let adoption_links = |adoption: Option<&str>| {
+            let mut shape: SHACLShape = serde_json::from_str(
+                r#"{"target_class":"ns://Thing","constructor_actions":[],"destructor_actions":[],"properties":[]}"#,
+            )
+            .unwrap();
+            shape.adoption = adoption.map(str::to_string);
+            shape_links(shape, "Thing")
+                .unwrap()
+                .into_iter()
+                .filter(|l| l.predicate.as_deref() == Some(ADOPTION_PREDICATE))
+                .map(|l| l.target)
+                .collect::<Vec<_>>()
+        };
+        assert!(adoption_links(None).is_empty());
+        assert!(adoption_links(Some("ask")).is_empty());
+        assert_eq!(adoption_links(Some("auto")), ["literal:string:auto"]);
+        assert_eq!(adoption_links(Some("never")), ["literal:string:never"]);
     }
 
     /// A shape with every map-valued field, its maps' keys sorted, or

@@ -523,7 +523,9 @@ export class SHACLShape {
       });
     }
 
-    if (this.adoption) {
+    // `ask` is the absence of the link; sent to the executor it also removes
+    // a stored rule, while an undefined `adoption` leaves it alone.
+    if (this.adoption && this.adoption !== "ask") {
       links.push({
         source: this.nodeShapeUri,
         predicate: "ad4m://adoption",
@@ -842,7 +844,13 @@ export class SHACLShape {
     shape.interpretationHint = str(shapeUri, "ad4m://interpretation_hint");
     if (bool(shapeUri, "ad4m://abstract")) shape.isAbstract = true;
     const adoption = str(shapeUri, "ad4m://adoption");
-    if (adoption) shape.adoption = decodeURIComponent(adoption);
+    if (adoption) {
+      try {
+        shape.adoption = decodeURIComponent(adoption);
+      } catch {
+        // A malformed escape is a value this SDK does not know: no rule, as `ask`.
+      }
+    }
 
     for (const propLink of links.filter(l => l.source === shapeUri && l.predicate === "http://www.w3.org/ns/shacl#property")) {
       const id = propLink.target;

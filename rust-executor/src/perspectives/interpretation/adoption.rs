@@ -22,7 +22,9 @@
 use super::{class_label, InterpretationOp};
 use crate::perspectives::model_query::types::ModelShape;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::perspectives::shacl_parser::{literal_value, ADOPTION_PREDICATE};
+use crate::perspectives::shacl_parser::{
+    literal_value, newest_counting_adoption, ADOPTION_PREDICATE,
+};
 use crate::types::LinkQuery;
 use std::collections::HashSet;
 
@@ -68,9 +70,7 @@ pub(crate) async fn adoption_of(perspective: &PerspectiveInstance, shape: &Model
         // `get_links` sorts by timestamp ascending: the last write wins. A link
         // whose signature could not be confirmed does not count, as for the
         // shape reader: it must not switch a kind to `auto`.
-        Ok(links) => links
-            .iter()
-            .rfind(|l| l.counts())
+        Ok(links) => newest_counting_adoption(&links)
             .map(|l| Adoption::from_target(&l.data.target))
             .unwrap_or_default(),
         Err(e) => {

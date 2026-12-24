@@ -1894,3 +1894,113 @@ async fn register_shapes_unchanged_benchmark() {
     }
     println!("12 concurrent identical registrations: {:?}", t.elapsed());
 }
+
+fn note_with_adoption(adoption: Option<&str>) -> SHACLShape {
+    let mut shape = note();
+    shape.adoption = adoption.map(str::to_string);
+    shape
+}
+
+fn stored_adoption(perspective: &PerspectiveInstance) -> Option<String> {
+    perspective
+        .shapes(Some(vec!["ns://Note".into()]))
+        .unwrap()
+        .remove(0)
+        .shape
+        .adoption
+}
+
+fn adoption_links(perspective: &PerspectiveInstance) -> usize {
+    perspective
+        .sparql_store
+        .query_links(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            Some("ns://NoteShape"),
+            Some(crate::perspectives::shacl_parser::ADOPTION_PREDICATE),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .len()
+}
+
+/// An absent `adoption` leaves the space's stored rule alone; an explicit
+/// value replaces it, and an explicit `ask` removes it.
+#[tokio::test]
+async fn register_without_adoption_keeps_the_stored_rule() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note_with_adoption(Some("never"))], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
+    assert_eq!(adoption_links(&perspective), 1);
+
+    let again = perspective
+        .register_shapes(vec![note_with_adoption(None)], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(again.unchanged, vec!["ns://Note".to_string()]);
+    assert!(again.written.is_empty());
+    assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
+
+    // A changed shape without `adoption` is written, and keeps the rule.
+    let mut changed = note_with_integer_title();
+    changed.adoption = None;
+    let written = perspective
+        .register_shapes(vec![changed], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(written.written, vec!["ns://Note".to_string()]);
+    assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
+
+    perspective
+        .register_shapes(vec![note_with_adoption(Some("auto"))], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(stored_adoption(&perspective).as_deref(), Some("auto"));
+    assert_eq!(adoption_links(&perspective), 1);
+
+    perspective
+        .register_shapes(vec![note_with_adoption(Some("ask"))], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(stored_adoption(&perspective), None);
+    assert_eq!(adoption_links(&perspective), 0);
+
+    // With no rule stored, an absent `adoption` writes none.
+    perspective
+        .register_shapes(vec![note_with_adoption(None)], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(adoption_links(&perspective), 0);
+}
+
+/// Of several adoption links the registry reads the newest, as the pass does.
+#[tokio::test]
+async fn the_registry_reads_the_newest_adoption_link() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    let signer = TestSigner::generate();
+    let now = chrono::Utc::now();
+    // The smaller target ("auto") is the older link.
+    for (target, age) in [("auto", 120), ("never", 60)] {
+        let mut link = LinkExpression::from(signer.sign_at(
+            Link {
+                source: "ns://NoteShape".to_string(),
+                predicate: Some(crate::perspectives::shacl_parser::ADOPTION_PREDICATE.to_string()),
+                target: format!("literal:string:{target}"),
+            },
+            now - chrono::Duration::seconds(age),
+        ));
+        link.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&link).unwrap();
+    }
+    perspective.forget_derived_shapes();
+    assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
+}
