@@ -5,11 +5,11 @@
  */
 
 import { expect } from "chai";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { classify, perfMetrics, words, writePerfResults } from "../helpers/sfu/perf.js";
+import { classify, perfMetrics, recordSetupWhenThrown, words, writePerfResults } from "../helpers/sfu/perf.js";
 import { scenarioClock, type ScenarioResult } from "../helpers/sfu/scenario.js";
 import { userSetupCounter } from "../helpers/tenants.js";
 
@@ -205,5 +205,47 @@ describe("scenario clock: the time spent making users", () => {
     expect(classify("userSetupMs")).to.deep.equal({ unit: "ms", better: "lower" });
     const m = byName(perfMetrics("s3-sfu", result({ userSetupMs: 18000 })));
     expect(m["sfu.s3-sfu.userSetupMs"].value).to.equal(18000);
+  });
+
+  it("records the setup a thrown scenario spent, and writes nothing when the scenario returns", async () => {
+    const w = setup();
+    const dir = mkdtempSync(join(tmpdir(), "sfu-perf-"));
+    try {
+      w.at(0);
+      let message = "";
+      await recordSetupWhenThrown("t3", async () => {
+        await w.counter.count(async () => {
+          w.at(40);
+          throw new Error("socket lost");
+        });
+        return result({});
+      }, w.counter.ms, dir).catch((e: Error) => (message = e.message));
+      expect(message).to.equal("socket lost");
+      const doc = JSON.parse(readFileSync(join(dir, "sfu-t3.json"), "utf8"));
+      expect(doc.passed).to.equal(false);
+      // The thrown run has no duration: only the setup the counter moved, 40 ms.
+      expect(doc.metrics).to.deep.equal([
+        { metric: "sfu.t3.userSetupMs", value: 40, unit: "ms", better: "lower" },
+      ]);
+
+      const kept = mkdtempSync(join(tmpdir(), "sfu-perf-"));
+      try {
+        w.at(40);
+        const returned = await recordSetupWhenThrown("s3-sfu", async () => {
+          await w.counter.count(async () => {
+            w.at(70);
+          });
+          return result({ userSetupMs: 30 });
+        }, w.counter.ms, kept);
+        // A returned result is the caller's to record. This writes no file, so the
+        // caller's writePerfResults stays the only one and a passing run is unchanged.
+        expect(returned.metrics.userSetupMs).to.equal(30);
+        expect(existsSync(join(kept, "sfu-s3-sfu.json"))).to.equal(false);
+      } finally {
+        rmSync(kept, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

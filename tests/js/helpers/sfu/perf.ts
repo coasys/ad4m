@@ -3,8 +3,10 @@
  * (`scripts/perf/record`, see the header of `scripts/perf/perf.mjs`).
  *
  * When `PERF_RESULTS_DIR` is set, `sfuScenario` writes the numbers of each
- * scenario that ran to `${PERF_RESULTS_DIR}/sfu-<id>.json` in the results
- * format `{"metrics": [{metric, value, unit, better}]}`:
+ * scenario that returns to `${PERF_RESULTS_DIR}/sfu-<id>.json` in the results
+ * format `{"metrics": [{metric, value, unit, better}]}`. A scenario that throws
+ * writes only `sfu.<id>.userSetupMs` (`recordSetupWhenThrown`): the setup
+ * counter's movement during the run, so the suite step can still subtract it.
  *
  *   sfu.<id>.duration_ms             the scenario's own run time (ScenarioResult.durationMs), without the time it
  *                                    spent making users (`userSetupMs`, see `scenarioClock`)
@@ -131,6 +133,41 @@ export function perfMetrics(id: string, result: ScenarioResult): PerfMetric[] {
     out.push({ metric, value: s.durationMs, unit: "ms", better: "lower" });
   }
   return out;
+}
+
+/**
+ * Runs `scenario`. A returned result is the caller's to record, and this writes
+ * nothing, so a passing run's file stays that one write. A throw writes only
+ * `userSetupMs`, how far `userSetupMs` moved during the run, and then rethrows.
+ * `userSetupMs` is replaceable, as `scenarioClock` takes it.
+ */
+export async function recordSetupWhenThrown<T>(
+  id: string,
+  scenario: () => Promise<T>,
+  userSetupMs: () => number,
+  dir?: string,
+): Promise<T> {
+  const before = userSetupMs();
+  let settled = false;
+  try {
+    const result = await scenario();
+    settled = true;
+    return result;
+  } finally {
+    if (!settled) {
+      writePerfResults(id, {
+        scenario: id,
+        branch: "test",
+        startTime: 0,
+        endTime: 0,
+        durationMs: Number.NaN,
+        passed: false,
+        metrics: { userSetupMs: userSetupMs() - before },
+        samples: [],
+        summary: "",
+      }, dir);
+    }
+  }
 }
 
 /** Write the scenario's numbers when PERF_RESULTS_DIR is set; never fails the test. */

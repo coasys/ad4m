@@ -45,7 +45,8 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   - `integration-tests-sfu`: every scenario writes `$PERF_RESULTS_DIR/sfu-<id>.json`
     (`tests/js/helpers/sfu/perf.ts`), and the step adds `sfu.suite.duration_ms`. A scenario's
     `duration_ms` and the suite's leave out the time spent making users (a tenant is an executor of
-    its own, 5 to 9 s each): each scenario records it as `sfu.<id>.userSetupMs`, which
+    its own, 5 to 9 s each): each scenario records it as `sfu.<id>.userSetupMs`, and one
+    that throws records that metric alone from the setup counter, which
     `thresholds.json` does not judge, and the step subtracts the sum from the suite's time.
   - `integration-tests-sfu-capacity`: `tests/js/tests/sfu-capacity.test.ts` writes
     `$PERF_RESULTS_DIR/sfu-capacity.json`: per call size and camera size (params `{participants, video}`, video as `320x240`)
