@@ -1,0 +1,33 @@
+# AD4M dev executor: the build of origin/dev that update.sh deployed last.
+# Every listener is on 127.0.0.1 (RPC 12600, Holochain 12601/12602, MCP 12603).
+# There is no nginx vhost. The updater is deploy/staging/update.sh, installed
+# to ~/.local/share/ad4m-dev/bin/update.sh. Setup: deploy/dev/README.md.
+[Unit]
+Description=AD4M dev executor (origin/dev, 127.0.0.1:12600)
+After=network-online.target
+Wants=network-online.target
+# Nothing to run before the first deploy; skip instead of failing in a loop.
+ConditionPathExists=%h/.local/share/ad4m-dev/current/ad4m-executor
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+# Secrets: systemd copies the 0600 files into a directory only this unit can
+# read (%d, mode 0400); the executor reads them from there.
+LoadCredential=admin-credential:%h/.config/ad4m-dev/secrets/admin-credential
+LoadCredential=unlock-passphrase:%h/.config/ad4m-dev/secrets/unlock-passphrase
+Environment=AD4M_ADMIN_CREDENTIAL_FILE=%d/admin-credential
+Environment=AD4M_UNLOCK_PASSPHRASE_FILE=%d/unlock-passphrase
+# With an admin credential set, MCP binds 0.0.0.0 unless told otherwise.
+Environment=MCP_HOST=127.0.0.1
+ExecStart=%h/.local/share/ad4m-dev/current/ad4m-executor run --config %h/.config/ad4m-dev/executor-config.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+# Each perspective keeps its store's files open; the default soft limit of
+# 1024 ran out at about 40 perspectives. The executor raises its own soft
+# limit at startup as well; this sets it before the process starts.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

@@ -124,13 +124,13 @@ impl RuntimeServiceGuard {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let seed = dir.path().join("seed.json");
-        let empty = json!({
-            "trustedAgents": [], "knownLinkLanguages": [], "directMessageLanguage": "",
-            "agentLanguage": "", "perspectiveLanguage": "", "neighbourhoodLanguage": "",
-            "languageLanguageBundle": "",
-        });
+        let empty = serde_json::to_value(crate::runtime_service::BootstrapSeed {
+            universe: crate::runtime_service::selected_universe(),
+            ..Default::default()
+        })
+        .unwrap();
         std::fs::write(&seed, empty.to_string()).unwrap();
-        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned());
+        RuntimeService::init_global_instance(seed.to_string_lossy().into_owned()).unwrap();
         assert!(RuntimeService::global_instance().lock().unwrap().is_some());
         RuntimeServiceGuard
     }
@@ -174,7 +174,7 @@ fn perspective(owners: Option<Vec<String>>) -> String {
 /// What the parameters of a call refer to.
 struct Fixture {
     main_did: String,
-    user_email: String,
+    user_did: String,
     perspective: String,
     model_id: String,
     ai_session: String,
@@ -231,7 +231,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "runtime.verifySignature" => {
             json!({ "did": fx.main_did, "data": "leak", "signedData": "00" })
         }
-        "user.wallet" => json!({ "email": fx.user_email }),
+        "user.wallet" => json!({ "did": fx.user_did }),
         "sfu.getConfig" | "sfu.sfuPeerForNeighbourhood" | "sfu.sfuPeersForNeighbourhood" => {
             json!({ "neighbourhoodUrl": "neighbourhood://leak" })
         }
@@ -243,6 +243,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
         "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
+        "host.joinStatus" => json!({ "joinHandle": "leak-join" }),
         "identity.keyOwner" => json!({ "key": "z6MkLeak" }),
         "identity.offers" => json!({ "request": {
             "req": {
@@ -321,11 +322,9 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
     let admin = Some(Secret::new(admin_credential.clone()));
     let main_did = AgentService::with_global_instance(|a| a.did.clone()).expect("main DID");
 
-    let password = format!("leak-password-{}", id());
     let user_email = format!("leak-user-{}@example.org", id());
-    let user_did = crate::user_management::create_user(&user_email, &password).unwrap();
-    let user_token =
-        crate::user_management::login_user(&user_email, &password, "leak test").unwrap();
+    let user_did = crate::test_utils::create_test_user(&user_email);
+    let user_token = crate::user_management::generate_user_jwt(&user_email, "leak test").unwrap();
 
     let operator = context(&admin_credential, &admin);
     let user = context(&user_token, &admin);
@@ -475,7 +474,6 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
         ("user's app token's signature", signature(&user_app_token)),
         ("user token", user_token.clone()),
         ("user token's signature", signature(&user_token)),
-        ("user password", password.clone()),
         ("webhook credential", webhook_credential.clone()),
         ("provider API key", provider_key.clone()),
     ]);
@@ -498,7 +496,7 @@ async fn no_read_method_or_event_carries_a_seeded_secret() {
 
     let fixture = Fixture {
         main_did,
-        user_email: user_email.clone(),
+        user_did: user_did.clone(),
         perspective: main_perspective.clone(),
         model_id: model_id.clone(),
         ai_session,

@@ -392,7 +392,7 @@ through to `perspective-commit`, and the sender's executor / friend relay
 > once the social-layer conventions (`ad4m-social-conventions.md`) are
 > implemented and deployed.
 
-See `docs/ad4m-social-conventions.md` for the full pattern: the
+See `docs-src/ad4m-social-conventions.md` for the full pattern: the
 well-known `ad4m://inbox` predicate for inbox discovery via the
 agent's public perspective, the `ad4m://friend-of` predicate for
 friends-as-a-perspective, and the friend-relay approach for offline
@@ -426,7 +426,8 @@ The agent language's identity interface: the calls the executor makes
 to read, append and resolve `did:scid:coasys:1` key logs, to pass offers and claims, and to
 carry the device inbox, the private details record and the request box. The
 closed beta's `centralized-agent-language` maps each call to one route of the shared identity
-store (`identity-store`); a later Holochain or Holograph agent language serves the same calls.
+store (`identity-store`), and so does the `local` universe's `local/agent-language.js` (plain JS, by
+`httpFetch`); a later Holochain or Holograph agent language serves the same calls.
 
 Each call is its own capability (`identity-log`, `identity-head`, …), detected from its flat
 export. **The executor calls them only on the language at `system_addresses.agent_language`**
@@ -513,8 +514,8 @@ Rules for an implementation:
   agent record), it keeps the log only when it ends exactly at a head one of those keys signed
   for that log, and reads at most 64 pages and two pages' worth of bytes. With neither
   `identity.storeUrl` nor `identity.storeKeys` set, the executor fills in the store and keys
-  of its network's bootstrap seed (`identityStore`; the seed the executor ships names
-  `https://store.ad4m.dev`), and without one no `storeUrl` (the language has no default
+  of its universe's bootstrap seed (`identityStore`; the seed the executor ships names
+  `https://store.coasys.id` in a production build, `https://store-staging.coasys.app` in a staging build), and without one no `storeUrl` (the language has no default
   store); a configured `storeUrl` without `storeKeys` gets no key. A signed head
   carries no freshness (an older one verifies as well), so it proves the store held at least
   that log, never that the log ends there.

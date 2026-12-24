@@ -5,8 +5,8 @@
 //! and neighbourhoods using the Model Context Protocol.
 //!
 //! Authentication: each MCP session opens one `Session` ([`super::caller`]) from the
-//! `Authorization` header or from the token a login tool (`login_email`,
-//! `verify_email_code`, `generate_jwt`) sets, the same way RPC does. Each MCP session has
+//! `Authorization` header or from the token a login tool (`generate_jwt`)
+//! sets, the same way RPC does. Each MCP session has
 //! its own [`Caller`], so no token crosses from one MCP session to another.
 //!
 //! What the server binds follows from that: on an executor with no admin credential a

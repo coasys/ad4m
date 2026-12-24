@@ -1,0 +1,17 @@
+{
+  "app_data_path": "/home/marvin/.ad4m-dev",
+  "port": 12600,
+  "hc_admin_port": 12601,
+  "hc_app_port": 12602,
+  "localhost": true,
+  "sfu_bind_addr": "127.0.0.1",
+  "run_dapp_server": false,
+  "auto_permit_cap_requests": false,
+  "multi_user_config": {
+    "enabled": true,
+    "tls_config": null
+  },
+  "log_config": { "rust_executor": "info", "holochain": "warn" },
+  "mcp_enabled": true,
+  "mcp_port": 12603
+}

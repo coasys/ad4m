@@ -180,10 +180,10 @@ pub(super) fn reserve_credits(agent_did: Option<&str>, amount: f64) -> Result<()
             .get_agent_free_access(did)
             .map_err(|e| WsRpcError::internal(e.to_string()))?;
         if !free {
-            let email = crate::db_backend::db_backend()
+            crate::db_backend::db_backend()
                 .deduct_agent_credits_if_available(did, amount)
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
-            mark_credits_dirty(&email);
+            mark_credits_dirty(did);
         }
     }
     Ok(())

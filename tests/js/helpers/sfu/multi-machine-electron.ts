@@ -21,6 +21,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { InstrumentedClient } from "./client.js";
+import { TenantFactory } from "../tenants.js";
+import { disconnectPeers, provisionPeers } from "./users.js";
 
 interface MachineConfig {
   id: string;
@@ -97,6 +99,7 @@ async function startExecutor(
   port: number,
   dataDir: string,
   verbose: boolean,
+  env: Record<string, string>,
 ): Promise<ChildProcess> {
   // Kill any stale executor on this port
   try { execSync(`fuser -k ${port}/tcp 2>/dev/null`, { timeout: 5000 }); } catch {}
@@ -114,7 +117,7 @@ async function startExecutor(
     "--connect-holochain", process.env.SHARED_SPACE === "true" ? "true" : "false",
     "--localhost", "false",
     "--enable-multi-user", "true",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
+  ], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
   if (verbose) {
     proc.stdout?.on("data", (d: Buffer) => process.stdout.write(`[executor] ${d}`));
     proc.stderr?.on("data", (d: Buffer) => process.stderr.write(`[executor] ${d}`));
@@ -129,23 +132,6 @@ async function startExecutor(
   }
   proc.kill();
   throw new Error("Executor health check timed out");
-}
-
-async function provisionUser(
-  admin: InstrumentedClient,
-  email: string,
-  password: string,
-): Promise<{ token: string; did: string }> {
-  const result = await admin.call<{ did: string; success: boolean; error?: string }>(
-    "user.create", { email, password },
-  );
-  if (!result.success) throw new Error(`user.create failed for ${email}: ${result.error}`);
-
-  const token = await admin.call<string>("user.login", { email, password, appName: "electron-verify" });
-  if (typeof token !== "string" || token.length === 0) {
-    throw new Error(`user.login returned empty token for ${email}`);
-  }
-  return { token, did: result.did };
 }
 
 function ensurePlaywrightOnRemote(machine: MachineConfig): void {
@@ -430,7 +416,11 @@ async function main(): Promise<void> {
   // Start executor
   log("Starting executor...");
   const dataDir = join(args.outputDir, "executor-data");
-  const executorProc = await startExecutor(args.executorPath, args.port, dataDir, args.verbose);
+  // The users join the executor by a key of their own: it has no email sign-up.
+  const tenants = await TenantFactory.start("multi-machine-electron");
+  const executorProc = await startExecutor(
+    args.executorPath, args.port, dataDir, args.verbose, tenants.executorEnv(),
+  );
   log("Executor ready");
 
   // Generate agent (required before any user operations)
@@ -445,11 +435,13 @@ async function main(): Promise<void> {
 
   // Provision users
   log("Provisioning users...");
-  const users: Array<{ machine: MachineConfig; email: string; token: string; did: string }> = [];
-  for (const m of machines) {
-    const email = `${m.id}@test.com`;
-    const { token, did } = await provisionUser(admin, email, "test123");
-    users.push({ machine: m, email, token, did });
+  const peers = await provisionPeers({
+    admin, tenants, port: args.port, count: machines.length, labelPrefix: "electron-verify",
+  });
+  const users: Array<{ machine: MachineConfig; token: string; did: string }> = [];
+  for (const [i, m] of machines.entries()) {
+    const { token, did } = peers[i];
+    users.push({ machine: m, token, did });
     log(`  ${m.id}: ${did.slice(0, 24)}...`);
   }
 
@@ -587,8 +579,10 @@ async function main(): Promise<void> {
   );
   log(`Report: ${join(args.outputDir, "electron-report.json")}`);
 
+  await disconnectPeers(peers);
   await admin.disconnect();
   executorProc.kill("SIGKILL");
+  await tenants.stop();
 
   // Hard exit fallback — SSH tunnels can hold the process open
   setTimeout(() => process.exit(allPassed ? 0 : 1), 3000).unref();

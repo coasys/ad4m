@@ -28,15 +28,21 @@ exclude = [
     # lockfiles). identity-store uses it as a path dependency for the shared identity wire
     # types; excluding it lets cargo load it as a dependency rather than a second root.
     "ad4m-ldk/rust",
+    # A local WE checkout (git-ignored; scripts/build-we.sh fills it). Its phone crate
+    # (apps/we-mobile/rust) has its own lockfile, and cargo would otherwise take it for a member
+    # of this workspace.
+    "we",
 ]
 
-# The coasys/oxigraph fork (Oxigraph 0.5.13 plus `aux-kv` and a spareval cancel
-# token with a deadline). One tag for every member, so the workspace links one
-# oxigraph, spargebra and spareval.
+# The coasys/oxigraph fork, tag v0.5.13-coasys.4: Oxigraph 0.5.13 plus `aux-kv`,
+# spareval's cancellation token with a deadline and per-thread regex cache,
+# `Store::set_max_open_files`, which resizes the table cache of an open store, and
+# `StoreOptions::with_max_total_wal_size`, the write-ahead log bound. One tag for
+# every member, so the workspace links one oxigraph, spargebra and spareval.
 [workspace.dependencies]
-oxigraph = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2", default-features = false }
-spargebra = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
-spareval = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.2" }
+oxigraph = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.4", default-features = false }
+spargebra = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.4" }
+spareval = { git = "https://github.com/coasys/oxigraph.git", tag = "v0.5.13-coasys.4" }
 
 # Deny rustc warnings in workspace members only. Dependencies stay
 # cap-linted by cargo. Do not move this to RUSTFLAGS: that also fails

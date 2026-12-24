@@ -24,11 +24,11 @@ import {
     Ad4mClient, Ad4mModel, ExpressionProof, Flag, Link, LinkExpression, LinkQuery, Model, Perspective,
     PerspectiveProxy, PerspectiveState,
 } from "@coasys/ad4m";
-import WebSocket from "ws";
 import {
     baseUrl, executorBinary, executorDataPath, pollUntil, quitExecutor, spawnExecutor, startExecutor,
 } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
+import { rawCall } from "../helpers/rawRpc";
 import { buildIdentityTools, ClaimCommand, Holder, IdentityStore } from "../helpers/identity";
 import { LinkServerHandle, startLinkServer } from "../utils/linkServer";
 import { publishLinkLanguage, serverLinkLang } from "../utils/linkLangConfig";
@@ -77,53 +77,6 @@ function serverLinkLanguageHash(): string {
     const hash = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "";
     if (!hash) throw new Error("run prepare-test-local first: no server link language");
     return hash;
-}
-
-/** One raw RPC on a fresh socket, with `token` when given: the SDK has no call for a method
- *  the executor does not have. Rejects when the socket closes before the reply, or when none
- *  comes within `timeoutMs`; resolves with the reply frame (result or error). */
-function rawCall(
-    port: number,
-    type: string,
-    params: unknown,
-    { headers = {}, token, timeoutMs = 10_000 }: { headers?: Record<string, string>; token?: string; timeoutMs?: number } = {},
-): Promise<any> {
-    return new Promise<any>((resolve, reject) => {
-        const query = token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
-        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws${query}`, { headers });
-        let replied = false;
-        const timer = setTimeout(() => {
-            ws.terminate();
-            reject(new Error(`no reply to ${type} within ${timeoutMs} ms`));
-        }, timeoutMs);
-        ws.on("open", () => ws.send(JSON.stringify({ id: "raw", type, params })));
-        ws.on("message", (data) => {
-            let reply: any;
-            try {
-                reply = JSON.parse(String(data));
-            } catch (e) {
-                clearTimeout(timer);
-                ws.terminate();
-                reject(new Error(`${type}: unreadable reply: ${e}`));
-                return;
-            }
-            if (reply.id === "raw") {
-                replied = true;
-                clearTimeout(timer);
-                ws.close();
-                resolve(reply);
-            }
-        });
-        ws.on("close", (code, reason) => {
-            if (replied) return;
-            clearTimeout(timer);
-            reject(new Error(`socket closed before the reply to ${type}: ${code} ${String(reason)}`));
-        });
-        ws.on("error", (e) => {
-            clearTimeout(timer);
-            reject(e);
-        });
-    });
 }
 
 interface Node {
@@ -500,12 +453,12 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         expect(String(refused?.message ?? refused)).to.contain("no-operator");
 
         // With an operator recorded for another identity, the first link must come from it.
-        execSync(`"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --network-bootstrap-seed "${SEED_PATH}" --operator ${STRANGER}`);
+        execSync(`"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --bootstrap-seed "${SEED_PATH}" --operator ${STRANGER}`);
         refused = await c.client.identity.claimOffer(opened.link).then(() => null, (e) => e);
         expect(String(refused?.message ?? refused)).to.contain("first-link");
         // `init` never replaces a recorded operator.
         expect(() => execSync(
-            `"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --network-bootstrap-seed "${SEED_PATH}" --operator ${did}`,
+            `"${executorBinary()}" init --data-path "${executorDataPath(c.dataPath)}" --bootstrap-seed "${SEED_PATH}" --operator ${did}`,
             { stdio: "pipe" },
         )).to.throw(/This executor's operator is/);
         expect((await c.client.identity.status()).did).to.be.null;
@@ -829,7 +782,17 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         await store.restart();
 
         for (let i = 0; i < 2; i++) {
-            const log = await a.client.identity.log(did, 0, true);
+            // A read that asks for the store's log (the kind a signing flow makes) fails while
+            // the store is behind: a cached prefix is no basis to sign on. A read from the cache
+            // still answers A's whole history.
+            let refused = "";
+            try {
+                await a.client.identity.log(did, 0, true);
+            } catch (e) {
+                refused = String(e);
+            }
+            expect(refused, "a fresh read of a log the store is behind on fails").to.match(/unavailable/);
+            const log = await a.client.identity.log(did, 0, false);
             expect(log.events).to.have.length(3);
             expect(log.head!.seq).to.equal(2);
             expect(log.fork).to.be.null;
@@ -1237,118 +1200,5 @@ describe("Identity: the device inbox, a ticket in the pre-join inbox and a maste
         } finally {
             await restorer.stop();
         }
-    });
-});
-
-describe("Identity: a bot is a device key with the bot mark", function () {
-    this.timeout(600_000);
-    const CREDENTIAL = "bots-admin-credential";
-
-    let store: IdentityStore;
-    let holder: Holder;
-    const nodes: Node[] = [];
-    let desk: Node;
-    let did = "";
-    // A managed user of `desk`: the agent that becomes the bot.
-    let bot: Ad4mClient;
-    let space = "";
-
-    async function start(name: string, credential?: string): Promise<Node> {
-        const ports = await getFreePorts(3);
-        registerPorts(ports);
-        const dataPath = path.join(TEST_DIR, "agents", `identity-${name}`);
-        fs.mkdirSync(path.dirname(dataPath), { recursive: true });
-        const process = await startExecutor(
-            dataPath, SEED_PATH, ports[0], ports[1], ports[2],
-            false, credential, undefined, undefined, undefined, false, undefined, undefined,
-            false,          // runHolochain
-            true,           // sharedStores
-            store.executorEnv(),
-        );
-        const client = new Ad4mClient(baseUrl(ports[0]), credential);
-        await client.agent.generate("passphrase");
-        const node = { name, dataPath, ports, process, client };
-        nodes.push(node);
-        return node;
-    }
-
-    const note = (n: number) => new Link({ source: "ad4m://self", predicate: "test://note", target: `literal://string:note-${n}` });
-    const notes = () => bot.perspective.queryLinks(space, new LinkQuery({ predicate: "test://note" }));
-
-    before(async () => {
-        if (!fs.existsSync(TEST_DIR)) throw Error("run prepare-test-local before the identity suite");
-        writeIdentitySeed();
-        buildIdentityTools();
-        const [storePort] = await getFreePorts(1);
-        registerPorts([storePort]);
-        store = await IdentityStore.start(path.join(TEST_DIR, "identity-store-bots"), storePort);
-        const home = await start("bots-home");
-        holder = new Holder();
-        await holder.send({ cmd: "connect", url: baseUrl(home.ports[0]), token: "" });
-        ({ did } = await holder.send({ cmd: "create" }));
-        desk = await start("bots-desk", CREDENTIAL);
-        await desk.client.runtime.setMultiUserEnabled(true);
-        await desk.client.agent.createUser("gardener@example.org", "password");
-        bot = new Ad4mClient(baseUrl(desk.ports[0]), await desk.client.agent.loginUser("gardener@example.org", "password"));
-    });
-
-    after(async () => {
-        bot?.close();
-        await holder?.stop();
-        for (const node of nodes) {
-            node.client.close();
-            if (node.process) await quitExecutor(node.process, node.ports[0]);
-            deregisterPorts(node.ports);
-        }
-        await store?.stop();
-        if (store) deregisterPorts([store.port]);
-    });
-
-    it("joins a managed agent by a bot offer: its links count for the owner, marked byBot, and it does not speak as the owner", async () => {
-        const opened = await holder.send({ cmd: "open", did, store: store.url, bot: true });
-        const claim = await bot.identity.claimOffer(opened.offerString, "Gardener");
-        expect(claim).to.include({ did, offerId: opened.offerId, kind: "bot", needsAccept: false });
-        const claimed = await holder.send({ cmd: "waitClaim" });
-        expect(claimed.matchCode).to.equal(claim.matchCode);
-        expect(claimed.hint).to.equal("Gardener");
-        const confirmed = await holder.send({ cmd: "confirm" });
-        expect(confirmed.keyId).to.equal("d2");
-        await pollUntil(
-            async () => (await bot.identity.joinStatus(opened.offerId)).state === "spent",
-            { timeoutMs: 60_000, intervalMs: 100, label: "the bot's claim is spent" },
-        );
-
-        const status = await bot.agent.status();
-        expect(status.identity).to.not.exist;
-
-        space = (await bot.perspective.add("garden")).uuid;
-        await bot.perspective.addLink(space, note(1));
-        const [link] = await notes();
-        expect(link.author).to.equal(status.did);
-        expect(link.person).to.equal(did);
-        expect(link.byBot).to.equal(true);
-        expect(link.verdict).to.deep.equal({ kind: "valid" });
-    });
-
-    it("revokes the bot as any device: the executor takes the key out of use, and the earlier link still counts", async () => {
-        await holder.send({ cmd: "revoke", did, keyIds: ["d2"] });
-        // The bot's executor learns of the revocation when it reads the log again.
-        await desk.client.identity.log(did, undefined, true);
-        let written = 1;
-        await pollUntil(
-            async () => {
-                try {
-                    await bot.perspective.addLink(space, note(++written));
-                    return false;
-                } catch {
-                    return true;
-                }
-            },
-            { timeoutMs: 60_000, intervalMs: 100, label: "the revoked bot can no longer write" },
-        );
-        const [first] = await desk.client.perspective.queryLinks(space, new LinkQuery({ target: note(1).target }));
-        expect(first.person).to.equal(did);
-        expect(first.byBot).to.equal(true);
-        expect(first.verdict).to.deep.equal({ kind: "valid" });
     });
 });

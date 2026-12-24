@@ -5,7 +5,7 @@
 //! Each row runs the tool through its MCP entry point, with the caller's session in the MCP
 //! session, and asks the shared handler map's guard (`HandlerMap::admit`) about the same
 //! session and the params the tool sends. A tool that calls several methods is allowed when
-//! every one of them is. The tools that obtain a session (the login tools, `generate_jwt`)
+//! every one of them is. The tools that obtain a session (`generate_jwt`)
 //! call as a caller without a token, so their rows expect that caller's answer, whoever holds
 //! the MCP session. A row compares the tool's status (401, 403 or 404,
 //! `mcp::tools::method_error`) with the status of the first method whose guard refuses: missing
@@ -13,8 +13,7 @@
 //! checks that the tool's first method answers the row's [`Expect`] from the RPC matrix, so the
 //! MCP sessions stand for the matrix's callers. A caller without an authenticated session
 //! expects 401 from every tool `call_tool` gates (not in `AUTH_TOOLS`), whatever the methods'
-//! guards say. A login tool refused by the guard names the multi-user
-//! mode, and `request_capability` withholds the code: those rows compare only the refusal.
+//! guards say. `request_capability` withholds the code: that row compares only the refusal.
 //!
 //! [`every_tool_is_classified`] fails for a new tool that is in neither list, so a tool that
 //! wraps an RPC method cannot skip the matrix.
@@ -42,7 +41,7 @@ use super::method_matrix_tests::{
     World, OTHER_USER_DID, USER_DID, USER_EMAIL,
 };
 use crate::agent::capabilities::{
-    anonymous_capabilities_when, perspective_query_capability, perspective_update_capability,
+    anonymous_capabilities, perspective_query_capability, perspective_update_capability,
     Capability, ListenerReach,
 };
 use crate::agent::session::{Principal, Session};
@@ -87,14 +86,6 @@ enum Reads {
     Status,
     /// Only whether the tool refused: its refusal carries no status.
     Refusal(fn(&str) -> bool),
-}
-
-/// A login tool's guard refusal: callers without a token hold the user-management
-/// capabilities only in multi-user mode, and the tool names the mode.
-fn by_mode(answer: &str) -> bool {
-    serde_json::from_str::<Value>(answer)
-        .ok()
-        .is_some_and(|v| v["error"] == "Multi-user mode is not enabled")
 }
 
 const SHAPE: &str = r#"{"target_class":"matrix://C","properties":[]}"#;
@@ -143,11 +134,6 @@ fn tools() -> Vec<Tool> {
         runs_when_allowed: true,
         reads: Reads::Status,
     };
-    let login =
-        |name: &'static str, method: &'static str, params: fn(&str) -> Value, run: Run| Tool {
-            reads: Reads::Refusal(by_mode),
-            ..tool(name, WithoutToken, vec![m(method, params)], run)
-        };
     vec![
         tool(
             "list_perspectives",
@@ -523,67 +509,6 @@ fn tools() -> Vec<Tool> {
                 })
             },
         ),
-        login(
-            "login_email",
-            "user.login",
-            |_| json!({ "email": "matrix@example.org", "password": "p", "appName": "mcp-agent" }),
-            |h, _| {
-                Box::pin(async move {
-                    h.login_email(Parameters(auth::LoginEmailParams {
-                        email: "matrix@example.org".into(),
-                        password: "p".into(),
-                    }))
-                    .await
-                })
-            },
-        ),
-        login(
-            "signup",
-            "user.create",
-            |_| json!({ "email": "matrix@example.org", "password": "p" }),
-            |h, _| {
-                Box::pin(async move {
-                    h.signup(Parameters(auth::SignupParams {
-                        email: "matrix@example.org".into(),
-                        password: "p".into(),
-                    }))
-                    .await
-                })
-            },
-        ),
-        login(
-            "request_login_verification",
-            "user.requestVerification",
-            |_| json!({ "email": "matrix@example.org", "appInfo": { "appName": "MCP Agent" } }),
-            |h, _| {
-                Box::pin(async move {
-                    h.request_login_verification(Parameters(auth::RequestLoginVerificationParams {
-                        email: "matrix@example.org".into(),
-                    }))
-                    .await
-                })
-            },
-        ),
-        login(
-            "verify_email_code",
-            "user.verifyEmail",
-            |_| {
-                json!({
-                    "email": "matrix@example.org", "code": "000000",
-                    "verificationType": "login", "appName": "mcp-agent",
-                })
-            },
-            |h, _| {
-                Box::pin(async move {
-                    h.verify_email_code(Parameters(auth::VerifyEmailCodeParams {
-                        email: "matrix@example.org".into(),
-                        code: "000000".into(),
-                        verification_type: "login".into(),
-                    }))
-                    .await
-                })
-            },
-        ),
     ]
 }
 
@@ -634,7 +559,7 @@ fn session(caller: Caller, caps: &[Capability]) -> Arc<Session> {
         Caller::OtherUser => user(OTHER_USER_DID),
         Caller::UserAppWithout => user_holding(USER_DID, vec![unrelated_capability()]),
         Caller::Anonymous => {
-            Session::for_test(Principal::Anonymous).with_caps(anonymous_capabilities_when(true))
+            Session::for_test(Principal::Anonymous).with_caps(anonymous_capabilities())
         }
     })
 }
@@ -792,9 +717,9 @@ async fn every_wrapping_tool_allows_and_refuses_as_its_methods_guards_do() {
     }
     world.remove().await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // 11 perspective tools × 15 rows, 17 others × 5 rows: the walk reached them all.
+    // 11 perspective tools × the perspective rows, 13 others × 5 rows: the walk reached them all.
     assert!(
-        checked >= 11 * perspective_rows().len() + 17 * 5,
+        checked >= 11 * perspective_rows().len() + 13 * 5,
         "only {checked} rows checked"
     );
 }

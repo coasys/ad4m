@@ -15,8 +15,6 @@ mod startup;
 mod util;
 
 mod agent;
-mod bootstrap_publish;
-mod dev;
 mod expression;
 mod languages;
 mod neighbourhoods;
@@ -133,10 +131,6 @@ enum Domain {
     Login {
         /// Executor URL (`http://` or `ws://`)
         url: Option<String>,
-
-        /// Email for a multi-user executor
-        #[arg(long)]
-        email: Option<String>,
     },
     /// Forget the stored token and remembered target (no server-side revocation).
     Logout { url: Option<String> },
@@ -189,12 +183,14 @@ async fn get_ad4m_client(args: &ClapApp, domain: &Domain) -> Result<(Ad4mClient,
     login::credential_transport(&executor_url, args.allow_insecure_remote)?;
 
     // `log` and `login` must not read the store: `stored_token` adopts and writes.
+    // A credential a command presents is looked up under the executor's live
+    // seed, read anonymously first — the URL may serve another universe now.
     let stored = if args.admin_credential.is_some() || args.no_capability {
         None
     } else {
         match domain {
             Domain::Log | Domain::Login { .. } | Domain::Logout { .. } => None,
-            _ => login::stored_token(&executor_url)?,
+            _ => login::verified_token(&executor_url).await?,
         }
     };
     let cap_token = command_token(
@@ -255,8 +251,8 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         println!("Logged out of {target}");
         return Ok(());
     }
-    if let Domain::Login { url, email } = &args.domain {
-        if url.is_none() && email.is_none() && args.admin_credential.is_none() {
+    if let Domain::Login { url } = &args.domain {
+        if url.is_none() && args.admin_credential.is_none() {
             let target = match args.executor_url.as_deref() {
                 Some(url) => normalize_base_url(url),
                 None => startup::get_executor_url()?,
@@ -265,7 +261,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
             return Ok(());
         }
         let Some(url) = url.as_deref().or(args.executor_url.as_deref()) else {
-            if email.is_some() || args.admin_credential.is_some() {
+            if args.admin_credential.is_some() {
                 bail!("login with credentials needs an executor URL");
             }
             println!("Current target: {}", startup::get_executor_url()?);
@@ -273,7 +269,6 @@ async fn dispatch(args: ClapApp) -> Result<()> {
         };
         return login::login(
             url,
-            email.clone(),
             args.admin_credential.as_deref(),
             args.allow_insecure_remote,
         )
@@ -296,7 +291,7 @@ async fn dispatch(args: ClapApp) -> Result<()> {
                 "admin credential (--admin-credential)".to_string()
             } else if args.no_capability {
                 "none (--no-capability)".to_string()
-            } else if login::stored_token(&executor_url)?.is_some() {
+            } else if login::verified_token(&executor_url).await?.is_some() {
                 "stored token (ad4m login)".to_string()
             } else {
                 "none (loopback without a stored token)".to_string()
@@ -335,6 +330,8 @@ mod client_transport_tests {
     use tokio::io::AsyncReadExt;
 
     const SECRET: &str = "admin-secret-should-not-travel";
+    /// The seed hash the fixtures' token keys are written under.
+    const SEED: &str = "sha256:test-seed";
 
     struct TokenDirGuard {
         previous: Option<std::ffi::OsString>,
@@ -422,7 +419,7 @@ mod client_transport_tests {
         let (_lock, dir, _guard) = hold_token_dir().await;
         let url = "http://203.0.113.55:9";
         ad4m_client::connect::TokenStore::new(dir.path())
-            .set_token(url, crate::login::APP_NAME, SECRET)
+            .set_token(url, SEED, crate::login::APP_NAME, SECRET)
             .unwrap();
         let app = runtime_app(url, None, false);
         let msg = connect_error(&app).await;
@@ -516,7 +513,8 @@ mod client_transport_tests {
         assert_shared_check(true);
     }
 
-    /// `ad4m log` reads `~/.ad4m/ad4m.log`. A plaintext remote URL must not
+    /// `ad4m log` reads `ad4m.log` in the executor's default data folder (`~/.ad4m`, or the
+    /// folder of the universe this build belongs to). A plaintext remote URL must not
     /// refuse it, and the command must not dial.
     #[tokio::test]
     async fn log_reads_the_file_without_connecting() {
@@ -524,7 +522,8 @@ mod client_transport_tests {
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("HOME");
         std::env::set_var("HOME", home.path());
-        let log_dir = home.path().join(".ad4m");
+        let log_dir = executor_data_path();
+        assert!(log_dir.starts_with(home.path()));
         std::fs::create_dir_all(&log_dir).unwrap();
         std::fs::write(log_dir.join("ad4m.log"), "hello-from-log\n").unwrap();
         let app = ClapApp {

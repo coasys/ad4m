@@ -2064,17 +2064,18 @@ fn author_is_trusted(author: &str) -> bool {
     if crate::agent::did() == author {
         return true;
     }
-    let runtime = crate::runtime_service::RuntimeService::global_instance();
-    let from_runtime = runtime
+    // The guard drops here: `trusted_agents` takes the runtime lock itself.
+    let has_runtime = crate::runtime_service::RuntimeService::global_instance()
         .lock()
-        .ok()
-        .and_then(|rs| rs.as_ref().map(|rs| rs.get_trusted_agents()));
-    // Without a runtime (tests), the stored list alone.
-    let trusted = from_runtime.unwrap_or_else(|| {
+        .is_ok_and(|runtime| runtime.is_some());
+    let trusted = if has_runtime {
+        crate::runtime_service::RuntimeService::trusted_agents()
+    } else {
+        // Without a runtime (tests), the stored list alone.
         crate::db_backend::db_backend()
             .get_all_trusted_agents()
             .unwrap_or_default()
-    });
+    };
     trusted.iter().any(|a| a == author)
 }
 

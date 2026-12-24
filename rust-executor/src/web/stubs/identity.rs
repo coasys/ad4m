@@ -216,7 +216,7 @@ pub(crate) fn is_local_agent(did: &str) -> bool {
         .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
     main.as_deref() == Some(did)
         || crate::db_backend::db_backend()
-            .get_username_by_did(did)
+            .get_email_by_did(did)
             .ok()
             .flatten()
             .is_some()
@@ -229,6 +229,11 @@ pub async fn read_logs_of(_people: &[&str]) -> Result<(), String> {
 
 /// No log to fetch: there is no key index.
 pub async fn prepare_link_signers(_links: &[LinkExpression]) -> cache::PendingHold {
+    cache::PendingHold::none()
+}
+
+/// No log to fetch: there is no key index.
+pub async fn prepare_signers(_signers: &[(String, Option<u64>)]) -> cache::PendingHold {
     cache::PendingHold::none()
 }
 

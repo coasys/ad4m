@@ -415,6 +415,7 @@ fn without_endpoint_urls(message: &str, endpoints: &[crate::types::Endpoint]) ->
 
 async fn ai_prompt(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
+    crate::hosting::meter::count_ai_run(ctx.user_did());
 
     // The task the guard checked.
     let task_id = PROMPT_TASK_ID.require(&params)?;
@@ -435,6 +436,7 @@ async fn ai_prompt(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsR
 
 async fn ai_embed(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
+    crate::hosting::meter::count_ai_run(ctx.user_did());
 
     let body: EmbedRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -463,6 +465,7 @@ async fn open_transcription_stream(
     ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
+    crate::hosting::meter::count_ai_run(ctx.user_did());
 
     let body: AiTranscriptionOpenParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -1112,9 +1115,9 @@ mod compute_credit_tests {
         let broke_did = format!("did:key:broke-{id}");
         let funded_did = format!("did:key:funded-{id}");
         let was_free = Ad4mDb::with_global_instance(|db| {
-            db.add_user(&broke, &broke_did, "pw")?;
-            db.add_user(&funded, &funded_did, "pw")?;
-            db.set_user_credits(&funded, 5.0)?;
+            db.add_user(&broke_did, Some(&broke), Some("pw"))?;
+            db.add_user(&funded_did, Some(&funded), Some("pw"))?;
+            db.set_agent_credits(&funded_did, 5.0)?;
             let was_free = db.get_free_hosting_enabled()?;
             db.set_free_hosting_enabled(false)?;
             Ok::<_, anyhow::Error>(was_free)
@@ -1146,7 +1149,11 @@ mod compute_credit_tests {
         let id = uuid::Uuid::new_v4();
         let broke_did = format!("did:key:broke-feeder-{id}");
         let was_free = Ad4mDb::with_global_instance(|db| {
-            db.add_user(&format!("broke-feeder-{id}@example.org"), &broke_did, "pw")?;
+            db.add_user(
+                &broke_did,
+                Some(&format!("broke-feeder-{id}@example.org")),
+                Some("pw"),
+            )?;
             let was_free = db.get_free_hosting_enabled()?;
             db.set_free_hosting_enabled(false)?;
             Ok::<_, anyhow::Error>(was_free)

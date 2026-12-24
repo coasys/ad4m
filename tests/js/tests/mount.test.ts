@@ -31,9 +31,12 @@ describe("Mount integration", () => {
     // bundle the suite already published, and a shared store would replace
     // that meta (including possibleTemplateParams) for every later test.
     const neighbourhoodLanguage = languageAddress(neighbourhoodBundle);
+    // The suite's seed holds the fields a seed must name; this suite only sets its languages.
+    const suiteSeed = JSON.parse(readFileSync(path.resolve(__dirname, "../bootstrapSeed.json"), "utf8"));
     writeFileSync(seed, JSON.stringify({
+      ...suiteSeed,
       trustedAgents: [], knownLinkLanguages: [], directMessageLanguage: "",
-      agentLanguage: "", perspectiveLanguage: "", neighbourhoodLanguage,
+      agentLanguage: "", perspectiveLanguage: "", fileStorageLanguage: "", neighbourhoodLanguage,
       languageLanguageBundle: readFileSync(path.resolve(__dirname,
         "../../../bootstrap-languages/local/language-language.js"), "utf8"),
     }));

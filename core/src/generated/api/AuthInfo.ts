@@ -6,4 +6,11 @@ export type AuthInfo = { appName: string, appDesc: string, appDomain: string | n
  * The user a multi-user token is minted for: the login name of a managed agent's
  * account. The token's `sub` carries the agent's DID; this stays as the account's name.
  */
-userEmail: string | null, };
+userEmail: string | null, 
+/**
+ * The app's own name for itself, set by a web key login from the app id the person's key
+ * signed (never by an `AuthInfoInput`). Only its shape is checked; no registry lists it.
+ * A renewal holds a web grant to its origin (`app_url`) and refuses a native statement
+ * for a grant that has one.
+ */
+appId: string | null, };
