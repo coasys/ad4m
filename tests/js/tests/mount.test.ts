@@ -165,9 +165,9 @@ describe("Mount integration", () => {
           {class: "MountThing", address: "evidence", data: {title: "evidence"}, author, timestamp},
         ]});
         await perspective.mount(language);
-        const ordinary = await perspective.modelQuery("MountThing", "{}");
+        const ordinary = await perspective.modelQuery("MountThing", JSON.stringify({includeUnverified: true}));
         expect(ordinary.instances).to.have.length(1);
-        const signed = await perspective.modelQuery("MountThing", JSON.stringify({verificationPolicy: "signedOnly"}));
+        const signed = await perspective.modelQuery("MountThing", JSON.stringify({includeUnverified: false}));
         expect(signed.instances).to.have.length(0);
         const updatedAuthor = "mounttest://user/updated";
         const updatedTime = "2026-11-21T10:00:00.000Z";
@@ -202,12 +202,12 @@ describe("Mount integration", () => {
         ]});
         await perspective.mount(language);
         for (const id of [a, b]) {
-          await perspective.add({source: id, predicate: "rdf://type", target: "mounttest://MountThing"});
+          await perspective.add({source: id, predicate: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", target: "mounttest://MountThing"});
           await perspective.add({source: id, predicate: "mounttest://title", target: "literal:string:signed"});
         }
         await perspective.add({source: b, predicate: "mounttest://child", target: "test://one"});
         const query = {
-          verificationPolicy: "signedOnly", includeUnverified: true,
+          includeUnverified: false,
           order: {"$children": "DESC"}, limit: 1, count: true,
           projections: {"$children": {from: "children", count: true}},
         };
@@ -228,15 +228,15 @@ describe("Mount integration", () => {
         await perspective.mount(language);
         const created = await perspective.mutate([
           {op: "create", class: "mounttest://MountThing", values: {title: "created"}},
-        ], {returns: {kind: "rows"}});
+        ], {returns: {kind: "rows"}, includeUnverified: true});
         expect(created.ids[0]).to.match(new RegExp(`^${language}://`));
         expect(created.rows![0]!.title).to.equal("created");
         const updated = await perspective.mutate([
           {op: "update", class: "ad4m://TextContent", id: created.ids[0], set: {text: "updated"}},
-        ], {returns: {kind: "rows"}});
+        ], {returns: {kind: "rows"}, includeUnverified: true});
         expect(updated.ids).to.deep.equal(created.ids);
         expect(updated.rows![0]!.text).to.equal("updated");
-        const result = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id: created.ids[0]}}));
+        const result = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id: created.ids[0]}, includeUnverified: true}));
         expect(result.instances[0].title).to.equal("updated");
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
@@ -262,16 +262,16 @@ describe("Mount integration", () => {
         const before = JSON.parse((await interact("calls", {}))!);
         let error: unknown;
         try {
-          await perspective.mutate([{op: "update", class: "mounttest://MountThing", id, remove: {children: ["test://sole"]}}]);
+          await perspective.mutate([{op: "update", class: "mounttest://MountThing", id, remove: {children: ["test://sole"]}}], {includeUnverified: true});
         } catch (e) { error = e; }
         expect(String(error)).to.contain("missingRequired");
         expect(JSON.parse((await interact("calls", {}))!)).to.deep.equal(before);
         const result = await perspective.mutate([{
           op: "update", class: "mounttest://MountThing", id,
           remove: {children: ["test://sole"]}, add: {children: ["test://replacement"]},
-        }], {returns: {kind: "rows"}});
+        }], {returns: {kind: "rows"}, includeUnverified: true});
         expect(result.rows![0]!.children).to.deep.equal(["test://replacement"]);
-        const signed = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id}, verificationPolicy: "signedOnly", includeUnverified: true}));
+        const signed = await perspective.modelQuery("mounttest://MountThing", JSON.stringify({where: {id}, includeUnverified: false}));
         expect(signed.instances).to.have.length(0);
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
@@ -293,12 +293,12 @@ describe("Mount integration", () => {
           });
           const report = await perspective.syncMount(language);
           expect(report.skipped).to.deep.equal([]);
-          const result = await perspective.modelQuery("MountThing", JSON.stringify({ includeUnverified: false }));
+          const result = await perspective.modelQuery("MountThing", JSON.stringify({ includeUnverified: true }));
           expect(result.instances).to.have.length(1);
           expect(result.instances[0].title).to.equal("second");
           const links = await perspective.get({ source: `${language}://t1`, includeUnverified: true });
           expect(links).to.have.length(2);
-          const flag = links.find(link => link.data.predicate === "rdf://type")!;
+          const flag = links.find(link => link.data.predicate === "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")!;
           expect(flag.author).to.equal(author);
           expect(flag.timestamp).to.equal(timestamp);
         } finally {
