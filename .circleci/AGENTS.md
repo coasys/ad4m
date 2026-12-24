@@ -221,9 +221,10 @@ The GitHub workflow `.github/workflows/nightly-trigger.yml` starts it every nigh
 03:06 UTC (CircleCI's pipeline-run API, `dev`). It needs the secret `CIRCLECI_API_TOKEN` and the
 variable `CIRCLECI_PIPELINE_DEFINITION_ID` (the same two as `heavy-suites.yml`); without one the run fails and names it. CircleCI's
 Project Triggers are not in the repository and not in the API: they stopped firing on
-29 Nov 2026 with no sign. A second trigger on a night is harmless (serial groups, and the
-skip-if-already-passed checks). Delete any trigger that sets `run-dev-2-hourly`: CircleCI
-refuses a pipeline with a parameter that no longer exists.
+29 Nov 2026 with no sign. A second trigger on a night waits in the serial group. The
+skip-if-already-passed checks still halt. CircleCI cancels a job that waits more than five
+hours, so later jobs of the second pipeline can stay unrun. Delete any trigger that sets
+`run-dev-2-hourly`: CircleCI refuses a pipeline with a parameter that no longer exists.
 Every job is in one serial group, `nightly-box`: one job runs at a time, so the timing and
 scale jobs never share the box with another heavy job. The night takes the sum of the jobs
 (about 2.5 hours). CircleCI cancels a job that waits in a serial group for more than five

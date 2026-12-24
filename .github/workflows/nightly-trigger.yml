@@ -11,10 +11,11 @@ name: Nightly trigger
 # heavy-suites.yml reads the same two.
 # Without them the run fails and says which one is missing.
 #
-# A second trigger for the same night is harmless: every nightly job is in the serial group `nightly-box`, so the
-# second pipeline waits for the first, and `coasys-spaces` and `feed-scale` halt green on a commit
-# they already measured. Delete any CircleCI trigger that sets `run-dev-2-hourly`: that parameter
-# no longer exists, and CircleCI refuses such a pipeline.
+# A second trigger for the same night waits. Every nightly job is in the serial group `nightly-box`.
+# The second pipeline waits for the first. `coasys-spaces` and `feed-scale` halt green on a commit
+# they already measured. CircleCI cancels a job that waits in a serial group for more than five hours.
+# The second pipeline can then lose its later jobs. Delete any CircleCI trigger that sets `run-dev-2-hourly`:
+# that parameter no longer exists, and CircleCI refuses such a pipeline.
 on:
   schedule:
     # 03:06 UTC. GitHub may start a scheduled run late, never early.
