@@ -104,7 +104,7 @@ uses, as below. After the credential line it speaks lines of JSON on stdin and s
 | `publicState`    |           | `CustodyPublic`                               |
 | `forgetUnlinked` |           | `null` ("Unlinking this computer", below)     |
 | `credentials`    |           | the identity's credentials ("Guardians and recovery", below) |
-| `keepCredential` | `{sealed}` | `null`: writes one credential into the record |
+| `keepCredential` | `{sealed}` | `{vrc, reply}`: writes one credential into the record; `reply` is the sealed accept for a proposal, else `null` |
 | `acceptShare`    | `{code}`  | `null`: keeps a guardian's share of an owner  |
 | `start`          | `{step}`  | `{screen, outcome}` — the step's first screen |
 | `step`           | `{input}` | `{screen, outcome}` — the next screen         |
@@ -348,7 +348,9 @@ from them.
 
 `credentials` lists `[{did, context, madeAtMs, credential}]` (`credential` is the `Vrc` object
 `neighbourhood.requestAdmission` takes in `vrcs`). `keepCredential` takes the sealed text of a
-vouch proposal or accept and writes it with `vouch::receive`; `acceptShare` writes a handed-over
+vouch proposal or accept, writes it with `vouch::receive`, and answers `{vrc, reply}`: for a
+proposal, `reply` is the sealed accept to carry back to the proposer (the executor opens a message
+once, so nothing else can give it); `acceptShare` writes a handed-over
 share into the guardian's record. All three run with no step open and are `busy` while one is.
 
 The feature `format-2` builds the format-2 events; the steps' tests need it. The test against a real

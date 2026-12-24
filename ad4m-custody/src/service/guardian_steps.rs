@@ -221,7 +221,9 @@ pub(super) async fn record_on<R: ExecutorRpc>(
             let received = vouch::receive(executor, &unlocking, clock, &RANDOM, &did, &sealed)
                 .await
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(received.vrc).map_err(|e| e.to_string())
+            // The reply is the sealed accept a proposal's receiver carries back to the proposer:
+            // the executor opened the message once, so only this answer holds it.
+            Ok(json!({ "vrc": received.vrc, "reply": received.reply }))
         }
         RecordCall::AcceptShare { code } => {
             trusted_store(executor).await.map_err(message_of)?;
