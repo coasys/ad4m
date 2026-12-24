@@ -58,7 +58,7 @@ proptest! {
         let guardians = [Person::new("bo"), Person::new("cy"), Person::new("di")];
         let owner = build_owner(&steps, &guardians);
         let logs = format2::logs_of(&guardians.iter().collect::<Vec<_>>());
-        let lookup = ChainLookup::new(&logs);
+        let lookup = ChainLookup::over(&logs);
 
         // Every event round-trips through JSON.
         for event in &owner.events {

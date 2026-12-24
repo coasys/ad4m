@@ -45,7 +45,7 @@ pub(crate) async fn fold_checked<R: ExecutorRpc>(
         let chain = fold(&executor.events(guardian).await?)?;
         logs.insert(guardian.to_string(), chain);
     }
-    ad4m_identity_core::fold_with(events, &ad4m_identity_core::ChainLookup::new(&logs))
+    ad4m_identity_core::fold_with(events, &ad4m_identity_core::ChainLookup::over(&logs))
         .map_err(|e| ClientError::Fold(ad4m_identity_core::error_code(&e).to_string()))
 }
 

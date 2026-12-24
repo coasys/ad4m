@@ -73,11 +73,11 @@ static OFFERS: Lazy<Mutex<HashMap<String, OpenOffer>>> = Lazy::new(Default::defa
 static PROPOSALS: Lazy<Mutex<HashMap<String, OpenProposal>>> = Lazy::new(Default::default);
 
 /// An internal error from anything that prints.
-fn internal(e: impl ToString) -> WsRpcError {
+pub(super) fn internal(e: impl ToString) -> WsRpcError {
     WsRpcError::internal(e.to_string())
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -120,7 +120,7 @@ fn from_core(v: &CoreVrc) -> Result<Vrc, WsRpcError> {
 }
 
 /// A log the check reads and the seq it is trusted up to.
-type Held = (KelChain, u64);
+pub(super) type Held = (KelChain, u64);
 
 pub(super) fn lookup_of<'a>(held: &'a [Held]) -> ChainLookup<'a> {
     held.iter().fold(ChainLookup::new(), |l, (chain, seq)| {
@@ -149,7 +149,10 @@ impl IdentityService {
     }
 
     /// This agent's own end: where its device key stands, and its log up to the trusted seq.
-    async fn own_end(&self, agent: &AgentContext) -> Result<(DevicePosition, Held), WsRpcError> {
+    pub(super) async fn own_end(
+        &self,
+        agent: &AgentContext,
+    ) -> Result<(DevicePosition, Held), WsRpcError> {
         let position = self.bound_position(agent).await?;
         let held = self
             .held_log(&position.did)
@@ -226,8 +229,8 @@ impl IdentityService {
         // The offer's key must be a standing device key of the other log at the head the offer
         // names, with the enc key the offer names: a swapped QR code fails here.
         let to = match lookup.key_listed(&offer.did, &offer.key_id, Some(&offer.kel_hash)) {
-            Ok(KeyListing::Valid { sign }) => sign,
-            Ok(KeyListing::LogUnavailable) | Err(_) => {
+            Ok(KeyListing::Valid { sign, .. }) => sign,
+            Err(_) => {
                 return Err(error(
                     409,
                     "vrc-log-unavailable: no trusted log of the offer's identity",
@@ -459,7 +462,7 @@ impl IdentityService {
 }
 
 /// `payload` sealed to the enc key `enc` of device key `key_id` of identity `did`.
-fn seal_to(
+pub(super) fn seal_to(
     enc: &str,
     did: &str,
     key_id: &str,
@@ -474,7 +477,7 @@ fn seal_to(
 }
 
 /// Opens `sealed` with the wallet key of `agent`.
-fn open_for(
+pub(super) fn open_for(
     agent: &AgentContext,
     position: &DevicePosition,
     sealed: &str,

@@ -38,7 +38,7 @@ use ad4m_hash_chain::Head;
 use ad4m_identity_core::inbox::{seal, InboxAddress, InboxBody, JOINED_TTL_S};
 use ad4m_identity_core::{
     did_of, event_hash, scid_of, verify_recover, verify_recovers_from, Approval, ChainLookup,
-    Event, FoldError, GuardianHead, KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op,
+    Event, FoldError, Hash, KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -231,7 +231,6 @@ fn end_row(
 /// with a guardian's key cannot name a head from before the guardian revoked it. Approvals of
 /// older `recover`s of the same log are not asked: the store checked them at their append.
 pub(crate) struct CurrentGuardians<'a> {
-    pub(crate) logs: &'a BTreeMap<String, KelChain>,
     /// The plain lookup. A store passes a [`ChainLookup`]; a test passes one that answers for a
     /// kind of log that no JSON log has yet.
     pub(crate) inner: &'a dyn LogLookup,
@@ -243,25 +242,19 @@ impl LogLookup for CurrentGuardians<'_> {
         &self,
         did: &str,
         key_id: &str,
-        at_head: &GuardianHead,
+        at_head: Option<&Hash>,
     ) -> Result<KeyListing, LookupError> {
         let named = self.inner.key_listed(did, key_id, at_head)?;
-        let checked_now = self
-            .checking
-            .iter()
-            .any(|a| a.guardian == did && a.key_id == key_id && a.head == *at_head);
+        let checked_now = at_head.is_some_and(|hash| {
+            self.checking
+                .iter()
+                .any(|a| a.guardian == did && a.key_id == key_id && a.head.hash == *hash)
+        });
         if !checked_now || !matches!(named, KeyListing::Valid { .. }) {
             return Ok(named);
         }
-        let Some(chain) = self.logs.get(did) else {
-            return Ok(KeyListing::LogUnavailable);
-        };
-        let head = chain.head();
-        let current = GuardianHead {
-            seq: head.seq,
-            hash: head.hash,
-        };
-        Ok(match self.inner.key_listed(did, key_id, &current)? {
+        // The head of the guardian's log the store holds.
+        Ok(match self.inner.key_listed(did, key_id, None)? {
             KeyListing::Valid { .. } => named,
             ended => ended,
         })
@@ -378,7 +371,7 @@ impl Store {
                 }
             }
         }
-        verify_recover(chain, &ChainLookup::new(&logs))
+        verify_recover(chain, &ChainLookup::over(&logs))
             .map_err(|refused| ApiError::invalid(refused.name(), refused.to_string()))
     }
 
@@ -487,9 +480,8 @@ impl Store {
                 logs.insert(approval.guardian.clone(), KelChain::clone(&held));
             }
         }
-        let plain = ChainLookup::new(&logs);
+        let plain = ChainLookup::over(&logs);
         let lookup = CurrentGuardians {
-            logs: &logs,
             inner: &plain,
             checking: approvals,
         };

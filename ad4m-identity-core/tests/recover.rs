@@ -11,8 +11,8 @@ use ad4m_identity_core::recovery::approval_statement;
 use ad4m_identity_core::{
     event_hash, fold, fold_json, fold_json_with, fold_with, import, import_with, verify_recover,
     verify_recovers_from, Approval, ChainError, ChainLookup, Event, FoldError, FormatError,
-    GuardianHead, ImportOutcome, KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op,
-    RecoverStatement, APPROVAL_DOMAIN, EVENT_MAX_BYTES,
+    GuardianHead, Hash, ImportOutcome, KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op,
+    RecoverStatement, Revocation, APPROVAL_DOMAIN, EVENT_MAX_BYTES,
 };
 use format2::{
     changed, checked, events_with, format2_enc, logs_of, mk, sk, structure, with_approvals, Person,
@@ -333,18 +333,18 @@ fn the_lookup_is_asked_about_the_head_the_approval_names() {
     use std::cell::RefCell;
     struct Recording<'a> {
         inner: ChainLookup<'a>,
-        asked: RefCell<Vec<(String, String, GuardianHead)>>,
+        asked: RefCell<Vec<(String, String, Option<Hash>)>>,
     }
     impl LogLookup for Recording<'_> {
         fn key_listed(
             &self,
             did: &str,
             key_id: &str,
-            at_head: &GuardianHead,
+            at_head: Option<&Hash>,
         ) -> Result<KeyListing, LookupError> {
             self.asked
                 .borrow_mut()
-                .push((did.into(), key_id.into(), at_head.clone()));
+                .push((did.into(), key_id.into(), at_head.cloned()));
             self.inner.key_listed(did, key_id, at_head)
         }
     }
@@ -353,14 +353,14 @@ fn the_lookup_is_asked_about_the_head_the_approval_names() {
     let logs = world.logs();
     let chain = structure(&world.owner, &honest).unwrap();
     let lookup = Recording {
-        inner: ChainLookup::new(&logs),
+        inner: ChainLookup::over(&logs),
         asked: RefCell::new(Vec::new()),
     };
     verify_recover(&chain, &lookup).unwrap();
     let g = world.refs();
-    let mut want: Vec<(String, String, GuardianHead)> = [g[0], g[2]]
+    let mut want: Vec<(String, String, Option<Hash>)> = [g[0], g[2]]
         .iter()
-        .map(|p| (p.did(), "d1".to_string(), p.guardian_head()))
+        .map(|p| (p.did(), "d1".to_string(), Some(p.guardian_head().hash)))
         .collect();
     want.sort_by(|a, b| a.0.cmp(&b.0));
     let mut asked = lookup.asked.into_inner();
@@ -392,9 +392,9 @@ fn a_guardian_the_lookup_cannot_give_refuses_the_recover() {
             &self,
             _: &str,
             _: &str,
-            _: &GuardianHead,
+            _: Option<&Hash>,
         ) -> Result<KeyListing, LookupError> {
-            Err(LookupError("store down".into()))
+            Err(LookupError::Failed("store down".into()))
         }
     }
     let chain = structure(&world.owner, &honest).unwrap();
@@ -413,41 +413,48 @@ fn the_chain_lookup_answers_by_head() {
     guardian.revoke(&["d2"]);
     let at_revoke = guardian.guardian_head();
     let logs = logs_of(&[&guardian]);
-    let lookup = ChainLookup::new(&logs);
+    let lookup = ChainLookup::over(&logs);
     let did = guardian.did();
     // The key `d2` was not yet added at the incept.
     assert_eq!(
-        lookup.key_listed(&did, "d2", &at_incept).unwrap(),
+        lookup
+            .key_listed(&did, "d2", Some(&at_incept.hash))
+            .unwrap(),
         KeyListing::Unlisted
     );
     // Revoked after the head: valid at the head.
     assert!(matches!(
-        lookup.key_listed(&did, "d2", &before_revoke).unwrap(),
-        KeyListing::Valid { .. }
+        lookup
+            .key_listed(&did, "d2", Some(&before_revoke.hash))
+            .unwrap(),
+        KeyListing::Valid {
+            seq,
+            revoked_later: Revocation::Unspecified,
+            ..
+        } if seq == before_revoke.seq
     ));
     // Revoked at the head: ended.
     assert_eq!(
-        lookup.key_listed(&did, "d2", &at_revoke).unwrap(),
+        lookup
+            .key_listed(&did, "d2", Some(&at_revoke.hash))
+            .unwrap(),
         KeyListing::Revoked
     );
     // A head the log does not hold.
-    let wrong = GuardianHead {
-        seq: at_revoke.seq,
-        hash: before_revoke.hash.clone(),
-    };
+    let other = Hash::from("no event of the log has this hash");
     assert_eq!(
-        lookup.key_listed(&did, "d2", &wrong).unwrap(),
-        KeyListing::HeadNotInLog
-    );
-    assert_eq!(
-        lookup.key_listed(&did, "d7", &at_revoke).unwrap(),
-        KeyListing::Unlisted
+        lookup.key_listed(&did, "d2", Some(&other)),
+        Err(LookupError::UnknownHead(other.clone()))
     );
     assert_eq!(
         lookup
-            .key_listed("did:scid:coasys:1:other", "d1", &at_revoke)
+            .key_listed(&did, "d7", Some(&at_revoke.hash))
             .unwrap(),
-        KeyListing::LogUnavailable
+        KeyListing::Unlisted
+    );
+    assert_eq!(
+        lookup.key_listed("did:scid:coasys:1:other", "d1", Some(&at_revoke.hash)),
+        Err(LookupError::NoLog("did:scid:coasys:1:other".into()))
     );
 }
 
@@ -616,7 +623,7 @@ fn a_recover_after_a_rotate_is_refused_because_prev_moved() {
     let rebuilt = world.owner.recover_event(&world.policy, stale_approvals);
     let chain = structure(&world.owner, &rebuilt).unwrap();
     assert!(matches!(
-        verify_recover(&chain, &ChainLookup::new(&logs)).unwrap_err(),
+        verify_recover(&chain, &ChainLookup::over(&logs)).unwrap_err(),
         FoldError::ApprovalBadSignature(_)
     ));
     // Approvals of the new head work.
@@ -643,7 +650,7 @@ fn a_recover_of_another_log_does_not_carry_over() {
     let event = other.recover_event(&world.policy, approvals);
     let chain = structure(&other, &event).unwrap();
     assert!(matches!(
-        verify_recover(&chain, &ChainLookup::new(&logs)).unwrap_err(),
+        verify_recover(&chain, &ChainLookup::over(&logs)).unwrap_err(),
         FoldError::ApprovalBadSignature(_)
     ));
 }
@@ -669,8 +676,8 @@ fn fold_and_import_refuse_a_recover_nobody_checked() {
         ChainError::Policy(FoldError::ApprovalsUnchecked)
     );
     // The same events pass with the lookup.
-    assert!(fold_with(&events, &ChainLookup::new(&logs)).is_ok());
-    assert!(fold_json_with(&json, &ChainLookup::new(&logs)).is_ok());
+    assert!(fold_with(&events, &ChainLookup::over(&logs)).is_ok());
+    assert!(fold_json_with(&json, &ChainLookup::over(&logs)).is_ok());
     // import: refused, and the chain does not change.
     let mut chain = world.owner.chain.clone();
     let head = chain.head();
@@ -706,7 +713,7 @@ fn import_with_changes_nothing_when_an_approval_fails() {
     let mut chain = world.owner.chain.clone();
     let before = serde_json::to_value(chain.state()).unwrap();
     let head = chain.head();
-    let err = import_with(&mut chain, &[forged], &ChainLookup::new(&logs)).unwrap_err();
+    let err = import_with(&mut chain, &[forged], &ChainLookup::over(&logs)).unwrap_err();
     assert_eq!(
         err,
         ChainError::Policy(FoldError::ApprovalBadSignature(world.guardians[0].did()))
@@ -715,7 +722,7 @@ fn import_with_changes_nothing_when_an_approval_fails() {
     assert_eq!(serde_json::to_value(chain.state()).unwrap(), before);
     assert!(chain.state().recovers.is_empty());
     // and the honest one still imports on the same chain
-    assert!(import_with(&mut chain, &[honest], &ChainLookup::new(&logs)).is_ok());
+    assert!(import_with(&mut chain, &[honest], &ChainLookup::over(&logs)).is_ok());
 }
 
 // ---- the three options against a forged approval ----------------------------------------------
@@ -743,7 +750,7 @@ fn option_2_refuses_a_forged_approval_in_every_checked_entry_point() {
             .approval(&world.guardians[0], &mk(&sk("thief")), &next);
     });
     let want = FoldError::ApprovalBadSignature(world.guardians[0].did());
-    let lookup = ChainLookup::new(&logs);
+    let lookup = ChainLookup::over(&logs);
     // fold_with, import_with
     let events = events_with(&world.owner, &forged);
     assert_eq!(
@@ -791,9 +798,9 @@ fn verify_recovers_from_leaves_the_earlier_recovers_alone() {
             &self,
             _: &str,
             _: &str,
-            _: &GuardianHead,
+            _: Option<&Hash>,
         ) -> Result<KeyListing, LookupError> {
-            Err(LookupError("store down".into()))
+            Err(LookupError::Failed("store down".into()))
         }
     }
     let world = World::new();
@@ -807,7 +814,7 @@ fn verify_recovers_from_leaves_the_earlier_recovers_alone() {
     // A check from the seq after it asks the lookup nothing, and with the lookup that has the
     // logs it also passes.
     verify_recovers_from(&chain, at + 1, &Down).unwrap();
-    verify_recovers_from(&chain, at, &ChainLookup::new(&world.logs())).unwrap();
+    verify_recovers_from(&chain, at, &ChainLookup::over(&world.logs())).unwrap();
 }
 
 #[test]
@@ -824,12 +831,19 @@ fn a_guardian_that_is_not_a_person_is_refused() {
             &self,
             did: &str,
             key_id: &str,
-            at_head: &GuardianHead,
+            at_head: Option<&Hash>,
         ) -> Result<KeyListing, LookupError> {
             Ok(match self.inner.key_listed(did, key_id, at_head)? {
-                KeyListing::Valid { sign, .. } if did == self.not_a_person => KeyListing::Valid {
+                KeyListing::Valid {
+                    sign,
+                    seq,
+                    revoked_later,
+                    ..
+                } if did == self.not_a_person => KeyListing::Valid {
                     sign,
                     kind: Kind::Group,
+                    seq,
+                    revoked_later,
                 },
                 other => other,
             })
@@ -843,8 +857,8 @@ fn a_guardian_that_is_not_a_person_is_refused() {
     // The chain lookup reads the kind of the guardian's incept: a person.
     let head = g[0].guardian_head();
     assert!(matches!(
-        ChainLookup::new(&logs)
-            .key_listed(&g[0].did(), "d1", &head)
+        ChainLookup::over(&logs)
+            .key_listed(&g[0].did(), "d1", Some(&head.hash))
             .unwrap(),
         KeyListing::Valid {
             kind: Kind::Human,
@@ -852,12 +866,12 @@ fn a_guardian_that_is_not_a_person_is_refused() {
         }
     ));
     // Persons only: the recover counts.
-    verify_recover(&chain, &ChainLookup::new(&logs)).unwrap();
+    verify_recover(&chain, &ChainLookup::over(&logs)).unwrap();
     // One guardian of the two that approved is not a person: the whole recover is refused, and
     // the error names that guardian, whichever one it is.
     for bad in [0, 2] {
         let lookup = Kinds {
-            inner: ChainLookup::new(&logs),
+            inner: ChainLookup::over(&logs),
             not_a_person: g[bad].did(),
         };
         assert_eq!(
@@ -868,7 +882,7 @@ fn a_guardian_that_is_not_a_person_is_refused() {
     }
     // A guardian that did not approve does not matter.
     let lookup = Kinds {
-        inner: ChainLookup::new(&logs),
+        inner: ChainLookup::over(&logs),
         not_a_person: g[1].did(),
     };
     verify_recover(&chain, &lookup).unwrap();

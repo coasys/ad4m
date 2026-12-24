@@ -336,7 +336,7 @@ pub fn chains(logs: &Logs) -> BTreeMap<String, KelChain> {
 /// The error of `fold_json_with` as the JSON the wasm export throws, or `null` when it folds.
 pub fn outcome(events: &[Value], logs: &Logs) -> Value {
     let chains = chains(logs);
-    match fold_json_with(events, &ChainLookup::new(&chains)) {
+    match fold_json_with(events, &ChainLookup::over(&chains)) {
         Ok(_) => Value::Null,
         Err(e) => error_code(&e),
     }
@@ -381,7 +381,7 @@ pub fn build_recover_vector() -> Value {
     let good = world.recover_by(&[0, 2]);
     let mut accepted = world.owner.json();
     accepted.push(serde_json::to_value(&good).unwrap());
-    let chain = fold_json_with(&accepted, &ChainLookup::new(&chains(&logs))).unwrap();
+    let chain = fold_json_with(&accepted, &ChainLookup::over(&chains(&logs))).unwrap();
 
     // The forged variants of the same `recover`; each ends the owner's log.
     let with_last = |last: &Event| {
@@ -542,7 +542,7 @@ fn guardian_logs(file: &Value) -> Logs {
 fn check_recover_file(file: &Value) {
     let events: Vec<Value> = serde_json::from_value(file["events"].clone()).unwrap();
     let logs = guardian_logs(&file["guardians"]);
-    let chain = fold_json_with(&events, &ChainLookup::new(&chains(&logs))).unwrap();
+    let chain = fold_json_with(&events, &ChainLookup::over(&chains(&logs))).unwrap();
     assert_eq!(
         serde_json::to_value(chain.hashes()).unwrap(),
         file["hashes"]
@@ -593,7 +593,7 @@ pub fn checked(
     event: &Event,
 ) -> Result<KelChain, FoldError> {
     let chain = structure(owner, event)?;
-    verify_recover(&chain, &ChainLookup::new(logs))?;
+    verify_recover(&chain, &ChainLookup::over(logs))?;
     Ok(chain)
 }
 

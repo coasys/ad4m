@@ -333,7 +333,7 @@ fn a_recover_by_enough_guardians_hands_the_identity_to_a_new_master() {
     let outcome = import_with(
         &mut chain,
         std::slice::from_ref(&event),
-        &ChainLookup::new(&logs),
+        &ChainLookup::over(&logs),
     )
     .unwrap();
     assert!(matches!(outcome, ImportOutcome::Appended { .. }));
@@ -361,7 +361,7 @@ fn a_recover_by_enough_guardians_hands_the_identity_to_a_new_master() {
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(Event::from_json(&value).unwrap(), event);
     let events = events_with(&world.owner, &event);
-    let again = fold_with(&events, &ChainLookup::new(&logs)).unwrap();
+    let again = fold_with(&events, &ChainLookup::over(&logs)).unwrap();
     assert_eq!(again.hashes(), chain.hashes());
     assert_eq!(
         serde_json::to_value(again.state()).unwrap(),
@@ -422,7 +422,7 @@ fn a_recover_cannot_follow_a_recover_without_a_new_guard() {
     let replay = world.owner.recover_event(&world.policy, first_approvals);
     let chain = structure(&world.owner, &replay).unwrap();
     assert!(matches!(
-        verify_recover(&chain, &ChainLookup::new(&logs)).unwrap_err(),
+        verify_recover(&chain, &ChainLookup::over(&logs)).unwrap_err(),
         FoldError::ApprovalBadSignature(_)
     ));
     // Fresh approvals work.

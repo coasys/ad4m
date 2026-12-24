@@ -45,6 +45,8 @@ and then waits for the store's sweep (every 60 s). A signed store request is goo
 store's clock, so the moves of the clock stay under 60 s in all, and signed calls (`cancel`,
 `identity.pending`) run before the clock is far ahead.
 
+The identity suites (`pnpm run test-main-identity`, which runs `test-identity`) start a real identity store and one executor for each person. `tests/identity-vrc.test.ts` makes a relationship credential between two executors. `tests/identity-discovery.test.ts` (`pnpm run test-identity-discovery`) puts three executors in a line (A knows B, B knows C, each pair by a real credential exchange) and asks along it: the test carries the sealed texts between the executors, as an app does, and reads every perspective to show that no executor stored the ask or the path. A bare `test-identity-discovery` needs `pnpm run prepare-test-local` first.
+
 Where a two-executor test belongs: if it only needs one executor to see
 languages, neighbourhoods or agent profiles the other published, the local
 suite — `startExecutor` points the local language-language, neighbourhood store

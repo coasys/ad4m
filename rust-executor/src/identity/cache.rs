@@ -722,7 +722,7 @@ pub fn fold_log_with(
     guardians: &BTreeMap<String, KelChain>,
 ) -> Result<(KelChain, Vec<Event>), CacheError> {
     fold_log_by(scid, events, |sorted| {
-        ad4m_identity_core::fold_with(sorted, &ChainLookup::new(guardians))
+        ad4m_identity_core::fold_with(sorted, &ChainLookup::over(guardians))
     })
 }
 
@@ -1421,7 +1421,7 @@ impl KelCache {
         let before = cached.head();
         let imported = if events.iter().any(|e| matches!(e.op, Op::Recover { .. })) {
             let guardians = self.guardian_snapshot();
-            ad4m_identity_core::import_with(&mut next, events, &ChainLookup::new(&guardians))
+            ad4m_identity_core::import_with(&mut next, events, &ChainLookup::over(&guardians))
         } else {
             ad4m_identity_core::import(&mut next, events)
         };

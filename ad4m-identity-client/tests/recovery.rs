@@ -320,7 +320,7 @@ async fn recovered_chain(family: &Family) -> KelChain {
         );
     }
     let events = family.world.events(&family.owner.did).await;
-    fold_with(&events, &ChainLookup::new(&logs)).unwrap()
+    fold_with(&events, &ChainLookup::over(&logs)).unwrap()
 }
 
 #[tokio::test]

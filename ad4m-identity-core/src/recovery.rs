@@ -19,10 +19,10 @@
 
 use ad4m_hash_chain::{canonical_json, hash_bytes, Hash, Multikey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 use crate::domain::{signing_bytes, verify_signed, DomainError};
 use crate::event::Kind;
+use crate::lookup::{KeyListing, LogLookup, LookupError};
 use crate::policy::{check_salt, FoldError, FormatError};
 use crate::{scid_of, KelChain, KeyId};
 
@@ -198,100 +198,6 @@ pub(crate) fn check_approvals(
     Ok(())
 }
 
-/// What a guardian's log says about one key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeyListing {
-    /// At the head asked for, the log lists the key as a device key that speaks for the person,
-    /// and no event at or before that head ended it. A later `revoke`, `unlink` or `recover`
-    /// does not change this answer: an approval stays valid after the key ends, as an anchored
-    /// link verdict does.
-    ///
-    /// `kind` is the `Kind` of the log's `incept`: only a person's log may guard (the check is
-    /// in [`verify_recover`], so every lookup answers with the kind and none can skip it).
-    Valid { sign: Multikey, kind: Kind },
-    /// The log listed the key and an event at or before the head ended it (revoked, unlinked, or
-    /// the log ended).
-    Revoked,
-    /// At the head asked for, the log does not list the key as a device key that speaks for the
-    /// person.
-    Unlisted,
-    /// The lookup holds no log of that DID.
-    LogUnavailable,
-    /// The lookup holds a log of that DID, and the head asked for is not in it: no event with
-    /// that hash at that seq (a fork, or a head the lookup does not hold yet).
-    HeadNotInLog,
-}
-
-/// The lookup itself failed (a store that cannot be reached, a corrupt cache). It is not an
-/// answer about the key, and a `recover` that needs the answer is refused.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct LookupError(pub String);
-
-/// Where a verifier finds a guardian's key. The verifier decides how much it trusts the logs
-/// behind it: a store resolves and folds the guardian's log itself.
-pub trait LogLookup {
-    /// What the log of `did` says about its key `key_id` at the head `at_head`. The lookup must
-    /// first confirm that `at_head` is in the log (the event at `at_head.seq` has the hash
-    /// `at_head.hash`) and answer [`KeyListing::HeadNotInLog`] when it is not. The key is then
-    /// read as of that head: an event after it does not change the answer.
-    fn key_listed(
-        &self,
-        did: &str,
-        key_id: &str,
-        at_head: &GuardianHead,
-    ) -> Result<KeyListing, LookupError>;
-}
-
-/// A [`LogLookup`] over folded logs held in memory, by DID. A log counts only under its own DID.
-#[derive(Clone, Copy)]
-pub struct ChainLookup<'a> {
-    logs: &'a BTreeMap<String, KelChain>,
-}
-
-impl<'a> ChainLookup<'a> {
-    pub fn new(logs: &'a BTreeMap<String, KelChain>) -> ChainLookup<'a> {
-        ChainLookup { logs }
-    }
-}
-
-impl LogLookup for ChainLookup<'_> {
-    fn key_listed(
-        &self,
-        did: &str,
-        key_id: &str,
-        at_head: &GuardianHead,
-    ) -> Result<KeyListing, LookupError> {
-        let Some(chain) = self.logs.get(did).filter(|c| c.state().did == did) else {
-            return Ok(KeyListing::LogUnavailable);
-        };
-        let in_log = usize::try_from(at_head.seq)
-            .ok()
-            .and_then(|seq| chain.hashes().get(seq))
-            .is_some_and(|hash| *hash == at_head.hash);
-        if !in_log {
-            return Ok(KeyListing::HeadNotInLog);
-        }
-        let at = at_head.seq;
-        let state = chain.state();
-        // A master key signs log events only; a device key signs for the person.
-        let Some(record) = state.keys.get(key_id) else {
-            return Ok(KeyListing::Unlisted);
-        };
-        if record.added > at || record.bot || record.sign_in {
-            return Ok(KeyListing::Unlisted);
-        }
-        let ended = |end: Option<u64>| end.is_some_and(|end| end <= at);
-        if ended(record.revoked) || ended(record.unlinked) {
-            return Ok(KeyListing::Revoked);
-        }
-        Ok(KeyListing::Valid {
-            sign: record.sign.clone(),
-            kind: state.kind,
-        })
-    }
-}
-
 /// Checks the approvals of every `recover` in `chain` against the guardians' logs. Each approval
 /// must verify: its head is in the guardian's log, a device key of the guardian is listed and
 /// not ended at that head, and the signature covers the statement of that `recover` (which
@@ -327,23 +233,30 @@ fn check_approval(
     statement: &RecoverStatement,
     approval: &Approval,
 ) -> Result<(), FoldError> {
+    let guardian = || approval.guardian.clone();
     let listing = lookup
-        .key_listed(&approval.guardian, &approval.key_id, &approval.head)
-        .map_err(|e| FoldError::GuardianLookupFailed(e.0))?;
+        .key_listed(
+            &approval.guardian,
+            &approval.key_id,
+            Some(&approval.head.hash),
+        )
+        .map_err(|e| match e {
+            LookupError::NoLog(_) => FoldError::GuardianLogUnavailable(guardian()),
+            LookupError::UnknownHead(_) => FoldError::GuardianHeadNotInLog(guardian()),
+            LookupError::Failed(why) => FoldError::GuardianLookupFailed(why),
+        })?;
+    // The key ending after the head does not matter (`revoked_later` is for credentials): an
+    // approval stays valid after its key ends, as an anchored link verdict does.
     let (sign, kind) = match listing {
-        KeyListing::Valid { sign, kind } => (sign, kind),
-        KeyListing::Revoked => {
-            return Err(FoldError::GuardianKeyRevoked(approval.guardian.clone()))
+        // The head names a seq as well as a hash: both must be the event of the guardian's log.
+        KeyListing::Valid { seq, .. } if seq != approval.head.seq => {
+            return Err(FoldError::GuardianHeadNotInLog(guardian()))
         }
-        KeyListing::Unlisted => {
-            return Err(FoldError::GuardianKeyUnlisted(approval.guardian.clone()))
+        KeyListing::Valid { sign, kind, .. } => (sign, kind),
+        KeyListing::Revoked | KeyListing::Unlinked => {
+            return Err(FoldError::GuardianKeyRevoked(guardian()))
         }
-        KeyListing::LogUnavailable => {
-            return Err(FoldError::GuardianLogUnavailable(approval.guardian.clone()))
-        }
-        KeyListing::HeadNotInLog => {
-            return Err(FoldError::GuardianHeadNotInLog(approval.guardian.clone()))
-        }
+        KeyListing::Unlisted => return Err(FoldError::GuardianKeyUnlisted(guardian())),
     };
     // Only a person may guard. The policy is a hash until a `recover` reveals it, so no earlier
     // step can know the kind of a guardian: the rule lives here.

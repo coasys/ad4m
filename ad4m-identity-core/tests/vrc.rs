@@ -8,7 +8,7 @@ use ad4m_identity_core::inbox::{
     check_vrc_payload, open, seal, sign_payload, InboxAddress, InboxBody, InboxError, VrcMessage,
 };
 use ad4m_identity_core::link::SignedBy as LogPosition;
-use ad4m_identity_core::lookup::{ChainLookup, KeyListing, LogLookup};
+use ad4m_identity_core::lookup::{ChainLookup, LogLookup};
 use ad4m_identity_core::vrc::{
     accept, check_proposal, check_vrc, propose, sign_terms, vrc_signing_bytes, End, Vrc, VrcError,
     VrcTerms,
@@ -327,7 +327,6 @@ fn a_missing_log_is_a_named_error_not_a_pass() {
         only_a.key_listed(&did(&b), "d1", None),
         Err(ad4m_identity_core::lookup::LookupError::NoLog(did(&b)))
     );
-    let _ = KeyListing::LogUnavailable;
 }
 
 #[test]

@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-283 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 53, Owns 69, UserLoginOrOperator 1, UserOrOperator 14. Local only (the operator on this machine): 23.
+288 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 53, Owns 69, UserLoginOrOperator 1, UserOrOperator 19. Local only (the operator on this machine): 23.
 
 | Method | Guard |
 |---|---|
@@ -315,6 +315,11 @@ the guard checked:
 | `identity.custodyStatus` | `Operator`, local only |
 | `identity.deleteRequest` | `UserOrOperator(agent:UPDATE)` |
 | `identity.devices` | `Cap(agent:READ)` |
+| `identity.discoveryAsk` | `UserOrOperator(agent:UPDATE)` |
+| `identity.discoveryAsks` | `UserOrOperator(agent:READ)` |
+| `identity.discoveryConsent` | `UserOrOperator(agent:READ)` |
+| `identity.discoveryReceive` | `UserOrOperator(agent:UPDATE)` |
+| `identity.discoverySetConsent` | `UserOrOperator(agent:UPDATE)` |
 | `identity.endPrepared` | `Operator`, local only |
 | `identity.inbox` | `Operator`, local only |
 | `identity.inboxAck` | `Operator`, local only |

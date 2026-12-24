@@ -293,7 +293,7 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   the head that the recover follows, the new keys, the guardian and the guardian's own log head
   (`guardianHead`, `{seq, hash}`; the approval carries the same `head`). So an approval does not
   carry to another identity, another head, another new master or another guardian. A verifier
-  gets the guardian's log (a `LogLookup`) and asks `key_listed(guardian, keyId, head)`. The log
+  gets the guardian's log (a `LogLookup`) and asks `key_listed(guardian, keyId, head.hash)`. The log
   must contain `head` at its `seq` (else `GuardianHeadNotInLog`; a head of a fork is not in the
   log). The key must be a device key that the log listed at `head.seq` (added at or before it,
   not a bot key, not a sign-in key). A key that the guardian revoked or unlinked at a seq up to

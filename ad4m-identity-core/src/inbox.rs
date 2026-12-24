@@ -237,6 +237,22 @@ pub enum InboxBody {
     VrcProposal(Box<crate::vrc::VrcProposal>),
     /// The relationship credential both ends signed, sent back to the proposer.
     VrcAccept { vrc: Box<crate::vrc::Vrc> },
+    /// "Who in this context do you know?", from a contact (`from`, a DID). Signed by a device key
+    /// of the sender, as the relationship messages are ([`crate::discovery`]).
+    DiscoveryAsk {
+        from: String,
+        ask: crate::discovery::DiscoveryAsk,
+    },
+    /// The introductions that came back for an ask, each sealed to the asker.
+    DiscoveryAnswer {
+        from: String,
+        answer: crate::discovery::DiscoveryAnswer,
+    },
+    /// The way back a hop seals to its own device: `from` is the hop itself.
+    DiscoveryRoute {
+        from: String,
+        route: crate::discovery::DiscoveryRoute,
+    },
 }
 
 impl InboxBody {
@@ -248,6 +264,9 @@ impl InboxBody {
             InboxBody::Master { .. } => MASTER_TTL_S,
             InboxBody::PendingNotice { .. } => JOINED_TTL_S,
             InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => VRC_TTL_S,
+            InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => crate::discovery::DISCOVERY_TTL_S,
         }
     }
 }
@@ -312,6 +331,21 @@ impl fmt::Debug for InboxBody {
                 .finish(),
             InboxBody::VrcProposal(p) => f.debug_tuple("VrcProposal").field(p).finish(),
             InboxBody::VrcAccept { vrc } => f.debug_struct("VrcAccept").field("vrc", vrc).finish(),
+            InboxBody::DiscoveryAsk { from, ask } => f
+                .debug_struct("DiscoveryAsk")
+                .field("from", from)
+                .field("ask", ask)
+                .finish(),
+            InboxBody::DiscoveryAnswer { from, answer } => f
+                .debug_struct("DiscoveryAnswer")
+                .field("from", from)
+                .field("answer", answer)
+                .finish(),
+            InboxBody::DiscoveryRoute { from, route } => f
+                .debug_struct("DiscoveryRoute")
+                .field("from", from)
+                .field("route", route)
+                .finish(),
         }
     }
 }
@@ -433,8 +467,7 @@ pub fn open(
     serde_json::from_slice(&bytes).map_err(|e| malformed(e.to_string()))
 }
 
-const NOT_MASTER_SIGNED: &str =
-    "a relationship message is not signed by a master key: use check_vrc_payload";
+const NOT_MASTER_SIGNED: &str = "a relationship or discovery message is not signed by a master key: use check_vrc_payload or check_discovery_payload";
 
 /// What a device does with a payload that passed [`check_payload`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -478,7 +511,11 @@ pub fn check_payload(
     }
     if matches!(
         p.body,
-        InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. }
+        InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. }
     ) {
         return Err(malformed(NOT_MASTER_SIGNED));
     }
@@ -530,9 +567,11 @@ pub fn check_payload(
             })
         }
         InboxBody::PendingNotice { .. } => Err(InboxError::Notice),
-        InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {
-            Err(malformed(NOT_MASTER_SIGNED))
-        }
+        InboxBody::VrcProposal(_)
+        | InboxBody::VrcAccept { .. }
+        | InboxBody::DiscoveryAsk { .. }
+        | InboxBody::DiscoveryAnswer { .. }
+        | InboxBody::DiscoveryRoute { .. } => Err(malformed(NOT_MASTER_SIGNED)),
     }
 }
 
@@ -633,7 +672,7 @@ pub fn check_vrc_payload<L: crate::lookup::LogLookup + ?Sized>(
         .key_listed(&sender_did, &p.by.key_id, Some(&p.by.kel_hash))
         .map_err(|_| InboxError::Signer)?
     {
-        crate::lookup::KeyListing::Valid { sign } => sign,
+        crate::lookup::KeyListing::Valid { sign, .. } => sign,
         _ => return Err(InboxError::Signer),
     };
     let sig = decode_proof_value(&p.sig).ok_or(InboxError::Signature)?;

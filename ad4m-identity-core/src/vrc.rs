@@ -313,6 +313,7 @@ fn lookup_err(end: End, e: LookupError) -> VrcError {
     match e {
         LookupError::NoLog(_) => VrcError::LogUnavailable { end },
         LookupError::UnknownHead(_) => VrcError::UnknownAnchor { end },
+        LookupError::Failed(_) => VrcError::LogUnavailable { end },
     }
 }
 
@@ -329,21 +330,21 @@ fn check_end<L: LogLookup + ?Sized>(
     let listing = lookup
         .key_listed(did, key_id, Some(terms.kel(end)))
         .map_err(|e| lookup_err(end, e))?;
-    let sign = match listing {
-        KeyListing::Valid { sign } => sign,
+    let (sign, revoked_later) = match listing {
+        KeyListing::Valid {
+            sign,
+            revoked_later,
+            ..
+        } => (sign, revoked_later),
         KeyListing::Revoked => return Err(VrcError::KeyRevoked { end }),
         KeyListing::Unlinked => return Err(VrcError::KeyUnlinked { end }),
         KeyListing::Unlisted => return Err(VrcError::KeyUnlisted { end }),
-        KeyListing::LogUnavailable => return Err(VrcError::LogUnavailable { end }),
     };
     let sig_bytes = decode_proof_value(sig).ok_or(VrcError::BadSignature { end })?;
     if !verify_signed(VRC_DOMAIN, terms, &sign, &sig_bytes) {
         return Err(VrcError::BadSignature { end });
     }
-    match lookup
-        .revocation(did, key_id)
-        .map_err(|e| lookup_err(end, e))?
-    {
+    match revoked_later {
         Revocation::None => Ok(()),
         Revocation::Since(since) if since > terms.issued_ms => Ok(()),
         Revocation::Since(since) => Err(VrcError::KeyRevokedSince {

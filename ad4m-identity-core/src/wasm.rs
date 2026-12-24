@@ -279,7 +279,7 @@ mod recovery_exports {
         pub fn fold_with(events: JsValue, guardians: JsValue) -> Result<KelHandle, JsValue> {
             let events = events_of(&events)?;
             let logs = guardian_logs(&guardians)?;
-            crate::fold_json_with(&events, &ChainLookup::new(&logs))
+            crate::fold_json_with(&events, &ChainLookup::over(&logs))
                 .map(|chain| KelHandle { chain })
                 .map_err(|e| thrown(error_code(&e)))
         }
@@ -294,7 +294,7 @@ mod recovery_exports {
             let events = events_of(&events)?;
             let logs = guardian_logs(&guardians)?;
             let outcome =
-                crate::import_json_with(&mut handle.chain, &events, &ChainLookup::new(&logs))
+                crate::import_json_with(&mut handle.chain, &events, &ChainLookup::over(&logs))
                     .map_err(|e| thrown(error_code(&e)))?;
             json_of(&outcome)
         }
@@ -306,7 +306,7 @@ mod recovery_exports {
         #[wasm_bindgen(js_name = verifyRecover)]
         pub fn verify_recover(&self, guardians: JsValue) -> Result<(), JsValue> {
             let logs = guardian_logs(&guardians)?;
-            crate::verify_recover(&self.chain, &ChainLookup::new(&logs))
+            crate::verify_recover(&self.chain, &ChainLookup::over(&logs))
                 .map_err(|e| thrown(error_code(&crate::ChainError::Policy(e))))
         }
     }

@@ -595,7 +595,7 @@ async fn the_thief_with_a_guardian_key_cannot_name_a_head_from_before_its_revoke
         .append(&ad4m_identity_core::KelPolicy, &recover)
         .unwrap();
     assert_eq!(
-        ad4m_identity_core::verify_recover(&staged, &ad4m_identity_core::ChainLookup::new(&logs)),
+        ad4m_identity_core::verify_recover(&staged, &ad4m_identity_core::ChainLookup::over(&logs)),
         Ok(())
     );
     // The store refuses it.

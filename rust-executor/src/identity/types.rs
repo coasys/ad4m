@@ -663,6 +663,90 @@ pub struct VrcVerdict {
     pub message: Option<String>,
 }
 
+/// What this person lets discovery do in one context (`identity.discoverySetConsent`): with
+/// `relay`, contacts asking "who in this context do you know?" are passed on to this person's
+/// contacts of that context; with `introduce`, this person lets a contact's contact be
+/// introduced to them. Both are off until the person turns them on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryConsent {
+    pub context: String,
+    pub relay: bool,
+    pub introduce: bool,
+}
+
+/// `identity.discoveryAsk`: the context to ask about, and how many hops the ask may pass (1 asks
+/// the contacts' contacts; at most 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryAskParams {
+    pub context: String,
+    pub hops: u8,
+    /// The caller's own credentials, as the app reads them from the identity's private record.
+    /// The executor keeps none; it picks the contacts of `context` from these and checks each
+    /// one it uses.
+    pub vrcs: Vec<Vrc>,
+}
+
+/// A sealed discovery message and the identity whose executor it goes to. The executor does not
+/// send it: the app carries it, as it carries a relationship message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoverySealed {
+    pub to: String,
+    pub sealed: String,
+}
+
+/// `identity.discoveryAsk`: the ask this executor opened (`nonce`, until `expires`, in seconds)
+/// and one sealed message for each contact of the context it can reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryAsked {
+    pub nonce: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+    pub asks: Vec<DiscoverySealed>,
+}
+
+/// `identity.discoveryReceive`: a sealed discovery message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryReceiveParams {
+    pub sealed: String,
+    /// The caller's own credentials, as for `identity.discoveryAsk`.
+    pub vrcs: Vec<Vrc>,
+}
+
+/// One introduction the asker opened: `offer` is the other person's open relationship offer, to
+/// pass to `identity.vrcPropose`; `via` is the contact of the asker that passed it on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryIntro {
+    pub nonce: String,
+    pub via: String,
+    pub context: String,
+    pub offer: VrcOffer,
+}
+
+/// `identity.discoveryReceive`: what to send on (`out`) and what the asker opened (`intros`).
+/// A hop that refuses, or that holds no credential with the sender, answers with neither.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryReceived {
+    pub out: Vec<DiscoverySealed>,
+    pub intros: Vec<DiscoveryIntro>,
+}
+
+/// An ask of this agent that waits for answers: the only discovery state an executor keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryOpenAsk {
+    pub nonce: String,
+    pub context: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
 /// `identity.prepareDevice`: this executor's device string (`coasys:device:1:…`), shown as a QR
 /// code, and the keys it holds; the executor reads its pre-join inbox until `expires`. `enc` is
 /// the string's: the wallet's X25519 key, which opens the pre-join ticket.

@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use ad4m_identity_core::{
-    verify_recovers_from, ChainLookup, FoldError, GuardianHead, KelChain, KeyListing, Kind,
-    LogLookup, LookupError, Op,
+    verify_recovers_from, ChainLookup, FoldError, Hash, KelChain, KeyListing, Kind, LogLookup,
+    LookupError, Op,
 };
 
 use crate::pending::CurrentGuardians;
@@ -25,12 +25,19 @@ impl LogLookup for Kinds<'_> {
         &self,
         did: &str,
         key_id: &str,
-        at_head: &GuardianHead,
+        at_head: Option<&Hash>,
     ) -> Result<KeyListing, LookupError> {
         Ok(match self.inner.key_listed(did, key_id, at_head)? {
-            KeyListing::Valid { sign, .. } if did == self.not_a_person => KeyListing::Valid {
+            KeyListing::Valid {
+                sign,
+                seq,
+                revoked_later,
+                ..
+            } if did == self.not_a_person => KeyListing::Valid {
                 sign,
                 kind: Kind::Group,
+                seq,
+                revoked_later,
             },
             other => other,
         })
@@ -55,9 +62,8 @@ fn a_recover_approved_by_a_guardian_that_is_not_a_person_is_refused() {
     let checking = [approval];
 
     // A person: the approval counts, as the store checks it at accept.
-    let plain = ChainLookup::new(&logs);
+    let plain = ChainLookup::over(&logs);
     let lookup = CurrentGuardians {
-        logs: &logs,
         inner: &plain,
         checking: &checking,
     };
@@ -65,11 +71,10 @@ fn a_recover_approved_by_a_guardian_that_is_not_a_person_is_refused() {
 
     // Not a person: refused, with the guardian named.
     let kinds = Kinds {
-        inner: ChainLookup::new(&logs),
+        inner: ChainLookup::over(&logs),
         not_a_person: gina.did(),
     };
     let lookup = CurrentGuardians {
-        logs: &logs,
         inner: &kinds,
         checking: &checking,
     };

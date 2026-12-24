@@ -76,14 +76,18 @@ Not chosen.
 The fold records each `recover` in `KeyState.recovers`, because a `Chain` keeps no events.
 `verify_recover(&chain, &lookup)` then builds the statement
 `JCS({scid, prev, newMaster, next, guardian, guardianHead})` of each approval of each recover.
-It asks `LogLookup::key_listed(guardian, keyId, head)` with the head that the approval names, and
-checks the signature in the domain `coasys:recover-approval`. The lookup answers:
+It asks `LogLookup::key_listed(guardian, keyId, Some(head.hash))` with the head that the approval
+names, and checks the signature in the domain `coasys:recover-approval`. `LogLookup` is the trait
+in `src/lookup.rs` that `check_vrc` (relationship credentials) uses too; the credential check
+reads the `revoked_later` field of the answer, and the guardian check ignores it. The lookup
+answers:
 
-- the head is not in the guardian's log (a head of a fork): `GuardianHeadNotInLog`;
+- the head is not in the guardian's log (a head of a fork), or the answer was read at another
+  seq than `head.seq`: `GuardianHeadNotInLog`;
 - the key is no device key that the log listed at `head.seq`: `GuardianKeyUnlisted`;
 - the key was revoked or unlinked at a seq up to `head.seq`: `GuardianKeyRevoked`;
 - the key was revoked after `head.seq`: the approval is valid;
-- no log for the guardian: `GuardianLogUnavailable`.
+- no log for the guardian (`LookupError::NoLog`): `GuardianLogUnavailable`.
 
 The other errors are `ApprovalBadSignature` and `GuardianLookupFailed`. Each guardian signs its
 own statement, with its own DID and head, so one signature serves one guardian only. The vector

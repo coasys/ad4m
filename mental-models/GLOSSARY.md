@@ -84,6 +84,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Device string** (`DeviceString`, `identity.prepareDevice`): The short-lived text, shown also as a QR code, that names a device's signing key, encryption key, random value and identity store. A holder of an identity reads it and sends an offer to the device. Example: "The phone scans the device string of the headless executor." [Joining](agents/identity/person-identity/joining.md)
 
+**Discovery by trust** (`identity.discoveryAsk`, `ad4m_identity_core::discovery`): Asking the contacts one holds a VRC with, and through them their contacts, who they know in a context. Each contact turns on `relay` and `introduce` for a context; an introduction is sealed to the asker. Example: "Ada asks Bo's contacts of `neighbours`, and Cy, who agreed, is introduced to her." [Discovery by trust](agents/identity/person-identity/discovery-by-trust.md)
+
 **Endpoint** (`Endpoint`, `EndpointKind`, `ai_endpoints` table, `ai.addEndpoint`): A model server that the AI service sends requests to, such as Ollama, llama-server, vLLM, OpenAI, Anthropic or a speech server. It holds the URL, the key, the health and the request limits. An AI model names one endpoint. A managed endpoint is one that local AI registers. Example: "`ai.addEndpoint` registers the llama-server at `127.0.0.1:12460`." [AI service](agents/executor/services/ai.md)
 
 **Entanglement proof** (`EntanglementProof`, `entanglement_service`): Two signatures, one in each direction, that link the main agent's DID to another key, such as a device key or a Holochain agent key. Example: "The entanglement proof ties the Holochain agent key to the main agent's DID." [Signing and verification](agents/identity/signing-and-verification.md)

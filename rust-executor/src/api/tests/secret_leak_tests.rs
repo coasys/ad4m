@@ -197,12 +197,6 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "url": "literal://string:leak" })
         }
         "expression.getMany" => json!({ "urls": ["literal://string:leak"] }),
-        "identity.vrcCheck" => json!({ "vrc": {
-            "id": "leak", "a": "did:scid:coasys:1:a", "b": "did:scid:coasys:1:b",
-            "context": "leak", "issuedMs": 0, "nonce": "00",
-            "sigA": { "keyId": "d1", "kelHash": "00", "sig": "00" },
-            "sigB": { "keyId": "d1", "kelHash": "00", "sig": "00" },
-        } }),
         "language.get" | "language.meta" | "language.source" => {
             json!({ "address": "literal" })
         }
@@ -247,6 +241,15 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "identity.resolve" => {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
+        "identity.vrcCheck" => json!({ "vrc": {
+            "id": "Qm",
+            "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B",
+            "context": "friend", "issuedMs": 1, "nonce": "n",
+            "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
+            "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
+        } }),
+        "identity.discoveryAsk" => json!({ "context": "leak", "hops": 1, "vrcs": [] }),
+        "identity.discoveryReceive" => json!({ "sealed": "leak", "vrcs": [] }),
         "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
         "host.joinStatus" => json!({ "joinHandle": "leak-join" }),
         "identity.keyOwner" => json!({ "key": "z6MkLeak" }),

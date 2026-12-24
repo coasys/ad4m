@@ -20,6 +20,7 @@ mod seal;
 mod state;
 
 pub mod device;
+pub mod discovery;
 pub mod document;
 pub mod domain;
 pub mod inbox;
@@ -67,11 +68,11 @@ pub use keys::{
     decode_x25519_multikey, encode_x25519_multikey, is_ed25519_multikey, is_usable_x25519_multikey,
     is_x25519_multikey, x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
 };
+pub use lookup::{ChainLookup, KeyListing, LogLookup, LookupError, Revocation};
 pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use recovery::{
     approval_bytes, policy_hash, verify_recover, verify_recovers_from, AppliedRecover, Approval,
-    ChainLookup, GuardianHead, GuardianPolicy, KeyListing, LogLookup, LookupError,
-    RecoverStatement, APPROVAL_DOMAIN,
+    GuardianHead, GuardianPolicy, RecoverStatement, APPROVAL_DOMAIN,
 };
 pub use state::{KeyRecord, KeyState};
 #[cfg(feature = "build")]
