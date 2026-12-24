@@ -767,7 +767,7 @@ fn decode_proof_valid(s: &str) -> bool {
 /// The verdict of a stored link: its `linkVerdict` annotation; for a link stored before
 /// verdicts (none), its `proofValid`: `valid`, or `invalid` with a bad signature, the only way
 /// such a link failed. [`SparqlStore::migrate_link_verdicts`] writes the same.
-fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
+pub(crate) fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
     LinkVerdict::from_stored(verdict).unwrap_or_else(|| {
         if decode_proof_valid(proof_valid) {
             LinkVerdict::Valid
@@ -8188,6 +8188,37 @@ mod tests {
             assert_eq!(links[0].data.predicate.as_deref(), Some("ad4m://pred"));
             assert_eq!(links[0].data.target, "ad4m://tgt");
         }
+    }
+
+    /// A rows reload is one transaction: one that fails part way (here on a link
+    /// without a status, which the store refuses) rolls back the clear, and the
+    /// old link stays.
+    #[test]
+    fn a_reload_of_rows_that_fails_leaves_the_old_contents() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let old = make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://t");
+        svc.add_link(&old).unwrap();
+
+        let kept = make_link(&signer, "ad4m://kept", "ad4m://p", "ad4m://t");
+        let fresh = make_link(&signer, "ad4m://fresh", "ad4m://p", "ad4m://t");
+        let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
+        no_status.status = None;
+        assert!(svc
+            .reload_rows(vec![
+                (kept, false, Some(LinkVerdict::Valid), RowReceipt::Fresh),
+                (fresh, false, None, RowReceipt::Fresh),
+                (no_status, false, Some(LinkVerdict::Valid), RowReceipt::Fresh),
+            ])
+            .is_err());
+
+        let sources: Vec<String> = svc
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect();
+        assert_eq!(sources, vec!["ad4m://old".to_string()]);
     }
 
     /// #2087 merge regression: `reload_rows` must build and run on the current

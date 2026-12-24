@@ -219,13 +219,13 @@ impl LinkExpression {
         }
     }
 
-    /// Derive the verdict for this link (`true` only when it counts) — the same recipe as
+    /// Derive the verdict for this link (`true` only when it authorizes) — the same recipe as
     /// [`DecoratedLinkExpression::compute_proof_valid`], for the plain form whose proof
     /// carries no verdict field at all. Code that hands links across a trust boundary carries
     /// `LinkExpression` precisely so a verdict cannot travel with them; the receiving side
     /// calls this instead of believing anyone.
     pub fn compute_proof_valid(&self) -> bool {
-        self.check().verdict.counts()
+        self.check().verdict.authorizes()
     }
 
     /// Whether this link's signature holds under its author's `did:key`, over its normalized
@@ -362,14 +362,22 @@ impl DecoratedLinkExpression {
         self.proof.valid == Some(true)
     }
 
+    /// Whether this link may decide an authority question — which SDNA action a write runs,
+    /// which shape defines a class's actions: it counts and its stored verdict, when it has
+    /// one, is `valid` ([`LinkVerdict::authorizes`](crate::identity::verdict::LinkVerdict::authorizes)).
+    /// A link no one verified must not grant, revoke or define anything.
+    pub fn authorizes(&self) -> bool {
+        self.counts() && self.verdict.as_ref().is_none_or(|v| v.authorizes())
+    }
+
     /// Derive the verdict for this link, without touching `self.proof.valid`: `true` only
-    /// when it counts ([`DecoratedLinkExpression::check`]).
+    /// when it authorizes ([`DecoratedLinkExpression::check`]).
     ///
     /// `proof.valid` is a *read view* over the signature and the signer's log, not a stored
     /// fact, so every place that needs the verdict recomputes it from here rather than
     /// trusting a value someone handed along.
     pub fn compute_proof_valid(&self) -> bool {
-        self.check().verdict.counts()
+        self.check().verdict.authorizes()
     }
 
     /// The verdict of this link and its person, from the signature and the executor's key map
