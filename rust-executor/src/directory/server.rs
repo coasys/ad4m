@@ -205,6 +205,7 @@ impl Directory {
                 status,
             } => self.heartbeat(&node, &control_url, &proxy_url, &status),
             DirectoryRequest::NodeLeaving { node } => self.leaving(&node),
+            shard => self.handle_shard(shard),
         }
     }
 

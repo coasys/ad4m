@@ -28,6 +28,7 @@ pub mod mover;
 pub mod node_client;
 pub mod placer;
 pub mod server;
+pub mod shards;
 pub mod store;
 
 use crate::node::NodeStatus;
@@ -160,6 +161,51 @@ pub enum DirectoryRequest {
     },
     /// A node that stopped its tenants gives up its lease: they are placed again at once.
     NodeLeaving { node: String },
+    /// Records that the perspective lives on the instance `instance`, a member's `home`
+    /// instance being where their other calls go. An existing record is left as it is and
+    /// answered ([`shards`]).
+    PlaceShard {
+        perspective: String,
+        home: String,
+        instance: String,
+    },
+    /// Which instance holds the perspective? [`DirectoryReply::Shard`] or `NotFound`.
+    ResolveShard { perspective: String },
+    /// The shards of the member whose home is `home`: [`DirectoryReply::Shards`].
+    ListShards { home: String },
+    /// A mover starts to move the shard to the instance `to`. The shard is `moving`, at the
+    /// next epoch; one move at a time.
+    BeginShardMove { perspective: String, to: String },
+    /// The shard is on its target, at the next epoch. Refused when `epoch` is not the move's.
+    FinishShardMove { perspective: String, epoch: u64 },
+    /// The move failed: the shard is placed where it was, at the next epoch.
+    AbandonShardMove { perspective: String, epoch: u64 },
+    /// The perspective was removed: its record goes.
+    RemoveShard { perspective: String },
+}
+
+/// Where a shard is in a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShardState {
+    Placed,
+    Moving,
+}
+
+/// What a caller sees of a shard (one perspective).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShardView {
+    pub perspective: String,
+    /// The member's home instance: where calls that name no perspective go.
+    pub home: String,
+    /// The instance that holds the perspective; while `moving` still the source.
+    pub instance: String,
+    pub state: ShardState,
+    pub epoch: u64,
+    /// The instance a `moving` shard goes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +216,8 @@ pub enum DirectoryReply {
     /// A move finished.
     Moved(MoveReport),
     Ok,
+    Shard(ShardView),
+    Shards(Vec<ShardView>),
     /// The directory does not know the tenant.
     NotFound,
     /// The answer to a heartbeat: the lease holds for `lease_ms` from the heartbeat, and

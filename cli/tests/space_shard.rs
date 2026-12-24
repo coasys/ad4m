@@ -1,0 +1,1106 @@
+//! Space shards: the perspective, not the instance, is what a hosted fleet places, routes to and
+//! moves. Real processes over real sockets: the hosting backend, the directory, two node agents
+//! with one executor per instance, and the gateway in shard mode (in this process) in front. A
+//! member (one client socket to the gateway, with the operator credential of each instance
+//! standing in for a key login per node) uses perspectives that live on different instances as
+//! if they lived on one.
+//!
+//! `a_shard_moves_under_load_and_the_client_notices_nothing` is the slice: P1 on the home
+//! instance, P2 on a second one; the client lists both, writes to both and subscribes to both;
+//! P1 moves under a write loop. No acknowledged write is lost or doubled, the subscription
+//! continues without a gap, and P2 never pauses. Its numbers (move time, the hold the client
+//! sees, the cost of the per-call router against the per-instance proxy) are printed with
+//! `--nocapture`.
+//!
+//! `shards_move_at_random_under_load` is the stress run (`#[ignore]`: 3 instances, 20
+//! perspectives, `STRESS_SECS`, `STRESS_MOVERS`).
+#![cfg(unix)]
+
+use futures::{SinkExt, StreamExt};
+use rust_executor::directory::client::DirectoryClient;
+use rust_executor::gateway::shard::ShardConfig;
+use rust_executor::gateway::{GatewayConfig, GatewayServer};
+use rust_executor::shard::mover::Mover;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+const BACKEND_TOKEN: &str = "throwaway-backend-token";
+const NODE_SECRET: &str = "throwaway-node-secret";
+const CONTROL_TOKEN: &str = "throwaway-control-token";
+const NODE_TOKEN: &str = "throwaway-directory-node-token";
+const GATEWAY_TOKEN: &str = "throwaway-directory-gateway-token";
+const BASE_DOMAIN: &str = "gw.test";
+const EXECUTOR: &str = env!("CARGO_BIN_EXE_ad4m-executor");
+const POLL: Duration = Duration::from_millis(100);
+const DEADLINE: Duration = Duration::from_secs(40);
+const HOLD: Duration = Duration::from_secs(60);
+/// The pause between two writes of a writer: its load.
+const PACE: Duration = Duration::from_millis(5);
+const QUERY: &str = "SELECT ?s ?o WHERE { ?s <test://knows> ?o . }";
+
+async fn wait_for<T, F: Future<Output = Option<T>>>(
+    what: &str,
+    limit: Duration,
+    f: impl Fn() -> F,
+) -> T {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+fn wait_for_file(path: &Path, what: &str, child: &mut Child) -> Value {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("{what} exited with {status}");
+        }
+        if let Some(v) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        {
+            return v;
+        }
+        assert!(Instant::now() < end, "{what} did not listen");
+        std::thread::sleep(POLL);
+    }
+}
+
+fn signal(child: &Child, name: &str) {
+    let _ = Command::new("kill")
+        .args([name, &child.id().to_string()])
+        .status();
+}
+
+fn env_count(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted[((sorted.len() as f64 - 1.0) * p).round() as usize]
+}
+
+fn admin_credential(tenant: &str) -> String {
+    rust_executor::node::supervisor::tenant_admin_credential(NODE_SECRET, tenant)
+}
+
+struct Backend {
+    child: Child,
+    port: u16,
+    _root: tempfile::TempDir,
+}
+
+impl Backend {
+    fn start() -> Backend {
+        let root = tempfile::tempdir().unwrap();
+        let port_file = root.path().join("port");
+        let child = Command::new(EXECUTOR)
+            .args(["hosting-backend", "--root"])
+            .arg(root.path().join("store"))
+            .arg("--port-file")
+            .arg(&port_file)
+            .env("INTERNAL_API_TOKEN", BACKEND_TOKEN)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start the hosting backend");
+        let mut backend = Backend {
+            child,
+            port: 0,
+            _root: root,
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = backend.child.try_wait().unwrap() {
+                panic!("the hosting backend exited with {status}");
+            }
+            if let Some(port) = std::fs::read_to_string(&port_file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                backend.port = port;
+                return backend;
+            }
+            assert!(Instant::now() < end, "the hosting backend did not listen");
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Dir {
+    child: Child,
+    port: u16,
+    http: reqwest::Client,
+    _work: tempfile::TempDir,
+}
+
+impl Dir {
+    fn start() -> Dir {
+        let work = tempfile::tempdir().unwrap();
+        let ports = work.path().join("ports.json");
+        let mut child = Command::new(EXECUTOR)
+            .arg("directory")
+            .arg("--db-path")
+            .arg(work.path().join("directory.sqlite"))
+            .args(["--lease-ms", "3000"])
+            .arg("--ports-file")
+            .arg(&ports)
+            .env("AD4M_DIRECTORY_NODE_TOKEN", NODE_TOKEN)
+            .env("AD4M_DIRECTORY_GATEWAY_TOKEN", GATEWAY_TOKEN)
+            .env("AD4M_NODE_CONTROL_TOKEN", CONTROL_TOKEN)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start the directory");
+        let port = wait_for_file(&ports, "the directory", &mut child)["directory"]
+            .as_u64()
+            .unwrap() as u16;
+        Dir {
+            child,
+            port,
+            http: reqwest::Client::new(),
+            _work: work,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    async fn gateway(&self, request: Value) -> Value {
+        let response = self
+            .http
+            .post(format!("{}/directory", self.url()))
+            .bearer_auth(GATEWAY_TOKEN)
+            .json(&request)
+            .timeout(DEADLINE)
+            .send()
+            .await
+            .expect("the directory answers");
+        assert_eq!(response.status().as_u16(), 200);
+        response.json().await.unwrap_or(Value::Null)
+    }
+
+    /// Registers `tenant` once a node can take it; the node runs it, unlocked.
+    async fn register_when_nodes_are_known(&self, tenant: &str) -> Value {
+        wait_for("a node to take the instance", DEADLINE, || async {
+            let body = self
+                .gateway(json!({"type": "register", "tenant": tenant,
+                    "need": {"memoryMb": 128}}))
+                .await;
+            match body["type"].as_str() {
+                Some("placed") => Some(body["value"].clone()),
+                _ if body["value"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("no node")) =>
+                {
+                    None
+                }
+                _ => panic!("register {tenant}: {body}"),
+            }
+        })
+        .await
+    }
+
+    async fn shard(&self, perspective: &str) -> Value {
+        self.gateway(json!({"type": "resolveShard", "perspective": perspective}))
+            .await
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Node {
+    child: Child,
+    proxy: u16,
+    _ports: tempfile::TempDir,
+}
+
+impl Node {
+    fn start(backend: &Backend, dir: &Dir, id: &str, data_root: &Path) -> Node {
+        let ports_dir = tempfile::tempdir().unwrap();
+        let ports = ports_dir.path().join("ports.json");
+        let mut child = Command::new(EXECUTOR)
+            .arg("node")
+            .arg("--data-root")
+            .arg(data_root)
+            .arg("--hosting-backend-url")
+            .arg(format!("http://127.0.0.1:{}", backend.port))
+            .args(["--snapshot-interval-secs", "0"])
+            .arg("--ports-file")
+            .arg(&ports)
+            .args(["--directory-url", &dir.url(), "--node-id", id])
+            .args(["--directory-renew-ms", "500"])
+            .env("INTERNAL_API_TOKEN", BACKEND_TOKEN)
+            .env("AD4M_NODE_SECRET", NODE_SECRET)
+            .env("AD4M_NODE_CONTROL_TOKEN", CONTROL_TOKEN)
+            .env("AD4M_DIRECTORY_NODE_TOKEN", NODE_TOKEN)
+            .env("AD4M_REAL_EXECUTOR", EXECUTOR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start the node agent");
+        let v = wait_for_file(&ports, "the node agent", &mut child);
+        Node {
+            child,
+            proxy: v["proxy"].as_u64().unwrap() as u16,
+            _ports: ports_dir,
+        }
+    }
+
+    /// The instance's executor socket straight through the node's proxy: the baseline of the
+    /// latency measurement.
+    fn direct_url(&self, tenant: &str) -> String {
+        format!(
+            "ws://127.0.0.1:{}/t/{tenant}/api/v1/ws?token={}",
+            self.proxy,
+            urlencoding::encode(&admin_credential(tenant))
+        )
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let end = Instant::now() + Duration::from_secs(60);
+        signal(&self.child, "-TERM");
+        while Instant::now() < end {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A directory, two nodes and the instances registered on them.
+struct Fleet {
+    _backend: Backend,
+    dir: Dir,
+    nodes: Vec<Node>,
+    _roots: Vec<tempfile::TempDir>,
+}
+
+impl Fleet {
+    async fn start(instances: &[&str]) -> Fleet {
+        let backend = Backend::start();
+        let dir = Dir::start();
+        let roots: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let nodes: Vec<_> = roots
+            .iter()
+            .enumerate()
+            .map(|(n, root)| {
+                Node::start(
+                    &backend,
+                    &dir,
+                    &format!("n{n}"),
+                    &root.path().join("tenants"),
+                )
+            })
+            .collect();
+        for instance in instances {
+            dir.register_when_nodes_are_known(instance).await;
+        }
+        Fleet {
+            _backend: backend,
+            dir,
+            nodes,
+            _roots: roots,
+        }
+    }
+
+    /// The node the directory placed `instance` on.
+    async fn node_of(&self, instance: &str) -> &Node {
+        let body = self
+            .dir
+            .gateway(json!({"type": "resolve", "tenant": instance}))
+            .await;
+        let node = body["value"]["node"].as_str().expect("placed").to_string();
+        &self.nodes[usize::from(node != "n0")]
+    }
+
+    fn mover(&self) -> Mover {
+        Mover {
+            directory: DirectoryClient::new(&self.dir.url(), GATEWAY_TOKEN),
+            credentials: Arc::new(|t| admin_credential(t)),
+        }
+    }
+
+    async fn gateway(&self, shard: bool) -> GatewayServer {
+        GatewayServer::start(GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            directory_url: self.dir.url(),
+            directory_token: GATEWAY_TOKEN.to_string(),
+            base_domain: BASE_DOMAIN.to_string(),
+            hold_deadline: HOLD,
+            metrics_token: None,
+            shard: shard.then(|| ShardConfig {
+                credentials: Arc::new(|t| admin_credential(t)),
+            }),
+        })
+        .await
+        .expect("start the gateway")
+    }
+}
+
+/// A client socket that several tasks call on at once, and that keeps every event.
+struct Client {
+    tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    seq: AtomicU64,
+    events: Arc<Mutex<Vec<Value>>>,
+    closed: Arc<Mutex<Option<String>>>,
+}
+
+impl Client {
+    async fn open(url: &str, host: Option<String>) -> Result<Client, String> {
+        let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+        if let Some(host) = host {
+            request
+                .headers_mut()
+                .insert("host", host.parse().map_err(|_| "host".to_string())?);
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut sink, mut stream) = ws.split();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if sink.send(m).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Default::default();
+        let events: Arc<Mutex<Vec<Value>>> = Default::default();
+        let closed: Arc<Mutex<Option<String>>> = Default::default();
+        let (p, e, c) = (pending.clone(), events.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Some(frame) = stream.next().await {
+                match frame {
+                    Ok(Message::Text(text)) => {
+                        let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        if v.get("type").is_some() {
+                            e.lock().unwrap().push(v);
+                        } else if let Some(id) = v["id"].as_str() {
+                            if let Some(tx) = p.lock().unwrap().remove(id) {
+                                let _ = tx.send(v);
+                            }
+                        }
+                    }
+                    Ok(Message::Close(frame)) => {
+                        *c.lock().unwrap() = Some(format!("{frame:?}"));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        *c.lock().unwrap() = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+            if c.lock().unwrap().is_none() {
+                *c.lock().unwrap() = Some("ended".into());
+            }
+            p.lock().unwrap().clear();
+        });
+        Ok(Client {
+            tx,
+            pending,
+            seq: AtomicU64::new(0),
+            events,
+            closed,
+        })
+    }
+
+    /// The whole reply frame; `Err` when the socket ended or no reply came in time.
+    async fn frame(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = format!("c{}", self.seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), tx);
+        let _ = self.tx.send(Message::text(
+            json!({"id": id, "type": method, "params": params}).to_string(),
+        ));
+        match tokio::time::timeout(DEADLINE, rx).await {
+            Ok(Ok(frame)) => Ok(frame),
+            Ok(Err(_)) => Err(format!(
+                "{method}: the socket ended: {:?}",
+                self.closed.lock().unwrap()
+            )),
+            Err(_) => Err(format!("{method}: no reply")),
+        }
+    }
+
+    async fn ok(&self, method: &str, params: Value) -> Value {
+        let frame = self
+            .frame(method, params)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(frame.get("error").is_none(), "{method}: {frame}");
+        frame["result"].clone()
+    }
+
+    async fn create_perspective(&self, name: &str) -> String {
+        self.ok("perspective.create", json!({"name": name})).await["uuid"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn write(&self, uuid: &str, n: usize) -> Result<(), String> {
+        let frame = self
+            .frame(
+                "perspective.addLink",
+                json!({"uuid": uuid, "link": {"source": format!("test://w/{n}"),
+                    "predicate": "test://knows", "target": format!("test://t/{n}")}}),
+            )
+            .await?;
+        match frame.get("error") {
+            None => Ok(()),
+            Some(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The write numbers on `uuid`, with how often each is there.
+    async fn written(&self, uuid: &str) -> BTreeMap<usize, usize> {
+        let mut found = BTreeMap::new();
+        for link in self
+            .ok("perspective.queryLinks", json!({"uuid": uuid}))
+            .await
+            .as_array()
+            .unwrap()
+        {
+            if let Some(n) = link["data"]["source"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("test://w/"))
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                *found.entry(n).or_insert(0) += 1;
+            }
+        }
+        found
+    }
+
+    async fn subscribe(&self, uuid: &str, id: &str) -> Value {
+        self.ok(
+            "perspective.subscribe",
+            json!({"uuid": uuid, "subscriptionId": id, "sparql": QUERY}),
+        )
+        .await
+    }
+
+    /// The updates of subscription `id` so far.
+    fn updates(&self, id: &str) -> Vec<Value> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "query-subscription-update" && e["subscriptionId"] == id)
+            .cloned()
+            .collect()
+    }
+}
+
+/// What a write loop saw.
+struct Writes {
+    /// (write number, when it was sent, how long its reply took).
+    acked: Vec<(usize, Instant, Duration)>,
+    failed: Vec<(usize, String)>,
+}
+
+struct Writer {
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<Writes>,
+}
+
+impl Writer {
+    /// Writes link after link to `uuid` through `client`, one at a time. A write that failed is
+    /// recorded and not tried again.
+    fn start(client: Arc<Client>, uuid: String) -> Writer {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut writes = Writes {
+                acked: Vec::new(),
+                failed: Vec::new(),
+            };
+            let mut n = 0usize;
+            while !flag.load(Ordering::Relaxed) {
+                let sent = Instant::now();
+                match client.write(&uuid, n).await {
+                    Ok(()) => writes.acked.push((n, sent, sent.elapsed())),
+                    Err(e) => writes.failed.push((n, e)),
+                }
+                n += 1;
+                tokio::time::sleep(PACE).await;
+            }
+            writes
+        });
+        Writer { stop, task }
+    }
+
+    async fn finish(self) -> Writes {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.await.unwrap()
+    }
+}
+
+fn summary(label: &str, mut ms: Vec<f64>) {
+    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "{label}: n={} p50={:.2} ms p90={:.2} ms p99={:.2} ms max={:.2} ms",
+        ms.len(),
+        percentile(&ms, 0.5),
+        percentile(&ms, 0.9),
+        percentile(&ms, 0.99),
+        ms.last().copied().unwrap_or(0.0)
+    );
+}
+
+/// The write numbers a subscription's frames carry: the whole result of the subscribe reply, a
+/// whole result an update carries (a move), and the rows an update adds.
+fn written_in(frames: &[Value]) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    for frame in frames {
+        let text = frame.to_string();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("test://w/") {
+            rest = &rest[at + "test://w/".len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse() {
+                found.insert(n);
+            }
+        }
+    }
+    found
+}
+
+async fn latencies(client: &Client, method: &str, params: Value, calls: usize) -> Vec<f64> {
+    let mut ms = Vec::new();
+    for _ in 0..calls {
+        let began = Instant::now();
+        client.ok(method, params.clone()).await;
+        ms.push(began.elapsed().as_secs_f64() * 1000.0);
+    }
+    ms
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_moves_under_load_and_the_client_notices_nothing() {
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let shard_gateway = fleet.gateway(true).await;
+    let plain_gateway = fleet.gateway(false).await;
+    let host = Some(format!("acme.{BASE_DOMAIN}"));
+    let member = Arc::new(
+        Client::open(
+            &format!(
+                "ws://127.0.0.1:{}/api/v1/ws?token=member",
+                shard_gateway.addr.port()
+            ),
+            host.clone(),
+        )
+        .await
+        .expect("the shard gateway lets the member in"),
+    );
+    member
+        .ok(
+            "events.watch",
+            json!({"perspective-added": null, "perspective-removed": null}),
+        )
+        .await;
+
+    // P1 stays on the home instance; P2 is created there and moved to the second instance.
+    let p1 = member.create_perspective("p1").await;
+    let p2 = member.create_perspective("p2").await;
+    let mover = fleet.mover();
+    let first = mover.move_shard(&p2, "acme-b").await.expect("P2 moves");
+    println!("first move (an empty perspective): {first:?}");
+
+    let placed = fleet.dir.shard(&p1).await;
+    assert_eq!(placed["value"]["instance"], "acme", "{placed}");
+    let placed = fleet.dir.shard(&p2).await;
+    assert_eq!(placed["value"]["instance"], "acme-b", "{placed}");
+
+    // The member lists both through one socket, though each instance holds one.
+    let all = member.ok("perspective.all", json!({})).await;
+    let listed: BTreeSet<String> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["uuid"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        listed.contains(&p1) && listed.contains(&p2),
+        "perspective.all through the gateway must list both: {listed:?}"
+    );
+    let home_only = Client::open(&fleet.node_of("acme").await.direct_url("acme"), None)
+        .await
+        .unwrap();
+    let home_list = home_only.ok("perspective.all", json!({})).await;
+    assert!(
+        !home_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["uuid"] == p2.as_str()),
+        "the home instance no longer holds P2"
+    );
+
+    // Writes and subscriptions on both.
+    for n in 0..3 {
+        member.write(&p1, 1000 + n).await.unwrap();
+        member.write(&p2, 1000 + n).await.unwrap();
+    }
+    let sub1 = member.subscribe(&p1, "sub-p1").await;
+    let sub2 = member.subscribe(&p2, "sub-p2").await;
+    let rev1 = sub1["revision"].as_u64().unwrap();
+    assert!(sub2["revision"].is_u64(), "{sub2}");
+    member.write(&p2, 1003).await.unwrap();
+    wait_for("an update of P2's subscription", DEADLINE, || async {
+        (!member.updates("sub-p2").is_empty()).then_some(())
+    })
+    .await;
+
+    // Latency: one call through the per-call router against the per-instance proxy of the
+    // same instance.
+    let per_instance = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token={}",
+            plain_gateway.addr.port(),
+            urlencoding::encode(&admin_credential("acme"))
+        ),
+        host.clone(),
+    )
+    .await
+    .unwrap();
+    let direct = Client::open(&fleet.node_of("acme").await.direct_url("acme"), None)
+        .await
+        .unwrap();
+    let query = json!({"uuid": p1});
+    for client in [&member, &per_instance, &direct] {
+        latencies(client, "perspective.queryLinks", query.clone(), 50).await; // warm
+    }
+    let calls = env_count("LATENCY_CALLS", 400);
+    let routed = latencies(&member, "perspective.queryLinks", query.clone(), calls).await;
+    let proxied = latencies(
+        &per_instance,
+        "perspective.queryLinks",
+        query.clone(),
+        calls,
+    )
+    .await;
+    let straight = latencies(&direct, "perspective.queryLinks", query.clone(), calls).await;
+    let routed_home = latencies(&member, "agent.status", json!({}), calls).await;
+    let proxied_home = latencies(&per_instance, "agent.status", json!({}), calls).await;
+    summary("queryLinks via the per-call router   ", routed.clone());
+    summary("queryLinks via the per-instance proxy", proxied.clone());
+    summary("queryLinks via the node proxy only   ", straight);
+    summary(
+        "agent.status via the per-call router   ",
+        routed_home.clone(),
+    );
+    summary(
+        "agent.status via the per-instance proxy",
+        proxied_home.clone(),
+    );
+    let median = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        percentile(&v, 0.5)
+    };
+    println!(
+        "added per call by the per-call router: queryLinks {:.3} ms, agent.status {:.3} ms (medians)",
+        median(&routed) - median(&proxied),
+        median(&routed_home) - median(&proxied_home)
+    );
+
+    // P1 moves while both perspectives take writes and P1's subscription runs.
+    let w1 = Writer::start(member.clone(), p1.clone());
+    let w2 = Writer::start(member.clone(), p2.clone());
+    wait_for("writes to flow", DEADLINE, || async {
+        (member.updates("sub-p1").len() >= 5).then_some(())
+    })
+    .await;
+    let moving_from = Instant::now();
+    let report = mover.move_shard(&p1, "acme-b").await.expect("P1 moves");
+    let moved_to = Instant::now();
+    println!("move of P1 under load: {report:?}");
+    // Writes after the move go to the new instance: wait until some were acknowledged there.
+    let seen = member.updates("sub-p1").len();
+    wait_for("updates of P1 after the move", DEADLINE, || async {
+        (member.updates("sub-p1").len() >= seen + 10).then_some(())
+    })
+    .await;
+    let writes1 = w1.finish().await;
+    let writes2 = w2.finish().await;
+
+    assert!(
+        writes1.failed.is_empty(),
+        "P1 writes failed: {:?}",
+        writes1.failed
+    );
+    assert!(
+        writes2.failed.is_empty(),
+        "P2 writes failed: {:?}",
+        writes2.failed
+    );
+    let placed = fleet.dir.shard(&p1).await;
+    assert_eq!(placed["value"]["instance"], "acme-b", "{placed}");
+    assert_eq!(placed["value"]["state"], "placed", "{placed}");
+
+    // No acknowledged write is lost, none is doubled.
+    for (uuid, writes) in [(&p1, &writes1), (&p2, &writes2)] {
+        let present = member.written(uuid).await;
+        let lost: Vec<_> = writes
+            .acked
+            .iter()
+            .filter(|(n, _, _)| !present.contains_key(n))
+            .map(|(n, _, _)| *n)
+            .collect();
+        let doubled: Vec<_> = present.iter().filter(|(_, c)| **c > 1).collect();
+        assert!(
+            lost.is_empty(),
+            "{uuid}: acknowledged writes are gone: {lost:?}"
+        );
+        assert!(
+            doubled.is_empty(),
+            "{uuid}: writes are on it twice: {doubled:?}"
+        );
+        println!(
+            "{uuid}: {} acknowledged writes, all present once",
+            writes.acked.len()
+        );
+    }
+    // The copy on the source is gone.
+    let home_list = home_only.ok("perspective.all", json!({})).await;
+    assert!(
+        !home_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["uuid"] == p1.as_str()),
+        "the source released P1"
+    );
+
+    // The subscription went on: its revisions have no gap, and the writes it was told of
+    // cover every acknowledged write.
+    // The updates of the last writes may still be on their way: wait until the subscription
+    // has told of every acknowledged write.
+    wait_for(
+        "sub-p1 to tell of every acknowledged write",
+        DEADLINE,
+        || async {
+            let mut frames = vec![sub1.clone()];
+            frames.extend(member.updates("sub-p1"));
+            let told = written_in(&frames);
+            writes1
+                .acked
+                .iter()
+                .all(|(n, _, _)| told.contains(n))
+                .then_some(())
+        },
+    )
+    .await;
+    let updates = member.updates("sub-p1");
+    let mut revision = rev1;
+    for update in &updates {
+        let r = update["revision"].as_u64().unwrap();
+        assert_eq!(
+            r,
+            revision + 1,
+            "a gap in the revisions of sub-p1 at {update}"
+        );
+        revision = r;
+    }
+    let mut frames = vec![sub1.clone()];
+    frames.extend(updates.clone());
+    let told = written_in(&frames);
+    let missing: Vec<_> = writes1
+        .acked
+        .iter()
+        .map(|(n, _, _)| *n)
+        .filter(|n| !told.contains(n))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "sub-p1 never told of writes {missing:?}"
+    );
+    let stats = shard_gateway.shard_stats.as_ref().unwrap();
+    println!(
+        "gateway: calls {} holds {} resubscribes {} dropped updates {}",
+        stats.calls.load(Ordering::Relaxed),
+        stats.holds.load(Ordering::Relaxed),
+        stats.resubscribes.load(Ordering::Relaxed),
+        stats.dropped_updates.load(Ordering::Relaxed)
+    );
+    assert!(stats.resubscribes.load(Ordering::Relaxed) >= 1);
+
+    // What the client saw: the longest wait of P1's writes (the hold), and of P2's.
+    let longest = |w: &Writes, from: Instant, to: Instant| {
+        w.acked
+            .iter()
+            .filter(|(_, sent, took)| *sent + *took >= from && *sent <= to)
+            .map(|(_, _, took)| took.as_secs_f64() * 1000.0)
+            .fold(0.0, f64::max)
+    };
+    let hold1 = longest(&writes1, moving_from, moved_to);
+    let hold2 = longest(&writes2, moving_from, moved_to);
+    let in_window2 = writes2
+        .acked
+        .iter()
+        .filter(|(_, sent, _)| *sent >= moving_from && *sent <= moved_to)
+        .count();
+    let quiet2: Vec<f64> = writes2
+        .acked
+        .iter()
+        .filter(|(_, sent, _)| *sent < moving_from)
+        .map(|(_, _, took)| took.as_secs_f64() * 1000.0)
+        .collect();
+    summary("P2 writes before the move", quiet2);
+    println!(
+        "move of P1: total {} ms (export {} ms: gate drain {} ms, checkpoint {} ms; import {} ms; \
+         directory hold {} ms; release {} ms), archive {} bytes",
+        report.total_ms,
+        report.export_ms,
+        report.drain_ms,
+        report.checkpoint_ms,
+        report.import_ms,
+        report.held_ms,
+        report.release_ms,
+        report.archive_bytes
+    );
+    println!(
+        "the client saw: longest P1 write {hold1:.1} ms; longest P2 write {hold2:.1} ms \
+         ({in_window2} P2 writes acknowledged during the move)"
+    );
+    assert!(in_window2 > 0, "P2 took writes while P1 moved");
+    assert!(
+        hold2 < 1000.0,
+        "P2 paused for {hold2} ms while P1 moved: P2 must not wait for P1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement: STRESS_SECS, STRESS_MOVERS, STRESS_PERSPECTIVES; run by name"]
+async fn shards_move_at_random_under_load() {
+    let instances = ["acme", "acme-b", "acme-c"];
+    let fleet = Fleet::start(&instances).await;
+    let gateway = fleet.gateway(true).await;
+    let member = Arc::new(
+        Client::open(
+            &format!(
+                "ws://127.0.0.1:{}/api/v1/ws?token=member",
+                gateway.addr.port()
+            ),
+            Some(format!("acme.{BASE_DOMAIN}")),
+        )
+        .await
+        .unwrap(),
+    );
+    member
+        .ok(
+            "events.watch",
+            json!({"perspective-added": null, "perspective-removed": null}),
+        )
+        .await;
+    eprintln!("stress: fleet and member are up");
+    let count = env_count("STRESS_PERSPECTIVES", 20);
+    let secs = env_count("STRESS_SECS", 30) as u64;
+    let movers = env_count("STRESS_MOVERS", 3);
+    let mut uuids = Vec::new();
+    for p in 0..count {
+        uuids.push(member.create_perspective(&format!("p{p}")).await);
+    }
+    eprintln!("stress: {count} perspectives created");
+    for (n, uuid) in uuids.iter().enumerate() {
+        member.subscribe(uuid, &format!("sub-{n}")).await;
+    }
+    eprintln!("stress: subscribed");
+    let writers: Vec<_> = uuids
+        .iter()
+        .map(|u| Writer::start(member.clone(), u.clone()))
+        .collect();
+    let fleet = Arc::new(fleet);
+    let busy: Arc<Mutex<BTreeSet<String>>> = Default::default();
+    let moves = Arc::new(AtomicUsize::new(0));
+    let failures: Arc<Mutex<Vec<String>>> = Default::default();
+    let totals: Arc<Mutex<Vec<(u64, u64)>>> = Default::default();
+    let end = Instant::now() + Duration::from_secs(secs);
+    let tasks: Vec<_> = (0..movers)
+        .map(|m| {
+            let (fleet, uuids, busy, moves, failures, totals) = (
+                fleet.clone(),
+                uuids.clone(),
+                busy.clone(),
+                moves.clone(),
+                failures.clone(),
+                totals.clone(),
+            );
+            tokio::spawn(async move {
+                let mover = fleet.mover();
+                let mut state =
+                    0x9e37_79b9_7f4a_7c15u64 ^ (m as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let mut next = move || {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state
+                };
+                while Instant::now() < end {
+                    let uuid = uuids[(next() % uuids.len() as u64) as usize].clone();
+                    if !busy.lock().unwrap().insert(uuid.clone()) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    let shard = fleet.dir.shard(&uuid).await;
+                    let from = shard["value"]["instance"]
+                        .as_str()
+                        .unwrap_or("acme")
+                        .to_string();
+                    let to = loop {
+                        let to = instances[(next() % 3) as usize];
+                        if to != from {
+                            break to;
+                        }
+                    };
+                    let moved =
+                        tokio::time::timeout(Duration::from_secs(150), mover.move_shard(&uuid, to))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(format!("move of {uuid} {from} -> {to} took over 150 s"))
+                            });
+                    match moved {
+                        Ok(report) => {
+                            moves.fetch_add(1, Ordering::Relaxed);
+                            totals
+                                .lock()
+                                .unwrap()
+                                .push((report.total_ms, report.held_ms));
+                        }
+                        Err(e) => failures.lock().unwrap().push(e),
+                    }
+                    busy.lock().unwrap().remove(&uuid);
+                }
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let mut all = Vec::new();
+    for writer in writers {
+        all.push(writer.finish().await);
+    }
+    eprintln!(
+        "stress: movers done: {} moves, move failures {:?}",
+        moves.load(Ordering::Relaxed),
+        failures.lock().unwrap()
+    );
+    for (uuid, writes) in uuids.iter().zip(&all) {
+        let placed = fleet.dir.shard(uuid).await;
+        if !writes.failed.is_empty() || placed["value"]["state"] != "placed" {
+            eprintln!(
+                "stress: {uuid}: placement {} , {} failed writes, first {:?}",
+                placed["value"],
+                writes.failed.len(),
+                writes.failed.first()
+            );
+        }
+    }
+    let mut lost = 0;
+    let mut doubled = 0;
+    let mut failed_writes = 0;
+    let mut acked = 0;
+    let mut longest = 0.0f64;
+    let mut waits = Vec::new();
+    for (uuid, writes) in uuids.iter().zip(&all) {
+        let present = member.written(uuid).await;
+        acked += writes.acked.len();
+        failed_writes += writes.failed.len();
+        lost += writes
+            .acked
+            .iter()
+            .filter(|(n, _, _)| !present.contains_key(n))
+            .count();
+        doubled += present.values().filter(|c| **c > 1).count();
+        for (_, _, took) in &writes.acked {
+            let ms = took.as_secs_f64() * 1000.0;
+            longest = longest.max(ms);
+            waits.push(ms);
+        }
+        for (n, e) in writes.failed.iter().take(2) {
+            println!("failed write {n} on {uuid}: {e}");
+        }
+    }
+    summary("stress: every write", waits);
+    let totals = totals.lock().unwrap().clone();
+    let held: Vec<f64> = totals.iter().map(|(_, h)| *h as f64).collect();
+    let total: Vec<f64> = totals.iter().map(|(t, _)| *t as f64).collect();
+    summary("stress: move total", total);
+    summary("stress: move directory hold", held);
+    let stats = gateway.shard_stats.as_ref().unwrap();
+    println!(
+        "stress: {} moves done, {} failed, {} writes acknowledged, {} failed, {} lost, {} doubled, \
+         longest write {:.0} ms; gateway calls {} holds {} resubscribes {} dropped updates {}; \
+         member socket closed: {:?}",
+        moves.load(Ordering::Relaxed),
+        failures.lock().unwrap().len(),
+        acked,
+        failed_writes,
+        lost,
+        doubled,
+        longest,
+        stats.calls.load(Ordering::Relaxed),
+        stats.holds.load(Ordering::Relaxed),
+        stats.resubscribes.load(Ordering::Relaxed),
+        stats.dropped_updates.load(Ordering::Relaxed),
+        member.closed.lock().unwrap()
+    );
+    for failure in failures.lock().unwrap().iter().take(5) {
+        println!("move failure: {failure}");
+    }
+    let _ = PathBuf::new();
+    assert_eq!(lost, 0, "acknowledged writes are gone");
+    assert_eq!(doubled, 0, "writes are on a perspective twice");
+}

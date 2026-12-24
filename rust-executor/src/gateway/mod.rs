@@ -24,6 +24,7 @@
 pub mod fanin;
 pub mod router;
 pub mod session;
+pub mod shard;
 
 use crate::directory::client::DirectoryClient;
 use crate::utils::constant_time_eq;
@@ -119,6 +120,9 @@ pub struct GatewayConfig {
     pub hold_deadline: Duration,
     /// The bearer of `GET /metrics` (`AD4M_GATEWAY_METRICS_TOKEN`); `None`: no such route.
     pub metrics_token: Option<String>,
+    /// Route each call to the instance that holds what it names ([`shard`]) instead of each
+    /// connection to its instance. `None`: the per-instance gateway.
+    pub shard: Option<shard::ShardConfig>,
 }
 
 /// The `gateway` group of the config file. Secrets are not in it: the directory's gateway token
@@ -139,23 +143,37 @@ struct Shared {
     base_domain: String,
     hold_deadline: Duration,
     metrics_token: Option<String>,
+    shard: Option<Arc<shard::Front>>,
 }
 
 /// A running gateway.
 pub struct GatewayServer {
     pub addr: SocketAddr,
     pub metrics: Arc<Metrics>,
+    /// What the shard-mode gateway did; `None` for the per-instance gateway.
+    pub shard_stats: Option<Arc<shard::ShardStats>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl GatewayServer {
     pub async fn start(cfg: GatewayConfig) -> Result<GatewayServer, String> {
         let metrics = Arc::new(Metrics::default());
-        let shared = Arc::new(Shared {
-            router: Arc::new(NodeRouter::new(
+        let router = Arc::new(NodeRouter::new(
+            DirectoryClient::new(&cfg.directory_url, &cfg.directory_token),
+            metrics.clone(),
+        ));
+        let shard = cfg.shard.as_ref().map(|shard_cfg| {
+            Arc::new(shard::Front::new(
+                shard_cfg,
+                router.clone(),
                 DirectoryClient::new(&cfg.directory_url, &cfg.directory_token),
-                metrics.clone(),
-            )),
+                cfg.hold_deadline,
+            ))
+        });
+        let shard_stats = shard.as_ref().map(|front| front.stats.clone());
+        let shared = Arc::new(Shared {
+            router,
+            shard,
             metrics: metrics.clone(),
             // The node proxy reads one request head per connection: no pooled connection.
             http: reqwest::Client::builder()
@@ -183,6 +201,7 @@ impl GatewayServer {
         Ok(GatewayServer {
             addr,
             metrics,
+            shard_stats,
             task,
         })
     }
@@ -291,6 +310,9 @@ async fn handle(
                 Ok(ws) => ws,
                 Err(e) => return e.into_response(),
             };
+        if let Some(front) = &shared.shard {
+            return shard::open(ws, front.clone(), forward.tenant, peer).await;
+        }
         return session::open(
             ws,
             session::Dials {

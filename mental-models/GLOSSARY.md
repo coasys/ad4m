@@ -290,6 +290,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Social DNA (SDNA)** (`register_shapes`, `shape_links`): The subject class and flow definitions that a perspective stores as shared links. Example: "`register_shapes` stores a subject class in the perspective." [Social DNA](perspectives/social-dna/README.md)
 
+**Space shard** (`rust-executor/src/shard/`, `directory_shards`, `Mover`): One local perspective that a hosted fleet places and moves on its own: its store folder, its handle row and its owner rows. Example: "The directory records that the shard `p1` lives on `acme-b`." [Space shards](agents/executor/space-shards.md)
+
 **Staged key** (`Vault::stage_master`): A master key that the vault holds for a rotation before the key log names it. It signs nothing from the vault until the vault promotes it. Example: "The flow stores the staged key before it publishes the rotation." [Master key](agents/identity/person-identity/master-key/README.md)
 
 **Subject class** (`SHACLShape`, `parse_shacl_to_links`): A named SHACL shape with actions, which a perspective stores, keyed by its target class IRI. Use "model class" for the SDK side. Example: "The perspective stores the subject class `Message`." [Subject classes](perspectives/social-dna/subject-classes.md)

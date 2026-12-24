@@ -21,6 +21,21 @@ pub struct DirectoryTenantRow {
     pub need_memory_mb: u32,
 }
 
+/// One row of `directory_shards`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryShardRow {
+    pub perspective: String,
+    /// The member's home instance: the one calls without a perspective go to.
+    pub home: String,
+    /// The instance that holds the perspective.
+    pub instance: String,
+    /// `placed` or `moving`.
+    pub state: String,
+    pub epoch: u64,
+    /// The instance a move goes to, from its begin to its end.
+    pub moving_to: Option<String>,
+}
+
 /// One row of `directory_nodes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryNodeRow {
@@ -42,6 +57,14 @@ pub(crate) fn create_directory_tables(conn: &Connection) -> rusqlite::Result<()>
         CREATE TABLE IF NOT EXISTS directory_nodes (
             node TEXT PRIMARY KEY,
             control_url TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS directory_shards (
+            perspective TEXT PRIMARY KEY,
+            home TEXT NOT NULL,
+            instance TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('placed','moving')),
+            epoch INTEGER NOT NULL,
+            moving_to TEXT
         );",
     )
 }
@@ -55,6 +78,19 @@ fn row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<DirectoryTenantRow> {
         data_version: row.get::<_, i64>(4)? as u64,
         moving_to: row.get(5)?,
         need_memory_mb: row.get::<_, i64>(6)? as u32,
+    })
+}
+
+const SHARD_COLUMNS: &str = "perspective, home, instance, state, epoch, moving_to";
+
+fn shard_row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<DirectoryShardRow> {
+    Ok(DirectoryShardRow {
+        perspective: row.get(0)?,
+        home: row.get(1)?,
+        instance: row.get(2)?,
+        state: row.get(3)?,
+        epoch: row.get::<_, i64>(4)? as u64,
+        moving_to: row.get(5)?,
     })
 }
 
@@ -144,6 +180,86 @@ impl Ad4mDb {
             params![row.node, row.control_url],
         )?;
         Ok(())
+    }
+
+    pub fn directory_shard(&self, perspective: &str) -> Ad4mDbResult<Option<DirectoryShardRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {SHARD_COLUMNS} FROM directory_shards WHERE perspective = ?1"),
+                params![perspective],
+                shard_row_of,
+            )
+            .optional()?)
+    }
+
+    /// The shards of the member whose home is `home`.
+    pub fn directory_shards_of(&self, home: &str) -> Ad4mDbResult<Vec<DirectoryShardRow>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {SHARD_COLUMNS} FROM directory_shards WHERE home = ?1 ORDER BY perspective"
+        ))?;
+        let rows = statement.query_map(params![home], shard_row_of)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Adds the row unless the perspective has one. `true` when it was added.
+    pub fn directory_add_shard(&self, row: &DirectoryShardRow) -> Ad4mDbResult<bool> {
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO directory_shards (perspective, home, instance, state, epoch, moving_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                row.perspective,
+                row.home,
+                row.instance,
+                row.state,
+                row.epoch as i64,
+                row.moving_to
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// A placed shard turns `moving` towards `to`, at the next epoch. `false` when the shard is
+    /// not placed, or is on `to` already.
+    pub fn directory_begin_shard_move(&self, perspective: &str, to: &str) -> Ad4mDbResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE directory_shards SET state = 'moving', moving_to = ?2, epoch = epoch + 1
+             WHERE perspective = ?1 AND state = 'placed' AND instance != ?2",
+            params![perspective, to],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// A shard that moves at `epoch` is placed on its target, at the next epoch.
+    pub fn directory_finish_shard_move(&self, perspective: &str, epoch: u64) -> Ad4mDbResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE directory_shards SET state = 'placed', instance = moving_to, moving_to = NULL,
+                epoch = epoch + 1
+             WHERE perspective = ?1 AND state = 'moving' AND epoch = ?2",
+            params![perspective, epoch as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// A shard that moves at `epoch` is placed where it was, at the next epoch.
+    pub fn directory_abandon_shard_move(
+        &self,
+        perspective: &str,
+        epoch: u64,
+    ) -> Ad4mDbResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE directory_shards SET state = 'placed', moving_to = NULL, epoch = epoch + 1
+             WHERE perspective = ?1 AND state = 'moving' AND epoch = ?2",
+            params![perspective, epoch as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn directory_remove_shard(&self, perspective: &str) -> Ad4mDbResult<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM directory_shards WHERE perspective = ?1",
+            params![perspective],
+        )? > 0)
     }
 
     pub fn directory_nodes(&self) -> Ad4mDbResult<Vec<DirectoryNodeRow>> {

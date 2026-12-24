@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message as UpMessage};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// The close code that tells a client to connect again: the service restarts.
 const CLOSE_RESTART: u16 = 1012;
@@ -84,7 +84,7 @@ fn closes_for_a_move(frame: &Option<tungstenite::protocol::CloseFrame>) -> bool 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One try of a connection on `route`: the same path, query and headers the client sent.
-async fn connect_once(
+pub(crate) async fn connect_once(
     route: &Route,
     forward: &Forward,
     peer: SocketAddr,

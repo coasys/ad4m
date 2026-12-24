@@ -1,8 +1,8 @@
 //! The directory's SQLite file: the tenants' placements and the nodes. The rows are
 //! `db/directory.rs`; this is the typed view of them, behind one lock.
 
-use super::{TenantNeed, TenantPlacement, TenantRecordView};
-use crate::db::{Ad4mDb, DirectoryNodeRow, DirectoryTenantRow};
+use super::{ShardState, ShardView, TenantNeed, TenantPlacement, TenantRecordView};
+use crate::db::{Ad4mDb, DirectoryNodeRow, DirectoryShardRow, DirectoryTenantRow};
 use std::sync::Mutex;
 
 /// A tenant's placement as the directory keeps it.
@@ -140,6 +140,60 @@ impl DirectoryStore {
             .map_err(|e| e.to_string())
     }
 
+    pub fn shard(&self, perspective: &str) -> Result<Option<ShardView>, String> {
+        let row = self
+            .db()
+            .directory_shard(perspective)
+            .map_err(|e| e.to_string())?;
+        row.map(shard_view).transpose()
+    }
+
+    pub fn shards_of(&self, home: &str) -> Result<Vec<ShardView>, String> {
+        let rows = self
+            .db()
+            .directory_shards_of(home)
+            .map_err(|e| e.to_string())?;
+        rows.into_iter().map(shard_view).collect()
+    }
+
+    /// `true` when the shard was added, `false` when the perspective has a shard already.
+    pub fn add_shard(&self, perspective: &str, home: &str, instance: &str) -> Result<bool, String> {
+        self.db()
+            .directory_add_shard(&DirectoryShardRow {
+                perspective: perspective.to_string(),
+                home: home.to_string(),
+                instance: instance.to_string(),
+                state: "placed".to_string(),
+                epoch: 1,
+                moving_to: None,
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn begin_shard_move(&self, perspective: &str, to: &str) -> Result<bool, String> {
+        self.db()
+            .directory_begin_shard_move(perspective, to)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn finish_shard_move(&self, perspective: &str, epoch: u64) -> Result<bool, String> {
+        self.db()
+            .directory_finish_shard_move(perspective, epoch)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn abandon_shard_move(&self, perspective: &str, epoch: u64) -> Result<bool, String> {
+        self.db()
+            .directory_abandon_shard_move(perspective, epoch)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn remove_shard(&self, perspective: &str) -> Result<bool, String> {
+        self.db()
+            .directory_remove_shard(perspective)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn nodes(&self) -> Result<Vec<(String, String)>, String> {
         Ok(self
             .db()
@@ -151,9 +205,77 @@ impl DirectoryStore {
     }
 }
 
+fn shard_view(row: DirectoryShardRow) -> Result<ShardView, String> {
+    let state = match row.state.as_str() {
+        "placed" => ShardState::Placed,
+        "moving" => ShardState::Moving,
+        other => {
+            return Err(format!(
+                "shard {}: unknown state {other:?}",
+                row.perspective
+            ))
+        }
+    };
+    Ok(ShardView {
+        perspective: row.perspective,
+        home: row.home,
+        instance: row.instance,
+        state,
+        epoch: row.epoch,
+        moving_to: row.moving_to,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shard_moves_one_move_at_a_time_and_only_at_its_epoch() {
+        let store = DirectoryStore::open(":memory:").unwrap();
+        assert!(store.add_shard("p1", "acme", "acme").unwrap());
+        assert!(!store.add_shard("p1", "acme", "other").unwrap(), "kept");
+        let placed = store.shard("p1").unwrap().unwrap();
+        assert_eq!((placed.instance.as_str(), placed.epoch), ("acme", 1));
+
+        assert!(
+            !store.begin_shard_move("p1", "acme").unwrap(),
+            "already there"
+        );
+        assert!(store.begin_shard_move("p1", "b").unwrap());
+        assert!(
+            !store.begin_shard_move("p1", "c").unwrap(),
+            "one move at a time"
+        );
+        let moving = store.shard("p1").unwrap().unwrap();
+        assert_eq!(moving.state, ShardState::Moving);
+        assert_eq!(
+            moving.instance, "acme",
+            "the source until the move finishes"
+        );
+        assert_eq!(moving.moving_to.as_deref(), Some("b"));
+
+        assert!(!store.finish_shard_move("p1", moving.epoch - 1).unwrap());
+        assert!(store.finish_shard_move("p1", moving.epoch).unwrap());
+        let done = store.shard("p1").unwrap().unwrap();
+        assert_eq!(
+            (done.instance.as_str(), done.state),
+            ("b", ShardState::Placed)
+        );
+        assert!(done.epoch > moving.epoch);
+        assert_eq!(store.shards_of("acme").unwrap().len(), 1);
+
+        assert!(store.begin_shard_move("p1", "acme").unwrap());
+        let again = store.shard("p1").unwrap().unwrap();
+        assert!(store.abandon_shard_move("p1", again.epoch).unwrap());
+        let back = store.shard("p1").unwrap().unwrap();
+        assert_eq!(
+            (back.instance.as_str(), back.state),
+            ("b", ShardState::Placed)
+        );
+        assert!(store.remove_shard("p1").unwrap());
+        assert_eq!(store.shard("p1").unwrap(), None);
+    }
 
     #[test]
     fn a_record_survives_a_reopen_and_an_old_epoch_is_refused() {

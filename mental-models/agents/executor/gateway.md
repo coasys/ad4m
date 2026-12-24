@@ -17,6 +17,7 @@ The **gateway** (`ad4m-executor gateway`) is the front door of hosted executors.
 7. When the upstream is lost without a client close (end of stream, an error, or a close with 1001, 1012 or 1013), the gateway forgets the route and closes the client's socket with 1012. The SDK reconnects on any close, sends its event watch again and opens its live queries again (`core/src/apiClient.ts` `_onOpen`, `core/src/perspectives/LiveQuery.ts` `onReconnect`); the new connection is held until the new node is ready. The new node has unlocked the instance's agent by then ([node agent](node-agent.md)), so the client unlocks nothing. Any other close of the executor (such as 1008 for an unknown credential) passes to the client.
 8. `GET /metrics` on the bare base domain needs the bearer in `AD4M_GATEWAY_METRICS_TOKEN` (no such route without it). It renders the gateway's counters (`ad4m_gateway_*`: connections, holds by reason, retries, overloaded). An instance's own metrics are its executor's `/metrics` at its own host.
 9. The gateway's token for the directory (`AD4M_DIRECTORY_GATEWAY_TOKEN`) is only in the environment.
+10. **Shard mode** (`GatewayConfig.shard`, set by code, not by a flag): a WebSocket is not relayed but routed per call, by the perspective the call names, to the instance that holds it ([space shards](space-shards.md)).
 
 </details>
 
@@ -25,6 +26,7 @@ The **gateway** (`ad4m-executor gateway`) is the front door of hosted executors.
 - [gateway/mod.rs](../../../rust-executor/src/gateway/mod.rs): `GatewayServer`, `GatewayConfig`, host routing (`target_of`), the HTTP proxy, `/metrics`, `GatewayError`.
 - [gateway/router.rs](../../../rust-executor/src/gateway/router.rs): `NodeRouter`, `HoldReason`, the epoch cache.
 - [gateway/session.rs](../../../rust-executor/src/gateway/session.rs): the WebSocket relay and the 1012 close.
+- [gateway/shard.rs](../../../rust-executor/src/gateway/shard.rs): shard mode, the per-call router.
 - [gateway/fanin.rs](../../../rust-executor/src/gateway/fanin.rs): `Metrics`.
 - [gateway_cmd.rs](../../../cli/src/gateway_cmd.rs): the `gateway` command. [tests/gateway.rs](../../../cli/tests/gateway.rs): the tests and the measurements.
 - The directory it asks: [Tenant directory](directory.md). The proxy it dials: [Node agent](node-agent.md).

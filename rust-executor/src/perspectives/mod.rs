@@ -571,6 +571,21 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
         log::error!("Error removing perspective from db: {}", e);
     }
 
+    // The metadata row `add_perspective` shares for rehydration goes with the perspective.
+    // Left behind, `perspective.all` reopens the removed perspective on the next call.
+    if removed_instance.is_some()
+        && crate::config::get_global_config().db_backend.as_deref() == Some("shared")
+    {
+        if let Err(e) =
+            crate::db_backend::db_backend().delete("shared:platform", "perspectives", uuid)
+        {
+            log::warn!(
+                "Failed to remove perspective metadata from shared DB: {}",
+                e
+            );
+        }
+    }
+
     if let Some(ref instance) = removed_instance {
         // Drop any link-language -> perspective cache entries that
         // pointed at this uuid. Without this, the cache keeps a
