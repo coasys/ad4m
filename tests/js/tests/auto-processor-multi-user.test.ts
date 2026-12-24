@@ -74,7 +74,6 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
 
   const TEST_DIR = path.join(`${__dirname}/../tst-tmp`);
   const appDataPath = path.join(TEST_DIR, "agents", "auto-processor-multi-user");
-  const bootstrapSeedPath = path.join(`${__dirname}/../bootstrapSeed.json`);
 
   let apiPort: number, hcAdminPort: number, hcAppPort: number;
   let executorProcess: ChildProcess | null = null;
@@ -99,9 +98,10 @@ describeIfLLM("AutoProcessor runs for managed users on a hosted node", function 
     localServicesProcess = localServices.process;
 
     tenants = await TenantFactory.start("auto-processor-multi-user");
+    // The host reads its tenants' key logs through the factory seed's centralized agent language.
     executorProcess = await startExecutor(
       appDataPath,
-      bootstrapSeedPath,
+      tenants.seedPath,
       apiPort,
       hcAdminPort,
       hcAppPort,
