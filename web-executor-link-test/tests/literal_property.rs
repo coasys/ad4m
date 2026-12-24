@@ -265,3 +265,42 @@ async fn a_supplied_literal_signed_by_a_local_key_gets_no_own_exception_and_a_ba
     assert_eq!(read["proof"]["valid"], json!(false), "{read}");
     assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
 }
+
+/// A genuine signature by a key this executor does not own, with no key log: `cantCheck`.
+/// The literal's proof flag admits `Valid` only; `counts()` is `Valid`-only too, so a
+/// `cantCheck` link never reaches the flag through either cut.
+#[wasm_bindgen_test]
+async fn a_supplied_literal_from_a_nonlocal_author_with_an_unknown_log_reads_not_valid() {
+    let ctx = test_agent();
+    let url = LanguageController::global_instance()
+        .expression_create("literal", json!("foreign"), &ctx)
+        .await
+        .expect("create");
+    let part = url.strip_prefix("literal:").unwrap().to_string();
+    let old_did = agent_did();
+    // New keys: the signer of the envelope is now a stranger to this executor.
+    let _ = test_agent();
+    AgentService::global_instance()
+        .lock()
+        .expect("agent lock")
+        .as_mut()
+        .expect("agent service")
+        .create_new_keys();
+    assert_ne!(
+        agent_did(),
+        old_did,
+        "the author is no longer a local agent"
+    );
+    let read = read_literal(&part).await;
+    let envelope: rust_executor::types::Expression<serde_json::Value> =
+        serde_json::from_value(read.clone()).expect("envelope");
+    assert!(rust_executor::agent::signatures::signature_holds(&envelope));
+    let checked = rust_executor::identity::check_signed(&envelope).verdict;
+    assert_eq!(
+        checked,
+        rust_executor::identity::verdict::LinkVerdict::CantCheck
+    );
+    assert!(!checked.counts(), "a cantCheck verdict never counts");
+    assert_eq!(read["proof"]["valid"], json!(false), "{read}");
+    assert_eq!(read["proof"]["invalid"], json!(true), "{read}");
+}
