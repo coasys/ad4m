@@ -240,38 +240,68 @@ describe("auth: getValidToken", () => {
 });
 
 describe("a login that a reset left behind", () => {
-    it("does not clear the login in flight that came after the reset", async () => {
-        const verifies: Array<{ resolve: (r: TransportResponse) => void }> = [];
-        let challenges = 0;
+    /** A server that answers each challenge at once and holds each verify until the test answers it. */
+    function heldServer() {
+        const verifies: Array<(r: TransportResponse) => void> = [];
+        const seen = { challenges: 0 };
         const transport: Transport = {
             async fetch(_url, _method, _headers, body) {
                 if (!("signature" in (JSON.parse(body) as Record<string, unknown>))) {
-                    challenges++;
+                    seen.challenges++;
                     return { status: 200, body: JSON.stringify({ challenge: CHALLENGE }) };
                 }
-                return new Promise<TransportResponse>((resolve) => verifies.push({ resolve }));
+                return new Promise<TransportResponse>((resolve) => verifies.push(resolve));
             },
         };
-        const until = async (n: number) => {
-            while (verifies.length < n) await new Promise((r) => setImmediate(r));
+        /** Waits for the n-th verify; a login that ends before it fails the test instead of hanging it. */
+        const verify = async (n: number, login: Promise<unknown>) => {
+            let ended = false;
+            login.then(() => (ended = true), () => (ended = true));
+            while (verifies.length < n) {
+                assert.ok(!ended, `the login ended before verify ${n}`);
+                await new Promise((r) => setImmediate(r));
+            }
         };
-        setup(transport);
+        return { verifies, seen, transport, verify };
+    }
+    const tokenFor = (sub: string) => makeJwt({ sub, exp: Math.floor(Date.now() / 1000) + 3600 });
+    const ok = (token: string): TransportResponse => ({ status: 200, body: JSON.stringify({ token }) });
+
+    it("does not clear the login in flight that came after the reset", async () => {
+        const server = heldServer();
+        setup(server.transport);
 
         const old = auth.getValidToken();
-        await until(1);
+        await server.verify(1, old);
         auth.resetAuth();
         const next = auth.getValidToken();
-        await until(2);
+        await server.verify(2, next);
 
         // The new challenge replaced the old one, so the server refuses the old login.
-        verifies[0].resolve({ status: 401, body: '{"error":"invalid or expired challenge"}' });
+        server.verifies[0]({ status: 401, body: '{"error":"invalid or expired challenge"}' });
         await assert.rejects(old);
 
         const joined = auth.getValidToken();
-        const token = makeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 });
-        verifies[1].resolve({ status: 200, body: JSON.stringify({ token }) });
-        assert.equal(await next, token);
-        assert.equal(challenges, 2, "the third caller joined the login in flight");
-        assert.equal(await joined, token);
+        server.verifies[1](ok(tokenFor("new")));
+        assert.equal(await next, tokenFor("new"));
+        assert.equal(server.seen.challenges, 2, "the third caller joined the login in flight");
+        assert.equal(await joined, tokenFor("new"));
+    });
+
+    it("does not become the session when it succeeds after the reset", async () => {
+        const server = heldServer();
+        setup(server.transport);
+
+        const old = auth.getValidToken();
+        await server.verify(1, old);
+        auth.resetAuth();
+        server.verifies[0](ok(tokenFor("old")));
+        assert.equal(await old, tokenFor("old"), "its own caller still gets its token");
+
+        const next = auth.getValidToken();
+        await server.verify(2, next);
+        server.verifies[1](ok(tokenFor("new")));
+        assert.equal(await next, tokenFor("new"));
+        assert.equal(server.seen.challenges, 2, "the caller after the reset logged in again");
     });
 });

@@ -19,6 +19,9 @@ let _session: AuthSession | null = null;
  * token before it's used). */
 let _authInFlight: Promise<AuthSession> | null = null;
 
+/** Raised by resetAuth(): a login that began before a reset does not become the session after it. */
+let _generation = 0;
+
 /**
  * Decodes a JWT's payload WITHOUT verifying its signature — we only read
  * the `exp` claim to decide when to proactively refresh. The server
@@ -53,6 +56,7 @@ export async function authenticate(): Promise<AuthSession> {
     const config = getConfig();
     const agent = getAgent();
     const did = agent.did();
+    const generation = _generation;
 
     const challenge = await api.requestChallenge(config, did);
     if (typeof challenge !== "string" || !CHALLENGE_FORMAT.test(challenge)) {
@@ -62,7 +66,7 @@ export async function authenticate(): Promise<AuthSession> {
     const token = await api.verifyChallenge(config, did, challenge, signature);
 
     const session: AuthSession = { token, expiresAt: parseJwtExpiryMs(token) };
-    _session = session;
+    if (generation === _generation) _session = session;
     return session;
 }
 
@@ -99,6 +103,7 @@ export function invalidateSession(): void {
 }
 
 export function resetAuth(): void {
+    _generation++;
     _session = null;
     _authInFlight = null;
 }
