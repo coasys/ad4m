@@ -1,11 +1,12 @@
 //! Relationship credentials (VRC) on this executor: the exchange of one credential between two
-//! people, its check against both key logs, and its storage in a perspective that never leaves
-//! this device.
+//! people and its check against both key logs.
 //!
 //! The credential, its terms and its checks are `ad4m_identity_core::vrc`; the messages that
 //! carry it are the relationship bodies of `ad4m_identity_core::inbox`. This module holds what
-//! only an executor can: the device key (through the wallet), the logs (through the cache) and
-//! the perspective.
+//! only an executor can: the device key (through the wallet) and the logs (through the cache).
+//! It keeps no credential: the executor never opens the private record, where a credential
+//! lives (`PrivateRecord::credentials`), so the app writes it there
+//! (`ad4m_identity_client::flows::vouch`).
 //!
 //! The exchange, with `me` the person who shows the offer and `you` the one who scans it:
 //! 1. `identity.vrcOffer` (me): the offer (QR code) names my identity, device key, its enc key,
@@ -14,8 +15,8 @@
 //!    is `a`), signs them and seals the proposal to my enc key. The sealed text travels out of
 //!    band.
 //! 3. `identity.vrcReceive` (me): opens the proposal, checks your end against your log, signs,
-//!    stores the credential and answers a sealed accept for you.
-//! 4. `identity.vrcReceive` (you): opens the accept, checks both ends and stores the same
+//!    answers the credential and a sealed accept for you.
+//! 4. `identity.vrcReceive` (you): opens the accept, checks both ends and answers the same
 //!    credential.
 //!
 //! The store's inbox takes a message only from the same identity, so the sealed texts do not pass
@@ -49,22 +50,11 @@ use super::types::{
 };
 use crate::agent::{did_for_context, AgentContext};
 use crate::api::ws_handler::WsRpcError;
-use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::types::{Link, LinkQuery, LinkStatus, PerspectiveHandle};
 
 /// How long an offer stays open, in seconds.
 pub const OFFER_TTL_S: u64 = 300;
 /// The most offers and proposals one executor keeps open at once.
 const MAX_PENDING: usize = 64;
-/// The perspective that holds this agent's credentials. It has no neighbourhood, so no link of
-/// it is shared.
-pub const VRC_PERSPECTIVE: &str = "vrc-relationships";
-/// The predicate of the link that holds a credential's JSON; every link of one credential has
-/// the credential's `vrc://<id>` as its source.
-pub const VRC_BODY_PREDICATE: &str = "vrc://body";
-const VRC_A_PREDICATE: &str = "vrc://a";
-const VRC_B_PREDICATE: &str = "vrc://b";
-const VRC_CONTEXT_PREDICATE: &str = "vrc://context";
 
 struct OpenOffer {
     agent: String,
@@ -81,8 +71,6 @@ struct OpenProposal {
 
 static OFFERS: Lazy<Mutex<HashMap<String, OpenOffer>>> = Lazy::new(Default::default);
 static PROPOSALS: Lazy<Mutex<HashMap<String, OpenProposal>>> = Lazy::new(Default::default);
-/// One creation of the credentials perspective at a time.
-static PERSPECTIVE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(Default::default);
 
 /// An internal error from anything that prints.
 pub(super) fn internal(e: impl ToString) -> WsRpcError {
@@ -413,7 +401,6 @@ impl IdentityService {
                 .map_err(|e| WsRpcError::internal(e.to_string()))?;
                 signer.check().map_err(internal)?;
                 let reply = seal_to(&enc, &peer, theirs, &reply)?;
-                store_vrc(agent, &vrc).await?;
                 Ok(VrcReceived {
                     vrc: from_core(&vrc)?,
                     reply: Some(reply),
@@ -436,7 +423,6 @@ impl IdentityService {
                     }
                     open.remove(&vrc.nonce);
                 }
-                store_vrc(agent, &vrc).await?;
                 Ok(VrcReceived {
                     vrc: from_core(&vrc)?,
                     reply: None,
@@ -473,11 +459,6 @@ impl IdentityService {
             }
         })
     }
-
-    /// `identity.vrcs`: the credentials this agent stored.
-    pub async fn vrcs(&self, agent: &AgentContext) -> Result<Vec<Vrc>, WsRpcError> {
-        stored_vrcs(agent).await
-    }
 }
 
 /// `payload` sealed to the enc key `enc` of device key `key_id` of identity `did`.
@@ -510,125 +491,6 @@ pub(super) fn open_for(
     wallet
         .open_sealed(&name, &address, None, sealed)
         .map_err(|e| WsRpcError::bad_request(format!("vrc-open: {e}")))
-}
-
-/// The perspective of `agent`'s credentials; made on first use.
-pub(super) async fn vrc_perspective(
-    agent: &AgentContext,
-    create: bool,
-) -> Result<Option<PerspectiveInstance>, WsRpcError> {
-    let find = || {
-        crate::perspectives::all_perspectives()
-            .into_iter()
-            .find(|p| {
-                let handle = p.persisted.snapshot();
-                handle.name.as_deref() == Some(VRC_PERSPECTIVE)
-                    && !handle.is_neighbourhood()
-                    && match agent.managed_did() {
-                        Some(did) => handle.is_owned_by(did),
-                        None => handle.is_unowned(),
-                    }
-            })
-    };
-    if let Some(found) = find() {
-        return Ok(Some(found));
-    }
-    if !create {
-        return Ok(None);
-    }
-    let _one = PERSPECTIVE_LOCK.lock().await;
-    if let Some(found) = find() {
-        return Ok(Some(found));
-    }
-    let handle = match agent.managed_did() {
-        Some(did) => {
-            PerspectiveHandle::new_with_owner(VRC_PERSPECTIVE.to_string(), did.to_string())
-        }
-        None => PerspectiveHandle::new_from_name(VRC_PERSPECTIVE.to_string()),
-    };
-    let uuid = handle.uuid.clone();
-    crate::perspectives::add_perspective(handle, None)
-        .await
-        .map_err(internal)?;
-    crate::perspectives::get_perspective(&uuid)
-        .map(Some)
-        .ok_or_else(|| WsRpcError::internal("the credentials perspective did not open"))
-}
-
-pub(super) fn literal(text: &str) -> String {
-    format!("literal:string:{}", urlencoding::encode(text))
-}
-
-fn json_literal(v: &CoreVrc) -> Result<String, WsRpcError> {
-    let json = serde_json::to_string(v).map_err(internal)?;
-    Ok(format!("literal:json:{}", urlencoding::encode(&json)))
-}
-
-fn from_json_literal(target: &str) -> Option<CoreVrc> {
-    let encoded = target.strip_prefix("literal:json:")?;
-    serde_json::from_str(&urlencoding::decode(encoded).ok()?).ok()
-}
-
-/// Stores `vrc` in the credentials perspective of `agent` as local links with the source
-/// `vrc://<id>`; a credential already stored stays as it is.
-async fn store_vrc(agent: &AgentContext, vrc: &CoreVrc) -> Result<(), WsRpcError> {
-    let mut perspective = vrc_perspective(agent, true)
-        .await?
-        .ok_or_else(|| WsRpcError::internal("the credentials perspective is missing"))?;
-    let source = format!("vrc://{}", vrc.id);
-    let held = perspective
-        .get_links(&LinkQuery {
-            source: Some(source.clone()),
-            ..Default::default()
-        })
-        .await
-        .map_err(internal)?;
-    if !held.is_empty() {
-        return Ok(());
-    }
-    let links = [
-        (VRC_A_PREDICATE, literal(&vrc.a)),
-        (VRC_B_PREDICATE, literal(&vrc.b)),
-        (VRC_CONTEXT_PREDICATE, literal(&vrc.context)),
-        (VRC_BODY_PREDICATE, json_literal(vrc)?),
-    ];
-    for (predicate, target) in links {
-        perspective
-            .add_link(
-                Link {
-                    source: source.clone(),
-                    predicate: Some(predicate.to_string()),
-                    target,
-                },
-                LinkStatus::Local,
-                None,
-                agent,
-            )
-            .await
-            .map_err(|e| WsRpcError::internal(format!("storing the credential: {e}")))?;
-    }
-    Ok(())
-}
-
-/// The credentials in `agent`'s perspective, those whose body link verifies.
-pub(super) async fn stored_vrcs(agent: &AgentContext) -> Result<Vec<Vrc>, WsRpcError> {
-    let Some(perspective) = vrc_perspective(agent, false).await? else {
-        return Ok(Vec::new());
-    };
-    let links = perspective
-        .get_links(&LinkQuery {
-            predicate: Some(VRC_BODY_PREDICATE.to_string()),
-            ..Default::default()
-        })
-        .await
-        .map_err(internal)?;
-    let mut out: Vec<CoreVrc> = links
-        .iter()
-        .filter(|l| l.proof.valid == Some(true))
-        .filter_map(|l| from_json_literal(&l.data.target))
-        .collect();
-    out.sort_by(|x, y| x.issued_ms.cmp(&y.issued_ms).then_with(|| x.id.cmp(&y.id)));
-    out.iter().map(from_core).collect()
 }
 
 #[cfg(test)]
@@ -711,19 +573,21 @@ mod tests {
             .unwrap()
     }
 
-    /// Both ends store the same credential, in a perspective of their own that no neighbourhood
-    /// shares, and a third executor that holds both logs accepts it.
+    /// Both ends make the same credential and keep it in no perspective, and a third executor
+    /// that holds both logs accepts it.
     #[tokio::test]
     async fn two_executors_make_one_credential_and_a_third_checks_it_against_both_logs() {
         let w = world(11, true).await;
+        let perspectives = crate::perspectives::all_perspectives().len();
         let vrc = exchange(&w, "neighbours").await;
+        assert_eq!(
+            crate::perspectives::all_perspectives().len(),
+            perspectives,
+            "an exchange makes no perspective: the credential is for the private record"
+        );
         assert!(vrc.a < vrc.b);
         assert_eq!(vrc.context, "neighbours");
         for side in [&w.alice, &w.bob] {
-            assert_eq!(
-                side.service.vrcs(&side.agent).await.unwrap(),
-                vec![vrc.clone()]
-            );
             assert!(verdict(side, &vrc).await.valid);
         }
         assert_eq!(
@@ -735,43 +599,6 @@ mod tests {
                 message: None
             }
         );
-        // Carol stored nothing: a check is no exchange.
-        assert!(w
-            .carol
-            .service
-            .vrcs(&w.carol.agent)
-            .await
-            .unwrap()
-            .is_empty());
-
-        let perspective = vrc_perspective(&w.alice.agent, false)
-            .await
-            .unwrap()
-            .expect("the credentials perspective");
-        let handle = perspective.persisted.snapshot();
-        assert!(!handle.is_neighbourhood());
-        assert!(handle.neighbourhood.is_none());
-        let links = perspective
-            .get_links(&LinkQuery {
-                source: Some(format!("vrc://{}", vrc.id)),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let mut predicates: Vec<_> = links
-            .iter()
-            .map(|l| l.data.predicate.clone().unwrap())
-            .collect();
-        predicates.sort();
-        assert_eq!(
-            predicates,
-            ["vrc://a", "vrc://b", "vrc://body", "vrc://context"]
-        );
-        // A second storing of the same credential adds nothing.
-        store_vrc(&w.alice.agent, &to_core(&vrc).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(w.alice.service.vrcs(&w.alice.agent).await.unwrap().len(), 1);
     }
 
     /// A third executor without the log of one end names the end, and does not pass the

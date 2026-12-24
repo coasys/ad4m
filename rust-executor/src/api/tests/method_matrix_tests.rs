@@ -721,9 +721,12 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("identity.vrcReceive", || json!({ "sealed": "s" })),
     (
         "identity.discoveryAsk",
-        || json!({ "context": "friend", "hops": 1 }),
+        || json!({ "context": "friend", "hops": 1, "vrcs": [] }),
     ),
-    ("identity.discoveryReceive", || json!({ "sealed": "s" })),
+    (
+        "identity.discoveryReceive",
+        || json!({ "sealed": "s", "vrcs": [] }),
+    ),
     (
         "identity.discoverySetConsent",
         || json!({ "context": "friend", "relay": false, "introduce": false }),

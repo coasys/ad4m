@@ -545,8 +545,9 @@ pub struct VrcReceiveParams {
     pub sealed: String,
 }
 
-/// `identity.vrcReceive`: the credential this executor stored, and, for a proposal, the sealed
-/// `VrcAccept` that the proposer opens with `identity.vrcReceive` to store the same credential.
+/// `identity.vrcReceive`: the credential the message makes, and, for a proposal, the sealed
+/// `VrcAccept` that the proposer opens with `identity.vrcReceive` to get the same credential.
+/// The executor keeps none: the app writes it to the private record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct VrcReceived {
@@ -592,6 +593,10 @@ pub struct DiscoveryConsent {
 pub struct DiscoveryAskParams {
     pub context: String,
     pub hops: u8,
+    /// The caller's own credentials, as the app reads them from the identity's private record.
+    /// The executor keeps none; it picks the contacts of `context` from these and checks each
+    /// one it uses.
+    pub vrcs: Vec<Vrc>,
 }
 
 /// A sealed discovery message and the identity whose executor it goes to. The executor does not
@@ -619,6 +624,8 @@ pub struct DiscoveryAsked {
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryReceiveParams {
     pub sealed: String,
+    /// The caller's own credentials, as for `identity.discoveryAsk`.
+    pub vrcs: Vec<Vrc>,
 }
 
 /// One introduction the asker opened: `offer` is the other person's open relationship offer, to

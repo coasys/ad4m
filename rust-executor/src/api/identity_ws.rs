@@ -24,7 +24,7 @@ use crate::identity::types::{
     PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
     RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
     ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
-    StoredRecord, UnwrapRecordKeyParams, Vrc, VrcCheckParams, VrcOffer, VrcProposeParams,
+    StoredRecord, UnwrapRecordKeyParams, VrcCheckParams, VrcOffer, VrcProposeParams,
     VrcReceiveParams, VrcReceived, VrcSealed, VrcVerdict,
 };
 use crate::identity::types::{
@@ -426,11 +426,6 @@ async fn vrc_check(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, Ws
     answer(crate::identity::service()?.vrc_check(&p).await?)
 }
 
-/// `identity.vrcs`: the credentials this agent stored.
-async fn vrcs(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    answer(crate::identity::service()?.vrcs(&ctx.acts_as()).await?)
-}
-
 /// `identity.discoveryConsent`: what this person lets contacts' asks do, by context.
 async fn discovery_consent(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     answer(
@@ -609,9 +604,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .local_only()
         .guard(Guard::Operator);
-    // Relationship credentials: the exchange signs with this device's key and keeps the result
-    // in this agent's local perspective, so only the person (or the operator) makes one; an app
-    // on the main agent does not. A check reads public logs and no secret.
+    // Relationship credentials: the exchange signs with this device's key and keeps nothing (the
+    // app writes the credential to the private record), so only the person (or the operator)
+    // makes one; an app on the main agent does not. A check reads public logs and no secret.
     map.method::<NoParams, VrcOffer>("identity.vrcOffer", vrc_offer)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<VrcProposeParams, VrcSealed>("identity.vrcPropose", vrc_propose)
@@ -621,11 +616,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<VrcCheckParams, VrcVerdict>("identity.vrcCheck", vrc_check)
         .read()
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
-    map.method::<NoParams, Vec<Vrc>>("identity.vrcs", vrcs)
-        .read()
-        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
-    // Discovery by trust: asking and answering sign with this device's key and read the
-    // credentials, and the consent is the person's, so these follow the credential calls.
+    // Discovery by trust: asking and answering sign with this device's key and use the
+    // credentials the app passes, and the consent is the person's, so these follow the
+    // credential calls.
     map.method::<DiscoveryAskParams, DiscoveryAsked>("identity.discoveryAsk", discovery_ask)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<DiscoveryReceiveParams, DiscoveryReceived>(
@@ -821,7 +814,6 @@ mod tests {
                 "identity.vrcReceive",
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
             ),
-            ("identity.vrcs", user_or_operator(&AGENT_READ_CAPABILITY)),
         ];
         let got: Vec<(String, String)> = map
             .guards()
@@ -869,11 +861,11 @@ mod tests {
             ("identity.discoveryConsent", serde_json::json!({})),
             (
                 "identity.discoveryAsk",
-                serde_json::json!({ "context": "friend", "hops": 1 }),
+                serde_json::json!({ "context": "friend", "hops": 1, "vrcs": [] }),
             ),
             (
                 "identity.discoveryReceive",
-                serde_json::json!({ "sealed": "s" }),
+                serde_json::json!({ "sealed": "s", "vrcs": [] }),
             ),
             (
                 "identity.discoverySetConsent",
@@ -888,7 +880,6 @@ mod tests {
                 }, "context": "friend" }),
             ),
             ("identity.vrcReceive", serde_json::json!({ "sealed": "s" })),
-            ("identity.vrcs", serde_json::json!({})),
         ] {
             let refused = map
                 .dispatch(method, params.clone(), app.clone())
@@ -934,7 +925,6 @@ mod tests {
                 "identity.resolve",
                 "identity.status",
                 "identity.vrcCheck",
-                "identity.vrcs",
             ]
         );
     }

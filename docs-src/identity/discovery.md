@@ -35,7 +35,9 @@ The seal, the address (`Joined`) and the payload are those of the device inbox, 
 
 ## What each person decides
 
-Two switches per context, both off until the person turns them on: `relay` (pass asks of my contacts on to my other contacts) and `introduce` (offer a relationship to the far end of an ask). `identity.discoverySetConsent` sets them, `identity.discoveryConsent` reads them. They are links of source `discovery://consent` in the local perspective `vrc-relationships`, so they do not leave the device.
+Two switches per context, both off until the person turns them on: `relay` (pass asks of my contacts on to my other contacts) and `introduce` (offer a relationship to the far end of an ask). `identity.discoverySetConsent` sets them, `identity.discoveryConsent` reads them. They are links of source `discovery://consent` in the local perspective `discovery-consent`, which the executor makes the first time a person sets a switch. The perspective has no neighbourhood. The consent is a preference of this device: it never leaves the device and is not in the identity's private record, so a second device of the identity has its own consent.
+
+**Where the credentials come from.** The executor keeps no credential. A person's credentials are in the private record of the identity, and the app reads them (`vouch::credentials`). `identity.discoveryAsk` and `identity.discoveryReceive` each take `vrcs`, the caller's own credentials. The executor picks the contacts of the context from them (the credentials in that context, the other end of each, the newest for each person) and checks each one it uses against both key logs before it seals to that contact. A credential that fails the check, or that is not the caller's, makes no contact.
 
 A contact answers only when it holds a valid credential with the sender in the asked context, checked against both key logs. Nobody else is answered. A refusal and a missing credential look the same to the sender: no answer.
 
@@ -45,8 +47,8 @@ A contact answers only when it holds a valid credential with the sender in the a
 
 A asks, B is a contact of A, C is a contact of B, all in context `X`. `hops` is 1.
 
-1. **A** calls `identity.discoveryAsk(X, 1)`. The executor makes a fresh key for the ask, seals `DiscoveryAsk {hops_left: 1, reply_to}` to each contact of `X` and keeps `{nonce, secret, contacts, expires}` for one hour: the only discovery state any executor keeps.
-2. **B** calls `identity.discoveryReceive`. It checks the sender's key in the sender's log, and that it holds a credential with A in `X`. With `relay` on and `hops_left > 0`, it makes a route, and sends `DiscoveryAsk {hops_left: 0, ret: route}` to each other contact of `X`. B keeps nothing.
+1. **A** calls `identity.discoveryAsk(X, 1, vrcs)`. The executor makes a fresh key for the ask, seals `DiscoveryAsk {hops_left: 1, reply_to}` to each contact of `X` and keeps `{nonce, secret, contacts, expires}` for one hour: the only discovery state any executor keeps.
+2. **B** calls `identity.discoveryReceive` with its credentials. It checks the sender's key in the sender's log, and that it holds a credential with A in `X`. With `relay` on and `hops_left > 0`, it makes a route, and sends `DiscoveryAsk {hops_left: 0, ret: route}` to each other contact of `X`. B keeps nothing.
 3. **C** does the same checks. With `hops_left == 0` and `introduce` on, it opens a relationship offer (`vrcOffer`), seals `{context, offer}` to `reply_to` and answers B. The offer is the far end's consent: it names C's key and lives 300 seconds.
 4. **B** gets the answer. It opens `ret`, checks that C holds a credential with it in `X`, writes its own `via_hint` on each offer and sends the answer to A. B cannot read the offer. B never hears whether A uses it.
 5. **A** gets the answer. It takes only an answer from a contact it asked, with the hint it expects for that contact, opens each offer with the ask's secret, and drops offers that name A or someone A already knows in `X`. The result is `intros: [{nonce, via, context, offer}]`.
@@ -59,10 +61,10 @@ Each hop reduces `hops_left` by one. An ask names 1 to 3 hops. With more hops th
 | Executor | Stores | Learns |
 |---|---|---|
 | A (asker) | The open ask in memory: nonce, the ask's secret, context, the contacts asked, expiry. Nothing in a perspective. | The far end's offer, and which contact sent it. A does not learn the contacts between. |
-| B (middle) | Nothing about the ask. Its credentials and consent settings are what it had. | The two neighbours of the ask, A and C. It has a credential with each, so it knew them. It does not learn who asked beyond A, and it cannot read the offer or whether A accepts. |
+| B (middle) | Nothing about the ask. Its credentials (in its private record, passed by the app) and its consent settings (in `discovery-consent`) are what it had. | The two neighbours of the ask, A and C. It has a credential with each, so it knew them. It does not learn who asked beyond A, and it cannot read the offer or whether A accepts. |
 | C (far end) | An open relationship offer (the usual 300 seconds, in memory). | That B asked, in context `X`. It does not learn A: `reply_to` is a key made for the ask. |
 
-No executor stores the path A - B - C. A stored credential names two people. The integration test reads every perspective of the three executors and checks it.
+No executor stores the path A - B - C. A credential names two people, and it is in the private record of each. The integration test reads every perspective of the three executors and checks that none holds the nonce or the path.
 
 ## Limits
 

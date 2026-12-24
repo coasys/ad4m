@@ -247,6 +247,8 @@ fn params(method: &str, fx: &Fixture) -> Value {
             "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
             "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
         } }),
+        "identity.discoveryAsk" => json!({ "context": "leak", "hops": 1, "vrcs": [] }),
+        "identity.discoveryReceive" => json!({ "sealed": "leak", "vrcs": [] }),
         "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
         "host.joinStatus" => json!({ "joinHandle": "leak-join" }),
         "identity.keyOwner" => json!({ "key": "z6MkLeak" }),

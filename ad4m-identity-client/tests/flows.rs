@@ -27,6 +27,7 @@ use ad4m_identity_client::flows::revoke::{
 };
 use ad4m_identity_client::flows::rotate::{rotate, MAX_TRIES};
 use ad4m_identity_client::flows::unlink::{unlink_key, unlink_self};
+use ad4m_identity_client::flows::vouch;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::vault::KeySigner;
 use ad4m_identity_client::{
@@ -3254,6 +3255,93 @@ async fn waiting_past_the_offers_expiry_answers_expired_not_the_vault() {
     assert!(
         matches!(&ended, Err(ClientError::OfferEnded(why)) if why == "expired"),
         "{ended:?}"
+    );
+}
+
+/// A relationship credential lives in the private record and nowhere else: the device that
+/// made it writes it, a second device of the same identity reads it after the record syncs, a
+/// second write of the same credential changes nothing, and `vouch::credentials` lists it.
+#[tokio::test]
+async fn a_credential_written_on_one_device_is_read_on_the_other() {
+    use ad4m_identity_core::vrc::{SignedBy, Vrc};
+    let store = TestStore::new();
+    let a = custody(&store, 1);
+    let b = custody(&store, 2);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 6).await;
+    let flow = LinkFlow::open(
+        &a,
+        &vault,
+        &did,
+        OfferKind::Node,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let claimed_b = claim(&b, &flow.offer_string(), None).await.unwrap();
+    let claimed = flow.wait_for_claim().await.unwrap();
+    flow.confirm(&claimed, entry("node.example", DeviceKind::Server), false)
+        .await
+        .unwrap();
+    join(&b, &claimed_b["offerId"]).await;
+
+    assert!(vouch::credentials(&a, &vault, &did)
+        .await
+        .unwrap()
+        .is_empty());
+    let end = |key_id: &str, seed: u8| SignedBy {
+        key_id: key_id.to_string(),
+        kel_hash: hash_bytes(&[seed]),
+        sig: format!("z{seed}"),
+    };
+    let credential = Vrc {
+        id: hash_bytes(b"terms"),
+        a: did.clone(),
+        b: "did:scid:coasys:1:Qmother".to_string(),
+        context: "neighbours".to_string(),
+        issued_ms: 1_700_000_000_000,
+        nonce: "n1".to_string(),
+        sig_a: end("d2", 1),
+        sig_b: end("d1", 2),
+    };
+    // Device `b` writes it; device `a` reads it, as made.
+    for _ in 0..2 {
+        record::write(
+            &b,
+            &vault,
+            &did,
+            &[Change::Credential(credential.clone())],
+            &OsRandom,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        vouch::credentials(&a, &vault, &did).await.unwrap(),
+        vec![credential.clone()],
+        "one credential, as made"
+    );
+    // Another credential joins it; the first stands.
+    let second = Vrc {
+        id: hash_bytes(b"other terms"),
+        context: "colleagues".to_string(),
+        ..credential.clone()
+    };
+    record::write(
+        &a,
+        &vault,
+        &did,
+        &[Change::Credential(second.clone())],
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        vouch::credentials(&b, &vault, &did).await.unwrap(),
+        vec![credential, second]
     );
 }
 
