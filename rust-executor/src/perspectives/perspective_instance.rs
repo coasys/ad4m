@@ -3979,12 +3979,11 @@ impl PerspectiveInstance {
             .into_iter()
             .filter(|l| !removed.contains(l.data.target.as_str()))
             .collect();
-        // A persisted link hides a staged addition for its target only when it
-        // counts — the same cut the collection diff below applies. A stored
-        // link whose verdict does not count cannot stand in for the member the
-        // batch already set: hiding the staged link would leave the target
-        // looking unset to the next save in this batch, and it would be staged
-        // a second time.
+        // A counting persisted link hides a staged addition of the same
+        // target only when the status matches. A stored link whose verdict
+        // does not count cannot stand in for the member the batch already
+        // set. A Local link must not hide a Shared one staged in this batch,
+        // or the target looks Local-only and a Shared order drops it.
         let mut seen: std::collections::HashSet<String> = out
             .iter()
             .filter(|l| l.proof.valid == Some(true))
@@ -3992,10 +3991,15 @@ impl PerspectiveInstance {
             .collect();
 
         for expr in batch.diff.additions.iter().filter(|e| relevant(&e.data)) {
-            if !seen.insert(expr.data.target.clone()) {
-                continue;
-            }
             let status = expr.status.clone().unwrap_or_default();
+            if !seen.insert(expr.data.target.clone()) {
+                let same_status = out.iter().any(|link| {
+                    link.data.target == expr.data.target && link.status.as_ref() == Some(&status)
+                });
+                if same_status {
+                    continue;
+                }
+            }
             out.push(DecoratedLinkExpression::from((expr.clone(), status)));
         }
         out

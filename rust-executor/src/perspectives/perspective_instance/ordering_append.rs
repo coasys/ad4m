@@ -1353,6 +1353,96 @@ mod tests {
         );
     }
 
+    /// Z has a Local link and A a Shared link, and neither has an ordering
+    /// entry. Staging a Shared link for Z and then saving `[Z, A]` in that
+    /// batch must order Z before A. A read of `[A, Z]` means the staged
+    /// Shared link was hidden by the Local one, so Z was left out of the order.
+    #[tokio::test]
+    async fn a_staged_shared_link_is_not_hidden_by_a_local_one() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/staged-shared";
+        create_ordered_parent(&mut perspective, parent).await;
+        create_ordered_child(&mut perspective, "we://z").await;
+        let signer = TestSigner::generate();
+        let z_at = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        store_counted_link_as(
+            &perspective,
+            &signer,
+            parent,
+            "we://children",
+            "we://z",
+            z_at,
+            LinkStatus::Local,
+        );
+        store_counted_link_as(
+            &perspective,
+            &TestSigner::generate(),
+            parent,
+            "we://children",
+            "we://a",
+            z_at + chrono::Duration::seconds(1),
+            LinkStatus::Shared,
+        );
+        assert!(
+            ordering_entries(&perspective, parent).await.is_empty(),
+            "the raw members start with no ordering entry"
+        );
+
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .add_link(
+                Link {
+                    source: parent.to_string(),
+                    predicate: Some("we://children".to_string()),
+                    target: "we://z".to_string(),
+                },
+                LinkStatus::Shared,
+                Some(batch_id.clone()),
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("stage a Shared link for Z");
+        perspective
+            .update_subject_raw(
+                SubjectClassOption {
+                    class_name: Some("Parent".to_string()),
+                    query: None,
+                },
+                parent.to_string(),
+                serde_json::json!({ "children": ["we://z", "we://a"] }),
+                Some(batch_id.clone()),
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("collectionSetter");
+        perspective
+            .commit_batch(batch_id, &AgentContext::main_agent())
+            .await
+            .expect("commit staged Shared link");
+
+        assert_eq!(
+            read_ordered_children(&perspective, parent).await,
+            vec!["we://z", "we://a"],
+            "Z stays ahead of A"
+        );
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (z_entry, z_status) = winning_order_link(&links, "we://z");
+        assert_eq!(
+            z_status,
+            Some(LinkStatus::Shared),
+            "Z's own position is Shared: {z_entry:?}"
+        );
+        let (a_entry, a_status) = winning_order_link(&links, "we://a");
+        assert_eq!(
+            a_entry.after.as_deref(),
+            Some("we://z"),
+            "A follows Z, so a timestamp fallback cannot pass: {a_entry:?}"
+        );
+        assert_eq!(a_status, Some(LinkStatus::Shared));
+    }
+
     fn store_counted_link(
         perspective: &PerspectiveInstance,
         signer: &TestSigner,
@@ -1360,6 +1450,26 @@ mod tests {
         predicate: &str,
         target: &str,
         at: chrono::DateTime<chrono::Utc>,
+    ) {
+        store_counted_link_as(
+            perspective,
+            signer,
+            source,
+            predicate,
+            target,
+            at,
+            LinkStatus::Shared,
+        );
+    }
+
+    fn store_counted_link_as(
+        perspective: &PerspectiveInstance,
+        signer: &TestSigner,
+        source: &str,
+        predicate: &str,
+        target: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        status: LinkStatus,
     ) {
         let mut link: LinkExpression = signer
             .sign_at(
@@ -1372,7 +1482,7 @@ mod tests {
                 at,
             )
             .into();
-        link.status = Some(LinkStatus::Shared);
+        link.status = Some(status);
         perspective
             .sparql_store
             .add_link(&link)
