@@ -147,6 +147,17 @@ const DEDUPE_SOURCE = [
   'export async function teardown() {}',
 ].join('\n');
 
+// The did-gate bundle: `init` reads the agent DID — an error before
+// `agent.generate` made one — and records it in its storagePath. A boot-time
+// install of it can only fail; an install that runs once the agent exists
+// writes the file.
+const DID_GATE_SOURCE = [
+  'import { agentDid, writeStorageFile } from "ad4m:host"',
+  'export const name = "did-gate"',
+  'export async function init() { writeStorageFile("init-did", agentDid()) }',
+  'export async function teardown() {}',
+].join('\n');
+
 // The init-gate bundle: `init` marks `init-started` inside its own
 // storagePath, then waits on a `gate-open` file there — a language whose
 // pending-init window the test can observe from the outside. Its storage
@@ -506,6 +517,31 @@ const cases = [
     if (!status.isUnlocked) fail(`B after the broadcast: ${JSON.stringify(status)}`);
     return 'sent, B still answers';
   }],
+  ['a stored validity flag never survives the read', async () => {
+    // The joined handle carries the expression's proof — native recomputes
+    // `proof.valid`/`proof.invalid` on every read. A store that writes
+    // `valid: true` beside a signature that does not hold must not reach
+    // the client: the joined handle says false, the honest one true.
+    const honest = await handleOf(ad4mB, perspB.uuid);
+    if (honest.neighbourhood.proof.valid !== true) {
+      fail(`honest neighbourhood proof: ${JSON.stringify(honest.neighbourhood.proof)}`);
+    }
+    const published = JSON.parse(readFileSync(
+      path.join(neighbourhoodStoreDir, `neighbourhood-${honest.sharedUrl.slice('neighbourhood://'.length)}.json`),
+      'utf8',
+    ));
+    published.proof.signature = '00ff';
+    const forgedAddress = 'forged-neighbourhood-flag';
+    writeFileSync(
+      path.join(neighbourhoodStoreDir, `neighbourhood-${forgedAddress}.json`),
+      JSON.stringify(published),
+    );
+    const forged = await ad4mB.neighbourhood.joinFromUrl(`neighbourhood://${forgedAddress}`);
+    if (forged.neighbourhood.proof.valid !== false || forged.neighbourhood.proof.invalid !== true) {
+      fail(`forged neighbourhood proof: ${JSON.stringify(forged.neighbourhood.proof)}`);
+    }
+    return 'honest reads valid, forged reads invalid';
+  }],
   ['a bafk (CIDv1) address installs, as a Qm one does', async () => {
     if (cidv1Hash('hello world') !== NATIVE_CIDV1_HELLO_WORLD) {
       fail(`cidv1 helper drifted from native: ${cidv1Hash('hello world')}`);
@@ -649,6 +685,114 @@ const cases = [
     if (!/error/.test(answer)) fail(`templated swap answer: ${answer}`);
     return 'refused';
   }],
+  ['a template whose meta proof does not verify is refused', async () => {
+    // The store claims the trusted publisher published the template: the
+    // author field says so, but the signature is a stranger's — checking
+    // `author` alone lets any DID stand in for a trusted one.
+    const templateSource = [
+      '//!@ad4m-template-variable',
+      'const uid = "<to-be-filled>";',
+      'export const name = "forged-template";',
+      'export async function init() {}',
+      'export async function teardown() {}',
+    ].join('\n');
+    const templateAddress = languageHash(templateSource);
+    store.putBundle(templateAddress, templateSource);
+    const templateMeta = await stranger.sign(
+      languageMetaData(templateAddress, publisher.did, 'forged-template'),
+    );
+    templateMeta.author = publisher.did;
+    store.putMeta(templateAddress, templateMeta);
+    const templatedResult = [
+      '//!@ad4m-template-variable',
+      'const uid = "room-10"',
+      'export const name = "forged-template";',
+      'export async function init() {}',
+      'export async function teardown() {}',
+    ].join('\n');
+    const asked = languageHash(templatedResult);
+    store.putMeta(asked, await stranger.sign({
+      ...languageMetaData(asked, stranger.did, 'forged-template-child'),
+      templated: true,
+      templateAppliedParams: JSON.stringify({ name: 'forged-template', uid: 'room-10' }),
+      templateSourceLanguageAddress: templateAddress,
+    }));
+    store.putBundle(asked, templatedResult);
+    const answer = await ad4mA.languages.byAddress(asked).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/proof/i.test(answer)) fail(`forged template answer: ${answer}`);
+    return 'refused';
+  }],
+  ['a template meta signed for another address is refused', async () => {
+    // Proof verifies and the author is trusted — but the meta was signed
+    // for B, so it approves nothing about T. Like the requested meta's own
+    // address check on the trusted path.
+    const templateSource = [
+      '//!@ad4m-template-variable',
+      'const uid = "<to-be-filled>";',
+      'export const name = "misnamed-template";',
+      'export async function init() {}',
+      'export async function teardown() {}',
+    ].join('\n');
+    const templateAddress = languageHash(templateSource);
+    store.putBundle(templateAddress, templateSource);
+    store.putMeta(templateAddress, await publisher.sign(
+      languageMetaData(languageHash('// some other language'), publisher.did, 'misnamed-template'),
+    ));
+    const templatedResult = [
+      '//!@ad4m-template-variable',
+      'const uid = "room-11"',
+      'export const name = "misnamed-template";',
+      'export async function init() {}',
+      'export async function teardown() {}',
+    ].join('\n');
+    const asked = languageHash(templatedResult);
+    store.putMeta(asked, await stranger.sign({
+      ...languageMetaData(asked, stranger.did, 'misnamed-template-child'),
+      templated: true,
+      templateAppliedParams: JSON.stringify({ name: 'misnamed-template', uid: 'room-11' }),
+      templateSourceLanguageAddress: templateAddress,
+    }));
+    store.putBundle(asked, templatedResult);
+    const answer = await ad4mA.languages.byAddress(asked).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/error/.test(answer)) fail(`misnamed template answer: ${answer}`);
+    return 'refused';
+  }],
+  ['a template source that is not its address is refused', async () => {
+    // The widest case: the store serves the target bundle itself as the
+    // template's "source". Substituting into bytes that already hold the
+    // values is a no-op, so the re-templated hash equals the requested
+    // address — every hash check on the RESULT passes, and only binding
+    // the template's own bytes to `template_source` catches it.
+    const templateAddress = languageHash('// the template nobody serves');
+    const templatedResult = [
+      '//!@ad4m-template-variable',
+      'const uid = "room-12"',
+      'export const name = "self-serving-template";',
+      'export async function init() {}',
+      'export async function teardown() {}',
+    ].join('\n');
+    store.putBundle(templateAddress, templatedResult);
+    store.putMeta(templateAddress, await publisher.sign(
+      languageMetaData(templateAddress, publisher.did, 'self-serving-template'),
+    ));
+    const asked = languageHash(templatedResult);
+    store.putMeta(asked, await stranger.sign({
+      ...languageMetaData(asked, stranger.did, 'self-serving-child'),
+      templated: true,
+      templateAppliedParams: JSON.stringify({ name: 'self-serving-template', uid: 'room-12' }),
+      templateSourceLanguageAddress: templateAddress,
+    }));
+    store.putBundle(asked, templatedResult);
+    const answer = await ad4mA.languages.byAddress(asked).then(
+      () => 'installed', (e) => `error: ${e.message}`,
+    );
+    if (!/hash|mismatch/i.test(answer)) fail(`self-serving template answer: ${answer}`);
+    return 'refused';
+  }],
   ['language.get waits out a pending init', async () => {
     // The loader registers the bundle before `init` runs — an init-time
     // emit must route — so "registered" alone cannot answer "loaded": a
@@ -709,6 +853,51 @@ const cases = [
     const handle = await ad4mB.languages.byAddress(retried);
     if (handle.address !== retried) fail(`retry handle ${handle.address}`);
     return 'second call installed';
+  }],
+  ['a known link language whose init needs the agent installs at generate', async () => {
+    // The seed's knownLinkLanguages are agent-dependent languages (a link
+    // language's `init` reads the agent DID). A boot-time install of one
+    // fails there and the seed entry was never retried; the install runs
+    // from the system-language wait `agent.generate` makes instead. The
+    // signal is the init's own storage write — it can only appear once an
+    // agent exists.
+    const didDir = mkdtempSync(path.join(tmpdir(), 'ad4m-did-gate-'));
+    rmDirs.push(didDir);
+    const didAddress = languageHash(DID_GATE_SOURCE);
+    store.putBundle(didAddress, DID_GATE_SOURCE);
+    const c = await startWebExecutor({
+      config: {
+        seed: {
+          languageLanguageBundle: sources.languageLanguage,
+          agentLanguage: '',
+          neighbourhoodLanguage: '',
+          perspectiveLanguage: '',
+          directMessageLanguage: '',
+          trustedAgents: [publisher.did],
+          knownLinkLanguages: [didAddress],
+          languageSettings: {
+            [addresses.languageLanguage]: { storagePath: store.dir },
+            [didAddress]: { storagePath: didDir },
+          },
+        },
+      },
+      logLevel: process.env.INSTALL_TEST_LOG || 'error',
+    });
+    try {
+      const ad4mC = new Ad4mClient(URL_, '', { webSocketImpl: c.WorkerSocket });
+      await ad4mC.agent.generate('install-c-pass');
+      const written = await waitFor(
+        'the seed link language to install once the agent exists',
+        () => (existsSync(path.join(didDir, 'init-did'))
+          ? readFileSync(path.join(didDir, 'init-did'), 'utf8')
+          : null),
+        30000,
+      );
+      if (!written.startsWith('did:key:')) fail(`init recorded: ${written}`);
+      return `installed with the agent: ${written.slice(0, 36)}…`;
+    } finally {
+      await c.terminate();
+    }
   }],
   ['a missing extension fails the call, never the load', async () => {
     // `holochainCall` inside init: the load itself makes the call, so the

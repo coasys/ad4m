@@ -88,6 +88,106 @@ const nodePath = (): typeof import('node:path') => {
     return path
 }
 
+// `httpFetch` follows the native host's contract (js_core/host.js): one
+// timeout on headers and body together (a language serves its calls one at
+// a time, so a server that accepts and never answers would otherwise block
+// it until the OS drops the connection), and a byte cap on the reply the
+// caller's `maxBytes` may only lower. A refusal throws `code` "too-large";
+// transport failures carry the text `httpFetch <method> <url> failed:` /
+// `timed out after`, which the pending-diff queue reads to keep retrying.
+const HTTP_FETCH_TIMEOUT_MS = 10_000
+const HTTP_FETCH_MAX_BYTES = 32 * 1024 * 1024
+
+const replyLimit = (maxBytes?: number): number =>
+    typeof maxBytes === 'number' && isFinite(maxBytes) && maxBytes >= 0
+        ? Math.min(Math.floor(maxBytes), HTTP_FETCH_MAX_BYTES)
+        : HTTP_FETCH_MAX_BYTES
+
+const tooLarge = (method: string, url: string, limit: number): Error => {
+    const e = new Error(
+        `httpFetch ${method} ${redactUrl(url)} ` +
+            `refused: the reply body is larger than ${limit} bytes`,
+    ) as Error & { code?: string }
+    e.code = 'too-large'
+    return e
+}
+
+// The body of `res` as text, read chunk by chunk and refused past `limit`
+// bytes. A refusal cancels the body, which closes the connection.
+const readCapped = async (
+    res: Response,
+    limit: number,
+    method: string,
+    url: string,
+): Promise<string> => {
+    if (!res.body) return ''
+    const declared = res.headers.get('content-length')
+    if (declared !== null && Number(declared) > limit) {
+        void res.body.cancel().catch(() => {})
+        throw tooLarge(method, url, limit)
+    }
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    for (;;) {
+        const step = await reader.read()
+        if (step.done) break
+        total += step.value.byteLength
+        if (total > limit) {
+            void reader.cancel().catch(() => {})
+            throw tooLarge(method, url, limit)
+        }
+        chunks.push(step.value)
+    }
+    const all = new Uint8Array(total)
+    let at = 0
+    chunks.forEach((c) => {
+        all.set(c, at)
+        at += c.byteLength
+    })
+    return new TextDecoder().decode(all)
+}
+
+// The URL as it may appear in an error: fetch sends `user:pass@` as Basic
+// auth and query strings often carry tokens, and these errors reach the
+// executor log and clients. Keeps scheme, host, port and path.
+const redactUrl = (url: string): string => {
+    try {
+        const u = new URL(url)
+        u.username = ''
+        u.password = ''
+        if (u.search) u.search = '?redacted'
+        u.hash = ''
+        return u.href
+    } catch {
+        return '<unparseable url>'
+    }
+}
+
+// `message` with every form of `url` replaced by its redacted form, and any
+// remaining copy of its password or query removed.
+const scrubUrl = (message: unknown, url: string): string => {
+    let out = String(message)
+    const redacted = redactUrl(url)
+    const secrets: string[] = []
+    const forms = [url]
+    try {
+        const u = new URL(url)
+        forms.push(u.href)
+        if (u.password) secrets.push(u.password)
+        if (u.search.length > 1) secrets.push(u.search.slice(1))
+    } catch {
+        // unparseable: only the raw form
+    }
+    forms.forEach((f) => {
+        out = out.split(f).join(redacted)
+    })
+    secrets.forEach((s) => {
+        out = out.split(s).join('<redacted>')
+    })
+    return out
+}
+
 // The File I/O extension's scope: the language's own directory — the
 // `storagePath` its settings name. A fetched language's settings are the
 // seed's `languageSettings[address]`, never the bundle's own words, so the
@@ -153,17 +253,41 @@ function makeHost(core: WebExecutorCore, address: string, settingsJson = '{}') {
             body?: string,
             maxBytes?: number,
         ) {
-            const response = await fetch(url, {
-                method,
-                headers: headersJson ? (JSON.parse(headersJson) as Record<string, string>) : {},
-                // An empty body is no body: undici refuses GET/HEAD with one.
-                body: body || undefined,
-            })
-            let text = await response.text()
-            if (maxBytes !== undefined && text.length > maxBytes) {
-                text = text.slice(0, maxBytes)
+            const limit = replyLimit(maxBytes)
+            let headers: Record<string, string> = {}
+            if (headersJson && headersJson.length > 0) {
+                try {
+                    const parsed = JSON.parse(headersJson)
+                    if (parsed && typeof parsed === 'object') headers = parsed
+                } catch {
+                    // empty headers
+                }
             }
-            return { status: response.status, body: text }
+            const signal = AbortSignal.timeout(HTTP_FETCH_TIMEOUT_MS)
+            const verb = method || 'GET'
+            const init: RequestInit = { method: verb, headers, signal }
+            if (body && body.length > 0 && verb !== 'GET' && verb !== 'HEAD') {
+                init.body = body
+            }
+            try {
+                const res = await fetch(url, init)
+                const text = await readCapped(res, limit, verb, url)
+                return { status: res.status, body: text }
+            } catch (e) {
+                if (e && (e as { code?: string }).code === 'too-large') throw e
+                if (signal.aborted) {
+                    throw new Error(
+                        `httpFetch ${verb} ${redactUrl(url)} ` +
+                            `timed out after ${HTTP_FETCH_TIMEOUT_MS} ms`,
+                    )
+                }
+                // The runtime's error names the raw URL, so the message is
+                // rebuilt from a scrubbed copy and the original is not kept.
+                throw new Error(
+                    `httpFetch ${verb} ${redactUrl(url)} failed: ` +
+                        scrubUrl(e instanceof Error ? e.message : e, url),
+                )
+            }
         },
         storageGet: (key: string) => storage.get(key) ?? null,
         storagePut: (key: string, value: string) => void storage.set(key, value),
