@@ -1,8 +1,10 @@
-//! The tenant directory: which node runs each tenant, guarded by leases and epochs.
+//! The tenant directory: which node runs each tenant, guarded by leases and epochs. (A
+//! "tenant" here is an instance: one multi-user executor that serves a team.)
 //!
-//! Hosted executors run one persistent executor per tenant, and node agents ([`crate::node`])
-//! run those executors on machines. The directory is the one place that says which node a
-//! tenant is on. It runs only when `ad4m-executor directory` runs, as one process with one
+//! Hosted executors run one persistent executor per instance, and node agents ([`crate::node`])
+//! run those executors on machines. The directory is the one place that says which node an
+//! instance is on. It knows only the instances registered with it: asking after another is
+//! [`DirectoryReply::NotFound`], and nothing is placed for it. It runs only when `ad4m-executor directory` runs, as one process with one
 //! SQLite file ([`store`]); it is not replicated.
 //!
 //! - A node holds a **lease** ([`lease`]). It renews it with a heartbeat that carries its
@@ -17,7 +19,7 @@
 //! - The **placer** ([`placer`]) picks the node for a tenant.
 //!
 //! The requests come in as `POST /directory` (JSON, bearer token). A node's token may only send
-//! heartbeats and leave; the gateway's token resolves, activates and moves tenants
+//! heartbeats and leave; the gateway's token registers, resolves, activates and moves tenants
 //! ([`crate::svc_kit::CallerProof`]).
 
 pub mod client;
@@ -39,8 +41,8 @@ pub enum TenantPlacement {
     Unplaced,
     /// The node it is placed on runs its executor.
     Running,
-    /// Placed on a node, whose executor is stopped (idle) or not yet started.
-    Suspended,
+    /// Placed on a node, whose executor the node has not yet reported running.
+    Starting,
     /// A move began: the tenant is still on its node, and goes to the one the move names.
     Moving,
     /// Its node lost the lease while the tenant ran, and no other node holds it yet.
@@ -52,7 +54,7 @@ impl TenantPlacement {
         match self {
             TenantPlacement::Unplaced => "unplaced",
             TenantPlacement::Running => "running",
-            TenantPlacement::Suspended => "suspended",
+            TenantPlacement::Starting => "starting",
             TenantPlacement::Moving => "moving",
             TenantPlacement::FailedOver => "failed_over",
         }
@@ -62,7 +64,7 @@ impl TenantPlacement {
         Some(match text {
             "unplaced" => TenantPlacement::Unplaced,
             "running" => TenantPlacement::Running,
-            "suspended" => TenantPlacement::Suspended,
+            "starting" => TenantPlacement::Starting,
             "moving" => TenantPlacement::Moving,
             "failed_over" => TenantPlacement::FailedOver,
             _ => return None,
@@ -122,11 +124,17 @@ pub struct TenantNeed {
     rename_all_fields = "camelCase"
 )]
 pub enum DirectoryRequest {
-    /// Where is the tenant? Answers [`DirectoryReply::Placement`].
+    /// Where is the tenant? Answers [`DirectoryReply::Placement`], or
+    /// [`DirectoryReply::NotFound`] for a tenant the directory does not know.
     Resolve { tenant: String },
-    /// Place the tenant if it is not placed, and have the node run it: answers
-    /// [`DirectoryReply::Placed`] when the node's executor is ready.
-    Activate { tenant: String, need: TenantNeed },
+    /// Add the tenant to the directory (an existing one keeps the need it has), place it and
+    /// have the node run it: answers [`DirectoryReply::Placed`] when the node's executor is
+    /// ready. The only request that makes a tenant known.
+    Register { tenant: String, need: TenantNeed },
+    /// Place a known tenant if it is not placed, and have the node run it: answers
+    /// [`DirectoryReply::Placed`] when the node's executor is ready, [`DirectoryReply::NotFound`]
+    /// for a tenant the directory does not know.
+    Activate { tenant: String },
     /// A mover starts to move the tenant to `to` (any node with room when `None`). Raises the
     /// epoch. The mover drains the node the tenant is on and ensures it on the target, both at
     /// the new epoch, then finishes the move.
@@ -162,6 +170,8 @@ pub enum DirectoryReply {
     /// A move finished.
     Moved(MoveReport),
     Ok,
+    /// The directory does not know the tenant.
+    NotFound,
     /// The answer to a heartbeat: the lease holds for `lease_ms` from the heartbeat, and
     /// `owned` are the tenants the directory places on the node.
     #[serde(rename_all = "camelCase")]
@@ -178,14 +188,25 @@ mod tests {
 
     #[test]
     fn the_wire_is_json_a_gateway_can_write() {
-        let request = DirectoryRequest::Activate {
+        let request = DirectoryRequest::Register {
             tenant: "acme".into(),
             need: TenantNeed { memory_mb: 256 },
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"activate","tenant":"acme","need":{"memoryMb":256}}"#
+            r#"{"type":"register","tenant":"acme","need":{"memoryMb":256}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&DirectoryRequest::Activate {
+                tenant: "acme".into()
+            })
+            .unwrap(),
+            r#"{"type":"activate","tenant":"acme"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&DirectoryReply::NotFound).unwrap(),
+            r#"{"type":"notFound"}"#
         );
         assert_eq!(
             serde_json::from_str::<DirectoryRequest>(&json).unwrap(),
@@ -252,7 +273,7 @@ mod tests {
         for p in [
             TenantPlacement::Unplaced,
             TenantPlacement::Running,
-            TenantPlacement::Suspended,
+            TenantPlacement::Starting,
             TenantPlacement::Moving,
             TenantPlacement::FailedOver,
         ] {

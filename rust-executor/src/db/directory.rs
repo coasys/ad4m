@@ -11,13 +11,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub struct DirectoryTenantRow {
     pub tenant: String,
     pub node: Option<String>,
-    /// `unplaced`, `running`, `suspended`, `moving` or `failed_over`.
+    /// `unplaced`, `running`, `starting`, `moving` or `failed_over`.
     pub state: String,
     pub epoch: u64,
     pub data_version: u64,
     /// The node a move goes to, from its begin to its finish.
     pub moving_to: Option<String>,
-    /// What the tenant needs of a node, from its last `activate`.
+    /// What the tenant needs of a node, from its `register`.
     pub need_memory_mb: u32,
 }
 
@@ -33,7 +33,7 @@ pub(crate) fn create_directory_tables(conn: &Connection) -> rusqlite::Result<()>
         "CREATE TABLE IF NOT EXISTS directory_tenants (
             tenant TEXT PRIMARY KEY,
             node TEXT,
-            state TEXT NOT NULL CHECK (state IN ('unplaced','running','suspended','moving','failed_over')),
+            state TEXT NOT NULL CHECK (state IN ('unplaced','running','starting','moving','failed_over')),
             epoch INTEGER NOT NULL,
             data_version INTEGER NOT NULL,
             moving_to TEXT,
@@ -181,14 +181,14 @@ mod tests {
         let db = Ad4mDb::new(":memory:").unwrap();
         assert!(db.directory_put_tenant(&row("acme", 2, "running")).unwrap());
         assert!(!db
-            .directory_put_tenant(&row("acme", 1, "suspended"))
+            .directory_put_tenant(&row("acme", 1, "starting"))
             .unwrap());
         assert!(db
-            .directory_put_tenant(&row("acme", 2, "suspended"))
+            .directory_put_tenant(&row("acme", 2, "starting"))
             .unwrap());
         assert_eq!(
             db.directory_tenant("acme").unwrap().unwrap().state,
-            "suspended"
+            "starting"
         );
         assert!(db.directory_put_tenant(&row("acme", 3, "running")).unwrap());
         assert_eq!(db.directory_tenant("acme").unwrap().unwrap().epoch, 3);
@@ -203,17 +203,17 @@ mod tests {
             db.directory_set_state_if("acme", node, epoch, from, to)
                 .unwrap()
         };
-        assert!(!set("b", 2, &["running"], "suspended"), "another node");
-        assert!(!set("a", 1, &["running"], "suspended"), "another epoch");
-        assert!(!set("a", 2, &["moving"], "suspended"), "another state");
-        assert!(set("a", 2, &["running", "suspended"], "suspended"));
+        assert!(!set("b", 2, &["running"], "starting"), "another node");
+        assert!(!set("a", 1, &["running"], "starting"), "another epoch");
+        assert!(!set("a", 2, &["moving"], "starting"), "another state");
+        assert!(set("a", 2, &["running", "starting"], "starting"));
         assert!(
-            !set("a", 2, &["running", "suspended"], "suspended"),
+            !set("a", 2, &["running", "starting"], "starting"),
             "no change"
         );
         assert_eq!(
             db.directory_tenant("acme").unwrap().unwrap().state,
-            "suspended"
+            "starting"
         );
     }
 

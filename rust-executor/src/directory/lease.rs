@@ -162,7 +162,7 @@ mod tests {
         NodeStatus {
             memory_free_mb: free_mb,
             running: 0,
-            suspended: 0,
+            stopped: 0,
             disk_free_mb: 0,
             limits: Enforcement::default(),
             tenants: Vec::new(),

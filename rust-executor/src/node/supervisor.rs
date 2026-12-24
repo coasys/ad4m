@@ -1,20 +1,23 @@
-//! The supervisor: one entry per tenant, and the transitions between its phases.
+//! The supervisor: one entry per tenant (an executor instance), and the transitions between
+//! its phases.
 //!
 //! ```text
-//!   suspended --ensure--> running --suspend/idle--> suspended
-//!                            |  \--drain--> drained
-//!                            |--dies--> restarting --(backoff)--> running
-//!                            |--oom-kill--> limited        (an explicit ensure starts it again)
-//!                            `--too many early deaths--> failed
+//!   stopped --ensure/resume--> running --drain--> drained
+//!                                 |--dies--> restarting --(backoff)--> running
+//!                                 |--oom-kill--> limited        (an explicit ensure starts it again)
+//!                                 `--too many early deaths--> failed
 //! ```
 //!
-//! A tenant's transitions run under its own lock, so a wake, a suspend and a restart never
+//! An instance never suspends: it runs until it is drained, fenced or the node stops. `stopped`
+//! is where a tenant is before its first start on this node, after the node itself restarted,
+//! and after the fence stopped it; the reconcile loop starts it again when the node may serve it.
+//!
+//! A tenant's transitions run under its own lock, so a start, a drain and a restart never
 //! overlap, and another tenant is never waited on. A monitor task per running tenant polls the
 //! child ([`TenantHandle::try_exited`]); a death it finds is classified by what systemd
 //! recorded of the tenant's scope (`oom-kill` is a limit, anything else a crash).
 
 use super::fence::Fence;
-use super::idle::{read_triggers, Activity, ConnectionGuard};
 use super::limits::{self, Capability, Enforcement};
 use super::{
     valid_tenant_name, NodeConfig, NodeError, NodeReply, NodeRequest, NodeStatus, TenantStatus,
@@ -26,6 +29,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -47,9 +51,21 @@ pub fn tenant_admin_credential(node_secret: &str, tenant: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// The passphrase of an instance's main agent, derived from the node secret: HMAC-SHA256 keyed
+/// with the secret over `ad4m-instance-unlock:<tenant>`, as hex. The node generates the agent
+/// with it and hands it to the child through a file ([`Supervisor::write_unlock_file`]); no
+/// member sees it, and whoever holds the node secret can derive it for every instance.
+pub fn instance_unlock_passphrase(node_secret: &str, tenant: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(node_secret.as_bytes())
+        .expect("HMAC takes a key of any length");
+    mac.update(b"ad4m-instance-unlock:");
+    mac.update(tenant.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Suspended,
+    Stopped,
     Running,
     Restarting,
     Limited,
@@ -60,7 +76,7 @@ enum Phase {
 impl Phase {
     fn name(self) -> &'static str {
         match self {
-            Phase::Suspended => "suspended",
+            Phase::Stopped => "stopped",
             Phase::Running => "running",
             Phase::Restarting => "restarting",
             Phase::Limited => "limited",
@@ -88,6 +104,10 @@ const STATE_FILE: &str = "node-state.json";
 
 /// The folder of the data root the executors write their live snapshots to.
 const LIVE_DIR: &str = ".live";
+
+/// The node's runtime folder in the data root: the unlock files of running children, mode 0600
+/// in a 0700 folder, each removed when its child stops.
+pub const RUN_DIR: &str = ".run";
 
 /// What a status reads without waiting for a transition.
 struct View {
@@ -121,12 +141,9 @@ struct Inner {
 struct Tenant {
     name: String,
     admin_credential: String,
-    activity: Arc<Activity>,
     inner: Mutex<Inner>,
     view: StdMutex<View>,
     persisted: StdMutex<Persisted>,
-    /// A tenant with triggers is asked again no sooner than this.
-    trigger_hold_until: StdMutex<Option<Instant>>,
     /// Held while a snapshot of the tenant is uploaded, so a stop's snapshot is never
     /// overtaken by an older live one. Taken before `inner`.
     uploading: Mutex<()>,
@@ -138,12 +155,10 @@ pub struct Supervisor {
     cfg: NodeConfig,
     capability: Capability,
     tenants: StdMutex<BTreeMap<String, Arc<Tenant>>>,
-    http: reqwest::Client,
     unit_seq: AtomicU64,
-    sweeper: StdMutex<Option<JoinHandle<()>>>,
     /// The directory's lease, when the node runs in a directory; `None` serves any request.
     fence: Option<Arc<Fence>>,
-    fencer: StdMutex<Option<JoinHandle<()>>>,
+    reconciler: StdMutex<Option<JoinHandle<()>>>,
     uploader: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -152,8 +167,8 @@ fn error_text(e: &TenantUnitError) -> String {
 }
 
 impl Supervisor {
-    /// Reads the state file, probes what limits this machine enforces, and starts the idle
-    /// sweep. No tenant starts until it is asked for.
+    /// Reads the state file, probes what limits this machine enforces, and starts the reconcile
+    /// loop, which starts every tenant of the state file that the node may serve.
     pub async fn new(cfg: NodeConfig) -> Result<Arc<Supervisor>, NodeError> {
         std::fs::create_dir_all(&cfg.data_root)
             .map_err(|e| NodeError::Other(format!("data root: {e}")))?;
@@ -171,15 +186,15 @@ impl Supervisor {
         let fence = cfg.directory.as_ref().map(|d| d.fence.clone());
         let supervisor = Arc::new(Supervisor {
             fence,
-            fencer: StdMutex::new(None),
+            reconciler: StdMutex::new(None),
             uploader: StdMutex::new(None),
             cfg,
             capability,
             tenants: StdMutex::new(BTreeMap::new()),
-            http: reqwest::Client::new(),
             unit_seq: AtomicU64::new(0),
-            sweeper: StdMutex::new(None),
         });
+        // A crashed node leaves unlock files of children it no longer has.
+        let _ = std::fs::remove_dir_all(supervisor.cfg.data_root.join(RUN_DIR));
         for (name, persisted) in state.tenants {
             if valid_tenant_name(&name) {
                 let tenant = supervisor.new_tenant(&name, persisted);
@@ -190,9 +205,6 @@ impl Supervisor {
                     .insert(name, Arc::new(tenant));
             }
         }
-        let weak = Arc::downgrade(&supervisor);
-        let sweeper = tokio::spawn(async move { sweep_loop(weak).await });
-        *supervisor.sweeper.lock().unwrap() = Some(sweeper);
         if supervisor.cfg.snapshot_interval_secs > 0 {
             std::fs::create_dir_all(supervisor.cfg.data_root.join(LIVE_DIR))
                 .map_err(|e| NodeError::Other(format!("live snapshot folder: {e}")))?;
@@ -200,11 +212,9 @@ impl Supervisor {
             *supervisor.uploader.lock().unwrap() =
                 Some(tokio::spawn(async move { upload_loop(weak).await }));
         }
-        if supervisor.fence.is_some() {
-            let weak = Arc::downgrade(&supervisor);
-            *supervisor.fencer.lock().unwrap() =
-                Some(tokio::spawn(async move { fence_loop(weak).await }));
-        }
+        let weak = Arc::downgrade(&supervisor);
+        *supervisor.reconciler.lock().unwrap() =
+            Some(tokio::spawn(async move { reconcile_loop(weak).await }));
         Ok(supervisor)
     }
 
@@ -217,12 +227,11 @@ impl Supervisor {
         let phase = if persisted.drained_at.is_some() {
             Phase::Drained
         } else {
-            Phase::Suspended
+            Phase::Stopped
         };
         Tenant {
             name: name.to_string(),
             admin_credential: self.admin_credential(name),
-            activity: Activity::new(),
             inner: Mutex::new(Inner {
                 running: None,
                 restart_wanted: false,
@@ -239,7 +248,6 @@ impl Supervisor {
                 last_start: None,
             }),
             persisted: StdMutex::new(persisted),
-            trigger_hold_until: StdMutex::new(None),
             uploading: Mutex::new(()),
             live_uploaded: StdMutex::new(None),
         }
@@ -270,6 +278,37 @@ impl Supervisor {
         let _ = std::fs::remove_file(path);
     }
 
+    fn unlock_path(&self, tenant: &str) -> PathBuf {
+        self.cfg
+            .data_root
+            .join(RUN_DIR)
+            .join(format!("{tenant}.unlock"))
+    }
+
+    /// Writes the passphrase of the instance's agent for its child to read at start: mode 0600
+    /// in a 0700 folder, never in argv or the environment, and never logged.
+    fn write_unlock_file(&self, tenant: &str) -> std::io::Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let path = self.unlock_path(tenant);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(self.cfg.data_root.join(RUN_DIR))?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(instance_unlock_passphrase(&self.cfg.tenant_secret, tenant).as_bytes())?;
+        Ok(path)
+    }
+
+    /// Removes the unlock file of `tenant`: its child stopped.
+    fn forget_unlock(&self, tenant: &str) {
+        let _ = std::fs::remove_file(self.unlock_path(tenant));
+    }
+
     fn unit_config(&self, t: &Tenant, launcher: Vec<String>) -> TenantUnitConfig {
         TenantUnitConfig {
             tenant: t.name.clone(),
@@ -281,6 +320,7 @@ impl Supervisor {
             executor_bin: self.cfg.executor_bin.clone(),
             internal_api_token: self.cfg.internal_api_token.clone(),
             admin_credential: t.admin_credential.clone(),
+            unlock_passphrase_file: None,
             launcher,
         }
     }
@@ -376,7 +416,7 @@ impl Supervisor {
                     };
                     if cleared {
                         inner.stopped = None;
-                        self.set_view(&t, Phase::Suspended, None, None, None);
+                        self.set_view(&t, Phase::Stopped, None, None, None);
                         self.persist();
                     }
                     if inner.running.is_none() {
@@ -386,19 +426,10 @@ impl Supervisor {
                 let api_port = self.ensure(&t, true).await?;
                 Ok(NodeReply::Ready { api_port })
             }
-            NodeRequest::Suspend { tenant, epoch } => {
-                let t = self.admit(&tenant, epoch, false)?;
-                let snapshot = self.stop_tenant(&t, StopReason::Idle, None, false).await?;
-                Ok(NodeReply::Suspended(snapshot.ok_or_else(|| {
-                    NodeError::Other("the tenant was active again".into())
-                })?))
-            }
             NodeRequest::Drain { tenant, epoch } => {
                 let t = self.admit(&tenant, epoch, false)?;
-                let snapshot = self.stop_tenant(&t, StopReason::Move, None, true).await?;
-                Ok(NodeReply::Drained(snapshot.ok_or_else(|| {
-                    NodeError::Other("the tenant was active again".into())
-                })?))
+                let snapshot = self.stop_tenant(&t, StopReason::Move, true).await?;
+                Ok(NodeReply::Drained(snapshot))
             }
             NodeRequest::Release { tenant, epoch } => {
                 let t = self.admit(&tenant, epoch, false)?;
@@ -475,21 +506,28 @@ impl Supervisor {
         }
     }
 
-    /// A client connection to `tenant`: wakes it if needed and returns its loopback port with a
-    /// guard that counts the connection as activity until it drops. A tenant the node does not
-    /// know, or that is drained, limited or failed, is refused.
-    pub async fn connection(
-        self: &Arc<Self>,
-        tenant: &str,
-    ) -> Result<(u16, ConnectionGuard), NodeError> {
+    /// The loopback port a client connection to `tenant` goes to. A tenant the node does not
+    /// know, or that is drained, limited, failed or not running now (restarting, or not started
+    /// yet) is refused: a connection never starts an executor.
+    pub fn connection(&self, tenant: &str) -> Result<u16, NodeError> {
         if let Some(fence) = &self.fence {
             fence.admits(tenant)?;
         }
         let t = self.known(tenant)?;
-        // Before the wake: an idle check that runs meanwhile sees the connection.
-        let guard = t.activity.open_connection();
-        let port = self.ensure(&t, false).await?;
-        Ok((port, guard))
+        let view = t.view.lock().unwrap();
+        match (view.phase, view.api_port) {
+            (Phase::Running, Some(port)) => Ok(port),
+            (Phase::Drained, _) => Err(NodeError::Drained(tenant.to_string())),
+            (Phase::Limited, _) => Err(NodeError::Limited {
+                tenant: tenant.to_string(),
+                reason: view.reason.clone().unwrap_or_default(),
+            }),
+            (Phase::Failed, _) => Err(NodeError::Failed {
+                tenant: tenant.to_string(),
+                reason: view.reason.clone().unwrap_or_default(),
+            }),
+            _ => Err(NodeError::NotRunning(tenant.to_string())),
+        }
     }
 
     fn set_view(
@@ -555,7 +593,11 @@ impl Supervisor {
             self.unit_seq.fetch_add(1, Ordering::Relaxed)
         );
         let launch = limits::launch(&self.cfg.limits, &self.capability, &unit);
-        let cfg = self.unit_config(t, launch.launcher.clone());
+        let mut cfg = self.unit_config(t, launch.launcher.clone());
+        cfg.unlock_passphrase_file = Some(
+            self.write_unlock_file(&t.name)
+                .map_err(|e| NodeError::Other(format!("unlock file of {}: {e}", t.name)))?,
+        );
         let data_path = cfg.data_path.clone();
         let has_state = data_path.join("ad4m_db.sqlite").is_file();
         let last_snapshot = t.persisted.lock().unwrap().last_snapshot.clone();
@@ -579,6 +621,24 @@ impl Supervisor {
                 other => other,
             }
         };
+        // The child is up; its agent must be unlocked before the instance counts as running.
+        let started = match started {
+            Ok(handle) => {
+                let passphrase = instance_unlock_passphrase(&self.cfg.tenant_secret, &t.name);
+                match tenant_unit::settle_agent(handle.api_port, &t.admin_credential, &passphrase)
+                    .await
+                {
+                    Ok(()) => Ok(handle),
+                    Err(e) => {
+                        if let Err(kill) = tenant_unit::kill(handle).await {
+                            log::warn!("node: tenant {}: {kill}", t.name);
+                        }
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
         match started {
             Ok(handle) => {
                 let api_port = handle.api_port;
@@ -592,12 +652,11 @@ impl Supervisor {
                     started: Instant::now(),
                 });
                 inner.restart_wanted = false;
-                // A tenant just woken is not idle.
-                t.activity.touch();
                 self.set_view(t, Phase::Running, None, Some(api_port), Some(pid));
                 Ok(api_port)
             }
             Err(e) => {
+                self.forget_unlock(&t.name);
                 let reason = error_text(&e);
                 inner.failures += 1;
                 if inner.failures >= self.cfg.max_failures {
@@ -612,7 +671,7 @@ impl Supervisor {
                 let phase = if inner.restart_wanted {
                     Phase::Restarting
                 } else {
-                    Phase::Suspended
+                    Phase::Stopped
                 };
                 self.set_view(t, phase, Some(reason.clone()), None, None);
                 Err(NodeError::Other(format!(
@@ -628,6 +687,7 @@ impl Supervisor {
         let Some(running) = inner.running.take() else {
             return;
         };
+        self.forget_unlock(&t.name);
         let lived = running.started.elapsed();
         let unit_result = match &running.unit {
             Some(unit) => limits::take_unit_result(unit).await,
@@ -676,46 +736,40 @@ impl Supervisor {
         }));
     }
 
-    /// Stops the tenant, snapshots it and returns the reference. With `only_if_idle_for`, a
-    /// tenant that was called since is left running and the answer is `None`. `drain` also
-    /// refuses the tenant from now on; its folder stays until [`Self::release`].
+    /// Stops the tenant, snapshots it and returns the reference. `drain` also refuses the
+    /// tenant from now on; its folder stays until [`Self::release`].
     async fn stop_tenant(
         self: &Arc<Self>,
         t: &Arc<Tenant>,
         reason: StopReason,
-        only_if_idle_for: Option<Duration>,
         drain: bool,
-    ) -> Result<Option<SnapshotRef>, NodeError> {
+    ) -> Result<SnapshotRef, NodeError> {
         let _uploading = t.uploading.lock().await;
         let mut inner = t.inner.lock().await;
         let drained = t.persisted.lock().unwrap().drained_at.is_some();
         if drained {
             // Draining twice answers with the snapshot the first one made.
             return match (drain, t.persisted.lock().unwrap().last_snapshot.clone()) {
-                (true, Some(snapshot)) => Ok(Some(snapshot)),
+                (true, Some(snapshot)) => Ok(snapshot),
                 _ => Err(NodeError::Drained(t.name.clone())),
             };
-        }
-        if let Some(min) = only_if_idle_for {
-            if inner.running.is_none() || t.activity.idle_for() < min {
-                return Ok(None);
-            }
         }
         inner.restart_wanted = false;
         let snapshot = match inner.running.take() {
             Some(running) => {
                 let unit = running.unit.clone();
                 let stopped = tenant_unit::stop(running.handle, reason).await;
+                self.forget_unlock(&t.name);
                 if let Some(unit) = unit {
                     limits::take_unit_result(&unit).await;
                 }
                 stopped.map_err(|e| {
-                    self.set_view(t, Phase::Suspended, Some(error_text(&e)), None, None);
+                    self.set_view(t, Phase::Stopped, Some(error_text(&e)), None, None);
                     NodeError::Other(format!("stopping tenant {}: {e}", t.name))
                 })?
             }
             None => {
-                // Already stopped (suspended, limited, failed): the folder is still the truth.
+                // Already stopped (not started yet, limited, failed): the folder is still the truth.
                 let data_path = self.data_path(&t.name);
                 if !data_path.join("ad4m_db.sqlite").is_file() {
                     let known = t.persisted.lock().unwrap().last_snapshot.clone();
@@ -751,59 +805,33 @@ impl Supervisor {
         if drain {
             self.set_view(t, Phase::Drained, None, None, None);
         } else {
-            self.set_view(t, Phase::Suspended, None, None, None);
+            self.set_view(t, Phase::Stopped, None, None, None);
         }
         self.persist();
-        Ok(Some(snapshot))
+        Ok(snapshot)
     }
 
-    /// One look at the tenants that are idle: suspends those the policy says to.
-    async fn sweep(self: &Arc<Self>) {
-        let Some(after) = self.cfg.idle.after() else {
-            return;
-        };
+    /// Starts every tenant that should run and does not: after a node restart, or when a lease
+    /// that lapsed came back. The monitor starts it, with backoff. A tenant that is drained,
+    /// limited, failed, restarting or running is left alone, as is one the fence does not admit.
+    async fn resume_stopped(self: &Arc<Self>) {
         let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
         for t in tenants {
-            let port = {
-                let view = t.view.lock().unwrap();
-                match (view.phase, view.api_port) {
-                    (Phase::Running, Some(port)) => port,
-                    _ => continue,
-                }
-            };
-            if t.activity.idle_for() < after {
+            if t.view.lock().unwrap().phase != Phase::Stopped || self.admits(&t.name).is_err() {
                 continue;
             }
-            if self.cfg.idle.checks_triggers() {
-                if t.trigger_hold_until
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|until| Instant::now() < until)
-                {
-                    continue;
-                }
-                let triggers = read_triggers(&self.http, port, &t.admin_credential).await;
-                let keep = match triggers {
-                    Ok(triggers) => triggers.any(),
-                    Err(e) => {
-                        // A tenant that cannot say what it holds is not suspended.
-                        log::warn!("node: tenant {}: triggers unreadable: {e}", t.name);
-                        true
-                    }
-                };
-                if keep {
-                    *t.trigger_hold_until.lock().unwrap() = Some(Instant::now() + after);
-                    continue;
-                }
-            }
-            match self
-                .stop_tenant(&t, StopReason::Idle, Some(after), false)
-                .await
+            let mut inner = t.inner.lock().await;
+            let drained = t.persisted.lock().unwrap().drained_at.is_some();
+            if drained
+                || inner.running.is_some()
+                || inner.stopped.is_some()
+                || t.view.lock().unwrap().phase != Phase::Stopped
             {
-                Ok(Some(_)) => log::info!("node: tenant {} suspended (idle)", t.name),
-                Ok(None) => {}
-                Err(e) => log::warn!("node: suspending tenant {}: {e}", t.name),
+                continue;
             }
+            inner.restart_wanted = true;
+            self.set_view(&t, Phase::Restarting, None, None, None);
+            self.spawn_monitor(&t, &mut inner);
         }
     }
 
@@ -811,14 +839,14 @@ impl Supervisor {
     pub fn status(&self) -> NodeStatus {
         let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
         let mut running = 0u32;
-        let mut suspended = 0u32;
+        let mut stopped = 0u32;
         let mut rows = Vec::new();
         for t in tenants {
             let view = t.view.lock().unwrap();
             match view.phase {
                 Phase::Running => running += 1,
                 Phase::Drained => {}
-                _ => suspended += 1,
+                _ => stopped += 1,
             }
             rows.push(TenantStatus {
                 tenant: t.name.clone(),
@@ -831,11 +859,6 @@ impl Supervisor {
                 restarts: view.restarts,
                 last_start: view.last_start.map(|(timings, _)| timings),
                 last_start_ms: view.last_start.map(|(_, total)| total),
-                held_by_triggers: t
-                    .trigger_hold_until
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|until| Instant::now() < until),
             });
         }
         let mut system = sysinfo::System::new();
@@ -853,7 +876,7 @@ impl Supervisor {
         NodeStatus {
             memory_free_mb: (system.available_memory() / (1024 * 1024)).min(u32::MAX as u64) as u32,
             running,
-            suspended,
+            stopped,
             disk_free_mb: disk_free / (1024 * 1024),
             limits: self.enforcement(),
             tenants: rows,
@@ -942,13 +965,14 @@ impl Supervisor {
             if let Err(e) = tenant_unit::kill(running.handle).await {
                 log::warn!("node: fencing tenant {}: {e}", t.name);
             }
+            self.forget_unlock(&t.name);
             if let Some(unit) = unit {
                 limits::take_unit_result(&unit).await;
             }
             log::warn!("node: tenant {} stopped by the fence", t.name);
             self.set_view(
                 t,
-                Phase::Suspended,
+                Phase::Stopped,
                 Some("fenced: the node holds no lease for it".into()),
                 None,
                 None,
@@ -983,20 +1007,17 @@ impl Supervisor {
         limits::launch(&self.cfg.limits, &self.capability, "report").enforcement
     }
 
-    /// Stops the idle sweep and every running tenant, each with a snapshot.
+    /// Stops the reconcile loop and every running tenant, each with a snapshot.
     pub async fn shutdown(self: &Arc<Self>) {
-        if let Some(sweeper) = self.sweeper.lock().unwrap().take() {
-            sweeper.abort();
-        }
-        if let Some(fencer) = self.fencer.lock().unwrap().take() {
-            fencer.abort();
+        if let Some(reconciler) = self.reconciler.lock().unwrap().take() {
+            reconciler.abort();
         }
         if let Some(uploader) = self.uploader.lock().unwrap().take() {
             uploader.abort();
         }
         let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
         let stops = tenants.iter().map(|t| async move {
-            if let Err(e) = self.stop_tenant(t, StopReason::Shutdown, None, false).await {
+            if let Err(e) = self.stop_tenant(t, StopReason::Shutdown, false).await {
                 log::warn!("node: stopping tenant {} at shutdown: {e}", t.name);
             }
         });
@@ -1021,26 +1042,15 @@ async fn upload_loop(weak: Weak<Supervisor>) {
     }
 }
 
-async fn fence_loop(weak: Weak<Supervisor>) {
+async fn reconcile_loop(weak: Weak<Supervisor>) {
     loop {
         let Some(supervisor) = weak.upgrade() else {
             return;
         };
         supervisor.enforce_fence().await;
+        supervisor.resume_stopped().await;
         drop(supervisor);
         tokio::time::sleep(FENCE_POLL).await;
-    }
-}
-
-async fn sweep_loop(weak: Weak<Supervisor>) {
-    loop {
-        let Some(supervisor) = weak.upgrade() else {
-            return;
-        };
-        let interval = supervisor.cfg.sweep_interval;
-        supervisor.sweep().await;
-        drop(supervisor);
-        tokio::time::sleep(interval).await;
     }
 }
 

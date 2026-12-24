@@ -2,16 +2,14 @@
 //!
 //! The gateway connects upstream **before** it accepts the client's upgrade, so a call held
 //! past its deadline ends as `429 overloaded` and not as a socket that never answers. After
-//! that it relays frames both ways and keeps what it needs to rebuild the upstream:
-//! the last `events.watch` and the live queries (`perspective.subscribe`) that were answered.
+//! that it relays frames both ways and keeps nothing of them.
 //!
-//! When the upstream is lost because the tenant moved or failed over (EOF, an error, or a close
-//! with 1001/1012/1013), the session fails the calls in flight with a 503 error frame, asks the
-//! router for the tenant's new node, opens a new upstream and replays the watch and the live
-//! queries. The replies to the replay are swallowed (the client never asked for them); the
-//! client gets the `lagged` frame of the events socket, which tells a client to resync its live
-//! queries. The client's socket stays open. When no node is ready within the hold deadline the
-//! client socket closes with 1013.
+//! When the upstream is lost because the instance moved or failed over (EOF, an error, or a
+//! close with 1001/1012/1013), the gateway closes the client's socket with 1012 and forgets the
+//! route. The SDK reconnects on any such close, sends its event watch again and opens its live
+//! queries again (`core/src/apiClient.ts` `_onOpen`, `core/src/perspectives/LiveQuery.ts`
+//! `onReconnect`); the new connection is held by the router until the new node is ready, as
+//! any other call is.
 
 use super::fanin::Metrics;
 use super::router::{HoldReason, NodeRouter, Outcome, Route};
@@ -19,8 +17,6 @@ use super::{hop_by_hop, Forward, GatewayError};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -31,142 +27,15 @@ use tokio_tungstenite::tungstenite::{self, Message as UpMessage};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type UpSink = futures::stream::SplitSink<Upstream, UpMessage>;
-type UpStream = futures::stream::SplitStream<Upstream>;
+
+/// The close code that tells a client to connect again: the service restarts.
+const CLOSE_RESTART: u16 = 1012;
 
 /// What a session needs of the gateway.
 pub struct Dials {
     pub router: Arc<NodeRouter>,
     pub metrics: Arc<Metrics>,
     pub hold_deadline: Duration,
-}
-
-/// A live query the client opened, as `perspective.subscribe` took it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveQuery {
-    pub subscription_id: String,
-    pub params: Value,
-}
-
-/// What the gateway knows of one client connection.
-#[derive(Debug, Clone)]
-pub struct GatewaySession {
-    pub conn: u64,
-    pub tenant: String,
-    pub node: String,
-    pub epoch: u64,
-    /// The `params` of the last `events.watch` that was answered.
-    pub event_filter: Option<Value>,
-    pub live_queries: Vec<LiveQuery>,
-}
-
-/// A request of the client that the session waits the reply of.
-enum Pending {
-    Watch(Value),
-    Unwatch,
-    Subscribe(LiveQuery),
-    Dispose(String),
-    Other,
-}
-
-struct Tracker {
-    session: GatewaySession,
-    /// Requests sent upstream and not yet answered, by their `id`.
-    in_flight: HashMap<String, Pending>,
-    /// Ids of the frames the gateway sent itself to rebuild the upstream.
-    replaying: HashSet<String>,
-    replay_seq: u64,
-}
-
-impl Tracker {
-    /// Notes a request frame of the client.
-    fn request(&mut self, text: &str) {
-        let Ok(frame) = serde_json::from_str::<Value>(text) else {
-            return;
-        };
-        let (Some(id), Some(kind)) = (
-            frame.get("id").and_then(Value::as_str),
-            frame.get("type").and_then(Value::as_str),
-        ) else {
-            return;
-        };
-        let params = frame.get("params").cloned().unwrap_or(Value::Null);
-        let pending = match kind {
-            "events.watch" => Pending::Watch(params),
-            "events.unwatch" => Pending::Unwatch,
-            "perspective.subscribe" => match params.get("subscriptionId").and_then(Value::as_str) {
-                Some(sub) => Pending::Subscribe(LiveQuery {
-                    subscription_id: sub.to_string(),
-                    params,
-                }),
-                None => Pending::Other,
-            },
-            "perspective.disposeQuery" => {
-                match params.get("subscriptionId").and_then(Value::as_str) {
-                    Some(sub) => Pending::Dispose(sub.to_string()),
-                    None => Pending::Other,
-                }
-            }
-            _ => Pending::Other,
-        };
-        self.in_flight.insert(id.to_string(), pending);
-    }
-
-    /// Notes a reply frame of the upstream. `true`: the gateway asked for it, drop it.
-    fn reply(&mut self, text: &str) -> bool {
-        let Ok(frame) = serde_json::from_str::<Value>(text) else {
-            return false;
-        };
-        let Some(id) = frame.get("id").and_then(Value::as_str) else {
-            return false;
-        };
-        if self.replaying.remove(id) {
-            if frame.get("error").is_some() {
-                log::warn!(
-                    "gateway: replay {id} for {} was refused: {frame}",
-                    self.session.tenant
-                );
-            }
-            return true;
-        }
-        let Some(pending) = self.in_flight.remove(id) else {
-            return false;
-        };
-        if frame.get("error").is_some() {
-            return false;
-        }
-        let s = &mut self.session;
-        match pending {
-            Pending::Watch(params) => s.event_filter = Some(params),
-            Pending::Unwatch => s.event_filter = None,
-            Pending::Subscribe(q) => {
-                s.live_queries
-                    .retain(|l| l.subscription_id != q.subscription_id);
-                s.live_queries.push(q);
-            }
-            Pending::Dispose(sub) => s.live_queries.retain(|l| l.subscription_id != sub),
-            Pending::Other => {}
-        }
-        false
-    }
-
-    /// The frames that rebuild the upstream, with their ids noted as replays.
-    fn replay_frames(&mut self) -> Vec<String> {
-        let mut frames = Vec::new();
-        let mut next = |kind: &str, params: Value, this: &mut Tracker| {
-            this.replay_seq += 1;
-            let id = format!("gw-replay-{}", this.replay_seq);
-            this.replaying.insert(id.clone());
-            frames.push(json!({"id": id, "type": kind, "params": params}).to_string());
-        };
-        if let Some(filter) = self.session.event_filter.clone() {
-            next("events.watch", filter, self);
-        }
-        for q in self.session.live_queries.clone() {
-            next("perspective.subscribe", q.params, self);
-        }
-        frames
-    }
 }
 
 fn up_message(m: Message) -> UpMessage {
@@ -199,7 +68,7 @@ fn client_message(m: UpMessage) -> Option<Message> {
     })
 }
 
-/// A close the executor sends when it goes away: the tenant moves, the node stops, the
+/// A close the executor sends when it goes away: the instance moves, the node stops, the
 /// executor is overloaded. Any other close is the executor's answer to the client.
 fn closes_for_a_move(frame: &Option<tungstenite::protocol::CloseFrame>) -> bool {
     use tungstenite::protocol::frame::coding::CloseCode;
@@ -214,8 +83,7 @@ fn closes_for_a_move(frame: &Option<tungstenite::protocol::CloseFrame>) -> bool 
 /// How long one try of an upstream connection may take before the route is asked for again.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One try of a connection on `route`: the same path, query and headers the client sent, minus
-/// the platform token.
+/// One try of a connection on `route`: the same path, query and headers the client sent.
 async fn connect_once(
     route: &Route,
     forward: &Forward,
@@ -275,7 +143,6 @@ async fn dial(
 pub(crate) async fn open(
     ws: WebSocketUpgrade,
     dials: Dials,
-    conn: u64,
     forward: Forward,
     peer: SocketAddr,
 ) -> Response {
@@ -283,7 +150,7 @@ pub(crate) async fn open(
         Ok(up) => up,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    ws.on_upgrade(move |socket| relay(socket, upstream, route, dials, conn, forward, peer))
+    ws.on_upgrade(move |socket| relay(socket, upstream, route, dials, forward))
 }
 
 struct OpenGuard(Arc<Metrics>);
@@ -304,27 +171,11 @@ async fn relay(
     upstream: Upstream,
     route: Route,
     dials: Dials,
-    conn: u64,
     forward: Forward,
-    peer: SocketAddr,
 ) {
     dials.metrics.connections_open.fetch_add(1, Relaxed);
     dials.metrics.connections_total.fetch_add(1, Relaxed);
     let _open = OpenGuard(dials.metrics.clone());
-    let mut tracker = Tracker {
-        session: GatewaySession {
-            conn,
-            tenant: forward.tenant.clone(),
-            node: route.node.clone(),
-            epoch: route.epoch,
-            event_filter: None,
-            live_queries: Vec::new(),
-        },
-        in_flight: HashMap::new(),
-        replaying: HashSet::new(),
-        replay_seq: 0,
-    };
-    let mut route = route;
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut up_tx, mut up_rx) = upstream.split();
     loop {
@@ -338,9 +189,6 @@ async fn relay(
                 return;
             }
             Event::Client(Some(Ok(message))) => {
-                if let Message::Text(text) = &message {
-                    tracker.request(text.as_str());
-                }
                 let closing = matches!(message, Message::Close(_));
                 let sent = up_tx.send(up_message(message)).await;
                 if closing {
@@ -350,21 +198,14 @@ async fn relay(
                 sent.is_err()
             }
             Event::Upstream(Some(Ok(message))) => {
-                let moved = matches!(&message, UpMessage::Close(f) if closes_for_a_move(f));
-                let closing = matches!(message, UpMessage::Close(_));
-                let swallow = match &message {
-                    UpMessage::Text(text) => tracker.reply(text.as_str()),
-                    _ => false,
-                };
-                if moved {
+                if matches!(&message, UpMessage::Close(f) if closes_for_a_move(f)) {
                     true
                 } else {
-                    if !swallow {
-                        if let Some(out) = client_message(message) {
-                            if client_tx.send(out).await.is_err() {
-                                let _ = up_tx.close().await;
-                                return;
-                            }
+                    let closing = matches!(message, UpMessage::Close(_));
+                    if let Some(out) = client_message(message) {
+                        if client_tx.send(out).await.is_err() {
+                            let _ = up_tx.close().await;
+                            return;
                         }
                     }
                     if closing {
@@ -375,168 +216,15 @@ async fn relay(
             }
             Event::Upstream(None) | Event::Upstream(Some(Err(_))) => true,
         };
-        if !lost {
-            continue;
-        }
-        let started = Instant::now();
-        // Calls in flight cannot be answered by the new node: tell the client now.
-        for (id, _) in tracker.in_flight.drain() {
-            let frame = json!({"id": id, "error": {"code": 503,
-                "message": "the tenant moved while the call was in flight; send it again"}});
+        if lost {
+            dials.router.invalidate(&forward.tenant, &route);
             let _ = client_tx
-                .send(Message::Text(frame.to_string().as_str().into()))
+                .send(Message::Close(Some(CloseFrame {
+                    code: CLOSE_RESTART,
+                    reason: "the instance moved, reconnect".into(),
+                })))
                 .await;
+            return;
         }
-        tracker.replaying.clear();
-        dials.router.invalidate(&forward.tenant, &route);
-        match reconnect(&dials, &forward, peer, &mut tracker, &mut client_tx).await {
-            Ok((tx, rx, new_route)) => {
-                (up_tx, up_rx, route) = (tx, rx, new_route);
-                tracker.session.node = route.node.clone();
-                tracker.session.epoch = route.epoch;
-                dials
-                    .metrics
-                    .resubscribed(started.elapsed().as_millis() as u64);
-            }
-            Err(why) => {
-                log::warn!(
-                    "gateway: conn {conn} of {} cannot resume: {why}",
-                    forward.tenant
-                );
-                let _ = client_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: 1013,
-                        reason: "the tenant is not available, reconnect".into(),
-                    })))
-                    .await;
-                return;
-            }
-        }
-    }
-}
-
-/// A new upstream on the tenant's new node with the watch and the live queries replayed.
-async fn reconnect(
-    dials: &Dials,
-    forward: &Forward,
-    peer: SocketAddr,
-    tracker: &mut Tracker,
-    client_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
-) -> Result<(UpSink, UpStream, Route), String> {
-    let deadline = Instant::now() + dials.hold_deadline;
-    let (upstream, route) = dials
-        .router
-        .run(&forward.tenant, deadline, |route| {
-            let forward = forward.clone();
-            async move { connect_once(&route, &forward, peer).await }
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let (mut tx, mut rx) = upstream.split();
-    let frames = tracker.replay_frames();
-    let replayed = !tracker.session.live_queries.is_empty();
-    for frame in frames {
-        tx.send(UpMessage::text(frame))
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    // Wait for the replies; events that come meanwhile still go to the client.
-    while !tracker.replaying.is_empty() {
-        let next = tokio::time::timeout_at(deadline.into(), rx.next())
-            .await
-            .map_err(|_| "the replay was not answered in time".to_string())?;
-        match next {
-            Some(Ok(UpMessage::Text(text))) => {
-                if !tracker.reply(text.as_str()) {
-                    client_tx
-                        .send(Message::Text(text.as_str().into()))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            Some(Ok(_)) => {}
-            Some(Err(e)) => return Err(e.to_string()),
-            None => return Err("the new node closed during the replay".into()),
-        }
-    }
-    if replayed {
-        client_tx
-            .send(Message::Text(
-                crate::api::events_ws::QUERY_UPDATES_LAGGED.into(),
-            ))
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok((tx, rx, route))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tracker() -> Tracker {
-        Tracker {
-            session: GatewaySession {
-                conn: 1,
-                tenant: "acme".into(),
-                node: "n1".into(),
-                epoch: 1,
-                event_filter: None,
-                live_queries: Vec::new(),
-            },
-            in_flight: HashMap::new(),
-            replaying: HashSet::new(),
-            replay_seq: 0,
-        }
-    }
-
-    #[test]
-    fn a_watch_and_a_live_query_are_kept_once_answered_and_dropped_when_disposed() {
-        let mut t = tracker();
-        t.request(r#"{"id":"1","type":"events.watch","params":{"link-added":null}}"#);
-        assert_eq!(t.session.event_filter, None, "not before the reply");
-        assert!(!t.reply(r#"{"id":"1","result":null}"#));
-        assert_eq!(t.session.event_filter, Some(json!({"link-added": null})));
-
-        t.request(r#"{"id":"2","type":"perspective.subscribe","params":{"uuid":"p","subscriptionId":"s1","sparql":"x"}}"#);
-        t.request(r#"{"id":"3","type":"perspective.subscribe","params":{"uuid":"p","subscriptionId":"s2","sparql":"y"}}"#);
-        assert!(!t.reply(r#"{"id":"2","result":[]}"#));
-        assert!(!t.reply(r#"{"id":"3","error":{"code":400,"message":"bad"}}"#));
-        assert_eq!(
-            t.session.live_queries.len(),
-            1,
-            "a refused subscribe is not kept"
-        );
-
-        t.request(r#"{"id":"4","type":"perspective.disposeQuery","params":{"uuid":"p","subscriptionId":"s1"}}"#);
-        t.reply(r#"{"id":"4","result":true}"#);
-        assert!(t.session.live_queries.is_empty());
-
-        t.request(r#"{"id":"5","type":"events.unwatch","params":null}"#);
-        t.reply(r#"{"id":"5","result":null}"#);
-        assert_eq!(t.session.event_filter, None);
-    }
-
-    #[test]
-    fn replay_frames_carry_the_kept_state_and_their_replies_are_swallowed() {
-        let mut t = tracker();
-        t.session.event_filter = Some(json!({"link-added": ["p"]}));
-        t.session.live_queries.push(LiveQuery {
-            subscription_id: "s1".into(),
-            params: json!({"uuid": "p", "subscriptionId": "s1", "sparql": "x"}),
-        });
-        let frames = t.replay_frames();
-        assert_eq!(frames.len(), 2);
-        let first: Value = serde_json::from_str(&frames[0]).unwrap();
-        assert_eq!(first["type"], "events.watch");
-        assert_eq!(first["params"], json!({"link-added": ["p"]}));
-        assert!(t.reply(r#"{"id":"gw-replay-1","result":null}"#));
-        assert!(t.reply(r#"{"id":"gw-replay-2","result":[]}"#));
-        assert!(t.replaying.is_empty());
-        assert!(
-            !t.reply(r#"{"id":"gw-replay-1","result":null}"#),
-            "a reply is swallowed once"
-        );
     }
 }

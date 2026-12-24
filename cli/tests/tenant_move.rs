@@ -1,7 +1,9 @@
 //! Moving a tenant between nodes and failing it over, with real processes over real sockets:
 //! the hosting backend, the directory, two node agents with one executor child per tenant, the
-//! gateway in front, and clients that are raw WebSockets with a platform token signed by a
-//! throwaway Ed25519 key.
+//! gateway in front, and clients that are raw WebSockets. A client reaches its instance as it
+//! would reach a self-hosted executor: the executor's own credential, and the instance's host
+//! name (`<instance>.<base domain>`) on the gateway's port. No client ever unlocks an agent: the
+//! node unlocks every instance it starts, at first start, after a move and after a failover.
 //!
 //! A client writes through the gateway all the time. A write counts as acknowledged when its
 //! reply came back without an error; every acknowledged private write must be on the tenant
@@ -14,9 +16,6 @@
 //! 3) and `failover_time`.
 #![cfg(unix)]
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use ed25519_dalek::{Signer, SigningKey};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -26,8 +25,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -37,9 +38,7 @@ const CONTROL_TOKEN: &str = "throwaway-control-token";
 const NODE_TOKEN: &str = "throwaway-directory-node-token";
 const GATEWAY_TOKEN: &str = "throwaway-directory-gateway-token";
 const METRICS_TOKEN: &str = "throwaway-gateway-metrics-token";
-const PASSPHRASE: &str = "throwaway-passphrase";
-const ISSUER: &str = "https://platform.test";
-const AUDIENCE: &str = "ad4m-gateway";
+const BASE_DOMAIN: &str = "gw.test";
 const EXECUTOR: &str = env!("CARGO_BIN_EXE_ad4m-executor");
 const POLL: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_secs(180);
@@ -49,13 +48,6 @@ const PACE: Duration = Duration::from_millis(10);
 const TENANT: &str = "acme";
 /// Seconds between the live snapshots of the tests that fail a node over.
 const SNAPSHOT_SECS: u64 = 2;
-
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
 
 /// Polls (every 100 ms) until `f` has a value.
 async fn wait_for<T, F: Future<Output = Option<T>>>(
@@ -228,6 +220,28 @@ impl Dir {
         body["value"].clone()
     }
 
+    /// Registers `tenant`, as the hosting backend does when a team is created; once a node has
+    /// heartbeat, the node runs it, unlocked.
+    async fn register_when_nodes_are_known(&self, tenant: &str) -> Value {
+        wait_for("a node to take the tenant", DEADLINE, || async {
+            let body = self
+                .gateway(json!({"type": "register", "tenant": tenant,
+                    "need": {"memoryMb": 128}}))
+                .await;
+            match body["type"].as_str() {
+                Some("placed") => Some(body["value"].clone()),
+                _ if body["value"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("no node")) =>
+                {
+                    None
+                }
+                _ => panic!("register {tenant}: {body}"),
+            }
+        })
+        .await
+    }
+
     /// Moves `tenant` to `to`: the directory's reply (`moved` or `refused`).
     async fn move_tenant(&self, tenant: &str, to: &str) -> Value {
         self.gateway(json!({"type": "moveTenant", "tenant": tenant, "to": to}))
@@ -262,7 +276,6 @@ impl Node {
             .arg(data_root)
             .arg("--hosting-backend-url")
             .arg(format!("http://127.0.0.1:{}", backend.port))
-            .args(["--idle", "never", "--sweep-secs", "1"])
             .args(["--snapshot-interval-secs", &snapshot_secs.to_string()])
             .arg("--ports-file")
             .arg(&ports)
@@ -313,12 +326,15 @@ impl Node {
         self.data_root.join(tenant)
     }
 
-    fn direct_ws_url(&self, tenant: &str) -> String {
-        format!(
-            "ws://127.0.0.1:{}/t/{tenant}/api/v1/ws?token={}",
-            self.proxy,
-            urlencoding::encode(&admin_credential(tenant))
-        )
+    fn direct_ws_url(&self, tenant: &str) -> Endpoint {
+        Endpoint {
+            url: format!(
+                "ws://127.0.0.1:{}/t/{tenant}/api/v1/ws?token={}",
+                self.proxy,
+                urlencoding::encode(&admin_credential(tenant))
+            ),
+            host: None,
+        }
     }
 
     /// The node's own row of `tenant`, from its control socket; `Null` for a tenant it does not
@@ -428,46 +444,6 @@ impl Fleet {
     }
 }
 
-/// The platform: a throwaway signing key and its JWKS file.
-struct Platform {
-    key: SigningKey,
-    jwks: PathBuf,
-    _dir: tempfile::TempDir,
-}
-
-impl Platform {
-    fn new() -> Platform {
-        let dir = tempfile::tempdir().unwrap();
-        let key = SigningKey::from_bytes(&[7u8; 32]);
-        let jwks = dir.path().join("jwks.json");
-        std::fs::write(
-            &jwks,
-            json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1",
-                "x": URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())}]})
-            .to_string(),
-        )
-        .unwrap();
-        Platform {
-            key,
-            jwks,
-            _dir: dir,
-        }
-    }
-
-    fn token(&self, tenant: &str) -> String {
-        let now = unix_secs();
-        let head = URL_SAFE_NO_PAD
-            .encode(json!({"alg": "EdDSA", "typ": "at+jwt", "kid": "k1"}).to_string());
-        let body = URL_SAFE_NO_PAD.encode(
-            json!({"iss": ISSUER, "aud": AUDIENCE, "sub": tenant, "did": "did:key:zthrowaway",
-                   "sid": "session-1", "jti": format!("jti-{now}"), "iat": now, "exp": now + 3600})
-            .to_string(),
-        );
-        let sig = self.key.sign(format!("{head}.{body}").as_bytes());
-        format!("{head}.{body}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
-    }
-}
-
 /// `ad4m-executor gateway`.
 struct Gateway {
     child: Child,
@@ -476,15 +452,13 @@ struct Gateway {
 }
 
 impl Gateway {
-    fn start(dir: &Dir, platform: &Platform) -> Gateway {
+    fn start(dir: &Dir) -> Gateway {
         let work = tempfile::tempdir().unwrap();
         let ports = work.path().join("ports.json");
         let mut child = Command::new(EXECUTOR)
             .arg("gateway")
             .args(["--directory-url", &dir.url()])
-            .arg("--jwks")
-            .arg(&platform.jwks)
-            .args(["--issuer", ISSUER, "--audience", AUDIENCE])
+            .args(["--base-domain", BASE_DOMAIN])
             .args(["--hold-ms", &LONG_HOLD_MS.to_string()])
             .arg("--ports-file")
             .arg(&ports)
@@ -505,15 +479,17 @@ impl Gateway {
         }
     }
 
-    /// The URL of the executor's WebSocket as a client of `tenant` dials it: the platform token
-    /// in `access_token`, the executor's own credential in `token`.
-    fn ws_url(&self, platform: &Platform, tenant: &str) -> String {
-        format!(
-            "ws://127.0.0.1:{}/api/v1/ws?access_token={}&token={}",
-            self.port,
-            platform.token(tenant),
-            urlencoding::encode(&admin_credential(tenant))
-        )
+    /// The executor's WebSocket as a client of `tenant` dials it: the executor's own
+    /// credential in `token`, the instance's host name on the gateway's port.
+    fn endpoint(&self, tenant: &str) -> Endpoint {
+        Endpoint {
+            url: format!(
+                "ws://127.0.0.1:{}/api/v1/ws?token={}",
+                self.port,
+                urlencoding::encode(&admin_credential(tenant))
+            ),
+            host: Some(format!("{tenant}.{BASE_DOMAIN}")),
+        }
     }
 }
 
@@ -526,6 +502,13 @@ impl Drop for Gateway {
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Where a client dials: the URL, and the `Host` it names when it is not the URL's.
+#[derive(Clone)]
+struct Endpoint {
+    url: String,
+    host: Option<String>,
+}
+
 /// A raw client of the executor's WebSocket RPC.
 struct Rpc {
     ws: Ws,
@@ -534,8 +517,20 @@ struct Rpc {
 
 impl Rpc {
     /// Opens the socket; `Err` is the HTTP status of a refused upgrade, or the error text.
-    async fn open(url: &str) -> Result<Rpc, String> {
-        match tokio_tungstenite::connect_async(url).await {
+    async fn open(endpoint: &Endpoint) -> Result<Rpc, String> {
+        let mut request = endpoint
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        if let Some(host) = &endpoint.host {
+            request.headers_mut().insert(
+                "host",
+                host.parse()
+                    .map_err(|e: InvalidHeaderValue| e.to_string())?,
+            );
+        }
+        match tokio_tungstenite::connect_async(request).await {
             Ok((ws, _)) => Ok(Rpc { ws, seq: 0 }),
             Err(tungstenite::Error::Http(response)) => {
                 Err(format!("http {}", response.status().as_u16()))
@@ -596,29 +591,18 @@ impl Rpc {
         frame["result"].clone()
     }
 
-    /// First start: generates the agent. After a wake or a move: unlocks it. The executor of a
-    /// node that took the tenant over starts locked, and the client unlocks it again: the node
-    /// holds no passphrase.
+    /// Whether the instance's agent exists and is unlocked. The client never generates or
+    /// unlocks it: the node does, at first start, after a move and after a failover, so a
+    /// client that finds it locked has found a defect.
     async fn try_ready(&mut self) -> Result<(), String> {
-        let limit = Duration::from_secs(60);
-        let status = self.try_call("agent.status", json!({}), limit).await?;
+        let status = self
+            .try_call("agent.status", json!({}), Duration::from_secs(60))
+            .await?;
         let status = &status["result"];
-        if status["isInitialized"] != true {
-            let frame = self
-                .try_call("agent.generate", json!({"passphrase": PASSPHRASE}), limit)
-                .await?;
-            frame.get("error").map_or(Ok(()), |e| Err(e.to_string()))
-        } else if status["isUnlocked"] != true {
-            let frame = self
-                .try_call(
-                    "agent.unlock",
-                    json!({"passphrase": PASSPHRASE, "holochain": false}),
-                    limit,
-                )
-                .await?;
-            frame.get("error").map_or(Ok(()), |e| Err(e.to_string()))
-        } else {
+        if status["isInitialized"] == true && status["isUnlocked"] == true {
             Ok(())
+        } else {
+            Err(format!("the agent is not unlocked: {status}"))
         }
     }
 
@@ -663,12 +647,9 @@ fn written(n: usize) -> (String, String) {
 
 /// A tenant through the gateway, with `perspectives` perspectives of three links each. Returns
 /// the client and the uuids.
-async fn tenant_with(
-    gateway: &Gateway,
-    platform: &Platform,
-    perspectives: usize,
-) -> (Rpc, Vec<String>) {
-    let mut rpc = Rpc::open(&gateway.ws_url(platform, TENANT))
+async fn tenant_with(dir: &Dir, gateway: &Gateway, perspectives: usize) -> (Rpc, Vec<String>) {
+    dir.register_when_nodes_are_known(TENANT).await;
+    let mut rpc = Rpc::open(&gateway.endpoint(TENANT))
         .await
         .expect("the gateway lets the tenant in");
     rpc.ready().await;
@@ -702,8 +683,7 @@ async fn assert_state(rpc: &mut Rpc, uuids: &[String], acked: &[usize]) -> usize
 }
 
 /// A client that writes one link after another through the gateway and records when each was
-/// acknowledged. A write that failed is tried again (after it unlocked the agent, which a
-/// tenant that came back on another node needs); it never counts as acknowledged until its
+/// acknowledged. A write that failed is tried again on a new connection; it never counts as acknowledged until its
 /// reply came without an error.
 struct Writer {
     stop: Arc<AtomicBool>,
@@ -712,7 +692,7 @@ struct Writer {
 }
 
 impl Writer {
-    fn start(url: String, uuid: String) -> Writer {
+    fn start(endpoint: Endpoint, uuid: String) -> Writer {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let count = Arc::new(AtomicUsize::new(0));
@@ -724,7 +704,7 @@ impl Writer {
             let mut failing_since: Option<Instant> = None;
             while !flag.load(Ordering::Relaxed) {
                 if rpc.is_none() {
-                    match Rpc::open(&url).await {
+                    match Rpc::open(&endpoint).await {
                         Ok(r) => rpc = Some(r),
                         Err(_) => {
                             tokio::time::sleep(POLL).await;
@@ -882,14 +862,13 @@ fn summary(label: &str, runs: &[MoveRun]) {
 /// the gateway; every acknowledged write must be there at the end.
 async fn move_under_load(perspectives: usize, moves: usize, filler_mb: usize) -> Vec<MoveRun> {
     let fleet = Fleet::start(0, 300_000);
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform);
-    let (rpc, uuids) = tenant_with(&gateway, &platform, perspectives).await;
+    let gateway = Gateway::start(&fleet.dir);
+    let (rpc, uuids) = tenant_with(&fleet.dir, &gateway, perspectives).await;
     if filler_mb > 0 {
         let node = fleet.node(&fleet.node_of(TENANT).await);
         write_filler(&node.tenant_folder(TENANT).join("filler.bin"), filler_mb);
     }
-    let writer = Writer::start(gateway.ws_url(&platform, TENANT), uuids[0].clone());
+    let writer = Writer::start(gateway.endpoint(TENANT), uuids[0].clone());
     writer.wait_for_more(20).await;
 
     let mut marks = Vec::new();
@@ -905,8 +884,8 @@ async fn move_under_load(perspectives: usize, moves: usize, filler_mb: usize) ->
         .map(|(began, done, report)| finish_run(&acked, *began, *done, report))
         .collect();
 
-    // The tenant after the moves: a new client, the agent unlocked again.
-    let mut again = Rpc::open(&gateway.ws_url(&platform, TENANT))
+    // The tenant after the moves: a new client finds the agent unlocked, with no unlock of its own.
+    let mut again = Rpc::open(&gateway.endpoint(TENANT))
         .await
         .expect("the client comes back");
     again.ready().await;
@@ -1040,12 +1019,11 @@ struct Failover {
 /// snapshot did not hold.
 async fn failover_once() -> Failover {
     let mut fleet = Fleet::start(SNAPSHOT_SECS, 300_000);
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform);
-    let (rpc, uuids) = tenant_with(&gateway, &platform, 1).await;
+    let gateway = Gateway::start(&fleet.dir);
+    let (rpc, uuids) = tenant_with(&fleet.dir, &gateway, 1).await;
     let victim = fleet.node_of(TENANT).await;
     let survivor = Fleet::other(&victim);
-    let writer = Writer::start(gateway.ws_url(&platform, TENANT), uuids[0].clone());
+    let writer = Writer::start(gateway.endpoint(TENANT), uuids[0].clone());
     wait_for_snapshots(fleet.node(&victim), 2).await;
     writer.wait_for_more(20).await;
     let pid = fleet.node(&victim).tenant(TENANT).await["pid"]
@@ -1075,7 +1053,7 @@ async fn failover_once() -> Failover {
     writer.wait_for_more(20).await;
     let acked = writer.finish().await;
 
-    let mut again = Rpc::open(&gateway.ws_url(&platform, TENANT))
+    let mut again = Rpc::open(&gateway.endpoint(TENANT))
         .await
         .expect("the client comes back");
     again.ready().await;
@@ -1149,9 +1127,8 @@ async fn failover_time() {
 #[tokio::test]
 async fn a_node_that_comes_back_after_its_lease_serves_nothing_and_stops_its_tenant() {
     let mut fleet = Fleet::start(1, 300_000);
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform);
-    let (mut rpc, uuids) = tenant_with(&gateway, &platform, 1).await;
+    let gateway = Gateway::start(&fleet.dir);
+    let (mut rpc, uuids) = tenant_with(&fleet.dir, &gateway, 1).await;
     let stale = fleet.node_of(TENANT).await;
     let fresh = Fleet::other(&stale);
     rpc.ok(
@@ -1181,7 +1158,7 @@ async fn a_node_that_comes_back_after_its_lease_serves_nothing_and_stops_its_ten
         },
     )
     .await;
-    let mut moved = Rpc::open(&gateway.ws_url(&platform, TENANT))
+    let mut moved = Rpc::open(&gateway.endpoint(TENANT))
         .await
         .expect("the gateway lets the client in");
     moved.ready().await;
@@ -1248,9 +1225,8 @@ async fn a_node_that_comes_back_after_its_lease_serves_nothing_and_stops_its_ten
 #[tokio::test]
 async fn a_target_killed_during_the_restore_leaves_the_tenant_on_the_source() {
     let mut fleet = Fleet::start(0, 300_000);
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform);
-    let (rpc, uuids) = tenant_with(&gateway, &platform, 1).await;
+    let gateway = Gateway::start(&fleet.dir);
+    let (rpc, uuids) = tenant_with(&fleet.dir, &gateway, 1).await;
     let source = fleet.node_of(TENANT).await;
     let target = Fleet::other(&source);
     let epoch = fleet.dir.resolve(TENANT).await["epoch"].as_u64().unwrap();
@@ -1258,7 +1234,7 @@ async fn a_target_killed_during_the_restore_leaves_the_tenant_on_the_source() {
         &fleet.node(&source).tenant_folder(TENANT).join("filler.bin"),
         300,
     );
-    let writer = Writer::start(gateway.ws_url(&platform, TENANT), uuids[0].clone());
+    let writer = Writer::start(gateway.endpoint(TENANT), uuids[0].clone());
     writer.wait_for_more(20).await;
 
     let target_folder = fleet.node(target).tenant_folder(TENANT);
@@ -1288,7 +1264,7 @@ async fn a_target_killed_during_the_restore_leaves_the_tenant_on_the_source() {
 
     writer.wait_for_more(20).await;
     let acked: Vec<usize> = writer.finish().await.iter().map(|(n, _)| *n).collect();
-    let mut again = Rpc::open(&gateway.ws_url(&platform, TENANT))
+    let mut again = Rpc::open(&gateway.endpoint(TENANT))
         .await
         .expect("the client comes back");
     again.ready().await;
@@ -1299,13 +1275,12 @@ async fn a_target_killed_during_the_restore_leaves_the_tenant_on_the_source() {
 #[tokio::test]
 async fn a_target_that_stops_answering_times_the_move_out_and_the_tenant_runs_on_the_source() {
     let fleet = Fleet::start(0, 8_000);
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform);
-    let (rpc, uuids) = tenant_with(&gateway, &platform, 1).await;
+    let gateway = Gateway::start(&fleet.dir);
+    let (rpc, uuids) = tenant_with(&fleet.dir, &gateway, 1).await;
     let source = fleet.node_of(TENANT).await;
     let target = Fleet::other(&source);
     let epoch = fleet.dir.resolve(TENANT).await["epoch"].as_u64().unwrap();
-    let writer = Writer::start(gateway.ws_url(&platform, TENANT), uuids[0].clone());
+    let writer = Writer::start(gateway.endpoint(TENANT), uuids[0].clone());
     writer.wait_for_more(20).await;
 
     let stopped = fleet.node(target);
@@ -1332,7 +1307,7 @@ async fn a_target_that_stops_answering_times_the_move_out_and_the_tenant_runs_on
     .await;
     writer.wait_for_more(20).await;
     let acked: Vec<usize> = writer.finish().await.iter().map(|(n, _)| *n).collect();
-    let mut again = Rpc::open(&gateway.ws_url(&platform, TENANT))
+    let mut again = Rpc::open(&gateway.endpoint(TENANT))
         .await
         .expect("the client comes back");
     again.ready().await;

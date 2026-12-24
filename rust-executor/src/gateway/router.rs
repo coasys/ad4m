@@ -1,7 +1,8 @@
 //! Which node serves a tenant, and what the gateway does while the answer is not there.
 //!
-//! The gateway asks the directory (`Resolve`, or `Activate` for a tenant no node holds) and keeps
-//! the answer with its epoch until a node refuses it (421, 410) or cannot be reached. A call
+//! The gateway asks the directory (`Resolve`, or `Activate` for a known tenant no node holds)
+//! and keeps the answer with its epoch until a node refuses it (421, 410) or cannot be reached.
+//! A tenant the directory does not know is [`GatewayError::NotFound`]: nothing waits for it. A call
 //! that finds no node ready is **held**: the router asks again, with a [`Backoff`], until the
 //! deadline. At the deadline the call ends with [`GatewayError::Overloaded`] naming what it was
 //! waiting for. No call waits without bound.
@@ -9,7 +10,7 @@
 use super::fanin::Metrics;
 use super::GatewayError;
 use crate::directory::client::DirectoryClient;
-use crate::directory::{DirectoryReply, DirectoryRequest, TenantNeed, TenantPlacement};
+use crate::directory::{DirectoryReply, DirectoryRequest, TenantPlacement};
 use crate::svc_kit::{Backoff, CallError};
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,8 +20,9 @@ use std::time::{Duration, Instant};
 /// What a held call waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldReason {
-    /// The tenant's executor starts: it was suspended, or no node held the tenant yet.
-    Waking,
+    /// The tenant's executor starts: no node held the tenant yet, or the node is starting or
+    /// restarting it.
+    Starting,
     /// The tenant moves from one node to another.
     Moving,
     /// The tenant's node lost its lease and the directory has not placed the tenant again.
@@ -30,7 +32,7 @@ pub enum HoldReason {
 impl HoldReason {
     pub fn as_str(self) -> &'static str {
         match self {
-            HoldReason::Waking => "waking",
+            HoldReason::Starting => "starting",
             HoldReason::Moving => "moving",
             HoldReason::FailedOver => "failed_over",
         }
@@ -44,8 +46,6 @@ pub struct Route {
     /// The node's proxy, e.g. `http://127.0.0.1:4200`; a tenant's base is `<this>/t/<tenant>`.
     pub proxy_url: String,
     pub epoch: u64,
-    /// The directory said the tenant is suspended: the node wakes it on the first byte.
-    pub waking: bool,
 }
 
 /// What one try of a call came to.
@@ -58,7 +58,6 @@ pub enum Outcome<T> {
 
 pub struct NodeRouter {
     directory: DirectoryClient,
-    need: TenantNeed,
     cache: Mutex<HashMap<String, Route>>,
     metrics: Arc<Metrics>,
 }
@@ -70,10 +69,9 @@ const BACKOFF: Backoff = Backoff {
 };
 
 impl NodeRouter {
-    pub fn new(directory: DirectoryClient, need: TenantNeed, metrics: Arc<Metrics>) -> NodeRouter {
+    pub fn new(directory: DirectoryClient, metrics: Arc<Metrics>) -> NodeRouter {
         NodeRouter {
             directory,
-            need,
             cache: Mutex::new(HashMap::new()),
             metrics,
         }
@@ -99,13 +97,10 @@ impl NodeRouter {
         F: FnMut(Route) -> Fut,
         Fut: Future<Output = Outcome<T>>,
     {
-        let mut last = HoldReason::Waking;
+        let mut last = HoldReason::Starting;
         let mut failures = 0u32;
         loop {
             let route = self.route(tenant, deadline, &mut last).await?;
-            if route.waking {
-                self.metrics.hold(HoldReason::Waking);
-            }
             match tokio::time::timeout_at(deadline.into(), attempt(route.clone())).await {
                 Ok(Outcome::Done(value)) => return Ok(value),
                 Ok(Outcome::Retry(reason)) => {
@@ -120,11 +115,7 @@ impl NodeRouter {
                 }
                 Err(_) => {
                     self.invalidate(tenant, &route);
-                    return Err(self.overloaded(if route.waking {
-                        HoldReason::Waking
-                    } else {
-                        last
-                    }));
+                    return Err(self.overloaded(last));
                 }
             }
         }
@@ -153,7 +144,7 @@ impl NodeRouter {
     }
 
     /// The route of `tenant`: the cache's, or the directory's once it names a node that runs
-    /// or can wake the tenant. `last` is what the call was held for, as of the last try.
+    /// the tenant. `last` is what the call was held for, as of the last try.
     async fn route(
         &self,
         tenant: &str,
@@ -173,23 +164,25 @@ impl NodeRouter {
                 return Err(self.overloaded(*last));
             }
             let (request, hold) = match self.resolve(tenant, left).await {
-                Ok(None) => (None, HoldReason::Waking),
+                Ok(None) => (None, HoldReason::Starting),
                 Ok(Some(view)) => match view.state {
-                    TenantPlacement::Running | TenantPlacement::Suspended
+                    TenantPlacement::Running | TenantPlacement::Starting
                         if view.node.is_some() && view.proxy_url.is_some() =>
                     {
                         return Ok(self.remember(tenant, view));
                     }
                     // The directory has the node but not yet its proxy (it restarted and waits
                     // for the node's heartbeat).
-                    TenantPlacement::Running | TenantPlacement::Suspended => {
-                        (None, HoldReason::Waking)
+                    TenantPlacement::Running | TenantPlacement::Starting => {
+                        (None, HoldReason::Starting)
                     }
                     TenantPlacement::Moving => (None, HoldReason::Moving),
                     TenantPlacement::FailedOver => {
                         (Some(self.activate(tenant)), HoldReason::FailedOver)
                     }
-                    TenantPlacement::Unplaced => (Some(self.activate(tenant)), HoldReason::Waking),
+                    TenantPlacement::Unplaced => {
+                        (Some(self.activate(tenant)), HoldReason::Starting)
+                    }
                 },
                 Err(e) => return Err(e),
             };
@@ -218,7 +211,6 @@ impl NodeRouter {
             node: view.node.unwrap_or_default(),
             proxy_url: view.proxy_url.unwrap_or_default(),
             epoch: view.epoch,
-            waking: view.state == TenantPlacement::Suspended,
         };
         self.cache
             .lock()
@@ -230,7 +222,6 @@ impl NodeRouter {
     fn activate(&self, tenant: &str) -> DirectoryRequest {
         DirectoryRequest::Activate {
             tenant: tenant.to_string(),
-            need: self.need,
         }
     }
 
@@ -240,11 +231,12 @@ impl NodeRouter {
         left: Duration,
     ) -> Result<DirectoryReply, CallError> {
         let ms = left.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
-        self.directory.send(request, ms, None).await
+        self.directory.send(request, ms).await
     }
 
     /// `Resolve`, as the view. `Ok(None)`: the directory cannot be reached now, so the caller
-    /// holds and asks again. A timeout ends the call as overloaded, and a refusal ends it.
+    /// holds and asks again. A timeout ends the call as overloaded, a refusal ends it and a
+    /// tenant the directory does not know is `NotFound`.
     async fn resolve(
         &self,
         tenant: &str,
@@ -255,13 +247,12 @@ impl NodeRouter {
         };
         match self.send(request, left).await {
             Ok(DirectoryReply::Placement(view)) => Ok(Some(view)),
+            Ok(DirectoryReply::NotFound) => Err(GatewayError::NotFound),
             Ok(DirectoryReply::Refused(why)) => Err(GatewayError::Refused(why)),
             Ok(other) => Err(GatewayError::Failed(format!(
                 "the directory answered a resolve with {other:?}"
             ))),
-            Err(CallError::Overloaded | CallError::Timeout) => {
-                Err(self.overloaded(HoldReason::Waking))
-            }
+            Err(CallError::Timeout) => Err(self.overloaded(HoldReason::Starting)),
             // The directory is restarting or the network blinks: the call is held, not failed.
             Err(CallError::Unreachable | CallError::Failed(_)) => Ok(None),
             Err(e) => Err(GatewayError::Failed(format!("the directory: {e}"))),

@@ -6,7 +6,6 @@
 use anyhow::{anyhow, bail, Result};
 use rust_executor::directory::client::DirectoryLink;
 use rust_executor::node::fence::Fence;
-use rust_executor::node::idle::IdlePolicy;
 use rust_executor::node::limits::TenantLimits;
 use rust_executor::node::{NodeAgent, NodeConfig, NodeConfigSection};
 use rust_executor::svc_kit::Backoff;
@@ -17,11 +16,12 @@ use std::time::Duration;
 /// Arguments of `node`. A flag overrides the `node` section of `--config`.
 #[derive(Debug, clap::Args)]
 #[command(
-    about = "Run the node agent: supervise the tenant executors of this machine",
-    long_about = "Starts, stops, restarts, limits, suspends and wakes one executor process per \
-tenant, and proxies client connections to them (/t/<tenant>/<path>). Requests come in on the \
-control socket (POST /node). Needs INTERNAL_API_TOKEN, AD4M_NODE_SECRET and \
-AD4M_NODE_CONTROL_TOKEN in the environment."
+    about = "Run the node agent: supervise the instance executors of this machine",
+    long_about = "Starts, stops, restarts and limits one executor process per instance, unlocks \
+each one's agent itself, and proxies client connections to the running ones \
+(/t/<instance>/<path>). An instance never suspends. Requests come in on the control socket \
+(POST /node). Needs INTERNAL_API_TOKEN, AD4M_NODE_SECRET (derives each instance's admin \
+credential and unlock passphrase) and AD4M_NODE_CONTROL_TOKEN in the environment."
 )]
 pub struct NodeArgs {
     /// A config file whose `node` section holds these settings.
@@ -42,10 +42,6 @@ pub struct NodeArgs {
     /// Proxy address (default 127.0.0.1:0).
     #[arg(long)]
     pub proxy_listen: Option<SocketAddr>,
-    /// `never`, `after:<secs>` or `after-unless-triggers:<secs>` (default: after-unless-triggers
-    /// 900).
-    #[arg(long)]
-    pub idle: Option<String>,
     /// Memory limit per tenant, MiB. Enforced by a cgroup, or reported as not enforced.
     #[arg(long)]
     pub memory_mb: Option<u64>,
@@ -55,9 +51,6 @@ pub struct NodeArgs {
     /// Open file descriptor limit per tenant process.
     #[arg(long)]
     pub fds: Option<u64>,
-    /// Seconds between idle checks (default 10).
-    #[arg(long)]
-    pub sweep_secs: Option<u64>,
     /// Seconds between the snapshots of a running tenant, which a failover restores from
     /// (default: the config file's `snapshot_interval_secs`, else none).
     #[arg(long)]
@@ -75,23 +68,6 @@ pub struct NodeArgs {
     /// Milliseconds between lease renewals (default 3000).
     #[arg(long, default_value_t = 3000)]
     pub directory_renew_ms: u64,
-}
-
-fn parse_idle(text: &str) -> Result<IdlePolicy> {
-    if text == "never" {
-        return Ok(IdlePolicy::Never);
-    }
-    let (kind, secs) = text.split_once(':').ok_or_else(|| {
-        anyhow!("--idle: use never, after:<secs> or after-unless-triggers:<secs>")
-    })?;
-    let secs: u32 = secs
-        .parse()
-        .map_err(|_| anyhow!("--idle: seconds are not a number"))?;
-    match kind {
-        "after" => Ok(IdlePolicy::After { secs }),
-        "after-unless-triggers" => Ok(IdlePolicy::AfterUnlessTriggers { secs }),
-        _ => bail!("--idle: unknown policy {kind:?}"),
-    }
 }
 
 fn secret(name: &str) -> Result<String> {
@@ -133,10 +109,6 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
             (None, None) => Ok("127.0.0.1:0".parse()?),
         }
     };
-    let idle = match args.idle {
-        Some(text) => parse_idle(&text)?,
-        None => section.idle.unwrap_or_default(),
-    };
     let file_limits = section.limits.unwrap_or_default();
     let limits = TenantLimits {
         memory_mb: args.memory_mb.or(file_limits.memory_mb),
@@ -167,9 +139,7 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
         control_token: secret("AD4M_NODE_CONTROL_TOKEN")?,
         control_listen: loopback(args.control_listen, section.control_listen)?,
         proxy_listen: loopback(args.proxy_listen, section.proxy_listen)?,
-        idle,
         limits,
-        sweep_interval: Duration::from_secs(args.sweep_secs.or(section.sweep_secs).unwrap_or(10)),
         backoff: Backoff {
             first_ms: 1000,
             max_ms: 30_000,
@@ -214,24 +184,4 @@ pub async fn run(args: NodeArgs) -> Result<()> {
     tokio::signal::ctrl_c().await?;
     agent.shutdown().await;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_idle_flag_names_a_policy() {
-        assert_eq!(parse_idle("never").unwrap(), IdlePolicy::Never);
-        assert_eq!(
-            parse_idle("after:30").unwrap(),
-            IdlePolicy::After { secs: 30 }
-        );
-        assert_eq!(
-            parse_idle("after-unless-triggers:900").unwrap(),
-            IdlePolicy::AfterUnlessTriggers { secs: 900 }
-        );
-        assert!(parse_idle("after").is_err());
-        assert!(parse_idle("sometimes:5").is_err());
-    }
 }

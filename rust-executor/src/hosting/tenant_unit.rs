@@ -70,7 +70,14 @@ pub struct TenantUnitConfig {
     /// the child backs up `perspectives/` to the backend itself, as an executor does in shared
     /// mode.
     pub live_snapshot: Option<PathBuf>,
+    /// A file holding the passphrase the executor unlocks its agent with at startup
+    /// (`AD4M_UNLOCK_PASSPHRASE_FILE`). The caller owns the file: it writes it with mode 0600
+    /// before the start and removes it when the child stops.
+    pub unlock_passphrase_file: Option<PathBuf>,
 }
+
+/// How long [`settle_agent`] waits for the agent to be unlocked.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where the time of a [`start`] went, in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,7 +115,6 @@ impl TenantHandle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    Idle,
     Move,
     Shutdown,
 }
@@ -218,6 +224,11 @@ fn command_with(cfg: &TenantUnitConfig, args: &[String], launcher: &[String]) ->
         )
         .env(TENANT_UNIT_ENV, "1")
         .envs(
+            cfg.unlock_passphrase_file
+                .iter()
+                .map(|path| ("AD4M_UNLOCK_PASSPHRASE_FILE", path)),
+        )
+        .envs(
             cfg.live_snapshot
                 .iter()
                 .map(|path| (LIVE_SNAPSHOT_ENV, path)),
@@ -254,6 +265,49 @@ async fn perspectives_open(port: u16, admin_credential: &str, expected: &[String
             .iter()
             .all(|uuid| listed.iter().any(|p| &p.uuid == uuid)),
         Err(_) => false,
+    }
+}
+
+/// Makes the agent of the executor on `port` ready: generates it with `passphrase` when the
+/// instance has none yet (the first start), then waits until the executor has unlocked it (it
+/// unlocks from `AD4M_UNLOCK_PASSPHRASE_FILE` on every later start). The passphrase travels to
+/// the child through that file and to this call over the loopback socket, never through argv
+/// or the environment.
+pub async fn settle_agent(
+    port: u16,
+    admin_credential: &str,
+    passphrase: &str,
+) -> Result<(), TenantUnitError> {
+    let client = ad4m_client::Ad4mClient::connect(
+        format!("http://127.0.0.1:{port}"),
+        admin_credential.to_string(),
+    )
+    .await
+    .map_err(|e| TenantUnitError::Other(format!("agent: connect: {e}")))?;
+    let status = client
+        .agent
+        .status()
+        .await
+        .map_err(|e| TenantUnitError::Other(format!("agent: status: {e}")))?;
+    if !status.is_initialized {
+        client
+            .agent
+            .generate(passphrase.to_string())
+            .await
+            .map_err(|e| TenantUnitError::Other(format!("agent: generate: {e}")))?;
+    }
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        match client.agent.status().await {
+            Ok(status) if status.is_unlocked => return Ok(()),
+            Ok(_) | Err(_) if Instant::now() < deadline => tokio::time::sleep(POLL).await,
+            Ok(_) => {
+                return Err(TenantUnitError::Other(
+                    "agent: still locked after the startup unlock".into(),
+                ))
+            }
+            Err(e) => return Err(TenantUnitError::Other(format!("agent: status: {e}"))),
+        }
     }
 }
 
@@ -385,8 +439,8 @@ pub async fn start(cfg: TenantUnitConfig) -> Result<TenantHandle, TenantUnitErro
 }
 
 /// Stops the executor gracefully, then archives its folder and uploads the snapshot.
-/// `reason` is only logged: every reason takes the same path, so a moved tenant and an idle
-/// one leave the same snapshot.
+/// `reason` is only logged: every reason takes the same path, so a moved tenant and one that
+/// stops with its node leave the same snapshot.
 pub async fn stop(
     mut handle: TenantHandle,
     reason: StopReason,

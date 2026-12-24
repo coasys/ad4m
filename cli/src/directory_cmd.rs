@@ -4,7 +4,6 @@
 //! `AD4M_NODE_CONTROL_TOKEN` (the directory calls the nodes with it).
 
 use anyhow::{anyhow, Result};
-use rust_executor::directory::placer::Strategy;
 use rust_executor::directory::server::{DirectoryConfig, DirectoryServer};
 use rust_executor::svc_kit::CallerProof;
 use std::net::SocketAddr;
@@ -14,9 +13,9 @@ use std::time::Duration;
 
 #[derive(Debug, clap::Args)]
 #[command(
-    about = "Run the tenant directory: which node runs which tenant (hosted executors)",
-    long_about = "Keeps one lease per node and one epoch per tenant, places tenants on nodes and \
-moves them to another node when a lease runs out. One process, not replicated. Requests come \
+    about = "Run the tenant directory: which node runs which instance (hosted executors)",
+    long_about = "Keeps one lease per node and one epoch per instance, places registered instances \
+on the node with the most free memory and moves them to another node when a lease runs out. One process, not replicated. Requests come \
 in on POST /directory. Needs AD4M_DIRECTORY_NODE_TOKEN, AD4M_DIRECTORY_GATEWAY_TOKEN and \
 AD4M_NODE_CONTROL_TOKEN in the environment."
 )]
@@ -30,12 +29,6 @@ pub struct DirectoryArgs {
     /// Milliseconds a lease lasts from a heartbeat.
     #[arg(long, default_value_t = 10_000)]
     pub lease_ms: u64,
-    /// `most-free-memory` or `first-fit`.
-    #[arg(long, default_value = "most-free-memory")]
-    pub strategy: String,
-    /// Requests in flight past this are answered `overloaded`.
-    #[arg(long, default_value_t = 256)]
-    pub max_in_flight: usize,
     /// Milliseconds a move may take; a longer one is abandoned and the tenant runs on its old
     /// node again.
     #[arg(long, default_value_t = 120_000)]
@@ -53,8 +46,6 @@ fn secret(name: &str) -> Result<String> {
 }
 
 pub async fn run(args: DirectoryArgs) -> Result<()> {
-    let strategy = Strategy::parse(&args.strategy)
-        .ok_or_else(|| anyhow!("--strategy: use most-free-memory or first-fit"))?;
     let proof = CallerProof::new(
         secret("AD4M_DIRECTORY_NODE_TOKEN")?,
         secret("AD4M_DIRECTORY_GATEWAY_TOKEN")?,
@@ -68,10 +59,8 @@ pub async fn run(args: DirectoryArgs) -> Result<()> {
             .to_string(),
         listen: args.listen,
         lease: Duration::from_millis(args.lease_ms),
-        strategy,
         proof,
         node_control_token: secret("AD4M_NODE_CONTROL_TOKEN")?,
-        max_in_flight: args.max_in_flight,
         tick: Duration::from_millis(100),
         ensure_deadline_ms: 60_000,
         move_deadline: Duration::from_millis(args.move_deadline_ms),

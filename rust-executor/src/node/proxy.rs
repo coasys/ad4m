@@ -1,11 +1,10 @@
 //! The proxy: a client's HTTP or WebSocket connection, relayed to the tenant's executor.
 //!
 //! A client connects to the proxy and its first request names the tenant in the path:
-//! `/t/<tenant>/<path>`. The proxy reads the request head, wakes the tenant if it is suspended
-//! ([`Supervisor::connection`]) and holds the connection until the executor is ready. It then
-//! sends the head to the executor's loopback port with the `/t/<tenant>` prefix removed, and
-//! copies bytes both ways until either side closes. Every byte counts as activity for the
-//! tenant's idle clock, and the open connection counts until it ends.
+//! `/t/<tenant>/<path>`. The proxy reads the request head and asks the supervisor for the
+//! executor's port ([`Supervisor::connection`]); a tenant that is not running is refused, the
+//! proxy never starts one. It then sends the head to the executor's loopback port with the
+//! `/t/<tenant>` prefix removed, and copies bytes both ways until either side closes.
 //!
 //! The relay does not read HTTP past the first head: a WebSocket upgrade, a keep-alive
 //! connection and a plain request all work the same, and the connection stays with the one
@@ -82,7 +81,7 @@ fn refusal(e: &NodeError) -> &'static str {
     match e {
         NodeError::UnknownTenant(_) | NodeError::BadTenantName(_) => "404 Not Found",
         NodeError::Drained(_) => "410 Gone",
-        NodeError::Fenced(_) => "421 Misdirected Request",
+        NodeError::Fenced(_) | NodeError::NotRunning(_) => "421 Misdirected Request",
         _ => "503 Service Unavailable",
     }
 }
@@ -129,8 +128,7 @@ async fn relay(mut client: TcpStream, supervisor: Arc<Supervisor>) -> std::io::R
         return Ok(());
     };
 
-    // Wake and hold: this is the whole of "the first request wakes the tenant".
-    let (port, guard) = match supervisor.connection(tenant).await {
+    let port = match supervisor.connection(tenant) {
         Ok(ok) => ok,
         Err(e) => {
             respond(&mut client, refusal(&e), &e.to_string()).await;
@@ -160,7 +158,6 @@ async fn relay(mut client: TcpStream, supervisor: Arc<Supervisor>) -> std::io::R
             // A connection opened under a lease outlives it: a node that was paused finds its
             // lease over before it forwards another byte.
             supervisor.admits(tenant).map_err(fenced)?;
-            guard.touch();
             upstream_write.write_all(&chunk[..n]).await?;
         }
     };
@@ -172,17 +169,14 @@ async fn relay(mut client: TcpStream, supervisor: Arc<Supervisor>) -> std::io::R
                 return std::io::Result::Ok(());
             }
             supervisor.admits(tenant).map_err(fenced)?;
-            guard.touch();
             client_write.write_all(&chunk[..n]).await?;
         }
     };
     // Either side closing ends the relay: a WebSocket close, a tenant that stopped.
-    let ended = tokio::select! {
+    tokio::select! {
         r = up => r,
         r = down => r,
-    };
-    drop(guard);
-    ended
+    }
 }
 
 /// Where the blank line ends the head, as the length of the head with it.

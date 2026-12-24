@@ -18,30 +18,28 @@ impl DirectoryClient {
         }
     }
 
-    /// Sends the request once. `key` makes a repeat of it the same request.
+    /// Sends the request once.
     pub async fn send(
         &self,
         request: DirectoryRequest,
         deadline_ms: u32,
-        key: Option<&str>,
     ) -> Result<DirectoryReply, CallError> {
-        let mut call = Call::new(request, deadline_ms);
-        call.idempotency_key = key.map(str::to_string);
-        self.inner.call("/directory", &call).await
+        self.inner
+            .call("/directory", &Call::new(request, deadline_ms))
+            .await
     }
 
-    /// As [`Self::send`], and again while the directory is unreachable or overloaded, as
-    /// `backoff` says, until `deadline_ms` is over.
+    /// As [`Self::send`], and again while the directory is unreachable, as `backoff` says,
+    /// until `deadline_ms` is over.
     pub async fn send_retrying(
         &self,
         request: DirectoryRequest,
         deadline_ms: u32,
-        key: Option<&str>,
         backoff: &Backoff,
     ) -> Result<DirectoryReply, CallError> {
-        let mut call = Call::new(request, deadline_ms);
-        call.idempotency_key = key.map(str::to_string);
-        self.inner.call_retrying("/directory", &call, backoff).await
+        self.inner
+            .call_retrying("/directory", &Call::new(request, deadline_ms), backoff)
+            .await
     }
 }
 
@@ -87,7 +85,7 @@ pub async fn run_heartbeats(
             status: supervisor.status(),
         };
         let deadline_ms = link.renew_every.as_millis().min(u128::from(u32::MAX)) as u32;
-        let pause = match client.send(request, deadline_ms, None).await {
+        let pause = match client.send(request, deadline_ms).await {
             Ok(DirectoryReply::Lease { lease_ms, owned }) => {
                 link.fence
                     .renew(sent, Duration::from_millis(u64::from(lease_ms)), &owned);

@@ -11,13 +11,13 @@ use std::time::Duration;
 
 #[derive(Debug, clap::Args)]
 #[command(
-    about = "Run the gateway: platform token in, the tenant's node out (hosted executors)",
-    long_about = "Checks a platform access token once per request or connection (Authorization \
-Bearer, or the access_token query parameter), asks the directory which node runs the tenant and \
-relays HTTP and WebSocket through that node's proxy. A call that finds no node ready is held up \
-to --hold-ms, then ends 429 overloaded. A WebSocket whose tenant moves keeps its socket: the \
-gateway replays its subscriptions on the new node. Needs AD4M_DIRECTORY_GATEWAY_TOKEN in the \
-environment."
+    about = "Run the gateway: <instance>.<base-domain> in, the instance's node out (hosted executors)",
+    long_about = "Names the instance by the request's host (<instance>.<base-domain>), asks the \
+directory which node runs it and relays HTTP and WebSocket, unchanged, through that node's proxy: \
+a client uses the same URLs as with a self-hosted executor. An instance the directory does not \
+know is 404. A call that finds no node ready is held up to --hold-ms, then ends 429 overloaded. \
+A WebSocket whose instance moves is closed with 1012 and the SDK connects again. Needs \
+AD4M_DIRECTORY_GATEWAY_TOKEN in the environment."
 )]
 pub struct GatewayArgs {
     /// A config file with a `gateway` section (flags win).
@@ -29,24 +29,12 @@ pub struct GatewayArgs {
     /// The directory's address, e.g. http://127.0.0.1:4000.
     #[arg(long)]
     pub directory_url: Option<String>,
-    /// The platform's token keys: a JWKS file with Ed25519 keys.
+    /// The domain instances live under: `<instance>.<base-domain>`.
     #[arg(long)]
-    pub jwks: Option<PathBuf>,
-    /// The `iss` a token must carry.
-    #[arg(long)]
-    pub issuer: Option<String>,
-    /// The `aud` a token must carry.
-    #[arg(long)]
-    pub audience: Option<String>,
-    /// Seconds of clock skew a token's times may have (default 30).
-    #[arg(long)]
-    pub skew_secs: Option<u64>,
+    pub base_domain: Option<String>,
     /// Milliseconds a call is held for a node that is not ready (default 5000).
     #[arg(long)]
     pub hold_ms: Option<u64>,
-    /// Memory a tenant asks of its node, MiB (default 256).
-    #[arg(long)]
-    pub tenant_memory_mb: Option<u32>,
     /// Write the bound address here as JSON once the gateway listens.
     #[arg(long)]
     pub ports_file: Option<PathBuf>,
@@ -89,19 +77,13 @@ fn resolve(args: &GatewayArgs) -> Result<GatewayConfig> {
         .trim_end_matches('/')
         .to_string(),
         directory_token: secret("AD4M_DIRECTORY_GATEWAY_TOKEN")?,
-        jwks_path: required(
-            args.jwks.clone(),
-            section.jwks_path.map(PathBuf::from),
-            "--jwks",
-        )?,
-        issuer: required(args.issuer.clone(), section.issuer, "--issuer")?,
-        audience: required(args.audience.clone(), section.audience, "--audience")?,
-        skew_secs: args.skew_secs.or(section.skew_secs).unwrap_or(30),
+        base_domain: required(
+            args.base_domain.clone(),
+            section.base_domain,
+            "--base-domain",
+        )?
+        .to_ascii_lowercase(),
         hold_deadline: Duration::from_millis(args.hold_ms.or(section.hold_ms).unwrap_or(5000)),
-        tenant_memory_mb: args
-            .tenant_memory_mb
-            .or(section.tenant_memory_mb)
-            .unwrap_or(256),
         metrics_token: std::env::var("AD4M_GATEWAY_METRICS_TOKEN")
             .ok()
             .filter(|v| !v.is_empty()),

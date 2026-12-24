@@ -1,9 +1,10 @@
 //! The node agent (`rust_executor::node`, run as `ad4m-executor node`) against real processes:
-//! the hosting backend, the node, and one executor child per tenant, over real sockets. The
-//! tests drive the node through its control socket (`POST /node`) and talk to tenants through
-//! its proxy (`/t/<tenant>/...`), as a placement layer and a client would.
+//! the hosting backend, the node, and one executor child per instance (the node's "tenant"),
+//! over real sockets. The tests drive the node through its control socket (`POST /node`) and
+//! talk to instances through its proxy (`/t/<instance>/...`), as a placement layer and a client
+//! would. The node unlocks every instance's agent itself: no test unlocks one as a client.
 //!
-//! Numbers (wake time, RSS) are printed with `--nocapture`.
+//! Numbers (start time, RSS) are printed with `--nocapture`.
 #![cfg(unix)]
 
 use ad4m_client::types::LinkInput;
@@ -16,7 +17,6 @@ use std::time::{Duration, Instant};
 const BACKEND_TOKEN: &str = "throwaway-backend-token";
 const NODE_SECRET: &str = "throwaway-node-secret";
 const CONTROL_TOKEN: &str = "throwaway-control-token";
-const PASSPHRASE: &str = "throwaway-passphrase";
 const EXECUTOR: &str = env!("CARGO_BIN_EXE_ad4m-executor");
 const POLL: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_secs(180);
@@ -88,9 +88,19 @@ struct Node {
 
 impl Node {
     /// `executor_bin` is what tenants run (the node's own executor when `None`).
-    fn start(backend: &Backend, idle: &str, extra: &[&str], executor_bin: Option<&Path>) -> Node {
+    fn start(backend: &Backend, extra: &[&str], executor_bin: Option<&Path>) -> Node {
+        Node::start_at(backend, None, extra, executor_bin)
+    }
+
+    /// Like `start`, on `data_root` (a node that restarts on the folders of the one before).
+    fn start_at(
+        backend: &Backend,
+        data_root: Option<PathBuf>,
+        extra: &[&str],
+        executor_bin: Option<&Path>,
+    ) -> Node {
         let work = tempfile::tempdir().unwrap();
-        let data_root = work.path().join("tenants");
+        let data_root = data_root.unwrap_or_else(|| work.path().join("tenants"));
         let ports = work.path().join("ports.json");
         let mut cmd = Command::new(EXECUTOR);
         cmd.arg("node")
@@ -98,7 +108,6 @@ impl Node {
             .arg(&data_root)
             .arg("--hosting-backend-url")
             .arg(format!("http://127.0.0.1:{}", backend.port))
-            .args(["--idle", idle, "--sweep-secs", "1"])
             .arg("--ports-file")
             .arg(&ports)
             .args(extra);
@@ -200,7 +209,7 @@ impl Node {
         format!("http://127.0.0.1:{}/t/{tenant}", self.proxy)
     }
 
-    /// A client of the tenant through the proxy (this wakes a suspended tenant).
+    /// A client of the tenant through the proxy.
     async fn client(&self, tenant: &str) -> Ad4mClient {
         Ad4mClient::connect(self.proxy_url(tenant), admin_credential(tenant))
             .await
@@ -230,22 +239,14 @@ fn admin_credential(tenant: &str) -> String {
     rust_executor::node::supervisor::tenant_admin_credential(NODE_SECRET, tenant)
 }
 
-/// A connected client whose agent is generated (first start) or unlocked (a wake: the passphrase
-/// is not the node's to keep).
+/// The DID of an instance whose agent the node already generated and unlocked: the client
+/// sends no passphrase.
 async fn ready(client: &Ad4mClient) -> String {
     let status = client.agent.status().await.unwrap();
-    let status = if !status.is_initialized {
-        client.agent.generate(PASSPHRASE.to_string()).await.unwrap()
-    } else if !status.is_unlocked {
-        client
-            .agent
-            .unlock(PASSPHRASE.to_string(), false)
-            .await
-            .unwrap()
-    } else {
-        status
-    };
-    assert!(status.is_unlocked, "agent status: {status:?}");
+    assert!(
+        status.is_initialized && status.is_unlocked,
+        "the node unlocks every instance: {status:?}"
+    );
     client.agent.me().await.unwrap().did
 }
 
@@ -288,46 +289,122 @@ fn is_phase(row: &Value, phase: &str) -> bool {
     row["phase"] == phase
 }
 
-#[tokio::test]
-async fn an_idle_tenant_suspends_and_the_next_call_through_the_proxy_wakes_it() {
-    let backend = Backend::start();
-    let node = Node::start(&backend, "after:1", &[], None);
-    node.ensure("acme", 1).await;
+/// The unlock file of `tenant` under a node's data root.
+fn unlock_file(data_root: &Path, tenant: &str) -> PathBuf {
+    data_root
+        .join(rust_executor::node::supervisor::RUN_DIR)
+        .join(format!("{tenant}.unlock"))
+}
 
+#[tokio::test]
+async fn the_node_unlocks_an_instance_and_keeps_its_passphrase_out_of_argv_and_the_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let backend = Backend::start();
+    let node = Node::start(&backend, &[], None);
+    node.ensure("acme", 1).await;
+    let passphrase =
+        rust_executor::node::supervisor::instance_unlock_passphrase(NODE_SECRET, "acme");
+
+    // No client unlock, and the call is authenticated with the operator credential only.
     let client = node.client("acme").await;
-    let did = ready(&client).await;
-    let uuid = client.perspectives.add("p".to_string()).await.unwrap().uuid;
-    write_links(&client, &uuid, 5).await;
-    let first_pid = node.tenant("acme").await["pid"].as_u64().unwrap();
+    ready(&client).await;
     client.ws().close().await;
     drop(client);
 
-    let suspended = node
-        .wait_for("acme", "the idle suspend", |r| is_phase(r, "suspended"))
+    // The passphrase is in a 0600 file in the node's 0700 runtime folder while the child runs.
+    let file = unlock_file(&node.data_root, "acme");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), passphrase);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(file.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    // It is in neither the argv nor the environment of the child.
+    if cfg!(target_os = "linux") {
+        let pid = node.tenant("acme").await["pid"].as_u64().unwrap();
+        for what in ["cmdline", "environ"] {
+            match std::fs::read(format!("/proc/{pid}/{what}")) {
+                Ok(bytes) => assert!(
+                    !String::from_utf8_lossy(&bytes).contains(&passphrase),
+                    "the passphrase is in the child's {what}"
+                ),
+                // The executor is not dumpable, so even its own user cannot read the
+                // environment: nothing to find there.
+                Err(e) if what == "environ" && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                }
+                Err(e) => panic!("read the child's {what}: {e}"),
+            }
+        }
+    }
+
+    // A drain stops the child and removes the file.
+    let (status, body) = node
+        .call(json!({"type": "drain", "tenant": "acme", "epoch": 1}))
         .await;
-    assert!(suspended["pid"].is_null() && suspended["apiPort"].is_null());
+    assert_eq!(status, 200, "{body}");
+    assert!(!file.exists(), "the unlock file outlives its child");
+}
+
+#[tokio::test]
+async fn a_node_that_restarts_starts_its_instances_again_unlocked() {
+    let backend = Backend::start();
+    let root = tempfile::tempdir().unwrap();
+    let data_root = root.path().join("instances");
+    let node = Node::start_at(&backend, Some(data_root.clone()), &[], None);
+    node.ensure("acme", 1).await;
+    let client = node.client("acme").await;
+    let did = ready(&client).await;
+    let uuid = client.perspectives.add("p".to_string()).await.unwrap().uuid;
+    write_links(&client, &uuid, 4).await;
+    client.ws().close().await;
+    drop(client);
+    // SIGTERM stops the instances and the node (Drop waits for it).
+    drop(node);
     assert!(
-        std::fs::metadata(node.data_root.join("acme").join("ad4m_db.sqlite")).is_ok(),
-        "a suspend keeps the local folder as the cache of its snapshot"
+        !unlock_file(&data_root, "acme").exists(),
+        "a stopped node leaves no unlock file"
     );
 
-    // The first byte wakes it: this plain request is answered by the woken executor.
-    let t = Instant::now();
-    assert_eq!(proxy_get(&node, "acme", "/health").await, 200);
-    println!("NUMBERS wake_to_health_ms={}", t.elapsed().as_millis());
-    let row = node.tenant("acme").await;
-    assert!(is_phase(&row, "running"), "{row}");
-    assert_ne!(row["pid"].as_u64().unwrap(), first_pid, "a new process");
-
+    // The next node reads the state file and starts the instance with nobody asking.
+    let node = Node::start_at(&backend, Some(data_root), &[], None);
+    node.wait_for("acme", "the start after the node restart", |r| {
+        is_phase(r, "running")
+    })
+    .await;
     let client = node.client("acme").await;
-    assert_eq!(ready(&client).await, did, "the same agent");
-    assert_eq!(link_count(&client, &uuid).await, 5, "the data survived");
+    assert_eq!(ready(&client).await, did, "the same agent, unlocked");
+    assert_eq!(link_count(&client, &uuid).await, 4, "the data survived");
+}
+
+#[tokio::test]
+async fn an_instance_the_node_does_not_run_is_refused_and_never_started_by_a_connection() {
+    let backend = Backend::start();
+    let node = Node::start(&backend, &[], None);
+    // Nobody ensured it: a connection does not start it.
+    assert_eq!(proxy_get(&node, "ghost", "/health").await, 404);
+    assert!(node.tenant("ghost").await.is_null());
+
+    // A drained instance is gone from this node: 410, not started again by a connection.
+    node.ensure("acme", 1).await;
+    let (status, body) = node
+        .call(json!({"type": "drain", "tenant": "acme", "epoch": 1}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(proxy_get(&node, "acme", "/health").await, 410);
+    assert!(is_phase(&node.tenant("acme").await, "drained"));
 }
 
 #[tokio::test]
 async fn a_tenant_killed_with_a_signal_restarts() {
     let backend = Backend::start();
-    let node = Node::start(&backend, "never", &[], None);
+    let node = Node::start(&backend, &[], None);
     node.ensure("acme", 1).await;
     let client = node.client("acme").await;
     let did = ready(&client).await;
@@ -403,7 +480,7 @@ exec "$AD4M_REAL_EXECUTOR" "$@"
     }
 
     let backend = Backend::start();
-    let node = Node::start(&backend, "never", &["--memory-mb", "2048"], Some(&wrapper));
+    let node = Node::start(&backend, &["--memory-mb", "2048"], Some(&wrapper));
     let status = node.status().await;
     assert!(
         status["limits"]["memory"].as_bool().unwrap_or(false),
@@ -439,67 +516,9 @@ exec "$AD4M_REAL_EXECUTOR" "$@"
 }
 
 #[tokio::test]
-async fn a_tenant_with_an_active_trigger_does_not_suspend() {
-    let backend = Backend::start();
-    let node = Node::start(&backend, "after-unless-triggers:1", &[], None);
-    node.ensure("a-trigger", 1).await;
-    node.ensure("z-plain", 1).await;
-
-    // A granted notification is the trigger that outlives a connection.
-    let client = node.client("a-trigger").await;
-    ready(&client).await;
-    let uuid = client.perspectives.add("p".to_string()).await.unwrap().uuid;
-    let id: String = client
-        .ws()
-        .call(
-            "runtime.createNotification",
-            json!({
-                "description": "a trigger",
-                "appName": "test",
-                "appUrl": "http://127.0.0.1:1",
-                "trigger": "SELECT ?s WHERE { ?s ?p ?o }",
-                "perspectiveIds": [uuid],
-                "webhookUrl": "http://127.0.0.1:1/hook",
-                "webhookAuth": "throwaway",
-            }),
-        )
-        .await
-        .unwrap();
-    let granted: bool = client
-        .ws()
-        .call(
-            "runtime.grantNotification",
-            json!({"id": id, "granted": true}),
-        )
-        .await
-        .unwrap();
-    assert!(granted);
-    client.ws().close().await;
-    drop(client);
-    let plain = node.client("z-plain").await;
-    ready(&plain).await;
-    plain.ws().close().await;
-    drop(plain);
-
-    // The plain tenant suspends; the idle check found the trigger on the other and kept it.
-    node.wait_for("z-plain", "the idle suspend", |r| is_phase(r, "suspended"))
-        .await;
-    let held = node
-        .wait_for("a-trigger", "the trigger to hold it", |r| {
-            r["heldByTriggers"] == true || is_phase(r, "suspended")
-        })
-        .await;
-    assert!(
-        is_phase(&held, "running"),
-        "suspended despite its trigger: {held}"
-    );
-    assert_eq!(proxy_get(&node, "a-trigger", "/health").await, 200);
-}
-
-#[tokio::test]
 async fn a_request_with_a_stale_epoch_is_refused() {
     let backend = Backend::start();
-    let node = Node::start(&backend, "never", &[], None);
+    let node = Node::start(&backend, &[], None);
     node.ensure("acme", 5).await;
 
     let (status, body) = node
@@ -511,7 +530,7 @@ async fn a_request_with_a_stale_epoch_is_refused() {
         "{body}"
     );
     let (status, body) = node
-        .call(json!({"type": "suspend", "tenant": "acme", "epoch": 3}))
+        .call(json!({"type": "release", "tenant": "acme", "epoch": 3}))
         .await;
     assert_eq!(
         (status, body["kind"].as_str()),
@@ -529,14 +548,13 @@ async fn a_request_with_a_stale_epoch_is_refused() {
     // The refusals changed nothing.
     assert!(is_phase(&node.tenant("acme").await, "running"));
 
-    // The same epoch and a higher one are accepted; a suspend at the held epoch answers with
-    // the snapshot, and an ensure at a higher epoch wakes the tenant again.
+    // The same epoch and a higher one are accepted; a drain at the held epoch answers with
+    // the snapshot, and an ensure at a higher epoch starts the tenant again.
     let (status, body) = node
-        .call(json!({"type": "suspend", "tenant": "acme", "epoch": 5}))
+        .call(json!({"type": "drain", "tenant": "acme", "epoch": 5}))
         .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["type"], "suspended");
-    assert_eq!(body["tenant"], "acme");
+    assert_eq!(body["type"], "drained");
     node.ensure("acme", 6).await;
     let (status, body) = node
         .call(json!({"type": "ensure", "tenant": "acme", "epoch": 5}))
@@ -570,7 +588,7 @@ async fn a_request_with_a_stale_epoch_is_refused() {
 #[tokio::test]
 async fn numbers_at_1_5_and_30_perspectives() {
     let backend = Backend::start();
-    let node = Node::start(&backend, "after:1", &[], None);
+    let node = Node::start(&backend, &[], None);
     for count in [1usize, 5, 30] {
         let tenant = format!("t{count}");
         let t = Instant::now();
@@ -587,48 +605,25 @@ async fn numbers_at_1_5_and_30_perspectives() {
                 .uuid;
             write_links(&client, &uuid, 20).await;
         }
-        let resident = node.tenant(&tenant).await;
-        let rss_resident_kb = resident["rssKb"].as_u64().unwrap();
-        client.ws().close().await;
-        drop(client);
-
-        node.wait_for(&tenant, "the idle suspend", |r| is_phase(r, "suspended"))
-            .await;
-        let suspended = node.tenant(&tenant).await;
-        assert!(
-            suspended["rssKb"].is_null(),
-            "a suspended tenant has no process"
-        );
-
-        let t = Instant::now();
-        assert_eq!(proxy_get(&node, &tenant, "/health").await, 200);
-        let wake_to_health = t.elapsed();
-        let client = node.client(&tenant).await;
-        let unlock = Instant::now();
-        ready(&client).await;
-        let unlock_ms = unlock.elapsed().as_millis();
-        let wake_to_unlocked = t.elapsed();
-        let woken = node.tenant(&tenant).await;
-        let parts = &woken["lastStart"];
-        let rss_woken_kb = woken["rssKb"].as_u64().unwrap();
+        let running = node.tenant(&tenant).await;
+        let parts = &running["lastStart"];
+        let rss_kb = running["rssKb"].as_u64().unwrap();
         client.ws().close().await;
         drop(client);
 
         let log = node.data_root.join(&tenant).join("tenant-unit-child.log");
         println!(
-            "NUMBERS perspectives={count} first_start_ms={} wake_to_health_ms={} wake_to_unlocked_ms={} unlock_ms={unlock_ms} wake_total_ms={} init_ms={} listen_ms={} perspectives_ms={} rss_resident_kb={rss_resident_kb} rss_after_wake_kb={rss_woken_kb} rss_suspended_kb=0 log={}",
+            "NUMBERS perspectives={count} first_start_ms={} start_total_ms={} init_ms={} listen_ms={} perspectives_ms={} rss_kb={rss_kb} log={}",
             first_start.as_millis(),
-            wake_to_health.as_millis(),
-            wake_to_unlocked.as_millis(),
-            woken["lastStartMs"],
+            running["lastStartMs"],
             parts["initMs"],
             parts["listenMs"],
             parts["perspectivesMs"],
             log.display()
         );
         assert!(
-            parts["listenMs"].as_u64().is_some() && woken["lastStartMs"].as_u64().is_some(),
-            "the status carries the wake timings: {woken}"
+            parts["listenMs"].as_u64().is_some() && running["lastStartMs"].as_u64().is_some(),
+            "the status carries the start timings: {running}"
         );
     }
 }

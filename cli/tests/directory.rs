@@ -4,8 +4,8 @@
 //! control requests (`POST /node`) as a gateway and a mover would.
 //!
 //! The long measurements are `#[ignore]` and run by name; each prints its numbers with
-//! `--nocapture`: `failover_timing` (`DIRECTORY_TIMING_RUNS`, default 8), `churn`
-//! (`DIRECTORY_CHURN_SECS`, default 600) and `placement_comparison`.
+//! `--nocapture`: `failover_timing` (`DIRECTORY_TIMING_RUNS`, default 8) and `churn`
+//! (`DIRECTORY_CHURN_SECS`, default 600).
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -132,14 +132,14 @@ struct Dir {
 }
 
 impl Dir {
-    fn start(lease_ms: u64, strategy: &str) -> Dir {
+    fn start(lease_ms: u64) -> Dir {
         let work = tempfile::tempdir().unwrap();
         let ports = work.path().join("ports.json");
         let mut child = Command::new(EXECUTOR)
             .arg("directory")
             .arg("--db-path")
             .arg(work.path().join("directory.sqlite"))
-            .args(["--lease-ms", &lease_ms.to_string(), "--strategy", strategy])
+            .args(["--lease-ms", &lease_ms.to_string()])
             .arg("--ports-file")
             .arg(&ports)
             .env("AD4M_DIRECTORY_NODE_TOKEN", NODE_TOKEN)
@@ -207,21 +207,36 @@ impl Dir {
         body["value"].clone()
     }
 
-    /// `Ok(view)` when the node runs the tenant, else the refusal text.
-    async fn activate(&self, tenant: &str, memory_mb: u32) -> Result<Value, String> {
+    /// Registers the tenant and has a node run it: `Ok(view)` when the node runs it, else the
+    /// refusal text.
+    async fn register(&self, tenant: &str, memory_mb: u32) -> Result<Value, String> {
         let body = self
-            .gateway(json!({"type": "activate", "tenant": tenant, "need": {"memoryMb": memory_mb}}))
+            .gateway(json!({"type": "register", "tenant": tenant, "need": {"memoryMb": memory_mb}}))
             .await;
+        Self::placed(body)
+    }
+
+    /// Activates a tenant the directory knows: `Ok(view)` when the node runs it, else the
+    /// refusal text (`notFound` for an unknown tenant).
+    async fn activate(&self, tenant: &str) -> Result<Value, String> {
+        let body = self
+            .gateway(json!({"type": "activate", "tenant": tenant}))
+            .await;
+        Self::placed(body)
+    }
+
+    fn placed(body: Value) -> Result<Value, String> {
         match body["type"].as_str() {
             Some("placed") => Ok(body["value"].clone()),
+            Some("notFound") => Err("notFound".to_string()),
             _ => Err(body["value"].as_str().unwrap_or("?").to_string()),
         }
     }
 
-    /// As [`Dir::activate`], again while no node has heartbeat yet.
+    /// As [`Dir::register`], again while no node has heartbeat yet.
     async fn activate_when_nodes_are_known(&self, tenant: &str, memory_mb: u32) -> Value {
         wait_for("a node to take the tenant", DEADLINE, || async {
-            match self.activate(tenant, memory_mb).await {
+            match self.register(tenant, memory_mb).await {
                 Ok(view) => Some(view),
                 Err(e) if e.starts_with("no node") => None,
                 Err(e) => panic!("activate {tenant}: {e}"),
@@ -271,7 +286,6 @@ impl Node {
             .arg(data_root)
             .arg("--hosting-backend-url")
             .arg(format!("http://127.0.0.1:{}", backend.port))
-            .args(["--idle", "never", "--sweep-secs", "1"])
             .arg("--ports-file")
             .arg(&ports)
             .args(["--directory-url", &dir.url(), "--node-id", id])
@@ -419,9 +433,9 @@ const FAST_LEASE_MS: u64 = 3000;
 const FAST_RENEW_MS: u64 = 500;
 
 impl Fleet {
-    fn start(lease_ms: u64, renew_ms: u64, strategy: &str) -> Fleet {
+    fn start(lease_ms: u64, renew_ms: u64) -> Fleet {
         let backend = Backend::start();
-        let dir = Dir::start(lease_ms, strategy);
+        let dir = Dir::start(lease_ms);
         let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let nodes = [
             Some(Node::start(
@@ -499,12 +513,12 @@ fn summarise(name: &str, mut values: Vec<f64>) {
 
 #[tokio::test]
 async fn two_claims_on_one_tenant_have_one_winner() {
-    let fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS, "most-free-memory");
+    let fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS);
     // Two gateways activate the same tenant at once: one placement.
     fleet.dir.activate_when_nodes_are_known("warm", 128).await;
     let (first, second) = tokio::join!(
-        fleet.dir.activate("acme", 128),
-        fleet.dir.activate("acme", 128)
+        fleet.dir.register("acme", 128),
+        fleet.dir.register("acme", 128)
     );
     let (first, second) = (first.expect("first claim"), second.expect("second claim"));
     assert_eq!(
@@ -515,6 +529,17 @@ async fn two_claims_on_one_tenant_have_one_winner() {
     let winner = first["node"].as_str().unwrap().to_string();
     let loser = Fleet::other(&winner);
     let epoch = first["epoch"].as_u64().unwrap();
+
+    // Repeats are safe without request keys: the per-tenant lock and the epoch make a further
+    // activate or register find the tenant running where it is, at the same epoch.
+    for repeat in [
+        fleet.dir.activate("acme").await,
+        fleet.dir.register("acme", 128).await,
+    ] {
+        let repeat = repeat.expect("a repeat finds the tenant running");
+        assert_eq!(repeat["node"], first["node"], "{repeat}");
+        assert_eq!(repeat["epoch"], first["epoch"], "{repeat}");
+    }
 
     // A node that starts the tenant on its own is dropped at its next heartbeat.
     let (status, body) = fleet
@@ -549,13 +574,13 @@ async fn two_claims_on_one_tenant_have_one_winner() {
 
 #[tokio::test]
 async fn a_node_that_stops_renewing_loses_its_tenants_to_the_other_node() {
-    let mut fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS, "most-free-memory");
+    let mut fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS);
     let first = fleet.dir.activate_when_nodes_are_known("acme", 128).await;
     let from = first["node"].as_str().unwrap().to_string();
     let to = Fleet::other(&from);
     // The other node has to be known, or the tenant has nowhere to go.
     wait_for("both nodes to hold a lease", DEADLINE, || async {
-        fleet.dir.activate("probe", 128).await.ok().map(|_| ())
+        fleet.dir.register("probe", 128).await.ok().map(|_| ())
     })
     .await;
 
@@ -584,7 +609,7 @@ async fn a_node_that_stops_renewing_loses_its_tenants_to_the_other_node() {
 
 #[tokio::test]
 async fn an_old_epoch_is_refused_by_the_node_and_by_the_directory() {
-    let fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS, "most-free-memory");
+    let fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS);
     let view = fleet.dir.activate_when_nodes_are_known("acme", 128).await;
     let node = view["node"].as_str().unwrap().to_string();
     let epoch = view["epoch"].as_u64().unwrap();
@@ -638,7 +663,7 @@ async fn an_old_epoch_is_refused_by_the_node_and_by_the_directory() {
 
 #[tokio::test]
 async fn callers_are_told_apart_by_their_token() {
-    let dir = Dir::start(FAST_LEASE_MS, "most-free-memory");
+    let dir = Dir::start(FAST_LEASE_MS);
     let resolve = json!({"type": "resolve", "tenant": "acme"});
     let leaving = json!({"type": "nodeLeaving", "node": "a"});
     assert_eq!(dir.send("wrong", resolve.clone()).await.0, 401);
@@ -658,12 +683,12 @@ async fn callers_are_told_apart_by_their_token() {
 
 #[tokio::test]
 async fn a_paused_node_that_resumes_stops_serving_the_tenant_the_directory_moved() {
-    let fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS, "most-free-memory");
+    let fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS);
     let first = fleet.dir.activate_when_nodes_are_known("acme", 128).await;
     let old = first["node"].as_str().unwrap().to_string();
     let new = Fleet::other(&old);
     wait_for("both nodes to hold a lease", DEADLINE, || async {
-        fleet.dir.activate("probe", 128).await.ok().map(|_| ())
+        fleet.dir.register("probe", 128).await.ok().map(|_| ())
     })
     .await;
     assert_ne!(
@@ -709,7 +734,7 @@ async fn failover_timing() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
-    let mut fleet = Fleet::start(10_000, 3_000, "most-free-memory");
+    let mut fleet = Fleet::start(10_000, 3_000);
     let (mut total, mut waiting, mut placing, mut ensuring) = (vec![], vec![], vec![], vec![]);
     for i in 0..runs {
         let tenant = format!("t-{i}");
@@ -719,7 +744,7 @@ async fn failover_timing() {
         wait_for("the other node to hold a lease", DEADLINE, || async {
             fleet
                 .dir
-                .activate(&format!("probe-{i}"), 128)
+                .register(&format!("probe-{i}"), 128)
                 .await
                 .ok()
                 .map(|_| ())
@@ -756,7 +781,7 @@ async fn churn() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(600);
     let tenants: Vec<String> = (0..6).map(|i| format!("t-{i}")).collect();
-    let mut fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS, "most-free-memory");
+    let mut fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS);
     for t in &tenants {
         fleet.dir.activate_when_nodes_are_known(t, 128).await;
     }
@@ -819,7 +844,7 @@ async fn churn() {
             let back = Instant::now() + Duration::from_secs(4);
             while Instant::now() < back {
                 for t in &tenants {
-                    if fleet.dir.activate(t, 128).await.is_ok() {
+                    if fleet.dir.register(t, 128).await.is_ok() {
                         placed_while_churning += 1;
                     }
                     activations += 1;
@@ -842,32 +867,28 @@ async fn churn() {
     );
 }
 
-/// 20 tenants on 2 nodes of one machine, by each strategy. Both nodes see the same free
-/// memory, so the strategies differ through what the directory placed since the last heartbeat.
 #[tokio::test]
-#[ignore = "a measurement: run by name"]
-async fn placement_comparison() {
-    for strategy in ["most-free-memory", "first-fit"] {
-        let fleet = Fleet::start(10_000, 1_000, strategy);
-        let mut counts = [0u32; 2];
-        let mut times = vec![];
-        for i in 0..20 {
-            let started = Instant::now();
-            let v = fleet
-                .dir
-                .activate_when_nodes_are_known(&format!("t-{i}"), 256)
-                .await;
-            times.push(started.elapsed().as_millis() as f64);
-            counts[Fleet::index(v["node"].as_str().unwrap())] += 1;
-        }
-        let mut rss = [0u64; 2];
-        for (i, n) in fleet.nodes.iter().flatten().enumerate() {
-            rss[i] = n.status().await["running"].as_u64().unwrap_or(0);
-        }
-        println!(
-            "{strategy}: tenants a={} b={}; running per Status a={} b={}",
-            counts[0], counts[1], rss[0], rss[1]
-        );
-        summarise(&format!("{strategy} activate"), times);
+async fn an_unknown_instance_is_not_found_and_nothing_places_it() {
+    let fleet = Fleet::start(FAST_LEASE_MS, FAST_RENEW_MS);
+    // Wait until nodes are known, so a refusal is not "no node".
+    fleet.dir.activate_when_nodes_are_known("warm", 128).await;
+
+    let resolve = fleet
+        .dir
+        .gateway(json!({"type": "resolve", "tenant": "ghost"}))
+        .await;
+    assert_eq!(resolve["type"], "notFound", "{resolve}");
+    assert_eq!(
+        fleet.dir.activate("ghost").await,
+        Err("notFound".to_string())
+    );
+    // The activate placed nothing: the tenant is still unknown and no node runs it.
+    let again = fleet
+        .dir
+        .gateway(json!({"type": "resolve", "tenant": "ghost"}))
+        .await;
+    assert_eq!(again["type"], "notFound", "{again}");
+    for node in ["a", "b"] {
+        assert_eq!(fleet.node(node).phase("ghost").await, None, "{node}");
     }
 }

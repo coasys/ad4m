@@ -10,13 +10,13 @@
 
 use super::lease::Leases;
 use super::node_client::NodeClient;
-use super::placer::{self, Strategy};
+use super::placer;
 use super::store::{DirectoryStore, TenantRecord};
 use super::{
     DirectoryReply, DirectoryRequest, TenantNeed, TenantPlacement as State, TenantRecordView,
 };
 use crate::node::{valid_tenant_name, NodeStatus};
-use crate::svc_kit::{Admission, Call, Caller, CallerProof, Idempotent};
+use crate::svc_kit::{Caller, CallerProof};
 use axum::extract::State as AxumState;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::post;
@@ -51,12 +51,9 @@ pub struct DirectoryConfig {
     pub listen: SocketAddr,
     /// How long a lease lasts from a heartbeat.
     pub lease: Duration,
-    pub strategy: Strategy,
     pub proof: CallerProof,
     /// The control token of the nodes, to call their `ensure`.
     pub node_control_token: String,
-    /// Requests in flight past this are answered `Overloaded`.
-    pub max_in_flight: usize,
     /// How often leases are looked at.
     pub tick: Duration,
     /// How long a node may take to start a tenant.
@@ -74,8 +71,6 @@ pub struct Directory {
     pub(super) leases: Leases,
     pub(super) nodes: NodeClient,
     locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    admission: Admission,
-    idempotent: Idempotent<DirectoryReply>,
     /// When each move that is under way began, by tenant.
     pub(super) moves: std::sync::Mutex<HashMap<String, Instant>>,
 }
@@ -153,8 +148,6 @@ impl Directory {
         Ok(Directory {
             moves: std::sync::Mutex::new(moves),
             nodes: NodeClient::new(&cfg.node_control_token),
-            admission: Admission::new(cfg.max_in_flight),
-            idempotent: Idempotent::new(4096),
             locks: std::sync::Mutex::new(HashMap::new()),
             cfg,
             store,
@@ -196,7 +189,8 @@ impl Directory {
     async fn handle_request(self: &Arc<Self>, request: DirectoryRequest) -> DirectoryReply {
         match request {
             DirectoryRequest::Resolve { tenant } => self.resolve(&tenant),
-            DirectoryRequest::Activate { tenant, need } => self.activate(&tenant, need).await,
+            DirectoryRequest::Register { tenant, need } => self.register(&tenant, need).await,
+            DirectoryRequest::Activate { tenant } => self.activate(&tenant).await,
             DirectoryRequest::BeginMove { tenant, to } => self.begin_move(&tenant, to).await,
             DirectoryRequest::FinishMove {
                 tenant,
@@ -220,16 +214,14 @@ impl Directory {
         }
         match self.store.tenant(tenant) {
             Err(e) => Self::refused(e),
-            Ok(None) => DirectoryReply::Placement(
-                TenantRecord::new(tenant, TenantNeed { memory_mb: 0 }).view(),
-            ),
+            Ok(None) => DirectoryReply::NotFound,
             Ok(Some(rec)) => {
                 let mut view = rec.view();
                 let lost = rec
                     .node
                     .as_deref()
                     .is_some_and(|node| !self.leases.is_live(node));
-                if lost && matches!(rec.state, State::Running | State::Suspended | State::Moving) {
+                if lost && matches!(rec.state, State::Running | State::Starting | State::Moving) {
                     view.node = None;
                     view.state = State::FailedOver;
                 }
@@ -247,7 +239,7 @@ impl Directory {
         fallback: State,
     ) -> Result<(TenantRecord, u64, u64), String> {
         let candidates = self.leases.candidates(None);
-        let node = placer::pick(self.cfg.strategy, &candidates, &rec.need).ok_or_else(|| {
+        let node = placer::pick(&candidates, &rec.need).ok_or_else(|| {
             format!(
                 "no node has {} MiB free for tenant {}",
                 rec.need.memory_mb, rec.tenant
@@ -261,7 +253,7 @@ impl Directory {
         rec.epoch += 1;
         rec.node = Some(node.clone());
         rec.moving_to = None;
-        rec.state = State::Suspended;
+        rec.state = State::Starting;
         if let Err(e) = self.store.put(&rec) {
             self.leases.release(&node, rec.need.memory_mb);
             return Err(e);
@@ -287,24 +279,48 @@ impl Directory {
         }
     }
 
-    async fn activate(self: &Arc<Self>, tenant: &str, need: TenantNeed) -> DirectoryReply {
+    /// Creates the instance if the directory does not know it, then activates it. An instance
+    /// the directory knows keeps the need it was registered with.
+    async fn register(self: &Arc<Self>, tenant: &str, need: TenantNeed) -> DirectoryReply {
         if !valid_tenant_name(tenant) {
             return Self::refused(format!("{tenant:?} is not a tenant name"));
         }
         let lock = self.lock_of(tenant);
         let _held = lock.lock().await;
-        let mut rec = match self.store.tenant(tenant) {
+        let rec = match self.store.tenant(tenant) {
             Ok(Some(rec)) => rec,
             Ok(None) => TenantRecord::new(tenant, need),
             Err(e) => return Self::refused(e),
         };
+        self.activate_locked(rec).await
+    }
+
+    /// Places the instance if it is not placed and has its node run it. Only an instance the
+    /// directory knows: an unknown one is `NotFound` and nothing is placed.
+    async fn activate(self: &Arc<Self>, tenant: &str) -> DirectoryReply {
+        if !valid_tenant_name(tenant) {
+            return Self::refused(format!("{tenant:?} is not a tenant name"));
+        }
+        let lock = self.lock_of(tenant);
+        let _held = lock.lock().await;
+        match self.store.tenant(tenant) {
+            Ok(Some(rec)) => self.activate_locked(rec).await,
+            Ok(None) => DirectoryReply::NotFound,
+            Err(e) => Self::refused(e),
+        }
+    }
+
+    /// [`Self::activate`] for a caller that holds the tenant's lock.
+    async fn activate_locked(self: &Arc<Self>, mut rec: TenantRecord) -> DirectoryReply {
+        let tenant = rec.tenant.clone();
+        let tenant = tenant.as_str();
         let node_live = rec
             .node
             .as_deref()
             .is_some_and(|node| self.leases.is_live(node));
         match rec.state {
             State::Moving => Self::refused(format!("tenant {tenant} is moving")),
-            State::Running | State::Suspended if node_live => {
+            State::Running | State::Starting if node_live => {
                 // Placed on a live node: have it run the tenant at the epoch it holds.
                 let node = rec.node.clone().expect("a running tenant has a node");
                 let url = self
@@ -327,7 +343,6 @@ impl Directory {
                 }
             }
             _ => {
-                rec.need = need;
                 let fallback = if rec.state == State::FailedOver {
                     State::FailedOver
                 } else {
@@ -357,7 +372,7 @@ impl Directory {
         let Some(from) = rec.node.clone() else {
             return Self::refused(format!("tenant {tenant} is not placed"));
         };
-        if !matches!(rec.state, State::Running | State::Suspended) || !self.leases.is_live(&from) {
+        if !matches!(rec.state, State::Running | State::Starting) || !self.leases.is_live(&from) {
             return Self::refused(format!(
                 "tenant {tenant} is {} and cannot begin a move",
                 rec.state.as_str()
@@ -368,10 +383,10 @@ impl Directory {
             Some(to) if to == from => return Self::refused("the tenant is on that node already"),
             Some(to) => {
                 let only: Vec<_> = candidates.into_iter().filter(|c| c.node == to).collect();
-                placer::pick(self.cfg.strategy, &only, &rec.need)
+                placer::pick(&only, &rec.need)
                     .ok_or_else(|| format!("node {to} has no lease or no room for {tenant}"))
             }
-            None => placer::pick(self.cfg.strategy, &candidates, &rec.need)
+            None => placer::pick(&candidates, &rec.need)
                 .ok_or_else(|| format!("no other node has room for {tenant}")),
         };
         let target = match target {
@@ -464,25 +479,16 @@ impl Directory {
         self.leases
             .renew(node, control_url, proxy_url, status, received);
         for t in &status.tenants {
-            let moved = match t.phase.as_str() {
-                "running" => self.store.set_state_if(
+            if t.phase == "running" {
+                if let Err(e) = self.store.set_state_if(
                     &t.tenant,
                     node,
                     t.epoch,
-                    &[State::Suspended],
+                    &[State::Starting],
                     State::Running,
-                ),
-                "suspended" => self.store.set_state_if(
-                    &t.tenant,
-                    node,
-                    t.epoch,
-                    &[State::Running],
-                    State::Suspended,
-                ),
-                _ => Ok(false),
-            };
-            if let Err(e) = moved {
-                return Self::refused(e);
+                ) {
+                    return Self::refused(e);
+                }
             }
         }
         let owned = match self.store.tenants() {
@@ -547,22 +553,16 @@ impl Directory {
         if rec.node.as_deref() != Some(node) {
             return;
         }
-        let ran = matches!(rec.state, State::Running | State::Moving);
+        // Every instance on the node runs somewhere: none is suspended, so each is placed again.
         rec.epoch += 1;
         rec.node = None;
         rec.moving_to = None;
-        rec.state = if ran {
-            State::FailedOver
-        } else {
-            State::Unplaced
-        };
+        rec.state = State::FailedOver;
         if let Err(e) = self.store.put(&rec) {
             log::error!("directory: failing over {tenant}: {e}");
             return;
         }
-        if ran {
-            self.replace(rec, node, expired, detected).await;
-        }
+        self.replace(rec, node, expired, detected).await;
     }
 
     /// Places a tenant that lost its node. The caller holds the tenant's lock.
@@ -671,29 +671,7 @@ async fn directory_request(
             ),
         ));
     }
-    let _permit = directory
-        .admission
-        .enter()
-        .map_err(|e| (e.status(), error_body("overloaded", &e.to_string())))?;
-    let call = Call::received(&headers, request);
-    let key = call.idempotency_key.clone();
-    let reply = directory
-        .idempotent
-        .run(key.as_deref(), || async {
-            let reply = directory.handle(call.body).await;
-            // A refusal is given and not remembered: the same request may succeed later.
-            match reply {
-                DirectoryReply::Refused(_) => Err(reply),
-                _ => Ok(reply),
-            }
-        })
-        .await;
-    Ok(Json(reply))
+    Ok(Json(directory.handle(request).await))
 }
 
-impl TenantRecordView {
-    /// The view of a tenant the directory has not seen.
-    pub fn unplaced(tenant: &str) -> TenantRecordView {
-        TenantRecord::new(tenant, TenantNeed { memory_mb: 0 }).view()
-    }
-}
+impl TenantRecordView {}

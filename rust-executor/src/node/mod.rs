@@ -1,18 +1,19 @@
-//! The node agent: supervises the tenant executors of one machine.
+//! The node agent: supervises the instance executors of one machine.
 //!
-//! Hosted executors run one persistent executor per tenant. The node agent (`ad4m-executor
-//! node`) starts and stops those children through [`crate::hosting::tenant_unit`], restarts a
-//! child that dies, limits what each may use ([`limits`]), suspends a tenant that is idle
-//! ([`idle`]) and wakes it on the next client connection ([`proxy`]).
+//! A hosted executor is one persistent multi-user executor per instance (the code says
+//! "tenant" for an instance; a person inside an instance is the executor's own tenant). The
+//! node agent (`ad4m-executor node`) starts and stops those children through
+//! [`crate::hosting::tenant_unit`], restarts a child that dies (and every instance that is not
+//! running after a node restart or a lapsed lease), limits what each may use ([`limits`]) and
+//! unlocks each one's agent itself ([`supervisor`]). An instance never suspends: a client
+//! connection to one that is not running is refused, never a reason to start it.
 //!
 //! Two sockets, both on loopback by default:
 //!
 //! - the **control** socket takes [`NodeRequest`]s as `POST /node` (JSON, bearer
 //!   `control_token`) and answers [`NodeReply`]: the placement layer's way in;
 //! - the **proxy** socket takes a client's WebSocket or HTTP connection to
-//!   `/t/<tenant>/<path>` and relays it to the tenant's executor on its loopback port. The
-//!   first request of a connection to a suspended tenant wakes it; the proxy holds the
-//!   connection until the tenant is ready.
+//!   `/t/<tenant>/<path>` and relays it to the tenant's executor on its loopback port.
 //!
 //! Every request carries an epoch. The agent keeps the highest epoch it saw per tenant and
 //! refuses a request below it ([`NodeError::StaleEpoch`]), so a placement decision that was
@@ -29,7 +30,6 @@
 //! the newest of these; a move ([`crate::directory::mover`]) drains, which snapshots cold.
 
 pub mod fence;
-pub mod idle;
 pub mod limits;
 pub mod proxy;
 pub mod supervisor;
@@ -42,13 +42,11 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use idle::IdlePolicy;
 use limits::{Enforcement, TenantLimits};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use supervisor::Supervisor;
 
 /// What the placement layer asks of a node.
@@ -59,7 +57,7 @@ use supervisor::Supervisor;
     rename_all_fields = "camelCase"
 )]
 pub enum NodeRequest {
-    /// Wake or start the tenant; answers when its executor is ready. With `from`, the tenant
+    /// Start the tenant; answers when its executor is ready and its agent unlocked. With `from`, the tenant
     /// is received from another node: the node sets aside any folder it holds for the tenant,
     /// downloads that snapshot (checked against the reference) and starts the executor on it.
     Ensure {
@@ -67,11 +65,6 @@ pub enum NodeRequest {
         epoch: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<SnapshotRef>,
-    },
-    /// Stop the tenant and snapshot it; its data stays on this node.
-    Suspend {
-        tenant: String,
-        epoch: u64,
     },
     /// Stop the tenant, snapshot it and refuse it from now on: it moves away. The data stays on
     /// this node until a `Release`, so a move that fails can start the tenant here again.
@@ -98,7 +91,6 @@ pub enum NodeReply {
     Ready {
         api_port: u16,
     },
-    Suspended(SnapshotRef),
     Drained(SnapshotRef),
     Released,
     Status(NodeStatus),
@@ -110,8 +102,9 @@ pub struct NodeStatus {
     pub memory_free_mb: u32,
     /// Tenants with a running executor.
     pub running: u32,
-    /// Tenants whose executor is stopped (suspended, limited or failed) and whose data is here.
-    pub suspended: u32,
+    /// Tenants whose executor is not running (not started yet, restarting, limited or failed)
+    /// and whose data is here.
+    pub stopped: u32,
     pub disk_free_mb: u64,
     /// What the limits enforce on this machine; a limit that is not enforced says why.
     pub limits: Enforcement,
@@ -123,7 +116,7 @@ pub struct NodeStatus {
 pub struct TenantStatus {
     pub tenant: String,
     pub epoch: u64,
-    /// `running`, `suspended`, `restarting`, `limited`, `failed` or `drained`.
+    /// `running`, `stopped`, `restarting`, `limited`, `failed` or `drained`.
     pub phase: String,
     /// Why the tenant is `limited` or `failed`.
     pub reason: Option<String>,
@@ -131,12 +124,10 @@ pub struct TenantStatus {
     pub pid: Option<u32>,
     pub rss_kb: Option<u64>,
     pub restarts: u32,
-    /// Where the time of the last start or wake went (see [`StartTimings`]).
+    /// Where the time of the last start went (see [`StartTimings`]).
     pub last_start: Option<StartTimings>,
-    /// The whole last start or wake, with the restore of a snapshot if there was one.
+    /// The whole last start, with the restore of a snapshot if there was one.
     pub last_start_ms: Option<u64>,
-    /// The idle check found a trigger on this tenant and keeps it running for now.
-    pub held_by_triggers: bool,
 }
 
 /// Why a request did not do what it asked.
@@ -154,6 +145,9 @@ pub enum NodeError {
     Limited { tenant: String, reason: String },
     #[error("tenant {tenant} failed to start: {reason}")]
     Failed { tenant: String, reason: String },
+    /// Placed on this node but its executor is not running now (starting or restarting).
+    #[error("tenant {0} is not running now")]
+    NotRunning(String),
     /// The node holds no lease, or the directory places the tenant on another node.
     #[error("fenced: {0}")]
     Fenced(String),
@@ -171,6 +165,7 @@ impl NodeError {
             NodeError::Drained(_) => "drained",
             NodeError::Limited { .. } => "limited",
             NodeError::Failed { .. } => "failed",
+            NodeError::NotRunning(_) => "notRunning",
             NodeError::Fenced(_) => "fenced",
             NodeError::Other(_) => "other",
         }
@@ -187,7 +182,7 @@ impl NodeError {
             NodeError::UnknownTenant(_) => StatusCode::NOT_FOUND,
             NodeError::Drained(_) => StatusCode::GONE,
             NodeError::Limited { .. } | NodeError::Failed { .. } => StatusCode::SERVICE_UNAVAILABLE,
-            NodeError::Fenced(_) => StatusCode::MISDIRECTED_REQUEST,
+            NodeError::Fenced(_) | NodeError::NotRunning(_) => StatusCode::MISDIRECTED_REQUEST,
             NodeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -212,16 +207,14 @@ pub struct NodeConfig {
     /// The hosting backend, e.g. `http://127.0.0.1:4000`; a tenant's base is `<this>/t/<tenant>`.
     pub hosting_backend_base: String,
     pub internal_api_token: String,
-    /// Derives each tenant's admin credential. Never leaves the node.
+    /// Derives each tenant's admin credential and the passphrase of its agent. Never leaves
+    /// the node: whoever holds it can unlock every instance this node can run.
     pub tenant_secret: String,
     /// The bearer token of the control socket.
     pub control_token: String,
     pub control_listen: SocketAddr,
     pub proxy_listen: SocketAddr,
-    pub idle: IdlePolicy,
     pub limits: TenantLimits,
-    /// How often the idle check runs.
-    pub sweep_interval: Duration,
     /// The pauses before a dead child starts again; a child that lived `stable_run_ms` starts
     /// the next backoff from the beginning.
     pub backoff: Backoff,
@@ -243,9 +236,7 @@ pub struct NodeConfigSection {
     pub hosting_backend_url: Option<String>,
     pub control_listen: Option<String>,
     pub proxy_listen: Option<String>,
-    pub idle: Option<IdlePolicy>,
     pub limits: Option<TenantLimits>,
-    pub sweep_secs: Option<u64>,
     pub snapshot_interval_secs: Option<u64>,
 }
 
@@ -319,7 +310,7 @@ impl NodeAgent {
             let leaving = crate::directory::DirectoryRequest::NodeLeaving {
                 node: link.node_id.clone(),
             };
-            if let Err(e) = client.send(leaving, 2000, None).await {
+            if let Err(e) = client.send(leaving, 2000).await {
                 log::warn!("node: could not tell the directory it leaves: {e}");
             }
         }
@@ -421,11 +412,8 @@ mod tests {
 
     #[test]
     fn the_config_section_refuses_a_key_it_does_not_know() {
-        let ok: NodeConfigSection = serde_json::from_str(
-            r#"{"data_root":"/x","idle":{"policy":"after","secs":5},"limits":{"memoryMb":512}}"#,
-        )
-        .unwrap();
-        assert_eq!(ok.idle, Some(IdlePolicy::After { secs: 5 }));
+        let ok: NodeConfigSection =
+            serde_json::from_str(r#"{"data_root":"/x","limits":{"memoryMb":512}}"#).unwrap();
         assert_eq!(ok.limits.unwrap().memory_mb, Some(512));
         assert!(serde_json::from_str::<NodeConfigSection>(r#"{"nope":1}"#).is_err());
     }
