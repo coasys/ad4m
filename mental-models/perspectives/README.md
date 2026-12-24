@@ -28,7 +28,7 @@ PerspectiveInstance (one per uuid, in PERSPECTIVES)   │ (see Languages)
 ```
 
 1. `perspectives::add_perspective` stores a `PerspectiveHandle` (uuid, name, shared URL, neighbourhood, state, owners) in SQLite and puts a `PerspectiveInstance` in the global registry `PERSPECTIVES`.
-2. The instance opens its own Oxigraph store and starts its background loops (`start_background_tasks`). The link-language and notification loops wait for an event (a publish, a link change); the auto-processor loop wakes on a store write or after an idle wait of at most 60 s; the sync, commit-queue, fallback-sync and live-query loops poll on fixed intervals, also when the perspective is idle.
+2. The instance opens its own Oxigraph store and starts its background loops (`start_background_tasks`). Every loop of a perspective that has nothing to do waits for an event, without a timer: the link-language, notification, commit-queue (a diff is queued, the language attaches) and live-query loops (a write); the sync and fallback-sync loops while the perspective has no link language or no neighbourhood; the auto-processor loops while the perspective declares no processor. The sync, fallback-sync and auto-processor loops of a neighbourhood or processor perspective keep their own intervals.
 3. Callers reach it through the RPC handlers. Every `perspective.*` handler checks the caller against the handle's `owners` (`get_perspective_with_access`; see [Access checks](../agents/access/checks.md)).
 
 </details>

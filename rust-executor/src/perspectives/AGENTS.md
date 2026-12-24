@@ -217,6 +217,11 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 - Background loops (`nh_sync_loop`, `pending_diffs_loop`, `fallback_sync_loop`,
   `subscribed_queries_loop`, `notification_check_loop`, auto-processor supervisor) exit on
   `is_teardown`; `teardown_background_tasks` must be called on remove.
+- An idle perspective's loops do not wake on a timer: each waits on its `LoopWakes` notify
+  (`pending_diffs`, `subscription`, `fallback_sync`, `sync`, `link_language`, `notification`).
+  Code that adds work for a loop (queues a diff, sets `trigger_subscription_check` through
+  `request_subscription_check`, attaches a link language) notifies it; a new timer in a loop
+  runs only while the loop has work. `perspective_instance_idle_loops_tests.rs` counts polls.
 - Every model query runs through the runner (`perspective_instance/runner.rs`): a
   `perspective.modelQuery`, a model subscription's first run and its re-check after a write.
   Identical runs in flight share one store run, keyed by the classes, the query text as the
