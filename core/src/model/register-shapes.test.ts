@@ -141,6 +141,7 @@ describe("registerShapes payload", () => {
       destructor_actions: [{ action: "removeLink", source: "this", predicate: "ns://kind", target: "ns://thing" }],
       parent_shapes: ["ns://BaseShape"],
       abstract: true,
+      adoption: "auto",
     };
 
     const sent = JSON.parse(JSON.stringify(SHACLShape.fromJSON(json).toJSON()));
