@@ -282,6 +282,76 @@ async fn mirror_link_events_go_to_the_mounts_owner() {
     );
 }
 
+/// A removal is re-checked against the ledger mark inside the removal's own
+/// transaction: the `mount_written` set a sync computes `doomed` from is
+/// stale the moment it is read, and a reifier whose mark meanwhile went —
+/// the owner removed the mirror's copy and stored the identical link
+/// himself — is not the mount's, whoever asks for it.
+#[tokio::test]
+async fn a_mount_removal_leaves_a_link_whose_mark_is_gone() {
+    let lang = "mount-removal-mark".to_string();
+    let (mut p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let source = format!("{lang}://kept");
+    let written = p
+        .add_mount_links_by(
+            &lang,
+            vec![Link {
+                source: source.clone(),
+                predicate: Some("mounttest://title".to_string()),
+                target: "literal:string:kept".to_string(),
+            }],
+            Some("mounttest://user/a"),
+            Some("2026-11-20T10:00:00.000Z"),
+        )
+        .await
+        .unwrap();
+    let link = written[0].clone();
+
+    // The owner removes the mirror's copy — every reifier quad goes, the
+    // mark included — and stores the identical link unmarked.
+    let mut mirror = p.mirror_view().unwrap();
+    mirror.remove_link(link.clone(), None).await.unwrap();
+    mirror.sparql_store.add_link(&link).unwrap();
+
+    let (_written, removed) = p
+        .replace_mount_record(&lang, vec![link], Vec::new(), None, None)
+        .await
+        .unwrap();
+    assert!(
+        removed.is_empty(),
+        "a link without the mount's mark was removed: {removed:?}"
+    );
+    let left = mirror
+        .get_links(&LinkQuery {
+            source: Some(source),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    // The control: a still-marked link in the same store is removed.
+    let written = p
+        .add_mount_links_by(
+            &lang,
+            vec![Link {
+                source: format!("{lang}://doomed"),
+                predicate: Some("mounttest://title".to_string()),
+                target: "literal:string:doomed".to_string(),
+            }],
+            Some("mounttest://user/a"),
+            Some("2026-11-20T10:00:00.000Z"),
+        )
+        .await
+        .unwrap();
+    let (_written, removed) = p
+        .replace_mount_record(&lang, written, Vec::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(removed.len(), 1);
+}
+
 #[tokio::test]
 async fn a_shared_mount_link_mounts_nothing() {
     let lang = load_mount_test_language().await;

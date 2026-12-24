@@ -4096,7 +4096,10 @@ impl SparqlStore {
     /// Remove `removals` and store `additions` as the mount of `lang`, in
     /// one transaction. An addition whose reifier is already stored, and is
     /// not already marked for `lang`, is left as stored and omitted from the
-    /// result. A failure rolls the removals back with the additions.
+    /// result; a removal drops a reifier only while `lang`'s mark still
+    /// stands on it — a caller's removal list can be stale against the
+    /// marks, and a reifier whose mark went is someone else's link. A
+    /// failure rolls the removals back with the additions.
     pub(crate) fn replace_mount_links(
         &self,
         removals: &[LinkExpression],
@@ -4121,15 +4124,16 @@ impl SparqlStore {
             .lock()
             .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
         let mut tx = self.store.start_transaction()?;
+        let mounted_by = NamedNodeRef::new_unchecked(ONT_MOUNTED_BY);
+        let owner = Literal::new_simple_literal(lang);
         let mut removed = Vec::new();
         for link in removals {
-            if tx_holds_reifier(&tx, &make_reifier_iri(link)) {
+            let reifier = make_reifier_iri(link);
+            if tx_holds_reifier(&tx, &reifier) && reifier_marked_by(&tx, &reifier, lang) {
                 remove_link_quads(&mut tx, link)?;
                 removed.push(link.clone());
             }
         }
-        let mounted_by = NamedNodeRef::new_unchecked(ONT_MOUNTED_BY);
-        let owner = Literal::new_simple_literal(lang);
         let mut to_write = Vec::new();
         for link in additions {
             let reifier = make_reifier_iri(link);
