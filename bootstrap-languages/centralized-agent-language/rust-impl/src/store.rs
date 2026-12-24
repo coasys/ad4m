@@ -158,7 +158,14 @@ pub fn refusal_of(status: u16, text: &str) -> IdentityErrorCode {
         reason: error.clone().unwrap_or_else(|| fallback.to_string()),
     };
     match status {
-        400 => invalid("malformed"),
+        // The store's detail rides along with its code: `since` names two refusals (a time in the
+        // future, a time before the device was added) that only the detail tells apart.
+        400 => match (&error, body.get("detail").and_then(Value::as_str)) {
+            (Some(code), Some(detail)) if !detail.is_empty() => IdentityErrorCode::Invalid {
+                reason: format!("{code}: {detail}"),
+            },
+            _ => invalid("malformed"),
+        },
         403 => match error.as_deref().and_then(forbidden_reason) {
             Some(reason) => IdentityErrorCode::Forbidden { reason },
             None => invalid("forbidden"),
@@ -758,6 +765,15 @@ mod tests {
             refusal_of(403, r#"{"error":"store"}"#),
             IdentityErrorCode::Forbidden {
                 reason: ForbiddenReason::Store
+            }
+        );
+        assert_eq!(
+            refusal_of(
+                400,
+                r#"{"error":"since","detail":"since is later than the store's time of the revoke"}"#
+            ),
+            IdentityErrorCode::Invalid {
+                reason: "since: since is later than the store's time of the revoke".into()
             }
         );
         assert_eq!(refusal_of(404, ""), IdentityErrorCode::NotFound);

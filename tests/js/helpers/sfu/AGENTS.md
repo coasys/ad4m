@@ -10,6 +10,17 @@ Run commands from `tests/js`. Port conflicts and rebuild requirements: `../../AG
 | `test-sfu-capacity`: the executor's CPU, datagrams sent and media-loop passes per second for calls of 3, 8 and 16 participants in Chromium (under 2 min after the prepare step) | local, no Holochain: `pnpm run prepare-test-local` (`test-main-sfu-capacity` does both) | nightly, `integration-tests-sfu-capacity` |
 | `test-sfu`: `sfu-cascade`, `sfu-session` (T20, T21), `sfu-mesh` (network baselines) | Holochain: `pnpm run prepare-test` | nightly, `integration-tests-sfu` |
 
+- **Users are tenants.** A node has no email sign-up. `users.ts` (`provisionPeers`,
+  `provisionClusterPeers`) mints each peer through `TenantFactory` (`helpers/tenants.ts`): the
+  peer joins the node with an identity of its own (`host.join`) and signs in with its device
+  key (`user.loginWithKey`). The node must start with `tenants.executorEnv()`: the cascade
+  cluster starts its own factory (`cluster.tenants`) and stops it at shutdown, and the
+  multi-machine tools do the same. A peer has one identity and one DID per node. A mint
+  starts and stops the person's executor: about 2.5 s a tenant with four minting at once, so
+  a scenario sets its timeout for `nodes x peers` of them (S2's 160 take over 5 minutes).
+  A host that starts through `startExecutor` (T21) takes the factory's `seedPath`, whose agent
+  language is the centralized one: with another seed `host.join` cannot read the identity's
+  log (`store-unreachable`).
 - **T21 executor logs.** T21 starts its own two executors. Each one's stdout
   and stderr go to `executor-node1.log` and `executor-node2.log` in the
   scenario run directory `ctx.tmpDirBase` (`<tmpdir>/ad4m-sfu-test-t21-*`,
@@ -528,6 +539,29 @@ connected pair renegotiates only for an ICE restart (a network change) or for a
 section `replaceTrack` has to add; the offerer's sweep resends such an offer
 while it stays unanswered. T20 pins that with a lost ICE restart offer, which
 it causes through `onNetworkChange`.
+
+The executor refuses a mesh signal for another node while 8 wait
+(`MAX_PENDING_BROADCASTS`), so a pair costs few signals: a description carries
+the candidates gathered when it leaves (a waiting one leaves when gathering
+completes, at the latest after `GATHERING_BOUND_MS`, unless an accepted incoming
+description discards it first), and the telepresence channel sends a refused signal for
+one peer again. It schedules no resend at or past `HANDSHAKE_GRACE_MS`, but a
+resend still pending then reports later. Never send application data or a beat
+again: the agents on the sender's executor already have it. A resend ends with
+its connection (`publish`'s `signal` aborts on a leave, a roster removal or a
+rebuild), and a `reset` is sent once: the receiver cannot drop a late copy by
+generation when it never heard from that connection, and would replace the pair
+that works. A resend carries the `signal` to the SDK's RPC call, so one that
+waits for the socket is dropped too; a first send does not, or the `reset` would
+be. A result reaches only the registrations made before the publish. A
+new offer replaces an offer still gathering, but an answer still gathering is
+sent first: an impolite peer that waits for it ignores the offer. A resent
+description can arrive after a candidate that belongs to it, so a candidate
+whose ICE username fragment the applied description does not name is held.
+`core/src/neighbourhood/MeshManager.signalling.test.ts` pins these. T21's
+`mixed_audio_ms` is not a pair's handshake time: its clock starts after the
+roster and `sfuServesAllMembers` checks, so it is the audio wait left then, and
+a pair that waited for the sweep can show less than 10 s.
 
 Mesh codecs: the two browsers negotiate with each other. Before the mesh
 applies a peer's description, it removes `max-fs` and `max-fr` from the VP9

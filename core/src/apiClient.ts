@@ -73,6 +73,10 @@ const DEFAULT_TIMEOUT_MS = 30_000
 /** Default timeout for calls that can run for minutes: LLM work, Holochain, publishing. */
 export const LONG_TIMEOUT_MS = 20 * 60 * 1000
 
+/** The executor's words in a refused metered call once the caller's credit
+ *  balance is gone (any status: 400, 403 or an internal wrap of it). */
+const INSUFFICIENT_CREDITS = 'Insufficient compute credits'
+
 const INITIAL_RECONNECT_DELAY_MS = 500
 const MAX_RECONNECT_DELAY_MS = 30_000
 
@@ -176,7 +180,7 @@ interface PendingCall {
     failedConnects: number
     /** True while a retryable read has its one retry left. */
     retry: boolean
-    /** An `events.watch`: it serves the subscribers, so it does not keep the socket open. */
+    /** An `events.watch` or the client's own housekeeping: it serves no caller that keeps the socket open. */
     watch: boolean
     /** Opens state on the executor bound to the socket it goes out on (a live
      *  query's subscription): a reply from a socket `setToken` replaced answers
@@ -202,6 +206,11 @@ const CLOSE_TRY_AGAIN_LATER = 1013
 
 /** Close code the executor uses when the socket's token opens no session, expired or was revoked. */
 const CLOSE_AUTH_FAILED = 1008
+
+/** How long a socket that answered a call with 401 may take to close before the client fails auth
+ *  anyway. The executor delivers in-flight replies for up to its REPLY_GRACE (1 s, ws_rpc.rs) before
+ *  it closes with CLOSE_AUTH_FAILED; this is that plus a margin. */
+const REFUSED_CLOSE_TIMEOUT_MS = 2000
 
 export class ApiClient {
     private baseUrl: string
@@ -258,6 +267,8 @@ export class ApiClient {
     setToken(token: string): void {
         const changed = token !== this.token
         this.token = token
+        // A refusal the old token earned is not the new token's.
+        if (changed) this._clearRefused()
         if (this._authFailed !== null) {
             this._authFailed = null
             if (this._handlers.size > 0 || this._pendingCalls.size > 0) this._ensureWs()
@@ -293,6 +304,7 @@ export class ApiClient {
         // mirror holds may be old.
         if (this._liveWs === ws) {
             this._liveWs = null
+            this.mirror.seedLost()
             this.mirror.markAllStale(false)
         }
     }
@@ -316,9 +328,15 @@ export class ApiClient {
     private _handlers = new Map<string, Set<Registration>>()
     private _reconnectCallbacks = new Set<() => void>()
     private _authFailedCallbacks = new Set<(reason: string) => void>()
+    private _insufficientCreditsCallbacks = new Set<(error: RpcError) => void>()
     /** Set once the executor refused the token: the reason. The client then
      *  does not connect again until `setToken` gives it another token. */
     private _authFailed: string | null = null
+    /** The socket that answered a call with 401, and that reply's reason. The executor closes it after
+     *  it delivered the replies still in flight; the client fails auth when it does, or when
+     *  `_refusedTimer` runs out. Calls in flight settle by their own replies meanwhile. */
+    private _refused: { ws: WebSocket; reason: string } | null = null
+    private _refusedTimer: ReturnType<typeof setTimeout> | null = null
     private _hasConnectedOnce = false
     private _pendingCalls = new Map<string, PendingCall>()
     private _wsReconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -390,6 +408,9 @@ export class ApiClient {
             // socket dials with that.
             if (event?.code === CLOSE_AUTH_FAILED && this._ws === ws && this._wsToken === this.token) {
                 this._failAuth(event.reason || 'Unauthorized access: the token expired or was revoked')
+            } else if (this._refused?.ws === ws) {
+                // The socket that answered 401 closed, with any code: its calls are settled or lost.
+                this._failAuth(this._refused.reason)
             } else {
                 this._onClose(ws, event?.code === CLOSE_TRY_AGAIN_LATER ? event.reason : undefined)
             }
@@ -433,10 +454,16 @@ export class ApiClient {
                 // Read the socket's standing before the settle lets a drained superseded one go.
                 const superseded = this._superseded.has(ws)
                 pending.reject(rpcError)
+                if (rpcError.body.includes(INSUFFICIENT_CREDITS)) {
+                    for (const cb of [...this._insufficientCreditsCallbacks]) callSafely(cb, 'Error in insufficient-credits callback:', rpcError)
+                }
                 // The executor answers 401 only when the token stopped working, then closes the
                 // socket. On a superseded socket the verdict is the token it dialed with, never
                 // the current one: the new token stands or falls by its own socket.
-                if (rpcError.status === 401 && !superseded) this._failAuth(rpcError.body)
+                // The reply rejects its own call only: the calls still in flight on this socket may
+                // be answered before the close (a call that ends its own session, like host.leave,
+                // has its success reply after another call's 401). The close fails auth.
+                if (rpcError.status === 401 && !superseded) this._markRefused(ws, rpcError.body)
                 return
             }
             // A dropped socket's events are not this client's any more: its successor watches
@@ -476,6 +503,22 @@ export class ApiClient {
         this._watching = '{}'
         this._watchRetries = 0
         this._flushWatch()
+        // The persistent tier keys on the universe the executor runs on: every socket's
+        // `runtime.info` reports it again (a restart on the same port can put another
+        // network behind the URL), riding along with the watch and the queued calls — it
+        // is no extra round trip and nothing waits on it. A `runtime.info` that fails (an
+        // executor that cannot say) ends the remembered reads for this socket
+        // (`seedUnknown`); the next socket's good answer reveals the seed again.
+        this._request('runtime.info', {}, { housekeeping: true }).then(info => {
+            // `undefined` when the socket was superseded before the reply (see setToken).
+            if (this._liveWs !== ws) return
+            const seed = (info as any)?.universe?.seedHash
+            if (seed) this.mirror.seedRevealed(seed)
+            else this.mirror.seedUnknown()
+        }).catch(() => {
+            // A failed read ends the remembered reads for this socket.
+            if (this._liveWs === ws) this.mirror.seedUnknown()
+        })
         this._flushCalls(ws)
         this._armPendingProbe()
         // Whatever went stale without a socket (a loss, a refusal, a close) loads now, once.
@@ -628,6 +671,8 @@ export class ApiClient {
      * sends.
      */
     private _redialNow(): void {
+        // The refused socket still delivers the replies in flight; its close, or the timer, fails auth.
+        if (this._refused !== null) return
         const ws = this._ws
         if (ws) {
             this._onClose(ws)
@@ -652,6 +697,9 @@ export class ApiClient {
         // Events from now until the next socket are lost: what the mirror holds may be old.
         if (this._liveWs === ws) {
             this._liveWs = null
+            // The seed belonged to the socket that reported it: the next socket's
+            // `runtime.info` is compared again, and until then the tier serves remembered.
+            this.mirror.seedLost()
             // No socket to read from: the watched values reload when the next one opens.
             const resets = this.mirror.resets
             this.mirror.markAllStale(false)
@@ -664,7 +712,9 @@ export class ApiClient {
             pending.ws = undefined
             // A read gets its one retry only under the principal it went out as:
             // answered under a different token it would serve the new principal's data.
-            if (pending.sent && pending.retry && pending.token === this.token) {
+            // The client's own calls (events.watch, the runtime.info on open) die
+            // with the socket instead: the next `_onOpen` issues fresh ones.
+            if (pending.sent && pending.retry && !pending.watch && pending.token === this.token) {
                 pending.sent = false
                 pending.retry = false
             } else {
@@ -683,7 +733,7 @@ export class ApiClient {
             pending.ws = undefined
             // A read gets its one retry only under the principal it went out as:
             // answered under a different token it would serve the new principal's data.
-            if (pending.retry && pending.token === this.token) {
+            if (pending.retry && !pending.watch && pending.token === this.token) {
                 pending.sent = false
                 pending.retry = false
             } else {
@@ -722,6 +772,24 @@ export class ApiClient {
         }
     }
 
+    /** A call on `ws` got 401: the socket will close. Fail auth when it does, or when it is late. */
+    private _markRefused(ws: WebSocket, reason: string): void {
+        if (this._refused !== null || this._authFailed !== null) return
+        this._refused = { ws, reason }
+        this._refusedTimer = setTimeout(() => {
+            this._refusedTimer = null
+            this._failAuth(reason)
+        }, REFUSED_CLOSE_TIMEOUT_MS)
+    }
+
+    private _clearRefused(): void {
+        this._refused = null
+        if (this._refusedTimer) {
+            clearTimeout(this._refusedTimer)
+            this._refusedTimer = null
+        }
+    }
+
     /** The executor refused the token: fail the refused socket's calls and the
      *  calls that never went out with 401, stop reconnecting and tell the
      *  `onAuthFailed` callbacks, once. A call in flight on a superseded socket
@@ -729,6 +797,7 @@ export class ApiClient {
      *  they drain, as for any other close. */
     private _failAuth(reason: string): void {
         if (this._authFailed !== null) return
+        this._clearRefused()
         this._authFailed = reason
         const error = new RpcError(401, reason)
         const refused = this._ws
@@ -945,7 +1014,7 @@ export class ApiClient {
         return this._request(method, params, options) as Promise<RpcMethods[M]['result']>
     }
 
-    private _request(type: string, params?: unknown, options?: CallOptions): Promise<unknown> {
+    private _request(type: string, params?: unknown, options?: CallOptions & { housekeeping?: boolean }): Promise<unknown> {
         const signal = options?.signal
         if (signal?.aborted) {
             return Promise.reject(new DOMException('Aborted', 'AbortError'))
@@ -1003,7 +1072,7 @@ export class ApiClient {
                 sentAt: 0,
                 failedConnects: 0,
                 retry: (READ_METHODS as ReadonlySet<string>).has(type),
-                watch: type === 'events.watch',
+                watch: type === 'events.watch' || options?.housekeeping === true,
                 bound: SOCKET_BOUND_METHODS.has(type),
                 urgent: options?.urgent === true,
                 resolve: (value) => settle(() => resolve(value)),
@@ -1013,6 +1082,8 @@ export class ApiClient {
             signal?.addEventListener('abort', onAbort, { once: true })
 
             try {
+                // The refused socket is draining: a new call fails now rather than go out with the dead token.
+                if (this._refused !== null) throw new RpcError(401, this._refused.reason)
                 this._ensureWs()
             } catch (e) {
                 pending.reject(e)
@@ -1070,7 +1141,9 @@ export class ApiClient {
             this._scheduleWatch()
             if (this._handlers.size === 0 && [...this._pendingCalls.values()].every(p => p.watch)) {
                 for (const pending of this._pendingCalls.values()) pending.reject(closedError())
-                this._closeWs()
+                // A socket that answered 401 ends as a refusal, so `onAuthFailed` still fires.
+                if (this._refused !== null) this._failAuth(this._refused.reason)
+                else this._closeWs()
             }
         }
     }
@@ -1132,6 +1205,7 @@ export class ApiClient {
             this._watchRetryTimer = null
         }
         this._cancelReconnect()
+        this._clearRefused()
         const ws = this._ws
         this._ws = null
         this._wsToken = undefined
@@ -1256,6 +1330,15 @@ export class ApiClient {
         return () => { this._authFailedCallbacks.delete(callback) }
     }
 
+    /** Register a callback that fires on every reply that refuses a call for
+     *  lack of compute credits ("Insufficient compute credits", whatever the
+     *  status): the hosted executor's metered calls fail this way once the
+     *  balance is gone. Returns an unsubscribe function. */
+    onInsufficientCredits(callback: (error: RpcError) => void): () => void {
+        this._insufficientCreditsCallbacks.add(callback)
+        return () => { this._insufficientCreditsCallbacks.delete(callback) }
+    }
+
     /** Close the WebSocket and reject pending calls. */
     closeAll(): void {
         this._handlers.clear()
@@ -1265,9 +1348,12 @@ export class ApiClient {
             pending.reject(new RpcError(503, 'Client closed'))
         }
         this._liveWs = null
+        // A refusal still draining stays the token's verdict: a reused client does not dial with it.
+        if (this._refused !== null) this._authFailed = this._refused.reason
         this._closeWs()
         this._reconnectCallbacks.clear()
         this._authFailedCallbacks.clear()
+        this._insufficientCreditsCallbacks.clear()
         this._networkCallbacks.clear()
         this._unlistenNetwork?.()
         this._unlistenNetwork = null

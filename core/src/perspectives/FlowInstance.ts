@@ -1,8 +1,6 @@
 /**
  * `FlowInstance` — object-oriented wrapper for a running flow.
  *
- * Design authority: `docs/flow-interpretation-hints-design.md` §4.3.
- *
  * Wraps two on-graph objects:
  *
  *   - `FlowInstanceRecord` — the raw @Model row minted by

@@ -514,8 +514,16 @@ mod guard_tests {
             );
         }
         for (source, predicate, target) in [
-            ("ns://NoteShape", "sh://property", "ns://Note.body"),
-            ("ns://Note.body", "sh://path", "ns://body"),
+            (
+                "ns://NoteShape",
+                "http://www.w3.org/ns/shacl#property",
+                "ns://Note.body",
+            ),
+            (
+                "ns://Note.body",
+                "http://www.w3.org/ns/shacl#path",
+                "ns://body",
+            ),
         ] {
             assert!(
                 links.contains(&(

@@ -62,6 +62,8 @@ no_handlers!(
     agent_session_ws,
     ai_sessions_ws,
     config_ws,
+    data_ws,
+    host_ws,
     hosting_ws,
     key_login_ws,
     users_ws,

@@ -158,7 +158,11 @@ fn ok(value: impl serde::Serialize) -> Answer {
 }
 
 async fn health() -> Answer {
-    ok(json!({ "ok": true }))
+    ok(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": ad4m_ldk::identity::STORE_PROTOCOL,
+    }))
 }
 
 async fn pow_params(State(store): Shared) -> Answer {
@@ -175,9 +179,16 @@ async fn log_page(
     Query(q): Query<HashMap<String, String>>,
 ) -> Answer {
     let from = number(&q, "from")?.unwrap_or(0);
-    let (mut answer, cache) = match store.log_page(&scid, from)? {
-        Some(page) => {
+    let (mut answer, cache) = match store.log_page_vouched(&scid, from).await? {
+        Some(mut page) => {
             let cache = page_cache(from, page.events.len() as u64, page.head.seq);
+            if cache == CACHE_SETTLED {
+                // A settled page is cached for a year, and a note may come later (or the store
+                // may stop trusting its voucher): the note and `vouched` travel only on the
+                // short-lived page that holds the head, as the current head does.
+                page.note = None;
+                page.vouched = false;
+            }
             (ok(page)?, cache)
         }
         None => (
@@ -211,7 +222,7 @@ async fn append(
 ) -> Answer {
     let bytes = body(bytes)?;
     let req: AppendRequest = json_body(&bytes)?;
-    let head = store.append(&scid, &req, &bytes)?;
+    let head = store.append(&scid, &req, &bytes).await?;
     ok(json!({ "head": head }))
 }
 
@@ -238,9 +249,9 @@ async fn key_owner(
 }
 
 /// `POST /v1/notes/{scid}`. The signed request must come from a non-bot
-/// device key valid at the head, or from the current master key; then the store would redeem the
-/// token with the vouching service. No vouching service exists yet, so a valid request gets
-/// `503 {error:"vouch-unavailable"}` and nothing is stored.
+/// device key valid at the head, or from the current master key; then the store redeems the
+/// token with the vouching service and keeps the note: `201` with the note, `409
+/// already-vouched` when the log has one (`vouch.rs`).
 async fn attach_note(
     State(store): Shared,
     Path(scid): Path<String>,
@@ -250,20 +261,10 @@ async fn attach_note(
     bytes: Result<Bytes, BytesRejection>,
 ) -> Answer {
     let bytes = body(bytes)?;
-    let did = ad4m_identity_core::did_of(&scid);
-    store.verify_request(
-        &incoming(&headers, &method, &uri, &bytes),
-        Some(&did),
-        Signer::AnyKey,
-    )?;
-    let note: Value = json_body(&bytes)?;
-    let well_formed = note
-        .as_object()
-        .is_some_and(|o| o.len() == 1 && o.get("token").is_some_and(Value::is_string));
-    if !well_formed {
-        return Err(ApiError::invalid("malformed", "the body is {token}"));
-    }
-    Err(ApiError::unavailable("vouch-unavailable"))
+    let note = store
+        .attach_note(&scid, &incoming(&headers, &method, &uri, &bytes))
+        .await?;
+    Ok((StatusCode::CREATED, Json(note)).into_response())
 }
 
 async fn agent(State(store): Shared, Path(did): Path<String>) -> Answer {

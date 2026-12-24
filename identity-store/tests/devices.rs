@@ -519,7 +519,7 @@ async fn a_revoke_deletes_the_revoked_keys_inbox_in_its_transaction() {
 }
 
 #[tokio::test]
-async fn a_rotate_drops_the_messages_the_replaced_master_wrote() {
+async fn a_rotate_drops_the_messages_the_rotated_out_master_wrote() {
     let t = TestStore::with_identity_burst(100);
     let mut alice = Person::new("alice");
     t.publish(&alice).await;
@@ -1610,6 +1610,56 @@ async fn a_device_posts_a_request_that_the_master_reads_and_deletes() {
         signed(&t, &alice, "DELETE", &one, d2).await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+/// A linked browser's sign-in key acts for nobody at the store: it asks for no master key and no revoke,
+/// writes no private record, and has no inbox a master key could go to. It reads the record and
+/// the box.
+#[tokio::test]
+async fn a_sign_in_key_reads_and_never_acts_for_the_person() {
+    let t = TestStore::with_identity_burst(100);
+    let mut alice = Person::new("alice");
+    t.publish(&alice).await;
+    let page = Device::new("alice browser");
+    let id = t.link(&mut alice, &page, OfferKind::SignIn).await;
+    let browser = (id.as_str(), &page.key);
+    let d1 = ("d1", &alice.device_key(1));
+
+    let box_path = format!("/v1/requests/{}", alice.scid());
+    for body in [
+        json!({"kind": "send-master"}),
+        json!({"kind": "confirm-revoke", "keyIds": ["d1"], "rotate": false}),
+    ] {
+        let post = json!({"body": body, "expires": T0 + 60});
+        let refused = signed_body(&t, &alice, "POST", &box_path, &post, browser).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{post}");
+        assert_eq!(refused.body["error"], "signer", "{post}");
+        let taken = signed_body(&t, &alice, "POST", &box_path, &post, d1).await;
+        assert_eq!(taken.status, StatusCode::CREATED, "{}", taken.body);
+    }
+    let listed = signed(&t, &alice, "GET", &box_path, browser).await;
+    assert_eq!(listed.body.as_array().unwrap().len(), 2);
+
+    let sealed = alice.seal_master(&id);
+    let inbox = master_put_joined(&t, &alice, &id, &sealed).await;
+    assert_eq!(inbox.status, StatusCode::NOT_FOUND);
+
+    let record_path = format!("/v1/private/{}", alice.scid());
+    let mut record = alice.sealed_record(1, None);
+    let by_d1 = serde_json::to_value(&record).unwrap();
+    record.signer = id.clone();
+    let bytes = ad4m_identity_core::record::envelope_signing_bytes(&alice.scid(), &record).unwrap();
+    record.sig = ad4m_hash_chain::encode_proof_value(&ad4m_identity_core::build::Signer::sign(
+        &page.key, &bytes,
+    ));
+    let by_browser = serde_json::to_value(&record).unwrap();
+    let refused = signed_body(&t, &alice, "PUT", &record_path, &by_browser, browser).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.body["error"], "signer", "{}", refused.body);
+    let taken = signed_body(&t, &alice, "PUT", &record_path, &by_d1, d1).await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    let read = signed(&t, &alice, "GET", &record_path, browser).await;
+    assert_eq!(read.status, StatusCode::OK);
 }
 
 #[tokio::test]

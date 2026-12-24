@@ -67,7 +67,7 @@ pub enum Answered {
 }
 
 /// Checks that `request` of `did`'s box was posted by the device key it names: a device key
-/// of the log without the bot mark, valid at the head and at the position its signed request
+/// of the log without the bot or the sign-in mark, valid at the head and at the position its signed request
 /// names, which signed a `POST /v1/requests/{scid}` over this body and expiry.
 pub fn check_poster(
     request: &DeviceRequest,
@@ -80,8 +80,10 @@ pub fn check_poster(
     let key = state
         .keys
         .get(&request.by)
-        .filter(|k| !k.bot && state.key_valid_at(&k.id, chain.head().seq))
-        .ok_or_else(|| refused("the poster is no device key valid at the head"))?;
+        .filter(|k| state.speaks_for_person(&k.id) && state.key_valid_at(&k.id, chain.head().seq))
+        .ok_or_else(|| {
+            refused("the poster is no device key valid at the head that speaks for the person")
+        })?;
     if req.key_id != request.by
         || req.did != did
         || req.method != "POST"
@@ -341,7 +343,7 @@ pub async fn ask_for_master<R: ExecutorRpc>(
 }
 
 /// The device's side: asks a holder to revoke `key_ids` of `did`, its executor's identity,
-/// and with `rotate` to replace the master key too ("Also replace my master key": a
+/// and with `rotate` to rotate the master key too ("Also rotate my master key": a
 /// `rotate` event, then the revoke; the holder needs the 12 words for it). Refused before the
 /// post when no key is named, a named key is not valid at the head, or `did` is not the identity
 /// this executor speaks for (the post is signed for that identity). Answers the request's id.
