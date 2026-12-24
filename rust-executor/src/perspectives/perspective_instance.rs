@@ -73,12 +73,13 @@ use uuid::Uuid;
 mod abstract_classes;
 #[cfg(test)]
 thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
-// When set, `get_shape` fails for this class name. Classification loads shapes
-// through the resolver, so this is the failure the ordering lookup sees after
-// the class is already known.
+// When set, `get_shape` fails for this class name: with `MissingShape` when the
+// flag is true (no shape stored), else with a load error. Classification loads
+// shapes through the resolver, so this is the failure the ordering lookup sees
+// after the class is already known.
 #[cfg(test)]
 thread_local! {
-    pub(super) static FAIL_SHAPE_NAME: std::cell::Cell<Option<&'static str>> =
+    pub(super) static FAIL_SHAPE_NAME: std::cell::Cell<Option<(&'static str, bool)>> =
         const { std::cell::Cell::new(None) };
 }
 // `interact` commands: shape actions that invoke a language interaction (design §3).
@@ -1060,10 +1061,18 @@ impl PerspectiveInstance {
         // class through the resolver. The ordering lookup is what must
         // surface the error instead of treating the predicate as unordered.
         #[cfg(test)]
-        if FAIL_SHAPE_NAME.with(|cell| cell.get()) == Some(class_name) {
-            return Err(anyhow!(
-                "ordering: shape for '{class_name}' could not be loaded"
-            ));
+        if let Some((name, missing)) = FAIL_SHAPE_NAME.with(|cell| cell.get()) {
+            if name == class_name {
+                // `missing`: no shape stored at all; else a stored shape that will not load.
+                return Err(if missing {
+                    super::model_query::MissingShape {
+                        class_name: class_name.to_string(),
+                    }
+                    .into()
+                } else {
+                    anyhow!("ordering: shape for '{class_name}' could not be loaded")
+                });
+            }
         }
         self.shape_resolver().get_shape(class_name)
     }
@@ -3899,7 +3908,9 @@ impl PerspectiveInstance {
         )?;
         if let Some(class_names) = classes.get(source) {
             for class_name in class_names {
-                let shape = self.get_shape(class_name)?;
+                let Some(shape) = self.shape_unless_missing(class_name)? else {
+                    continue;
+                };
                 let declared = shape
                     .properties
                     .iter()
@@ -3920,9 +3931,24 @@ impl PerspectiveInstance {
             crate::perspectives::sparql_store::type_index::ALL_GRAPH,
             source,
         ) {
-            self.get_shape(&class)?;
+            self.shape_unless_missing(&class)?;
         }
         Ok(None)
+    }
+
+    /// The shape of `class_name`, or `None` for a class with no shape stored at
+    /// all: it may have been removed on purpose, or not synced yet, and an
+    /// ordered write must not fail for a class it has nothing to do with. A
+    /// shape that is stored and cannot be read is an error.
+    fn shape_unless_missing(&self, class_name: &str) -> Result<Option<Arc<ModelShape>>, AnyError> {
+        match self.get_shape(class_name) {
+            Ok(shape) => Ok(Some(shape)),
+            Err(e) if e.downcast_ref::<super::model_query::MissingShape>().is_some() => {
+                log::warn!("ordering: class '{class_name}' has no shape stored; not read for its ordering");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The `(source, predicate, target)` triples an open batch has staged for
@@ -4020,16 +4046,22 @@ impl PerspectiveInstance {
             .map(|l| l.data.target.clone())
             .collect();
 
+        // The (target, status) pairs that can hide a staged link: the links that
+        // count, and the links this batch staged. A link whose verdict does not
+        // count (a peer's copy that does not verify) hides nothing.
+        let mut hiding: Vec<(String, LinkStatus)> = out
+            .iter()
+            .filter(|l| l.proof.valid == Some(true))
+            .filter_map(|l| Some((l.data.target.clone(), l.status.clone()?)))
+            .collect();
+
         for expr in batch.diff.additions.iter().filter(|e| relevant(&e.data)) {
             let status = expr.status.clone().unwrap_or_default();
-            if !seen.insert(expr.data.target.clone()) {
-                let same_status = out.iter().any(|link| {
-                    link.data.target == expr.data.target && link.status.as_ref() == Some(&status)
-                });
-                if same_status {
-                    continue;
-                }
+            let pair = (expr.data.target.clone(), status.clone());
+            if !seen.insert(expr.data.target.clone()) && hiding.contains(&pair) {
+                continue;
             }
+            hiding.push(pair);
             out.push(DecoratedLinkExpression::from((expr.clone(), status)));
         }
         out

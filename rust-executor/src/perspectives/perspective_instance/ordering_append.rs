@@ -877,7 +877,7 @@ mod tests {
         create_ordered_parent(&mut perspective, parent).await;
         add_ordered_member(&mut perspective, parent, "we://a").await;
 
-        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some("Parent")));
+        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some(("Parent", false))));
         let _clear = ClearShapeFault;
 
         add_link_on(&mut perspective, parent, "we://scratch", "we://note").await;
@@ -915,6 +915,46 @@ mod tests {
         assert!(
             links.iter().all(|(entry, _)| entry.item != "we://b"),
             "no ordering entry is written for B: {links:?}"
+        );
+    }
+
+    /// A class with no shape stored at all (removed on purpose, or not synced
+    /// yet) is not an error: the write goes through, as it did before, with no
+    /// position. Only a shape that is stored and will not load fails the write.
+    #[tokio::test]
+    async fn a_class_with_no_shape_does_not_fail_an_ordered_write() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/no-shape-at-all";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member(&mut perspective, parent, "we://a").await;
+
+        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some(("Parent", true))));
+        let _clear = ClearShapeFault;
+
+        perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: None,
+                    action: Action::AddLink,
+                }],
+                parent.to_string(),
+                vec![Parameter {
+                    name: "value".to_string(),
+                    value: serde_json::Value::String("we://b".to_string()),
+                }],
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("a class with no shape does not fail the write");
+        assert!(
+            member_link_status(&perspective, parent, "we://b")
+                .await
+                .is_some(),
+            "the member is stored"
         );
     }
 
@@ -1420,8 +1460,19 @@ mod tests {
     /// Shared link was hidden by the Local one, so Z was left out of the order.
     #[tokio::test]
     async fn a_staged_shared_link_is_not_hidden_by_a_local_one() {
+        staged_shared_z_reads_ahead_of_a("we://parent/staged-shared", false).await;
+    }
+
+    /// The same, with one more link for Z: a Shared copy whose proof does not
+    /// verify (a peer's link). It does not count, so it must not hide the
+    /// Shared link the batch stages either, or Z reads as Local-only again.
+    #[tokio::test]
+    async fn a_staged_shared_link_is_not_hidden_by_a_non_counting_shared_copy() {
+        staged_shared_z_reads_ahead_of_a("we://parent/staged-shared-uncounted", true).await;
+    }
+
+    async fn staged_shared_z_reads_ahead_of_a(parent: &str, uncounted_shared_copy: bool) {
         let mut perspective = ordered_collection_perspective().await;
-        let parent = "we://parent/staged-shared";
         create_ordered_parent(&mut perspective, parent).await;
         create_ordered_child(&mut perspective, "we://z").await;
         let signer = TestSigner::generate();
@@ -1437,6 +1488,18 @@ mod tests {
             z_at,
             LinkStatus::Local,
         );
+        if uncounted_shared_copy {
+            // A Shared copy of Z that does not verify: it does not count, so it
+            // cannot stand in for the Shared link the batch stages.
+            store_uncounted_shared_link(
+                &perspective,
+                &TestSigner::generate(),
+                parent,
+                "we://children",
+                "we://z",
+                z_at + chrono::Duration::milliseconds(500),
+            );
+        }
         store_counted_link_as(
             &perspective,
             &TestSigner::generate(),
@@ -1502,6 +1565,33 @@ mod tests {
             "A follows Z, so a timestamp fallback cannot pass: {a_entry:?}"
         );
         assert_eq!(a_status, Some(LinkStatus::Shared));
+    }
+
+    fn store_uncounted_shared_link(
+        perspective: &PerspectiveInstance,
+        signer: &TestSigner,
+        source: &str,
+        predicate: &str,
+        target: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut link: LinkExpression = signer
+            .sign_at(
+                Link {
+                    source: source.to_string(),
+                    predicate: Some(predicate.to_string()),
+                    target: target.to_string(),
+                }
+                .normalize(),
+                at,
+            )
+            .into();
+        link.proof.signature = "ab".repeat(64);
+        link.status = Some(LinkStatus::Shared);
+        perspective
+            .sparql_store
+            .add_link(&link)
+            .unwrap_or_else(|e| panic!("store uncounted {predicate} {target}: {e}"));
     }
 
     fn store_counted_link(
