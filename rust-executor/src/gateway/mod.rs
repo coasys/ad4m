@@ -1,32 +1,31 @@
-//! The gateway: one front door for hosted executors.
+//! The gateway: one front door for hosted executors, with the URLs of a self-hosted one.
 //!
-//! `ad4m-executor gateway` listens where clients connect. A client presents a platform access
-//! token ([`token`]); its `sub` is the tenant. The gateway checks the token **once** per
-//! request or connection, finds the tenant's node through the directory ([`router`]), and
-//! relays through that node's proxy (`/t/<tenant>/<path>`, [`crate::node::proxy`]). Everything
-//! but the platform token goes on unchanged: the tenant executor's own authentication still
-//! applies.
+//! `ad4m-executor gateway` listens where clients connect. An instance is named by the host of
+//! the request: `<instance>.<base_domain>`. A client uses `https://<instance>.<base_domain>/`
+//! exactly as it would use the executor's own URL: the same paths, the same query, the same
+//! `Authorization` header, the same WebSocket. The gateway finds the instance's node through the
+//! directory ([`router`]) and relays through that node's proxy (`/t/<instance>/<path>`,
+//! [`crate::node::proxy`]). It forwards everything and checks nothing: the executor's own
+//! authentication applies. (The code still calls an instance a "tenant".)
 //!
-//! - **Token channel.** `Authorization: Bearer <token>`, or the `access_token` query parameter
-//!   (a browser cannot set a header on a WebSocket). The query parameter is named apart from
-//!   the executor's own `token`, which goes on to the executor. The platform token is removed
-//!   from what is forwarded; when it came in `Authorization`, that header is removed with it.
-//!   A query parameter can end up in access logs of a proxy in front of the gateway: terminate
-//!   TLS at the gateway or keep such logs off the parameter.
-//! - **Hold.** A call that finds no node ready (the tenant wakes, moves, or failed over) waits
-//!   at most `hold_deadline` ([`router::NodeRouter::run`]) and then ends `429 overloaded`.
-//! - **Sessions.** A WebSocket is a [`session::GatewaySession`]: the gateway keeps the upstream
-//!   socket and, when the tenant moves, opens a new one to the new node and replays the
-//!   client's `events.watch` and live queries, so the client's socket stays open.
+//! - **Routing.** Host-based, not a path prefix: a path prefix would change every URL the SDK
+//!   builds from the executor's origin. The bare `base_domain` serves the gateway's own
+//!   `GET /metrics`. A host under neither is 404.
+//! - **Known instances only.** The directory answers only for an instance that was registered:
+//!   an unknown name is `404 not_found`. The gateway never places or starts anything for it.
+//! - **Hold.** A call that finds no node ready (the instance starts, moves, or failed over)
+//!   waits at most `hold_deadline` ([`router::NodeRouter::run`]) and then ends
+//!   `429 overloaded`.
+//! - **Sessions.** A WebSocket is relayed frame by frame ([`session`]). When the instance moves
+//!   or fails over, the gateway closes the client's socket with 1012 and the SDK reconnects and
+//!   subscribes again, as it does after any lost connection.
 //! - **Metrics.** `GET /metrics` ([`fanin`]).
 
 pub mod fanin;
 pub mod router;
 pub mod session;
-pub mod token;
 
 use crate::directory::client::DirectoryClient;
-use crate::directory::TenantNeed;
 use crate::utils::constant_time_eq;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
@@ -37,24 +36,22 @@ use fanin::Metrics;
 use router::{HoldReason, NodeRouter, Outcome, Route};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use token::TokenVerifier;
+use std::time::{Duration, Instant};
 
-/// The query parameter that carries the platform token when no header can.
-pub const TOKEN_PARAM: &str = "access_token";
 /// The biggest HTTP request body the gateway holds, so it can send it again to another node.
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
 /// Why the gateway ended a call itself.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayError {
-    /// The call waited the whole hold deadline for the tenant's node.
-    #[error("overloaded: the tenant is {}, try again", .0.as_str())]
+    /// The call waited the whole hold deadline for the instance's node.
+    #[error("overloaded: the instance is {}, try again", .0.as_str())]
     Overloaded(HoldReason),
-    /// The directory or the token refuses the tenant.
+    /// The directory does not know the instance.
+    #[error("not found: no such instance")]
+    NotFound,
+    /// The directory refuses the instance.
     #[error("refused: {0}")]
     Refused(String),
     #[error("failed: {0}")]
@@ -65,6 +62,7 @@ impl GatewayError {
     pub fn status(&self) -> StatusCode {
         match self {
             GatewayError::Overloaded(_) => StatusCode::TOO_MANY_REQUESTS,
+            GatewayError::NotFound => StatusCode::NOT_FOUND,
             GatewayError::Refused(_) => StatusCode::FORBIDDEN,
             GatewayError::Failed(_) => StatusCode::BAD_GATEWAY,
         }
@@ -73,6 +71,7 @@ impl GatewayError {
     pub fn kind(&self) -> &'static str {
         match self {
             GatewayError::Overloaded(_) => "overloaded",
+            GatewayError::NotFound => "not_found",
             GatewayError::Refused(_) => "refused",
             GatewayError::Failed(_) => "failed",
         }
@@ -114,15 +113,10 @@ pub struct GatewayConfig {
     pub directory_url: String,
     /// The gateway token of the directory (`AD4M_DIRECTORY_GATEWAY_TOKEN`).
     pub directory_token: String,
-    /// The JWKS file of the platform's token keys.
-    pub jwks_path: PathBuf,
-    pub issuer: String,
-    pub audience: String,
-    pub skew_secs: u64,
+    /// The domain instances live under: `<instance>.<base_domain>`. Lower case, no port.
+    pub base_domain: String,
     /// How long a call waits for a node that is not ready.
     pub hold_deadline: Duration,
-    /// What a tenant needs of the node that the gateway activates it on.
-    pub tenant_memory_mb: u32,
     /// The bearer of `GET /metrics` (`AD4M_GATEWAY_METRICS_TOKEN`); `None`: no such route.
     pub metrics_token: Option<String>,
 }
@@ -134,22 +128,17 @@ pub struct GatewayConfig {
 pub struct GatewayConfigSection {
     pub listen: Option<String>,
     pub directory_url: Option<String>,
-    pub jwks_path: Option<String>,
-    pub issuer: Option<String>,
-    pub audience: Option<String>,
-    pub skew_secs: Option<u64>,
+    pub base_domain: Option<String>,
     pub hold_ms: Option<u64>,
-    pub tenant_memory_mb: Option<u32>,
 }
 
 struct Shared {
-    verifier: TokenVerifier,
     router: Arc<NodeRouter>,
     metrics: Arc<Metrics>,
     http: reqwest::Client,
+    base_domain: String,
     hold_deadline: Duration,
     metrics_token: Option<String>,
-    next_conn: AtomicU64,
 }
 
 /// A running gateway.
@@ -161,16 +150,10 @@ pub struct GatewayServer {
 
 impl GatewayServer {
     pub async fn start(cfg: GatewayConfig) -> Result<GatewayServer, String> {
-        let verifier =
-            TokenVerifier::from_file(&cfg.jwks_path, &cfg.issuer, &cfg.audience, cfg.skew_secs)?;
         let metrics = Arc::new(Metrics::default());
         let shared = Arc::new(Shared {
-            verifier,
             router: Arc::new(NodeRouter::new(
                 DirectoryClient::new(&cfg.directory_url, &cfg.directory_token),
-                TenantNeed {
-                    memory_mb: cfg.tenant_memory_mb,
-                },
                 metrics.clone(),
             )),
             metrics: metrics.clone(),
@@ -180,9 +163,9 @@ impl GatewayServer {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?,
+            base_domain: cfg.base_domain.to_ascii_lowercase(),
             hold_deadline: cfg.hold_deadline,
             metrics_token: cfg.metrics_token,
-            next_conn: AtomicU64::new(1),
         });
         let listener = tokio::net::TcpListener::bind(cfg.listen)
             .await
@@ -209,14 +192,7 @@ impl GatewayServer {
     }
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// The request as the gateway forwards it: the platform token taken out.
+/// The request as the gateway forwards it.
 #[derive(Clone)]
 pub(crate) struct Forward {
     pub tenant: String,
@@ -224,53 +200,39 @@ pub(crate) struct Forward {
     pub headers: HeaderMap,
 }
 
-/// Takes the platform token out of the request: the `Authorization` bearer, else the
-/// `access_token` parameter, and returns what remains to forward.
-fn split_token(uri: &axum::http::Uri, headers: &HeaderMap) -> Option<(String, Forward)> {
-    let pairs: Vec<(String, String)> = uri
-        .query()
-        .map(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .into_owned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut headers = headers.clone();
-    let from_query = pairs
-        .iter()
-        .find(|(k, _)| k == TOKEN_PARAM)
-        .map(|(_, v)| v.clone());
-    let presented = match from_query {
-        Some(token) => token,
-        None => {
-            let bearer = headers
-                .get(header::AUTHORIZATION)?
-                .to_str()
-                .ok()?
-                .strip_prefix("Bearer ")?
-                .to_string();
-            headers.remove(header::AUTHORIZATION);
-            bearer
-        }
+/// Where a request is addressed, by its `Host` header.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    /// The bare base domain: the gateway itself.
+    Gateway,
+    /// `<instance>.<base_domain>`.
+    Instance(String),
+    /// Any other host.
+    Unknown,
+}
+
+fn target_of(headers: &HeaderMap, base_domain: &str) -> Target {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return Target::Unknown;
     };
-    let rest: Vec<_> = pairs.iter().filter(|(k, _)| k != TOKEN_PARAM).collect();
-    let mut path_and_query = uri.path().to_string();
-    if !rest.is_empty() {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in rest {
-            query.append_pair(k, v);
+    let host = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            name
+        } else {
+            host
         }
-        path_and_query.push('?');
-        path_and_query.push_str(&query.finish());
+    });
+    let host = host.to_ascii_lowercase();
+    if host == base_domain {
+        return Target::Gateway;
     }
-    Some((
-        presented,
-        Forward {
-            tenant: String::new(),
-            path_and_query,
-            headers,
-        },
-    ))
+    match host
+        .strip_suffix(base_domain)
+        .and_then(|rest| rest.strip_suffix('.'))
+    {
+        Some(name) if crate::node::valid_tenant_name(name) => Target::Instance(name.to_string()),
+        _ => Target::Unknown,
+    }
 }
 
 /// Headers that belong to one connection, not to the request the gateway forwards.
@@ -304,31 +266,24 @@ async fn handle(
     request: Request,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
-    if parts.uri.path() == "/metrics" && parts.method == Method::GET {
-        return metrics(&shared, &parts.uri, &parts.headers, peer).await;
-    }
-    let Some((presented, mut forward)) = split_token(&parts.uri, &parts.headers) else {
-        shared
-            .metrics
-            .auth_refused
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return refusal(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "no platform token",
-        );
-    };
-    let claims = match shared.verifier.verify(&presented, now_unix()) {
-        Ok(claims) => claims,
-        Err(e) => {
-            shared
-                .metrics
-                .auth_refused
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return refusal(StatusCode::UNAUTHORIZED, "unauthorized", &e.to_string());
+    let tenant = match target_of(&parts.headers, &shared.base_domain) {
+        Target::Gateway => {
+            if parts.uri.path() == "/metrics" && parts.method == Method::GET {
+                return metrics(&shared, &parts.headers);
+            }
+            return GatewayError::NotFound.into_response();
         }
+        Target::Unknown => return GatewayError::NotFound.into_response(),
+        Target::Instance(name) => name,
     };
-    forward.tenant = claims.tenant;
+    let forward = Forward {
+        tenant,
+        path_and_query: parts
+            .uri
+            .path_and_query()
+            .map_or("/".to_string(), |p| p.as_str().to_string()),
+        headers: parts.headers.clone(),
+    };
 
     if is_websocket(&parts.headers) {
         let ws =
@@ -336,9 +291,6 @@ async fn handle(
                 Ok(ws) => ws,
                 Err(e) => return e.into_response(),
             };
-        let conn = shared
-            .next_conn
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return session::open(
             ws,
             session::Dials {
@@ -346,7 +298,6 @@ async fn handle(
                 metrics: shared.metrics.clone(),
                 hold_deadline: shared.hold_deadline,
             },
-            conn,
             forward,
             peer,
         )
@@ -368,19 +319,14 @@ async fn handle(
     };
     let deadline = Instant::now() + shared.hold_deadline;
     let method = parts.method.clone();
-    let result =
-        shared
-            .router
-            .run(&forward.tenant, deadline, |route| {
-                let (shared, forward, method, bytes) =
-                    (shared.clone(), &forward, method.clone(), bytes.clone());
-                let headers = forward.headers.clone();
-                let target = (forward.tenant.clone(), forward.path_and_query.clone());
-                async move {
-                    forward_once(&shared, &route, &target, &method, &headers, bytes, peer).await
-                }
-            })
-            .await;
+    let result = shared
+        .router
+        .run(&forward.tenant, deadline, |route| {
+            let (shared, forward, method, bytes) =
+                (shared.clone(), &forward, method.clone(), bytes.clone());
+            async move { forward_once(&shared, &route, forward, &method, bytes, peer).await }
+        })
+        .await;
     match result {
         Ok(Ok(response)) => into_axum(response),
         Ok(Err(e)) => GatewayError::Failed(format!("the node: {e}")).into_response(),
@@ -389,21 +335,24 @@ async fn handle(
 }
 
 /// One try of an HTTP request on `route`. A refusal of the node (421: it no longer holds the
-/// tenant by lease; 410: it drained the tenant) or a node that cannot be reached is a retry.
+/// instance by lease or does not run it; 410: it drained the instance) or a node that cannot
+/// be reached is a retry.
 async fn forward_once(
     shared: &Shared,
     route: &Route,
-    (tenant, path_and_query): &(String, String),
+    forward: &Forward,
     method: &Method,
-    headers: &HeaderMap,
     body: axum::body::Bytes,
     peer: SocketAddr,
 ) -> Outcome<Result<reqwest::Response, reqwest::Error>> {
-    let url = format!("{}/t/{tenant}{path_and_query}", route.proxy_url);
+    let url = format!(
+        "{}/t/{}{}",
+        route.proxy_url, forward.tenant, forward.path_and_query
+    );
     let method =
         reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut request = shared.http.request(method, url).body(body);
-    for (name, value) in headers {
+    for (name, value) in &forward.headers {
         if hop_by_hop(name) {
             continue;
         }
@@ -449,15 +398,9 @@ fn into_axum(response: reqwest::Response) -> Response {
     out
 }
 
-/// `GET /metrics`: the gateway's counters, and with `?tenant=<name>` the metrics of that
-/// tenant's executor after them. The bearer is the gateway's metrics token; the executor's
-/// `/metrics` is operator-only, so its operator credential goes in `X-Tenant-Authorization`.
-async fn metrics(
-    shared: &Shared,
-    uri: &axum::http::Uri,
-    headers: &HeaderMap,
-    peer: SocketAddr,
-) -> Response {
+/// `GET /metrics` on the bare base domain: the gateway's counters. The bearer is the gateway's
+/// metrics token. An instance's own metrics are the executor's `/metrics` at its own host.
+fn metrics(shared: &Shared, headers: &HeaderMap) -> Response {
     let Some(expected) = &shared.metrics_token else {
         return refusal(StatusCode::NOT_FOUND, "not_found", "no metrics here");
     };
@@ -473,52 +416,39 @@ async fn metrics(
             "the token is wrong",
         );
     }
-    let mut text = shared.metrics.render();
-    let tenant = uri.query().and_then(|q| {
-        url::form_urlencoded::parse(q.as_bytes())
-            .find(|(k, _)| k == "tenant")
-            .map(|(_, v)| v.into_owned())
-    });
-    if let Some(tenant) = tenant {
-        let mut forwarded = HeaderMap::new();
-        if let Some(auth) = headers.get("x-tenant-authorization") {
-            forwarded.insert(header::AUTHORIZATION, auth.clone());
-        }
-        let target = (tenant.clone(), "/metrics".to_string());
-        let deadline = Instant::now() + shared.hold_deadline;
-        let fetched = shared
-            .router
-            .run(&tenant, deadline, |route| {
-                let (target, forwarded) = (target.clone(), forwarded.clone());
-                async move {
-                    forward_once(
-                        shared,
-                        &route,
-                        &target,
-                        &Method::GET,
-                        &forwarded,
-                        Default::default(),
-                        peer,
-                    )
-                    .await
-                }
-            })
-            .await;
-        let theirs = match fetched {
-            Ok(Ok(response)) if response.status().is_success() => response.text().await.ok(),
-            Ok(Ok(response)) => {
-                return refusal(
-                    StatusCode::BAD_GATEWAY,
-                    "failed",
-                    &format!("the tenant's metrics answered {}", response.status()),
-                )
-            }
-            Ok(Err(e)) => return GatewayError::Failed(e.to_string()).into_response(),
-            Err(e) => return e.into_response(),
-        };
-        if let Some(theirs) = theirs {
-            text = fanin::merge(&text, &theirs);
-        }
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        shared.metrics.render(),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(h: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_str(h).unwrap());
+        headers
     }
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
+
+    #[test]
+    fn the_host_names_the_instance() {
+        let d = "hosted.test";
+        assert_eq!(target_of(&host("hosted.test"), d), Target::Gateway);
+        assert_eq!(target_of(&host("hosted.test:8443"), d), Target::Gateway);
+        assert_eq!(
+            target_of(&host("acme.hosted.test:8443"), d),
+            Target::Instance("acme".into())
+        );
+        assert_eq!(
+            target_of(&host("ACME.Hosted.Test"), d),
+            Target::Instance("acme".into())
+        );
+        assert_eq!(target_of(&host("a.b.hosted.test"), d), Target::Unknown);
+        assert_eq!(target_of(&host("evilhosted.test"), d), Target::Unknown);
+        assert_eq!(target_of(&host("acme.other.test"), d), Target::Unknown);
+        assert_eq!(target_of(&HeaderMap::new(), d), Target::Unknown);
+    }
 }

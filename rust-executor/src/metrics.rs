@@ -294,8 +294,6 @@ pub struct Snapshot {
     pub open_perspectives: u64,
     pub open_stores: i64,
     pub in_flight_queries: i64,
-    /// Notifications the user granted: each is a trigger the executor checks on link changes.
-    pub granted_notifications: u64,
     pub perspectives: Vec<PerspectiveRow>,
     pub users: Vec<UserRow>,
     pub languages: Vec<LanguageRow>,
@@ -425,10 +423,6 @@ pub async fn snapshot() -> Snapshot {
         open_perspectives: instances.len() as u64,
         open_stores: open_stores(),
         in_flight_queries: in_flight_queries(),
-        granted_notifications: crate::db_backend::db_backend()
-            .get_notifications()
-            .map(|all| all.iter().filter(|n| n.granted).count() as u64)
-            .unwrap_or(0),
         perspectives,
         users: users.into_values().collect(),
         languages,
@@ -490,13 +484,6 @@ pub fn render(s: &Snapshot) -> String {
         "ad4m_queries_in_flight",
         "Client query calls evaluating now.",
         s.in_flight_queries,
-    );
-
-    single(
-        &mut out,
-        "ad4m_notifications_granted",
-        "Notifications granted: triggers the executor checks on link changes.",
-        s.granted_notifications as i64,
     );
 
     let p = |r: &PerspectiveRow| format!("perspective=\"{}\"", label(&r.uuid));
@@ -735,7 +722,6 @@ mod tests {
             open_perspectives: 1,
             open_stores: 1,
             in_flight_queries: 0,
-            granted_notifications: 3,
             perspectives: vec![PerspectiveRow {
                 uuid: "p-1".into(),
                 queries: 4,
@@ -768,7 +754,6 @@ mod tests {
             "ad4m_perspectives_open 1",
             "ad4m_sparql_stores_open 1",
             "ad4m_queries_in_flight 0",
-            "ad4m_notifications_granted 3",
             "ad4m_perspective_queries_total{perspective=\"p-1\"} 4",
             "ad4m_perspective_query_seconds_total{perspective=\"p-1\"} 1.5",
             "ad4m_perspective_subscriptions{perspective=\"p-1\"} 2",
@@ -791,7 +776,7 @@ mod tests {
         }
         // Each family declared once.
         let types = text.lines().filter(|l| l.starts_with("# TYPE ")).count();
-        assert_eq!(types, 20);
+        assert_eq!(types, 19);
     }
 
     #[test]

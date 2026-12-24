@@ -1,24 +1,25 @@
 //! The gateway (`ad4m-executor gateway`) with real processes over real sockets: the hosting
-//! backend, the directory, two node agents, one executor child per tenant and the gateway in
-//! front. Clients are raw WebSockets and HTTP requests that carry a platform token signed with a
-//! throwaway Ed25519 key.
+//! backend, the directory, two node agents, one executor child per instance and the gateway in
+//! front. Clients are raw WebSockets and HTTP requests. A client reaches its instance as it would
+//! reach a self-hosted executor: the executor's own credential, and the instance's host name
+//! (`<instance>.<base domain>`) on the gateway's port. No client ever unlocks an agent: the node
+//! unlocks every instance it starts.
 //!
 //! The measurements are `#[ignore]` and run by name; each prints its numbers with `--nocapture`:
-//! `added_latency` (`GATEWAY_RPCS`, default 1000), `idle_connection_memory`
-//! (`GATEWAY_CONNECTIONS`, default 1000) and `resubscribe_time`.
+//! `added_latency` (`GATEWAY_RPCS`, default 1000) and `idle_connection_memory`
+//! (`GATEWAY_CONNECTIONS`, default 1000).
 #![cfg(unix)]
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use ed25519_dalek::{Signer, SigningKey};
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -28,20 +29,11 @@ const CONTROL_TOKEN: &str = "throwaway-control-token";
 const NODE_TOKEN: &str = "throwaway-directory-node-token";
 const GATEWAY_TOKEN: &str = "throwaway-directory-gateway-token";
 const METRICS_TOKEN: &str = "throwaway-gateway-metrics-token";
-const PASSPHRASE: &str = "throwaway-passphrase";
-const ISSUER: &str = "https://platform.test";
-const AUDIENCE: &str = "ad4m-gateway";
+const BASE_DOMAIN: &str = "gw.test";
 const EXECUTOR: &str = env!("CARGO_BIN_EXE_ad4m-executor");
 const POLL: Duration = Duration::from_millis(100);
 const DEADLINE: Duration = Duration::from_secs(120);
 const LONG_HOLD_MS: u64 = 90_000;
-
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
 
 /// Polls (every 100 ms) until `f` has a value.
 async fn wait_for<T, F: Future<Output = Option<T>>>(
@@ -196,6 +188,28 @@ impl Dir {
         assert_eq!(body["type"], "placement", "{body}");
         body["value"].clone()
     }
+
+    /// Registers `tenant`, as the hosting backend does when a team is created; once a node has
+    /// heartbeat, the node runs it, unlocked.
+    async fn register_when_nodes_are_known(&self, tenant: &str) -> Value {
+        wait_for("a node to take the instance", DEADLINE, || async {
+            let body = self
+                .gateway(json!({"type": "register", "tenant": tenant,
+                    "need": {"memoryMb": 128}}))
+                .await;
+            match body["type"].as_str() {
+                Some("placed") => Some(body["value"].clone()),
+                _ if body["value"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("no node")) =>
+                {
+                    None
+                }
+                _ => panic!("register {tenant}: {body}"),
+            }
+        })
+        .await
+    }
 }
 
 impl Drop for Dir {
@@ -213,7 +227,7 @@ struct Node {
 }
 
 impl Node {
-    fn start(backend: &Backend, dir: &Dir, id: &str, data_root: &Path, idle: &str) -> Node {
+    fn start(backend: &Backend, dir: &Dir, id: &str, data_root: &Path) -> Node {
         let ports_dir = tempfile::tempdir().unwrap();
         let ports = ports_dir.path().join("ports.json");
         let mut child = Command::new(EXECUTOR)
@@ -222,7 +236,6 @@ impl Node {
             .arg(data_root)
             .arg("--hosting-backend-url")
             .arg(format!("http://127.0.0.1:{}", backend.port))
-            .args(["--idle", idle, "--sweep-secs", "1"])
             .arg("--ports-file")
             .arg(&ports)
             .args(["--directory-url", &dir.url(), "--node-id", id])
@@ -245,7 +258,7 @@ impl Node {
         }
     }
 
-    /// A planned stop: the node snapshots and stops its tenants and leaves the directory.
+    /// A planned stop: the node snapshots and stops its instances and leaves the directory.
     fn stop(&mut self) {
         signal(&self.child, "-TERM");
         let end = Instant::now() + Duration::from_secs(60);
@@ -259,12 +272,15 @@ impl Node {
         let _ = self.child.wait();
     }
 
-    fn direct_ws_url(&self, tenant: &str) -> String {
-        format!(
-            "ws://127.0.0.1:{}/t/{tenant}/api/v1/ws?token={}",
-            self.proxy,
-            urlencoding::encode(&admin_credential(tenant))
-        )
+    fn direct(&self, tenant: &str) -> Endpoint {
+        Endpoint {
+            url: format!(
+                "ws://127.0.0.1:{}/t/{tenant}/api/v1/ws?token={}",
+                self.proxy,
+                urlencoding::encode(&admin_credential(tenant))
+            ),
+            host: None,
+        }
     }
 }
 
@@ -277,7 +293,7 @@ impl Drop for Node {
     }
 }
 
-/// The operator credential the node gives a tenant.
+/// The operator credential the node gives an instance.
 fn admin_credential(tenant: &str) -> String {
     rust_executor::node::supervisor::tenant_admin_credential(NODE_SECRET, tenant)
 }
@@ -291,7 +307,7 @@ struct Fleet {
 }
 
 impl Fleet {
-    fn start(idle: &str) -> Fleet {
+    fn start() -> Fleet {
         let backend = Backend::start();
         let dir = Dir::start(3000);
         let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
@@ -301,14 +317,12 @@ impl Fleet {
                 &dir,
                 "a",
                 &roots[0].path().join("tenants"),
-                idle,
             )),
             Some(Node::start(
                 &backend,
                 &dir,
                 "b",
                 &roots[1].path().join("tenants"),
-                idle,
             )),
         ];
         Fleet {
@@ -329,54 +343,8 @@ impl Fleet {
     async fn node_of(&self, tenant: &str) -> String {
         self.dir.resolve(tenant).await["node"]
             .as_str()
-            .expect("the tenant is placed")
+            .expect("the instance is placed")
             .to_string()
-    }
-}
-
-/// The platform: a throwaway signing key and its JWKS file.
-struct Platform {
-    key: SigningKey,
-    jwks: PathBuf,
-    _dir: tempfile::TempDir,
-}
-
-impl Platform {
-    fn new() -> Platform {
-        let dir = tempfile::tempdir().unwrap();
-        let key = SigningKey::from_bytes(&[7u8; 32]);
-        let jwks = dir.path().join("jwks.json");
-        std::fs::write(
-            &jwks,
-            json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1",
-                "x": URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes())}]})
-            .to_string(),
-        )
-        .unwrap();
-        Platform {
-            key,
-            jwks,
-            _dir: dir,
-        }
-    }
-
-    fn sign(&self, key: &SigningKey, claims: Value) -> String {
-        let head = URL_SAFE_NO_PAD
-            .encode(json!({"alg": "EdDSA", "typ": "at+jwt", "kid": "k1"}).to_string());
-        let body = URL_SAFE_NO_PAD.encode(claims.to_string());
-        let sig = key.sign(format!("{head}.{body}").as_bytes());
-        format!("{head}.{body}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
-    }
-
-    fn claims(&self, tenant: &str, iat: u64, exp: u64, aud: &str) -> Value {
-        json!({"iss": ISSUER, "aud": aud, "sub": tenant, "did": "did:key:zthrowaway",
-               "sid": "session-1", "jti": format!("jti-{iat}-{exp}"), "iat": iat, "exp": exp})
-    }
-
-    /// A good token of `tenant`.
-    fn token(&self, tenant: &str) -> String {
-        let now = unix_secs();
-        self.sign(&self.key, self.claims(tenant, now, now + 600, AUDIENCE))
     }
 }
 
@@ -389,15 +357,13 @@ struct Gateway {
 }
 
 impl Gateway {
-    fn start(dir: &Dir, platform: &Platform, hold_ms: u64) -> Gateway {
+    fn start(dir: &Dir, hold_ms: u64) -> Gateway {
         let work = tempfile::tempdir().unwrap();
         let ports = work.path().join("ports.json");
         let mut child = Command::new(EXECUTOR)
             .arg("gateway")
             .args(["--directory-url", &dir.url()])
-            .arg("--jwks")
-            .arg(&platform.jwks)
-            .args(["--issuer", ISSUER, "--audience", AUDIENCE])
+            .args(["--base-domain", BASE_DOMAIN])
             .args(["--hold-ms", &hold_ms.to_string()])
             .arg("--ports-file")
             .arg(&ports)
@@ -419,14 +385,32 @@ impl Gateway {
         }
     }
 
-    /// The URL of the executor's WebSocket as a client of `tenant` dials it: the platform token
-    /// in `access_token`, the executor's own credential in `token`.
-    fn ws_url(&self, platform_token: &str, tenant: &str) -> String {
-        format!(
-            "ws://127.0.0.1:{}/api/v1/ws?access_token={platform_token}&token={}",
-            self.port,
-            urlencoding::encode(&admin_credential(tenant))
-        )
+    /// The executor's WebSocket as a client of `tenant` dials it: the executor's own
+    /// credential in `token`, the instance's host name on the gateway's port.
+    fn endpoint(&self, tenant: &str) -> Endpoint {
+        self.endpoint_with(tenant, &admin_credential(tenant))
+    }
+
+    /// As [`Gateway::endpoint`], with a credential of the caller's choice.
+    fn endpoint_with(&self, tenant: &str, credential: &str) -> Endpoint {
+        Endpoint {
+            url: format!(
+                "ws://127.0.0.1:{}/api/v1/ws?token={}",
+                self.port,
+                urlencoding::encode(credential)
+            ),
+            host: Some(format!("{tenant}.{BASE_DOMAIN}")),
+        }
+    }
+
+    /// `GET path` as a client that names `host`.
+    async fn get(&self, host: &str, path: &str) -> reqwest::Response {
+        self.http
+            .get(format!("http://127.0.0.1:{}{path}", self.port))
+            .header("host", host)
+            .send()
+            .await
+            .unwrap()
     }
 
     fn rss_kb(&self) -> u64 {
@@ -441,6 +425,7 @@ impl Gateway {
     async fn metrics(&self) -> String {
         self.http
             .get(format!("http://127.0.0.1:{}/metrics", self.port))
+            .header("host", BASE_DOMAIN)
             .bearer_auth(METRICS_TOKEN)
             .send()
             .await
@@ -451,7 +436,7 @@ impl Gateway {
     }
 
     /// The value of one series of the gateway's `/metrics`, e.g. `connections_open` or
-    /// `holds_total{reason="waking"}`.
+    /// `holds_total{reason="moving"}`.
     async fn metric(&self, series: &str) -> u64 {
         let want = format!("ad4m_gateway_{series} ");
         self.metrics()
@@ -477,6 +462,13 @@ impl Drop for Gateway {
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Where a client dials: the URL, and the `Host` it names when it is not the URL's.
+#[derive(Clone)]
+struct Endpoint {
+    url: String,
+    host: Option<String>,
+}
+
 /// A raw client of the executor's WebSocket RPC.
 struct Rpc {
     ws: Ws,
@@ -489,8 +481,20 @@ const CALL_LIMIT: Duration = Duration::from_secs(120);
 
 impl Rpc {
     /// Opens the socket; `Err` is the HTTP status of a refused upgrade, or the error text.
-    async fn open(url: &str) -> Result<Rpc, String> {
-        match tokio_tungstenite::connect_async(url).await {
+    async fn open(endpoint: &Endpoint) -> Result<Rpc, String> {
+        let mut request = endpoint
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        if let Some(host) = &endpoint.host {
+            request.headers_mut().insert(
+                "host",
+                host.parse()
+                    .map_err(|e: InvalidHeaderValue| e.to_string())?,
+            );
+        }
+        match tokio_tungstenite::connect_async(request).await {
             Ok((ws, _)) => Ok(Rpc {
                 ws,
                 seq: 0,
@@ -573,19 +577,24 @@ impl Rpc {
         }
     }
 
-    /// First start: generates the agent. After a wake or a move: unlocks it.
-    async fn ready(&mut self) {
+    /// The instance's agent exists and is unlocked. The client never generates or unlocks it:
+    /// the node does, at first start, after a move and after a failover.
+    async fn assert_unlocked(&mut self) {
         let status = self.ok("agent.status", json!({})).await;
-        if status["isInitialized"] != true {
-            self.ok("agent.generate", json!({"passphrase": PASSPHRASE}))
-                .await;
-        } else if status["isUnlocked"] != true {
-            self.ok(
-                "agent.unlock",
-                json!({"passphrase": PASSPHRASE, "holochain": false}),
-            )
-            .await;
-        }
+        assert!(
+            status["isInitialized"] == true && status["isUnlocked"] == true,
+            "the node left the agent locked: {status}"
+        );
+    }
+
+    /// What an SDK client does after every (re)connect: the event watch, then the live query.
+    async fn subscribe(&mut self, uuid: &str, subscription: &str) {
+        self.ok("events.watch", json!({"link-added": [uuid]})).await;
+        self.ok(
+            "perspective.subscribe",
+            json!({"uuid": uuid, "subscriptionId": subscription, "sparql": LIVE_QUERY}),
+        )
+        .await;
     }
 
     async fn add_link(&mut self, uuid: &str, n: usize) {
@@ -620,12 +629,14 @@ impl Rpc {
 
 const LIVE_QUERY: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
 
-/// A ready tenant with one perspective of three links, opened through the gateway.
-async fn tenant_through(gateway: &Gateway, platform: &Platform, tenant: &str) -> (Rpc, String) {
-    let mut rpc = Rpc::open(&gateway.ws_url(&platform.token(tenant), tenant))
+/// A registered instance with one perspective of three links, opened through the gateway. The
+/// client generates and unlocks nothing: it finds the agent ready.
+async fn instance_through(dir: &Dir, gateway: &Gateway, tenant: &str) -> (Rpc, String) {
+    dir.register_when_nodes_are_known(tenant).await;
+    let mut rpc = Rpc::open(&gateway.endpoint(tenant))
         .await
-        .expect("the gateway lets the tenant in");
-    rpc.ready().await;
+        .expect("the gateway lets the instance in");
+    rpc.assert_unlocked().await;
     let uuid = rpc.ok("perspective.create", json!({"name": "p"})).await["uuid"]
         .as_str()
         .unwrap()
@@ -641,14 +652,13 @@ fn is_event(kind: &'static str) -> impl Fn(&Value) -> bool {
 }
 
 #[tokio::test]
-async fn a_valid_token_reaches_its_own_tenant_and_answers_like_direct_access() {
-    let mut fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
+async fn an_instance_answers_through_the_gateway_like_direct_access() {
+    let mut fleet = Fleet::start();
+    let gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
 
-    let (mut through, uuid) = tenant_through(&gateway, &platform, "acme").await;
+    let (mut through, uuid) = instance_through(&fleet.dir, &gateway, "acme").await;
     let node = fleet.node_of("acme").await;
-    let mut direct = Rpc::open(&fleet.node(&node).direct_ws_url("acme"))
+    let mut direct = Rpc::open(&fleet.node(&node).direct("acme"))
         .await
         .expect("direct access");
     let expected: Vec<_> = (0..3)
@@ -667,112 +677,71 @@ async fn a_valid_token_reaches_its_own_tenant_and_answers_like_direct_access() {
         direct.call("agent.status", json!({})).await["result"]
     );
 
-    // HTTP: the platform token in the query, the executor's own credential still in
-    // `Authorization`, which the executor checks.
-    let health = gateway
-        .http
-        .get(format!(
-            "http://127.0.0.1:{}/health?access_token={}",
-            gateway.port,
-            platform.token("acme")
-        ))
-        .send()
-        .await
-        .unwrap();
+    // HTTP: the executor's own credential in `Authorization`, which the executor checks; the
+    // gateway adds and checks nothing.
+    let health = gateway.get("acme.gw.test", "/health").await;
     assert_eq!(health.status().as_u16(), 200);
     assert_eq!(health.json::<Value>().await.unwrap()["status"], "ok");
-    let operator = gateway
+
+    // The gateway's own counters are on the bare base domain, behind the metrics token.
+    let metrics = gateway.metrics().await;
+    assert!(
+        metrics.contains("ad4m_gateway_connections_open"),
+        "{metrics}"
+    );
+    let unauthorized = gateway
         .http
         .get(format!("http://127.0.0.1:{}/metrics", gateway.port))
-        .query(&[("tenant", "acme")])
-        .bearer_auth(METRICS_TOKEN)
-        .header(
-            "x-tenant-authorization",
-            format!("Bearer {}", admin_credential("acme")),
-        )
+        .header("host", BASE_DOMAIN)
         .send()
         .await
         .unwrap();
-    assert_eq!(operator.status().as_u16(), 200);
-    let merged = operator.text().await.unwrap();
-    assert!(merged.contains("ad4m_gateway_connections_open"), "{merged}");
-    assert!(
-        merged.lines().count() > gateway.metrics().await.lines().count(),
-        "the tenant's own series follow the gateway's"
+    assert_ne!(
+        unauthorized.status().as_u16(),
+        200,
+        "the metrics token is required"
     );
 }
 
 #[tokio::test]
-async fn a_bad_token_is_refused_and_a_token_cannot_reach_another_tenant() {
-    let mut fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (mut acme, uuid) = tenant_through(&gateway, &platform, "acme").await;
-    let _ = fleet.node("a");
+async fn an_unknown_instance_is_not_found_and_is_never_placed() {
+    let fleet = Fleet::start();
+    let gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    // A known instance, so a node has heartbeat and a refusal is not "no node".
+    let (_acme, _) = instance_through(&fleet.dir, &gateway, "acme").await;
 
-    let now = unix_secs();
-    let stranger = SigningKey::from_bytes(&[9u8; 32]);
-    let refused = [
-        (
-            "expired",
-            platform.sign(
-                &platform.key,
-                platform.claims("acme", now - 900, now - 600, AUDIENCE),
-            ),
-        ),
-        (
-            "wrongly signed",
-            platform.sign(&stranger, platform.claims("acme", now, now + 600, AUDIENCE)),
-        ),
-        (
-            "for another audience",
-            platform.sign(
-                &platform.key,
-                platform.claims("acme", now, now + 600, "someone-else"),
-            ),
-        ),
-        ("garbage", "not.a.token".to_string()),
-    ];
-    for (what, token) in refused {
-        assert_eq!(
-            Rpc::open(&gateway.ws_url(&token, "acme")).await.err(),
-            Some("http 401".to_string()),
-            "a token that is {what}"
-        );
-        let status = gateway
-            .http
-            .get(format!(
-                "http://127.0.0.1:{}/health?access_token={token}",
-                gateway.port
-            ))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16();
-        assert_eq!(status, 401, "a token that is {what}");
+    for host in ["ghost.gw.test", "ghost.elsewhere.test", "gw.test.evil.test"] {
+        let response = gateway.get(host, "/health").await;
+        assert_eq!(response.status().as_u16(), 404, "host {host}");
     }
-    let none = gateway
-        .http
-        .get(format!("http://127.0.0.1:{}/health", gateway.port))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(none.status().as_u16(), 401, "no token");
-    assert!(gateway.metric("auth_refused_total").await >= 9);
+    assert_eq!(
+        Rpc::open(&gateway.endpoint("ghost")).await.err(),
+        Some("http 404".to_string())
+    );
+    // The bare base domain serves the gateway's metrics and nothing of any instance.
+    assert_eq!(
+        gateway.get(BASE_DOMAIN, "/health").await.status().as_u16(),
+        404
+    );
 
-    // The same token in `Authorization: Bearer` is taken too.
-    let by_header = gateway
-        .http
-        .get(format!("http://127.0.0.1:{}/health", gateway.port))
-        .bearer_auth(platform.token("acme"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(by_header.status().as_u16(), 200);
+    // The gateway placed nothing: the directory still does not know the instance.
+    let resolved = fleet
+        .dir
+        .gateway(json!({"type": "resolve", "tenant": "ghost"}))
+        .await;
+    assert_eq!(resolved["type"], "notFound", "{resolved}");
+}
 
-    // A token of `other` with the credential of `acme`: `other`'s executor refuses it.
-    match Rpc::open(&gateway.ws_url(&platform.token("other"), "acme")).await {
+#[tokio::test]
+async fn an_instance_refuses_the_credential_of_another_instance() {
+    let fleet = Fleet::start();
+    let gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    let (mut acme, uuid) = instance_through(&fleet.dir, &gateway, "acme").await;
+    let (mut other, _) = instance_through(&fleet.dir, &gateway, "other").await;
+
+    // The gateway forwards what it is given and the executor decides: `other`'s credential on
+    // `acme`'s host is refused by `acme`'s executor.
+    match Rpc::open(&gateway.endpoint_with("acme", &admin_credential("other"))).await {
         Err(_) => {}
         Ok(mut wrong) => {
             let request = json!({"id": "x", "type": "perspective.queryLinks",
@@ -783,20 +752,15 @@ async fn a_bad_token_is_refused_and_a_token_cannot_reach_another_tenant() {
                 .await
                 .unwrap();
             // The executor ends a socket whose credential it does not know (1008); the
-            // gateway passes that close on and does not retry it as a move.
+            // gateway passes that close on and does not treat it as a move.
             let reply = wrong.frame(Duration::from_secs(10)).await;
             assert!(
                 reply.as_ref().is_err_and(|e| e == "closed 1008")
                     || reply.as_ref().is_ok_and(|f| f.get("error").is_some()),
-                "the tenant is the token's, not the credential's: {reply:?}"
+                "the credential of another instance was taken: {reply:?}"
             );
         }
     }
-    // A token of `other` with `other`'s credential reaches `other` and only `other`.
-    let mut other = Rpc::open(&gateway.ws_url(&platform.token("other"), "other"))
-        .await
-        .expect("other reaches its own executor");
-    other.ready().await;
     let looked = other
         .call("perspective.queryLinks", json!({"uuid": uuid}))
         .await;
@@ -808,59 +772,22 @@ async fn a_bad_token_is_refused_and_a_token_cannot_reach_another_tenant() {
 }
 
 #[tokio::test]
-async fn a_suspended_tenant_is_woken_by_the_first_call() {
-    let fleet = Fleet::start("after:2");
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (first, uuid) = tenant_through(&gateway, &platform, "acme").await;
-    drop(first);
-
-    // The node suspends a tenant that has no connection for two seconds.
-    wait_for("the tenant to suspend", DEADLINE, || async {
-        (fleet.dir.resolve("acme").await["state"] == "suspended").then_some(())
-    })
-    .await;
-
-    let started = Instant::now();
-    let mut woken = Rpc::open(&gateway.ws_url(&platform.token("acme"), "acme"))
-        .await
-        .expect("the held call is answered");
-    woken.ready().await;
-    println!(
-        "wake through the gateway: {} ms",
-        started.elapsed().as_millis()
-    );
-    assert_eq!(woken.links(&uuid).await.len(), 3, "the state came back");
-    assert!(gateway.metric("holds_total{reason=\"waking\"}").await >= 1);
-}
-
-#[tokio::test]
 async fn a_call_held_past_its_deadline_ends_overloaded() {
-    let fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let patient = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (_acme, _) = tenant_through(&patient, &platform, "acme").await;
+    let fleet = Fleet::start();
+    let patient = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    let (_acme, _) = instance_through(&fleet.dir, &patient, "acme").await;
     let node = fleet.node_of("acme").await;
     let other = if node == "a" { "b" } else { "a" };
-    // BeginMove: the tenant is moving until a FinishMove that never comes.
+    // BeginMove: the instance is moving until a FinishMove that never comes.
     let moving = fleet
         .dir
         .gateway(json!({"type": "beginMove", "tenant": "acme", "to": other}))
         .await;
     assert_eq!(moving["type"], "placed", "{moving}");
 
-    let impatient = Gateway::start(&fleet.dir, &platform, 1500);
-    let token = platform.token("acme");
+    let impatient = Gateway::start(&fleet.dir, 1500);
     let started = Instant::now();
-    let response = impatient
-        .http
-        .get(format!(
-            "http://127.0.0.1:{}/health?access_token={token}",
-            impatient.port
-        ))
-        .send()
-        .await
-        .unwrap();
+    let response = impatient.get("acme.gw.test", "/health").await;
     let waited = started.elapsed();
     assert_eq!(response.status().as_u16(), 429);
     assert_eq!(response.headers()["retry-after"], "1");
@@ -873,7 +800,7 @@ async fn a_call_held_past_its_deadline_ends_overloaded() {
     );
     // A WebSocket is refused the same way, before the upgrade.
     assert_eq!(
-        Rpc::open(&impatient.ws_url(&token, "acme")).await.err(),
+        Rpc::open(&impatient.endpoint("acme")).await.err(),
         Some("http 429".to_string())
     );
     assert!(impatient.metric("overloaded_total").await >= 2);
@@ -886,65 +813,73 @@ async fn stop_its_node(fleet: &mut Fleet, tenant: &str) {
     fleet.node(&node).stop();
 }
 
+/// A client subscription survives a failover through the gateway. The gateway closes the socket
+/// with 1012 when the instance's node is gone; the client does what the SDK does on any close:
+/// it connects again (`core/src/apiClient.ts` `_onOpen`), sends its event watch again and opens
+/// its live query again (`core/src/perspectives/LiveQuery.ts`). The new node unlocked the agent
+/// before the gateway let the client in.
 #[tokio::test]
-async fn a_failover_keeps_the_client_socket_and_replays_its_subscriptions() {
-    let mut fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (mut rpc, uuid) = tenant_through(&gateway, &platform, "acme").await;
-    rpc.ok("events.watch", json!({"link-added": [uuid]})).await;
-    rpc.ok(
-        "perspective.subscribe",
-        json!({"uuid": uuid, "subscriptionId": "live-1", "sparql": LIVE_QUERY}),
-    )
-    .await;
+async fn a_client_subscription_survives_a_failover_through_the_gateway() {
+    let mut fleet = Fleet::start();
+    let gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    let (mut rpc, uuid) = instance_through(&fleet.dir, &gateway, "acme").await;
+    rpc.subscribe(&uuid, "live-1").await;
     let first_node = fleet.node_of("acme").await;
 
     stop_its_node(&mut fleet, "acme").await;
 
-    // The next call waits for the new node: the gateway replays the watch and the live query
-    // first. The call after a move answers on the new node, on the same socket.
-    let status = rpc.ok("agent.status", json!({})).await;
-    assert_ne!(fleet.node_of("acme").await, first_node);
-    assert!(status["isInitialized"] == true, "{status}");
-    rpc.ready().await;
-    assert_eq!(rpc.links(&uuid).await.len(), 3, "the snapshot came with it");
-    assert!(
-        rpc.event(Duration::from_secs(5), |f| {
-            f["type"] == "query-subscription-update" && f["lagged"] == true
-        })
-        .await
-        .is_some(),
-        "the client is told to resync its live queries"
+    // The gateway ends the client's socket and says it is a restart.
+    let closed = loop {
+        match rpc.frame(Duration::from_secs(60)).await {
+            Ok(_) => continue,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(
+        closed, "closed 1012",
+        "the gateway tells the client to reconnect"
     );
 
-    rpc.add_link(&uuid, 99).await;
-    let added = rpc
-        .event(Duration::from_secs(30), is_event("link-added"))
-        .await;
-    assert!(
-        added.is_some(),
-        "the replayed watch delivers events of the new node"
+    // The reconnect is held until the new node is ready; no unlock from the client.
+    let endpoint = gateway.endpoint("acme");
+    let mut again = wait_for("the client to reconnect", DEADLINE, || async {
+        Rpc::open(&endpoint).await.ok()
+    })
+    .await;
+    assert_ne!(fleet.node_of("acme").await, first_node);
+    again.assert_unlocked().await;
+    assert_eq!(
+        again.links(&uuid).await.len(),
+        3,
+        "the snapshot came with it"
     );
-    let update = rpc
+    again.subscribe(&uuid, "live-1").await;
+
+    again.add_link(&uuid, 99).await;
+    assert!(
+        again
+            .event(Duration::from_secs(30), is_event("link-added"))
+            .await
+            .is_some(),
+        "the watch delivers the events of the new node"
+    );
+    let update = again
         .event(Duration::from_secs(30), |f| {
-            f["type"] == "query-subscription-update" && f["lagged"] != true
+            f["type"] == "query-subscription-update" && f["subscriptionId"] == "live-1"
         })
         .await;
-    assert!(
-        update.is_some_and(|u| u["subscriptionId"] == "live-1"),
-        "the replayed live query delivers updates"
-    );
-    assert!(gateway.metric("resubscribes_total").await >= 1);
-    assert_eq!(gateway.metric("connections_open").await, 1);
+    assert!(update.is_some(), "the live query delivers updates again");
+    wait_for("the old socket to be counted out", DEADLINE, || async {
+        (gateway.metric("connections_open").await == 1).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn after_a_gateway_restart_the_client_reconnects_and_its_subscription_works() {
-    let fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let mut gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (mut rpc, uuid) = tenant_through(&gateway, &platform, "acme").await;
+    let fleet = Fleet::start();
+    let mut gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    let (mut rpc, uuid) = instance_through(&fleet.dir, &gateway, "acme").await;
     rpc.ok("events.watch", json!({"link-added": [uuid]})).await;
     gateway.kill();
     assert!(
@@ -952,20 +887,12 @@ async fn after_a_gateway_restart_the_client_reconnects_and_its_subscription_work
         "the client sees its socket end"
     );
 
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let mut again = Rpc::open(&gateway.ws_url(&platform.token("acme"), "acme"))
+    let gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    let mut again = Rpc::open(&gateway.endpoint("acme"))
         .await
         .expect("the client reconnects");
-    again.ready().await;
-    again
-        .ok("events.watch", json!({"link-added": [uuid]}))
-        .await;
-    again
-        .ok(
-            "perspective.subscribe",
-            json!({"uuid": uuid, "subscriptionId": "live-2", "sparql": LIVE_QUERY}),
-        )
-        .await;
+    again.assert_unlocked().await;
+    again.subscribe(&uuid, "live-2").await;
     again.add_link(&uuid, 7).await;
     assert!(again
         .event(Duration::from_secs(30), is_event("link-added"))
@@ -993,14 +920,11 @@ fn env_count(name: &str, default: usize) -> usize {
 #[tokio::test]
 #[ignore = "a measurement: run by name"]
 async fn added_latency() {
-    let mut fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (mut through, uuid) = tenant_through(&gateway, &platform, "acme").await;
+    let mut fleet = Fleet::start();
+    let gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    let (mut through, uuid) = instance_through(&fleet.dir, &gateway, "acme").await;
     let node = fleet.node_of("acme").await;
-    let mut direct = Rpc::open(&fleet.node(&node).direct_ws_url("acme"))
-        .await
-        .unwrap();
+    let mut direct = Rpc::open(&fleet.node(&node).direct("acme")).await.unwrap();
     let rpcs = env_count("GATEWAY_RPCS", 1000);
     for _ in 0..100 {
         through.links(&uuid).await;
@@ -1036,19 +960,18 @@ async fn added_latency() {
 #[tokio::test]
 #[ignore = "a measurement: run by name"]
 async fn idle_connection_memory() {
-    let fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (mut first, _) = tenant_through(&gateway, &platform, "acme").await;
+    let fleet = Fleet::start();
+    let gateway = Gateway::start(&fleet.dir, LONG_HOLD_MS);
+    let (mut first, _) = instance_through(&fleet.dir, &gateway, "acme").await;
     first.ok("agent.status", json!({})).await;
     let base = gateway.rss_kb();
     let wanted = env_count("GATEWAY_CONNECTIONS", 1000);
-    let url = gateway.ws_url(&platform.token("acme"), "acme");
+    let endpoint = gateway.endpoint("acme");
     let mut open: Vec<Rpc> = Vec::new();
     let mut refused = 0;
     while open.len() + refused < wanted {
         let batch = (wanted - open.len() - refused).min(50);
-        let results = futures::future::join_all((0..batch).map(|_| Rpc::open(&url))).await;
+        let results = futures::future::join_all((0..batch).map(|_| Rpc::open(&endpoint))).await;
         for result in results {
             match result {
                 Ok(rpc) => open.push(rpc),
@@ -1078,41 +1001,4 @@ async fn idle_connection_memory() {
     );
     first.ok("agent.status", json!({})).await;
     drop(open);
-}
-
-#[tokio::test]
-#[ignore = "a measurement: run by name"]
-async fn resubscribe_time() {
-    let mut fleet = Fleet::start("never");
-    let platform = Platform::new();
-    let gateway = Gateway::start(&fleet.dir, &platform, LONG_HOLD_MS);
-    let (mut rpc, uuid) = tenant_through(&gateway, &platform, "acme").await;
-    rpc.ok("events.watch", json!({"link-added": [uuid]})).await;
-    rpc.ok(
-        "perspective.subscribe",
-        json!({"uuid": uuid, "subscriptionId": "live-1", "sparql": LIVE_QUERY}),
-    )
-    .await;
-
-    let stopped = Instant::now();
-    stop_its_node(&mut fleet, "acme").await;
-    let stop_took = stopped.elapsed();
-    rpc.ok("agent.status", json!({})).await;
-    let back = stopped.elapsed();
-    rpc.ready().await;
-    rpc.add_link(&uuid, 42).await;
-    rpc.event(Duration::from_secs(30), is_event("link-added"))
-        .await
-        .expect("an event from the new node");
-    println!(
-        "node stop returned after {} ms; the socket answered {} ms after the stop began; first event from the new node {} ms",
-        stop_took.as_millis(),
-        back.as_millis(),
-        stopped.elapsed().as_millis()
-    );
-    println!(
-        "gateway: resubscribe_ms_last={} (from the loss of the upstream to the replay's last reply), retries={}",
-        gateway.metric("resubscribe_ms_last").await,
-        gateway.metric("retries_total").await
-    );
 }

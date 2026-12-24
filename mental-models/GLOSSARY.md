@@ -110,7 +110,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Fold** (`fold`, `fold_read_set`, `ReadSet`, `DerivedState`): The pure function that computes the state of a flow instance. It walks the flow from its first state over the signed proposals, votes, role grants and role revocations. The `fold` of `ad4m-hash-chain` computes chain state and is a different thing. Example: "Every executor runs the fold and gets the same state." [Flow consensus](perspectives/social-dna/flows/consensus.md)
 
-**Gateway** (`ad4m-executor gateway`, `rust-executor/src/gateway/`): The process in front of hosted executors. It checks a client's platform access token once, asks the tenant directory which node runs the token's tenant, and relays the client's HTTP and WebSocket through that node's proxy, keeping the socket open when the tenant moves. Example: "The gateway replayed the client's live query on the new node." [Gateway](agents/executor/gateway.md)
+**Gateway** (`ad4m-executor gateway`, `rust-executor/src/gateway/`): The process in front of hosted executors. It reads the instance from the host name (`<instance>.<base domain>`), asks the tenant directory which node runs it, and relays the client's HTTP and WebSocket through that node's proxy; it checks no token of its own, and closes the client's socket with 1012 when the instance moves. Example: "The gateway closed the client's socket with 1012 and the SDK reconnected." [Gateway](agents/executor/gateway.md)
 
 **Grant** (`LiveGrant` in `agent/grants.rs`, table `grants`): The executor's record behind an issued token: the agent it acts as, its capabilities or the operator role, the app that holds it and, from a key login, the bound device key. A token works only while its grant is active and not expired. Example: "The operator revokes the grant, and the token stops working." [App grants](agents/access/app-grants.md)
 
@@ -118,7 +118,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Harness** (`ai_service/harness/`, `run_with_tools`): The tool-calling LLM loop that runs agent sessions and AI sessions. Interpretation can use it in place of one prompt. Example: "The harness lets the LLM call MCP tools in a loop." [Interpretation](perspectives/social-dna/interpretation/README.md)
 
-**Hold** (`HoldReason` in `gateway/router.rs`): What the gateway does with a call that finds no node ready (the tenant wakes, moves or failed over): it waits, asking the directory again, until the answer or a deadline, then ends the call `429 overloaded`. Example: "The call was held while the tenant moved." [Gateway](agents/executor/gateway.md)
+**Hold** (`HoldReason` in `gateway/router.rs`): What the gateway does with a call that finds no node ready (the instance is starting, moving or failed over): it waits, asking the directory again, until the answer or a deadline, then ends the call `429 overloaded`. Example: "The call was held while the tenant moved." [Gateway](agents/executor/gateway.md)
 
 **Holder** (`ad4m-identity-client`): An app that keeps the master key of a person identity and signs with it. Example: "The holder compares the match code and adds the device key." [Person identity](agents/identity/person-identity/README.md)
 
@@ -220,7 +220,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Network**: What one language defines: the DHT, link server or store that the language's copies sync over. A network is not a deployment; for that, see Universe. Example: "p-diff-sync gives each neighbourhood its own network." [Link languages](languages/link-languages/README.md)
 
-**Node agent** (`ad4m-executor node`, `rust-executor/src/node/`, `NodeRequest`): The process that supervises one executor process per hosted tenant on one machine: it limits, restarts, suspends and wakes them, and proxies client connections to them. Example: "The node agent suspends a tenant after 15 idle minutes and wakes it on the next connection." [Node agent](agents/executor/node-agent.md)
+**Node agent** (`ad4m-executor node`, `rust-executor/src/node/`, `NodeRequest`): The process that supervises one executor process per hosted instance on one machine ("tenant" in its requests and code; a person in an instance is another thing): it limits, restarts and unlocks them, and proxies client connections to them. An instance never suspends. Example: "The node agent unlocked the instance with the passphrase it derives from its node secret." [Node agent](agents/executor/node-agent.md)
 
 **Notification** (`notification_check_loop`, `runtime_service/notification_access.rs`): A SPARQL trigger that an app registers. The executor sends each new match to the owner's events and to an optional webhook. Example: "The app registers a notification for each new mention." [Live queries](perspectives/querying/live-queries.md)
 
@@ -244,7 +244,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Perspective state** (`PerspectiveState`): The stage that a perspective has reached with its neighbourhood: `Private`, `NeighbourhoodCreationInitiated`, `NeighbourhoodJoinInitiated`, `LinkLanguageFailedToInstall`, `LinkLanguageInstalledButNotSynced` or `Synced`. It is not the link language sync status, which is one input to it. Example: "The perspective state is `Synced` after each good `sync()`." [Neighbourhood sync](perspectives/neighbourhoods/sync.md)
 
-**Placer** (`directory/placer.rs`, `Strategy`): The part of the tenant directory that picks the node for a tenant: the node with the most free memory, or the first that fits. Example: "The placer put the tenant on the node with 3 GiB free." [Tenant directory](agents/executor/directory.md)
+**Placer** (`directory/placer.rs`): The part of the tenant directory that picks the node for an instance: the node with the most free memory. Example: "The placer put the tenant on the node with 3 GiB free." [Tenant directory](agents/executor/directory.md)
 
 **Prefix table** (`types/prefixes.rs`, `PREFIXES`): The fixed short forms that the executor expands to full IRIs. Example: "The prefix table expands `rdf:type` before the link is signed." [Links](perspectives/links/link-expressions.md)
 
@@ -278,7 +278,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Server link language** (`bootstrap-languages/server-link-language/`, `src/encryption.ts`): The link language that syncs through a link server and encrypts links end to end. Each link-server room has an AES-256-GCM room key, which the language seals to the DID of each member. Example: "The server link language seals the room key to each member's DID." [Server link language](languages/link-languages/server-link-language.md)
 
-**Service kit** (`rust-executor/src/svc_kit/`): The small set of parts that the callers of the hosted-executor services share: a call with a deadline and an idempotency key, the errors a caller sees, retry with backoff, admission, idempotent runs and caller tokens. Example: "The directory client sends its heartbeat through the service kit." [Tenant directory](agents/executor/directory.md)
+**Service kit** (`rust-executor/src/svc_kit/`): The small set of parts that the callers of the hosted-executor services share: a call with a deadline, the errors a caller sees, retry with backoff and caller tokens. Example: "The directory client sends its heartbeat through the service kit." [Tenant directory](agents/executor/directory.md)
 
 **Session** (`Session` in `agent/session.rs`): The identity of a connection: a principal, its capabilities and its grant. The executor checks it again on each request and each event. The SDK's call object `Session` in `core/src/neighbourhood/Session.ts` is a call, and an MCP session holds one session. Example: "The executor opens a session from the token on each socket." [Sessions](agents/access/sessions.md)
 

@@ -92,6 +92,7 @@ fn config(backend: &Backend, tenant: &str, data_path: &Path) -> TenantUnitConfig
         internal_api_token: BACKEND_TOKEN.to_string(),
         admin_credential: ADMIN.to_string(),
         launcher: Vec::new(),
+        unlock_passphrase_file: None,
     }
 }
 
@@ -295,7 +296,7 @@ async fn a_killed_tenant_restores_from_its_last_snapshot_and_loses_the_writes_af
     write_links(&client, &uuid, 100, "before").await;
     let snapshotted = link_set(&client, &uuid).await;
     drop(client);
-    let snapshot = tenant_unit::stop(handle, StopReason::Idle).await.unwrap();
+    let snapshot = tenant_unit::stop(handle, StopReason::Move).await.unwrap();
 
     // The tenant runs on from the snapshot, writes more, and is killed.
     let handle = tenant_unit::restore(

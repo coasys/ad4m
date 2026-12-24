@@ -1,32 +1,31 @@
 # Gateway
 
-The **gateway** (`ad4m-executor gateway`) is the front door of hosted executors. A client presents a platform access token; the gateway checks it once, finds the node that runs the token's tenant and relays the client's HTTP and WebSocket through that node's proxy. It runs only when its command runs.
+The **gateway** (`ad4m-executor gateway`) is the front door of hosted executors. It is isomorphic with a self-hosted executor: a client dials `<instance>.<base domain>` as it would dial its own executor, with the same URLs and the executor's own credential, and the gateway finds the node that runs that instance and relays HTTP and WebSocket through the node's proxy. It checks no token of its own. It runs only when its command runs.
 
-**Why:** Clients should not know which node runs their executor, and a move or a failover should not end their socket. The gateway holds that knowledge and the subscriptions, so the executors stay as they are: the tenant executor's own authentication still applies to everything the gateway forwards.
+**Why:** Clients should not know which node runs their executor. The gateway holds that knowledge and nothing else, so the executors stay as they are: the instance executor's own authentication applies to everything the gateway forwards, and the SDK's own reconnect handles a move.
 
 **Parent:** [Executor](README.md)
 
 <details><summary>How it works</summary>
 
-1. The token is a compact JWS (`alg` `EdDSA`, `typ` `at+jwt`, a `kid`) with `iss`, `aud`, `sub`, `did`, `sid`, `jti`, `iat` and `exp`. The gateway checks it against the JWKS file of Ed25519 keys given in its config, read once at start: the signature, the `kid`, `typ`, `iss`, `aud`, and `exp` and `iat` with a small skew. `sub` is the tenant. A bad token ends the call `401`.
-2. The token comes in `Authorization: Bearer`, or in the `access_token` query parameter, which a browser can set on a WebSocket. The parameter is not named `token` because the executor's own `?token=` is for the executor. The gateway removes the platform token from what it forwards, and the `Authorization` header with it when the token came in the header. A token in a URL can end up in the access log of a proxy in front of the gateway.
-3. The router asks the directory `Resolve`, or `Activate` when no node holds the tenant, and keeps the node, its proxy address and the epoch. A request goes to `<proxy>/t/<tenant>/<path>`. `421` (the node's fence), `410` (drained) or a node that cannot be reached drops that cache entry and asks again.
-4. A call that finds no node ready is **held**: tenant `Suspended` (the proxy wakes it on the first byte), `Moving`, `FailedOver`, or no node with room. The router asks again with a backoff until the hold deadline (`--hold-ms`, default 5 s) and then ends the call `429 overloaded` with the reason (`waking`, `moving`, `failed_over`) and `Retry-After`. No call waits without bound.
-5. HTTP bodies are held (8 MiB at most) so the call can go again; responses stream. The gateway sets `X-Forwarded-For` to the client's address, so per-address limits of the executor see the client and not the gateway.
-6. A WebSocket connects upstream before the gateway accepts the client's upgrade, so a hold past the deadline is a `429`. The gateway then relays frames and tracks, per connection, a `GatewaySession`: the answered `events.watch` and the answered `perspective.subscribe` calls, minus `perspective.disposeQuery`.
-7. When the upstream is lost without a client close (end of stream, an error, or a close with 1001, 1012 or 1013), the session answers the calls in flight with a `503` error frame, asks the router for the tenant's node, opens a new upstream (a dial that does not answer in 10 s is tried again), sends its `events.watch` and its live queries again, swallows their replies and sends the client the `lagged` frame of the events socket (the client then resyncs its live queries). The client's socket stays open. A new node starts the tenant's executor with a locked agent: the client sends `agent.unlock` again, as after any wake. If no node is ready in the hold deadline the client's socket closes with 1013. Any other close of the executor (such as 1008 for an unknown credential) passes to the client and ends the session.
-8. `GET /metrics` needs the bearer in `AD4M_GATEWAY_METRICS_TOKEN` (no such route without it). It renders the gateway's counters (`ad4m_gateway_*`: connections, holds by reason, retries, overloaded, resubscribes and their time). With `?tenant=<name>` the tenant executor's `/metrics` follows, fetched through its node's proxy with the executor's operator credential from `X-Tenant-Authorization`; a series the gateway already declares is not repeated.
+1. **Routing is by host name.** The instance is the first label of `Host` under `--base-domain` (`acme.hosted.example` is instance `acme`; the label must be a valid instance name). A path prefix would change every URL the SDK builds from the executor's origin; the host leaves them unchanged. The bare base domain serves only `GET /metrics`. Any other host is `404`.
+2. Everything else is forwarded unchanged to `<proxy>/t/<instance><path and query>`: method, headers, body, the `Authorization` header and the executor's `?token=`. `Host` and hop-by-hop headers are dropped, and `X-Forwarded-For` is set to the client's address, so per-address limits of the executor see the client and not the gateway. The gateway never reads or removes a credential.
+3. The router asks the directory `Resolve`, or `Activate` when no node holds the instance, and keeps the node, its proxy address and the epoch. The directory knows only registered instances: an unknown one is `404` (`not_found`) and nothing is placed or started. `421` (the node's fence or an instance not running), `410` (drained) or a node that cannot be reached drops the cache entry and asks again.
+4. A call that finds no node ready is **held**: instance `Starting`, `Moving`, `FailedOver`, or no node with room. The router asks again with a backoff until the hold deadline (`--hold-ms`, default 5 s) and then ends the call `429 overloaded` with the reason (`starting`, `moving`, `failed_over`) and `Retry-After`. No call waits without bound.
+5. HTTP bodies are held (8 MiB at most) so the call can go again; responses stream.
+6. A WebSocket connects upstream before the gateway accepts the client's upgrade, so a hold past the deadline is a `429`. The gateway then relays frames both ways and keeps nothing of them.
+7. When the upstream is lost without a client close (end of stream, an error, or a close with 1001, 1012 or 1013), the gateway forgets the route and closes the client's socket with 1012. The SDK reconnects on any close, sends its event watch again and opens its live queries again (`core/src/apiClient.ts` `_onOpen`, `core/src/perspectives/LiveQuery.ts` `onReconnect`); the new connection is held until the new node is ready. The new node has unlocked the instance's agent by then ([node agent](node-agent.md)), so the client unlocks nothing. Any other close of the executor (such as 1008 for an unknown credential) passes to the client.
+8. `GET /metrics` on the bare base domain needs the bearer in `AD4M_GATEWAY_METRICS_TOKEN` (no such route without it). It renders the gateway's counters (`ad4m_gateway_*`: connections, holds by reason, retries, overloaded). An instance's own metrics are its executor's `/metrics` at its own host.
 9. The gateway's token for the directory (`AD4M_DIRECTORY_GATEWAY_TOKEN`) is only in the environment.
 
 </details>
 
 <details><summary>Where in the code</summary>
 
-- [gateway/mod.rs](../../../rust-executor/src/gateway/mod.rs): `GatewayServer`, `GatewayConfig`, the token channel, the HTTP proxy, `/metrics`, `GatewayError`.
-- [gateway/token.rs](../../../rust-executor/src/gateway/token.rs): `TokenVerifier`.
+- [gateway/mod.rs](../../../rust-executor/src/gateway/mod.rs): `GatewayServer`, `GatewayConfig`, host routing (`target_of`), the HTTP proxy, `/metrics`, `GatewayError`.
 - [gateway/router.rs](../../../rust-executor/src/gateway/router.rs): `NodeRouter`, `HoldReason`, the epoch cache.
-- [gateway/session.rs](../../../rust-executor/src/gateway/session.rs): `GatewaySession`, the relay and the replay.
-- [gateway/fanin.rs](../../../rust-executor/src/gateway/fanin.rs): `Metrics` and the merge.
+- [gateway/session.rs](../../../rust-executor/src/gateway/session.rs): the WebSocket relay and the 1012 close.
+- [gateway/fanin.rs](../../../rust-executor/src/gateway/fanin.rs): `Metrics`.
 - [gateway_cmd.rs](../../../cli/src/gateway_cmd.rs): the `gateway` command. [tests/gateway.rs](../../../cli/tests/gateway.rs): the tests and the measurements.
 - The directory it asks: [Tenant directory](directory.md). The proxy it dials: [Node agent](node-agent.md).
 
