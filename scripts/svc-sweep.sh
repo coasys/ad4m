@@ -14,7 +14,9 @@
 # SVC_SWEEP_RSS_STOP_MIB (default 13000), SVC_SWEEP_LINKS is set per spec. Diagnostics (read by the
 # test): SVC_SWEEP_THREADS=1 (CPU per thread name in each idle window), SVC_SWEEP_CLOSE_SOCKETS=1 (an
 # extra idle window with every member's connections closed), SVC_SWEEP_STOP_AFTER_IDLE=1,
-# SVC_SWEEP_EXTRA_IDLE_WINDOWS=<n>, SVC_SWEEP_IDLE_SECONDS=<n>.
+# SVC_SWEEP_EXTRA_IDLE_WINDOWS=<n>, SVC_SWEEP_IDLE_SECONDS=<n>, SVC_SWEEP_LISTEN_ACTIVE_ONLY=1 (only the
+# active members ask for `link-added`; the load result also reports the test process's own CPU and
+# event-loop delay, because every member's client runs in that one process).
 set -u
 out="${1:?usage: svc-sweep.sh <out-dir> <spec>...}"
 shift

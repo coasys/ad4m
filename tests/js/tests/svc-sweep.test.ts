@@ -20,6 +20,7 @@
 
 import * as chai from "chai";
 import os from "node:os";
+import { monitorEventLoopDelay, performance as perfHooks } from "node:perf_hooks";
 import { Link } from "@coasys/ad4m";
 import { sleep } from "../utils/utils";
 import { cpuPercent, percentile } from "../helpers/agent-scale.js";
@@ -45,6 +46,8 @@ const CLOSE_SOCKETS = process.env.SVC_SWEEP_CLOSE_SOCKETS === "1";
 const STOP_AFTER_IDLE = process.env.SVC_SWEEP_STOP_AFTER_IDLE === "1";
 /** SVC_SWEEP_EVENT_CENSUS=1: in the first idle window, two sockets count the events the executor sends them. */
 const EVENT_CENSUS = process.env.SVC_SWEEP_EVENT_CENSUS === "1";
+/** SVC_SWEEP_LISTEN_ACTIVE_ONLY=1: only the active members ask for `link-added` events. */
+const LISTEN_ACTIVE_ONLY = process.env.SVC_SWEEP_LISTEN_ACTIVE_ONLY === "1";
 const CLOCK_TICKS_PER_SECOND = 100;
 
 const topology: Topology = process.env.SVC_TOPOLOGY ? readTopology(process.env.SVC_TOPOLOGY) : parseTopology('{"isolation":"shared-process"}');
@@ -118,7 +121,7 @@ describe("Svc sweep: one point", function () {
 
       stage = "seed";
       const seedStart = performance.now();
-      drivers = host.tenants.map((t, i) => new TenantDriver({ label: t.label, client: t.client }, i));
+      drivers = host.tenants.map((t, i) => new TenantDriver({ label: t.label, client: t.client }, i, !LISTEN_ACTIVE_ONLY || i < activeCount(topology)));
       await guarded(Promise.all(drivers.map(async (d, ti) => {
         for (let p = 0; p < topology.perspectivesPerTenant; p++) {
           const perspective = await d.handle.client.perspective.add(`svc-sweep ${d.handle.label} #${p}`);
@@ -205,9 +208,22 @@ describe("Svc sweep: one point", function () {
       const active = drivers.slice(0, activeCount(topology));
       const loadTicksBefore = sampleProcs([hostPid]).cpuTicks;
       const loadStart = performance.now();
+      const clientBefore = process.cpuUsage();
+      const loopDelay = monitorEventLoopDelay({ resolution: 1 });
+      loopDelay.enable();
+      const eluBefore = perfHooks.eventLoopUtilization();
       const rounds = await guarded(runLoad(active, topology.durationSecs, calls));
+      loopDelay.disable();
+      const elu = perfHooks.eventLoopUtilization(eluBefore);
       const loadSecs = (performance.now() - loadStart) / 1000;
+      const clientUsed = process.cpuUsage(clientBefore);
       body.load = {
+        // Delay of this test process's event loop in the load window, ms (1 ms timer resolution).
+        clientLoopDelayMs: { p50: loopDelay.percentile(50) / 1e6, p95: loopDelay.percentile(95) / 1e6, p99: loopDelay.percentile(99) / 1e6, max: loopDelay.max / 1e6 },
+        // CPU of this test process (the members' clients) in the load window, % of one core.
+        // Share of the load window in which this process's event loop was busy (0..1).
+        clientLoopUtilisation: elu.utilization,
+        clientCpuPct: ((clientUsed.user + clientUsed.system) / 1e6 / loadSecs) * 100,
         activeMembers: active.length,
         rounds,
         seconds: loadSecs,

@@ -50,7 +50,9 @@ export class TenantDriver {
   private waiting = new Map<string, () => void>();
   private counter = 0;
 
-  constructor(readonly handle: TenantHandle, readonly index: number) {
+  /** `listen` false: the tenant never asks for `link-added`, so the executor sends it none. */
+  constructor(readonly handle: TenantHandle, readonly index: number, listen = true) {
+    if (!listen) return;
     handle.client.on("link-added", (event) => {
       const done = this.waiting.get(String(event.link.data.target));
       if (done) done();
