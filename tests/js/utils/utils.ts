@@ -711,6 +711,8 @@ export async function quitExecutor(
 
     // `runtime.quit` answers before the executor exits. A connection that drops while it
     // exits is expected; a refused credential or an unknown method is not, so it is logged.
+    // The executor refuses a token by closing the socket with 1008 (the token does not
+    // hold) or 1013 (locked), so those closes are logged too.
     // `rawCall` closes its socket on every path.
     try {
         const reply = await rawCall(apiPort, 'runtime.quit', {}, { token: adminCredential, timeoutMs: 3000 });
@@ -719,7 +721,8 @@ export async function quitExecutor(
         }
     } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
-        if (!/socket closed before the reply|ECONNRESET|ECONNREFUSED/.test(message)) {
+        const refused = /socket closed before the reply to runtime\.quit: (1008|1013) /.test(message);
+        if (refused || !/socket closed before the reply|ECONNRESET|ECONNREFUSED/.test(message)) {
             console.warn(`quitExecutor: runtime.quit on port ${apiPort} failed: ${message}`);
         }
     }
