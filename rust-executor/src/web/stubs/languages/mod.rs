@@ -1,6 +1,6 @@
 //! `crate::languages` on wasm32: no language runtime (Deno) in the web executor.
 //!
-//! Real: `capability`, `error`, `literal`, `mount_types`, `report` (pure Rust, the native files by path).
+//! Real: `capability`, `error`, `literal`, `mount_types`, `mount_routing`, `report` (pure Rust, the native files by path).
 //! Stubbed: `LanguageController` (every call is a [`LanguageError`] naming the web
 //! executor — except `literal`, a URL codec the stub shares with native:
 //! `expression_create` signs and encodes, `get_expression` decodes and re-verifies
@@ -15,6 +15,8 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+#[path = "../../../languages/mount_routing.rs"]
+pub mod mount_routing;
 #[path = "../../../languages/mount_types.rs"]
 pub mod mount_types;
 #[path = "../../../languages/report.rs"]
@@ -59,8 +61,11 @@ pub struct SystemLanguageAddresses {
 }
 
 /// `LanguageController` without runtimes: it loads nothing and every call is an error.
+/// The mount routing record stays empty — no mount runs without a language runtime.
 #[derive(Clone, Default)]
-pub struct LanguageController;
+pub struct LanguageController {
+    mount_routing: mount_routing::MountRouting,
+}
 
 impl LanguageController {
     /// No language runtime runs, so there are no call counters (`GET /metrics`).
@@ -69,7 +74,7 @@ impl LanguageController {
     }
 
     pub fn global_instance() -> LanguageController {
-        LanguageController
+        LanguageController::default()
     }
 
     /// `Ok(())`: there are no system languages to load in the web executor, so loading all of
