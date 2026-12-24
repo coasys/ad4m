@@ -239,16 +239,16 @@ impl LanguageController {
     /// parseable envelope at all, reads invalid. The flags are written only
     /// onto an object that carries `proof`, as on native.
     fn verify_stored_proof(expr_json: &mut JsonValue) {
-        let valid =
-            match serde_json::from_value::<crate::types::Expression<JsonValue>>(expr_json.clone())
-            {
-                Ok(mut expr) => {
-                    // Native signs over alphabetically sorted keys.
-                    expr.data = sort_json_value(&expr.data);
-                    crate::agent::signatures::signature_holds(&expr)
-                }
-                Err(_) => false,
-            };
+        let valid = match serde_json::from_value::<crate::types::Expression<JsonValue>>(
+            expr_json.clone(),
+        ) {
+            Ok(mut expr) => {
+                // Native signs over alphabetically sorted keys.
+                expr.data = sort_json_value(&expr.data);
+                crate::agent::signatures::signature_holds(&expr)
+            }
+            Err(_) => false,
+        };
         if let Some(proof) = expr_json.get_mut("proof").and_then(|p| p.as_object_mut()) {
             proof.insert("valid".to_string(), JsonValue::Bool(valid));
             proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
