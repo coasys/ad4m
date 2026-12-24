@@ -28,6 +28,7 @@ pub mod literal;
 mod metas;
 mod metrics;
 pub(crate) mod mount_init;
+pub(crate) mod mount_routing;
 #[cfg(test)]
 pub(crate) mod mount_tests;
 pub mod mount_types;
@@ -165,6 +166,9 @@ pub struct LanguageController {
 
     // Mount reads and installs in flight, one per language (`mount_init`).
     mount_flights: mount_init::MountFlights,
+
+    // The perspectives holding a mount of each language (`mount_routing`).
+    mount_routing: mount_routing::MountRouting,
 }
 
 /// The `(did:key author, proof.anchor)` of an expression in JSON whose signature holds
@@ -214,6 +218,7 @@ impl LanguageController {
             installs: Arc::new(TokioMutex::new(HashMap::new())),
             agent_profiles: Arc::new(Mutex::new(agent_profile_cache::AgentProfileCache::new())),
             mount_flights: mount_init::MountFlights::default(),
+            mount_routing: mount_routing::MountRouting::default(),
         }
     }
 
