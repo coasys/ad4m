@@ -918,43 +918,39 @@ mod tests {
         );
     }
 
-    /// A class with no shape stored at all (removed on purpose, or not synced
-    /// yet) is not an error: the write goes through, as it did before, with no
-    /// position. Only a shape that is stored and will not load fails the write.
+    /// `Old` shares Parent's flag, so the source is an instance of both. Old
+    /// has no shape stored. Parent's shape loads and orders `we://children`,
+    /// so the member is stored and takes its position from Parent.
     #[tokio::test]
     async fn a_class_with_no_shape_does_not_fail_an_ordered_write() {
         let mut perspective = ordered_collection_perspective().await;
+        let ctx = AgentContext::main_agent();
+        let old = r#"{
+            "target_class": "we://Old",
+            "properties": [
+                { "path": "we://flag", "name": "flag", "has_value": "we://parent",
+                  "min_count": 1, "max_count": 1 }
+            ]
+        }"#;
+        perspective
+            .register_shape_json(old, &ctx)
+            .await
+            .expect("register Old");
+
         let parent = "we://parent/no-shape-at-all";
         create_ordered_parent(&mut perspective, parent).await;
         add_ordered_member(&mut perspective, parent, "we://a").await;
 
-        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some(("Parent", true))));
+        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some(("Old", true))));
         let _clear = ClearShapeFault;
 
-        perspective
-            .execute_commands(
-                vec![Command {
-                    source: Some("this".to_string()),
-                    predicate: Some("we://children".to_string()),
-                    target: Some("value".to_string()),
-                    local: None,
-                    action: Action::AddLink,
-                }],
-                parent.to_string(),
-                vec![Parameter {
-                    name: "value".to_string(),
-                    value: serde_json::Value::String("we://b".to_string()),
-                }],
-                None,
-                &AgentContext::main_agent(),
-            )
-            .await
-            .expect("a class with no shape does not fail the write");
-        assert!(
-            member_link_status(&perspective, parent, "we://b")
-                .await
-                .is_some(),
-            "the member is stored"
+        add_ordered_member(&mut perspective, parent, "we://b").await;
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (entry, _) = winning_order_link(&links, "we://b");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("we://a"),
+            "B takes its position from Parent, the class whose shape loaded: {entry:?}"
         );
     }
 

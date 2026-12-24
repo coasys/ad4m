@@ -3908,7 +3908,7 @@ impl PerspectiveInstance {
         )?;
         if let Some(class_names) = classes.get(source) {
             for class_name in class_names {
-                let Some(shape) = self.shape_unless_missing(class_name)? else {
+                let Some(shape) = self.shape_unless_missing(class_name, source, predicate)? else {
                     continue;
                 };
                 let declared = shape
@@ -3920,7 +3920,8 @@ impl PerspectiveInstance {
                     return Ok(declared);
                 }
             }
-            // This source's shapes loaded, and none of them orders the predicate.
+            // No shape that loaded orders the predicate. A class with no shape
+            // stored was skipped above.
             return Ok(None);
         }
         // Not classified. An index class whose shape will not load is not
@@ -3931,20 +3932,32 @@ impl PerspectiveInstance {
             crate::perspectives::sparql_store::type_index::ALL_GRAPH,
             source,
         ) {
-            self.shape_unless_missing(&class)?;
+            self.shape_unless_missing(&class, source, predicate)?;
         }
         Ok(None)
     }
 
-    /// The shape of `class_name`, or `None` for a class with no shape stored at
-    /// all: it may have been removed on purpose, or not synced yet, and an
-    /// ordered write must not fail for a class it has nothing to do with. A
-    /// shape that is stored and cannot be read is an error.
-    fn shape_unless_missing(&self, class_name: &str) -> Result<Option<Arc<ModelShape>>, AnyError> {
+    /// The shape of `class_name`, or `None` when nothing is stored for it.
+    ///
+    /// A removal whose type-index refresh did not install new rules leaves the
+    /// previous `rdf:type` rows in place, so the index can still name a class
+    /// that has no shape. That class is not this predicate's ordering: log it
+    /// and go on. A shape that is stored and cannot be read is an error.
+    fn shape_unless_missing(
+        &self,
+        class_name: &str,
+        source: &str,
+        predicate: &str,
+    ) -> Result<Option<Arc<ModelShape>>, AnyError> {
         match self.get_shape(class_name) {
             Ok(shape) => Ok(Some(shape)),
-            Err(e) if e.downcast_ref::<super::model_query::MissingShape>().is_some() => {
-                log::warn!("ordering: class '{class_name}' has no shape stored; not read for its ordering");
+            Err(e)
+                if e.downcast_ref::<super::model_query::MissingShape>()
+                    .is_some() =>
+            {
+                log::warn!(
+                    "ordering: class '{class_name}' has no shape stored; not read for '{predicate}' on '{source}'"
+                );
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -4051,7 +4064,7 @@ impl PerspectiveInstance {
         // count (a peer's copy that does not verify) hides nothing.
         let mut hiding: Vec<(String, LinkStatus)> = out
             .iter()
-            .filter(|l| l.proof.valid == Some(true))
+            .filter(|l| l.counts())
             .filter_map(|l| Some((l.data.target.clone(), l.status.clone()?)))
             .collect();
 
