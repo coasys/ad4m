@@ -168,6 +168,10 @@ pub fn backend_error(e: IdentityError) -> WsRpcError {
 
 /// The RPC answer for a cache refusal.
 pub fn cache_error(e: CacheError) -> WsRpcError {
+    // A later format of this identity's log: nothing can be signed on it with this build.
+    if let Some((seq, format)) = e.later_format() {
+        return error(409, ad4m_identity_core::newer_format_message(seq, &format));
+    }
     match e {
         CacheError::Fork(fork) => error(
             409,
