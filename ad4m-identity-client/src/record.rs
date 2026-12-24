@@ -42,7 +42,7 @@
 //! before the receipt's time (K17) — and the recovery key's attestation against the log. The
 //! recovery key that counts is [`recovery_of`]. A device write copies that recovery key and its
 //! attestation unchanged: only a master-signed write installs, replaces or drops it. When the
-//! stored pair's attestation is stale — by a master a rotation replaced — a device write is
+//! stored pair's attestation is stale — by a rotated-out master — a device write is
 //! refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record without the
 //! recovery key (the words could not open it any more; the store refuses such a write too); a
 //! device holding the new master re-attests it with a master-signed write
@@ -96,7 +96,7 @@ pub enum Reader<'a> {
     /// key signs the read), but `master` signs the envelope and the write request, each only
     /// while the unlock lasts. Only a master-signed write installs, replaces or drops the
     /// recovery key, so this write re-attests the stored record's recovery key when its
-    /// attestation is stale — by a master a rotation replaced — which is what a device write is
+    /// attestation is stale — by a master a rotation rotated out — which is what a device write is
     /// refused for ([`ClientError::RecoveryNeedsReattest`]) until a holder signs again.
     Master {
         master: &'a Unlocked,
@@ -201,7 +201,7 @@ pub struct Opened {
     pub recovery: Option<Recovery>,
     /// The recovery key the stored envelope names, counting or not. `Some` while `recovery`
     /// is `None` means the stored pair's attestation is stale — by a master a rotation
-    /// replaced — so the record waits for the new master to re-attest it: a device write is
+    /// rotated out — so the record waits for the new master to re-attest it: a device write is
     /// refused [`ClientError::RecoveryNeedsReattest`], and a master-signed write attests this
     /// key again.
     pub recovery_key: Option<Multikey>,

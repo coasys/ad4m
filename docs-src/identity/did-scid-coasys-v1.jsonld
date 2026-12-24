@@ -6,6 +6,10 @@
     "coasys:bot": {
       "@id": "coasys:bot",
       "@type": "http://www.w3.org/2001/XMLSchema#boolean"
+    },
+    "coasys:signIn": {
+      "@id": "coasys:signIn",
+      "@type": "http://www.w3.org/2001/XMLSchema#boolean"
     }
   }
 }

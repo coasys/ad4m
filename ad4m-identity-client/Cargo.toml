@@ -27,6 +27,10 @@ required-features = ["ws", "test-vault"]
 name = "store"
 required-features = ["store"]
 
+[[test]]
+name = "site_record"
+required-features = ["store"]
+
 [dependencies]
 # The words make master keys here, never on a node (the executor enables `build` only).
 ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build", "words"] }
@@ -55,6 +59,12 @@ identity-store = { path = "../identity-store" }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+# The `ws` feature's test serves the executor's error replies over a real socket.
+tokio-tungstenite = "0.21"
+futures-util = "0.3"
 tempfile = "3.27.0"
 base64 = "0.22.1"
+
+[lints]
+workspace = true

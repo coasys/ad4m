@@ -78,6 +78,7 @@ use zeroize::Zeroizing;
 use crate::domain::WipedJson;
 use crate::domain::{signing_bytes, verify_signed};
 use crate::keys::{is_usable_x25519_multikey, is_x25519_multikey, X25519Secret};
+use crate::link::life_may_keep_master;
 use crate::seal::{self, b64};
 use crate::{Head, KelChain, KeyId, KeyState};
 
@@ -494,7 +495,7 @@ pub fn next_fact_n(key_id: &str, highest: u64) -> Result<u64, RecordError> {
 
 /// The fact in the `entry` of device `key_id` that this device signed: it names this identity
 /// and this key id, and its signature is that of the device key, valid at `chain`'s head and
-/// without the bot mark. A fact another key signed, or none, is no word of the device.
+/// of a kind that may keep a master key ([`life_may_keep_master`]: no bot's, no sign-in key's). A fact another key signed, or none, is no word of the device.
 pub fn own_fact<'a>(
     chain: &KelChain,
     key_id: &str,
@@ -506,7 +507,7 @@ pub fn own_fact<'a>(
     let device = state.keys.get(key_id)?;
     if fact.scid != *chain.id()
         || fact.key_id != key_id
-        || device.bot
+        || !life_may_keep_master(device.life())
         || !state.key_valid_at(key_id, head)
     {
         return None;
@@ -801,7 +802,7 @@ pub fn envelope_signing_bytes(scid: &str, sealed: &SealedRecord) -> Result<Vec<u
 
 /// The writer of `sealed` when its signature verifies against `chain` at its head: `signer`
 /// must name a device key without the bot mark valid at the head, or the current master, and
-/// `sig` must be that key over [`envelope_signing_bytes`]. A key revoked, removed or replaced
+/// `sig` must be that key over [`envelope_signing_bytes`]. A key revoked, removed or rotated out
 /// before the head no longer counts, nor does a bot key. This is the check of a new write; a
 /// reader of a stored record checks the writer at the receipt's seq ([`verify_receipt`]).
 pub fn verify_envelope(sealed: &SealedRecord, chain: &KelChain) -> Result<Writer, RecordError> {
@@ -858,7 +859,7 @@ pub fn envelope_hash(
 /// `stores` (the multikeys the reader trusts for signed heads), and names a seq the reader's
 /// log has reached with the event `kelHash` there ([`RecordError::KelHash`] otherwise); and the
 /// envelope's `signer` was a device key without the bot mark or the
-/// master key valid at that seq, and signed it. A key revoked or replaced after the seq still
+/// master key valid at that seq, and signed it. A key revoked or rotated out after the seq still
 /// counts for this record; one revoked at or before it does not, nor one whose revoke names a
 /// `since` at or before the receipt's `time` (spec rule K17, [`RecordError::Distrusted`]).
 pub fn verify_receipt(
@@ -919,7 +920,7 @@ pub fn verify_receipt(
 }
 
 /// The writer `signer` names and its signing key, when the log at `seq` lets it write: the
-/// master key in force at `seq`, or a device key without the bot mark valid at `seq`. At the
+/// master key in force at `seq`, or a device key without the bot or the sign-in mark valid at `seq`. At the
 /// head that is the current master or a device key valid at the head.
 fn writer_at<'a>(
     signer: &str,
@@ -935,7 +936,7 @@ fn writer_at<'a>(
         return Ok((Writer::Master(m.id.clone()), &m.sign));
     }
     match state.keys.get(signer) {
-        Some(r) if !r.bot && state.key_valid_at(&r.id, seq) => {
+        Some(r) if state.speaks_for_person(&r.id) && state.key_valid_at(&r.id, seq) => {
             Ok((Writer::Device(r.id.clone()), &r.sign))
         }
         _ => Err(RecordError::Signer(signer.to_string())),
@@ -959,7 +960,7 @@ pub fn attestation_signing_bytes(
 }
 
 /// Checks that `attestation` is the log's current master over `key` for the identity of
-/// `chain`. An attestation by a master a rotation replaced no longer counts.
+/// `chain`. An attestation by a rotated-out master no longer counts.
 pub fn verify_attestation(
     key: &str,
     attestation: &RecoveryAttestation,
@@ -1103,7 +1104,7 @@ pub fn wrap_info(scid: &str) -> Vec<u8> {
 }
 
 /// The keys a record of `state` is wrapped to: every device key valid at `head_seq` without the
-/// bot mark, by key id with its `enc`, and `"recovery"` with `recovery_key` when there is one.
+/// bot mark (a linked browser reads the record, to list the devices, and never writes it), by key id with its `enc`, and `"recovery"` with `recovery_key` when there is one.
 /// A bot has no inbox and reads no record.
 pub fn readers(
     state: &KeyState,
@@ -1352,7 +1353,7 @@ pub fn unwrap_key(
 /// Decrypts `sealed` of the identity whose log is `chain` with its record `key` (from
 /// [`unwrap_key`], or a key the executor unwrapped for the caller). Like [`open_record`] it
 /// checks the store's `receipt` (the writer at the receipt's seq, so a record whose writer was
-/// revoked or replaced after the write still opens), checks the recovery attestation against the
+/// revoked or rotated out after the write still opens), checks the recovery attestation against the
 /// log, refuses a record older than `seen` ([`Seen::check`], [`Seen::check_facts`]), refuses a
 /// key other than the one `keyHash` names, and raises `seen` only when the record opens.
 pub fn decrypt_record(

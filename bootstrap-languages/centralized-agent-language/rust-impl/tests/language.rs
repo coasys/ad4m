@@ -653,7 +653,8 @@ fn the_log_calls_answer_and_refuse_as_the_store_does() {
             store.append(did, &append_req(vec![alice["incept"].clone(); 33]))
         )),
         IdentityErrorCode::Invalid {
-            reason: "too-many-events".into()
+            // The store's code, then its detail (`refusal_of`).
+            reason: "too-many-events: an append carries at most 32 events".into()
         }
     );
     let bob = apps.run("person", json!({ "name": "bob log" }));
@@ -1943,7 +1944,7 @@ fn the_record_calls_keep_the_record_byte_for_byte_and_refuse_a_stale_version() {
     assert_eq!(
         refusal(block_on(store.put_record(did, &wrong, &req))),
         IdentityErrorCode::Invalid {
-            reason: "signature".into()
+            reason: "signature: the record's signature does not verify".into()
         }
     );
 }
