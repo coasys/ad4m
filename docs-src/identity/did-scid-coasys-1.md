@@ -923,7 +923,8 @@ bound to its key.
 
 **The private details record.** `SealedRecord { version, wrapped, keyHash, recoveryKey?,
 recoveryAttestation?, nonce, ciphertext, signer, sig }`. The record (`PrivateRecord { devices, wordsCheckedAt, pendingRevocations,
-safeguards }`, no other field: person settings stay per device) is encrypted with
+safeguards, credentials? }`, no other field: person settings stay per device; `credentials` is the
+list of the person's relationship credentials, each as `domain "coasys:vrc"` defines it, with no two of one `id`, and is left out while empty) is encrypted with
 XChaCha20-Poly1305 under a fresh 32-byte record key for every version, nonce 24 bytes
 (base58btc), `aad = JCS({"scid": scid, "version": version, "recoveryKey": recoveryKey or
 null, "keyHash": keyHash})`, ciphertext in base64url. `keyHash` is the hash (section 4) of the

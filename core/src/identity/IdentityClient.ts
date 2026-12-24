@@ -230,16 +230,12 @@ export class IdentityClient {
     }
 
     /**
-     * Opens a sealed proposal or accept. A proposal gives the credential (signed by both, stored)
-     * and the sealed `reply` to hand back; an accept stores the credential on the proposer.
+     * Opens a sealed proposal or accept. A proposal gives the credential (signed by both) and the
+     * sealed `reply` to hand back; an accept gives the same credential to the proposer. The
+     * executor keeps neither: the app writes the credential to the identity's private record.
      */
     async vrcReceive(sealed: string): Promise<VrcReceived> {
         return this.#apiClient.call("identity.vrcReceive", { sealed });
-    }
-
-    /** The credentials this agent holds (also `VerifiableRelationship` in the perspective `vrc-relationships`). */
-    async vrcs(): Promise<Vrc[]> {
-        return this.#apiClient.call("identity.vrcs", {});
     }
 
     /**

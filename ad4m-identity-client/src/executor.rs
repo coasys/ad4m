@@ -506,11 +506,6 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
             .await
     }
 
-    /// `identity.vrcs`: the credentials this executor stored.
-    pub async fn vrcs(&self) -> Result<Vec<Vrc>, RpcError> {
-        self.call("identity.vrcs", json!({})).await
-    }
-
     /// `identity.vrcCheck`: the executor's verdict on a credential.
     pub async fn vrc_check(&self, vrc: &Vrc) -> Result<VrcVerdict, RpcError> {
         self.call("identity.vrcCheck", json!({ "vrc": json_of(vrc)? }))
