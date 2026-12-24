@@ -1408,9 +1408,11 @@ mod start_tests {
                 .unwrap();
         }
         let first_config = platform.config(first.path());
-        let archive =
-            crate::perspective_snapshot::create_snapshot(&first.path().join("perspectives"))
-                .unwrap();
+        let archive = crate::perspective_snapshot::create_snapshot(
+            &first.path().join("perspectives"),
+            &first.path().join("ad4m"),
+        )
+        .unwrap();
         crate::rt::allow_blocking(|| {
             crate::perspective_snapshot::upload_snapshot(&first_config, "did:key:x", archive)
         })
@@ -1430,6 +1432,86 @@ mod start_tests {
             .unwrap();
         assert_eq!(links.len(), 1);
         crate::rt::allow_blocking(|| drop(wallet));
+    }
+
+    /// A fresh executor on an empty folder comes back as the agent an earlier one made: the
+    /// snapshot carries the agent file, so the agent service finds it initialised, with the
+    /// DID of the wallet's main key and the profile the first one saved, and no unlock call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_shared_start_comes_back_as_the_same_agent() {
+        use crate::agent::AgentService;
+        use crate::types::domain::{Agent, Perspective};
+
+        // The agent file's keystore comes from the process's wallet: a test process has the
+        // local one (the shared wallet's own is empty), and the snapshot does not depend on it.
+        let _ = crate::wallet::try_init_wallet_backend(std::sync::Arc::new(
+            crate::wallet::LocalWallet::new(),
+        ));
+        let platform = FakePlatform::new().await;
+
+        // The first executor generates its agent and snapshots.
+        let first = tempfile::tempdir().unwrap();
+        let first_config = platform.config(first.path());
+        let first_wallet = wallet_backend_from_config(&first_config);
+        // The shared wallet's HTTP client blocks: off the async worker.
+        let document = crate::rt::allow_blocking(|| {
+            first_wallet.get_did_document(crate::wallet::KEY_NAME_MAIN)
+        })
+        .expect("the platform's main key");
+        let did = document.id.clone();
+        let profile = Agent {
+            did: did.clone(),
+            perspective: Some(Perspective { links: vec![] }),
+            direct_message_language: Some("profile-dm-language".to_string()),
+        };
+        let mut generated = AgentService::new(first.path().to_string_lossy().into_owned());
+        generated.did = Some(did.clone());
+        generated.did_document = Some(serde_json::to_string(&document).unwrap());
+        generated.signing_key_id = Some(format!("{did}#key-1"));
+        generated.agent = Some(profile.clone());
+        std::fs::create_dir_all(first.path().join("ad4m")).unwrap();
+        generated.try_save("passphrase").unwrap();
+        std::fs::create_dir_all(first.path().join("perspectives")).unwrap();
+        let archive = crate::perspective_snapshot::create_snapshot(
+            &first.path().join("perspectives"),
+            &first.path().join("ad4m"),
+        )
+        .unwrap();
+        crate::rt::allow_blocking(|| {
+            crate::perspective_snapshot::upload_snapshot(&first_config, &did, archive)
+        })
+        .unwrap();
+
+        // The second starts on an empty folder, against the same platform.
+        let second = tempfile::tempdir().unwrap();
+        let config = platform.config(second.path());
+        let wallet = wallet_backend_from_config(&config);
+        restore_hosted_perspectives(&config, &wallet);
+        let mut restarted = AgentService::new(second.path().to_string_lossy().into_owned());
+        // Dropped before any assert: a failing assert unwinds, and a blocking client dropped in
+        // the async runtime panics over it.
+        crate::rt::allow_blocking(|| {
+            drop(wallet);
+            drop(first_wallet);
+        });
+        assert!(restarted.is_initialized(), "the agent file is restored");
+        restarted.load();
+
+        assert_eq!(restarted.did.as_deref(), Some(did.as_str()));
+        assert_eq!(
+            restarted.agent.as_ref().map(|a| a.did.as_str()),
+            Some(did.as_str())
+        );
+        assert_eq!(
+            restarted
+                .agent
+                .clone()
+                .and_then(|a| a.direct_message_language),
+            profile.direct_message_language
+        );
+        let status = restarted.dump();
+        assert!(status.is_initialized);
+        assert_eq!(status.did.as_deref(), Some(did.as_str()));
     }
 
     // Grants that did not load used to panic inside `run`, which the launcher runs in its own

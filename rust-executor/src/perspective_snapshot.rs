@@ -72,11 +72,21 @@ fn internal_token(config: &Ad4mConfig) -> Result<String, AnyError> {
 
 // ── Tar/Gz operations ──────────────────────────────────────────────────────────
 
-/// Create a tar.gz archive of the `perspectives/` directory.
+/// Where the agent files sit under the data folder, and in the archive.
+const AGENT_DIR: &str = "ad4m";
+
+/// The agent files the snapshot carries, in `AGENT_DIR`: the agent file (`AgentService`'s DID,
+/// document, signing key id and profile) and its profile file, which is newer when it exists.
+const AGENT_FILES: [&str; 2] = ["agent.json", "agentProfile.json"];
+
+/// Create a tar.gz archive of the `perspectives/` directory and of the agent files in
+/// `agent_dir` (`{data}/ad4m`): `agent.json` and `agentProfile.json`, those that exist.
 ///
 /// Returns the compressed bytes. Each perspective UUID subdirectory
-/// (containing `sparql_store/` RocksDB files) gets included recursively.
-pub fn create_snapshot(perspectives_path: &Path) -> Result<Vec<u8>, AnyError> {
+/// (containing `sparql_store/` RocksDB files) gets included recursively. A shared wallet
+/// keeps its keys in the platform, so the agent file holds no secret: the DID, its document,
+/// the signing key id and the profile, which the main key cannot give back.
+pub fn create_snapshot(perspectives_path: &Path, agent_dir: &Path) -> Result<Vec<u8>, AnyError> {
     if !perspectives_path.exists() {
         return Err(anyhow!(
             "Perspectives directory does not exist: {:?}",
@@ -94,6 +104,15 @@ pub fn create_snapshot(perspectives_path: &Path) -> Result<Vec<u8>, AnyError> {
         archive
             .append_dir_all("perspectives", perspectives_path)
             .map_err(|e| anyhow!("Failed to build snapshot archive: {}", e))?;
+
+        for name in AGENT_FILES {
+            let file = agent_dir.join(name);
+            if file.is_file() {
+                archive
+                    .append_path_with_name(&file, Path::new(AGENT_DIR).join(name))
+                    .map_err(|e| anyhow!("Failed to add {:?} to the snapshot: {}", file, e))?;
+            }
+        }
 
         let encoder = archive
             .into_inner()
@@ -113,16 +132,24 @@ pub fn create_snapshot(perspectives_path: &Path) -> Result<Vec<u8>, AnyError> {
 
 /// Extract a tar.gz snapshot into the data directory.
 ///
-/// The archive contains a `perspectives/` top-level directory.
-/// Extracts into `data_path` so `{data_path}/perspectives/{uuid}/sparql_store/`
-/// gets restored.
+/// The archive contains a `perspectives/` top-level directory and the agent files under
+/// `ad4m/`. Extracts into `data_path` so `{data_path}/perspectives/{uuid}/sparql_store/`
+/// gets restored. An agent file the folder already has stays: it is the agent's own, as new
+/// as the snapshot or newer.
 pub fn restore_snapshot(data_path: &Path, snapshot: &[u8]) -> Result<(), AnyError> {
     let decoder = GzDecoder::new(snapshot);
     let mut archive = Archive::new(decoder);
 
-    archive
-        .unpack(data_path)
-        .map_err(|e| anyhow!("Failed to extract snapshot: {}", e))?;
+    let failed = |e: std::io::Error| anyhow!("Failed to extract snapshot: {}", e);
+    for entry in archive.entries().map_err(failed)? {
+        let mut entry = entry.map_err(failed)?;
+        let path = entry.path().map_err(failed)?.into_owned();
+        if path.starts_with(AGENT_DIR) && data_path.join(&path).exists() {
+            log::info!("Keeping the agent file {:?} the folder already has", path);
+            continue;
+        }
+        entry.unpack_in(data_path).map_err(failed)?;
+    }
 
     log::info!("Restored snapshot to {:?}", data_path);
     Ok(())
@@ -263,8 +290,9 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         .ok_or_else(|| anyhow!("No main key in the wallet — nothing to name the snapshot by"))?;
     let persp_dir = perspectives_dir(config)?;
 
-    if !persp_dir.exists() {
-        log::info!("No perspectives directory — skipping backup");
+    let agent_dir = persp_dir.parent().unwrap_or(&persp_dir).join(AGENT_DIR);
+    if !persp_dir.exists() && !agent_dir.join("agent.json").exists() {
+        log::info!("No perspectives directory and no agent file — skipping backup");
         return Ok(());
     }
 
@@ -291,7 +319,8 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         .parent()
         .unwrap_or(&persp_dir)
         .join(format!(".snapshot-{}", uuid::Uuid::new_v4()));
-    let data = checkpoint_stores(&stores, &staging).and_then(|dir| create_snapshot(&dir));
+    let data =
+        checkpoint_stores(&stores, &staging).and_then(|dir| create_snapshot(&dir, &agent_dir));
     if let Err(e) = std::fs::remove_dir_all(&staging) {
         log::warn!("Failed to remove snapshot staging {:?}: {}", staging, e);
     }
@@ -402,7 +431,7 @@ mod tests {
         fs::write(uuid_dir.join("wal.log"), b"write-ahead-log").unwrap();
 
         // Create snapshot
-        let data = create_snapshot(&persp_dir).unwrap();
+        let data = create_snapshot(&persp_dir, &src_dir.path().join("ad4m")).unwrap();
         assert!(!data.is_empty());
 
         // Restore to a different directory
@@ -463,7 +492,7 @@ mod tests {
 
         let staging = live.path().join(".snapshot-test");
         let persp_dir = checkpoint_stores(&stores, &staging).unwrap();
-        let data = create_snapshot(&persp_dir).unwrap();
+        let data = create_snapshot(&persp_dir, &live.path().join("ad4m")).unwrap();
 
         let restored = TempDir::new().unwrap();
         restore_snapshot(restored.path(), &data).unwrap();
@@ -507,7 +536,7 @@ mod tests {
     fn test_create_snapshot_missing_dir() {
         let tmp = TempDir::new().unwrap();
         let missing = tmp.path().join("nonexistent");
-        let result = create_snapshot(&missing);
+        let result = create_snapshot(&missing, &tmp.path().join("ad4m"));
         assert!(result.is_err());
     }
 
@@ -517,8 +546,51 @@ mod tests {
         let persp = tmp.path().join("perspectives");
         fs::create_dir_all(&persp).unwrap();
         // Empty directory should still produce a valid (small) archive
-        let data = create_snapshot(&persp).unwrap();
+        let data = create_snapshot(&persp, &tmp.path().join("ad4m")).unwrap();
         assert!(!data.is_empty());
+    }
+
+    /// The agent files go into the archive and come back on an empty folder; a folder that
+    /// already has an agent file keeps its own.
+    #[test]
+    fn the_agent_files_are_archived_and_restored_unless_the_folder_has_them() {
+        let src = TempDir::new().unwrap();
+        fs::create_dir_all(src.path().join("perspectives")).unwrap();
+        fs::create_dir_all(src.path().join("ad4m")).unwrap();
+        fs::write(src.path().join("ad4m/agent.json"), b"snapshot agent").unwrap();
+        fs::write(
+            src.path().join("ad4m/agentProfile.json"),
+            b"snapshot profile",
+        )
+        .unwrap();
+        fs::write(src.path().join("ad4m/agent.json.legacy"), b"not archived").unwrap();
+        let data =
+            create_snapshot(&src.path().join("perspectives"), &src.path().join("ad4m")).unwrap();
+
+        let empty = TempDir::new().unwrap();
+        restore_snapshot(empty.path(), &data).unwrap();
+        assert_eq!(
+            fs::read(empty.path().join("ad4m/agent.json")).unwrap(),
+            b"snapshot agent"
+        );
+        assert_eq!(
+            fs::read(empty.path().join("ad4m/agentProfile.json")).unwrap(),
+            b"snapshot profile"
+        );
+        assert!(!empty.path().join("ad4m/agent.json.legacy").exists());
+
+        let used = TempDir::new().unwrap();
+        fs::create_dir_all(used.path().join("ad4m")).unwrap();
+        fs::write(used.path().join("ad4m/agent.json"), b"own agent").unwrap();
+        restore_snapshot(used.path(), &data).unwrap();
+        assert_eq!(
+            fs::read(used.path().join("ad4m/agent.json")).unwrap(),
+            b"own agent"
+        );
+        assert_eq!(
+            fs::read(used.path().join("ad4m/agentProfile.json")).unwrap(),
+            b"snapshot profile"
+        );
     }
 
     #[test]
