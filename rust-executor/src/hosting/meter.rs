@@ -7,8 +7,6 @@
 //! between. A removal or an import shows after the next measure.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -116,105 +114,6 @@ struct Measured {
 static STORAGE: std::sync::LazyLock<Mutex<HashMap<String, Measured>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The AI runs counted since the process started (every managed agent together).
-static AI_RUNS: AtomicU64 = AtomicU64::new(0);
-
-/// What the process used since it started: the cumulative counters the usage report reads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Counters {
-    ai_runs: u64,
-    link_writes: u64,
-    queries: u64,
-    /// CPU time of the process (user and system, every thread) in milliseconds.
-    cpu_ms: u64,
-}
-
-/// The CPU time of this process in milliseconds; 0 where the OS does not tell.
-fn process_cpu_ms() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        // SAFETY: `usage` is a valid, writable `rusage`; RUSAGE_SELF needs no other argument.
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
-            return 0;
-        }
-        let ms =
-            |t: libc::timeval| (t.tv_sec.max(0) as u64) * 1000 + (t.tv_usec.max(0) as u64) / 1000;
-        ms(usage.ru_utime) + ms(usage.ru_stime)
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
-}
-
-/// The cumulative counters now.
-fn counters() -> Counters {
-    let (queries, link_writes) = crate::metrics::user_totals();
-    Counters {
-        ai_runs: AI_RUNS.load(Ordering::Relaxed),
-        link_writes,
-        queries,
-        cpu_ms: process_cpu_ms(),
-    }
-}
-
-/// What the process used in one interval.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IntervalUsage {
-    pub ai_runs: u64,
-    pub link_writes: u64,
-    pub queries: u64,
-    pub cpu_ms: u64,
-    /// The size of the data folder at the end of the interval, in bytes. A gauge, not a delta.
-    pub storage_bytes: u64,
-}
-
-/// Reads the counters once per interval and gives the difference since the last read. The
-/// first read counts from the start of the process. The data folder is measured again only
-/// when the last measure is older than [`REMEASURE_SECS`].
-pub struct IntervalReader {
-    previous: Counters,
-    data_folder: PathBuf,
-    storage: Option<Measured>,
-}
-
-impl IntervalReader {
-    pub fn new(data_folder: PathBuf) -> Self {
-        IntervalReader {
-            previous: Counters::default(),
-            data_folder,
-            storage: None,
-        }
-    }
-
-    /// The usage since the last call. A counter that went down (a removed perspective takes
-    /// its writes with it) counts as 0 for that interval.
-    pub fn take(&mut self) -> IntervalUsage {
-        let now = counters();
-        let before = std::mem::replace(&mut self.previous, now);
-        let at = now_secs();
-        let storage = match self.storage {
-            Some(measured) if measured.at + REMEASURE_SECS > at => measured,
-            _ => {
-                let measured = Measured {
-                    bytes: crate::perspectives::memory_diagnostics::dir_size(&self.data_folder),
-                    at,
-                };
-                self.storage = Some(measured);
-                measured
-            }
-        };
-        IntervalUsage {
-            ai_runs: now.ai_runs.saturating_sub(before.ai_runs),
-            link_writes: now.link_writes.saturating_sub(before.link_writes),
-            queries: now.queries.saturating_sub(before.queries),
-            cpu_ms: now.cpu_ms.saturating_sub(before.cpu_ms),
-            storage_bytes: storage.bytes,
-        }
-    }
-}
-
 /// Forgets the measured totals (a test, or a tenant whose data went away).
 pub fn forget_storage(tenant_id: &str) {
     STORAGE
@@ -229,7 +128,6 @@ pub fn forget_storage(tenant_id: &str) {
 /// is not counted. Never fails the call it counts: a database error is logged.
 pub fn count_ai_run(agent_did: Option<&str>) {
     let Some(did) = agent_did else { return };
-    AI_RUNS.fetch_add(1, Ordering::Relaxed);
     let db = crate::db_backend::db_backend();
     let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
     match db.live_tenant_of_device(did) {

@@ -441,14 +441,6 @@ fn cap_cost(
     Ok(())
 }
 
-/// Asks the billing service (when one is configured) whether the caller's tenant may make an
-/// AI call. A caller that pays nothing is admitted. A refusal is a 429 `insufficient_quota`.
-pub(super) async fn admit_ai(auth: &RequestContext) -> Result<(), OpenAIError> {
-    crate::usage::admit_ai(auth.user_did())
-        .await
-        .map_err(|refused| OpenAIError::insufficient_quota(refused.to_string()))
-}
-
 /// For a caller who pays, check that its credits cover a prompt of `prompt_estimate`
 /// tokens of `model_id` and at least one token of answer, and return the tokens they buy.
 /// `Ok(None)`: the caller pays nothing. Every `/v1` completion path checks this before it
@@ -488,7 +480,6 @@ pub async fn forward_completion(
     route: Route,
     mut body: Value,
 ) -> Result<Response, OpenAIError> {
-    admit_ai(auth).await?;
     let prompt_estimate = prompt_estimate(&body);
     if let Some(affordable) = afford_prompt(auth, &upstream.model.id, prompt_estimate)? {
         let limit_key = match (route, upstream.endpoint.kind) {

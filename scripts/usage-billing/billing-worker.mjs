@@ -13,8 +13,9 @@
 // D1 is persisted under <state> (`resourcePersistencePath`), so a stopped and restarted Worker keeps its ledger.
 // When the Worker listens, the script prints `READY` on stdout. A second, loopback-only
 // control server (the test's way to seed and to read the ledger) takes:
-//   POST /seed    {did, accountId, grantMicro, rates: {op: microPerUnit}}   -> {ok: true}
-//   GET  /ledger  -> {batches: [...], usageEntries: [...], balances: [...]}
+//   POST /seed    {did, accountId}                    -> {ok: true}   (an active account)
+//   POST /grant   {accountId, micro, key}             -> {ok: true}   (a top up, once per key)
+//   GET  /ledger  -> {usage: [...], usageEntries: [...], grants: [...], balances: [...]}
 //   POST /stop    -> stops Workers and exits
 
 import { generateKeyPairSync, randomBytes } from "node:crypto";
@@ -168,51 +169,43 @@ async function migrate(db, file) {
 await migrate(billingDb, join(platform, "packages/ledger-core/migrations/0001_init.sql"));
 await migrate(apiDb, join(platform, "apps/api/migrations/0001_init.sql"));
 
-/** Seeds an account, a grant and rates; safe to call twice. */
-async function seed({ did, accountId, grantMicro = 0, rates = {} }) {
-  const now = Date.now();
-  const writes = [
-    apiDb
+/** Seeds an active account; safe to call twice. */
+async function seed({ did, accountId }) {
+  await apiDb
+    .prepare(
+      `INSERT OR IGNORE INTO accounts (id, did, status, plan_id, terms_version, terms_accepted_at, created_at, updated_at)
+       VALUES (?, ?, 'active', 'free', 'test', 1, 1, 1)`,
+    )
+    .bind(accountId, did)
+    .run();
+}
+
+/** A top up the platform made. The ledger counts a key once. */
+async function grant({ accountId, micro, key }) {
+  const [inserted] = await billingDb.batch([
+    billingDb
       .prepare(
-        `INSERT OR IGNORE INTO accounts (id, did, status, plan_id, terms_version, terms_accepted_at, created_at, updated_at)
-         VALUES (?, ?, 'active', 'free', 'test', 1, 1, 1)`,
+        `INSERT OR IGNORE INTO ledger_entries (account_id, bucket, delta_micro, kind, ref, idempotency_key, created_at)
+         VALUES (?, 'top_up', ?, 'purchase', '', ?, ?)`,
       )
-      .bind(accountId, did),
-  ];
-  await apiDb.batch(writes);
-  const ledger = [];
-  if (grantMicro > 0) {
-    ledger.push(
-      billingDb
-        .prepare(
-          `INSERT OR IGNORE INTO ledger_entries (account_id, bucket, delta_micro, kind, ref, idempotency_key, created_at)
-           VALUES (?, 'top_up', ?, 'purchase', '', ?, ?)`,
-        )
-        .bind(accountId, grantMicro, `seed:${accountId}`, now),
-      billingDb
-        .prepare(
-          `INSERT INTO balances (account_id, bucket, micro) VALUES (?, 'top_up', ?)
-           ON CONFLICT (account_id, bucket) DO NOTHING`,
-        )
-        .bind(accountId, grantMicro),
-    );
-  }
-  for (const [op, micro] of Object.entries(rates)) {
-    ledger.push(
-      billingDb
-        .prepare(`INSERT OR REPLACE INTO rates (op, micro_per_unit, effective_from) VALUES (?, ?, 0)`)
-        .bind(op, micro),
-    );
-  }
-  if (ledger.length > 0) await billingDb.batch(ledger);
+      .bind(accountId, micro, `grant:${key}`, Date.now()),
+  ]);
+  if (inserted.meta.changes === 0) return;
+  await billingDb
+    .prepare(
+      `INSERT INTO balances (account_id, bucket, micro) VALUES (?, 'top_up', ?)
+       ON CONFLICT (account_id, bucket) DO UPDATE SET micro = micro + excluded.micro`,
+    )
+    .bind(accountId, micro)
+    .run();
 }
 
 async function ledger() {
   const rows = async (sql) => (await billingDb.prepare(sql).all()).results;
   return {
-    batches: await rows("SELECT * FROM usage_batches ORDER BY received_at, batch_id"),
-    lines: await rows("SELECT * FROM usage_lines ORDER BY batch_id, seq"),
+    usage: await rows("SELECT * FROM usage_entries ORDER BY received_at, key"),
     usageEntries: await rows("SELECT * FROM ledger_entries WHERE kind = 'usage' ORDER BY id"),
+    grants: await rows("SELECT * FROM ledger_entries WHERE delta_micro > 0 ORDER BY id"),
     balances: await rows("SELECT * FROM balances"),
   };
 }
@@ -230,6 +223,8 @@ const control = createServer(async (req, res) => {
     let reply = { ok: true };
     if (req.method === "POST" && url.pathname === "/seed") {
       await seed(JSON.parse(await body(req)));
+    } else if (req.method === "POST" && url.pathname === "/grant") {
+      await grant(JSON.parse(await body(req)));
     } else if (req.method === "GET" && url.pathname === "/ledger") {
       reply = await ledger();
     } else if (req.method === "POST" && url.pathname === "/stop") {

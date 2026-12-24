@@ -210,15 +210,13 @@ pub struct Ad4mConfig {
     /// DID of the cascade node that takes redirected joins first. Unset:
     /// the least-loaded node.
     pub sfu_preferred_node: Option<String>,
-    /// `usage.service_url`: the billing service this executor reports its usage to and asks
-    /// before an AI call. Unset: no report, no question, the executor as it was.
+    /// `usage.service_url`: the platform billing service this executor syncs its compute log
+    /// with. Unset: no sync, the executor as it was.
     pub usage_service_url: Option<String>,
     /// `usage.account_did`: the tenant the usage is for.
     pub usage_account_did: Option<String>,
-    /// `usage.interval_secs`: seconds between reports. Unset: 60.
+    /// `usage.interval_secs`: seconds between syncs. Unset: 60.
     pub usage_interval_secs: Option<u64>,
-    /// `usage.executor_id`: how a batch names this executor. Unset: an id kept on disk.
-    pub usage_executor_id: Option<String>,
     /// The bearer token of the billing service (`AD4M_USAGE_SERVICE_TOKEN[_FILE]`).
     #[serde(serialize_with = "crate::secret::serialize_redacted")]
     pub usage_service_token: Option<Secret>,
@@ -855,7 +853,6 @@ impl Ad4mConfig {
             usage_service_url: None,
             usage_account_did: None,
             usage_interval_secs: None,
-            usage_executor_id: None,
             usage_service_token: None,
             usage_hmac_secret: None,
             identity_store_url: None,

@@ -534,8 +534,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // Store config globally so services (e.g. agent mutation resolvers) can access it
     crate::config::set_global_config(config.clone());
 
-    // Report usage to the billing service and ask it before an AI call, when the config names
-    // one. Without `usage_service_url` this does nothing.
+    // Sync the compute log with the platform's billing service, when the config names one.
+    // Without `usage_service_url` this does nothing.
     crate::usage::start(&config);
 
     // Initialise the wallet backend based on config.

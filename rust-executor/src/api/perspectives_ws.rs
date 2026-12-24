@@ -163,14 +163,6 @@ pub(super) fn check_credits(agent_did: Option<&str>) -> Result<(), WsRpcError> {
     Ok(())
 }
 
-/// Asks the billing service (when `usage_service_url` is set) whether the caller may make an
-/// AI call. Its refusal is a 403, as an empty balance in [`check_credits`] is.
-pub(super) async fn admit_ai(agent_did: Option<&str>) -> Result<(), WsRpcError> {
-    crate::usage::admit_ai(agent_did)
-        .await
-        .map_err(|refused| WsRpcError::forbidden(refused.to_string()))
-}
-
 pub(super) fn reserve_credits(agent_did: Option<&str>, amount: f64) -> Result<(), WsRpcError> {
     if agent_did.is_none() {
         return Ok(());
@@ -226,7 +218,6 @@ impl crate::ai_service::harness::CreditGate for WsHarnessCreditGate {
         // Pre-check: cheap "credits > 0" gate. Free hosting / free-access
         // paths short-circuit inside `check_credits`.
         check_credits(self.agent_did.as_deref()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        crate::usage::admit_ai(self.agent_did.as_deref()).await?;
         // Reserve the per-completion opportunity cost. Fire-and-forget
         // wrt success — the ledger deduction happens atomically and any
         // downstream `InsufficientCredits` will fail the NEXT `check`.

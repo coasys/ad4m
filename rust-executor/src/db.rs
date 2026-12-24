@@ -3974,6 +3974,30 @@ impl Ad4mDb {
         )?)
     }
 
+    /// Adds `amount` credits to the account of the agent `agent_did`, once per `grant_id`: the
+    /// id is recorded in the same transaction as the credit. Returns whether this call added it
+    /// (`false`: the grant was applied before). Hosted billing sync uses it for a top-up that the
+    /// platform ledger made.
+    pub fn apply_credit_grant(
+        &self,
+        agent_did: &str,
+        grant_id: &str,
+        amount: f64,
+    ) -> Ad4mDbResult<bool> {
+        Self::validate_credit_amount(amount)?;
+        let tx = begin_write(&self.conn)?;
+        let recorded = tx.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![format!("billing_sync.grant.{grant_id}"), agent_did],
+        )?;
+        if recorded == 0 {
+            return Ok(false);
+        }
+        Self::add_agent_credits_on(&tx, agent_did, amount)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Whether the account that owns the agent `agent_did` computes for free.
     pub fn get_agent_free_access(&self, agent_did: &str) -> Ad4mDbResult<bool> {
         Ok(self.conn.query_row(
@@ -4016,6 +4040,23 @@ impl Ad4mDb {
             cost: row.get(6)?,
             credits_after: row.get(7)?,
         })
+    }
+
+    /// The compute log rows with an id above `after_id` of every agent, oldest first, at most
+    /// `limit`. Hosted billing sync walks the log with it.
+    pub fn compute_log_after(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Ad4mDbResult<Vec<ComputeLogEntry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE c.id > ?1 ORDER BY c.id ASC LIMIT ?2",
+            Self::COMPUTE_LOG_SELECT
+        ))?;
+        let entries = stmt
+            .query_map(params![after_id, limit], Self::compute_log_entry)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(entries)
     }
 
     /// Query compute log entries of the agent `agent_did`, ordered newest-first.

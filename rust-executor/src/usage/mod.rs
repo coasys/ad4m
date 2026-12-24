@@ -1,108 +1,102 @@
-//! The executor's report of its usage to the platform's billing service, and its question
-//! to that service before an action that costs money.
+//! Hosted billing: the executor's own billing, mirrored to the platform's ledger.
 //!
-//! The contract is the billing Worker's (`packages/ledger-core/src/contract.ts` in the
-//! platform repo): this module does not define a second one. The types below are the same
-//! shapes in Rust, with the same JSON names.
+//! The executor bills as it always does: [`crate::billing::bill_compute`] takes the credits
+//! from the local balance and writes a `compute_log` row, with no network on the call path, and
+//! `check_credits` is the only gate. In hosted mode a loop here walks the new `compute_log` rows,
+//! sends them to the platform's billing service, and applies the credits the service answers
+//! with. The contract is the service's (`packages/ledger-core/src/contract.ts` in the platform
+//! repo); the types below are the same shapes with the same JSON names.
 //!
 //! ```text
-//!  meter::IntervalReader --(interval)--> UsageBatch --> disk buffer --> POST /v1/internal/usage
-//!  AI call --> usage::admit_ai --------------------------------------> POST /v1/internal/admit
+//!  bill_compute --> compute_log --(rows after billing_sync.last_id)--> POST /v1/internal/usage
+//!  remaining_credits <--(apply_credit_grant, once per grant id)------- reply.grants
 //! ```
 //!
-//! With `usage_service_url` unset nothing here runs, and [`admit_ai`] allows every call.
-//! See [`client`] for the buffer, the retries and the signature.
+//! **Buffer.** `compute_log` is the buffer. `billing_sync.last_id`, in the executor's settings
+//! table, is the last row the service took. It moves only after an answer, so a failed or lost
+//! send sends the same rows again, and a failure loses nothing.
+//!
+//! **Idempotency.** An entry's key is [`entry_key`]: the row id and a hash of the row's content.
+//! A resend has the same key, and the service counts it once. A restore of the executor from a
+//! backup brings back an older `compute_log` and an older `last_id` together, and the new rows
+//! reuse ids the service has seen. Their timestamp and content differ, so their keys differ and
+//! the service counts them. Only a row that is the same, id and content, is a duplicate.
+//!
+//! **Credits.** The executor counts credits as `f64`, the ledger as whole micro-credits. The one
+//! conversion is [`micro_of`] and [`credits_of`]: nearest micro, 1 credit = 1 000 000 micro.
+//!
+//! **Signature.** Every call carries `Authorization: Bearer <service token>`,
+//! `X-Coasys-Timestamp: <ms>` and `X-Coasys-Signature: v1=<hex HMAC-SHA256>`. The HMAC covers
+//! `timestamp \n METHOD \n path \n raw body` (the platform's `service-auth.ts`).
+//!
+//! With `usage.service_url` unset nothing here runs.
 
-pub mod client;
-
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::{anyhow, Result};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::Ad4mConfig;
+use crate::db::ComputeLogEntry;
+use crate::db_backend::db_backend;
+use crate::node::supervisor::Backoff;
 use crate::secret::Secret;
-
-pub use client::{AdmitOutcome, Drain, UsageClient};
 
 /// The usage route of the billing service.
 pub const USAGE_PATH: &str = "/v1/internal/usage";
-/// The admit route of the billing service.
-pub const ADMIT_PATH: &str = "/v1/internal/admit";
-/// One report per this many seconds, unless `usage.interval_secs` says otherwise.
+/// One sync per this many seconds, unless `usage.interval_secs` says otherwise.
 pub const DEFAULT_INTERVAL_SECS: u64 = 60;
+/// The setting that holds the id of the last `compute_log` row the service took.
+pub const LAST_ID_SETTING: &str = "billing_sync.last_id";
+/// Rows per request. The service takes at most 500.
+const BATCH_ROWS: i64 = 200;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MICRO_PER_CREDIT: f64 = 1_000_000.0;
 
-/// The action `admit` is asked about for an AI call, and the op of the AI line of a batch.
-pub const AI_ACTION: &str = "ai.completion";
+/// One priced `compute_log` row on the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UsageEntry {
+    pub key: String,
+    pub operation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub cost_micro: u64,
+    /// Milliseconds since the epoch.
+    pub at: u64,
+}
 
-/// What was used, priced by the ledger as `quantity x rate`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageLine {
-    pub op: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub quantity: u64,
-    /// The executor's own price, for audit. The ledger never charges it. This executor has
-    /// no price of its own for a line, so it sends 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UsageRequest {
+    pub account_did: String,
+    pub entries: Vec<UsageEntry>,
+    /// The grants applied since the last request. The service stops sending them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub applied_grants: Vec<i64>,
+}
+
+/// A credit the platform made that the executor has not yet applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Grant {
+    pub id: i64,
     pub micro: u64,
 }
 
-/// One interval of one tenant's usage. `batch_id` is the idempotency key.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageBatch {
-    pub batch_id: String,
-    pub executor_id: String,
-    pub account_did: String,
-    /// Interval start and end, in milliseconds since the epoch.
-    pub from: u64,
-    pub to: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_id: Option<String>,
-    pub lines: Vec<UsageLine>,
-}
-
-/// The billing service's answer to a batch. A refusal has the HTTP status 400, 402, 404 or 422
-/// and the same body shape.
+/// The service's answer. A refusal has the HTTP status 400 or 404 and the same body shape.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum UsageReply {
-    Counted {
-        #[serde(rename = "chargedMicro")]
-        charged_micro: u64,
-        #[serde(rename = "balanceMicro")]
+    Ok {
+        counted: u64,
+        duplicates: u64,
         balance_micro: u64,
-    },
-    Duplicate {
-        #[serde(rename = "chargedMicro")]
-        charged_micro: u64,
-        #[serde(rename = "balanceMicro")]
-        balance_micro: u64,
+        grants: Vec<Grant>,
     },
     Refused {
         reason: String,
     },
-}
-
-/// Asked before an action that costs money.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdmitQuery {
-    pub tenant: String,
-    pub action: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lease_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimate_micro: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum AdmitReply {
-    Allowed,
-    Denied { reason: String },
 }
 
 /// The `usage` group of the config file. The service token and the HMAC secret are not in it:
@@ -111,30 +105,23 @@ pub enum AdmitReply {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct UsageConfigSection {
-    /// The billing service's base URL. Unset: no report and no admit question.
+    /// The billing service's base URL. Unset: no sync.
     pub service_url: Option<String>,
-    /// The tenant the report is for (`UsageBatch.accountDid`).
+    /// The tenant: the executor user the platform's credits go to, and the account the service
+    /// bills.
     pub account_did: Option<String>,
-    /// Seconds between reports; default [`DEFAULT_INTERVAL_SECS`].
+    /// Seconds between syncs; default [`DEFAULT_INTERVAL_SECS`].
     pub interval_secs: Option<u64>,
-    /// Names this executor in a batch. Unset: a random id kept in the buffer folder.
-    pub executor_id: Option<String>,
 }
 
-/// Everything the client needs, once the config is read.
+/// Everything the sync needs, once the config is read.
 #[derive(Clone)]
 pub struct UsageSettings {
     pub service_url: String,
     pub account_did: String,
-    /// `None`: the id kept in the buffer folder.
-    pub executor_id: Option<String>,
     pub interval: Duration,
     pub token: Secret,
     pub hmac_secret: Secret,
-    /// The folder of the disk buffer: `<data folder>/usage`.
-    pub buffer_dir: PathBuf,
-    /// The folder whose size the storage line reports.
-    pub data_folder: PathBuf,
 }
 
 impl UsageSettings {
@@ -144,115 +131,263 @@ impl UsageSettings {
         let Some(url) = config.usage_service_url.clone() else {
             return Ok(None);
         };
-        let account_did = config
-            .usage_account_did
-            .clone()
-            .ok_or("usage.account_did is not set")?;
-        let token = config
-            .usage_service_token
-            .clone()
-            .ok_or("the usage service token is not set (AD4M_USAGE_SERVICE_TOKEN[_FILE])")?;
-        let hmac_secret = config
-            .usage_hmac_secret
-            .clone()
-            .ok_or("the usage HMAC secret is not set (AD4M_USAGE_HMAC_SECRET[_FILE])")?;
-        let data_folder = config.data_folder();
         Ok(Some(UsageSettings {
             service_url: url,
-            account_did,
-            executor_id: config.usage_executor_id.clone(),
+            account_did: config
+                .usage_account_did
+                .clone()
+                .ok_or("usage.account_did is not set")?,
             interval: Duration::from_secs(
                 config
                     .usage_interval_secs
                     .unwrap_or(DEFAULT_INTERVAL_SECS)
                     .max(1),
             ),
-            token,
-            hmac_secret,
-            buffer_dir: data_folder.join("usage"),
-            data_folder,
+            token: config
+                .usage_service_token
+                .clone()
+                .ok_or("the usage service token is not set (AD4M_USAGE_SERVICE_TOKEN[_FILE])")?,
+            hmac_secret: config
+                .usage_hmac_secret
+                .clone()
+                .ok_or("the usage HMAC secret is not set (AD4M_USAGE_HMAC_SECRET[_FILE])")?,
         }))
     }
 }
 
-static CLIENT: Mutex<Option<Arc<UsageClient>>> = Mutex::new(None);
-
-/// The running client, if the config asked for one.
-pub fn installed() -> Option<Arc<UsageClient>> {
-    CLIENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// The text of the `X-Coasys-Signature` header for one request.
+pub fn sign(secret: &str, timestamp_ms: u64, method: &str, path: &str, body: &str) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes a key of any length");
+    mac.update(
+        format!(
+            "{timestamp_ms}\n{}\n{path}\n{body}",
+            method.to_ascii_uppercase()
+        )
+        .as_bytes(),
+    );
+    format!("v1={}", hex::encode(mac.finalize().into_bytes()))
 }
 
-/// Makes `client` the one [`admit_ai`] asks.
-pub fn install(client: Arc<UsageClient>) {
-    *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
+/// Credits to whole micro-credits: rounded to the nearest micro. A negative, NaN or infinite
+/// amount is 0 and one beyond `u64` saturates. The only place credits become micro.
+pub fn micro_of(credits: f64) -> u64 {
+    if !credits.is_finite() || credits <= 0.0 {
+        return 0;
+    }
+    (credits * MICRO_PER_CREDIT).round() as u64
 }
 
-/// Removes the installed client (a test that swaps it).
-#[cfg(test)]
-pub(crate) fn uninstall() {
-    *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+/// Micro-credits to credits. The only place micro become credits.
+pub fn credits_of(micro: u64) -> f64 {
+    micro as f64 / MICRO_PER_CREDIT
 }
 
-/// Starts the report loop when `usage_service_url` is set. Without it, does nothing. A config
-/// that sets the URL without the account or a secret is logged as an error and leaves the
-/// executor without metering.
+/// The idempotency key of a row: its id and the first 16 hex digits of a SHA-256 over the row's
+/// agent, timestamp, operation, summary and cost.
+pub fn entry_key(row: &ComputeLogEntry) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        row.agent_did.as_str(),
+        row.timestamp.as_str(),
+        row.operation.as_str(),
+        row.summary.as_deref().unwrap_or(""),
+        &row.cost.to_bits().to_string(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("{}-{}", row.id, hex::encode(&hash.finalize()[..8]))
+}
+
+fn entry_of(row: &ComputeLogEntry) -> UsageEntry {
+    let at = chrono::DateTime::parse_from_rfc3339(&row.timestamp)
+        .map(|t| t.timestamp_millis().max(0) as u64)
+        .unwrap_or_else(|_| crate::metrics::now_unix_ms());
+    UsageEntry {
+        key: entry_key(row),
+        operation: row.operation.clone(),
+        summary: row.summary.clone(),
+        cost_micro: micro_of(row.cost),
+        at,
+    }
+}
+
+/// What one call of [`Syncer::sync_once`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Synced {
+    pub sent: usize,
+    pub counted: u64,
+    pub duplicates: u64,
+    pub grants_applied: usize,
+    /// The service's balance after the sync, in micro-credits.
+    pub balance_micro: u64,
+    /// The batch was full: more rows may wait.
+    pub more: bool,
+}
+
+pub struct Syncer {
+    settings: UsageSettings,
+    http: reqwest::Client,
+    backoff: Backoff,
+    /// Grants applied and not yet reported to the service.
+    applied: Mutex<Vec<i64>>,
+}
+
+impl Syncer {
+    pub fn new(settings: UsageSettings) -> Result<Self> {
+        Ok(Syncer {
+            settings,
+            http: reqwest::Client::builder().build()?,
+            backoff: Backoff {
+                first: Duration::from_secs(1),
+                max: Duration::from_secs(60),
+            },
+            applied: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backoff(mut self, backoff: Backoff) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    async fn post(&self, body: String) -> Result<(u16, String)> {
+        let url = format!(
+            "{}{USAGE_PATH}",
+            self.settings.service_url.trim_end_matches('/')
+        );
+        let signed_path = reqwest::Url::parse(&url)?.path().to_string();
+        let timestamp = crate::metrics::now_unix_ms();
+        let signature = sign(
+            self.settings.hmac_secret.expose(),
+            timestamp,
+            "POST",
+            &signed_path,
+            &body,
+        );
+        let response = self
+            .http
+            .post(&url)
+            .timeout(REQUEST_TIMEOUT)
+            // The token must reach the service in the header: this is its one use.
+            .bearer_auth(self.settings.token.expose())
+            .header("X-Coasys-Timestamp", timestamp.to_string())
+            .header("X-Coasys-Signature", signature)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        Ok((status, response.text().await?))
+    }
+
+    /// One request: the rows after `billing_sync.last_id`, and the grants applied so far. The
+    /// setting moves, and the grants of the reply are applied, only after the service answered
+    /// `ok`.
+    pub async fn sync_once(&self) -> Result<Synced> {
+        let db = db_backend();
+        let last_id: i64 = db
+            .get_setting(LAST_ID_SETTING)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let rows = db.compute_log_after(last_id, BATCH_ROWS)?;
+        let acked = self
+            .applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let request = UsageRequest {
+            account_did: self.settings.account_did.clone(),
+            entries: rows.iter().map(entry_of).collect(),
+            applied_grants: acked.clone(),
+        };
+        let (status, text) = self.post(serde_json::to_string(&request)?).await?;
+        let reply: UsageReply =
+            serde_json::from_str(&text).map_err(|_| anyhow!("HTTP {status}: unreadable answer"))?;
+        let (counted, duplicates, balance_micro, grants) = match reply {
+            UsageReply::Ok {
+                counted,
+                duplicates,
+                balance_micro,
+                grants,
+            } => (counted, duplicates, balance_micro, grants),
+            UsageReply::Refused { reason } => {
+                return Err(anyhow!("the billing service refused the sync: {reason}"))
+            }
+        };
+
+        if let Some(last) = rows.last() {
+            db.set_setting(LAST_ID_SETTING, &last.id.to_string())?;
+        }
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        applied.retain(|id| !acked.contains(id));
+        let mut grants_applied = 0;
+        for grant in grants {
+            if db.apply_credit_grant(
+                &self.settings.account_did,
+                &grant.id.to_string(),
+                credits_of(grant.micro),
+            )? {
+                grants_applied += 1;
+            }
+            // The service sends a grant until it is acked, applied now or before.
+            if !applied.contains(&grant.id) {
+                applied.push(grant.id);
+            }
+        }
+        Ok(Synced {
+            sent: rows.len(),
+            counted,
+            duplicates,
+            grants_applied,
+            balance_micro,
+            more: rows.len() as i64 == BATCH_ROWS,
+        })
+    }
+
+    /// Syncs every interval, and again after [`Backoff::delay`] while it fails.
+    pub async fn run(self: Arc<Self>) {
+        use crate::rt::time::sleep;
+        let mut failures: u32 = 0;
+        loop {
+            match self.sync_once().await {
+                Ok(synced) => {
+                    failures = 0;
+                    if synced.more {
+                        continue;
+                    }
+                    sleep(self.settings.interval).await;
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    log::warn!("billing sync failed ({failures} in a row): {e:#}");
+                    sleep(self.backoff.delay(failures).min(self.settings.interval)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Starts the sync loop when `usage_service_url` is set. Without it, does nothing. A config that
+/// sets the URL without the account or a secret is logged as an error and leaves the executor
+/// without sync.
 pub fn start(config: &Ad4mConfig) {
     let settings = match UsageSettings::from_config(config) {
         Ok(None) => return,
         Ok(Some(settings)) => settings,
         Err(missing) => {
-            log::error!("usage reporting is off: {missing}");
+            log::error!("billing sync is off: {missing}");
             return;
         }
     };
-    match UsageClient::new(settings) {
-        Ok(client) => {
-            let client = Arc::new(client);
-            install(client.clone());
-            crate::rt::spawn(client.run());
-            log::info!("usage reporting is on");
+    match Syncer::new(settings) {
+        Ok(syncer) => {
+            crate::rt::spawn(Arc::new(syncer).run());
+            log::info!("billing sync is on");
         }
-        Err(e) => log::error!("usage reporting is off: {e:#}"),
-    }
-}
-
-/// An AI call the billing service did not admit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refused {
-    /// The service's reason: `insufficient-credits`, `unknown-account`, `lease-expired`, ...
-    pub reason: String,
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.reason == "insufficient-credits" {
-            f.write_str("Insufficient compute credits")
-        } else {
-            write!(
-                f,
-                "The billing service did not admit the call: {}",
-                self.reason
-            )
-        }
-    }
-}
-
-impl std::error::Error for Refused {}
-
-/// Asks the billing service whether the managed agent `agent_did` may start an AI call. A
-/// caller that pays nothing (`None`: the operator, the main agent, an app) and an executor
-/// with no billing service are always admitted. A service that cannot be reached admits the
-/// call: the run is counted and reaches the ledger in the next report.
-pub async fn admit_ai(agent_did: Option<&str>) -> Result<(), Refused> {
-    if agent_did.is_none() {
-        return Ok(());
-    }
-    let Some(client) = installed() else {
-        return Ok(());
-    };
-    match client.admit(AI_ACTION).await {
-        AdmitOutcome::Allowed | AdmitOutcome::Unavailable(_) => Ok(()),
-        AdmitOutcome::Denied(reason) => Err(Refused { reason }),
+        Err(e) => log::error!("billing sync is off: {e:#}"),
     }
 }
 

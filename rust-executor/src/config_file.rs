@@ -298,7 +298,7 @@ pub struct ExecutorConfigFile {
     /// are not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<crate::node::NodeConfigSection>,
-    /// The billing service the executor reports its usage to. Its token and HMAC secret are
+    /// The billing service the executor syncs its compute log with. Its token and HMAC secret are
     /// not in it ([`ExecutorSecrets`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::UsageConfigSection>,
@@ -700,7 +700,6 @@ impl ExecutorConfigFile {
             usage_service_url: self.usage.as_ref().and_then(|u| u.service_url.clone()),
             usage_account_did: self.usage.as_ref().and_then(|u| u.account_did.clone()),
             usage_interval_secs: self.usage.as_ref().and_then(|u| u.interval_secs),
-            usage_executor_id: self.usage.as_ref().and_then(|u| u.executor_id.clone()),
             usage_service_token: secrets.usage_service_token.clone(),
             usage_hmac_secret: secrets.usage_hmac_secret.clone(),
             ..Ad4mConfig::unprepared()
