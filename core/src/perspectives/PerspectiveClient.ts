@@ -717,11 +717,15 @@ export class PerspectiveClient {
      * call leaves the batch as it was.
      * Interaction commands run as the writer and also require `expression:update`. Their language
      * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
+     *
+     * `includeUnverified` decides whether the ops reach unadmitted records too, such as
+     * the mounted records in the caller's private store; omitted, the perspective's
+     * `includeUnverifiedByDefault` decides.
      */
     async mutate(
         uuid: string,
         ops: MutateOp[],
-        options: { batch?: string, returns?: Returns } = {},
+        options: { batch?: string, returns?: Returns, includeUnverified?: boolean } = {},
     ): Promise<PerspectiveMutateResult> {
         return this.#wrote(uuid, this.#apiClient.call('perspective.mutate', { uuid, ops, ...options }))
     }

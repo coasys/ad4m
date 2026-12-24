@@ -1251,3 +1251,128 @@ async fn a_write_reads_the_callers_local_links() {
     assert!(targets("ns://cache_state").await.is_empty());
     assert!(targets("ns://cache_mark").await.is_empty());
 }
+
+/// A Task whose links a peer claims over a proof that does not verify: stored
+/// unadmitted, out of every read that does not opt in — a mounted record's
+/// standing too.
+async fn plant_forged_task(world: &World, id: &str) {
+    let mut perspective =
+        crate::perspectives::get_perspective(&world.uuid).expect("registered perspective");
+    for (predicate, target) in [
+        (
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "ns://Task",
+        ),
+        ("ns://task_title", "literal:string:forged"),
+    ] {
+        perspective
+            .add_link_expression(
+                crate::types::LinkExpression {
+                    author: "did:test:forged-author".to_string(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    data: crate::types::Link {
+                        source: id.to_string(),
+                        predicate: Some(predicate.to_string()),
+                        target: target.to_string(),
+                    },
+                    proof: crate::types::ExpressionProof {
+                        key: "did:test:forged-author#key".to_string(),
+                        signature: "not-a-signature".to_string(),
+                        anchor: None,
+                    },
+                    status: Some(crate::types::LinkStatus::Shared),
+                },
+                crate::types::LinkStatus::Shared,
+                None,
+            )
+            .await
+            .expect("plant a forged link");
+    }
+}
+
+impl World {
+    /// The Task at `id` as a model query reads it with `includeUnverified`
+    /// `flag`, or `None`.
+    async fn task_as(&self, id: &str, flag: bool) -> Option<Value> {
+        let raw = self
+            .ok(
+                "perspective.modelQuery",
+                json!({
+                    "class_name": "Task",
+                    "query_json": json!({
+                        "where": { "id": id },
+                        "limit": 1,
+                        "includeUnverified": flag,
+                    })
+                    .to_string(),
+                }),
+            )
+            .await;
+        let parsed: Value = serde_json::from_str(raw.as_str().expect("query result string"))
+            .expect("query result JSON");
+        parsed["instances"]
+            .as_array()
+            .and_then(|a| a.first())
+            .cloned()
+    }
+
+    async fn set_unverified_default(&self, enabled: bool) {
+        self.ok(
+            "perspective.setIncludeUnverifiedByDefault",
+            json!({ "enabled": enabled }),
+        )
+        .await;
+    }
+}
+
+/// The `includeUnverified` the call carries decides whether its ops see
+/// unadmitted records: explicit `true` finds the forged Task under either
+/// default, explicit `false` does not find it under either, and an omitted
+/// value follows `perspective.setIncludeUnverifiedByDefault`. Each cell gets a
+/// fresh forged record: a successful update rewrites its links signed, so it
+/// is admitted from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn include_unverified_decides_which_records_the_ops_see() {
+    let world = World::new().await;
+    let mut forged = 0;
+    for default in [false, true] {
+        world.set_unverified_default(default).await;
+        for (include_unverified, found) in
+            [(Some(true), true), (Some(false), false), (None, default)]
+        {
+            forged += 1;
+            let id = format!("ad4m://task/forged-{forged}");
+            plant_forged_task(&world, &id).await;
+            assert!(
+                world.task_as(&id, false).await.is_none(),
+                "an unadmitted record is out of the admitted reads"
+            );
+
+            let mut params =
+                json!({ "ops": [update_op(&id, json!({ "set": { "title": "claimed" } }))] });
+            if let Some(flag) = include_unverified {
+                params["includeUnverified"] = json!(flag);
+            }
+            let result = world.call("perspective.mutate", params).await;
+            let label = format!("{include_unverified:?}, default {default}");
+            if found {
+                let done = result.unwrap_or_else(|e| panic!("{label}: {} {}", e.code, e.message));
+                assert_eq!(done["ids"], json!([id]), "{label}");
+                assert_eq!(
+                    world.task_as(&id, true).await.unwrap()["title"],
+                    "claimed",
+                    "{label}"
+                );
+            } else {
+                let error = result.expect_err(&label);
+                assert_eq!(error.code, 404, "{label}: {}", error.message);
+                assert_eq!(error.data.as_ref().unwrap()["kind"], "notFound", "{label}");
+                assert_eq!(
+                    world.task_as(&id, true).await.unwrap()["title"],
+                    "forged",
+                    "{label}: the refused call touched the record"
+                );
+            }
+        }
+    }
+}

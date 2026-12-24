@@ -1160,6 +1160,10 @@ export class PerspectiveProxy {
      * Interaction commands run as the writer and also require `expression:update`. Their language
      * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      *
+     * `includeUnverified` decides whether the ops reach unadmitted records too, such as
+     * the mounted records in the caller's private store; omitted, the perspective's
+     * `includeUnverifiedByDefault` decides.
+     *
      * @example
      * const { ids } = await perspective.mutate([
      *     { op: "create", class: "Task", values: { title: "Write" } },
@@ -1167,7 +1171,7 @@ export class PerspectiveProxy {
      */
     async mutate(
         ops: MutateOp[],
-        options: { batch?: string, returns?: Returns } = {},
+        options: { batch?: string, returns?: Returns, includeUnverified?: boolean } = {},
     ): Promise<PerspectiveMutateResult> {
         return this.#client.mutate(this.#handle.uuid, ops, options);
     }

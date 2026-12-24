@@ -68,6 +68,9 @@ pub struct PerspectiveMutateParams {
     pub batch: Option<String>,
     /// Default `ids`.
     pub returns: Option<Returns>,
+    /// Whether the ops reach unadmitted records too, such as the mounted records in the
+    /// caller's private store. Absent: the perspective's `includeUnverifiedByDefault`.
+    pub include_unverified: Option<bool>,
 }
 
 /// The RPC error for a refused or failed write: the code, a one-line message, and the
@@ -257,7 +260,7 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
     // reach unadmitted records too, such as the mounted records in the caller's private store.
     let mut perspective = guarded_perspective_as(&params, &ctx)
         .await?
-        .admitting(params.get("includeUnverified").and_then(Value::as_bool));
+        .admitting(body.include_unverified);
     // A write that runs a language interaction needs `expression:update`, the
     // capability `expression.interact` checks: the interaction runs as the
     // caller's agent. Whether one can run depends on the shapes the ops reach,
