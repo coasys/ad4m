@@ -7,6 +7,7 @@ import chaiAsPromised from "chai-as-promised";
 import { baseUrl, listenForSignals, pollUntil, startExecutor, runHcLocalServices, gracefulShutdown, sleep } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { joinCall } from "../helpers/call-session.js";
+import { TenantFactory, type Tenant } from "../helpers/tenants";
 import { ChildProcess } from 'node:child_process';
 import { LinkQuery } from "@coasys/ad4m";
 import { v4 as uuidv4 } from 'uuid';
@@ -43,7 +44,8 @@ const NODE2_ADMIN_CREDENTIAL = "multi-user-simple-node2-admin";
 describe("Multi-User Simple integration tests", () => {
     const TEST_DIR = path.join(`${__dirname}/../tst-tmp`);
     const appDataPath = path.join(TEST_DIR, "agents", "multi-user-simple");
-    const bootstrapSeedPath = path.join(`${__dirname}/../bootstrapSeed.json`);
+    // The seed of the tenants' factory: the executors publish through the centralized agent language.
+    let bootstrapSeedPath = "";
     let apiPort: number;
     let hcAdminPort: number;
     let hcAppPort: number;
@@ -55,12 +57,20 @@ describe("Multi-User Simple integration tests", () => {
     let bootstrapUrl: string | null = null;
     let localServicesProcess: ChildProcess | null = null;
 
-    // Helper: create a test user and grant free_access so billing doesn't block tests
-    async function createTestUser(email: string, password: string) {
-        const result = await adminAd4mClient!.agent.createUser(email, password);
-        await adminAd4mClient!.runtime.setUserFreeAccess(email, true);
-        return result;
+    // Helper: a tenant of the executor, joined by a key of its own (the executor has no email
+    // and password sign-up), with free_access so billing doesn't block tests. `name` only keeps
+    // the tenants apart in the suite.
+    const minted = new Map<string, Tenant>();
+    let tenantFactory: TenantFactory | null = null;
+    async function createTestUser(name: string) {
+        const tenant = await tenantFactory!.mint({ admin: adminAd4mClient!, port: apiPort }, name);
+        await adminAd4mClient!.runtime.setUserFreeAccess(tenant.did, true);
+        minted.set(name, tenant);
+        return tenant;
     }
+    /** The session token of the tenant `createTestUser(name)` made. */
+    const tokenFor = (name: string) => minted.get(name)!.token;
+    const didOf = (name: string) => minted.get(name)!.did;
 
     before(async () => {
         [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
@@ -78,8 +88,14 @@ describe("Multi-User Simple integration tests", () => {
         // Start executor with local services
         // Multi-user mode needs an admin credential: without one a caller with no token is
         // the operator, which a multi-user executor must not have.
+        tenantFactory = await TenantFactory.start("multi-user-simple");
+        bootstrapSeedPath = tenantFactory.seedPath;
         executorProcess = await startExecutor(appDataPath, bootstrapSeedPath,
-            apiPort, hcAdminPort, hcAppPort, false, ADMIN_CREDENTIAL, proxyUrl!, bootstrapUrl!);
+            apiPort, hcAdminPort, hcAppPort, false, ADMIN_CREDENTIAL, proxyUrl!, bootstrapUrl!,
+            undefined, false, undefined, false,
+            true, // runHolochain
+            true, // sharedStores
+            tenantFactory.executorEnv());
 
         adminAd4mClient = new Ad4mClient(baseUrl(apiPort), ADMIN_CREDENTIAL)
 
@@ -94,6 +110,7 @@ describe("Multi-User Simple integration tests", () => {
         try { await cleanupAllMainExecutorPerspectives(); } catch {}
         await gracefulShutdown(executorProcess, "executor");
         await gracefulShutdown(localServicesProcess, "local services");
+        await tenantFactory?.stop();
         deregisterPorts([apiPort, hcAdminPort, hcAppPort]);
     })
 
@@ -131,11 +148,10 @@ describe("Multi-User Simple integration tests", () => {
             expect(isEnabled).to.be.false;
             console.log("✅ Multi-user mode is disabled by default");
 
-            // Attempt to create a user while multi-user is disabled (should fail)
-            const userResult = await adminAd4mClient!.agent.createUser("test@example.com", "password123");
-            expect(userResult.success).to.be.false;
-            expect(userResult.error).to.include("Multi-user mode is not enabled");
-            console.log("✅ User creation correctly blocked when multi-user is disabled");
+            // A person cannot join while multi-user is disabled
+            const stranger = new Ad4mClient(baseUrl(apiPort));
+            await expect(stranger.host.join("did:scid:coasys:1:nobody", "offer")).to.be.rejectedWith(/not-a-host|multi-user mode is off/);
+            console.log("✅ Joining is correctly blocked when multi-user is disabled");
 
             // Enable multi-user mode
             const setResult = await adminAd4mClient!.runtime.setMultiUserEnabled(true);
@@ -147,11 +163,10 @@ describe("Multi-User Simple integration tests", () => {
             expect(isEnabledAfter).to.be.true;
             console.log("✅ Multi-user mode status verified as enabled");
 
-            // Now user creation should work
-            const userResult2 = await adminAd4mClient!.agent.createUser("working@example.com", "password456");
-            expect(userResult2.success).to.be.true;
+            // Now a person can join by a key of their own
+            const userResult2 = await createTestUser("working@example.com");
             expect(userResult2.did).to.match(/^did:key:.+/);
-            console.log("✅ User creation works after enabling multi-user mode");
+            console.log("✅ Joining works after enabling multi-user mode");
         });
 
         it("should return empty array when multi-user is disabled", async () => {
@@ -170,11 +185,11 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should list users with statistics", async () => {
             // Create a few users
-            await createTestUser("stats1@example.com", "password1");
-            await createTestUser("stats2@example.com", "password2");
+            await createTestUser("stats1@example.com");
+            await createTestUser("stats2@example.com");
 
             // Login one user to update their last_seen
-            const token1 = await adminAd4mClient!.agent.loginUser("stats1@example.com", "password1");
+            const token1 = await tokenFor("stats1@example.com");
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
 
             // User 1 creates a perspective
@@ -183,7 +198,7 @@ describe("Multi-User Simple integration tests", () => {
             // Poll until user stats reflect the new perspective
             await pollUntil(async () => {
                 const u = await adminAd4mClient!.runtime.listUsers();
-                const user = u.find((x: any) => x.email === "stats1@example.com");
+                const user = u.find((x: any) => x.did === didOf("stats1@example.com"));
                 return user?.perspectiveCount === 1;
             }, { timeoutMs: 5000, intervalMs: 200, label: "user perspectiveCount updated" });
 
@@ -195,14 +210,13 @@ describe("Multi-User Simple integration tests", () => {
             console.log("Users:", JSON.stringify(users, null, 2));
 
             // Find our test users
-            const user1 = users.find(u => u.email === "stats1@example.com");
-            const user2 = users.find(u => u.email === "stats2@example.com");
+            const user1 = users.find(u => u.did === didOf("stats1@example.com"));
+            const user2 = users.find(u => u.did === didOf("stats2@example.com"));
 
             expect(user1).to.not.be.undefined;
             expect(user2).to.not.be.undefined;
 
             // Verify structure
-            expect(user1).to.have.property('email');
             expect(user1).to.have.property('did');
             expect(user1).to.have.property('perspectiveCount');
 
@@ -226,12 +240,14 @@ describe("Multi-User Simple integration tests", () => {
             // Ensure multi-user is enabled
             await adminAd4mClient!.runtime.setMultiUserEnabled(true);
 
-            // Create a user
-            await createTestUser("lastseen@example.com", "password");
+            // Create a user: the sign-in of its key is the first activity, and last_seen is
+            // written at most once in a throttle window.
+            const startedAt = Date.now();
+            await createTestUser("lastseen@example.com");
 
             // List users before login
             let users = await adminAd4mClient!.runtime.listUsers();
-            let user = users.find(u => u.email === "lastseen@example.com");
+            let user = users.find(u => u.did === didOf("lastseen@example.com"));
             expect(user).to.not.be.undefined;
 
             // Initially might not have last_seen
@@ -239,7 +255,7 @@ describe("Multi-User Simple integration tests", () => {
             console.log("Initial last_seen:", initialLastSeen);
 
             // Login the user (this should trigger last_seen tracking)
-            const token = await adminAd4mClient!.agent.loginUser("lastseen@example.com", "password");
+            const token = await tokenFor("lastseen@example.com");
             const userClient = new Ad4mClient(baseUrl(apiPort), token);
 
             console.log("========================HERE================================");
@@ -251,13 +267,13 @@ describe("Multi-User Simple integration tests", () => {
             // Wait for last_seen to be updated by middleware
             await pollUntil(async () => {
                 const u = await adminAd4mClient!.runtime.listUsers();
-                const found = u.find((x: any) => x.email === "lastseen@example.com");
+                const found = u.find((x: any) => x.did === didOf("lastseen@example.com"));
                 return found?.lastSeen != null;
             }, { timeoutMs: 5000, intervalMs: 200, label: "last_seen timestamp updated" });
 
             // List users again
             users = await adminAd4mClient!.runtime.listUsers();
-            user = users.find(u => u.email === "lastseen@example.com");
+            user = users.find(u => u.did === didOf("lastseen@example.com"));
 
             // Now last_seen should be set
             expect(user!.lastSeen).to.not.be.undefined;
@@ -285,7 +301,8 @@ describe("Multi-User Simple integration tests", () => {
 
             const now = new Date();
 
-            // Should be recent (within last 5 seconds)
+            // Written by the activity of this test: after it began, not after now
+            expect(lastSeenDate.getTime()).to.be.at.least(startedAt - 2000);
             const diffMs = now.getTime() - lastSeenDate.getTime();
             const diffSeconds = Math.abs(diffMs) / 1000;
             console.log("Time difference:", {
@@ -295,100 +312,12 @@ describe("Multi-User Simple integration tests", () => {
                 diffSeconds,
                 lastSeenValue
             });
-            expect(diffSeconds).to.be.lessThan(5);
+            expect(diffSeconds).to.be.lessThan(((now.getTime() - startedAt) / 1000) + 2);
 
             console.log("✅ Last seen timestamp is recent:", diffSeconds, "seconds ago");
         });
     });
 
-    describe.skip("Basic Multi-User Functionality", () => {
-        it("should create and login users with unique DIDs", async () => {
-            // Create first user
-            const user1Result = await createTestUser("alice@example.com", "password123");
-            expect(user1Result.success).to.be.true;
-            expect(user1Result.did).to.match(/^did:key:.+/);
-
-            // Create second user
-            const user2Result = await createTestUser("bob@example.com", "password456");
-            expect(user2Result.success).to.be.true;
-            expect(user2Result.did).to.match(/^did:key:.+/);
-
-            // Users should have different DIDs
-            expect(user1Result.did).to.not.equal(user2Result.did);
-
-            // Login first user
-            const user1Token = await adminAd4mClient!.agent.loginUser("alice@example.com", "password123");
-            expect(user1Token).to.be.ok;
-
-            // Login second user
-            const user2Token = await adminAd4mClient!.agent.loginUser("bob@example.com", "password456");
-            expect(user2Token).to.be.ok;
-
-            // Verify JWT tokens contain correct user DIDs
-            const user1Payload = JSON.parse(atob(user1Token.split('.')[1]));
-            const user2Payload = JSON.parse(atob(user2Token.split('.')[1]));
-
-            expect(user1Payload.sub).to.equal(user1Result.did);
-            expect(user2Payload.sub).to.equal(user2Result.did);
-        })
-
-        it("should return correct user DID in agent.me", async () => {
-            // Create and login user
-            const userResult = await createTestUser("charlie@example.com", "password789");
-            const userToken = await adminAd4mClient!.agent.loginUser("charlie@example.com", "password789");
-
-            // Create authenticated client
-            const userClient = new Ad4mClient(baseUrl(apiPort), userToken);
-            
-            // Test agent.me
-            const agent = await userClient.agent.me();
-            expect(agent.did).to.equal(userResult.did);
-
-            // Test agent.status
-            const status = await userClient.agent.status();
-            expect(status.did).to.equal(userResult.did);
-            expect(status.isUnlocked).to.be.true;
-        })
-
-        it("should handle login persistence", async () => {
-            // Create user
-            const userResult = await createTestUser("dave@example.com", "passwordABC");
-            
-            // Login first time
-            const token1 = await adminAd4mClient!.agent.loginUser("dave@example.com", "passwordABC");
-            const client1 = new Ad4mClient(baseUrl(apiPort), token1);
-            const agent1 = await client1.agent.me();
-
-            // Login second time
-            const token2 = await adminAd4mClient!.agent.loginUser("dave@example.com", "passwordABC");
-            const client2 = new Ad4mClient(baseUrl(apiPort), token2);
-            const agent2 = await client2.agent.me();
-
-            // Should get the same DID both times
-            expect(agent1.did).to.equal(agent2.did);
-            expect(agent1.did).to.equal(userResult.did);
-        })
-
-        it("should reject wrong passwords", async () => {
-            // Create user
-            await createTestUser("eve@example.com", "correctpassword");
-            
-            // Try to login with wrong password
-            const call = async () => {
-                return await adminAd4mClient!.agent.loginUser("eve@example.com", "wrongpassword");
-            };
-
-            await expect(call()).to.be.rejectedWith(/Invalid credentials/);
-        })
-
-        it("should reject non-existent users", async () => {
-            const call = async () => {
-                return await adminAd4mClient!.agent.loginUser("nonexistent@example.com", "password");
-            };
-
-            await expect(call()).to.be.rejectedWith(/User not found/);
-        })
-    })
 
     describe("Resource metrics", () => {
         after(cleanupAllMainExecutorPerspectives);
@@ -400,8 +329,8 @@ describe("Multi-User Simple integration tests", () => {
         }
 
         it("counts a user's links and queries and shows them to the admin only", async () => {
-            await createTestUser("metrics@example.com", "password");
-            const token = await adminAd4mClient!.agent.loginUser("metrics@example.com", "password");
+            await createTestUser("metrics@example.com");
+            const token = await tokenFor("metrics@example.com");
             const client = new Ad4mClient(baseUrl(apiPort), token);
             const did = (await client.agent.me()).did;
 
@@ -441,12 +370,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should isolate perspectives between users", async () => {
             // Create two users
-            const user1Result = await createTestUser("isolation1@example.com", "password1");
-            const user2Result = await createTestUser("isolation2@example.com", "password2");
+            const user1Result = await createTestUser("isolation1@example.com");
+            const user2Result = await createTestUser("isolation2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("isolation1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("isolation2@example.com", "password2");
+            const token1 = await tokenFor("isolation1@example.com");
+            const token2 = await tokenFor("isolation2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -494,8 +423,8 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should isolate user perspectives from main agent", async () => {
             // Create a user and their perspective
-            const userResult = await createTestUser("mainisolation@example.com", "password");
-            const userToken = await adminAd4mClient!.agent.loginUser("mainisolation@example.com", "password");
+            const userResult = await createTestUser("mainisolation@example.com");
+            const userToken = await tokenFor("mainisolation@example.com");
             const userClient = new Ad4mClient(baseUrl(apiPort), userToken);
 
             const userPerspective = await userClient.perspective.add("User Isolated Perspective");
@@ -522,11 +451,11 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should handle perspective access control for operations", async () => {
             // Create two users
-            const user1Result = await createTestUser("accessctrl1@example.com", "password1");
-            const user2Result = await createTestUser("accessctrl2@example.com", "password2");
+            const user1Result = await createTestUser("accessctrl1@example.com");
+            const user2Result = await createTestUser("accessctrl2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("accessctrl1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("accessctrl2@example.com", "password2");
+            const token1 = await tokenFor("accessctrl1@example.com");
+            const token2 = await tokenFor("accessctrl2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -557,12 +486,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should have correct authors and valid signatures for user links", async () => {
             // Create two users
-            const user1Result = await createTestUser("linkauth1@example.com", "password1");
-            const user2Result = await createTestUser("linkauth2@example.com", "password2");
+            const user1Result = await createTestUser("linkauth1@example.com");
+            const user2Result = await createTestUser("linkauth2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("linkauth1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("linkauth2@example.com", "password2");
+            const token1 = await tokenFor("linkauth1@example.com");
+            const token2 = await tokenFor("linkauth2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -632,12 +561,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should have correct authors and valid signatures for subject operations", async () => {
             // Create two users
-            const user1Result = await createTestUser("subject1@example.com", "password1");
-            const user2Result = await createTestUser("subject2@example.com", "password2");
+            const user1Result = await createTestUser("subject1@example.com");
+            const user2Result = await createTestUser("subject2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("subject1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("subject2@example.com", "password2");
+            const token1 = await tokenFor("subject1@example.com");
+            const token2 = await tokenFor("subject2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -697,12 +626,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should maintain separate agent profiles for different users", async () => {
             // Create two users
-            const user1Result = await createTestUser("profile1@example.com", "password1");
-            const user2Result = await createTestUser("profile2@example.com", "password2");
+            const user1Result = await createTestUser("profile1@example.com");
+            const user2Result = await createTestUser("profile2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("profile1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("profile2@example.com", "password2");
+            const token1 = await tokenFor("profile1@example.com");
+            const token2 = await tokenFor("profile2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -735,12 +664,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should handle agent status correctly for different users", async () => {
             // Create two users
-            const user1Result = await createTestUser("status1@example.com", "password1");
-            const user2Result = await createTestUser("status2@example.com", "password2");
+            const user1Result = await createTestUser("status1@example.com");
+            const user2Result = await createTestUser("status2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("status1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("status2@example.com", "password2");
+            const token1 = await tokenFor("status1@example.com");
+            const token2 = await tokenFor("status2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -785,12 +714,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should allow users to update their own agent profiles independently", async () => {
             // Create two users
-            const user1Result = await createTestUser("update1@example.com", "password1");
-            const user2Result = await createTestUser("update2@example.com", "password2");
+            const user1Result = await createTestUser("update1@example.com");
+            const user2Result = await createTestUser("update2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("update1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("update2@example.com", "password2");
+            const token1 = await tokenFor("update1@example.com");
+            const token2 = await tokenFor("update2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -847,12 +776,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should not allow users to see other users' agent profiles", async () => {
             // Create two users
-            const user1Result = await createTestUser("private1@example.com", "password1");
-            const user2Result = await createTestUser("private2@example.com", "password2");
+            const user1Result = await createTestUser("private1@example.com");
+            const user2Result = await createTestUser("private2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("private1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("private2@example.com", "password2");
+            const token1 = await tokenFor("private1@example.com");
+            const token2 = await tokenFor("private2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -881,12 +810,12 @@ describe("Multi-User Simple integration tests", () => {
             await adminAd4mClient!.runtime.setMultiUserEnabled(true);
 
             // Create two users
-            const user1Result = await createTestUser("agentlang1@example.com", "password1");
-            const user2Result = await createTestUser("agentlang2@example.com", "password2");
+            const user1Result = await createTestUser("agentlang1@example.com");
+            const user2Result = await createTestUser("agentlang2@example.com");
 
             // Login both users to trigger any agent language publishing
-            const token1 = await adminAd4mClient!.agent.loginUser("agentlang1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("agentlang2@example.com", "password2");
+            const token1 = await tokenFor("agentlang1@example.com");
+            const token2 = await tokenFor("agentlang2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -965,12 +894,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should publish updated public perspectives to the agent language", async () => {
             // Create two users
-            const user1Result = await createTestUser("perspective1@example.com", "password1");
-            const user2Result = await createTestUser("perspective2@example.com", "password2");
+            const user1Result = await createTestUser("perspective1@example.com");
+            const user2Result = await createTestUser("perspective2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("perspective1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("perspective2@example.com", "password2");
+            const token1 = await tokenFor("perspective1@example.com");
+            const token2 = await tokenFor("perspective2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -1072,12 +1001,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should use correct user context for expression.create()", async () => {
             // Create two users
-            const user1Result = await createTestUser("expr1@example.com", "password1");
-            const user2Result = await createTestUser("expr2@example.com", "password2");
+            const user1Result = await createTestUser("expr1@example.com");
+            const user2Result = await createTestUser("expr2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("expr1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("expr2@example.com", "password2");
+            const token1 = await tokenFor("expr1@example.com");
+            const token2 = await tokenFor("expr2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -1137,12 +1066,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should allow multiple local users to share the same neighbourhood", async () => {
             // Create two users
-            const user1Result = await createTestUser("nh1@example.com", "password1");
-            const user2Result = await createTestUser("nh2@example.com", "password2");
+            const user1Result = await createTestUser("nh1@example.com");
+            const user2Result = await createTestUser("nh2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("nh1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("nh2@example.com", "password2");
+            const token1 = await tokenFor("nh1@example.com");
+            const token2 = await tokenFor("nh2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -1269,10 +1198,10 @@ describe("Multi-User Simple integration tests", () => {
             // here — otherwise this test only passes when the whole file runs.
             await adminAd4mClient!.runtime.setMultiUserEnabled(true);
 
-            await createTestUser("conv1@example.com", "password1");
-            await createTestUser("conv2@example.com", "password2");
-            const token1 = await adminAd4mClient!.agent.loginUser("conv1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("conv2@example.com", "password2");
+            await createTestUser("conv1@example.com");
+            await createTestUser("conv2@example.com");
+            const token1 = await tokenFor("conv1@example.com");
+            const token2 = await tokenFor("conv2@example.com");
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
 
@@ -1395,12 +1324,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should use separate prolog pools for different users in shared neighbourhood", async () => {
             // Create two users
-            const user1Result = await createTestUser("prolog1@example.com", "password1");
-            const user2Result = await createTestUser("prolog2@example.com", "password2");
+            const user1Result = await createTestUser("prolog1@example.com");
+            const user2Result = await createTestUser("prolog2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("prolog1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("prolog2@example.com", "password2");
+            const token1 = await tokenFor("prolog1@example.com");
+            const token2 = await tokenFor("prolog2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -1488,12 +1417,12 @@ describe("Multi-User Simple integration tests", () => {
 
         it("should route neighbourhood signals locally between users on the same node", async () => {
             // Create two users
-            const user1Result = await createTestUser("signal1@example.com", "password1");
-            const user2Result = await createTestUser("signal2@example.com", "password2");
+            const user1Result = await createTestUser("signal1@example.com");
+            const user2Result = await createTestUser("signal2@example.com");
 
             // Login both users
-            const token1 = await adminAd4mClient!.agent.loginUser("signal1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("signal2@example.com", "password2");
+            const token1 = await tokenFor("signal1@example.com");
+            const token2 = await tokenFor("signal2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -1644,12 +1573,12 @@ describe("Multi-User Simple integration tests", () => {
             
             // Create two managed users (simulating Flux signup flow)
             console.log("Creating first managed user...");
-            await createTestUser("flux1@example.com", "password1");
-            const token1 = await adminAd4mClient!.agent.loginUser("flux1@example.com", "password1");
+            await createTestUser("flux1@example.com");
+            const token1 = await tokenFor("flux1@example.com");
             
             console.log("Creating second managed user...");
-            await createTestUser("flux2@example.com", "password2");
-            const token2 = await adminAd4mClient!.agent.loginUser("flux2@example.com", "password2");
+            await createTestUser("flux2@example.com");
+            const token2 = await tokenFor("flux2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -1818,8 +1747,8 @@ describe("Multi-User Simple integration tests", () => {
             console.log("Main agent DID:", mainAgentDid);
 
             // Create and login a managed user
-            await createTestUser("main_agent_signal@example.com", "password");
-            const userToken = await adminAd4mClient!.agent.loginUser("main_agent_signal@example.com", "password");
+            await createTestUser("main_agent_signal@example.com");
+            const userToken = await tokenFor("main_agent_signal@example.com");
             const userClient = new Ad4mClient(baseUrl(apiPort), userToken);
 
             const userStatus = await userClient.agent.me();
@@ -1924,8 +1853,8 @@ describe("Multi-User Simple integration tests", () => {
             await adminAd4mClient!.runtime.setMultiUserEnabled(true);
             const login = async (n: number) => {
                 const email = `${tag}${n}@example.com`;
-                await createTestUser(email, `password${n}`);
-                return new Ad4mClient(baseUrl(apiPort), await adminAd4mClient!.agent.loginUser(email, `password${n}`));
+                await createTestUser(email);
+                return new Ad4mClient(baseUrl(apiPort), tokenFor(email));
             };
             const client1 = await login(1);
             const client2 = await login(2);
@@ -2050,7 +1979,11 @@ describe("Multi-User Simple integration tests", () => {
                 false,
                 NODE2_ADMIN_CREDENTIAL,
                 proxyUrl!,
-                bootstrapUrl!
+                bootstrapUrl!,
+                undefined, false, undefined, false,
+                true, // runHolochain
+                true, // sharedStores
+                tenantFactory!.executorEnv(),
             );
 
             node2AdminClient = new Ad4mClient(baseUrl(node2GqlPort), NODE2_ADMIN_CREDENTIAL);
@@ -2062,15 +1995,15 @@ describe("Multi-User Simple integration tests", () => {
 
             console.log("\n=== Creating users on Node 1 ===");
             // Create and login 2 users on node 1
-            await createTestUser("node1user1@example.com", "password1");
-            const node1User1Token = await adminAd4mClient!.agent.loginUser("node1user1@example.com", "password1");
+            await createTestUser("node1user1@example.com");
+            const node1User1Token = await tokenFor("node1user1@example.com");
             node1User1Client = new Ad4mClient(baseUrl(apiPort), node1User1Token);
             const node1User1Agent = await node1User1Client.agent.me();
             node1User1Did = node1User1Agent.did;
             console.log("Node 1 User 1 DID:", node1User1Did);
 
-            await createTestUser("node1user2@example.com", "password2");
-            const node1User2Token = await adminAd4mClient!.agent.loginUser("node1user2@example.com", "password2");
+            await createTestUser("node1user2@example.com");
+            const node1User2Token = await tokenFor("node1user2@example.com");
             node1User2Client = new Ad4mClient(baseUrl(apiPort), node1User2Token);
             const node1User2Agent = await node1User2Client.agent.me();
             node1User2Did = node1User2Agent.did;
@@ -2078,18 +2011,17 @@ describe("Multi-User Simple integration tests", () => {
 
             console.log("\n=== Creating users on Node 2 ===");
             // Create and login 2 users on node 2
-            await node2AdminClient.agent.createUser("node2user1@example.com", "password3");
-            await node2AdminClient.runtime.setUserFreeAccess("node2user1@example.com", true);
-            const node2User1Token = await node2AdminClient.agent.loginUser("node2user1@example.com", "password3");
-            node2User1Client = new Ad4mClient(baseUrl(node2GqlPort), node2User1Token);
+            const node2 = { admin: node2AdminClient, port: node2GqlPort };
+            const node2User1Minted = await tenantFactory!.mint(node2, "node2user1");
+            await node2AdminClient.runtime.setUserFreeAccess(node2User1Minted.did, true);
+            node2User1Client = node2User1Minted.client;
             const node2User1Agent = await node2User1Client.agent.me();
             node2User1Did = node2User1Agent.did;
             console.log("Node 2 User 1 DID:", node2User1Did);
 
-            await node2AdminClient.agent.createUser("node2user2@example.com", "password4");
-            await node2AdminClient.runtime.setUserFreeAccess("node2user2@example.com", true);
-            const node2User2Token = await node2AdminClient.agent.loginUser("node2user2@example.com", "password4");
-            node2User2Client = new Ad4mClient(baseUrl(node2GqlPort), node2User2Token);
+            const node2User2Minted = await tenantFactory!.mint(node2, "node2user2");
+            await node2AdminClient.runtime.setUserFreeAccess(node2User2Minted.did, true);
+            node2User2Client = node2User2Minted.client;
             const node2User2Agent = await node2User2Client.agent.me();
             node2User2Did = node2User2Agent.did;
             console.log("Node 2 User 2 DID:", node2User2Did);
@@ -2534,11 +2466,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing perspective subscription filtering ===");
 
             // Create two users
-            await createTestUser("sub1@example.com", "password1");
-            await createTestUser("sub2@example.com", "password2");
+            await createTestUser("sub1@example.com");
+            await createTestUser("sub2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("sub1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("sub2@example.com", "password2");
+            const token1 = await tokenFor("sub1@example.com");
+            const token2 = await tokenFor("sub2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -2597,11 +2529,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing perspectiveUpdated subscription filtering ===");
 
             // Create two users
-            await createTestUser("update1@example.com", "password1");
-            await createTestUser("update2@example.com", "password2");
+            await createTestUser("update1@example.com");
+            await createTestUser("update2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("update1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("update2@example.com", "password2");
+            const token1 = await tokenFor("update1@example.com");
+            const token2 = await tokenFor("update2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -2665,11 +2597,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing perspective_link_added subscription filtering ===");
 
             // Create two users
-            await createTestUser("linkuser1@example.com", "password1");
-            await createTestUser("linkuser2@example.com", "password2");
+            await createTestUser("linkuser1@example.com");
+            await createTestUser("linkuser2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("linkuser1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("linkuser2@example.com", "password2");
+            const token1 = await tokenFor("linkuser1@example.com");
+            const token2 = await tokenFor("linkuser2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -2759,11 +2691,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing perspectiveRemoved subscription filtering ===");
 
             // Create two users
-            await createTestUser("remove1@example.com", "password1");
-            await createTestUser("remove2@example.com", "password2");
+            await createTestUser("remove1@example.com");
+            await createTestUser("remove2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("remove1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("remove2@example.com", "password2");
+            const token1 = await tokenFor("remove1@example.com");
+            const token2 = await tokenFor("remove2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -2828,11 +2760,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing notification isolation between users ===");
 
             // Create two users
-            await createTestUser("notify1@example.com", "password1");
-            await createTestUser("notify2@example.com", "password2");
+            await createTestUser("notify1@example.com");
+            await createTestUser("notify2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("notify1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("notify2@example.com", "password2");
+            const token1 = await tokenFor("notify1@example.com");
+            const token2 = await tokenFor("notify2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -2896,11 +2828,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing per-user agent DID in notification queries ===");
 
             // Create two users
-            await createTestUser("did1@example.com", "password1");
-            await createTestUser("did2@example.com", "password2");
+            await createTestUser("did1@example.com");
+            await createTestUser("did2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("did1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("did2@example.com", "password2");
+            const token1 = await tokenFor("did1@example.com");
+            const token2 = await tokenFor("did2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -2980,11 +2912,11 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing notification access control ===");
 
             // Create two users
-            await createTestUser("access1@example.com", "password1");
-            await createTestUser("access2@example.com", "password2");
+            await createTestUser("access1@example.com");
+            await createTestUser("access2@example.com");
 
-            const token1 = await adminAd4mClient!.agent.loginUser("access1@example.com", "password1");
-            const token2 = await adminAd4mClient!.agent.loginUser("access2@example.com", "password2");
+            const token1 = await tokenFor("access1@example.com");
+            const token2 = await tokenFor("access2@example.com");
 
             const client1 = new Ad4mClient(baseUrl(apiPort), token1);
             const client2 = new Ad4mClient(baseUrl(apiPort), token2);
@@ -3027,8 +2959,8 @@ describe("Multi-User Simple integration tests", () => {
             console.log("\n=== Testing that managed users cannot call grantNotification ===");
 
             // Create a managed user
-            await createTestUser("grant-test@example.com", "password1");
-            const token = await adminAd4mClient!.agent.loginUser("grant-test@example.com", "password1");
+            await createTestUser("grant-test@example.com");
+            const token = await tokenFor("grant-test@example.com");
 
             const managedClient = new Ad4mClient(baseUrl(apiPort), token);
 
@@ -3214,8 +3146,8 @@ describe("Multi-User Simple integration tests", () => {
             // populated. The managed user is created fresh here, after the remote
             // agent is already fully synced in the neighbourhood.
             console.log("\n--- Creating managed user (late signup) ---");
-            await createTestUser("flux-managed@example.com", "fluxpass");
-            const managedToken = await adminAd4mClient!.agent.loginUser("flux-managed@example.com", "fluxpass");
+            await createTestUser("flux-managed@example.com");
+            const managedToken = await tokenFor("flux-managed@example.com");
             localManagedUserClient = new Ad4mClient(baseUrl(apiPort), managedToken);
             const managedAgent = await localManagedUserClient.agent.me();
             localManagedUserDid = managedAgent.did;

@@ -1,7 +1,8 @@
 //! `crate::languages` on wasm32: the languages the page's host serves, through
 //! the host channel (`crate::language_host`).
 //!
-//! Real: `capability`, `error`, `literal` (pure Rust, the native files by path).
+//! Real: `byte_array`, `capability`, `error`, `literal`, `mount_types`, `report`
+//! (pure Rust, the native files by path).
 //! Channel-backed: `LanguageController` (a registered language takes calls; an
 //! unregistered one, or no host at all, answers `NotAvailable`/`NotFound` as
 //! native does for a language that is not there), `Language` (the host-reported
@@ -25,6 +26,10 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+#[path = "../../../languages/mount_types.rs"]
+pub mod mount_types;
+#[path = "../../../languages/report.rs"]
+pub mod report;
 
 /// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
 /// no per-language queue: a host task is spawned on the tab's executor.
@@ -61,6 +66,7 @@ pub struct SystemLanguageAddresses {
     pub agent_language: Option<String>,
     pub neighbourhood_language: Option<String>,
     pub perspective_language: Option<String>,
+    pub file_storage_language: Option<String>,
 }
 
 /// `LanguageController` over the host channel: registered languages take calls,

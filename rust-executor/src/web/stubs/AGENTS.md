@@ -7,13 +7,14 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 
 | File | Real (native file by `#[path]`) | Stubbed |
 |---|---|---|
-| `languages/` | `capability`, `error`, `literal`, `byte_array` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
+| `languages/` | `capability`, `error`, `literal`, `byte_array`, `mount_types`, `report` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; `expression_interact` stays `NotAvailable` — the host channel has no interact call; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
 | `ai_service/` | all of it (the real module compiles: the `ai.*` RPCs, the OpenAI-compatible providers over `fetch`, the utterance feed) — declared in `lib_wasm.rs`, not here | `ai_harness.rs`: the tool-calling loop (`interpretation`/`agent_session` never run, so only the `CreditGate` ring 2 names is here). `ai_local.rs`: `local/` (child processes, model files — a tab runs no model server); every `local::` item the shared files name answers as native does when nothing is installed. Both declared by `#[path]` inside `ai_service/mod.rs` |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
 | `identity.rs` | `types`, `verdict`; `check_signed*` verify for real (see below) | `service()` always 503, no `did:scid`, no anchor, no key map |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
-| `holochain_service.rs`, `email_service.rs` | — | errors |
+| `holochain_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
+| `hosting.rs` | `hosting/types.rs` | `tenants::admit_call` admits every call (no tenants); `meter::count_ai_run` counts nothing (no tenants) |
 | `mcp.rs` | `shacl` | — |
 | `interpretation.rs`, `agent_session.rs` | `interpretation/types.rs` | every run and overlay call an error; two pure helpers copied |
 | `mod.rs` | — | `NotAvailable` and `not_available()` (an `anyhow::Error` that holds that value) |

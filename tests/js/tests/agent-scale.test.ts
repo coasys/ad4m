@@ -3,8 +3,9 @@
  * holds (multi-user mode, no Holochain). For each agent count in AGENT_SCALE_COUNTS (default
  * 10,20,50,100) a fresh executor on a fresh data dir runs these stages:
  *
- *   1 onboard      createUser + loginUser for every user, one after the other
- *   2 sign-in      every user logs in again, all at once
+ *   1 onboard      every user joins by a key from its own key log and signs in with it (a tenant
+ *                  of helpers/tenants.ts), a few at a time
+ *   2 sign-in      every user's session asks for its agent status, all at once
  *   3 write        every user makes a perspective and writes AGENT_SCALE_LINKS links (batches of 20), all at once
  *   4 read         every user runs a SPARQL query over its perspective, all at once, 5 rounds
  *   5 events       every user listens for link-added, writes one link, and times its own event
@@ -35,6 +36,7 @@ import {
 } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 import { preparedLinkLanguage } from "../helpers/sfu/e2e/world.js";
+import { TenantFactory } from "../helpers/tenants";
 import {
   cpuPercent, formatTable, growthRows, median, parseCounts, parseCpuTicks, parseStatus, percentile,
   writeResults, type MetricKind, type Readings,
@@ -44,7 +46,8 @@ const expect = chai.expect;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BOOTSTRAP_SEED = path.join(__dirname, "..", "bootstrapSeed.json");
 const ADMIN_CREDENTIAL = "agent-scale-admin";
-const PASSWORD = "agent-scale-password";
+/** How many people's executors start at once while the tenants join. */
+const MINT_CONCURRENCY = 4;
 
 const COUNTS = parseCounts(process.env.AGENT_SCALE_COUNTS);
 const LINKS = Number(process.env.AGENT_SCALE_LINKS ?? 200);
@@ -139,7 +142,7 @@ function countOf(result: unknown): number {
 }
 
 interface User {
-  email: string;
+  label: string;
   token: string;
   client: Ad4mClient;
   perspective?: PerspectiveProxy;
@@ -184,12 +187,15 @@ describe("Agent scale: one executor, many agents", function () {
         return client;
       };
       let executor: ChildProcess | null = null;
+      const tenants = await TenantFactory.start(`agent-scale-${agents}`);
 
       try {
         executor = await startExecutor(
           dataPath, BOOTSTRAP_SEED, port, hcAdmin, hcApp,
           false, ADMIN_CREDENTIAL, undefined, undefined, undefined, false, undefined, undefined,
           false, // runHolochain
+          true, // sharedStores
+          tenants.executorEnv(),
         );
         sampler.follow(executor.pid!);
         sampler.start();
@@ -198,34 +204,23 @@ describe("Agent scale: one executor, many agents", function () {
         await admin.runtime.setMultiUserEnabled(true);
         const rssBefore = sampler.rssMib();
 
-        // 1. Onboard, one after the other.
-        const users: User[] = [];
-        const createMs: number[] = [];
-        const loginMs: number[] = [];
-        for (let i = 0; i < agents; i++) {
-          const email = `agent-scale-${agents}-${i}@example.com`;
-          const created = await timed(() => admin.agent.createUser(email, PASSWORD));
-          expect(created.value.success, `createUser ${email}: ${created.value.error}`).to.equal(true);
-          await admin.runtime.setUserFreeAccess(email, true);
-          const login = await timed(() => admin.agent.loginUser(email, PASSWORD));
-          expect(login.value, `loginUser ${email}`).to.be.a("string").and.not.equal("");
-          createMs.push(created.ms);
-          loginMs.push(login.ms);
-          users.push({ email, token: login.value, client: newClient(login.value) });
-        }
-        putCalls("onboard.create_ms", createMs);
-        putCalls("onboard.login_ms", loginMs);
+        // 1. Onboard: each user joins the host and signs in by its own key.
+        const onboardStart = now();
+        const minted = await tenants.mintMany({ admin, port }, `agent-scale-${agents}`, agents, MINT_CONCURRENCY);
+        const users: User[] = minted.map((t) => ({ label: t.label, token: t.token, client: t.client }));
+        await Promise.all(minted.map((t) => admin.runtime.setUserFreeAccess(t.did, true)));
+        put("onboard.mint_ms.wall", now() - onboardStart, "ms", "total");
         // Each user's own DID, so the isolation checks below know whose they are.
         const dids = await Promise.all(users.map(async (u) => (await u.client.agent.status()).did!));
         expect(new Set(dids).size, "every user has its own DID").to.equal(agents);
 
-        // 2. Every user signs in at once.
+        // 2. Every user's session is used at once.
         const wallStart = now();
-        const concurrent = await Promise.all(users.map((u) => timed(() => admin.agent.loginUser(u.email, PASSWORD))));
-        put("onboard.concurrent_login_ms.wall", now() - wallStart, "ms", "total");
+        const concurrent = await Promise.all(users.map((u) => timed(() => u.client.agent.status())));
+        put("onboard.concurrent_status_ms.wall", now() - wallStart, "ms", "total");
         // The slowest of N calls made at once waits for the others: it grows like the wall time.
-        put("onboard.concurrent_login_ms.max", Math.max(...concurrent.map((c) => c.ms)), "ms", "total");
-        for (const c of concurrent) expect(c.value, "concurrent loginUser").to.be.a("string").and.not.equal("");
+        put("onboard.concurrent_status_ms.max", Math.max(...concurrent.map((c) => c.ms)), "ms", "total");
+        for (const c of concurrent) expect(c.value.did, "concurrent agent.status").to.be.a("string").and.not.equal("");
 
         // 3. Every user writes, all at once.
         const batchMs: number[] = [];
@@ -295,7 +290,7 @@ describe("Agent scale: one executor, many agents", function () {
           const joined = await timed(() => u.client.neighbourhood.joinFromUrl(url));
           joinMs.push(joined.ms);
           const proxy = await u.client.perspective.byUUID(joined.value.uuid);
-          expect(proxy, `${u.email} has the joined perspective`).to.not.equal(null);
+          expect(proxy, `${u.label} has the joined perspective`).to.not.equal(null);
           members.push(proxy!);
         }
         if (joinMs.length > 0) putCalls("shared.join_ms", joinMs);
@@ -341,7 +336,7 @@ describe("Agent scale: one executor, many agents", function () {
         put("restart.stop_ms", now() - stopStart, "ms", "total");
         const startStart = now();
         // The same arguments, without the init that would wipe the data.
-        executor = await spawnExecutor(executor.spawnargs.slice(1), port, {});
+        executor = await spawnExecutor(executor.spawnargs.slice(1), port, { env: tenants.executorEnv() });
         sampler.follow(executor.pid!);
         const adminAfter = newClient(ADMIN_CREDENTIAL);
         await adminAfter.agent.unlock("passphrase", true);
@@ -376,6 +371,7 @@ describe("Agent scale: one executor, many agents", function () {
         for (const client of clients) client.close();
         await gracefulShutdown(executor, `agent-scale ${agents} executor`, 60_000);
         deregisterPorts(ports);
+        await tenants.stop();
         // Keep the disk bounded: the next count starts on a data dir of its own.
         rmSync(executorDataPath(dataPath), { recursive: true, force: true });
         rmSync(dataPath, { recursive: true, force: true });

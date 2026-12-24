@@ -1,10 +1,8 @@
 //! Authentication tools
 //!
-//! Tools for JWT auth, capability tokens, multi-user signup/login. Each calls the RPC method
-//! that does its job through the handler map: `user.login`, `user.create`,
-//! `user.requestVerification`, `user.verifyEmail`, `agent.requestCapability`,
-//! `agent.generateJwt` as a caller without a token, and `agent.permitCapability` as the
-//! caller. `auth_status` has no RPC method: it reports the MCP session's [`Session`].
+//! Tools for JWT auth and capability tokens. Each calls the RPC method that does its job
+//! through the handler map: `agent.requestCapability` and `agent.generateJwt` as a caller
+//! without a token, and `agent.permitCapability` as the caller. `auth_status` has no RPC method: it reports the MCP session's [`Session`].
 
 use super::{call_method_as, Ad4mMcpHandler, RequestAuth};
 use crate::agent::capabilities::{defs::ALL_CAPABILITY, AuthInfo, AuthInfoExtended};
@@ -16,21 +14,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// The app name of the tokens the login tools obtain.
-const MCP_APP_NAME: &str = "mcp-agent";
-
-/// A login tool's answer when its user-management method refuses or fails. Callers without a
-/// token hold the user-management capabilities only while multi-user mode is on, so the
-/// guard's refusal names the mode, as the handlers do.
-fn user_management_error(e: WsRpcError) -> String {
-    let error = if e.code == 403 && !crate::user_management::is_multi_user_enabled() {
-        "Multi-user mode is not enabled".to_string()
-    } else {
-        e.message
-    };
-    json!({ "success": false, "error": error }).to_string()
-}
-
 /// The answer to a method result outside the method's contract.
 fn unexpected_result(method: &str, result: &Value) -> String {
     json!({ "success": false, "error": format!("{method} answered {result}") }).to_string()
@@ -39,15 +22,6 @@ fn unexpected_result(method: &str, result: &Value) -> String {
 // ============================================================================
 // Parameter Types
 // ============================================================================
-
-/// Parameters for email/password login (multi-user mode)
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct LoginEmailParams {
-    /// User email address
-    pub email: String,
-    /// User password
-    pub password: String,
-}
 
 /// Parameters for requesting a capability token (local connect flow)
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -77,33 +51,6 @@ pub struct GenerateJwtParams {
     pub code: String,
 }
 
-/// Parameters for user signup (multi-user mode)
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct SignupParams {
-    /// User email address
-    pub email: String,
-    /// User password
-    pub password: String,
-}
-
-/// Parameters for requesting a login verification code (multi-user mode)
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct RequestLoginVerificationParams {
-    /// User email address
-    pub email: String,
-}
-
-/// Parameters for verifying an email code (multi-user mode)
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct VerifyEmailCodeParams {
-    /// User email address
-    pub email: String,
-    /// 6-digit verification code
-    pub code: String,
-    /// Type: "signup" or "login"
-    pub verification_type: String,
-}
-
 /// Parameters for checking authentication status (no params needed)
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AuthStatusParams {}
@@ -113,30 +60,9 @@ pub struct AuthStatusParams {}
 // ============================================================================
 
 impl Ad4mMcpHandler {
-    /// Login with email and password (multi-user mode)
-    #[tool(
-        description = "Login to a multi-user AD4M executor using email and password. Returns a JWT token on success that will be used for subsequent operations."
-    )]
-    pub async fn login_email(&self, params: Parameters<LoginEmailParams>) -> String {
-        let email = params.0.email.trim().to_lowercase();
-        let login = json!({
-            "email": email,
-            "password": params.0.password,
-            "appName": MCP_APP_NAME,
-        });
-        match self.call_without_token("user.login", login).await {
-            Ok(Value::String(token)) => {
-                self.store_token_and_respond(token, Some(&email), "Login successful.")
-                    .await
-            }
-            Ok(other) => unexpected_result("user.login", &other),
-            Err(e) => user_management_error(e),
-        }
-    }
-
     /// Request a capability token (local connect flow - step 1)
     #[tool(
-        description = "Request a capability token (step 1/2 of local auth flow). This is the primary way to authenticate with a local/single-user AD4M executor. Returns request_id and code — pass both to generate_jwt to get a JWT token. Optional `agent` (a user's email or an agent's DID) asks for a token acting as that agent; absent, the main agent. On an executor started with --admin-credential, the request is only auto-permitted (code returned inline) when the caller may approve it: the operator (the admin credential, or an operator key login's token), or a token that holds the PERMIT capability and acts as the requested agent (a user token for that user's own agent). Any other caller gets only the request_id; the agent's owner approves the request and provides the code out-of-band. For multi-user executors, use login_email or signup instead. Note: when using the ad4m-executor CLI, the verification code is logged to stdout."
+        description = "Request a capability token (step 1/2 of local auth flow). This is the primary way to authenticate with a local/single-user AD4M executor. Returns request_id and code — pass both to generate_jwt to get a JWT token. Optional `agent` (a user's email or an agent's DID) asks for a token acting as that agent; absent, the main agent. On an executor started with --admin-credential, the request is only auto-permitted (code returned inline) when the caller may approve it: the operator (the admin credential, or an operator key login's token), or a token that holds the PERMIT capability and acts as the requested agent (a user token for that user's own agent). Any other caller gets only the request_id; the agent's owner approves the request and provides the code out-of-band. On a multi-user executor, a person signs in with a key from their key log (`user.loginWithKey`), not through this tool. Note: when using the ad4m-executor CLI, the verification code is logged to stdout."
     )]
     pub async fn request_capability(
         &self,
@@ -203,6 +129,7 @@ impl Ad4mMcpHandler {
             app_icon_path: None,
             capabilities: Some(vec![ALL_CAPABILITY.clone()]),
             user_email: None,
+            app_id: None,
         };
         let mut request = json!({ "authInfo": {
             "appName": p.app_name,
@@ -268,8 +195,7 @@ impl Ad4mMcpHandler {
                 // Unified secret-log gate (rust-executor/LOGGING.md):
                 // AD4M_LOG_SECRETS=1 opts in to the raw capability code;
                 // otherwise redacted. Consistent with agent_ws
-                // auto-permit challenge and email_service verification
-                // code.
+                // auto-permit challenge.
                 let code_repr = if std::env::var("AD4M_LOG_SECRETS")
                     .map(|v| v == "1")
                     .unwrap_or(false)
@@ -306,7 +232,6 @@ impl Ad4mMcpHandler {
             Ok(Value::String(token)) => {
                 self.store_token_and_respond(
                     token,
-                    None,
                     "JWT generated and stored. You are now authenticated.",
                 )
                 .await
@@ -317,85 +242,6 @@ impl Ad4mMcpHandler {
                 "error": format!("Failed to generate JWT: {}", e.message)
             })
             .to_string(),
-        }
-    }
-
-    /// Sign up a new user (multi-user mode)
-    #[tool(
-        description = "Create a new user account (multi-user mode). Sends a verification email with a code. Use verify_email_code to complete signup."
-    )]
-    pub async fn signup(&self, params: Parameters<SignupParams>) -> String {
-        let create = json!({
-            "email": params.0.email.trim().to_lowercase(),
-            "password": params.0.password,
-        });
-        match self.call_without_token("user.create", create).await {
-            Ok(created) if created["success"] == true => json!({
-                "success": true,
-                "did": created["did"],
-                "message": "User created. Check your email for a verification code and call verify_email_code."
-            }).to_string(),
-            Ok(created) => json!({"success": false, "error": created["error"]}).to_string(),
-            Err(e) => user_management_error(e),
-        }
-    }
-
-    /// Request a login verification code (multi-user mode)
-    #[tool(
-        description = "Request a login verification code to be sent to the user's email. Use verify_email_code to complete login."
-    )]
-    pub async fn request_login_verification(
-        &self,
-        params: Parameters<RequestLoginVerificationParams>,
-    ) -> String {
-        let request = json!({
-            "email": params.0.email.trim().to_lowercase(),
-            "appInfo": { "appName": "MCP Agent" },
-        });
-        match self
-            .call_without_token("user.requestVerification", request)
-            .await
-        {
-            Ok(answer) => {
-                let mut result = json!({
-                    "success": answer["success"],
-                    "message": answer["message"],
-                    "requires_password": answer["requiresPassword"],
-                    "is_existing_user": answer["isExistingUser"],
-                });
-                if answer["success"] != true {
-                    result["error"] = answer["message"].clone();
-                }
-                result.to_string()
-            }
-            Err(e) => user_management_error(e),
-        }
-    }
-
-    /// Verify an email code for signup or login (multi-user mode)
-    #[tool(
-        description = "Verify an email code to complete signup or login. Returns a JWT token on success. The verification_type must be 'signup' or 'login'."
-    )]
-    pub async fn verify_email_code(&self, params: Parameters<VerifyEmailCodeParams>) -> String {
-        let p = &params.0;
-        let email = p.email.trim().to_lowercase();
-        let verify = json!({
-            "email": email,
-            "code": p.code,
-            "verificationType": p.verification_type,
-            "appName": MCP_APP_NAME,
-        });
-        match self.call_without_token("user.verifyEmail", verify).await {
-            Ok(Value::String(token)) => {
-                self.store_token_and_respond(
-                    token,
-                    Some(&email),
-                    "Email verified. Token stored for subsequent operations.",
-                )
-                .await
-            }
-            Ok(other) => unexpected_result("user.verifyEmail", &other),
-            Err(e) => user_management_error(e),
         }
     }
 
@@ -458,7 +304,7 @@ const NO_ACTIVE_GRANT: &str =
 ///
 /// A locked executor is the case worth care. Nothing authenticates until the operator
 /// calls `unlockAgent`, so reporting a bare `authenticated: false` sends the agent to
-/// `login_email` / `request_capability`, which cannot succeed — the observed failure
+/// `request_capability`, which cannot succeed — the observed failure
 /// mode is a re-auth loop, or an agent that abandons the tools and hand-rolls HTTP.
 /// `executor_locked` is therefore reported in every branch, and when it is set the
 /// message names the operator action instead of an agent action.
@@ -561,7 +407,7 @@ mod auth_status_tests {
     fn user() -> Session {
         crate::test_utils::ensure_test_db();
         crate::db::Ad4mDb::with_global_instance(|db| {
-            db.add_user_prehashed("agent@example.org", "did:key:agent", "")
+            db.add_user_prehashed("did:key:agent", Some("agent@example.org"), None)
         })
         .expect("the agent's account");
         Session::for_test(Principal::Agent(AgentContext::managed(
@@ -588,7 +434,10 @@ mod auth_status_tests {
         assert_eq!(v["authenticated"], false);
         assert_eq!(v["executor_locked"], false);
         assert_eq!(v["principal"], "anonymous");
-        assert!(v["message"].as_str().unwrap().contains("login_email"));
+        assert!(v["message"]
+            .as_str()
+            .unwrap()
+            .contains("request_capability"));
     }
 
     #[test]
@@ -598,7 +447,7 @@ mod auth_status_tests {
         let msg = v["message"].as_str().unwrap();
         assert!(msg.contains("unlockAgent"), "message was: {msg}");
         // The regression this guards: advising an agent to log in when no login can work.
-        assert!(!msg.contains("login_email"), "message was: {msg}");
+        assert!(!msg.contains("request_capability"), "message was: {msg}");
     }
 
     #[test]
@@ -807,9 +656,8 @@ mod capability_mint_tests {
         crate::test_utils::setup_agent();
         crate::test_utils::ensure_test_db();
         let handler = handler_with_admin_credential();
-        let anonymous = Session::for_test(Principal::Anonymous).with_caps(
-            crate::agent::capabilities::anonymous_capabilities_when(false),
-        );
+        let anonymous = Session::for_test(Principal::Anonymous)
+            .with_caps(crate::agent::capabilities::anonymous_capabilities());
         let resp = handler
             .handle_capability_request(mint_params(), Some(Arc::new(anonymous)))
             .await;
@@ -927,6 +775,7 @@ mod capability_mint_tests {
                 app_icon_path: None,
                 capabilities: Some(caps),
                 user_email: None,
+                app_id: None,
             })
         };
         let alice = crate::test_utils::managed_user("mcp-alice");
@@ -995,107 +844,5 @@ mod capability_mint_tests {
         let v: serde_json::Value = serde_json::from_str(&resp).expect("valid JSON");
         assert!(v.get("code").is_none(), "{resp}");
         assert!(v["request_id"].is_string(), "{resp}");
-    }
-}
-
-/// The login tools call their user-management methods as a caller without a token.
-#[cfg(test)]
-mod login_tests {
-    use super::*;
-    use crate::agent::capabilities::ListenerReach;
-    use crate::mcp::server::McpContext;
-    use crate::test_utils::{ensure_test_db, setup_agent, setup_wallet, MultiUserMode};
-
-    fn handler() -> Ad4mMcpHandler {
-        Ad4mMcpHandler::new(McpContext::new(
-            Some("login-admin".into()),
-            ListenerReach::Network,
-            false,
-        ))
-    }
-
-    fn parse(answer: &str) -> Value {
-        serde_json::from_str(answer).expect(answer)
-    }
-
-    // The guard refuses a caller without a token while multi-user mode is off; the answer
-    // still names the mode (`mcp-auth.test.ts` reads it).
-    #[tokio::test]
-    async fn logging_in_without_multi_user_mode_names_the_mode() {
-        ensure_test_db();
-        let answer = parse(
-            &handler()
-                .login_email(Parameters(LoginEmailParams {
-                    email: "nobody@example.org".into(),
-                    password: "p".into(),
-                }))
-                .await,
-        );
-        assert_eq!(answer["success"], false, "{answer}");
-        assert_eq!(answer["error"], "Multi-user mode is not enabled");
-        let signup = parse(
-            &handler()
-                .signup(Parameters(SignupParams {
-                    email: "nobody@example.org".into(),
-                    password: "p".into(),
-                }))
-                .await,
-        );
-        assert_eq!(
-            signup["error"], "Multi-user mode is not enabled",
-            "{signup}"
-        );
-    }
-
-    // An MCP session that holds a user session logs in as another user: the login runs as a
-    // caller without a token, not as the session it replaces.
-    #[tokio::test]
-    async fn a_logged_in_session_logs_in_again() {
-        setup_wallet();
-        setup_agent();
-        let _multi_user = MultiUserMode::on();
-        let email = &format!("mcp.login-{}@example.org", uuid::Uuid::new_v4().simple());
-        crate::user_management::create_user(email, "secret-pass").unwrap();
-        let first = crate::user_management::generate_user_jwt(email, "test").unwrap();
-        let handler = Ad4mMcpHandler::new(
-            McpContext::new(Some("login-admin".into()), ListenerReach::Network, false)
-                .with_token(&first),
-        );
-        let answer = parse(
-            &handler
-                .login_email(Parameters(LoginEmailParams {
-                    email: email.into(),
-                    password: "secret-pass".into(),
-                }))
-                .await,
-        );
-        assert_eq!(answer["success"], true, "{answer}");
-        let wrong = parse(
-            &handler
-                .login_email(Parameters(LoginEmailParams {
-                    email: email.into(),
-                    password: "wrong".into(),
-                }))
-                .await,
-        );
-        assert_eq!(wrong["success"], false, "{wrong}");
-    }
-
-    // `user.requestVerification` tells a caller without an account to sign up with a
-    // password; the tool answered "User not found".
-    #[tokio::test]
-    async fn requesting_a_code_without_an_account_asks_for_a_password() {
-        setup_wallet();
-        let _multi_user = MultiUserMode::on();
-        let answer = parse(
-            &handler()
-                .request_login_verification(Parameters(RequestLoginVerificationParams {
-                    email: "no.account@example.org".into(),
-                }))
-                .await,
-        );
-        assert_eq!(answer["success"], true, "{answer}");
-        assert_eq!(answer["requires_password"], true, "{answer}");
-        assert_eq!(answer["is_existing_user"], false, "{answer}");
     }
 }
