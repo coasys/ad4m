@@ -224,8 +224,9 @@ Project Triggers are not in the repository and not in the API: they stopped firi
 29 Nov 2026 with no sign. A second trigger on a night is harmless (serial groups, and the
 skip-if-already-passed checks). Delete any trigger that sets `run-dev-2-hourly`: CircleCI
 refuses a pipeline with a parameter that no longer exists.
-Each job has its own serial group, except `llm-e2e` and `coasys-spaces`, which
-share `nightly-llm`. The jobs: `llm-e2e`,
+Every job is in one serial group, `nightly-box`: one job runs at a time, so the timing and
+scale jobs never share the box with another heavy job. The night takes the sum of the jobs
+(about 2.5 hours). The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),
@@ -278,8 +279,8 @@ includes time queued on the one slot. It uses this commit's executor and SDK:
 The job halts green when the same ad4m commit, WE commit, tier and model already
 passed on the host (`~/.local/state/ad4m-ci/coasys-spaces/last-success`). Set
 `COASYS_SPACES_FORCE=1` to run anyway. A checkout with changes (a run by hand
-with local edits) runs, but neither skips nor records a pass. It shares the serial group
-`nightly-llm` with `llm-e2e`, so the two do not run at once: both prompt
+with local edits) runs, but neither skips nor records a pass. It is in the serial group
+`nightly-box` with every other nightly job, so it does not run next to `llm-e2e`: both prompt
 staging's llama-server on :12460, and `llm-e2e`'s embeddings stay on Ollama.
 A completion in this job may wait a few minutes on llama-server's one
 slot, behind staging. Screenshots, traces and logs are under the
@@ -324,7 +325,7 @@ two `feed-scale` exceptions: its slowest single call (`rpc.max_ms`) at 5 times (
 
 `feed-scale` measures WE's Feed in a space with a million messages
 (`pnpm --filter @we/app-web test:feed-scale`, WE `apps/we-web/e2e/feed-scale/`).
-It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`.
+It needs no model and no GPU, and is in the serial group `nightly-box` like every nightly job.
 
 - The suite seeds `FEED_SCALE_MESSAGES` (1000000) TextBlock messages, 12 links each.
   It generates every link already signed by the message's author (one of 40 seed
