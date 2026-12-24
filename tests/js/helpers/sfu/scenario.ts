@@ -23,10 +23,10 @@ export interface ScenarioResult {
  * its own, about 5 to 9 s each) is setup, not what a scenario measures, so `elapsedMs` leaves it out
  * and `setupMs` reports it for the metric `userSetupMs`. Take the clock where `startTime` is taken.
  */
-export function scenarioClock(startTime = Date.now()) {
-  const before = tenantSetupMs();
-  const setupMs = () => tenantSetupMs() - before;
-  return { startTime, setupMs, elapsedMs: () => Date.now() - startTime - setupMs() };
+export function scenarioClock(startTime = Date.now(), now: () => number = Date.now, userSetupMs: () => number = tenantSetupMs) {
+  const before = userSetupMs();
+  const setupMs = () => userSetupMs() - before;
+  return { startTime, setupMs, elapsedMs: () => now() - startTime - setupMs() };
 }
 
 export interface ScenarioContext {

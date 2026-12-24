@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 import { classify, perfMetrics, words, writePerfResults } from "../helpers/sfu/perf.js";
 import { scenarioClock, type ScenarioResult } from "../helpers/sfu/scenario.js";
-import { countAsUserSetup } from "../helpers/tenants.js";
+import { userSetupCounter } from "../helpers/tenants.js";
 
 function result(metrics: Record<string, any>, samples: ScenarioResult["samples"] = []): ScenarioResult {
   return { scenario: "x", branch: "test", startTime: 1, endTime: 2, durationMs: 1234, passed: true, metrics, samples, summary: "" };
@@ -123,26 +123,82 @@ describe("SFU perf metrics", () => {
 });
 
 describe("scenario clock: the time spent making users", () => {
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // A clock that only moves when the test says so, and bodies that end when the test says so.
+  const setup = () => {
+    let t = 0;
+    const counter = userSetupCounter(() => t);
+    const body = () => {
+      let end!: () => void;
+      const done = new Promise<void>((resolve) => (end = resolve));
+      return { run: () => done, end };
+    };
+    return {
+      counter,
+      body,
+      at: (ms: number) => void (t = ms),
+      clock: (startTime: number) => scenarioClock(startTime, () => t, counter.ms),
+    };
+  };
 
   it("counts overlapping and nested setup once, and leaves it out of elapsedMs", async () => {
-    const clock = scenarioClock();
-    await Promise.all([countAsUserSetup(() => sleep(80)), countAsUserSetup(() => countAsUserSetup(() => sleep(80)))]);
-    const setup = clock.setupMs();
-    // Two overlapping 80 ms setups are about 80 ms, not 160.
-    expect(setup).to.be.within(70, 140);
-    await sleep(50);
-    expect(clock.setupMs()).to.equal(setup);
-    // The elapsed time is what is left: the 50 ms after the setup, plus a few ms of overhead.
-    expect(clock.elapsedMs()).to.be.within(40, 120);
+    const w = setup();
+    const clock = w.clock(0);
+    const a = w.body();
+    const b = w.body();
+    const inner = w.body();
+    w.at(0);
+    const first = w.counter.count(a.run);
+    w.at(10);
+    // A second mint while the first runs, with another counted inside it.
+    const second = w.counter.count(() => w.counter.count(inner.run).then(b.run));
+    w.at(50);
+    a.end();
+    await first;
+    // One mint is still running: the setup so far is the 50 ms since the first began.
+    expect(clock.setupMs()).to.equal(50);
+    w.at(80);
+    inner.end();
+    b.end();
+    await second;
+    // Two overlapping setups from 0 to 80 are 80 ms, not 140 or 150.
+    expect(clock.setupMs()).to.equal(80);
+    w.at(100);
+    // 100 ms went by; 80 of them were setup.
+    expect(clock.elapsedMs()).to.equal(20);
+    expect(clock.setupMs()).to.equal(80);
   });
 
   it("starts at zero for a later clock, so one scenario's users are not another's", async () => {
-    await countAsUserSetup(() => sleep(30));
-    const later = scenarioClock();
+    const w = setup();
+    const earlier = w.body();
+    w.at(0);
+    const p = w.counter.count(earlier.run);
+    w.at(30);
+    earlier.end();
+    await p;
+    const later = w.clock(30);
     expect(later.setupMs()).to.equal(0);
-    await countAsUserSetup(() => sleep(30));
-    expect(later.setupMs()).to.be.within(25, 90);
+    const next = w.body();
+    const q = w.counter.count(next.run);
+    w.at(55);
+    next.end();
+    await q;
+    expect(later.setupMs()).to.equal(25);
+    expect(later.elapsedMs()).to.equal(0);
+  });
+
+  it("counts a body that throws", async () => {
+    const w = setup();
+    const clock = w.clock(0);
+    w.at(0);
+    const failing = w.counter.count(async () => {
+      w.at(40);
+      throw new Error("mint failed");
+    });
+    let message = "";
+    await failing.catch((e: Error) => (message = e.message));
+    expect(message).to.equal("mint failed");
+    expect(clock.setupMs()).to.equal(40);
   });
 
   it("records userSetupMs as a time metric", () => {

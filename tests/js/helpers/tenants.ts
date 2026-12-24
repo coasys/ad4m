@@ -55,24 +55,32 @@ export async function refusalOf(call: () => Promise<unknown>): Promise<string | 
 
 // The time this process has spent minting tenants (one executor each, about 5 to 9 s a tenant).
 // A timing that is not about users takes it out; `scenarioClock` in `sfu/scenario.ts` does so.
-// Mints that overlap count once, and a mint inside `mintMany` counts as part of it.
-let setupMs = 0;
-let setupDepth = 0;
-let setupSince = 0;
-
-export async function countAsUserSetup<T>(body: () => Promise<T>): Promise<T> {
-    if (setupDepth++ === 0) setupSince = Date.now();
-    try {
-        return await body();
-    } finally {
-        if (--setupDepth === 0) setupMs += Date.now() - setupSince;
-    }
+// Mints that overlap count once, and a mint inside `mintMany` counts as part of it. `now` is
+// replaceable, so a test can give exact times.
+export function userSetupCounter(now: () => number = Date.now) {
+    let setupMs = 0;
+    let depth = 0;
+    let since = 0;
+    return {
+        /** Runs `body`, and adds its wall time to the counter when it is the outermost one running. */
+        async count<T>(body: () => Promise<T>): Promise<T> {
+            if (depth++ === 0) since = now();
+            try {
+                return await body();
+            } finally {
+                if (--depth === 0) setupMs += now() - since;
+            }
+        },
+        /** The ms counted so far, including a body that is still running. */
+        ms(): number {
+            return setupMs + (depth > 0 ? now() - since : 0);
+        },
+    };
 }
 
-/** The ms this process has spent minting tenants so far, including a mint that is still running. */
-export function tenantSetupMs(): number {
-    return setupMs + (setupDepth > 0 ? Date.now() - setupSince : 0);
-}
+const userSetup = userSetupCounter();
+export const countAsUserSetup = userSetup.count;
+export const tenantSetupMs = userSetup.ms;
 
 export class TenantFactory {
     private minted = 0;
