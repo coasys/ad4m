@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs points of the multi-user executor scaling sweep (tests/js/tests/svc-sweep.test.ts), one
+# point after the other, each in its own memory-capped scope, and writes one JSON per run:
+#   <out>/<point>/run<k>/<point>.json   (and run.log, topology.json)
+#
+# usage: scripts/svc-sweep.sh <out-dir> <spec>...
+#   spec = name:members:perspectives:links:activeShare[:repeats[:loadSecs]]
+# example: scripts/svc-sweep.sh /tmp/out base:50:5:50:0.1:3 n100:100:5:50:0.1:1
+#
+# Needs: Node 24 on PATH, a release build (EXECUTOR_PATH or target/release/ad4m-executor),
+# `pnpm run prepare-test-local` done. Env: SVC_SWEEP_MEMORY_MAX (default 16G),
+# SVC_SWEEP_MIN_AVAILABLE_GIB (default 24: a point does not start with less available memory),
+# SVC_SWEEP_RSS_STOP_MIB (default 13000), SVC_SWEEP_LINKS is set per spec.
+set -u
+out="${1:?usage: svc-sweep.sh <out-dir> <spec>...}"
+shift
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+mem="${SVC_SWEEP_MEMORY_MAX:-16G}"
+min_avail="${SVC_SWEEP_MIN_AVAILABLE_GIB:-24}"
+mkdir -p "$out"
+cd "$root/tests/js" || exit 1
+unset NODE_ENV
+
+for spec in "$@"; do
+  IFS=: read -r name members persp links active repeats secs <<<"$spec"
+  repeats="${repeats:-1}"
+  secs="${secs:-30}"
+  for k in $(seq 1 "$repeats"); do
+    avail=$(awk '/MemAvailable/ {printf "%d", $2/1048576}' /proc/meminfo)
+    if [ "$avail" -lt "$min_avail" ]; then
+      echo "SKIP $name run$k: ${avail} GiB available, need ${min_avail}" | tee -a "$out/skipped.txt"
+      continue
+    fi
+    dir="$out/$name/run$k"
+    mkdir -p "$dir"
+    cat >"$dir/topology.json" <<JSON
+{"topology":"single","isolation":"shared-process","tenants":$members,"perspectivesPerTenant":$persp,"activeShare":$active,"durationSecs":$secs}
+JSON
+    echo "== $name run$k: members=$members perspectives=$persp links=$links active=$active  load: $(cut -d' ' -f1-3 /proc/loadavg)"
+    SVC_TOPOLOGY="$dir/topology.json" SVC_SWEEP_LINKS="$links" SVC_SWEEP_POINT="$name" \
+      PERF_RESULTS_DIR="$dir" LOCAL_MODE=true \
+      systemd-run --user --scope -q -p MemoryMax="$mem" -p MemorySwapMax=0 \
+      npx ts-mocha -p tsconfig.json --timeout 14400000 --exit tests/svc-sweep.test.ts >"$dir/run.log" 2>&1
+    echo "   exit $? ($(test -f "$dir/$name.json" && echo json || echo 'NO JSON'))"
+  done
+done
