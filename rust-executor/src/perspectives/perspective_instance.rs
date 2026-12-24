@@ -219,6 +219,14 @@ mod interaction_commands_tests;
 mod mounts_tests;
 
 #[cfg(test)]
+#[path = "perspective_instance/mount_sync_tests.rs"]
+mod mount_sync_tests;
+
+#[cfg(test)]
+#[path = "perspective_instance/mount_mirror_tests.rs"]
+mod mount_mirror_tests;
+
+#[cfg(test)]
 #[path = "perspective_instance/mount_lifecycle_tests.rs"]
 mod mount_lifecycle_tests;
 
