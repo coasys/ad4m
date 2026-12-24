@@ -4,8 +4,9 @@
 //
 //   bash scripts/web-executor/e2e.sh          # builds, installs the runner's deps, runs this
 //
-// Direct run (after `build.sh web`, `cd link-server && npm ci && npm run build`, and the
-// server-link-language deps): node tests/web-executor/e2e/run.mjs
+// Direct run (after `build.sh web`, `pnpm --filter @coasys/link-server install &&
+// pnpm --filter @coasys/link-server run build`, and the server-link-language deps):
+//   node tests/web-executor/e2e/run.mjs
 //   E2E_DEPS     dir with node_modules/playwright-core (default ~/.cache/ad4m-web-e2e)
 //   CHROMIUM     the browser binary (default: playwright's own, else chromium on the PATH)
 //   E2E_ONLY     a substring: run only the cases whose name has it
@@ -38,8 +39,9 @@ const fail = (msg) => { throw new Error(msg); };
 class Skip extends Error {}
 const PASS = 'e2e-passphrase';
 
-// esbuild ships with the link-server's install (as in server-link-bundle.mjs).
-const esbuild = createRequire(path.join(root, 'link-server/package.json'))('esbuild');
+// esbuild is a workspace dependency of `connect`; the workspace root does not
+// depend on it itself, and pnpm hoists no transitive copy into link-server.
+const esbuild = createRequire(path.join(root, 'connect/package.json'))('esbuild');
 const depsDir = process.env.E2E_DEPS || path.join(homedir(), '.cache/ad4m-web-e2e');
 const { chromium } = createRequire(path.join(depsDir, 'package.json'))('playwright-core');
 
