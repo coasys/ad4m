@@ -3974,30 +3974,6 @@ impl Ad4mDb {
         )?)
     }
 
-    /// Adds `amount` credits to the account of the agent `agent_did`, once per `grant_id`: the
-    /// id is recorded in the same transaction as the credit. Returns whether this call added it
-    /// (`false`: the grant was applied before). Hosted billing sync uses it for a top-up that the
-    /// platform ledger made.
-    pub fn apply_credit_grant(
-        &self,
-        agent_did: &str,
-        grant_id: &str,
-        amount: f64,
-    ) -> Ad4mDbResult<bool> {
-        Self::validate_credit_amount(amount)?;
-        let tx = begin_write(&self.conn)?;
-        let recorded = tx.execute(
-            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
-            params![format!("billing_sync.grant.{grant_id}"), agent_did],
-        )?;
-        if recorded == 0 {
-            return Ok(false);
-        }
-        Self::add_agent_credits_on(&tx, agent_did, amount)?;
-        tx.commit()?;
-        Ok(true)
-    }
-
     /// Whether the account that owns the agent `agent_did` computes for free.
     pub fn get_agent_free_access(&self, agent_did: &str) -> Ad4mDbResult<bool> {
         Ok(self.conn.query_row(

@@ -1,4 +1,4 @@
-// The platform's real Worker (accounts, sessions and the ledger in one Worker and one D1),
+// The platform's real Worker (accounts, key login and the ledger in one Worker and one D1),
 // run locally for the usage tests of the executor.
 //
 // It builds the Worker from the platform repo and runs it in Miniflare, the engine behind

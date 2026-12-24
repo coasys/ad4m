@@ -570,6 +570,19 @@ async fn a_grant_made_on_the_platform_reaches_the_balance_once() {
     let synced = syncer.sync_once().await.unwrap();
     assert_eq!(synced.grants_applied, 1);
     assert_eq!(executor.credits(), 15.0);
+    // The grant is a settlement of the network `platform`, like a Unyt payment's.
+    let settlement = db_backend()
+        .get_unyt_settlement(&grant_settlement_id(1))
+        .unwrap()
+        .expect("the grant has a settlement row");
+    assert_eq!(settlement.id, "platform:1");
+    assert_eq!(settlement.network_id, "platform");
+    assert_eq!(settlement.status, "settled");
+    // The old parallel record is gone.
+    assert_eq!(
+        db_backend().get_setting("billing_sync.grant.1").unwrap(),
+        None
+    );
 
     // The ack goes with the next request, and the grant is not sent again.
     let synced = syncer.sync_once().await.unwrap();

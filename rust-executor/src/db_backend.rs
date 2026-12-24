@@ -105,12 +105,6 @@ macro_rules! ad4m_db_methods {
                 summary: Option<&str>
             ) -> Ad4mDbResult<(i64, f64)>;
             fn get_agent_credits(&self, agent_did: &str) -> Ad4mDbResult<f64>;
-            fn apply_credit_grant(
-                &self,
-                agent_did: &str,
-                grant_id: &str,
-                amount: f64
-            ) -> Ad4mDbResult<bool>;
             fn get_agent_free_access(&self, agent_did: &str) -> Ad4mDbResult<bool>;
             fn set_agent_free_access(&self, agent_did: &str, enabled: bool) -> Ad4mDbResult<()>;
             fn get_agent_hot_wallet(&self, agent_did: &str) -> Ad4mDbResult<Option<String>>;

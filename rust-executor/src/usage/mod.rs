@@ -9,7 +9,7 @@
 //!
 //! ```text
 //!  bill_compute --> compute_log --(rows after billing_sync.last_id)--> POST /v1/internal/usage
-//!  remaining_credits <--(apply_credit_grant, once per grant id)------- reply.grants
+//!  remaining_credits <--(settle_incoming_payment, id platform:<grant id>)-- reply.grants
 //! ```
 //!
 //! **Buffer.** `compute_log` is the buffer. `billing_sync.last_id`, in the executor's settings
@@ -21,6 +21,12 @@
 //! backup brings back an older `compute_log` and an older `last_id` together, and the new rows
 //! reuse ids the service has seen. Their timestamp and content differ, so their keys differ and
 //! the service counts them. Only a row that is the same, id and content, is a duplicate.
+//!
+//! **Grants.** A platform top-up is one more settlement source, on the path a Unyt payment
+//! takes: [`apply_grant`] records `unyt_settlements` row `platform:<grant id>` (network id
+//! [`GRANT_NETWORK`]) and settles it, which credits the member once and marks the row `settled`.
+//! A repeat finds the row and credits nothing. The member of the sync pays for their own use,
+//! so the grant credits that member's DID, as a Unyt payment credits its payee.
 //!
 //! **Credits.** The executor counts credits as `f64`, the ledger as whole micro-credits. The one
 //! conversion is [`micro_of`] and [`credits_of`]: nearest micro, 1 credit = 1 000 000 micro.
@@ -51,6 +57,9 @@ pub const USAGE_PATH: &str = "/v1/internal/usage";
 pub const DEFAULT_INTERVAL_SECS: u64 = 60;
 /// The setting that holds the id of the last `compute_log` row the service took.
 pub const LAST_ID_SETTING: &str = "billing_sync.last_id";
+/// The network id of the settlements a platform grant makes. The settlement id is
+/// `platform:<grant id>`, the same `<network>:<id>` shape the Unyt settlements have.
+pub const GRANT_NETWORK: &str = "platform";
 /// Rows per request. The service takes at most 500.
 const BATCH_ROWS: i64 = 200;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -200,6 +209,27 @@ pub fn entry_key(row: &ComputeLogEntry) -> String {
     format!("{}-{}", row.id, hex::encode(&hash.finalize()[..8]))
 }
 
+/// The settlement id of a platform grant.
+pub fn grant_settlement_id(grant_id: i64) -> String {
+    format!("{GRANT_NETWORK}:{grant_id}")
+}
+
+/// Credits `did` with a platform grant, once, through the calls a Unyt payment uses
+/// (`record_unyt_settlement`, then `settle_incoming_payment`). `true` when this call credited it.
+/// An error leaves the row `pending`, and the next call for the same grant settles it.
+pub fn apply_grant(did: &str, grant: &Grant) -> Result<bool> {
+    let db = db_backend();
+    let id = grant_settlement_id(grant.id);
+    let status =
+        serde_json::json!({ "source": GRANT_NETWORK, "grant": grant.id, "micro": grant.micro });
+    db.record_unyt_settlement(&id, GRANT_NETWORK, &status.to_string())?;
+    let credited = db.settle_incoming_payment(&id, did, credits_of(grant.micro), None)?;
+    if credited {
+        crate::pubsub::mark_credits_dirty(did);
+    }
+    Ok(credited)
+}
+
 fn entry_of(row: &ComputeLogEntry) -> UsageEntry {
     let at = chrono::DateTime::parse_from_rfc3339(&row.timestamp)
         .map(|t| t.timestamp_millis().max(0) as u64)
@@ -325,11 +355,7 @@ impl Syncer {
         applied.retain(|id| !acked.contains(id));
         let mut grants_applied = 0;
         for grant in grants {
-            if db.apply_credit_grant(
-                &self.settings.account_did,
-                &grant.id.to_string(),
-                credits_of(grant.micro),
-            )? {
+            if apply_grant(&self.settings.account_did, &grant)? {
                 grants_applied += 1;
             }
             // The service sends a grant until it is acked, applied now or before.
