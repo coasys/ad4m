@@ -5,7 +5,6 @@
  * login's challenge request replaces the first's, the first verify fails,
  * and init() skips the whole startup sequence (the ACL read, the key ring,
  * the admin's rotation, the first catch-up).
- * https://github.com/coasys/ad4m/issues/2380
  *
  * The language is imported as the executor publishes it — the template
  * variables filled (tests/ad4m-host.mjs) — and runs against a real
@@ -110,7 +109,8 @@ describe("init() shares the in-flight login", () => {
         fake.agent = agent;
         fake.storage = new MemoryStorage();
 
-        const requests: string[] = [];
+        // The requests the server answered with success, in the order of the answers.
+        const succeeded: string[] = [];
         let challenges = 0;
         let verifications = 0;
         let secondChallengeDone: Promise<unknown> | null = null;
@@ -118,7 +118,6 @@ describe("init() shares the in-flight login", () => {
 
         fake.httpFetch = async (url: string, method: string, headersJson: string, body: string) => {
             const path = roomPath(url);
-            requests.push(`${method} ${path}`);
             if (method === "POST" && path === "/auth") {
                 if (!("signature" in (JSON.parse(body) as Record<string, unknown>))) {
                     challenges++;
@@ -139,7 +138,9 @@ describe("init() shares the in-flight login", () => {
                     if (secondChallengeDone) await secondChallengeDone;
                 }
             }
-            return send(url, method, headersJson, body);
+            const res = await send(url, method, headersJson, body);
+            if (res.status >= 200 && res.status < 300) succeeded.push(`${method} ${path}`);
+            return res;
         };
 
         language = await publish(server!.url, roomId);
@@ -155,15 +156,15 @@ describe("init() shares the in-flight login", () => {
         assert.equal(verifications, 1, "one challenge verify");
         assert.equal(syncOutcome, "resolved", "the sync() settled from the shared login");
         assert.ok(
-            requests.includes("GET /acl"),
+            succeeded.includes("GET /acl"),
             "init() read the room's ACL — the startup sequence ran past the login",
         );
         assert.ok(
-            requests.includes("POST /keys/rotate"),
-            "init() reached the admin's key rotation — the startup sequence ran to its end",
+            succeeded.includes("POST /keys/rotate"),
+            "the admin's key rotation succeeded — init() goes on to the catch-up only then",
         );
         assert.ok(
-            requests.some((r) => r.startsWith("GET /render") || r.startsWith("GET /sync")),
+            succeeded.some((r) => r.startsWith("GET /render") || r.startsWith("GET /sync")),
             "init() ran the catch-up pull — the startup sequence ran to its end",
         );
     });

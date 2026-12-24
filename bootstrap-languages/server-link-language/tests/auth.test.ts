@@ -239,3 +239,39 @@ describe("auth: getValidToken", () => {
     });
 });
 
+describe("a login that a reset left behind", () => {
+    it("does not clear the login in flight that came after the reset", async () => {
+        const verifies: Array<{ resolve: (r: TransportResponse) => void }> = [];
+        let challenges = 0;
+        const transport: Transport = {
+            async fetch(_url, _method, _headers, body) {
+                if (!("signature" in (JSON.parse(body) as Record<string, unknown>))) {
+                    challenges++;
+                    return { status: 200, body: JSON.stringify({ challenge: CHALLENGE }) };
+                }
+                return new Promise<TransportResponse>((resolve) => verifies.push({ resolve }));
+            },
+        };
+        const until = async (n: number) => {
+            while (verifies.length < n) await new Promise((r) => setImmediate(r));
+        };
+        setup(transport);
+
+        const old = auth.getValidToken();
+        await until(1);
+        auth.resetAuth();
+        const next = auth.getValidToken();
+        await until(2);
+
+        // The new challenge replaced the old one, so the server refuses the old login.
+        verifies[0].resolve({ status: 401, body: '{"error":"invalid or expired challenge"}' });
+        await assert.rejects(old);
+
+        const joined = auth.getValidToken();
+        const token = makeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 });
+        verifies[1].resolve({ status: 200, body: JSON.stringify({ token }) });
+        assert.equal(await next, token);
+        assert.equal(challenges, 2, "the third caller joined the login in flight");
+        assert.equal(await joined, token);
+    });
+});

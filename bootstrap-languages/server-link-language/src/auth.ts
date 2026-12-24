@@ -83,8 +83,12 @@ export async function getValidToken(skewMs = 30_000): Promise<string> {
         const session = await _authInFlight;
         return session.token;
     }
-    _authInFlight = authenticate().finally(() => { _authInFlight = null; });
-    const session = await _authInFlight;
+    // A login that resetAuth() left behind must not clear the one after it.
+    const login = authenticate().finally(() => {
+        if (_authInFlight === login) _authInFlight = null;
+    });
+    _authInFlight = login;
+    const session = await login;
     return session.token;
 }
 
