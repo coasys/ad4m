@@ -47,7 +47,8 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
 
 - [rust-executor/](../rust-executor/): the executor: agents, sessions, the language runtime, perspectives, executor services, the RPC and MCP servers. Start with its [AGENTS.md](../rust-executor/AGENTS.md).
 - [core/](../core/): the TypeScript SDK `@coasys/ad4m`: `Ad4mClient`, `PerspectiveProxy`, model classes, generated RPC contracts; [ad4m-hooks/](../ad4m-hooks/) holds its React and Vue hooks.
-- [connect/](../connect/): `@coasys/ad4m-connect`, which finds an executor and gets an app its token.
+- [connect-lib/](../connect-lib/): `@coasys/connect`, the app's side of Coasys Connect on the web.
+- [connect/](../connect/): `@coasys/ad4m-connect`, deprecated; `@coasys/connect` replaces it.
 - [cli/](../cli/): the `ad4m` client and the `ad4m-executor` binary; [rust-client/](../rust-client/) is the Rust client they use; [ad4m-literal/](../ad4m-literal/) is the shared `Literal` type for `literal:` URLs.
 - [bootstrap-languages/](../bootstrap-languages/): the languages that ship with ADAM (language, agent, neighbourhood, link and file languages); [ad4m-ldk/](../ad4m-ldk/) is the kit to write new ones.
 - [link-server/](../link-server/): the self-hosted server behind the server link language.
@@ -70,6 +71,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
           - [Device inbox](agents/identity/person-identity/store-data/device-inbox.md)
           - [Private record](agents/identity/person-identity/store-data/private-record.md)
           - [Request box](agents/identity/person-identity/store-data/request-box.md)
+        - [Admission](agents/identity/person-identity/admission.md)
         - [Joining](agents/identity/person-identity/joining.md)
         - [Bots](agents/identity/person-identity/bots.md)
         - [Client flows](agents/identity/person-identity/client-flows/README.md)
@@ -85,11 +87,13 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Executor config](agents/executor/config.md)
       - [Executor data](agents/executor/data.md)
       - [Managed agents](agents/executor/managed-agents.md)
+      - [Tenants](agents/executor/tenants.md)
       - [Executor services](agents/executor/services/README.md)
         - [AI service](agents/executor/services/ai.md)
         - [SFU](agents/executor/services/sfu.md)
         - [Holochain service](agents/executor/services/holochain.md)
         - [Billing and hosting](agents/executor/services/billing-and-hosting.md)
+      - [Universes](agents/executor/universes.md)
       - [Executor runtime](agents/executor/runtime.md)
       - [Web executor](agents/executor/web/README.md)
         - [Web executor boot](agents/executor/web/boot.md)
@@ -106,6 +110,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Events](agents/interfaces/events.md)
       - [MCP server](agents/interfaces/mcp-server.md)
       - [TypeScript SDK](agents/interfaces/typescript-sdk/README.md)
+        - [Connect](agents/interfaces/typescript-sdk/connect.md)
         - [ad4m-connect](agents/interfaces/typescript-sdk/ad4m-connect.md)
         - [Model classes](agents/interfaces/typescript-sdk/model-classes.md)
         - [Client data mirror](agents/interfaces/typescript-sdk/client-mirror.md)
@@ -142,6 +147,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [SPARQL queries](perspectives/querying/sparql.md)
       - [Model queries](perspectives/querying/model-queries.md)
       - [Live queries](perspectives/querying/live-queries.md)
+      - [Type index](perspectives/querying/type-index.md)
     - [Social DNA](perspectives/social-dna/README.md)
       - [Subject classes](perspectives/social-dna/subject-classes.md)
       - [Flows](perspectives/social-dna/flows/README.md)

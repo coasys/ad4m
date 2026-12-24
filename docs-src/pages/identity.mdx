@@ -10,7 +10,7 @@ This page describes the foundations. Other features, such as apps that act throu
 
 **Key log.** The key log is an append-only list of signed events. It says which keys speak for the person. Its first event fixes the identifier, so the DID never changes. Any executor can check every event.
 
-**Master key and the 12 words.** The master key signs the changes to the key log. The 12 words derive each master key in turn, so the person can replace a master key and keep the identity. The master key rests only in a vault on the devices the person chooses.
+**Master key and the 12 words.** The master key signs the changes to the key log. The 12 words derive each master key in turn, so the person can rotate a master key and keep the identity. The master key rests only in a vault on the devices the person chooses.
 
 **Device keys.** Each device or executor has its own key. The master key adds it to the log. A device key speaks for the person until the log ends it. It can sign one change to the log: ending itself.
 
@@ -77,6 +77,12 @@ The identity store keeps three things for a person's devices. None of them chang
 - **The 12 words.** No device stores them. The person writes them down and types them when a step needs them.
 - **The limit on a computer.** The key that opens a delivered master key has no unlock of its own. A program that runs as the same user can often read it, the executor and its Languages included. It can then open a master key while one waits in the inbox. A stored master key stays behind the keychain unlock or the passphrase.
 
+### Linking a browser
+
+A browser can have a sign-in key of its own, without the master key. A sign-in key only proves that the person is here; the master key changes the ID, and a device key acts as the person. The coasys.id page on the computer makes the key in the browser, where it cannot be exported, and shows a QR code. The person scans it with coasys.id open on the phone and types the code the computer shows. One wrong code ends the attempt, and so do three minutes. The person can revoke the key like any other.
+
+Scan only a code on a screen in front of you, and never type a code that someone sends you. The code says that a browser shows it (`kind: sign-in`). If the app asks to add a computer or a phone and you scanned a web page, stop: that device could act as you. The key counts as one of the person's devices, but it is a sign-in key and the executor takes it for web logins only: it cannot log in as the operator of an executor, and nothing else it signs counts as the person's.
+
 ### Giving a second device the master key
 
 At a link, the person can choose to give the new device the master key. Only a desktop app or a phone can keep it. The holder seals the key to that device and leaves it in its inbox. The new device takes it into its own vault.
@@ -102,7 +108,7 @@ A device key can open a session on an executor. The app needs no password and no
 3. The executor checks the signature, and checks in the log that the key is a valid device key.
 4. The executor answers with a **grant** and a token. The grant lasts one hour. The app **renews** it with a new challenge.
 
-The identity of the key decides the session. The operator's identity gets the operator's session. An identity that has an agent on the executor gets a session as that agent, with the capabilities the app asks for. Any other identity is refused.
+A web page logs in the same way, but its statement is signed by the master key or by a linked browser's own sign-in key (both on the coasys.id site). The executor takes either key for a web statement only: a master key and a sign-in key never sign a native login and never get the operator's session. The identity of the key decides the session. The operator's identity gets the operator's session. An identity that has an agent on the executor gets a session as that agent, with the capabilities the app asks for. Any other identity is refused.
 
 The session ends with its grant, at logout, or when the key stops being valid. After a revoke, an unlink or a lock-out, the executor ends the session as soon as it learns of it. It also checks each session every few minutes. An app that the person approves in such a session loses its access with the same key. The person can also end all sessions of the identity on that executor. A session also ends when the executor cannot read the log for an hour. A bot key cannot log in. An executor that is reachable over a network needs configured public origins before it accepts key logins.
 

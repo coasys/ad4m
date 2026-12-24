@@ -487,7 +487,11 @@ impl Phone {
         let reply = self.post(&prepared.claim_url, prepared.body.as_bytes().to_vec());
         let progress = self
             .keys
-            .claim_answer(reply.status, String::from_utf8(reply.body).unwrap())
+            .claim_answer(
+                prepared.offer_id.clone(),
+                reply.status,
+                String::from_utf8(reply.body).unwrap(),
+            )
             .unwrap();
         assert!(
             matches!(progress, ClaimProgress::Waiting { .. }),
@@ -500,7 +504,11 @@ impl Phone {
         let reply = self.get(&prepared.state_url);
         let progress = self
             .keys
-            .claim_answer(reply.status, String::from_utf8(reply.body).unwrap())
+            .claim_answer(
+                prepared.offer_id.clone(),
+                reply.status,
+                String::from_utf8(reply.body).unwrap(),
+            )
             .unwrap();
         assert!(
             matches!(progress, ClaimProgress::Joined { .. }),
@@ -542,21 +550,29 @@ struct Computer {
 }
 
 fn computer(world: &World, seed: u8) -> Computer {
+    computer_claiming(world, seed, true)
+}
+
+/// [`computer`] whose claims say `can_keep_master`.
+fn computer_claiming(world: &World, seed: u8, can_keep_master: bool) -> Computer {
     let key = SigningKey::from_bytes(&[seed; 32]);
     let enc = SoftEncKey::from_ed25519(&key);
     Computer {
-        exec: ViaExecutor::new(ViaStore::new(
-            Box::new(RouterHttp(world.router.clone())),
-            Box::new(key),
-            Box::new(enc),
-            Box::new(SystemClock),
-            Box::new(OsRandom),
-            StoreEndpoint {
-                url: STORE_URL.into(),
-                keys: store_keys(),
-            },
-            None,
-        )),
+        exec: ViaExecutor::new(
+            ViaStore::new(
+                Box::new(RouterHttp(world.router.clone())),
+                Box::new(key),
+                Box::new(enc),
+                Box::new(SystemClock),
+                Box::new(OsRandom),
+                StoreEndpoint {
+                    url: STORE_URL.into(),
+                    keys: store_keys(),
+                },
+                None,
+            )
+            .with_can_keep_master(can_keep_master),
+        ),
         vault: MemoryVault::new(),
     }
 }
@@ -654,6 +670,10 @@ fn the_phone_takes_the_master_key_the_computer_sent_it() {
     // The phone sees the key waiting without a prompt, and seeing it leaves it there.
     assert!(phone.identity.master_waiting().unwrap());
     assert!(phone.identity.master_waiting().unwrap());
+    assert!(
+        !phone.identity.record_owed().unwrap(),
+        "a key in the inbox is waiting, not an owed mark"
+    );
     assert!(phone.master.prompts().is_empty());
 
     let taken = phone
@@ -673,6 +693,7 @@ fn the_phone_takes_the_master_key_the_computer_sent_it() {
     // Nothing waits any more: the message was acknowledged.
     assert_eq!(phone.identity.take_master(false).unwrap(), None);
     assert!(!phone.identity.master_waiting().unwrap());
+    assert!(!phone.identity.record_owed().unwrap());
 
     // The record, as the computer reads it, says the phone holds master #0.
     let opened = world
@@ -1020,7 +1041,11 @@ fn a_mark_a_cancelled_take_still_owes_is_made_by_a_take_after_a_restart() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     assert!(
         restarted.master_waiting().unwrap(),
-        "the owed mark is offered"
+        "the message still waits"
+    );
+    assert!(
+        restarted.record_owed().unwrap(),
+        "the kept key's mark is owed too: the two facts are apart, and an app shows the waiting key"
     );
     let repaired = restarted
         .take_master(false)
@@ -1036,6 +1061,7 @@ fn a_mark_a_cancelled_take_still_owes_is_made_by_a_take_after_a_restart() {
         ]
     );
     assert!(!restarted.master_waiting().unwrap());
+    assert!(!restarted.record_owed().unwrap());
     assert_eq!(restarted.take_master(false).unwrap(), None);
 
     let opened = world
@@ -1166,6 +1192,95 @@ fn the_phone_adds_a_device_by_its_code() {
     assert_eq!(me.holds_master, "yes");
     assert_eq!(me.master_index, Some(0));
     assert!(me.may_keep_master);
+}
+
+// A browser's device string says it is a browser's. The phone that scans it, as a link or bare,
+// marks the key in the log and lists the device as a browser. It offers no master key and sends none.
+#[test]
+fn the_phone_adds_a_browser_from_its_string_and_lists_it_as_one() {
+    for bare in [false, true] {
+        add_a_browser(bare);
+    }
+}
+
+fn add_a_browser(bare: bool) {
+    let world = world();
+    let laptop = computer(&world, 1);
+    let did = create(&world, &laptop, 48);
+    let phone = phone(&world, "strongbox");
+    join(&world, &laptop, &phone, &did, true);
+    phone.identity.take_master(false).unwrap().unwrap();
+
+    let browser = computer_claiming(&world, 5, false);
+    let prepared = world
+        .on(browser.exec.rpc().call("identity.prepareDevice", json!({})))
+        .unwrap();
+    use ad4m_identity_core::link::{DeviceString, ShownBy};
+    let mut string = DeviceString::parse(prepared["device"].as_str().unwrap()).unwrap();
+    // An app's string is no browser's link.
+    assert!(phone.identity.scan_device(string.link()).is_err());
+    string.kind = ShownBy::SignIn;
+    let shown = if bare { string.encode() } else { string.link() };
+    let link = phone.identity.scan_device(shown).unwrap();
+    assert!(matches!(link.next().unwrap(), LinkStep::TicketSent { .. }));
+    // The browser reads its inbox, which sends the claim.
+    world
+        .on(browser.exec.rpc().call("identity.inbox", json!({})))
+        .unwrap();
+    let LinkStep::Claimed {
+        can_keep_master,
+        browser,
+        ..
+    } = link.next().unwrap()
+    else {
+        panic!("expected the claim");
+    };
+    assert!(!can_keep_master && browser);
+
+    // Asked to keep the master key, it still gets none.
+    link.confirm(None, true).unwrap();
+    let LinkStep::Linked {
+        key_id,
+        master_sent,
+        ..
+    } = link.next().unwrap()
+    else {
+        panic!("expected the link");
+    };
+    assert_eq!(key_id, "d3");
+    assert!(!master_sent);
+
+    let devices = phone.identity.devices().unwrap();
+    let added = devices.iter().find(|d| d.key_id == "d3").unwrap();
+    assert_eq!(added.kind.as_deref(), Some("browser"));
+    assert_eq!(added.name, "Browser");
+    assert_eq!(added.holds_master, "no");
+
+    // The record, which any device writes, calls it a phone app: the log's mark decides.
+    let mut entry = world
+        .on(record::read(&laptop.exec, &laptop.vault, &did))
+        .unwrap()
+        .unwrap()
+        .record
+        .devices["d3"]
+        .clone();
+    entry.kind = DeviceKind::PhoneApp;
+    let change = record::Change::Describe {
+        key_id: "d3".into(),
+        entry,
+    };
+    world
+        .on(record::write(
+            &laptop.exec,
+            &laptop.vault,
+            &did,
+            &[change],
+            &OsRandom,
+        ))
+        .unwrap();
+    let devices = phone.identity.devices().unwrap();
+    let added = devices.iter().find(|d| d.key_id == "d3").unwrap();
+    assert_eq!(added.kind.as_deref(), Some("browser"));
 }
 
 // The store takes no inbox message while the phone adds a computer, so the master key push stays
@@ -1381,6 +1496,7 @@ fn a_master_key_arriving_during_the_read_of_a_lost_one_is_not_taken() {
     assert_eq!(phone.master.prompts(), prompts);
     assert_eq!(restarted.status().unwrap().master_index, None);
     assert!(restarted.master_waiting().unwrap());
+    assert!(!restarted.record_owed().unwrap());
     let recorded = world
         .on(record::read(&laptop.exec, &laptop.vault, &did))
         .unwrap()
@@ -1579,7 +1695,7 @@ fn a_restarted_phone_refuses_a_log_behind_the_one_it_admitted() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     let behind = restarted.status();
     assert!(
-        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("store-behind")),
+        matches!(&behind, Err(PhoneKeyError::Refused { reason }) if reason.contains("old copy of your key log") && !reason.contains("store-behind")),
         "{behind:?}"
     );
 }
@@ -1600,7 +1716,11 @@ fn a_damaged_checkpoint_file_fails_the_read_closed() {
     let restarted = open_identity(&phone.keys, &phone.http, &phone.master);
     let closed = restarted.status();
     assert!(closed.is_err(), "{closed:?}");
-    assert!(format!("{closed:?}").contains("checkpoint"), "{closed:?}");
+    // The cause is in the log; the screen says only that the identity service is not answering.
+    assert!(
+        matches!(&closed, Err(PhoneKeyError::Unavailable { reason }) if !reason.contains("checkpoint")),
+        "{closed:?}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
 }
 
@@ -1614,12 +1734,14 @@ fn a_device_code_of_another_store_is_refused() {
     join(&world, &laptop, &phone, &did, true);
 
     let other = ad4m_identity_core::link::DeviceString {
+        kind: ad4m_identity_core::link::ShownBy::Device,
         sign: ad4m_identity_core::build::Signer::key(&SigningKey::from_bytes(&[9; 32])),
         enc: ad4m_identity_core::x25519_multikey_of(&ad4m_identity_core::X25519Secret::from(
             [9; 32],
         )),
         // 16 zero bytes in base58btc.
         r: "1111111111111111".into(),
+        commit: ad4m_identity_core::link::CodeChain::new([9; 32]).commit(),
         exp: 4_000_000_000,
         hint: None,
         store: "https://elsewhere.example".into(),
@@ -1636,7 +1758,7 @@ fn a_device_code_of_another_store_is_refused() {
     ));
 }
 
-// ─── make, restore and replace on the phone ─────────────────────────────────────────────
+// ─── make, restore and rotate on the phone ─────────────────────────────────────────────
 
 /// The words a make showed, and the two asked back.
 fn answers(words: &[String], positions: &[u32]) -> PhoneInput {
@@ -1816,7 +1938,7 @@ fn the_phone_makes_an_identity_from_new_words() {
 }
 
 // A key store that is not secure hardware keeps no master key until the person agrees: refused
-// before any word is made. A replace needs an identity.
+// before any word is made. A rotation needs an identity.
 #[test]
 fn a_make_on_a_software_keystore_waits_for_the_person_to_agree() {
     let world = world();
@@ -2031,6 +2153,19 @@ fn a_pending_identity_is_published_after_the_flow_is_gone() {
     assert_eq!(phone.keys.status().identity.unwrap().did, did);
     assert_eq!(phone.identity.finish_pending().unwrap(), None);
     assert_eq!(phone.identity.status().unwrap().master_index, Some(0));
+
+    // The note says the phone's mark is owed, with no master key in the inbox: `record_owed`,
+    // not `master_waiting`. The take makes the mark.
+    assert!(!phone.identity.master_waiting().unwrap());
+    assert!(phone.identity.record_owed().unwrap());
+    let taken = phone
+        .identity
+        .take_master(false)
+        .unwrap()
+        .expect("the owed mark is made");
+    assert_eq!(taken.note, None, "the mark was made");
+    assert!(!phone.identity.master_waiting().unwrap());
+    assert!(!phone.identity.record_owed().unwrap());
 }
 
 // A make cancelled while its words are shown ends: no more input is taken, nothing was kept or
@@ -2501,7 +2636,7 @@ fn reopened(phone: &Phone) -> (Arc<DeviceKeys>, Arc<PhoneIdentity>) {
 // A make whose key file is not written after the publish (the write fails, or the app is killed
 // then) leaves the phone in a log its key file does not name, with no incept pending. Opened
 // again on the same key and vault, the phone finds itself in the verified log of the identity
-// it made and records it: its status reads, and a replace of the master key starts.
+// it made and records it: its status reads, and a rotation of the master key starts.
 #[test]
 fn a_make_stopped_between_its_publish_and_the_key_file_is_recorded_when_opened_again() {
     let world = world();
@@ -2531,13 +2666,13 @@ fn a_make_stopped_between_its_publish_and_the_key_file_is_recorded_when_opened_a
     let rotate = identity.start_rotate(false).unwrap();
     assert!(matches!(
         rotate.next().unwrap(),
-        PhoneScreen::EnterWords { purpose, .. } if purpose == "replace"
+        PhoneScreen::EnterWords { purpose, .. } if purpose == "rotate"
     ));
 }
 
 // The same for a restore: its rotation and this phone's enrolment are published, and the key
 // file is not written. Opened again, a make or a restore records the identity the store lists
-// this phone in, then refuses as for any phone in an identity; the phone replaces its master key.
+// this phone in, then refuses as for any phone in an identity; the phone rotates its master key.
 #[test]
 fn a_restore_stopped_between_its_enrolment_and_the_key_file_is_recorded_when_opened_again() {
     let world = world();
@@ -2581,7 +2716,7 @@ fn a_restore_stopped_between_its_enrolment_and_the_key_file_is_recorded_when_ope
     let rotate = identity.start_rotate(false).unwrap();
     assert!(matches!(
         rotate.next().unwrap(),
-        PhoneScreen::EnterWords { purpose, .. } if purpose == "replace"
+        PhoneScreen::EnterWords { purpose, .. } if purpose == "rotate"
     ));
 }
 
@@ -2754,14 +2889,18 @@ fn a_log_that_lists_a_phone_which_never_chose_it_is_not_recorded() {
             &OsRandom,
         ))
         .unwrap();
-    phone.claim(&flow.link());
+    let prepared = phone.claim(&flow.link());
     let claimed = world.on(flow.wait_for_claim()).unwrap();
     world
         .on(flow.confirm(&claimed, entry("Pixel 8", DeviceKind::PhoneApp), false))
         .unwrap();
     let ended = phone
         .keys
-        .claim_answer(410, r#"{"state":"expired"}"#.into())
+        .claim_answer(
+            prepared.offer_id.clone(),
+            410,
+            r#"{"state":"expired"}"#.into(),
+        )
         .unwrap();
     assert!(matches!(ended, ClaimProgress::Ended { .. }), "{ended:?}");
 
@@ -2807,10 +2946,10 @@ fn an_identity_chosen_and_never_published_does_not_hold_back_a_restore() {
     restore.cancel();
 }
 
-// The phone replaces its master key with the words it showed at the make: words that are not
+// The phone rotates its master key with the words it showed at the make: words that are not
 // the identity's change nothing and are asked again; the right ones make master #1, kept here.
 #[test]
-fn the_phone_replaces_its_master_key_with_the_words() {
+fn the_phone_rotates_its_master_key_with_the_words() {
     let world = world();
     let phone = phone(&world, "strongbox");
     let (did, words) = made(&phone);
@@ -2820,7 +2959,7 @@ fn the_phone_replaces_its_master_key_with_the_words() {
     assert_eq!(
         steps.next().unwrap(),
         PhoneScreen::EnterWords {
-            purpose: "replace".into(),
+            purpose: "rotate".into(),
             error: None,
             position: None,
         }
@@ -2838,14 +2977,14 @@ fn the_phone_replaces_its_master_key_with_the_words() {
         "nothing kept for wrong words"
     );
     assert_eq!(phone.identity.status().unwrap().master_index, Some(0));
-    let replaced = steps
+    let rotated = steps
         .step(PhoneInput::TwelveWords {
             words: words.join(" "),
         })
         .unwrap();
     assert_eq!(
-        replaced,
-        PhoneScreen::MasterReplaced {
+        rotated,
+        PhoneScreen::MasterRotated {
             index: 1,
             revoked: Vec::new(),
             note: None,
@@ -2861,11 +3000,11 @@ fn the_phone_replaces_its_master_key_with_the_words() {
     );
 }
 
-// A fingerprint declined at the replace keeps the new master key nowhere, so nothing is published:
+// A fingerprint declined at the rotation keeps the new master key nowhere, so nothing is published:
 // the old key stays in force, the flow ends, and the log is as it was. Asking again is a new
 // replace, started by the person, and it works.
 #[test]
-fn a_declined_fingerprint_on_a_replace_publishes_nothing() {
+fn a_declined_fingerprint_on_a_rotation_publishes_nothing() {
     let world = world();
     let phone = phone(&world, "strongbox");
     let (did, words) = made(&phone);
@@ -2908,14 +3047,14 @@ fn a_declined_fingerprint_on_a_replace_publishes_nothing() {
     phone.master.next(Finger::Touch);
     let steps = phone.identity.start_rotate(false).unwrap();
     steps.next().unwrap();
-    let replaced = steps
+    let rotated = steps
         .step(PhoneInput::TwelveWords {
             words: words.join(" "),
         })
         .unwrap();
     assert!(
-        matches!(replaced, PhoneScreen::MasterReplaced { index: 1, .. }),
-        "{replaced:?}"
+        matches!(rotated, PhoneScreen::MasterRotated { index: 1, .. }),
+        "{rotated:?}"
     );
     assert_eq!(phone.http.appends.lock().unwrap().len(), published + 1);
 }
@@ -2985,9 +3124,13 @@ fn a_restore_waiting_to_enrol_again_does_not_hold_the_publish_gate() {
             name: Some("Pixel".into()),
         })
         .unwrap();
+    // The rotation and the revoke stand: the screen never denies them.
+    let PhoneScreen::RestoreNotLinked { reason, .. } = &stopped else {
+        panic!("expected the restore not linked, got {stopped:?}");
+    };
     assert!(
-        matches!(stopped, PhoneScreen::RestoreNotLinked { .. }),
-        "{stopped:?}"
+        !reason.contains("Nothing") && !reason.is_empty(),
+        "{reason}"
     );
     assert!(!steps.ended(), "the flow waits for the next try");
 
@@ -3461,7 +3604,7 @@ fn a_lost_master_key_file_does_not_bring_back_a_removed_phone() {
     let (_, identity) = reopened(&removed_phone);
     let steps = identity.start_restore(false).unwrap();
     steps.next().unwrap();
-    // The tablet's restore replaced the master, so the phone's words are the old ones of the
+    // The tablet's restore rotated the master, so the phone's words are the old ones of the
     // same identity.
     let refused = steps.step(PhoneInput::TwelveWords { words });
     assert!(

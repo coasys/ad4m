@@ -144,7 +144,7 @@ pub enum PhoneKeyError {
     #[error("{key} may not keep the master key")]
     NotAKeeper { key: String },
     /// The request asks for a rotation, which needs the 12 words.
-    #[error("This request replaces the master key, which needs your recovery phrase. Answer it on a computer.")]
+    #[error("This request rotates the master key, which needs your recovery phrase. Answer it on a computer.")]
     NeedsWords,
     /// The offer, ticket or request ended (expired, cancelled, answered elsewhere).
     #[error("{reason}")]
@@ -300,7 +300,10 @@ impl DeviceKeys {
 
     /// The claim on the offer in `link` (an offer link, or the `coasys:offer:1:` string), to post
     /// to the offer's store. Keeps the claim as pending until [`DeviceKeys::claim_answer`] hears
-    /// how it ended. `hint` is the name the phone suggests for itself ("Pixel 8").
+    /// how it ended, or [`DeviceKeys::cancel_claim`] drops it. One claim is pending at a time: a
+    /// new one replaces the old, and answers are matched to a claim by the `offer_id` of the
+    /// [`PreparedClaim`] returned here. `hint` is the name the phone
+    /// suggests for itself ("Pixel 8").
     pub fn prepare_claim(
         &self,
         link: String,
@@ -325,13 +328,30 @@ impl DeviceKeys {
         Ok(prepared)
     }
 
-    /// What the store answered about the pending claim: `status` and `body` of either the claim's
-    /// POST or its `state` GET. A `spent` state (the holder confirmed, and the log lists this
-    /// phone) records the identity; a refusal or an offer that ended drops the pending claim.
-    pub fn claim_answer(&self, status: u16, body: String) -> Result<ClaimProgress, PhoneKeyError> {
+    /// What the store answered about the claim on offer `offer_id`: `status` and `body` of either
+    /// the claim's POST or its `state` GET. A `spent` state (the holder confirmed, and the log
+    /// lists this phone) records the identity; a refusal or an offer that ended drops the pending
+    /// claim.
+    ///
+    /// An answer is applied only to a claim on its offer: with no pending claim, or a pending
+    /// claim on another offer (the one answered was cancelled and a new one prepared while the
+    /// request was in flight), it is `NoClaim` and the key file is not touched. A new claim on
+    /// the same offer takes the old claim's late answers: both are this key's claim on that
+    /// offer, so the store's answer holds for either. Only a `404` sent before the new claim
+    /// arrived is stale, and it ends the new claim, so the person starts again.
+    pub fn claim_answer(
+        &self,
+        offer_id: String,
+        status: u16,
+        body: String,
+    ) -> Result<ClaimProgress, PhoneKeyError> {
         let mut guard = self.lock();
         let file = guard.as_mut().ok_or(PhoneKeyError::NoKeys)?;
-        let pending = file.pending.clone().ok_or(PhoneKeyError::NoClaim)?;
+        let pending = file
+            .pending
+            .clone()
+            .filter(|p| p.offer_id == offer_id)
+            .ok_or(PhoneKeyError::NoClaim)?;
         let progress = claim::read_answer(&pending.scid, status, &body);
         let next = match &progress {
             ClaimProgress::Waiting { .. } => return Ok(progress),
@@ -341,6 +361,22 @@ impl DeviceKeys {
         file::write(&self.path, &next)?;
         *file = next;
         Ok(progress)
+    }
+
+    /// Drops the pending claim: the person gave up on the join, or the store never answered.
+    /// Nothing pending is not an error, and a joined identity is never touched. Answers still in
+    /// flight for the dropped claim get `NoClaim` from [`DeviceKeys::claim_answer`], also once a
+    /// new claim on another offer is pending.
+    pub fn cancel_claim(&self) -> Result<(), PhoneKeyError> {
+        let mut guard = self.lock();
+        let file = guard.as_mut().ok_or(PhoneKeyError::NoKeys)?;
+        if file.pending.is_none() {
+            return Ok(());
+        }
+        let next = file.without_pending();
+        file::write(&self.path, &next)?;
+        *file = next;
+        Ok(())
     }
 
     /// A `coasys:session` key statement for one executor, signed by the device key: what

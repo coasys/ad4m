@@ -1,4 +1,4 @@
-//! Make, replace and restore on two phones against a real `identity-store` binary over HTTP: the
+//! Make, rotate and restore on two phones against a real `identity-store` binary over HTTP: the
 //! path a phone with no computer takes, end to end.
 //!
 //! Ignored by default (it needs the binary):
@@ -260,7 +260,7 @@ fn phone(store: &Store, http: &Arc<Http>) -> (tempfile::TempDir, Arc<PhoneIdenti
 
 #[test]
 #[ignore = "runs the identity-store binary named by IDENTITY_STORE_BIN"]
-fn make_replace_and_restore_against_the_store_binary() {
+fn make_rotate_and_restore_against_the_store_binary() {
     let store = store();
     let http = Arc::new(Http {
         appends: Mutex::new(Vec::new()),
@@ -302,17 +302,17 @@ fn make_replace_and_restore_against_the_store_binary() {
     );
     eprintln!("naming the device to a published identity: {took:?}");
 
-    // Replace, on the same phone.
+    // Rotate, on the same phone.
     let steps = first.start_rotate(false).unwrap();
     steps.next().unwrap();
-    let replaced = steps
+    let rotated = steps
         .step(PhoneInput::TwelveWords {
             words: words.join(" "),
         })
         .unwrap();
     assert!(
-        matches!(replaced, PhoneScreen::MasterReplaced { index: 1, .. }),
-        "{replaced:?}"
+        matches!(rotated, PhoneScreen::MasterRotated { index: 1, .. }),
+        "{rotated:?}"
     );
 
     // Restore, on a second phone, locking the first one out.

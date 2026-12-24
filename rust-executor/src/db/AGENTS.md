@@ -8,7 +8,7 @@ with its own `impl Ad4mDb` block. Child modules can use the private `conn` field
 
 | File | Content |
 |---|---|
-| `rekey.rs` | The rows `identity.rekey` moves to the main agent's new DID: notification owners, the flow bookkeeping (`flow_replica_state`, `flow_fired_mark`); and the claims the old key made, which it forgets |
+| `rekey.rs` | The rows `identity.rekey` moves to the main agent's new DID: notification owners, the flow bookkeeping (`flow_replica_state`, `flow_fired_mark`), the tasks, AI sessions, compute log and payment requests owned by DID (also a tenant's rejoin); and the claims the old key made, which it forgets |
 | `grants.rs` | The `grants` table: one row per token the executor issued, read by `agent::grants`; plus `pending_grant_writes`, the durable notes of the end-of-grant journal (see `agent::grants`' module doc): one pending op per grant id, `delete` outranking `revoke` in the note and the in-memory map alike — a revoke never downgrades a pending delete (`note_pending_grant_writes`'s upsert keeps a `delete` over a `revoke`). A grant is ended in memory before any persistence attempt; each pass writes the note, then the grant's own change, then clears the note — the note is cleared only when that op or a stronger one landed (`clear_pending_grant_writes` takes the landed op, so a landed revoke drops no `delete` note), and the pass retries the note's insert as well as the write. `agent::grants::load` ends every grant with a note and drives the ops again. Only a crash between the in-memory end and the first landed note loses the end |
 | `endpoints.rs` | The `ai_endpoints` table (AI model servers: URL, key, protocol, capabilities, health). A model (`models`: `id, name, type, endpoint_id, remote_model, native_tools`) names its endpoint; `add_model` refuses an endpoint that does not exist and gives the endpoint the model type's capability. `ai_service::endpoints` calls them through `db_backend()` |
 | `model_migration.rs` | The one-time move of a `models` table with `api_*` / `local_*` columns: each API model gets the endpoint with its protocol, URL and key (one is created, named by the host), each local model is deleted with one warning line (and its default), the table is rebuilt, `model_status` dropped. An import of an old export goes through the same linking. Runs only inside `Ad4mDb` (startup, import) |
@@ -31,7 +31,12 @@ never `Ad4mDb` directly: `Ad4mDb::with_global_instance` is `#[cfg(test)]`.
   from that line.
 - `SharedDb` (shared mode) runs every domain method on the executor's own SQLite database.
   Only the key-value methods (`get`, `list`, `upsert`, `delete`) reach the platform Worker:
-  the users and perspective metadata that executors share, under `shared:platform`.
+  the users and perspective metadata that executors share, under `shared:platform`. A shared
+  user is the record `users/<did>` plus the index `user_emails/<email>` -> `{did}` (an account
+  with no email has no index entry).
+- `users` is keyed by `did`; `email` and `password_hash` are nullable. A table keyed by the old
+  `username` is rebuilt at open (`rebuild_users_keyed_by_did`): the username becomes the email,
+  a row with no DID is dropped.
 - A check that must hold under the same lock as a write (a flag read, then a write) is one
   trait method, which runs both in one `on_ad4m_db` call: see
   `record_flow_replica_pass_unless_torn_down`. Two trait calls take the lock twice.

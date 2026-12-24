@@ -90,7 +90,7 @@ pub struct FoldBytes {
     pub total: usize,
     /// `total` less the records of the keys revoked at the head: a device key's record with its
     /// strings and map entry, a master's record with its strings once a `rotate`
-    /// replaced it (`KeyRecord::revoked` set, for masters and device keys alike). The masters'
+    /// rotated it out (`KeyRecord::revoked` set, for masters and device keys alike). The masters'
     /// vector, the event hashes and the fixed part stay in it. The per-log budget bounds it at
     /// [`Settings::log_fold_bytes`], so revoking the keys a thief padded frees the budget.
     ///
@@ -174,6 +174,7 @@ pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState 
             .revoked_since
             .filter(|_| r.revoked.is_some_and(|at| at < seq)),
         bot: r.bot,
+        sign_in: r.sign_in,
     };
     let keys: BTreeMap<_, _> = state
         .keys

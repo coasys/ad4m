@@ -67,10 +67,24 @@ impl std::fmt::Display for PublishError {
     }
 }
 
+/// Whether the store refused a publish for want of a vouching token, or for one it did not take
+/// (`400 invalid: vouch-required`, `403 forbidden: "vouch"`). A fresh email check for the same
+/// pending DID gets a token the store takes: the vouching service answers the same note for the
+/// same address and DID, also after it redeemed the first token.
+pub fn needs_vouch(e: &ClientError) -> bool {
+    matches!(e, ClientError::Rpc(e)
+        if (e.code == 400 && e.message.starts_with("invalid: vouch-required"))
+            || (e.code == 403 && e.message.starts_with("forbidden: \"vouch\"")))
+}
+
 /// How a refused publish of a kept incept stands: `None` when trying again may work (the store or
-/// the executor did not answer, a rate limit, a head signed by a key this build does not trust);
-/// else why it never will, and whether this device's key is the reason.
+/// the executor did not answer, a rate limit, a head signed by a key this build does not trust, a
+/// vouching token missing or not taken: [`needs_vouch`]); else why it never will, and whether
+/// this device's key is the reason.
 pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
+    if needs_vouch(e) {
+        return None;
+    }
     match e {
         ClientError::Rpc(e) if e.code == 409 && e.message.starts_with("key-taken") => {
             Some(Refused {
@@ -91,7 +105,10 @@ pub fn refused_for_good(e: &ClientError, did: &str) -> Option<Refused> {
             })
         }
         ClientError::Rpc(e) if e.code == 400 || e.code == 403 => Some(Refused {
-            message: format!("The identity store refused {did}: {}", e.message),
+            message: format!(
+                "The identity store refused {did}. {}",
+                crate::rpc::refusal_sentence(e)
+            ),
             key_taken: false,
         }),
         ClientError::Fold(why) => Some(Refused {
@@ -128,8 +145,9 @@ impl Held<'_> {
         &self,
         executor: &ViaExecutor<R>,
         vault: &dyn Vault,
+        vouch_token: Option<&str>,
     ) -> Result<Option<Created>, PublishError> {
-        self.gate.finish_locked(executor, vault).await
+        self.gate.finish_locked(executor, vault, vouch_token).await
     }
 }
 
@@ -154,12 +172,16 @@ impl PublishGate {
     /// An incept this device can never publish, because its key already speaks for another
     /// identity, is forgotten. An incept the store has refused for good answers [`Refused`] at
     /// once, with no publish, until [`forget`](Self::forget).
+    ///
+    /// `vouch_token` goes with the incept ([`resume`]); a store that answers [`needs_vouch`] is
+    /// not remembered as refusing.
     pub async fn finish<R: ExecutorRpc>(
         &self,
         executor: &ViaExecutor<R>,
         vault: &dyn Vault,
+        vouch_token: Option<&str>,
     ) -> Result<Option<Created>, PublishError> {
-        self.hold().await.finish(executor, vault).await
+        self.hold().await.finish(executor, vault, vouch_token).await
     }
 
     /// Waits for a publish that is running, then keeps the next one out until the guard is
@@ -200,6 +222,7 @@ impl PublishGate {
         &self,
         executor: &ViaExecutor<R>,
         vault: &dyn Vault,
+        vouch_token: Option<&str>,
     ) -> Result<Option<Created>, PublishError> {
         let kept = vault
             .pending_incepts()
@@ -222,7 +245,7 @@ impl PublishGate {
             }
         }
         log::info!("publishing an identity whose publish was not confirmed");
-        match resume(executor, vault).await {
+        match resume(executor, vault, vouch_token).await {
             Err(ClientError::HasIdentity(held)) => {
                 if let Some(incept) = own {
                     log::warn!(
@@ -248,5 +271,48 @@ impl PublishGate {
             }
             Ok(created) => Ok(created),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad4m_identity_client::RpcError;
+
+    #[test]
+    fn a_vouch_refusal_is_not_for_good() {
+        let did = "did:scid:coasys:1:x";
+        for (code, message) in [
+            (400, "invalid: vouch-required"),
+            (403, "forbidden: \"vouch\""),
+        ] {
+            let e = ClientError::Rpc(RpcError {
+                code,
+                message: message.into(),
+            });
+            assert!(needs_vouch(&e), "{message}");
+            assert!(refused_for_good(&e, did).is_none(), "{message}");
+        }
+        let other = ClientError::Rpc(RpcError {
+            code: 403,
+            message: "forbidden: \"pow\"".into(),
+        });
+        assert!(!needs_vouch(&other));
+        assert!(refused_for_good(&other, did).is_some());
+    }
+
+    #[test]
+    fn a_400_refusal_is_for_good_and_does_not_say_try_again() {
+        let e = ClientError::Rpc(RpcError {
+            code: 400,
+            message: "invalid: malformed".into(),
+        });
+        let refused = refused_for_good(&e, "did:scid:coasys:1:x").expect("a 400 is for good");
+        assert!(
+            !refused.message.to_lowercase().contains("try again")
+                && !refused.message.contains("Discard"),
+            "{}",
+            refused.message
+        );
     }
 }

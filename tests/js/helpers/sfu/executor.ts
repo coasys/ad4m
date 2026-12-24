@@ -68,6 +68,8 @@ export interface ExecutorConfig {
   extraArgs?: string[];
   /** When set, the executor's stdout + stderr are written to this file. */
   logPath?: string;
+  /** Added to the executor's environment, e.g. `TenantFactory.executorEnv()`. */
+  env?: Record<string, string>;
 }
 
 export interface ExecutorInstance {
@@ -205,7 +207,7 @@ export async function startExecutor(
   ], {
     stdio: ["pipe", "pipe", "pipe"],
     // Ends with this process, however it ends (see spawnExecutor in utils/utils.ts).
-    env: { ...process.env, RUST_LOG: "info", AD4M_EXIT_WITH_PARENT: "true" },
+    env: { ...process.env, RUST_LOG: "info", AD4M_EXIT_WITH_PARENT: "true", ...config.env },
   });
 
   if (config.logPath) {

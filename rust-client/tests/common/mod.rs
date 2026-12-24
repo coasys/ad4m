@@ -102,7 +102,7 @@ fn start(admin_credential: Option<&str>) -> Option<Executor> {
             "init",
             "--data-path",
             data.path().to_str().unwrap(),
-            "--network-bootstrap-seed",
+            "--bootstrap-seed",
             seed.to_str().unwrap(),
         ])
         .stdout(Stdio::null())

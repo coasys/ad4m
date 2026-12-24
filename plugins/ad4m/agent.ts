@@ -49,7 +49,7 @@ export function closeMarkingClients(): void {
 
 /**
  * External mode's mark: only an account of the plugin's own, a user on the executor
- * (`auth_status`'s principal `"user"`, which the multi-user login makes). A capability token
+ * (`auth_status`'s principal `"user"`, which a key login makes). A capability token
  * acts as the executor's main agent (`"app"`), and that agent may be a person, so it is left as
  * it is. `connect` makes the client only when it is needed, and it is closed after. Returns
  * whether it tried.

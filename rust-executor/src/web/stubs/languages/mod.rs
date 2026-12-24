@@ -15,6 +15,8 @@ pub mod error;
 pub mod language;
 #[path = "../../../languages/literal.rs"]
 pub mod literal;
+#[path = "../../../languages/mount_types.rs"]
+pub mod mount_types;
 #[path = "../../../languages/report.rs"]
 pub mod report;
 
@@ -53,6 +55,7 @@ pub struct SystemLanguageAddresses {
     pub agent_language: Option<String>,
     pub neighbourhood_language: Option<String>,
     pub perspective_language: Option<String>,
+    pub file_storage_language: Option<String>,
 }
 
 /// `LanguageController` without runtimes: it loads nothing and every call is an error.
@@ -96,6 +99,16 @@ impl LanguageController {
 
     pub async fn language_by_address(address: Address) -> Result<Option<Language>, AnyError> {
         Err(unavailable(&address).into())
+    }
+
+    /// No language runs, so no expression answers an interaction.
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _interaction: &crate::types::InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(unavailable(url))
     }
 
     pub fn parse_expr_url(url: &str) -> Result<(String, String), LanguageError> {

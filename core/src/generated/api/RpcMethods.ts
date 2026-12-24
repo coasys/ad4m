@@ -46,8 +46,19 @@ import type { ClaimOfferResult } from "./ClaimOfferResult";
 import type { ComputeLogEntry } from "./ComputeLogEntry";
 import type { CosignInceptParams } from "./CosignInceptParams";
 import type { CreateExpressionRequest } from "./CreateExpressionRequest";
+import type { CreateInviteParams } from "./CreateInviteParams";
+import type { CreateInviteResult } from "./CreateInviteResult";
 import type { CreatePerspectiveRequest } from "./CreatePerspectiveRequest";
-import type { CreateUserRequest } from "./CreateUserRequest";
+import type { DataChunk } from "./DataChunk";
+import type { DataExportChunkParams } from "./DataExportChunkParams";
+import type { DataExportPrepareParams } from "./DataExportPrepareParams";
+import type { DataExportPrepared } from "./DataExportPrepared";
+import type { DataImportBeginParams } from "./DataImportBeginParams";
+import type { DataImportBegun } from "./DataImportBegun";
+import type { DataImportChunkParams } from "./DataImportChunkParams";
+import type { DataImportChunked } from "./DataImportChunked";
+import type { DataImportCommitParams } from "./DataImportCommitParams";
+import type { DataImported } from "./DataImported";
 import type { DecoratedLinkExpression } from "./DecoratedLinkExpression";
 import type { DecoratedPerspective } from "./DecoratedPerspective";
 import type { DeleteRequestParams } from "./DeleteRequestParams";
@@ -78,6 +89,12 @@ import type { FriendsListRequest } from "./FriendsListRequest";
 import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
 import type { HolderFact } from "./HolderFact";
+import type { HostInfo } from "./HostInfo";
+import type { HostJoinStatus } from "./HostJoinStatus";
+import type { HostJoinStatusParams } from "./HostJoinStatusParams";
+import type { HostLeaveParams } from "./HostLeaveParams";
+import type { HostPolicyPatch } from "./HostPolicyPatch";
+import type { HostPolicyView } from "./HostPolicyView";
 import type { HostRate } from "./HostRate";
 import type { HostingInfoResult } from "./HostingInfoResult";
 import type { HostingRequestPaymentResult } from "./HostingRequestPaymentResult";
@@ -92,9 +109,12 @@ import type { InboxPutParams } from "./InboxPutParams";
 import type { InboxStored } from "./InboxStored";
 import type { InteractionMeta } from "./InteractionMeta";
 import type { InterpretationOverlaysParams } from "./InterpretationOverlaysParams";
+import type { InviteView } from "./InviteView";
 import type { JoinAccepted } from "./JoinAccepted";
 import type { JoinCancelled } from "./JoinCancelled";
 import type { JoinNeighbourhoodRequest } from "./JoinNeighbourhoodRequest";
+import type { JoinRequest } from "./JoinRequest";
+import type { JoinResult } from "./JoinResult";
 import type { JoinStatus } from "./JoinStatus";
 import type { JoinStatusParams } from "./JoinStatusParams";
 import type { JsonValue } from "./serde_json/JsonValue";
@@ -108,6 +128,7 @@ import type { LanguageLog } from "./LanguageLog";
 import type { LanguageMeta } from "./LanguageMeta";
 import type { LanguageRef } from "./LanguageRef";
 import type { LanguageWriteSettingsParams } from "./LanguageWriteSettingsParams";
+import type { LeaveResult } from "./LeaveResult";
 import type { LinkLanguageTemplatesRequest } from "./LinkLanguageTemplatesRequest";
 import type { LocalAiHardware } from "./LocalAiHardware";
 import type { LocalAiInstallParams } from "./LocalAiInstallParams";
@@ -120,6 +141,7 @@ import type { LogParams } from "./LogParams";
 import type { LogTail } from "./LogTail";
 import type { LogTailParams } from "./LogTailParams";
 import type { LoginWithKeyParams } from "./LoginWithKeyParams";
+import type { LoginWithKeyResult } from "./LoginWithKeyResult";
 import type { Model } from "./Model";
 import type { ModelStatus } from "./ModelStatus";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
@@ -193,7 +215,10 @@ import type { RecordKey } from "./RecordKey";
 import type { RecordParams } from "./RecordParams";
 import type { RecordPutParams } from "./RecordPutParams";
 import type { RecordStored } from "./RecordStored";
+import type { RedeemCodeParams } from "./RedeemCodeParams";
 import type { RegisterResult } from "./RegisterResult";
+import type { RemoveTenantParams } from "./RemoveTenantParams";
+import type { RemoveTenantResult } from "./RemoveTenantResult";
 import type { RenewSessionParams } from "./RenewSessionParams";
 import type { RenewedSession } from "./RenewedSession";
 import type { RequestCapabilityRequest } from "./RequestCapabilityRequest";
@@ -202,6 +227,7 @@ import type { RequestPosted } from "./RequestPosted";
 import type { RequestsParams } from "./RequestsParams";
 import type { ResetLogParams } from "./ResetLogParams";
 import type { ResolveParams } from "./ResolveParams";
+import type { RevokeInviteParams } from "./RevokeInviteParams";
 import type { RunAgentRequest } from "./RunAgentRequest";
 import type { RunInterpretationRequest } from "./RunInterpretationRequest";
 import type { RunInterpretationWithHarnessRequest } from "./RunInterpretationWithHarnessRequest";
@@ -214,6 +240,7 @@ import type { RuntimeInfo } from "./RuntimeInfo";
 import type { RuntimeNotificationIdParams } from "./RuntimeNotificationIdParams";
 import type { RuntimeSendFriendMessageParams } from "./RuntimeSendFriendMessageParams";
 import type { RuntimeSetFreeHostingEnabledParams } from "./RuntimeSetFreeHostingEnabledParams";
+import type { RuntimeUnytCommitParams } from "./RuntimeUnytCommitParams";
 import type { RuntimeUnytSendHotParams } from "./RuntimeUnytSendHotParams";
 import type { RuntimeUnytWalletHistoryParams } from "./RuntimeUnytWalletHistoryParams";
 import type { RuntimeUpdateNotificationParams } from "./RuntimeUpdateNotificationParams";
@@ -257,6 +284,8 @@ import type { SignSessionStatementParams } from "./SignSessionStatementParams";
 import type { SignedHead } from "./SignedHead";
 import type { SignedKeyStatement } from "./SignedKeyStatement";
 import type { StoredRecord } from "./StoredRecord";
+import type { TenantUsage } from "./TenantUsage";
+import type { TenantView } from "./TenantView";
 import type { TrustedAgentsWrapper } from "./TrustedAgentsWrapper";
 import type { UnlockAgentRequest } from "./UnlockAgentRequest";
 import type { UnwrapRecordKeyParams } from "./UnwrapRecordKeyParams";
@@ -265,18 +294,11 @@ import type { UnytJoinResult } from "./UnytJoinResult";
 import type { UnytStatus } from "./UnytStatus";
 import type { UnytVersionInfo } from "./UnytVersionInfo";
 import type { UpdateProfileRequest } from "./UpdateProfileRequest";
-import type { UserCreationResult } from "./UserCreationResult";
 import type { UserStatistics } from "./UserStatistics";
-import type { UsersEmailParams } from "./UsersEmailParams";
-import type { UsersEmailTestParams } from "./UsersEmailTestParams";
-import type { UsersEmailTestResult } from "./UsersEmailTestResult";
-import type { UsersLoginParams } from "./UsersLoginParams";
-import type { UsersRequestVerificationParams } from "./UsersRequestVerificationParams";
+import type { UsersDidParams } from "./UsersDidParams";
 import type { UsersRevokeAllSessionsParams } from "./UsersRevokeAllSessionsParams";
 import type { UsersSetCreditsParams } from "./UsersSetCreditsParams";
-import type { UsersVerifyEmailParams } from "./UsersVerifyEmailParams";
 import type { ValidOutput } from "./ValidOutput";
-import type { VerificationRequestResult } from "./VerificationRequestResult";
 import type { VerifySignatureRequest } from "./VerifySignatureRequest";
 
 /** Every executor RPC method: its params and result. */
@@ -343,6 +365,11 @@ export interface RpcMethods {
   "ai.updateEndpoint": { params: AiUpdateEndpointParams; result: AiEndpoint };
   "ai.updateModel": { params: AiUpdateModelParams; result: boolean };
   "ai.updateTask": { params: AiUpdateTaskParams; result: AITask };
+  "data.exportChunk": { params: DataExportChunkParams; result: DataChunk };
+  "data.exportPrepare": { params: DataExportPrepareParams; result: DataExportPrepared };
+  "data.importBegin": { params: DataImportBeginParams; result: DataImportBegun };
+  "data.importChunk": { params: DataImportChunkParams; result: DataImportChunked };
+  "data.importCommit": { params: DataImportCommitParams; result: DataImported };
   "events.unwatch": { params: Record<string, never>; result: boolean };
   "events.watch": { params: Partial<Record<EventName, Array<string> | null>>; result: boolean };
   "expression.create": { params: CreateExpressionRequest; result: string };
@@ -351,6 +378,18 @@ export interface RpcMethods {
   "expression.getRaw": { params: ExpressionUrlRequest; result: string | null };
   "expression.interact": { params: ExpressionInteractRequest; result: string };
   "expression.interactions": { params: ExpressionUrlRequest; result: Array<InteractionMeta> };
+  "host.createInvite": { params: CreateInviteParams; result: CreateInviteResult };
+  "host.info": { params: Record<string, never>; result: HostInfo };
+  "host.join": { params: JoinRequest; result: JoinResult };
+  "host.joinStatus": { params: HostJoinStatusParams; result: HostJoinStatus };
+  "host.leave": { params: HostLeaveParams; result: LeaveResult };
+  "host.listInvites": { params: Record<string, never>; result: Array<InviteView> };
+  "host.policy": { params: Record<string, never>; result: HostPolicyView };
+  "host.removeTenant": { params: RemoveTenantParams; result: RemoveTenantResult };
+  "host.revokeInvite": { params: RevokeInviteParams; result: boolean };
+  "host.setPolicy": { params: HostPolicyPatch; result: HostPolicyView };
+  "host.tenants": { params: Record<string, never>; result: Array<TenantView> };
+  "host.usage": { params: Record<string, never>; result: TenantUsage };
   "hosting.info": { params: Record<string, never>; result: HostingInfoResult };
   "hosting.requestPayment": { params: RequestPaymentRequest; result: HostingRequestPaymentResult };
   "hosting.setHotWallet": { params: SetHotWalletAddressRequest; result: boolean };
@@ -490,9 +529,13 @@ export interface RpcMethods {
   "runtime.setUnytMembraneProof": { params: SetUnytMembraneProofRequest; result: boolean };
   "runtime.tlsDomain": { params: Record<string, never>; result: string | null };
   "runtime.unytAgentKey": { params: Record<string, never>; result: string };
+  "runtime.unytCommit": { params: RuntimeUnytCommitParams; result: string };
   "runtime.unytHotAgentPubkey": { params: Record<string, never>; result: string };
+  "runtime.unytIncomingProposals": { params: Record<string, never>; result: Array<JsonValue> };
+  "runtime.unytInitializeNetwork": { params: Record<string, never>; result: JsonValue };
   "runtime.unytJoin": { params: UnytJoinParams; result: UnytJoinResult };
   "runtime.unytReinstallDna": { params: Record<string, never>; result: boolean };
+  "runtime.unytReset": { params: Record<string, never>; result: string };
   "runtime.unytSendHot": { params: RuntimeUnytSendHotParams; result: string };
   "runtime.unytStatus": { params: Record<string, never>; result: UnytStatus };
   "runtime.unytVersionInfo": { params: Record<string, never>; result: UnytVersionInfo };
@@ -520,24 +563,20 @@ export interface RpcMethods {
   "sfu.startRoom": { params: SfuRoomParams; result: SfuRoomInfo };
   "sfu.status": { params: Record<string, never>; result: SfuStatus };
   "sfu.stopRoom": { params: SfuRoomParams; result: boolean };
-  "user.create": { params: CreateUserRequest; result: UserCreationResult };
   "user.credits": { params: UsersSetCreditsParams; result: boolean };
   "user.currentSession": { params: Record<string, never>; result: SessionInfo };
-  "user.emailTest": { params: UsersEmailTestParams; result: UsersEmailTestResult };
   "user.endAllSessions": { params: EndAllSessionsParams; result: EndedSessions };
   "user.freeAccess": { params: SetUserFreeAccessRequest; result: boolean };
   "user.list": { params: Record<string, never>; result: Array<UserStatistics> };
-  "user.login": { params: UsersLoginParams; result: string };
-  "user.loginWithKey": { params: LoginWithKeyParams; result: KeySessionResult };
+  "user.loginWithKey": { params: LoginWithKeyParams; result: LoginWithKeyResult };
   "user.logout": { params: Record<string, never>; result: boolean };
   "user.multiUserEnabled": { params: Record<string, never>; result: boolean };
+  "user.redeemCode": { params: RedeemCodeParams; result: KeySessionResult };
   "user.renewSession": { params: RenewSessionParams; result: RenewedSession };
-  "user.requestVerification": { params: UsersRequestVerificationParams; result: VerificationRequestResult };
   "user.revokeAllSessions": { params: UsersRevokeAllSessionsParams; result: boolean };
   "user.sessionChallenge": { params: Record<string, never>; result: SessionChallenge };
   "user.setMultiUserEnabled": { params: SetMultiUserRequest; result: boolean };
-  "user.verifyEmail": { params: UsersVerifyEmailParams; result: string };
-  "user.wallet": { params: UsersEmailParams; result: string };
+  "user.wallet": { params: UsersDidParams; result: string };
 }
 
 export type RpcMethod = keyof RpcMethods;
@@ -569,6 +608,12 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "expression.getMany",
   "expression.getRaw",
   "expression.interactions",
+  "host.info",
+  "host.joinStatus",
+  "host.listInvites",
+  "host.policy",
+  "host.tenants",
+  "host.usage",
   "hosting.info",
   "hosting.wallet",
   "hosting.walletHistory",
@@ -626,6 +671,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "runtime.outbox",
   "runtime.tlsDomain",
   "runtime.unytHotAgentPubkey",
+  "runtime.unytIncomingProposals",
   "runtime.unytStatus",
   "runtime.unytVersionInfo",
   "runtime.unytWalletBalance",
@@ -657,6 +703,10 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "ai.pullModel",
   "ai.removeEndpoint",
   "ai.updateEndpoint",
+  "data.exportPrepare",
+  "data.importCommit",
+  "host.leave",
+  "host.removeTenant",
   "language.applyTemplate",
   "language.applyTemplateLocal",
   "language.publish",
@@ -667,9 +717,13 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.runInterpretationWithHarness",
   "runtime.importData",
   "runtime.restartHolochain",
+  "runtime.unytCommit",
   "runtime.unytHotAgentPubkey",
+  "runtime.unytIncomingProposals",
+  "runtime.unytInitializeNetwork",
   "runtime.unytJoin",
   "runtime.unytReinstallDna",
+  "runtime.unytReset",
   "runtime.unytSendHot",
   "runtime.unytStatus",
   "runtime.unytWalletBalance",
