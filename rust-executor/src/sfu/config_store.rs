@@ -24,7 +24,7 @@ use tokio::time::Instant;
 
 use crate::agent::{did_for_context, AgentContext};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkStatus};
+use crate::types::{Link, LinkExpression, LinkStatus};
 
 use super::config_policy::config_links_query;
 pub(crate) use super::config_policy::neighbourhood_perspective;
@@ -311,7 +311,7 @@ mod tests {
     use super::super::config_policy::{creators_latest, from_literal};
     use super::super::MAX_MESH_PARTICIPANTS;
     use super::*;
-    use crate::types::DecoratedExpressionProof;
+    use crate::types::{DecoratedExpressionProof, DecoratedLinkExpression};
 
     fn link(author: &str, timestamp: &str, target: String, valid: bool) -> DecoratedLinkExpression {
         DecoratedLinkExpression {
