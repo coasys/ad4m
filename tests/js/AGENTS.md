@@ -15,6 +15,8 @@ The integration tests are in `tests/js`. Four suites, one CI job each:
 | `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`); then `perspective.status` and `perspective.languageLog` with two managed agents on one multi-user executor and a third on a second executor (`tests/js/tests/perspective-status.test.ts`, `pnpm run test-perspective-status`) |
 | `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
 
+The identity suites (`pnpm run test-main-identity`, which runs `test-identity`) start a real identity store and one executor for each person. `tests/identity-vrc.test.ts` makes a relationship credential between two executors. `tests/identity-discovery.test.ts` (`pnpm run test-identity-discovery`) puts three executors in a line (A knows B, B knows C, each pair by a real credential exchange) and asks along it: the test carries the sealed texts between the executors, as an app does, and reads every perspective to show that no executor stored the ask or the path. A bare `test-identity-discovery` needs `pnpm run prepare-test-local` first.
+
 Where a two-executor test belongs: if it only needs one executor to see
 languages, neighbourhoods or agent profiles the other published, the local
 suite — `startExecutor` points the local language-language, neighbourhood store

@@ -68,6 +68,12 @@ import type { DeviceRequest } from "./DeviceRequest";
 import type { DeviceView } from "./DeviceView";
 import type { DidResolutionResult } from "./DidResolutionResult";
 import type { DiscoveredModel } from "./DiscoveredModel";
+import type { DiscoveryAskParams } from "./DiscoveryAskParams";
+import type { DiscoveryAsked } from "./DiscoveryAsked";
+import type { DiscoveryConsent } from "./DiscoveryConsent";
+import type { DiscoveryOpenAsk } from "./DiscoveryOpenAsk";
+import type { DiscoveryReceiveParams } from "./DiscoveryReceiveParams";
+import type { DiscoveryReceived } from "./DiscoveryReceived";
 import type { EmbedRequest } from "./EmbedRequest";
 import type { EndAllSessionsParams } from "./EndAllSessionsParams";
 import type { EndPreparedParams } from "./EndPreparedParams";
@@ -409,6 +415,11 @@ export interface RpcMethods {
   "identity.custodyStatus": { params: Record<string, never>; result: DeviceKeys };
   "identity.deleteRequest": { params: DeleteRequestParams; result: boolean };
   "identity.devices": { params: Record<string, never>; result: Array<DeviceView> };
+  "identity.discoveryAsk": { params: DiscoveryAskParams; result: DiscoveryAsked };
+  "identity.discoveryAsks": { params: Record<string, never>; result: Array<DiscoveryOpenAsk> };
+  "identity.discoveryConsent": { params: Record<string, never>; result: Array<DiscoveryConsent> };
+  "identity.discoveryReceive": { params: DiscoveryReceiveParams; result: DiscoveryReceived };
+  "identity.discoverySetConsent": { params: DiscoveryConsent; result: DiscoveryConsent };
   "identity.endPrepared": { params: EndPreparedParams; result: PreparedEnded };
   "identity.inbox": { params: Record<string, never>; result: Array<InboxEntry> };
   "identity.inboxAck": { params: InboxAckParams; result: boolean };
@@ -630,6 +641,8 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "hosting.walletHistory",
   "identity.custodyStatus",
   "identity.devices",
+  "identity.discoveryAsks",
+  "identity.discoveryConsent",
   "identity.inbox",
   "identity.inboxSealed",
   "identity.keyOwner",

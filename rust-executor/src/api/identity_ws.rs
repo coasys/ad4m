@@ -27,6 +27,10 @@ use crate::identity::types::{
     StoredRecord, UnwrapRecordKeyParams, VrcCheckParams, VrcOffer, VrcProposeParams,
     VrcReceiveParams, VrcReceived, VrcSealed, VrcVerdict,
 };
+use crate::identity::types::{
+    DiscoveryAskParams, DiscoveryAsked, DiscoveryConsent, DiscoveryOpenAsk, DiscoveryReceiveParams,
+    DiscoveryReceived,
+};
 use crate::types::RequestContext;
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, WsRpcError> {
@@ -422,6 +426,53 @@ async fn vrc_check(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, Ws
     answer(crate::identity::service()?.vrc_check(&p).await?)
 }
 
+/// `identity.discoveryConsent`: what this person lets contacts' asks do, by context.
+async fn discovery_consent(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(
+        crate::identity::service()?
+            .discovery_consents(&ctx.acts_as())
+            .await?,
+    )
+}
+
+/// `identity.discoverySetConsent`: turns `relay` and `introduce` on or off for one context.
+async fn discovery_set_consent(
+    params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let p: DiscoveryConsent = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .discovery_set_consent(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.discoveryAsk`: asks each contact of a context who they know.
+async fn discovery_ask(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: DiscoveryAskParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .discovery_ask(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.discoveryReceive`: opens a sealed discovery message and answers it as consent allows.
+async fn discovery_receive(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: DiscoveryReceiveParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .discovery_receive(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.discoveryAsks`: the asks of this agent that wait for answers.
+async fn discovery_asks(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(crate::identity::service()?.discovery_asks(&ctx.acts_as())?)
+}
+
 /// The `identity.*` methods and their guards.
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // This agent's identity: a key log is public, the agent's own status is its session's.
@@ -565,6 +616,27 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<VrcCheckParams, VrcVerdict>("identity.vrcCheck", vrc_check)
         .read()
         .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
+    // Discovery by trust: asking and answering sign with this device's key and use the
+    // credentials the app passes, and the consent is the person's, so these follow the
+    // credential calls.
+    map.method::<DiscoveryAskParams, DiscoveryAsked>("identity.discoveryAsk", discovery_ask)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<DiscoveryReceiveParams, DiscoveryReceived>(
+        "identity.discoveryReceive",
+        discovery_receive,
+    )
+    .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<DiscoveryConsent, DiscoveryConsent>(
+        "identity.discoverySetConsent",
+        discovery_set_consent,
+    )
+    .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<NoParams, Vec<DiscoveryConsent>>("identity.discoveryConsent", discovery_consent)
+        .read()
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
+    map.method::<NoParams, Vec<DiscoveryOpenAsk>>("identity.discoveryAsks", discovery_asks)
+        .read()
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
 }
 
 #[cfg(test)]
@@ -665,6 +737,26 @@ mod tests {
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
             ),
             ("identity.devices", cap(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.discoveryAsk",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.discoveryAsks",
+                user_or_operator(&AGENT_READ_CAPABILITY),
+            ),
+            (
+                "identity.discoveryConsent",
+                user_or_operator(&AGENT_READ_CAPABILITY),
+            ),
+            (
+                "identity.discoveryReceive",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.discoverySetConsent",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             ("identity.endPrepared", format!("{:?}", Guard::Operator)),
             ("identity.inbox", format!("{:?}", Guard::Operator)),
             ("identity.inboxAck", format!("{:?}", Guard::Operator)),
@@ -765,6 +857,20 @@ mod tests {
                     "ciphertext": "c", "signer": "d1", "sig": "z",
                 } }),
             ),
+            ("identity.discoveryAsks", serde_json::json!({})),
+            ("identity.discoveryConsent", serde_json::json!({})),
+            (
+                "identity.discoveryAsk",
+                serde_json::json!({ "context": "friend", "hops": 1, "vrcs": [] }),
+            ),
+            (
+                "identity.discoveryReceive",
+                serde_json::json!({ "sealed": "s", "vrcs": [] }),
+            ),
+            (
+                "identity.discoverySetConsent",
+                serde_json::json!({ "context": "friend", "relay": true, "introduce": false }),
+            ),
             ("identity.vrcOffer", serde_json::json!({})),
             (
                 "identity.vrcPropose",
@@ -807,6 +913,8 @@ mod tests {
             [
                 "identity.custodyStatus",
                 "identity.devices",
+                "identity.discoveryAsks",
+                "identity.discoveryConsent",
                 "identity.inbox",
                 "identity.inboxSealed",
                 "identity.keyOwner",

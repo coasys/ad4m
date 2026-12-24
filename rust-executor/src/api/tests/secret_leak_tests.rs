@@ -240,6 +240,15 @@ fn params(method: &str, fx: &Fixture) -> Value {
         "identity.resolve" => {
             json!({ "didUrl": "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG" })
         }
+        "identity.vrcCheck" => json!({ "vrc": {
+            "id": "Qm",
+            "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B",
+            "context": "friend", "issuedMs": 1, "nonce": "n",
+            "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
+            "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
+        } }),
+        "identity.discoveryAsk" => json!({ "context": "leak", "hops": 1, "vrcs": [] }),
+        "identity.discoveryReceive" => json!({ "sealed": "leak", "vrcs": [] }),
         "identity.joinStatus" => json!({ "offerId": "leak-offer" }),
         "host.joinStatus" => json!({ "joinHandle": "leak-join" }),
         "identity.keyOwner" => json!({ "key": "z6MkLeak" }),

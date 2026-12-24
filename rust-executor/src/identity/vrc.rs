@@ -73,15 +73,15 @@ static OFFERS: Lazy<Mutex<HashMap<String, OpenOffer>>> = Lazy::new(Default::defa
 static PROPOSALS: Lazy<Mutex<HashMap<String, OpenProposal>>> = Lazy::new(Default::default);
 
 /// An internal error from anything that prints.
-fn internal(e: impl ToString) -> WsRpcError {
+pub(super) fn internal(e: impl ToString) -> WsRpcError {
     WsRpcError::internal(e.to_string())
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -111,7 +111,7 @@ fn vrc_error(e: VrcError) -> WsRpcError {
     error(409, format!("vrc-{code}: {e}"))
 }
 
-fn to_core(v: &Vrc) -> Result<CoreVrc, WsRpcError> {
+pub(super) fn to_core(v: &Vrc) -> Result<CoreVrc, WsRpcError> {
     convert(v).map_err(|e| WsRpcError::bad_request(format!("vrc: {e}")))
 }
 
@@ -120,7 +120,7 @@ fn from_core(v: &CoreVrc) -> Result<Vrc, WsRpcError> {
 }
 
 /// A log the check reads and the seq it is trusted up to.
-type Held = (KelChain, u64);
+pub(super) type Held = (KelChain, u64);
 
 fn lookup_of<'a>(held: &'a [Held]) -> ChainLookup<'a> {
     held.iter().fold(ChainLookup::new(), |l, (chain, seq)| {
@@ -138,7 +138,7 @@ fn end_in(terms: &VrcTerms, did: &str) -> Result<End, WsRpcError> {
 impl IdentityService {
     /// The trusted log of `did` after a refresh that may fail: a store that does not answer
     /// leaves the cached log. `None` when the executor holds no trusted log of it.
-    async fn held_log(&self, did: &str) -> Result<Option<Held>, WsRpcError> {
+    pub(super) async fn held_log(&self, did: &str) -> Result<Option<Held>, WsRpcError> {
         if let Err(e) = self.cache.refresh(self.backend.as_ref(), did).await {
             log::info!("identity: vrc: refresh of {did} failed ({e}); reading the cache");
         }
@@ -149,7 +149,10 @@ impl IdentityService {
     }
 
     /// This agent's own end: where its device key stands, and its log up to the trusted seq.
-    async fn own_end(&self, agent: &AgentContext) -> Result<(DevicePosition, Held), WsRpcError> {
+    pub(super) async fn own_end(
+        &self,
+        agent: &AgentContext,
+    ) -> Result<(DevicePosition, Held), WsRpcError> {
         let position = self.bound_position(agent).await?;
         let held = self
             .held_log(&position.did)
@@ -459,7 +462,7 @@ impl IdentityService {
 }
 
 /// `payload` sealed to the enc key `enc` of device key `key_id` of identity `did`.
-fn seal_to(
+pub(super) fn seal_to(
     enc: &str,
     did: &str,
     key_id: &str,
@@ -474,7 +477,7 @@ fn seal_to(
 }
 
 /// Opens `sealed` with the wallet key of `agent`.
-fn open_for(
+pub(super) fn open_for(
     agent: &AgentContext,
     position: &DevicePosition,
     sealed: &str,

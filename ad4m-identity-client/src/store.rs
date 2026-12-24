@@ -1646,6 +1646,9 @@ impl ViaStore {
                             InboxBody::OfferTicket { .. } => "offer-ticket",
                             InboxBody::VrcProposal(_) => "vrc-proposal",
                             InboxBody::VrcAccept { .. } => "vrc-accept",
+                            InboxBody::DiscoveryAsk { .. } => "discovery-ask",
+                            InboxBody::DiscoveryAnswer { .. } => "discovery-answer",
+                            InboxBody::DiscoveryRoute { .. } => "discovery-route",
                         };
                         entries.push(json!({
                             "id": id,
@@ -1745,7 +1748,12 @@ impl ViaStore {
         let scid = match &payload.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
             // A pre-join address holds linking messages only.
-            InboxBody::Master { .. } | InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {
+            InboxBody::Master { .. }
+            | InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {
                 self.ack_pre(pre, &id).await;
                 return Ok(None);
             }
@@ -2121,7 +2129,11 @@ impl Drop for Opened {
             InboxBody::Master { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
             // Signed terms and a credential: nothing secret.
-            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {}
+            InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {}
         }
     }
 }

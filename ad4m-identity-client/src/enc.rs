@@ -182,7 +182,10 @@ pub(crate) fn take_from(
                     }
                     InboxBody::OfferTicket(_)
                     | InboxBody::VrcProposal(_)
-                    | InboxBody::VrcAccept { .. } => None,
+                    | InboxBody::VrcAccept { .. }
+                    | InboxBody::DiscoveryAsk { .. }
+                    | InboxBody::DiscoveryAnswer { .. }
+                    | InboxBody::DiscoveryRoute { .. } => None,
                 };
                 match master {
                     Some(master) => {
@@ -332,6 +335,9 @@ impl<R: ExecutorRpc> WithEncKey<R> {
                 InboxBody::OfferTicket(_) => "offer-ticket",
                 InboxBody::VrcProposal(_) => "vrc-proposal",
                 InboxBody::VrcAccept { .. } => "vrc-accept",
+                InboxBody::DiscoveryAsk { .. } => "discovery-ask",
+                InboxBody::DiscoveryAnswer { .. } => "discovery-answer",
+                InboxBody::DiscoveryRoute { .. } => "discovery-route",
             };
             entries.push(json!({
                 "id": message.id,
