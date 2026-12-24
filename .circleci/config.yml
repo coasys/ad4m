@@ -10,11 +10,23 @@ parameters:
   run-nightly-llm:
     type: boolean
     default: false
-  # The WE branch, tag or full commit the nightly `coasys-spaces` job tests with this commit's
-  # executor and SDK.
+  # The WE branch, tag or full commit the nightly `coasys-spaces` job (and `we-views`) tests with
+  # this commit's executor and SDK.
   we-ref:
     type: string
     default: dev
+  # Starts only the `we-views` workflow (the view coverage suite) on the branch: the API request of
+  # .circleci/AGENTS.md with this set true. The build-and-test and nightly workflows do not start.
+  run-we-views:
+    type: boolean
+    default: false
+  # The view groups and sizes of that by-hand run, comma separated; empty runs all.
+  we-views-groups:
+    type: string
+    default: ""
+  we-views-sizes:
+    type: string
+    default: ""
   # The fingerprint (SHA256:... or MD5 aa:bb:...) of the write deploy key for
   # coasys/ad4m-wind-tunnel, added under Project Settings → SSH Keys → Additional SSH Keys
   # (hostname github.com). The nightly jobs push their performance history with it
@@ -847,6 +859,12 @@ jobs:
           # feed-scale job's skip, data dir and calls to the performance history.
           name: Test feed-scale.sh
           command: bash scripts/feed-scale.test.sh
+      - run:
+          # Fake WE suite, fake scripts/perf, local git repo as WE with and without the baseline
+          # branch, a fake link server; about ten seconds. The we-views job's skip, the suite's
+          # arguments and environment, the baseline fetch and the calls to the performance history.
+          name: Test we-views.sh
+          command: bash scripts/we-views.test.sh
       - run:
           # Fake sudo and apt, no root, no network; about a second. The browser libraries'
           # install waits while another job on the runner host holds apt's lock.
@@ -2421,6 +2439,119 @@ jobs:
           path: test-artifacts
           destination: unyt-billing-logs
 
+  # Every view of the Coasys app, at the desktop and the phone size, in a fixed world, on this
+  # commit's executor (WE apps/we-web/e2e/views/, `pnpm e2e views`). Checks (roles, counts, urls, no
+  # console error) fail the job; screenshots are compared with the baselines on the orphan branch
+  # `we-view-baselines` of WE and never fail it. The suite lives in WE because it drives WE's UI; this
+  # job runs it with this commit's executor and SDK, as coasys-spaces does, and WE comes from the
+  # `we-ref` parameter. No model and no GPU. By hand only for now (workflow `we-views`, pipeline
+  # parameter `run-we-views`); not in `nightly-llm-e2e`.
+  #
+  # The shell steps are in scripts/we-views.sh, which also runs by hand (`all`). The executor, SDK
+  # and WE steps are coasys-spaces.sh's, run in this job's work dir, as is the we-web build. The
+  # suite's data goes to the work dir, not /tmp (a shared tmpfs). `perf` hands metrics.json to scripts/perf/record. The job
+  # halts green when this ad4m commit, the WE commit and the selection already passed, unless `force`.
+  we-views:
+    parameters:
+      groups:
+        description: Comma separated view groups to run; empty runs all.
+        type: string
+        default: ""
+      sizes:
+        description: Comma separated sizes (desktop, phone, wide); empty runs all.
+        type: string
+        default: ""
+      force:
+        description: Run even when this commit pair and selection already passed.
+        type: boolean
+        default: false
+    machine: true
+    resource_class: coasys/marvin
+    environment:
+      PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: debian13-x64
+      PLAYWRIGHT_BROWSERS_PATH: /home/marvin/.cache/ms-playwright-debian13
+      WE_REF: << pipeline.parameters.we-ref >>
+      WE_VIEWS_GROUPS: << parameters.groups >>
+      WE_VIEWS_SIZES: << parameters.sizes >>
+      WE_VIEWS_FORCE: "<<# parameters.force >>1<</ parameters.force >>"
+      # Its own directory, which preflight empties: one we-views runs at a time on its work dir.
+      WE_VIEWS_ARTIFACTS: /home/marvin/.cache/ad4m-ci/we-views/artifacts
+      # The record's `pipeline` field (scripts/perf/record reads it from here only).
+      PERF_PIPELINE_NUMBER: << pipeline.number >>
+    steps:
+      - fix_workdir
+      - checkout
+      - setup_env
+      - run:
+          name: Skip if this ad4m commit, this WE commit and this selection already passed
+          command: |
+            rc=0
+            bash scripts/we-views.sh preflight || rc=$?
+            if [ "$rc" = 10 ]; then
+              circleci-agent step halt
+              exit 0
+            fi
+            exit "$rc"
+      - run:
+          name: Get the executor for this commit (published, else build)
+          command: bash scripts/we-views.sh executor
+          no_output_timeout: 30m
+      - run:
+          name: Build and pack core
+          command: bash scripts/we-views.sh sdk
+          no_output_timeout: 20m
+      - run:
+          name: Clone WE at we-ref and install it with this commit's SDK
+          command: bash scripts/we-views.sh we
+          no_output_timeout: 20m
+      - run:
+          name: Install Chromium's system libraries
+          command: |
+            ./tests/js/scripts/install-browser-deps.sh
+      - run:
+          name: Build we-web with the Coasys seed
+          command: bash scripts/we-views.sh build-web
+          no_output_timeout: 20m
+      - run:
+          # Read only: no baseline branch yet is a run with no baseline.
+          name: Fetch the screenshot baselines (we-view-baselines of WE)
+          command: bash scripts/we-views.sh baselines
+      - run:
+          # The step goes on after a failed suite, as in coasys-spaces: the history key loads only
+          # after the suite, and the artifacts and metrics of a red run are the point. The suite's
+          # status is in test.exit; the record step below fails the job on it. The suite stops at
+          # its own deadline (WE_VIEWS_DEADLINE_MIN) and the step at WE_VIEWS_TEST_TIMEOUT.
+          name: Run the views suite (WE pnpm e2e views)
+          command: bash scripts/we-views.sh test || true
+          no_output_timeout: 60m
+      - perf_history_key
+      - run:
+          # A failed run is recorded too (as failed), and only a passed one is judged.
+          name: Record the numbers in the performance history and check them
+          when: always
+          command: bash scripts/we-views.sh perf
+      - run:
+          # Fails the job unless the suite exited 0.
+          name: Record this commit pair and selection as passed
+          command: bash scripts/we-views.sh record
+      - run:
+          name: Stop what the run left and empty the data dir
+          when: always
+          command: bash scripts/we-views.sh cleanup
+      - store_artifacts:
+          when: always
+          path: /home/marvin/.cache/ad4m-ci/we-views/artifacts
+          destination: we-views
+      - store_test_results:
+          when: always
+          path: /home/marvin/.cache/ad4m-ci/we-views/artifacts
+      - perf_history_cleanup:
+          job: we-views
+      - run:
+          name: Summary
+          when: always
+          command: bash scripts/we-views.sh summary
+
   # How the server link language and the link server hold up as a room grows
   # (tests/js/tests/link-scale.test.ts): two executors in multi-user mode, no Holochain, one
   # link server, over loopback and over the throttling proxy's `wan` profile. Per profile and
@@ -2611,7 +2742,9 @@ workflows:
   version: 2
   build-and-test:
     when:
-      not: << pipeline.parameters.run-nightly-llm >>
+      and:
+        - not: << pipeline.parameters.run-nightly-llm >>
+        - not: << pipeline.parameters.run-we-views >>
     jobs:
       - build
       - plugin-ad4m-tests
@@ -2679,6 +2812,24 @@ workflows:
   # Each job has its own serial group, so a second trigger waits instead of
   # sharing ports, DIDs and the GPU with the first. llm-e2e and coasys-spaces
   # share one group (`nightly-llm`) so they do not run at once on that one slot.
+  # By hand, on a branch: only the view coverage suite and the build it needs (`run-we-views`, set
+  # in the API request of .circleci/AGENTS.md). The executor, identity-store and holder of the
+  # branch are built and published on the host, and `we-views` takes them from there. `force`
+  # makes it run though this commit pair already passed.
+  we-views:
+    when: << pipeline.parameters.run-we-views >>
+    jobs:
+      - build
+      - publish-executor:
+          requires:
+            - build
+      - we-views:
+          requires:
+            - publish-executor
+          force: true
+          groups: << pipeline.parameters.we-views-groups >>
+          sizes: << pipeline.parameters.we-views-sizes >>
+
   nightly-llm-e2e:
     when: << pipeline.parameters.run-nightly-llm >>
     jobs:
