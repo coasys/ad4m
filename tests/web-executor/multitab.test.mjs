@@ -56,6 +56,8 @@ async function echoLeader() {
       case 'boot': host.receive({ op: 'ready' }); break;
       case 'send': host.receive({ op: 'frame', cid: message.cid, text: `echo:${n}:${message.text}` }); break;
       case 'call': host.receive({ op: 'reply', id: message.id, ok: true, result: { call: message.call, boot: n } }); break;
+      // The real core answers a `close` with the connection's `closed` — the fake does too.
+      case 'close': host.receive({ op: 'closed', cid: message.cid, code: 1000, reason: 'closed' }); break;
     }
   }));
   host.boot();
@@ -329,6 +331,32 @@ test('a leader whose Worker dies releases the lock and follows the next leader',
   again.send('hi');
   const reply = await within(2000, nextMessage(again), 'echo from B');
   if (!/^echo:\d+:hi$/.test(reply)) fail(`reply ${reply}`);
+  b.close(); a.close();
+});
+
+test('a crashed follower: the leader drops its connections when its lock goes', async () => {
+  const n = names();
+  const a = startTab({ ...n, startLeader: echoLeader });
+  await within(2000, a.leading, 'leader A');
+  // B's lifetime lock is real, but its release is test-driven: `crash()` is the
+  // tab dying — the lock goes without `gone` or a channel close.
+  let crash;
+  const locks = {
+    request: (name, options, callback) => name.includes(':f:')
+      ? navigator.locks.request(name, options, () => new Promise((resolve) => { crash = resolve; }))
+      : navigator.locks.request(name, options, callback),
+  };
+  const b = startTab({ ...n, startLeader: echoLeader, locks });
+  const socket = new b.WorkerSocket('ws://x');
+  await within(2000, opened(socket), 'open');
+  socket.send('x');
+  await nextMessage(socket);
+  if (a.served !== 1) fail(`leader serves ${a.served}`);
+  const closed = closeOf(socket);
+  crash();
+  await within(2000, until(() => a.served === 0), 'leader drops the dead follower');
+  const close = await within(2000, closed, 'follower socket closed');
+  if (!close.code) fail('the follower\'s socket did not close');
   b.close(); a.close();
 });
 
