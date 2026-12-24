@@ -13,8 +13,8 @@ use crate::event::{DeviceKey, Event, KeyLife, Kind, Op};
 use crate::link::{ClaimView, Offer, OfferKind};
 use crate::policy::FormatError;
 use crate::{
-    commitment, derive_scid, did_of, verification_method, KelChain, KeyId, FORMAT, KEL_DOMAIN,
-    PROOF_PURPOSE, SCID_PLACEHOLDER,
+    commitment, derive_scid, did_of, policy_hash, verification_method, Approval, GuardianPolicy,
+    KelChain, KeyId, FORMAT, FORMAT_2, KEL_DOMAIN, PROOF_PURPOSE, SCID_PLACEHOLDER,
 };
 
 /// Hides where a key lives: memory, an OS keychain, an executor wallet.
@@ -60,10 +60,21 @@ fn after_head(chain: &KelChain) -> Result<(u64, Hash, String), BuildError> {
     Ok((head.seq + 1, head.hash, chain.id().clone()))
 }
 
+/// The event after the head, in the format of the log so far (a log never goes back to format 1
+/// once a format-2 event is in it).
 fn later(chain: &KelChain, op: Op) -> Result<Event, BuildError> {
+    let format = if chain.state().format >= 2 {
+        FORMAT_2
+    } else {
+        FORMAT
+    };
+    later_in(chain, format, op)
+}
+
+fn later_in(chain: &KelChain, format: &str, op: Op) -> Result<Event, BuildError> {
     let (seq, prev, scid) = after_head(chain)?;
     Ok(Event {
-        format: FORMAT.to_string(),
+        format: format.to_string(),
         scid,
         seq,
         prev: Some(prev),
@@ -136,6 +147,52 @@ pub fn unlink_unsigned(chain: &KelChain, key: &KeyId) -> Result<Event, BuildErro
             unlink: key.clone(),
         },
     )
+}
+
+/// A `guard` (format 2) after the head: commits the log to the policy that hashes to `recovery`.
+pub fn guard_unsigned(chain: &KelChain, recovery: &Hash) -> Result<Event, BuildError> {
+    later_in(
+        chain,
+        FORMAT_2,
+        Op::Guard {
+            recovery: recovery.clone(),
+        },
+    )
+}
+
+/// A `recover` (format 2) after the head, with no proof: reveals `policy`, hands the identity to
+/// `new_master` with the commitment `next`, and unlinks every active device key (the list the
+/// fold demands). `approvals` must be in ascending order of guardian.
+pub fn recover_unsigned(
+    chain: &KelChain,
+    policy: &GuardianPolicy,
+    new_master: &Multikey,
+    next: Hash,
+    approvals: Vec<Approval>,
+) -> Result<Event, BuildError> {
+    let unlink = chain
+        .state()
+        .keys
+        .values()
+        .filter(|r| r.revoked.is_none() && r.unlinked.is_none())
+        .map(|r| r.id.clone())
+        .collect();
+    later_in(
+        chain,
+        FORMAT_2,
+        Op::Recover {
+            policy: policy.clone(),
+            new_master: new_master.clone(),
+            next,
+            approvals,
+            unlink,
+        },
+    )
+}
+
+/// The commitment a `guard` carries for `policy`.
+pub fn guard_commitment(policy: &GuardianPolicy) -> Result<Hash, BuildError> {
+    Ok(policy_hash(policy)?)
 }
 
 /// A `rotate` that reveals `master` with its `salt`, commits to `next` (`None` ends the
@@ -306,6 +363,27 @@ pub fn rotate(
     let mut event = rotate_unsigned(chain, &key, salt, next, unlink)?;
     let id = chain.state().next_master_id();
     cosign(&mut event, &id, revealed)?;
+    Ok(event)
+}
+
+/// A `guard` signed by the current master key.
+pub fn guard(chain: &KelChain, master: &dyn Signer, recovery: &Hash) -> Result<Event, BuildError> {
+    let event = guard_unsigned(chain, recovery)?;
+    signed_by_master(chain, master, event)
+}
+
+/// A `recover` signed by the new master key, which takes the id `m<n+1>`. No key of the log
+/// signs it: the `approvals` are its authority.
+pub fn recover(
+    chain: &KelChain,
+    policy: &GuardianPolicy,
+    new_master: &dyn Signer,
+    next: Hash,
+    approvals: Vec<Approval>,
+) -> Result<Event, BuildError> {
+    let mut event = recover_unsigned(chain, policy, &new_master.key(), next, approvals)?;
+    let id = chain.state().next_master_id();
+    cosign(&mut event, &id, new_master)?;
     Ok(event)
 }
 

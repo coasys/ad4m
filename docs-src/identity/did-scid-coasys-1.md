@@ -259,6 +259,43 @@ Example: `{"format":"coasys/2","seq":5,...}` names format 2 at seq 5; `{"format"
 Nothing else is frozen across formats. The rules of format 1 (P1–P7, K1–K15) apply to the
 events of format 1; a later format defines its own for its events.
 
+#### Format 2: `guard` and `recover` (spike)
+
+Format 2 adds two ops, for social recovery by guardians. A build accepts format 2 only when it
+is built with the cargo feature `format-2`; every other build refuses a format-2 event with
+`Version`, and names it as a later format (above). Format 2 is not released.
+
+- **Hash.** The same as format 1: `multihash(SHA-256(JCS(event without proof)))`. The first
+  format-2 event has `prev` = the format-1 hash of the event before it. No earlier hash changes.
+- **Format.** The first event (`incept`) is format 1. Later events use the format of the log
+  or a higher one; a lower number is refused (`FormatDecrease`). `guard` and `recover` are
+  format-2 ops; under `coasys/1` they are unknown ops. The other ops (`add`, `revoke`,
+  `unlink`, `rotate`) keep their members and rules in format 2.
+- **`guard`.** `{"op":"guard","recovery":<hash>}`, signed by the current master. `recovery` is
+  `multihash(SHA-256(JCS(policy)))` of a guardian policy `{guardians, threshold, delayS, salt}`:
+  `guardians` are DIDs, sorted, without duplicates and without the owner's DID; `threshold` is
+  from 1 to the number of guardians; `delayS` is a number that the fold carries and does not
+  read; `salt` is 16 random bytes in base58btc. The policy stays private. A later `guard`
+  replaces the commitment.
+- **`recover`.** `{"op":"recover","policy":<policy>,"newMaster":<key>,"next":<hash>,
+  "approvals":[{"guardian":<DID>,"keyId":<id>,"sig":<base58btc>}],"unlink":[<key id>]}`. It has
+  no proof by a key of this log. Its one proof is by `newMaster`, with id `m<n>` of the master
+  that it adds. The fold checks, in this order: a `guard` is in force; the hash of `policy`
+  equals the latest `recovery`; the policy is valid; the approvals are by distinct guardians of
+  the policy, sorted by DID, none by the owner, and at least `threshold`; `newMaster` is a new
+  Ed25519 key; `unlink` lists exactly the device keys that are active before the event; the proof.
+  The event ends every device key (at its seq, as `unlink`), ends the master, adds `newMaster`
+  with commitment `next`, and clears the `guard`. The DID stays.
+- **Approval.** A guardian signs `JCS({scid, prev, newMaster, next})` in the domain
+  `coasys:recover-approval` (section 16) with a device key. The statement names the identity,
+  the head that the recover follows and the new keys, so an approval does not carry to another
+  identity, another head or another new master. A verifier gets the guardian's log (a
+  `LogLookup`) and checks that the key is a device key of the guardian that is listed and not
+  ended, and that the signature is valid. The fold checks the structure only; the guardians' logs
+  are checked by `verify_recover` (see `format-2-guardian-check.md`).
+- **`rotate`.** A `rotate` by the committed next key stays valid at any seq, also after a
+  `guard`: the 12 words win every race. A `rotate` does not clear a `guard`.
+
 ## 6. Key validity
 
 `fold` gives the state after the head: every master and device key with the seq that added it
@@ -811,7 +848,8 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
 `coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:inbox`, `coasys:inbox-read`,
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
-`coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
+`coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:recover-approval` (format 2,
+section 5: the approval of a guardian). These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`

@@ -1,0 +1,147 @@
+{
+  "description": "A format-2 log: a format-1 incept and add, then a guard (format 2) whose prev is the format-1 hash of the add. The state keeps recovery and guardSeq.",
+  "events": [
+    {
+      "add": [
+        {
+          "enc": "z6LSq19Ed8FjusXTacjMvxL5JredBYVA776NDWJwY4AtXCh1",
+          "id": "d1",
+          "sign": "z6Mktzx2zMXQ6soS15oayRRu97kUqzj1kLCq9w8e3CnEznxw"
+        }
+      ],
+      "format": "coasys/1",
+      "kind": "human",
+      "master": "z6MkhrDuFJhYAYuBnJK6CM4rST5A4YJKwZAZY346wNwa6ZiC",
+      "next": "QmeYVrbWxQvigwQWVpf2Jm4WPh2ep7ubcHh7z4mnhsQYcr",
+      "op": "incept",
+      "prev": null,
+      "proof": [
+        {
+          "cryptosuite": "eddsa-jcs-2022",
+          "domain": "coasys:kel",
+          "proofPurpose": "assertionMethod",
+          "proofValue": "z2ki1WFaLhM9wNk5EskEuP8E75e6YNTtMQnHFBCSPXa9Dw59QYv7FVxkmz3pVaHtvZ1yyyZjX9tbdjvZBBJpNYHuy",
+          "type": "DataIntegrityProof",
+          "verificationMethod": "did:scid:coasys:1:QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z#m0"
+        },
+        {
+          "cryptosuite": "eddsa-jcs-2022",
+          "domain": "coasys:kel",
+          "proofPurpose": "assertionMethod",
+          "proofValue": "z212ZaztmMFrsMb9AMbjAQbgdVyNpdAXC1q9tLr4QTZc4TQao2GjKKP1iBt4wVCMHxX2RM92sLGwpZNMcPdBYBFBA",
+          "type": "DataIntegrityProof",
+          "verificationMethod": "did:scid:coasys:1:QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z#d1"
+        }
+      ],
+      "scid": "QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z",
+      "seq": 0
+    },
+    {
+      "add": [
+        {
+          "enc": "z6LSn3xqYSeXbxNge5fruWoG7TkaMFAEJGV8Xdgm26ywh2ew",
+          "id": "d2",
+          "sign": "z6Mkf3BcSXdSNYyREodLjuZQKiQSxZB7zHGtcyvtZZTR686q"
+        }
+      ],
+      "coSig": "z3coSig",
+      "format": "coasys/1",
+      "offer": "offer",
+      "op": "add",
+      "prev": "QmQgKtqPN8eP51H9KQWAptfRXn5P99NWeX6hFZy4A6nWiW",
+      "proof": [
+        {
+          "cryptosuite": "eddsa-jcs-2022",
+          "domain": "coasys:kel",
+          "proofPurpose": "assertionMethod",
+          "proofValue": "z5wGfuTRDrzsqbVTbNw4Mh5DSdtjvh2vxP34E29uMX6eX8y7rmz71wEDEGjmzeUqi3z3zyoPADxVKVYRucEoTdaoz",
+          "type": "DataIntegrityProof",
+          "verificationMethod": "did:scid:coasys:1:QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z#m0"
+        }
+      ],
+      "scid": "QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z",
+      "seq": 1
+    },
+    {
+      "format": "coasys/2",
+      "op": "guard",
+      "prev": "QmdjB24iBQyh8tjTD4iYan3DJGyh6JVbtaaDi7j47FJVeu",
+      "proof": [
+        {
+          "cryptosuite": "eddsa-jcs-2022",
+          "domain": "coasys:kel",
+          "proofPurpose": "assertionMethod",
+          "proofValue": "zf7T7EwetLGaak9UgVJ2AsQBkEDoqq7GVPYzxCmSN71Qih1MMnx8pguxntpkWH5tiJobrgo2WrUQmN9ekEWoYFeN",
+          "type": "DataIntegrityProof",
+          "verificationMethod": "did:scid:coasys:1:QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z#m0"
+        }
+      ],
+      "recovery": "Qmb4KosbTLgraMEuFVS2G6VAMKcJ3PUQLurdMUK5yMwife",
+      "scid": "QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z",
+      "seq": 2
+    }
+  ],
+  "hashes": [
+    "QmQgKtqPN8eP51H9KQWAptfRXn5P99NWeX6hFZy4A6nWiW",
+    "QmdjB24iBQyh8tjTD4iYan3DJGyh6JVbtaaDi7j47FJVeu",
+    "QmUGypDtkB2C5a96bF286GpdPJ7uNpKgALxeg9mSejWkaX"
+  ],
+  "policy": {
+    "delayS": 86400,
+    "guardians": [
+      "did:scid:coasys:1:QmSoztcDkLwps6z4W7pW3DttSZuvgS7e2amk7Me843wi39",
+      "did:scid:coasys:1:QmXYUt6gD5yyUY5uCh2bihx5sjSgqnd9Kp2LVGnhrDZDz7",
+      "did:scid:coasys:1:QmbuMq1SqTNFdT8tKuKG1nhdgUQekWg7rsU4cGBGChg34b"
+    ],
+    "salt": "SFDvS6bfD2vxj4jpP7gBr3",
+    "threshold": 2
+  },
+  "policyHash": "Qmb4KosbTLgraMEuFVS2G6VAMKcJ3PUQLurdMUK5yMwife",
+  "state": {
+    "did": "did:scid:coasys:1:QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z",
+    "ended": false,
+    "format": 2,
+    "guardSeq": 2,
+    "keys": {
+      "d1": {
+        "added": 0,
+        "bot": false,
+        "enc": "z6LSq19Ed8FjusXTacjMvxL5JredBYVA776NDWJwY4AtXCh1",
+        "id": "d1",
+        "revoked": null,
+        "revokedSince": null,
+        "sign": "z6Mktzx2zMXQ6soS15oayRRu97kUqzj1kLCq9w8e3CnEznxw",
+        "signIn": false,
+        "unlinked": null
+      },
+      "d2": {
+        "added": 1,
+        "bot": false,
+        "enc": "z6LSn3xqYSeXbxNge5fruWoG7TkaMFAEJGV8Xdgm26ywh2ew",
+        "id": "d2",
+        "revoked": null,
+        "revokedSince": null,
+        "sign": "z6Mkf3BcSXdSNYyREodLjuZQKiQSxZB7zHGtcyvtZZTR686q",
+        "signIn": false,
+        "unlinked": null
+      }
+    },
+    "kind": "human",
+    "masters": [
+      {
+        "added": 0,
+        "bot": false,
+        "enc": null,
+        "id": "m0",
+        "revoked": null,
+        "revokedSince": null,
+        "sign": "z6MkhrDuFJhYAYuBnJK6CM4rST5A4YJKwZAZY346wNwa6ZiC",
+        "signIn": false,
+        "unlinked": null
+      }
+    ],
+    "next": "QmeYVrbWxQvigwQWVpf2Jm4WPh2ep7ubcHh7z4mnhsQYcr",
+    "recovery": "Qmb4KosbTLgraMEuFVS2G6VAMKcJ3PUQLurdMUK5yMwife",
+    "scid": "QmbFFB1xNgrmWJMUpKQPbzvcxkH6xhCTE1Q9iXNukYWi4Z"
+  }
+}

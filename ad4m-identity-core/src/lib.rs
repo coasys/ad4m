@@ -27,6 +27,7 @@ pub mod key_log_file;
 pub mod link;
 pub mod pow;
 pub mod record;
+pub mod recovery;
 pub mod requests;
 pub mod vouch;
 
@@ -65,6 +66,10 @@ pub use keys::{
     is_x25519_multikey, x25519_multikey_of, x25519_secret_of_ed25519, X25519Secret,
 };
 pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
+pub use recovery::{
+    approval_bytes, policy_hash, verify_recover, AppliedRecover, Approval, ChainLookup,
+    GuardianPolicy, KeyListing, LogLookup, LookupError, RecoverStatement, APPROVAL_DOMAIN,
+};
 pub use state::{KeyRecord, KeyState};
 #[cfg(feature = "build")]
 pub use vouch::sign_note;
@@ -72,6 +77,19 @@ pub use vouch::{verify_note, VouchNote, METHOD_EMAIL, VOUCH_DOMAIN};
 
 /// The format identifier every event carries.
 pub const FORMAT: &str = "coasys/1";
+/// The identifier of format 2: format 1 plus the ops `guard` and `recover`. A build takes it only
+/// with the `format-2` feature (spike); without it, `coasys/2` is a later format (`Format(Version)`).
+pub const FORMAT_2: &str = "coasys/2";
+
+/// The number of a format this build accepts: 1 for `coasys/1`, 2 for `coasys/2` with the
+/// `format-2` feature; `None` for any other string.
+pub fn format_number(format: &str) -> Option<u32> {
+    match format {
+        FORMAT => Some(1),
+        FORMAT_2 if cfg!(feature = "format-2") => Some(2),
+        _ => None,
+    }
+}
 /// The prefix of every identity.
 pub const DID_PREFIX: &str = "did:scid:coasys:1:";
 /// The value of `scid` in event #0 while its SCID is computed (spec section 4).
@@ -95,8 +113,26 @@ pub type KeyId = String;
 pub type KelChain = Chain<KelPolicy>;
 
 /// `ad4m_hash_chain::fold::<KelPolicy>`: order and links in the module, rules K1–K15 in `KelPolicy`.
+/// A log that holds a `recover` is refused with `ApprovalsUnchecked`: the guardians' keys sit in
+/// other logs, so [`fold_with`] checks it.
 pub fn fold(events: &[Event]) -> Result<KelChain, ChainError<FoldError>> {
-    ad4m_hash_chain::fold(&KelPolicy, events)
+    let chain = ad4m_hash_chain::fold(&KelPolicy, events)?;
+    if chain.state().recovers.is_empty() {
+        Ok(chain)
+    } else {
+        Err(ChainError::Policy(FoldError::ApprovalsUnchecked))
+    }
+}
+
+/// [`fold`] for logs that may hold a `recover`: the structure rules of `KelPolicy`, then
+/// [`verify_recover`] against `lookup`, the guardians' logs.
+pub fn fold_with(
+    events: &[Event],
+    lookup: &dyn LogLookup,
+) -> Result<KelChain, ChainError<FoldError>> {
+    let chain = ad4m_hash_chain::fold(&KelPolicy, events)?;
+    verify_recover(&chain, lookup).map_err(ChainError::Policy)?;
+    Ok(chain)
 }
 
 /// [`fold`] for a host's own stored, already-verified log only: events a host reads back from its
@@ -121,20 +157,56 @@ pub fn fold_stored(events: &[Event]) -> Result<KelChain, ChainError<FoldError>> 
     ad4m_hash_chain::fold_stored(&KelPolicy, events)
 }
 
-/// [`fold`] over events given as JSON: each one is parsed under the format-1 rules first, and a
+/// [`fold`] over events given as JSON: each one is parsed under the rules of its format first, and a
 /// parse refusal is `ChainError::Policy(FoldError)` (unknown op or field, float, big integer, …).
 pub fn fold_json(events: &[Value]) -> Result<KelChain, ChainError<FoldError>> {
     fold(&parse_events(events)?)
 }
 
+/// [`fold_with`] over events given as JSON.
+pub fn fold_json_with(
+    events: &[Value],
+    lookup: &dyn LogLookup,
+) -> Result<KelChain, ChainError<FoldError>> {
+    fold_with(&parse_events(events)?, lookup)
+}
+
 /// The module's `import` with `KelPolicy`: sorts by `seq`, answers `Appended`, `AlreadyHave`,
 /// `Gap` or `Fork`, and changes nothing unless it appended. `Appended` carries the events it
 /// appended: a caller stores those, never its own copies (a stripped twin hashes the same).
+/// A batch that appends a `recover` is refused with `ApprovalsUnchecked` and changes nothing:
+/// [`import_with`] checks the approvals.
 pub fn import(
     chain: &mut KelChain,
     events: &[Event],
 ) -> Result<ImportOutcome<Event>, ChainError<FoldError>> {
-    ad4m_hash_chain::import(chain, &KelPolicy, events)
+    if !events.iter().any(|e| matches!(e.op, Op::Recover { .. })) {
+        return ad4m_hash_chain::import(chain, &KelPolicy, events);
+    }
+    let mut trial = chain.clone();
+    let before = trial.state().recovers.len();
+    let outcome = ad4m_hash_chain::import(&mut trial, &KelPolicy, events)?;
+    if trial.state().recovers.len() > before {
+        return Err(ChainError::Policy(FoldError::ApprovalsUnchecked));
+    }
+    *chain = trial;
+    Ok(outcome)
+}
+
+/// [`import`] for batches that may hold a `recover`: the new events pass the structure rules,
+/// then the approvals of every new `recover` pass [`verify_recover`] against `lookup`. `chain`
+/// changes only when both hold.
+pub fn import_with(
+    chain: &mut KelChain,
+    events: &[Event],
+    lookup: &dyn LogLookup,
+) -> Result<ImportOutcome<Event>, ChainError<FoldError>> {
+    let mut trial = chain.clone();
+    let before = trial.state().recovers.len();
+    let outcome = ad4m_hash_chain::import(&mut trial, &KelPolicy, events)?;
+    recovery::check_recovers(&trial, before, lookup).map_err(ChainError::Policy)?;
+    *chain = trial;
+    Ok(outcome)
 }
 
 /// [`import`] over events given as JSON.
@@ -143,6 +215,15 @@ pub fn import_json(
     events: &[Value],
 ) -> Result<ImportOutcome<Event>, ChainError<FoldError>> {
     import(chain, &parse_events(events)?)
+}
+
+/// [`import_with`] over events given as JSON.
+pub fn import_json_with(
+    chain: &mut KelChain,
+    events: &[Value],
+    lookup: &dyn LogLookup,
+) -> Result<ImportOutcome<Event>, ChainError<FoldError>> {
+    import_with(chain, &parse_events(events)?, lookup)
 }
 
 fn parse_events(events: &[Value]) -> Result<Vec<Event>, ChainError<FoldError>> {

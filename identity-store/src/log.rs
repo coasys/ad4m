@@ -119,7 +119,8 @@ fn listed_keys(event: &Event) -> Vec<&str> {
             .collect(),
         Op::Add { add, .. } => add.iter().map(|k| k.sign.as_str()).collect(),
         Op::Rotate { master, .. } => vec![master.as_str()],
-        Op::Revoke { .. } | Op::Unlink { .. } => Vec::new(),
+        Op::Recover { new_master, .. } => vec![new_master.as_str()],
+        Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => Vec::new(),
     }
 }
 
