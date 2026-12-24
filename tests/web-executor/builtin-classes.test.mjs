@@ -1,4 +1,4 @@
-// The built-in abstract classes (#1446) on the web executor. Their shapes are read back from
+// The built-in abstract classes on the web executor. Their shapes are read back from
 // compiled-in SHACL through a scratch store, signed by a throwaway key; the wasm identity stub
 // counts a good unanchored signature only for this executor's own signer, so that key must be
 // counted as the executor's own there. Before the fix the first query over `ad4m://TextContent`
