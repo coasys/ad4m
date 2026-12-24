@@ -157,9 +157,10 @@ impl Transfers {
         if self.reading.contains_key(person) || self.exports.values().any(|e| e.person == person) {
             return Err(TransferError::Busy);
         }
-        let recent = self.recent(person, now);
-        if recent.len() >= EXPORTS_PER_HOUR {
-            let oldest = recent.iter().min().copied().unwrap_or(now);
+        let times = self.prepared.entry(person.to_string()).or_default();
+        times.retain(|at| at + HOUR_SECS > now);
+        if times.len() >= EXPORTS_PER_HOUR {
+            let oldest = times.iter().min().copied().unwrap_or(now);
             return Err(TransferError::RateLimited {
                 retry_after_secs: (oldest + HOUR_SECS).saturating_sub(now).max(1),
             });
@@ -387,13 +388,6 @@ impl Transfers {
     /// A taken import of `size` bytes is applied (or its commit failed): it no longer counts.
     fn applied(&mut self, size: u64) {
         self.applying = self.applying.saturating_sub(size);
-    }
-
-    /// `person`'s exports prepared in the last hour; forgets the older ones.
-    fn recent(&mut self, person: &str, now: u64) -> Vec<u64> {
-        let times = self.prepared.entry(person.to_string()).or_default();
-        times.retain(|at| at + HOUR_SECS > now);
-        times.clone()
     }
 }
 
