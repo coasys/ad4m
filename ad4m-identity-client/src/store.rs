@@ -2164,6 +2164,14 @@ impl ViaStore {
         if owner_chain.head().hash != ask.prev {
             return Err(error(409, "the log of the owner is at another head"));
         }
+        if ask.vrc.partner_of(&position.did) != Some(ask.owner.as_str()) {
+            return Err(bad_request(
+                "the credential does not link this identity and the owner",
+            ));
+        }
+        if !ad4m_identity_core::vrc::is_nonce(&ask.nonce) {
+            return Err(bad_request("the nonce is not 16 bytes of base58btc"));
+        }
         let guardian_head = ad4m_identity_core::GuardianHead {
             seq: position.head.seq,
             hash: position.head.hash.clone(),
@@ -2174,10 +2182,13 @@ impl ViaStore {
             &guardian_head,
             &ask.new_master,
             &ask.next,
+            &ask.nonce,
+            &ask.vrc,
         );
         let approval = ad4m_identity_core::recovery::sign_approval(
             &statement,
             &position.key_id,
+            ask.vrc.clone(),
             &*self.device,
         )
         .map_err(|e| internal(e.to_string()))?;

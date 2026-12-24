@@ -209,7 +209,9 @@ replaces the policy hash at once; without it the hash stays. `KNOWS_FORMAT_2` te
 the core was built with the feature (`identity-store` refuses to compile when the core has it
 and the store's own `format-2` feature is off).
 `tests/recover.rs` holds the approval rules, the forged variants and the comparison of the three
-ways to check an approval; `tests/recover_rules.rs` the `guard`, `rotate` and structure rules of
+ways to check an approval; `tests/recover_credentials.rs` the credential and nonce rules of an approval (no credential, a
+credential of other people, a valid one, a nonce not issued, a nonce used twice, the age check
+of the store's helper); `tests/recover_rules.rs` the `guard`, `rotate` and structure rules of
 `recover`; `tests/wasm_recovery.rs` the wasm exports (`foldWith`, `importWith`, `verifyRecover`,
 `policyHash`, `approvalBytes`; wasm32, features `wasm,format-2`); `tests/prop_format2.rs` mixes the formats; `tests/format2_off.rs` runs
 without the feature; `tests/format2/mod.rs` holds the fixtures and the vector builders of

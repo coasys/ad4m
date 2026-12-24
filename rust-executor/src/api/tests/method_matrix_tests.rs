@@ -702,7 +702,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     (
         "identity.approveRecovery",
-        || json!({ "owner": "did:scid:coasys:1:Qm", "prev": "h", "newMaster": "k", "next": "n" }),
+        || json!({ "owner": "did:scid:coasys:1:Qm", "prev": "h", "newMaster": "k", "next": "n", "nonce": "n", "vrc": { "id": "Qm", "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B", "context": "friend", "issuedMs": 1, "nonce": "n", "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" }, "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" } } }),
     ),
     (
         "identity.openOffer",

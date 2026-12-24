@@ -10,7 +10,9 @@ use ad4m_identity_core::{
     event_hash, fold_json, fold_with, import_with, verify_recover, ChainError, ChainLookup, Event,
     FoldError, FormatError, GuardianPolicy, ImportOutcome, Op,
 };
-use format2::{checked, events_with, format2_enc, guarded_by, mk, sk, structure, Person, World};
+use format2::{
+    checked, events_with, format2_enc, guarded_by, mk, sk, structure, Person, World, VRC_ISSUED_MS,
+};
 use serde_json::json;
 
 #[cfg(target_arch = "wasm32")]
@@ -403,6 +405,12 @@ fn every_guardian_may_approve() {
 fn a_recover_cannot_follow_a_recover_without_a_new_guard() {
     let mut world = World::new();
     let logs = world.logs();
+    // The credentials of the second recover are made now: the first recover ends the owner's
+    // device keys, and a credential cannot be made with an ended key.
+    let later: Vec<_> = [1, 2]
+        .iter()
+        .map(|i| world.owner.vrc_with(&world.guardians[*i], VRC_ISSUED_MS))
+        .collect();
     let event = world.recover_by(&[0, 2]);
     let first_approvals = match &event.op {
         Op::Recover { approvals, .. } => approvals.clone(),
@@ -426,7 +434,21 @@ fn a_recover_cannot_follow_a_recover_without_a_new_guard() {
         FoldError::ApprovalBadSignature(_)
     ));
     // Fresh approvals work.
-    let fresh = world.recover_by(&[1, 2]);
+    let (new, next) = world.owner.recovery_target();
+    let mut approvals: Vec<_> = [1, 2]
+        .iter()
+        .zip(later)
+        .map(|(i, vrc)| {
+            let guardian = &world.guardians[*i];
+            let nonce = world.owner.nonce_for(guardian);
+            let head = guardian.guardian_head();
+            world
+                .owner
+                .approval_with(guardian, &head, &mk(&new), &next, &nonce, vrc)
+        })
+        .collect();
+    approvals.sort_by(|a, b| a.guardian.cmp(&b.guardian));
+    let fresh = world.owner.recover_event(&world.policy, approvals);
     checked(&world.owner, &logs, &fresh).unwrap();
 }
 

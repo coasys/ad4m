@@ -17,6 +17,11 @@
 //!   store therefore also asks the guardian's log at its head now ([`CurrentGuardians`]): the
 //!   key must be listed at the named head and still valid at the head the store holds. The
 //!   sweep asks again when the delay has passed.
+//! - **The age of a guardian's credential.** Each approval carries the guardian's relationship
+//!   credential with the owner. The core checks that it is valid and links the two
+//!   ([`verify_recovers_from`]); only the store has a clock, so the store checks that it was
+//!   issued at least `change_delay_s` before its own now ([`check_credentials_old_enough`]),
+//!   at accept and again at the sweep. A younger credential is refused with `CredentialTooYoung`.
 //! - **Cancel** (`POST /v1/logs/{scid}/pending/{id}/cancel`): a signed store request by the
 //!   current master key, which takes effect at once. A device key is refused.
 //! - **Sweep** ([`Store::sweep_pending`], run by [`Store::sweep`]): appends each event whose
@@ -37,8 +42,9 @@ use ad4m_hash_chain::store::{SqliteChainStore, StoreError, StoredEntry};
 use ad4m_hash_chain::Head;
 use ad4m_identity_core::inbox::{seal, InboxAddress, InboxBody, JOINED_TTL_S};
 use ad4m_identity_core::{
-    did_of, event_hash, scid_of, verify_recover, verify_recovers_from, Approval, ChainLookup,
-    Event, FoldError, Hash, KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op,
+    check_credentials_old_enough, did_of, event_hash, scid_of, verify_recover,
+    verify_recovers_from, Approval, ChainLookup, Event, FoldError, Hash, KelChain, KelPolicy,
+    KeyListing, LogLookup, LookupError, Op,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -485,7 +491,16 @@ impl Store {
             inner: &plain,
             checking: approvals,
         };
-        Ok(verify_recovers_from(chain, event.seq, &lookup))
+        // The credentials need their age: the store's clock is the only one it trusts.
+        Ok(
+            verify_recovers_from(chain, event.seq, &lookup).and_then(|()| {
+                check_credentials_old_enough(
+                    approvals,
+                    self.now().saturating_mul(1000),
+                    self.settings.change_delay_s,
+                )
+            }),
+        )
     }
 
     /// `POST /v1/logs/{scid}/pending`: the store accepts a `guard` or a `recover` and holds it.

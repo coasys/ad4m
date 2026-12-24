@@ -1131,6 +1131,7 @@ mod op_tests {
             },
             new_master: "z6Mk".into(),
             next: next.into(),
+            nonces: Vec::new(),
             approvals: Vec::new(),
             unlink: Vec::new(),
         }

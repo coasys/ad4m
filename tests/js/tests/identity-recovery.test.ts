@@ -8,6 +8,13 @@
  * An executor built from origin/dev (`AD4M_OLD_EXECUTOR`, the path of its `ad4m-executor`)
  * stands for an old build: it must report `newerFormat` for the recovered identity.
  *
+ * A guardian holds a relationship credential with the owner from before the `guard` (the owner
+ * and each guardian make one in person through the holders' `vrcReceive`; the owner's flow refuses
+ * a guardian without one). Each approval carries the guardian's credential and an in-person
+ * nonce that the recovering device issued, one ask for each guardian. The store refuses a
+ * credential younger than its change delay; the case runs before the first move of the store's
+ * test clock (which makes every credential look old), and the move that follows lets it count.
+ *
  * The delays are short (the store's `CHANGE_DELAY_S`, `MIN_RECOVER_DELAY_S`, the policy's
  * `delayS`) and the test crosses them with `fastForward`, then waits for the store's sweep
  * (every 60 s). A signed store request is good for 60 s on the store's clock, so the moves of
@@ -86,16 +93,42 @@ describe("Social recovery: three of five guardians give a new master key to the 
         throw new Error("the call was not refused");
     }
 
-    /** One attempt to recover: new words, approvals of the first three guardians, the post. */
-    async function attempt() {
-        const asked = await recoverer.send({ cmd: "recover-ask", did });
+    /**
+     * One attempt to recover: new words, one ask with its own in-person nonce for each of the
+     * first three guardians (the app shows each as a QR code), their approvals, the post.
+     * `vrcs` names the credential a guardian approves with, instead of the oldest in its record.
+     */
+    async function attempt(vrcs: Record<string, unknown> = {}) {
+        const names = GUARDIANS.slice(0, 3);
+        const asked = await recoverer.send({ cmd: "recover-ask", did, count: names.length });
         const approvals = [];
-        for (const name of GUARDIANS.slice(0, 3)) {
-            const answered = await cast.holder(name).send({ cmd: "guardian-approve", request: asked.request });
+        for (const [i, name] of names.entries()) {
+            const answered = await cast.holder(name).send({
+                cmd: "guardian-approve",
+                did: dids.get(name),
+                request: asked.requests[i],
+                vrc: vrcs[name],
+            });
             approvals.push(answered.approval);
         }
-        const posted = await recoverer.send({ cmd: "recover", did, approvals, policy });
-        return { words: asked.words as string, pending: posted.pending };
+        const issued = asked.requests.map((r: any) => r.nonce);
+        const posted = await recoverer.send({ cmd: "recover", did, issued, approvals, policy });
+        return { words: asked.words as string, pending: posted.pending, approvals, issued };
+    }
+
+    /**
+     * A relationship credential of the owner and `guardian`, made as two people do it in person:
+     * the owner shows the offer, the guardian proposes, both write the credential to their record.
+     */
+    async function befriend(guardian: string) {
+        const offer = await cast.node("owner").client.identity.vrcOffer();
+        const { sealed } = await cast.node(guardian).client.identity.vrcPropose(offer, "guardian-of");
+        const atOwner = await cast.holder("owner").send({ cmd: "vrcReceive", did, sealed });
+        const atGuardian = await cast
+            .holder(guardian)
+            .send({ cmd: "vrcReceive", did: dids.get(guardian), sealed: atOwner.reply });
+        expect(atGuardian.vrc).to.deep.equal(atOwner.vrc);
+        return atOwner.vrc;
     }
 
     before(async () => {
@@ -163,6 +196,25 @@ describe("Social recovery: three of five guardians give a new master key to the 
         expect(link.person).to.equal(did);
     });
 
+    it("refuses to name a guardian who holds no credential with the owner", async () => {
+        const guardians = GUARDIANS.map((n) => dids.get(n));
+        const message = await refused(
+            cast.holder("owner").send({ cmd: "guardians-set", did, guardians, threshold: 3, delayS: RECOVER_DELAY_S }),
+        );
+        expect(message).to.contain("relationship credential");
+    });
+
+    it("makes a credential between the owner and each guardian", async () => {
+        for (const name of GUARDIANS) {
+            const vrc = await befriend(name);
+            expect([vrc.a, vrc.b].sort()).to.deep.equal([did, dids.get(name)!].sort());
+        }
+        for (const name of GUARDIANS) {
+            const held = await cast.holder(name).send({ cmd: "vrcs", did: dids.get(name) });
+            expect(held, name).to.have.length(1);
+        }
+    });
+
     it("keeps a cancelled guard out of the log", async () => {
         const owner = cast.holder("owner");
         const before = (await events(cast.node("owner"))).length;
@@ -189,7 +241,9 @@ describe("Social recovery: three of five guardians give a new master key to the 
         // Before the delay, the log has not changed.
         expect((await events(cast.node("owner"))).length).to.equal(before);
 
-        await jump((CHANGE_DELAY_S + 1) * 1000);
+        // The clock is not moved here: the store's clock still equals the executors', so a
+        // credential made after the guard is new by the store's clock (see the case below). The
+        // guard lands at the first sweep after the change delay has passed in real time.
         await logReaches(cast.node("owner"), before + 1, "the guard joins the log");
         const log = await events(cast.node("owner"));
         expect(log[log.length - 1].op).to.equal("guard");
@@ -218,9 +272,96 @@ describe("Social recovery: three of five guardians give a new master key to the 
         await recoverNew.send({ cmd: "connect", url: baseUrl(newNode.ports[0]), token: ADMIN });
         recoverer = recoverNew;
         const asked = await recoverer.send({ cmd: "recover-ask", did });
-        const stale = { ...asked.request, prev: "z".repeat(asked.request.prev.length) };
-        const message = await refused(cast.holder("guardian-1").send({ cmd: "guardian-approve", request: stale }));
+        const request = asked.requests[0];
+        const stale = { ...request, prev: "z".repeat(request.prev.length) };
+        const message = await refused(
+            cast.holder("guardian-1").send({ cmd: "guardian-approve", did: dids.get("guardian-1"), request: stale }),
+        );
         expect(message).to.contain("at another head");
+    });
+
+    it("signs no approval with a credential of other people or a nonce that is not 16 bytes", async () => {
+        const asked = await recoverer.send({ cmd: "recover-ask", did, count: 1 });
+        const request = asked.requests[0];
+        // The credential of guardian-1 with the owner does not link guardian-2 and the owner.
+        const [other] = await cast.holder("guardian-1").send({ cmd: "vrcs", did: dids.get("guardian-1") });
+        const foreign = await refused(
+            cast.holder("guardian-2").send({
+                cmd: "guardian-approve",
+                did: dids.get("guardian-2"),
+                request,
+                vrc: other,
+            }),
+        );
+        expect(foreign).to.contain("does not link");
+        const short = await refused(
+            cast.holder("guardian-2").send({
+                cmd: "guardian-approve",
+                did: dids.get("guardian-2"),
+                request: { ...request, nonce: "abc" },
+            }),
+        );
+        expect(short).to.contain("16 bytes");
+    });
+
+    it("refuses a recovery whose approvals reuse one in-person nonce", async () => {
+        const asked = await recoverer.send({ cmd: "recover-ask", did, count: 1 });
+        const approvals = [];
+        for (const name of GUARDIANS.slice(0, 3)) {
+            const answered = await cast.holder(name).send({
+                cmd: "guardian-approve",
+                did: dids.get(name),
+                request: asked.requests[0],
+            });
+            approvals.push(answered.approval);
+        }
+        const issued = asked.requests.map((r: any) => r.nonce);
+        const message = await refused(recoverer.send({ cmd: "recover", did, issued, approvals, policy }));
+        expect(message).to.contain("NonceReused");
+    });
+
+    it("refuses a recovery with an approval whose nonce the recovering device did not issue", async () => {
+        const tried = await recoverer.send({ cmd: "recover-ask", did, count: 3 });
+        const approvals = [];
+        for (const [i, name] of GUARDIANS.slice(0, 3).entries()) {
+            const answered = await cast.holder(name).send({
+                cmd: "guardian-approve",
+                did: dids.get(name),
+                request: tried.requests[i],
+            });
+            approvals.push(answered.approval);
+        }
+        // The device lost the nonce of the last ask: the client does not send the event.
+        const issued = tried.requests.slice(0, 2).map((r: any) => r.nonce);
+        const message = await refused(recoverer.send({ cmd: "recover", did, issued, approvals, policy }));
+        expect(message).to.contain("did not issue");
+    });
+
+    it("refuses a guardian whose credential is younger than the change delay", async () => {
+        // The store's clock has not been moved yet, so a credential made now is new by it.
+        const fresh = await befriend("guardian-3");
+        const oldest = async (name: string) =>
+            Math.min(...(await cast.holder(name).send({ cmd: "vrcs", did: dids.get(name) })).map((v: any) => v.issuedMs));
+        // The credentials of the other two guardians are older than the change delay.
+        for (const name of ["guardian-1", "guardian-2"]) {
+            await pollUntil(async () => Date.now() - (await oldest(name)) > CHANGE_DELAY_S * 1000, {
+                timeoutMs: 30_000,
+                intervalMs: 100,
+                label: `the credential of ${name} is older than the change delay`,
+            });
+        }
+        expect(Date.now() - fresh.issuedMs).to.be.lessThan(CHANGE_DELAY_S * 1000);
+        const message = await refused(attempt({ "guardian-3": fresh }));
+        expect(message).to.contain("CredentialTooYoung");
+        const waiting = (await cast.holder("owner").send({ cmd: "pending" })).pending;
+        expect(waiting.filter((p: any) => p.kind === "recover" && p.state === "pending")).to.have.length(0);
+
+        // The store's clock moves past the change delay: the same credential counts now.
+        await jump((CHANGE_DELAY_S + 1) * 1000);
+        const tried = await attempt({ "guardian-3": fresh });
+        expect(tried.pending).to.include({ kind: "recover", state: "pending" });
+        const cancelled = await cast.holder("owner").send({ cmd: "cancel", did, id: tried.pending.id });
+        expect(cancelled.pending.state).to.equal("cancelled");
     });
 
     it("lets the owner cancel a recovery with the master key: the log stays as it is", async () => {
@@ -258,6 +399,15 @@ describe("Social recovery: three of five guardians give a new master key to the 
         await logReaches(cast.node("reader"), before.length + 1, "the recover joins the log");
         const log = await events(cast.node("reader"));
         expect(log[log.length - 1].op).to.equal("recover");
+        // Each approval carries the guardian's credential with the owner and the in-person nonce
+        // the recovering device issued; the event lists those nonces.
+        const landed = log[log.length - 1];
+        expect(landed.nonces).to.have.members(tried.issued);
+        expect(landed.approvals).to.have.length(3);
+        for (const approval of landed.approvals) {
+            expect(tried.issued).to.include(approval.nonce);
+            expect([approval.vrc.a, approval.vrc.b]).to.include.members([did, approval.guardian]);
+        }
         // Every reader of the store gets the same log, and the executors on this build accept it.
         expect((await events(cast.node("owner"))).length).to.equal(log.length);
         expect((await cast.node("reader").client.identity.status()).newerFormat ?? null).to.be.null;

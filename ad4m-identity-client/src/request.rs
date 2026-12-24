@@ -719,6 +719,7 @@ mod tests {
             },
             new_master: new_master.into(),
             next: "Qmnext".into(),
+            nonces: Vec::new(),
             approvals: Vec::new(),
             unlink: vec!["d1".into()],
         }

@@ -38,7 +38,12 @@ format 2. `Cast.start(names, dir, { storeSettings })` sets the store's env (`CHA
 device that joins later, or an executor of another build (`executable`).
 
 `tests/identity-recovery.test.ts` runs a social recovery (owner, four guardians, a reader, a new
-device) on real executors. It needs `AD4M_OLD_EXECUTOR`, the path of an `ad4m-executor` built
+device) on real executors. Each guardian first makes a relationship credential with the owner
+(`vrcOffer`, `vrcPropose`, `vrcReceive`) before the `guard`; every approval carries that credential
+and a nonce that the recovering device issued (`recover-ask` with `count`); the cases cover no
+credential, a repeated nonce, a nonce not issued, and a credential younger than the change delay
+(refused until `fastForward` ages it; that case runs before the first `fastForward`, because the
+store's clock offset only grows). It needs `AD4M_OLD_EXECUTOR`, the path of an `ad4m-executor` built
 from origin/dev (no `format-2` feature): the suite fails when it is unset, and checks that this build
 reports `newerFormat` for the recovered identity. The test crosses the delays with `fastForward`
 and then waits for the store's sweep (every 60 s). A signed store request is good for 60 s on the

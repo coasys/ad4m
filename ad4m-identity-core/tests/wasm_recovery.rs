@@ -175,6 +175,8 @@ fn approval_bytes_are_what_the_guardians_device_key_signed() {
             "next": recover["next"],
             "guardian": did,
             "guardianHead": approval["head"],
+            "nonce": approval["nonce"],
+            "vrc": approval["vrc"]["id"],
         });
         let bytes = approval_bytes(js(&statement)).unwrap();
         // The same bytes as the Rust function gives.

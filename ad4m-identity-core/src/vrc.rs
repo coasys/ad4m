@@ -39,6 +39,15 @@ pub const NONCE_LEN: usize = 16;
 /// How far in the future `issued_ms` may lie, in ms.
 pub const FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;
 
+/// Whether `text` is a nonce: base58btc of [`NONCE_LEN`] bytes. The text is bounded before it is
+/// decoded: 16 bytes take at most 22 base58 characters.
+pub fn is_nonce(text: &str) -> bool {
+    text.len() <= 22
+        && bs58::decode(text)
+            .into_vec()
+            .is_ok_and(|b| b.len() == NONCE_LEN)
+}
+
 /// One end of a VRC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -219,10 +228,7 @@ impl VrcTerms {
         if self.context.is_empty() || self.context.len() > CONTEXT_MAX {
             return Err(VrcError::Malformed("the context is empty or too long"));
         }
-        let nonce_ok = bs58::decode(&self.nonce)
-            .into_vec()
-            .is_ok_and(|b| b.len() == NONCE_LEN);
-        if !nonce_ok {
+        if !is_nonce(&self.nonce) {
             return Err(VrcError::Malformed(
                 "the nonce is not 16 bytes of base58btc",
             ));

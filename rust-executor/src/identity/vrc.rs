@@ -115,7 +115,7 @@ pub(super) fn to_core(v: &Vrc) -> Result<CoreVrc, WsRpcError> {
     convert(v).map_err(|e| WsRpcError::bad_request(format!("vrc: {e}")))
 }
 
-fn from_core(v: &CoreVrc) -> Result<Vrc, WsRpcError> {
+pub(super) fn from_core(v: &CoreVrc) -> Result<Vrc, WsRpcError> {
     convert(v).map_err(internal)
 }
 

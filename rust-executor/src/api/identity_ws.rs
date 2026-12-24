@@ -1029,7 +1029,13 @@ mod tests {
             ("identity.cancelJoin", serde_json::json!({ "offerId": "o" })),
             (
                 "identity.approveRecovery",
-                serde_json::json!({ "owner": "o", "prev": "p", "newMaster": "m", "next": "n" }),
+                serde_json::json!({
+                    "owner": "o", "prev": "p", "newMaster": "m", "next": "n", "nonce": "n",
+                    "vrc": { "id": "Qm", "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B",
+                        "context": "friend", "issuedMs": 1, "nonce": "n",
+                        "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
+                        "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" } }
+                }),
             ),
         ] {
             for caller in [network(), key_login()] {

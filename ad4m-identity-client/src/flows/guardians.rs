@@ -6,7 +6,8 @@
 //! words and the master key can still reveal it in a `recover` from a device that opens the
 //! record.
 //!
-//! 1. [`GuardiansFlow::start`] checks the guardians and builds the `guard`, signed by the
+//! 1. [`GuardiansFlow::start`] checks the guardians (each must hold a relationship credential
+//!    with `did` in the private record: a guardian approves with it) and builds the `guard`, signed by the
 //!    current master key, which the 12 words derive. Nothing leaves the device.
 //! 2. [`GuardiansFlow::finish`] writes the policy into the record first (custody before
 //!    publish), then posts the `guard` to the store, which holds it for its change delay
@@ -17,6 +18,7 @@ use ad4m_identity_core::record::PrivateRecord;
 use ad4m_identity_core::words::{Seed, Words};
 use ad4m_identity_core::{policy_hash, scid_of, Event, GuardianPolicy};
 
+use super::approve::credential_with;
 use super::rotate::{current_index, master_of};
 use super::FlowCtx;
 use crate::executor::{ExecutorRpc, PendingChange};
@@ -66,6 +68,11 @@ impl GuardiansFlow {
             return Err(ClientError::Protocol(format!(
                 "{did} is not a did:scid:coasys:1"
             )));
+        }
+        // A guardian must hold a credential with this identity before the guard: an approval
+        // carries it. The age is not checked here: the credential may mature during the delay.
+        for guardian in &policy.guardians {
+            credential_with(ctx, did, guardian).await?;
         }
         let seed: Seed = ad4m_identity_core::words::seed(words);
         let chain = chain_of(ctx.executor, did).await?;

@@ -16,9 +16,9 @@ new device: recover ──► store: pending ──► log after the policy's de
 owner:     cancel (current master key) ends it; any other appended event fails it
 ```
 
-1. `GuardiansFlow` writes the policy to the [Private record](../store-data/private-record.md) (`safeguards`) and posts a `guard` event with its hash. The store holds a `guard` for its change delay.
-2. `recover::ask_of` derives the new master key from new words, at the index after the log's current master, and names the owner's head. Each guardian calls `identity.approveRecovery` on its own executor: the executor reads the owner's log, refuses when the head differs (409 `log-moved`), and signs the approval with the agent's device key. Only the operator on that machine may call it.
-3. `recover::recover` builds the event (the policy, the approvals, signed by the new master key) and posts it with `identity.postPending`, which needs no signature: the store checks the event. The executor reads and checks a log that holds a `recover` against the guardians' logs (`KelCache`); a guardian log that it cannot read fails the check.
+1. `GuardiansFlow` names only people with whom the owner holds a [relationship credential](../relationship-credentials.md). It writes the policy to the [Private record](../store-data/private-record.md) (`safeguards`) and posts a `guard` event with its hash. The store holds a `guard` for its change delay.
+2. `recover::ask_of` derives the new master key from new words, at the index after the log's current master, and names the owner's head. It also issues a fresh nonce for each guardian: the app shows each guardian its ask in person (a QR code). The guardian's app reads its own credential with the owner from the private record (`approve::credential_with`) and calls `identity.approveRecovery` on its own executor: the executor reads the owner's log, refuses when the head differs (409 `log-moved`), and signs the approval with the agent's device key. The approval signs the nonce and the credential's id, and carries the credential. Only the operator on that machine may call it.
+3. `recover::recover` refuses an approval with a nonce that this device did not issue. It builds the event (the policy, the nonces, the approvals, signed by the new master key) and posts it with `identity.postPending`, which needs no signature: the store checks the event. The fold checks that each approval has its own issued nonce and a valid credential that links the guardian and the owner. The store also refuses a credential that is younger than its change delay, at the accept and at the sweep, so a person cannot make a guardian of a friend just before the recovery. The executor reads and checks a log that holds a `recover` against the guardians' logs (`KelCache`); a guardian log that it cannot read fails the check.
 4. `identity.pending` and `identity.status.pending` list the identity's pending events (`PendingChange`: id, kind, due time, state). `cancel::cancel` signs the cancel request with the current master key; `identity.cancelPending` sends it.
 5. After the `recover` joined the log, every device key is unlinked. The new device enrols with `RestoreFlow::start_of`, which takes the identity's DID because the new words are not master #0.
 6. An executor built without the `format-2` feature reports `newerFormat` in `identity.status` for such a log and does not accept it.
@@ -31,7 +31,8 @@ owner:     cancel (current master key) ends it; any other appended event fails i
 - [pending.rs](../../../../../rust-executor/src/identity/pending.rs): `identity.pending`, `postPending`, `cancelPending`, `approveRecovery` on `IdentityService`; the registrations are in [identity_ws.rs](../../../../../rust-executor/src/api/identity_ws.rs).
 - [cache.rs](../../../../../rust-executor/src/identity/cache.rs): `KelCache::load_guardians`, `fold_log_with`.
 - [pending.rs of the store](../../../../../identity-store/src/pending.rs): accept, cancel and sweep of pending events.
-- [recovery.rs](../../../../../ad4m-identity-core/src/recovery.rs): the approval statement and its check.
+- [recovery.rs](../../../../../ad4m-identity-core/src/recovery.rs): the approval statement and its check, with the nonce and credential rules.
+- [recover_credentials.rs](../../../../../ad4m-identity-core/tests/recover_credentials.rs): the tests of those rules.
 - [identity-recovery.test.ts](../../../../../tests/js/tests/identity-recovery.test.ts): the whole flow on real executors.
 
 </details>

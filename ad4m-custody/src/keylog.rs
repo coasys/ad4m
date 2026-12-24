@@ -460,6 +460,7 @@ pub(crate) mod tests {
                 },
                 new_master: "z6Mknew".into(),
                 next: "Qmnext".into(),
+                nonces: Vec::new(),
                 approvals: Vec::new(),
                 unlink,
             };

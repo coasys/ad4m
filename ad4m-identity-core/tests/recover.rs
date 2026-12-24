@@ -16,7 +16,7 @@ use ad4m_identity_core::{
 };
 use format2::{
     changed, checked, events_with, format2_enc, logs_of, mk, sk, structure, with_approvals, Person,
-    World,
+    World, VRC_ISSUED_MS,
 };
 use serde_json::{json, Value};
 
@@ -73,6 +73,8 @@ fn the_approvals_must_meet_the_threshold_with_distinct_guardians() {
             guardian: world.owner.did(),
             key_id: "d1".into(),
             head: world.owner.guardian_head(),
+            nonce: world.owner.nonce_for(&eve),
+            vrc: None,
             sig: bs58::encode([0u8; 64]).into_string(),
         };
     });
@@ -149,7 +151,9 @@ fn a_forged_approval_is_refused_by_the_guardians_logs() {
     // An approval signed by the guardian's own master key under a master id: not a device key.
     let by_master = with_approvals(&world.owner, &honest, |a| {
         let statement = statement_of(&world, g[0], &mk(&new), &next);
-        a[0] = ad4m_identity_core::recovery::sign_approval(&statement, "m0", &g[0].master).unwrap();
+        let vrc = world.owner.vrc_with(g[0], VRC_ISSUED_MS);
+        a[0] = ad4m_identity_core::recovery::sign_approval(&statement, "m0", vrc, &g[0].master)
+            .unwrap();
     });
     assert_eq!(
         checked(&world.owner, &logs, &by_master).unwrap_err(),
@@ -170,6 +174,8 @@ fn statement_of(
         &guardian.guardian_head(),
         new_master,
         next,
+        &world.owner.nonce_for(guardian),
+        &world.owner.vrc_with(guardian, VRC_ISSUED_MS),
     )
 }
 
@@ -186,7 +192,9 @@ type EndWay = (&'static str, fn(&mut Person));
 
 fn ended_ways() -> Vec<EndWay> {
     fn revoke(p: &mut Person) {
-        p.revoke(&["d1"]);
+        // With a `since` after the credential: a revoke without one ends every credential the
+        // key signed (`recover_credentials.rs` pins that).
+        p.revoke_since(&["d1"], VRC_ISSUED_MS + 1);
     }
     fn unlink(p: &mut Person) {
         let event = build::unlink(&p.chain, &p.master, &"d1".to_string()).unwrap();
@@ -237,7 +245,16 @@ fn an_approval_made_before_the_guardians_key_ended_stays_valid() {
         end(&mut ended);
         let mut logs = world.logs();
         logs.insert(ended.did(), ended.chain.clone());
-        checked(&world.owner, &logs, &honest).unwrap_or_else(|e| panic!("{how}: {e:?}"));
+        let result = checked(&world.owner, &logs, &honest);
+        if how == "log ended" {
+            // The end of a whole log has no `since`: it ends every credential the keys signed.
+            assert!(
+                matches!(result, Err(FoldError::CredentialInvalid { .. })),
+                "{how}: {result:?}"
+            );
+        } else {
+            result.unwrap_or_else(|e| panic!("{how}: {e:?}"));
+        }
     }
 }
 
@@ -258,7 +275,15 @@ fn the_guardian_head_is_inside_what_the_guardian_signs() {
     let event = replacing(&world, &honest, g[0], at_a.clone());
     checked(&world.owner, &logs, &event).unwrap();
     // The statement the guardian signs holds the head, bound to the guardian's DID.
-    let statement = approval_statement(&world.owner.chain, &g[0].did(), &head_a, &mk(&new), &next);
+    let statement = approval_statement(
+        &world.owner.chain,
+        &g[0].did(),
+        &head_a,
+        &mk(&new),
+        &next,
+        &world.owner.nonce_for(g[0]),
+        &world.owner.vrc_with(g[0], VRC_ISSUED_MS),
+    );
     assert_eq!(statement.guardian, g[0].did());
     assert_eq!(statement.guardian_head, head_a);
     let value = serde_json::to_value(&statement).unwrap();
@@ -365,6 +390,8 @@ fn the_lookup_is_asked_about_the_head_the_approval_names() {
     want.sort_by(|a, b| a.0.cmp(&b.0));
     let mut asked = lookup.asked.into_inner();
     asked.sort_by(|a, b| a.0.cmp(&b.0));
+    // The check of each guardian's credential asks about the same head again.
+    asked.dedup();
     assert_eq!(asked, want);
 }
 
@@ -550,9 +577,27 @@ fn a_recover_unlinks_exactly_the_active_device_keys() {
     assert_eq!(chain.state().keys["d2"].revoked, Some(3));
     assert_eq!(chain.state().keys["d2"].unlinked, None);
     assert_eq!(chain.state().keys["d1"].unlinked, Some(4));
-    // a log with no device key left recovers with an empty list
-    world.owner.revoke(&["d1", "d2"]);
-    let event = world.recover_by(&[0, 2]);
+    // a log with no device key left recovers with an empty list; the credentials were made
+    // while the owner's keys stood, and the revoke carries a `since` after them
+    let g = [&world.guardians[0], &world.guardians[2]];
+    let vrcs: Vec<_> = g
+        .iter()
+        .map(|p| world.owner.vrc_with(p, VRC_ISSUED_MS))
+        .collect();
+    world.owner.revoke_since(&["d1", "d2"], VRC_ISSUED_MS + 1);
+    let (new, next) = world.owner.recovery_target();
+    let mut approvals: Vec<_> = g
+        .iter()
+        .zip(vrcs)
+        .map(|(p, vrc)| {
+            let nonce = world.owner.nonce_for(p);
+            world
+                .owner
+                .approval_with(p, &p.guardian_head(), &mk(&new), &next, &nonce, vrc)
+        })
+        .collect();
+    approvals.sort_by(|a, b| a.guardian.cmp(&b.guardian));
+    let event = world.owner.recover_event(&world.policy, approvals);
     match &event.op {
         Op::Recover { unlink, .. } => assert!(unlink.is_empty()),
         _ => unreachable!(),

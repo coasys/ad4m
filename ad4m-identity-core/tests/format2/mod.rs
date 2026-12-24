@@ -6,6 +6,7 @@
 use ad4m_hash_chain::sha256;
 use ad4m_identity_core::build;
 use ad4m_identity_core::recovery::{approval_statement, sign_approval};
+use ad4m_identity_core::vrc::{sign_terms, Vrc, VrcTerms};
 use ad4m_identity_core::{
     commitment, error_code, event_hash, fold_json, fold_json_with, Approval, ChainLookup,
     DeviceKey, Event, GuardianHead, GuardianPolicy, Hash, KelChain, KelPolicy, KeyLife, Multikey,
@@ -13,6 +14,9 @@ use ad4m_identity_core::{
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+/// When the credentials of the fixtures were issued, in ms.
+pub const VRC_ISSUED_MS: u64 = 1_700_000_000_000;
 
 pub fn sk(label: &str) -> SigningKey {
     SigningKey::from_bytes(&sha256(label.as_bytes()))
@@ -140,6 +144,14 @@ impl Person {
         self.push(event);
     }
 
+    /// A `revoke` with a `since` time, signed by the master: it ends only what the keys signed
+    /// after `since`.
+    pub fn revoke_since(&mut self, ids: &[&str], since: u64) {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        let event = build::revoke(&self.chain, &self.master, &ids, Some(since)).unwrap();
+        self.push(event);
+    }
+
     /// A `rotate` by the committed next key (the 12 words' next master), unlinking `unlink`.
     pub fn rotate_event(&self, unlink: &[&str]) -> Event {
         let ids: Vec<String> = unlink.iter().map(|s| s.to_string()).collect();
@@ -221,7 +233,9 @@ impl Person {
         self.approval_at(guardian, &guardian.guardian_head(), new_master, next)
     }
 
-    /// The approval of `guardian` (its `d1`) that names `head` of the guardian's log.
+    /// The approval of `guardian` (its `d1`) that names `head` of the guardian's log. It carries
+    /// the guardian's credential with this person ([`Person::vrc_with`], issued at
+    /// [`VRC_ISSUED_MS`]) and the nonce [`Person::nonce_for`].
     pub fn approval_at(
         &self,
         guardian: &Person,
@@ -229,8 +243,67 @@ impl Person {
         new_master: &Multikey,
         next: &Hash,
     ) -> Approval {
-        let statement = approval_statement(&self.chain, &guardian.did(), head, new_master, next);
-        sign_approval(&statement, "d1", &guardian.dev()).unwrap()
+        let vrc = self.vrc_with(guardian, VRC_ISSUED_MS);
+        self.approval_with(
+            guardian,
+            head,
+            new_master,
+            next,
+            &self.nonce_for(guardian),
+            vrc,
+        )
+    }
+
+    /// The approval of `guardian` (its `d1`) that names `head`, carries `nonce` and signs over
+    /// `vrc`.
+    pub fn approval_with(
+        &self,
+        guardian: &Person,
+        head: &GuardianHead,
+        new_master: &Multikey,
+        next: &Hash,
+        nonce: &str,
+        vrc: Vrc,
+    ) -> Approval {
+        let statement = approval_statement(
+            &self.chain,
+            &guardian.did(),
+            head,
+            new_master,
+            next,
+            nonce,
+            &vrc,
+        );
+        sign_approval(&statement, "d1", vrc, &guardian.dev()).unwrap()
+    }
+
+    /// The in-person nonce this person's recovering device shows `guardian`.
+    pub fn nonce_for(&self, guardian: &Person) -> String {
+        salt_of(&format!("nonce {} {}", self.label, guardian.label))
+    }
+
+    /// A credential between this person and `other`, made now: both `d1` keys signed at the
+    /// heads their logs hold, at `issued_ms`.
+    pub fn vrc_with(&self, other: &Person, issued_ms: u64) -> Vrc {
+        let (a, b) = if self.did() < other.did() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let terms = VrcTerms {
+            a: a.did(),
+            b: b.did(),
+            context: "friends".into(),
+            issued_ms,
+            nonce: salt_of(&format!("vrc {} {}", a.label, b.label)),
+            key_a: "d1".into(),
+            key_b: "d1".into(),
+            kel_a: a.chain.head().hash,
+            kel_b: b.chain.head().hash,
+        };
+        let sig_a = sign_terms(&terms, &a.dev()).unwrap();
+        let sig_b = sign_terms(&terms, &b.dev()).unwrap();
+        Vrc::from_parts(&terms, sig_a, sig_b).unwrap()
     }
 
     /// The head of this person's log, as an approval names it.
@@ -257,10 +330,22 @@ impl Person {
         list
     }
 
-    /// The `recover` event with `policy` and `approvals`, signed by the new master.
+    /// The `recover` event with `policy` and `approvals`, signed by the new master. It lists the
+    /// nonces of the approvals, the recovering device's.
     pub fn recover_event(&self, policy: &GuardianPolicy, approvals: Vec<Approval>) -> Event {
+        let nonces = approvals.iter().map(|a| a.nonce.clone()).collect();
+        self.recover_event_with(policy, nonces, approvals)
+    }
+
+    /// The `recover` event with `policy`, the issued `nonces` and `approvals`.
+    pub fn recover_event_with(
+        &self,
+        policy: &GuardianPolicy,
+        nonces: Vec<String>,
+        approvals: Vec<Approval>,
+    ) -> Event {
         let (new, next) = self.recovery_target();
-        build::recover(&self.chain, policy, &new, next, approvals).unwrap()
+        build::recover(&self.chain, policy, &new, next, nonces, approvals).unwrap()
     }
 
     /// The honest `recover` by `guardians`.
@@ -414,7 +499,8 @@ pub fn build_recover_vector() -> Value {
 
     // a guardian key that the guardian had revoked when it approved
     let mut revoked = g[2].clone();
-    revoked.revoke(&["d1"]);
+    // the revoke has a `since` after the credential: one without it ends the credential too
+    revoked.revoke_since(&["d1"], VRC_ISSUED_MS + 1);
     let mut revoked_logs = logs.clone();
     revoked_logs.insert(revoked.did(), revoked.json());
     let late = world.owner.approvals(&[&g[0]], &mk(&new), &next);

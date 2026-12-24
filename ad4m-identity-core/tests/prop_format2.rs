@@ -36,7 +36,14 @@ fn build_owner(steps: &[(u8, u8)], guardians: &[Person]) -> Person {
             2 => owner.guard(&policy),
             3 => owner.rotate(&[]),
             _ => {
-                if owner.chain.state().recovery.is_some() {
+                // The guardians' credentials hold the owner's `d1`: it has to stand.
+                let d1_stands = owner
+                    .chain
+                    .state()
+                    .keys
+                    .get("d1")
+                    .is_some_and(|r| r.revoked.is_none() && r.unlinked.is_none());
+                if owner.chain.state().recovery.is_some() && d1_stands {
                     let signers = [refs[usize::from(a) % 3], refs[(usize::from(a) + 1) % 3]];
                     let event = owner.honest_recover(&policy, &signers);
                     owner.push(event);

@@ -118,7 +118,9 @@ pub struct PendingChange {
 
 /// What a guardian is asked to approve (`identity.approveRecovery`): the `recover` of `owner`
 /// that extends the log at `prev`, to `new_master` with the commitment `next`. The guardian's
-/// executor adds its own DID and head.
+/// executor adds its own DID and head. `nonce` is the in-person nonce the recovering device
+/// showed; `vrc` is the guardian's copy of its credential with the owner, which the guardian's
+/// app read from the guardian's private record (the executor keeps none).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
@@ -126,6 +128,8 @@ pub struct ApprovalRequest {
     pub prev: String,
     pub new_master: String,
     pub next: String,
+    pub nonce: String,
+    pub vrc: Vrc,
 }
 
 /// The executor's identity store (`identity.status.store`): its base URL, and whether the

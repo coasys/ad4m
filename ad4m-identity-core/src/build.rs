@@ -162,12 +162,14 @@ pub fn guard_unsigned(chain: &KelChain, recovery: &Hash) -> Result<Event, BuildE
 
 /// A `recover` (format 2) after the head, with no proof: reveals `policy`, hands the identity to
 /// `new_master` with the commitment `next`, and unlinks every active device key (the list the
-/// fold demands). `approvals` must be in ascending order of guardian.
+/// fold demands). `nonces` are the in-person nonces the recovering device issued, one per
+/// approval. `approvals` must be in ascending order of guardian.
 pub fn recover_unsigned(
     chain: &KelChain,
     policy: &GuardianPolicy,
     new_master: &Multikey,
     next: Hash,
+    nonces: Vec<String>,
     approvals: Vec<Approval>,
 ) -> Result<Event, BuildError> {
     let unlink = chain
@@ -184,6 +186,7 @@ pub fn recover_unsigned(
             policy: policy.clone(),
             new_master: new_master.clone(),
             next,
+            nonces,
             approvals,
             unlink,
         },
@@ -426,9 +429,10 @@ pub fn recover(
     policy: &GuardianPolicy,
     new_master: &dyn Signer,
     next: Hash,
+    nonces: Vec<String>,
     approvals: Vec<Approval>,
 ) -> Result<Event, BuildError> {
-    let mut event = recover_unsigned(chain, policy, &new_master.key(), next, approvals)?;
+    let mut event = recover_unsigned(chain, policy, &new_master.key(), next, nonces, approvals)?;
     let id = chain.state().next_master_id();
     cosign(&mut event, &id, new_master)?;
     Ok(event)

@@ -72,6 +72,7 @@ use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
     refresh_master, remove_master, send_master, take_master, Refreshed,
 };
+use ad4m_identity_client::flows::recover::RecoveryAsk;
 use ad4m_identity_client::flows::requests::{answer, Answered};
 use ad4m_identity_client::flows::restore::RestoreFlow;
 use ad4m_identity_client::flows::revoke::revoke;
@@ -263,9 +264,12 @@ async fn create(
 /// {"cmd":"guardians-set","did":"...","guardians":["did:scid:..."],"threshold":3,"delayS":600}
 ///        -> {"policy","pending"}     (words: the ones this holder made `did` with)
 /// {"cmd":"guardians-get","did":"..."}   -> {"policy"}  (from the private record; null when none)
-/// {"cmd":"recover-ask","did":"..."}     -> {"words","request"}  (new words for the new master)
-/// {"cmd":"guardian-approve","request":{...}}  -> {"approval"}
-/// {"cmd":"recover","did":"...","approvals":[...],"policy":{...}}  -> {"pending"}
+/// {"cmd":"recover-ask","did":"...","count":3} -> {"words","requests":[RecoveryAsk]}
+///        (new words for the new master; one ask with its own nonce per guardian)
+/// {"cmd":"guardian-approve","did":"<the guardian>","request":{...},"vrc":{...}?}
+///        -> {"approval"}   (`vrc`: approve with this credential, not the record's oldest)
+/// {"cmd":"recover","did":"...","issued":[nonce],"approvals":[...],"policy":{...}}
+///        -> {"pending"}
 /// {"cmd":"cancel","did":"...","id":"..."}   -> {"pending"}   (words: as `guardians-set`)
 /// {"cmd":"pending"}                     -> {"pending":[PendingChange]}
 /// ```
@@ -319,15 +323,39 @@ async fn recovery_command(
         "recover-ask" => {
             let did = field(command, "did")?;
             let fresh = words::generate();
-            let request = recover::ask_of(&ctx, did, &fresh).await.map_err(fail)?;
+            let count = command["count"].as_u64().unwrap_or(1);
+            let mut requests = Vec::new();
+            for _ in 0..count {
+                requests.push(recover::ask_of(&ctx, did, &fresh).await.map_err(fail)?);
+            }
             let phrase = fresh.phrase().to_string();
             phrases.insert(did.to_string(), phrase.clone());
-            Ok(json!({ "words": phrase, "request": request }))
+            Ok(json!({ "words": phrase, "requests": requests }))
         }
         "guardian-approve" => {
-            let request: ApprovalRequest = serde_json::from_value(command["request"].clone())
+            let request: RecoveryAsk = serde_json::from_value(command["request"].clone())
                 .map_err(|e| format!("request: {e}"))?;
-            let approval = approve::approve(&ctx, &request).await.map_err(fail)?;
+            let me = field(command, "did")?;
+            // A test names the credential to approve with (`vrc`), as a guardian whose record
+            // holds no older one would; without it the flow takes the oldest the record holds.
+            let approval = match command.get("vrc").filter(|v| !v.is_null()) {
+                None => approve::approve(&ctx, me, &request).await.map_err(fail)?,
+                Some(vrc) => {
+                    let vrc: ad4m_identity_core::vrc::Vrc =
+                        serde_json::from_value(vrc.clone()).map_err(|e| format!("vrc: {e}"))?;
+                    executor
+                        .approve_recovery(&ApprovalRequest {
+                            owner: request.owner,
+                            prev: request.prev,
+                            new_master: request.new_master,
+                            next: request.next,
+                            nonce: request.nonce,
+                            vrc,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+            };
             Ok(json!({ "approval": approval }))
         }
         "recover" => {
@@ -338,8 +366,10 @@ async fn recovery_command(
             let policy: ad4m_identity_core::GuardianPolicy =
                 serde_json::from_value(command["policy"].clone())
                     .map_err(|e| format!("policy: {e}"))?;
+            let issued: Vec<String> = serde_json::from_value(command["issued"].clone())
+                .map_err(|e| format!("issued: {e}"))?;
             let words = words_of(phrases, did)?;
-            let pending = recover::recover(&ctx, did, approvals, &policy, &words)
+            let pending = recover::recover(&ctx, did, &issued, approvals, &policy, &words)
                 .await
                 .map_err(fail)?;
             Ok(json!({ "pending": pending }))

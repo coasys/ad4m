@@ -147,6 +147,28 @@ pub enum FoldError {
     GuardianHeadNotInLog(String),
     #[error("GuardianNotAPerson: the log of {0} is not of kind person")]
     GuardianNotAPerson(String),
+    #[error("ApprovalNoCredential: the approval by {0} carries no relationship credential")]
+    ApprovalNoCredential(String),
+    #[error("CredentialNotBetween: the credential in the approval by {0} does not link that guardian and this identity")]
+    CredentialNotBetween(String),
+    #[error(
+        "CredentialInvalid: the credential in the approval by {guardian} does not stand: {why}"
+    )]
+    CredentialInvalid { guardian: String, why: String },
+    #[error("CredentialTooYoung: the credential in the approval by {guardian} was issued at {issued_ms} ms, less than {min_age_s} s before the store's clock")]
+    CredentialTooYoung {
+        guardian: String,
+        issued_ms: u64,
+        min_age_s: u64,
+    },
+    #[error("ApprovalNonceMissing: the approval by {0} carries no nonce, or one that is not 16 bytes of base58btc")]
+    ApprovalNonceMissing(String),
+    #[error("ApprovalNonceNotIssued: the nonce in the approval by {0} is not in the list of nonces the recover names")]
+    ApprovalNonceNotIssued(String),
+    #[error("NonceReused: the nonce {0} is used twice")]
+    NonceReused(String),
+    #[error("NoncesUnused: the recover lists a nonce that no approval carries")]
+    NoncesUnused,
     #[error("GuardianLookupFailed: {0}")]
     GuardianLookupFailed(String),
 }
@@ -237,6 +259,14 @@ impl FoldError {
             FoldError::GuardianLogUnavailable(_) => "GuardianLogUnavailable",
             FoldError::GuardianHeadNotInLog(_) => "GuardianHeadNotInLog",
             FoldError::GuardianNotAPerson(_) => "GuardianNotAPerson",
+            FoldError::ApprovalNoCredential(_) => "ApprovalNoCredential",
+            FoldError::CredentialNotBetween(_) => "CredentialNotBetween",
+            FoldError::CredentialInvalid { .. } => "CredentialInvalid",
+            FoldError::CredentialTooYoung { .. } => "CredentialTooYoung",
+            FoldError::ApprovalNonceMissing(_) => "ApprovalNonceMissing",
+            FoldError::ApprovalNonceNotIssued(_) => "ApprovalNonceNotIssued",
+            FoldError::NonceReused(_) => "NonceReused",
+            FoldError::NoncesUnused => "NoncesUnused",
             FoldError::GuardianLookupFailed(_) => "GuardianLookupFailed",
         }
     }
@@ -483,10 +513,11 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
             policy,
             new_master,
             next,
+            nonces,
             approvals,
             unlink,
         } => apply_recover(
-            state, event, replay, policy, new_master, next, approvals, unlink,
+            state, event, replay, policy, new_master, next, nonces, approvals, unlink,
         )?,
     }
     Ok(())
@@ -504,6 +535,7 @@ fn apply_recover(
     policy: &crate::recovery::GuardianPolicy,
     new_master: &Multikey,
     next: &Hash,
+    nonces: &[String],
     approvals: &[crate::recovery::Approval],
     unlink: &[KeyId],
 ) -> Result<(), FoldError> {
@@ -513,7 +545,7 @@ fn apply_recover(
         return Err(FoldError::PolicyHashMismatch);
     }
     policy.check(&state.did)?;
-    check_approvals(policy, &state.did, approvals)?;
+    check_approvals(policy, &state.did, nonces, approvals)?;
     if !is_ed25519_multikey(new_master) {
         return Err(FoldError::UnsupportedKeyType);
     }
@@ -572,6 +604,7 @@ fn apply_recover(
         next: next.clone(),
         guardians: policy.guardians.clone(),
         threshold: policy.threshold,
+        nonces: nonces.to_vec(),
         approvals: approvals.to_vec(),
     });
     Ok(())

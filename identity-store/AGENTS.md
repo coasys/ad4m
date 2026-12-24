@@ -594,6 +594,12 @@ in unix ms, `state`, `reason`, `ended_at`). It survives a restart with its times
   now (`CurrentGuardians`): the key must be valid at the named head and at the current head. Only a person may guard: a guardian whose log is not of kind person refuses the approval (`GuardianNotAPerson`; the policy is a hash until a `recover`, so `guard` cannot check it). A
   guardian whose log moved on with the key still valid keeps the approval. The sweep asks again
   at the due time, so a revoke between accept and due fails the append.
+- **The age of a guardian's credential.** Each approval carries the guardian's relationship
+  credential with the owner. The fold checks that it links the two and that it checks; the fold
+  reads no clock, so the store checks the age: `issued_ms` must be at least `change_delay_s`
+  before the store's own now (`check_credentials_old_enough`; `CredentialTooYoung`, `400`). The
+  sweep asks again at the due time with the same check; a credential only ages, so it passes
+  there once it passed at accept.
 - **Cancel.** `POST …/pending/{id}/cancel` is a signed store request (`X-Coasys-Request`) by
   the current master key: it binds the id in its path, takes effect at once, and a device key is
   refused. It is not a `DeviceRequestBody` kind: that is a message the master reads later, and

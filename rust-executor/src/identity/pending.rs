@@ -16,6 +16,7 @@
 use std::time::Duration;
 
 use ad4m_identity_core::recovery::{approval_statement, sign_approval};
+use ad4m_identity_core::vrc::is_nonce;
 use ad4m_identity_core::{scid_of, GuardianHead};
 use base64::Engine;
 
@@ -24,6 +25,7 @@ use super::service::{cache_error, error, IdentityService};
 use super::types::{
     convert, ApprovalHead, ApprovalRequest, PendingChange, RecoveryApproval, SignedRequest,
 };
+use super::vrc::{from_core, to_core};
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
 
@@ -164,6 +166,19 @@ impl IdentityService {
                 "log-moved: the owner's log is at another head than the request names",
             ));
         }
+        // The app checked the credential against both logs; the executor checks what it can
+        // not leave to the app: that it links this identity and the owner, and the nonce.
+        let vrc = to_core(&request.vrc)?;
+        if vrc.partner_of(&position.did) != Some(request.owner.as_str()) {
+            return Err(WsRpcError::bad_request(
+                "vrc: the credential does not link this identity and the owner",
+            ));
+        }
+        if !is_nonce(&request.nonce) {
+            return Err(WsRpcError::bad_request(
+                "nonce: it is not 16 bytes of base58btc",
+            ));
+        }
         let statement = approval_statement(
             &owner,
             &position.did,
@@ -173,10 +188,12 @@ impl IdentityService {
             },
             &request.new_master,
             &request.next,
+            &request.nonce,
+            &vrc,
         );
         let signer =
             WalletSigner::new(&position.agent).map_err(|e| WsRpcError::internal(e.to_string()))?;
-        let approval = sign_approval(&statement, &position.key_id, &signer)
+        let approval = sign_approval(&statement, &position.key_id, vrc, &signer)
             .map_err(|e| WsRpcError::internal(e.to_string()))?;
         signer
             .check()
@@ -188,6 +205,12 @@ impl IdentityService {
                 seq: approval.head.seq,
                 hash: approval.head.hash,
             },
+            nonce: approval.nonce,
+            vrc: from_core(
+                approval.vrc.as_ref().ok_or_else(|| {
+                    WsRpcError::internal("the signed approval lost its credential")
+                })?,
+            )?,
             sig: approval.sig,
         })
     }

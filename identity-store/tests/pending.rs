@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use identity_store::Settings;
 use serde_json::json;
 
-use common::agent::{person_enc_secret, Device, Person};
+use common::agent::{person_enc_secret, Device, Person, OLD_CREDENTIAL_MS};
 use common::{Reply, TestStore, T0};
 
 const DAY: u64 = 86_400;
@@ -124,8 +124,22 @@ fn recovery(
     gina: &Person,
     head: &ad4m_identity_core::GuardianHead,
 ) -> (Event, ed25519_dalek::SigningKey) {
+    let vrc = alice.vrc_with(gina, OLD_CREDENTIAL_MS);
+    recovery_with(alice, policy, gina, head, vrc)
+}
+
+/// [`recovery`] with the credential `vrc` of alice and gina, made while gina's key still
+/// stood.
+fn recovery_with(
+    alice: &Person,
+    policy: &GuardianPolicy,
+    gina: &Person,
+    head: &ad4m_identity_core::GuardianHead,
+    vrc: ad4m_identity_core::vrc::Vrc,
+) -> (Event, ed25519_dalek::SigningKey) {
     let (new, next) = alice.recovery_target();
-    let approval = alice.approval_at(gina, head, &new, &next);
+    let nonce = alice.nonce_for(gina);
+    let approval = alice.approval_with(gina, head, &new, &next, &nonce, vrc);
     (alice.recover_event(policy, &new, next, vec![approval]), new)
 }
 
@@ -581,12 +595,14 @@ async fn the_thief_with_a_guardian_key_cannot_name_a_head_from_before_its_revoke
     guarded(&t, &mut alice, &policy).await;
     // The thief holds gina's key d1 and names gina's head as it was before gina revoked it.
     let old_head = gina.guardian_head();
+    let vrc = alice.vrc_with(&gina, OLD_CREDENTIAL_MS);
     let phone = Device::new("gina phone");
     t.link(&mut gina, &phone, OfferKind::Device).await;
-    let revoke = gina.revoke(&["d1"]);
+    // The revoke carries a `since` after the credential: one without it ends the credential too.
+    let revoke = gina.revoke_since(&["d1"], T0 * 1000);
     let reply = t.append_push(&mut gina, revoke).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    let (recover, _) = recovery(&alice, &policy, &gina, &old_head);
+    let (recover, _) = recovery_with(&alice, &policy, &gina, &old_head, vrc);
     // The core rule alone accepts it: the key was valid at the head the approval names.
     let mut logs = std::collections::BTreeMap::new();
     logs.insert(gina.did(), gina.chain.clone());
@@ -610,10 +626,11 @@ async fn an_approval_stays_good_when_the_guardians_log_moves_on_with_the_key_val
     let policy = Person::policy(&[&gina], 1, DAY);
     guarded(&t, &mut alice, &policy).await;
     let head = gina.guardian_head();
+    let vrc = alice.vrc_with(&gina, OLD_CREDENTIAL_MS);
     t.link(&mut gina, &Device::new("gina phone"), OfferKind::Device)
         .await;
     assert_ne!(gina.guardian_head(), head);
-    let (recover, _) = recovery(&alice, &policy, &gina, &head);
+    let (recover, _) = recovery_with(&alice, &policy, &gina, &head, vrc);
     let reply = post_pending(&t, &alice.scid(), &recover).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
 }
@@ -703,6 +720,8 @@ async fn a_second_recover_needs_only_the_logs_of_its_own_guardians() {
     }
     let first = Person::policy(&[&gina], 1, DAY);
     guarded(&t, &mut alice, &first).await;
+    // Alice and hank made their credential before the first recover ended alice's device keys.
+    let with_hank = alice.vrc_with(&hank, OLD_CREDENTIAL_MS);
     let (recover, new) = recovery(&alice, &first, &gina, &gina.guardian_head());
     let reply = post_pending(&t, &alice.scid(), &recover).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
@@ -719,7 +738,9 @@ async fn a_second_recover_needs_only_the_logs_of_its_own_guardians() {
             .unwrap();
     }
     let (new, next) = alice.recovery_target_of("second");
-    let approval = alice.approval_at(&hank, &hank.guardian_head(), &new, &next);
+    let nonce = alice.nonce_for(&hank);
+    let approval =
+        alice.approval_with(&hank, &hank.guardian_head(), &new, &next, &nonce, with_hank);
     let recover = alice.recover_event(&second, &new, next, vec![approval]);
     let reply = post_pending(&t, &alice.scid(), &recover).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
@@ -856,4 +877,72 @@ async fn an_import_checks_every_recover_against_the_guardians_logs() {
     assert_eq!((summary.identities, summary.failed), (0, 1), "{errors}");
     assert!(errors.contains("GuardianLogUnavailable"), "{errors}");
     assert!(fresh.store.head(&alice.scid()).unwrap().is_none());
+}
+
+// ----- the age of a guardian's credential -----
+
+/// A `recover` of alice approved by gina with a credential issued `issued_ms` (the change delay
+/// of the store is `settings().change_delay_s`).
+async fn recover_with_credential_issued(
+    t: &TestStore,
+    alice: &Person,
+    gina: &Person,
+    policy: &GuardianPolicy,
+    issued_ms: u64,
+) -> Reply {
+    let vrc = alice.vrc_with(gina, issued_ms);
+    let (recover, _) = recovery_with(alice, policy, gina, &gina.guardian_head(), vrc);
+    post_pending(t, &alice.scid(), &recover).await
+}
+
+#[tokio::test]
+async fn a_recover_whose_guardian_credential_is_younger_than_the_change_delay_is_refused() {
+    let (t, mut alice, gina) = world().await;
+    let policy = Person::policy(&[&gina], 1, DAY);
+    guarded(&t, &mut alice, &policy).await;
+    let now_ms = t.now() * 1000;
+    let delay_ms = settings().change_delay_s * 1000;
+    // One millisecond short of the change delay.
+    let reply =
+        recover_with_credential_issued(&t, &alice, &gina, &policy, now_ms - delay_ms + 1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert!(
+        reply.body.to_string().contains("CredentialTooYoung"),
+        "{}",
+        reply.body
+    );
+    assert_eq!(waiting(&t), 0);
+    // Made just now.
+    let reply = recover_with_credential_issued(&t, &alice, &gina, &policy, now_ms).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(waiting(&t), 0);
+}
+
+#[tokio::test]
+async fn a_recover_whose_guardian_credential_is_as_old_as_the_change_delay_is_accepted() {
+    let (t, mut alice, gina) = world().await;
+    let policy = Person::policy(&[&gina], 1, DAY);
+    guarded(&t, &mut alice, &policy).await;
+    let now_ms = t.now() * 1000;
+    let delay_ms = settings().change_delay_s * 1000;
+    let reply = recover_with_credential_issued(&t, &alice, &gina, &policy, now_ms - delay_ms).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+    assert_eq!(waiting(&t), 1);
+}
+
+#[tokio::test]
+async fn a_credential_that_ages_into_the_change_delay_counts_on_the_next_try() {
+    let (t, mut alice, gina) = world().await;
+    let policy = Person::policy(&[&gina], 1, DAY);
+    guarded(&t, &mut alice, &policy).await;
+    let issued_ms = t.now() * 1000;
+    let reply = recover_with_credential_issued(&t, &alice, &gina, &policy, issued_ms).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    // The test clock moves to the last second before the credential is old enough, then to it.
+    advance(&t, settings().change_delay_s - 1);
+    let reply = recover_with_credential_issued(&t, &alice, &gina, &policy, issued_ms).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    advance(&t, 1);
+    let reply = recover_with_credential_issued(&t, &alice, &gina, &policy, issued_ms).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
 }

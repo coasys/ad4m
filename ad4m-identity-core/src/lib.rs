@@ -71,8 +71,9 @@ pub use keys::{
 pub use lookup::{ChainLookup, KeyListing, LogLookup, LookupError, Revocation};
 pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use recovery::{
-    approval_bytes, policy_hash, verify_recover, verify_recovers_from, AppliedRecover, Approval,
-    GuardianHead, GuardianPolicy, RecoverStatement, APPROVAL_DOMAIN,
+    approval_bytes, check_credentials_old_enough, policy_hash, verify_recover,
+    verify_recovers_from, AppliedRecover, Approval, GuardianHead, GuardianPolicy, RecoverStatement,
+    APPROVAL_DOMAIN,
 };
 pub use state::{KeyRecord, KeyState};
 #[cfg(feature = "build")]

@@ -124,6 +124,9 @@ pub enum PendingState {
 /// `identity.approveRecovery` params: the `recover` of `owner` that a guardian approves. It
 /// extends the owner's log at `prev` and hands the identity to `newMaster`, which commits to
 /// `next`. The guardian's executor adds its own DID and head and signs with its device key.
+/// `nonce` is the in-person nonce the recovering device showed; `vrc` is the guardian's copy of
+/// its credential with the owner, which the app read from the guardian's private record (the
+/// executor keeps none).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
@@ -131,6 +134,8 @@ pub struct ApprovalRequest {
     pub prev: String,
     pub new_master: String,
     pub next: String,
+    pub nonce: String,
+    pub vrc: Vrc,
 }
 
 /// `identity.approveRecovery` result: one guardian's approval of a `recover`.
@@ -142,6 +147,10 @@ pub struct RecoveryApproval {
     /// The guardian's device key id.
     pub key_id: String,
     pub head: ApprovalHead,
+    /// The in-person nonce the approval signs.
+    pub nonce: String,
+    /// The credential the approval signs over (its id is in the signed statement).
+    pub vrc: Vrc,
     /// base58btc signature over the approval statement.
     pub sig: String,
 }

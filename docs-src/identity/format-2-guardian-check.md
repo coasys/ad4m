@@ -163,6 +163,71 @@ Today `Kind` has one value that a log can have, `Human`: `incept` refuses every 
 refuse. The tests use a lookup that answers `Group` (`a_guardian_that_is_not_a_person_is_refused`
 in `tests/recover_rules.rs`, and the store test of the same name).
 
+## The credential and the nonce
+
+An approval counts only when two more things hold: the guardian has a relationship credential with
+the owner that is old enough, and the approval answers a nonce that the recovering device issued
+in person. Both are part of the approval, so the signature covers them.
+
+**The credential.** The approval has the member `vrc`: the guardian's own copy of the
+relationship credential (`vrc.rs`, `Vrc`) that the guardian and the owner made. The statement that
+the guardian signs has `vrc`, the `id` of that credential, so one approval cannot carry another
+credential. Two places check it:
+
+1. `check_approval` in `src/recovery.rs` (the core, a pure function of the logs). A missing
+   `vrc` is `ApprovalNoCredential`. A credential that does not link exactly the guardian and the
+   owner is `CredentialNotBetween`. A credential that fails `check_vrc` is `CredentialInvalid`,
+   with the reason. The check reads the guardian's log from the `LogLookup`. It reads the owner's
+   end from the owner's own log, up to the event before the `recover` (the wrapper `WithOwnLog`),
+   so a caller needs no log of the owner in its lookup. The call passes the largest time to
+   `check_vrc`, which lifts only its rule against a credential from the future: the core has no
+   clock.
+2. `check_credentials_old_enough` in `src/recovery.rs`, called by the identity store. A credential
+   whose `issuedMs` is less than `change_delay_s` before the store's now is `CredentialTooYoung`.
+   Only the store has a clock, and the store already holds the other time rules of a recovery.
+   The store checks it when it accepts the `recover` and again at the sweep (the same
+   `check_approvals` of `identity-store/src/pending.rs` serves both). The age is counted from the
+   store's clock at that moment, which is the plan's "before a `recover` counts it", and not from
+   the time the guardian approved: the guardian's clock is not trusted, and the store's clock is
+   the one that decides when a `recover` is due. A credential that is exactly `change_delay_s`
+   old counts.
+
+The reason for the age: a thief who takes the owner's device key and a guardian's device key
+cannot make a new credential and use it at once. The credential must exist for the length of the
+change delay, the time in which the owner can see a `guard` and cancel it. A guardian whose
+credential matures during the `guard` delay is possible: the client checks that a credential
+exists when it builds the `guard`, not that it is old.
+
+The core does not require a context, such as `guardian-of`: a credential of any context counts.
+
+A `recover` ends every device key of the owner, as an `unlink` does. `check_vrc` reads each key at
+the head that its signer named, so a key that ended after that head does not void the credential:
+a credential that the owner made before a `recover` stays valid for the guardians and for other
+people. Only a credential that names a head at or after the end is refused (`KeyUnlinked`). The
+tests are `a_key_unlinked_after_the_anchor_still_counts` (`tests/vrc.rs`) and
+`a_credential_made_before_a_recover_stands_after_it` (`tests/recover_credentials.rs`).
+
+**The nonce.** The recovering device shows each guardian in person (a QR code in the app) a
+fresh nonce: 16 random bytes in base58btc. The guardian's approval has the member `nonce` and
+signs it. The `recover` has the member `nonces`, the nonces that the recovering device issued;
+the new master key signs the event, so the list is the list of the recovering device. The fold
+checks, in `check_approvals`:
+
+- each approval has a `nonce` of the right form (`ApprovalNonceMissing` otherwise);
+- the nonce is in the list `nonces` (`ApprovalNonceNotIssued`);
+- no nonce is in the list twice or in two approvals (`NonceReused`);
+- the list holds no nonce that no approval carries (`NoncesUnused`).
+
+This is the smallest mechanism that does the work: each approval answers a challenge that the
+holder of the new master key chose for that approval, so approvals cannot be collected ahead of
+time and used for one `recover` or reused for another. It does not prove that the guardian was in
+the same room: the fold cannot see that. The nonce is a challenge that an approval answers once,
+not a proof of presence.
+
+The tests are in `tests/recover_credentials.rs` (the core), `tests/pending.rs` of the store (the
+age, at the delay and one millisecond under it) and `tests/js/tests/identity-recovery.test.ts` (the
+whole flow). The vectors `guard.json` and `recover.json` are made again with the new members.
+
 ## Limits
 
 - A thief with a stolen guardian key can sign an approval that names a guardian head from before
@@ -177,7 +242,11 @@ in `tests/recover_rules.rs`, and the store test of the same name).
   notice. A guardian whose log moved on with the key still valid keeps its approval. What stays
   open: a guardian log the store holds only up to a point before the revoke (the store is
   behind) gives the thief the old answer, and the store holds no clock rule for the age of the
-  named head.
+  named head. The age of the guardian's credential is the one clock rule that the store holds
+  for an approval ("The credential and the nonce").
+- A device key of the owner that was revoked later, without a `since` time, ends the credentials
+  that it signed (the rule of `check_vrc`). A guardian credential that such a key signed does
+  not count in a `recover`: the owner and the guardian make a new one.
 - A format-2 `rotate` without `recovery` leaves a thief's `guard` in force
   (`a_rotate_without_a_recovery_keeps_the_guard_in_place`). A wallet that rotates by the 12 words
   after a theft must send `recovery`.

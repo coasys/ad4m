@@ -79,6 +79,10 @@ pub enum Op {
         policy: GuardianPolicy,
         new_master: Multikey,
         next: Hash,
+        /// The in-person nonces the recovering device issued, one per approval, each the
+        /// base58btc of 16 bytes. The new master signs them with the event: an approval whose
+        /// nonce is not listed here, or that repeats another's, does not count.
+        nonces: Vec<String>,
         approvals: Vec<Approval>,
         unlink: Vec<KeyId>,
     },
@@ -223,12 +227,14 @@ impl Serialize for Event {
                 policy,
                 new_master,
                 next,
+                nonces,
                 approvals,
                 unlink,
             } => {
                 map.serialize_entry("policy", policy)?;
                 map.serialize_entry("newMaster", new_master)?;
                 map.serialize_entry("next", next)?;
+                map.serialize_entry("nonces", nonces)?;
                 map.serialize_entry("approvals", approvals)?;
                 map.serialize_entry("unlink", unlink)?;
             }
@@ -397,7 +403,14 @@ impl Event {
             .ok_or_else(|| format_err(FormatError::Type("format".into())))?;
         let op_fields: &[&str] = match op_name.as_str() {
             "guard" if number >= 2 => &["recovery"],
-            "recover" if number >= 2 => &["policy", "newMaster", "next", "approvals", "unlink"],
+            "recover" if number >= 2 => &[
+                "policy",
+                "newMaster",
+                "next",
+                "nonces",
+                "approvals",
+                "unlink",
+            ],
             "incept" => &["kind", "master", "next", "add"],
             "add" => &["add", "offer", "coSig"],
             "revoke" => &["revoke", "since"],
@@ -440,6 +453,7 @@ impl Event {
                 policy: typed(map, "policy")?,
                 new_master: string(map, "newMaster")?,
                 next: string(map, "next")?,
+                nonces: strings(map, "nonces")?,
                 approvals: typed(map, "approvals")?,
                 unlink: strings(map, "unlink")?,
             },

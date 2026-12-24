@@ -276,6 +276,26 @@ fn a_key_unlinked_at_the_anchor_is_refused() {
 }
 
 #[test]
+fn a_key_unlinked_after_the_anchor_still_counts() {
+    let (mut a, b) = pair();
+    // Both signers name the heads their logs hold now; the keys end later, by an `unlink` and by
+    // a `rotate` that drops a key. The credential was made while they stood.
+    let v = signed(&terms(&a, "d1", &b, "d1"));
+    let w = signed(&terms(&a, "d2", &b, "d2"));
+    a.unlink("d2");
+    assert_eq!(check(&v, &a, &b), Ok(()));
+    assert_eq!(check(&w, &a, &b), Ok(()));
+    a.rotate(&["d1"], false);
+    assert_eq!(check(&v, &a, &b), Ok(()));
+    // A credential anchored at the new head is refused for the ended key.
+    let late = signed(&terms(&a, "d1", &b, "d1"));
+    assert_eq!(
+        check(&late, &a, &b),
+        Err(VrcError::KeyUnlinked { end: End::A })
+    );
+}
+
+#[test]
 fn a_key_that_does_not_speak_for_the_person_is_refused() {
     let (mut a, b) = pair();
     let bot = a.add(KeyLife::Bot);

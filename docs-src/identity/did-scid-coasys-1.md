@@ -278,21 +278,36 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   read; `salt` is 16 random bytes in base58btc. The policy stays private. A later `guard`
   replaces the commitment.
 - **`recover`.** `{"op":"recover","policy":<policy>,"newMaster":<key>,"next":<hash>,
-  "approvals":[{"guardian":<DID>,"keyId":<id>,"head":{"seq":<n>,"hash":<hash>},
-  "sig":<base58btc>}],"unlink":[<key id>]}`. It has
+  "nonces":[<nonce>],"approvals":[{"guardian":<DID>,"keyId":<id>,"head":{"seq":<n>,"hash":<hash>},
+  "nonce":<nonce>,"vrc":<Vrc>,"sig":<base58btc>}],"unlink":[<key id>]}`. It has
   no proof by a key of this log. Its one proof is by `newMaster`, with id `m<n>` of the master
   that it adds. The fold checks, in this order: a `guard` is in force; the hash of `policy`
   equals the latest `recovery`; the policy is valid; the approvals are by distinct guardians of
-  the policy, sorted by DID, none by the owner, and at least `threshold`; `newMaster` is a new
-  Ed25519 key; `unlink` lists exactly the device keys that are active before the event; the proof.
+  the policy, sorted by DID, none by the owner, and at least `threshold`; the nonces (each
+  approval has one, listed in `nonces`, and none repeats; `nonces` lists no other); the
+  credential of each approval (it links the guardian and the owner, and it checks); `newMaster`
+  is a new Ed25519 key; `unlink` lists exactly the device keys that are active before the event; the proof.
   The event ends every device key (at its seq, as `unlink`), ends the master, adds `newMaster`
   with commitment `next`, and clears the `guard`. The DID stays.
 - **Approval.** A guardian signs
-  `JCS({scid, prev, newMaster, next, guardian, guardianHead})` in the domain
+  `JCS({scid, prev, newMaster, next, guardian, guardianHead, nonce, vrc})` in the domain
   `coasys:recover-approval` (section 16) with a device key. The statement names the identity,
-  the head that the recover follows, the new keys, the guardian and the guardian's own log head
-  (`guardianHead`, `{seq, hash}`; the approval carries the same `head`). So an approval does not
-  carry to another identity, another head, another new master or another guardian. A verifier
+  the head that the recover follows, the new keys, the guardian, the guardian's own log head
+  (`guardianHead`, `{seq, hash}`; the approval carries the same `head`), the in-person `nonce`
+  that the recovering device showed this guardian, and `vrc`, the id of the guardian's
+  relationship credential with the owner (the approval carries the credential itself). So an
+  approval does not carry to another identity, another head, another new master, another
+  guardian, another nonce or another credential. The `nonce` is 16 random bytes in base58btc;
+  the recovering device issues one for each guardian and lists them in the `recover`.
+  The credential must link exactly the guardian and the owner (else `CredentialNotBetween`) and
+  must check as a relationship credential (else `CredentialInvalid`); the owner's own log up to
+  the event before the `recover` answers for the owner's end. A guardian without a credential
+  gives `ApprovalNoCredential`; a missing or malformed nonce gives `ApprovalNonceMissing`; a
+  nonce that `nonces` does not list gives `ApprovalNonceNotIssued`; a nonce that two approvals
+  or two list entries share gives `NonceReused`; a listed nonce that no approval uses gives
+  `NoncesUnused`. The age of the credential is not a fold rule (the fold reads no clock): the
+  store refuses a credential that is younger than its change delay at the time of the accept
+  and of the sweep (`CredentialTooYoung`; `check_credentials_old_enough`). A verifier
   gets the guardian's log (a `LogLookup`) and asks `key_listed(guardian, keyId, head.hash)`. The log
   must contain `head` at its `seq` (else `GuardianHeadNotInLog`; a head of a fork is not in the
   log). The key must be a device key that the log listed at `head.seq` (added at or before it,
@@ -319,7 +334,8 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   key cancels a waiting event; any other event that appends first makes it fail. For an
   approval of the `recover` it checks, the store also asks that the guardian's key is valid at
   the head of the guardian's log that it holds now, so a thief cannot name a head from before
-  the guardian revoked the key. The store tells the devices of the identity about each change of
+  the guardian revoked the key. It also asks that the credential of each approval is at least
+  the change delay old (`issuedMs` to its own clock). The store tells the devices of the identity about each change of
   a waiting event with a `PendingNotice` in their inbox. The store signs it with its store key
   (`by.keyId` is that key; a reader checks it against the store keys it trusts and refuses it
   without one) and lists it with the writer kind `store`. A notice is a hint: `GET /pending`
@@ -330,9 +346,12 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   guardian log that it cannot read, or that holds a `recover` itself, makes the fold fail.
   The policy is not in the log, only its hash: the owner keeps it in the private record
   (`safeguards.guardians`) and passes it to the `recover`. The client's flows are
-  `GuardiansFlow` (a `guard`), `approve` (a guardian's device key, through the executor call
+  `GuardiansFlow` (a `guard`; it names only people with whom the owner holds a relationship
+  credential), `approve` (a guardian's device key, through the executor call
   `identity.approveRecovery`, which signs only a `recover` that extends the head the executor
-  reads), `recover` (signed by the new master key from new 12 words; the store holds it) and
+  reads, with the nonce of the ask and the guardian's credential with the owner), `recover`
+  (signed by the new master key from new 12 words; it lists the nonces it issued and refuses
+  an approval with another; the store holds it) and
   `cancel` (the current master key). `identity.pending` and `identity.status` list the waiting
   events (`PendingChange`: `id`, `kind`, `dueAtMs`, `state`). After the `recover` every device
   key is unlinked, and a new device enrols with `RestoreFlow::start_of`.

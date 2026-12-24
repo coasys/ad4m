@@ -247,9 +247,10 @@ impl KelChainJs {
 /// approvalBytes(statement: RecoverStatement): Uint8Array;           // what a guardian's key signs
 /// ```
 ///
-/// A `RecoverStatement` is `{ scid, prev, newMaster, next, guardian, guardianHead: { seq, hash } }`:
-/// each guardian signs the statement with its own DID and the head of its own log. An `Approval`
-/// is `{ guardian, keyId, head: { seq, hash }, sig }`. `ChainErrorCode` of a head that the
+/// A `RecoverStatement` is `{ scid, prev, newMaster, next, guardian, guardianHead: { seq, hash }, nonce, vrc }`
+/// (`vrc` is the id of the guardian's credential with the identity): each guardian signs the
+/// statement with its own DID, the head of its own log, the in-person nonce and its credential.
+/// An `Approval` is `{ guardian, keyId, head: { seq, hash }, nonce, vrc: Vrc, sig }`. `ChainErrorCode` of a head that the
 /// guardian's log does not hold is `GuardianHeadNotInLog`.
 #[cfg(feature = "format-2")]
 mod recovery_exports {

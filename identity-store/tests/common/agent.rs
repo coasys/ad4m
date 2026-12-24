@@ -48,6 +48,11 @@ pub fn test_store_did() -> String {
     identity_store::StoreKey::from_secret(TEST_STORE_SECRET).did()
 }
 
+/// When the credentials of the store tests were issued, in ms: thirty days before the test
+/// clock starts (`T0` of `common`, 1_800_000_000 s), so they are older than the change delay of
+/// any test.
+pub const OLD_CREDENTIAL_MS: u64 = 1_797_408_000_000;
+
 /// A key from a label: `sha256(label)` as the Ed25519 secret.
 pub fn key(label: &str) -> SigningKey {
     SigningKey::from_bytes(&sha256(label.as_bytes()))
@@ -734,7 +739,9 @@ impl Person {
     }
 
     /// The approval of `guardian`'s key `d1` of a `recover` of this person to `new_master` and
-    /// `next`, naming `head` of the guardian's log.
+    /// `next`, naming `head` of the guardian's log. It carries the guardian's credential with
+    /// this person, issued [`OLD_CREDENTIAL_MS`] (older than any change delay a test sets), and
+    /// the nonce [`Person::nonce_for`].
     pub fn approval_at(
         &self,
         guardian: &Person,
@@ -742,15 +749,69 @@ impl Person {
         new_master: &SigningKey,
         next: &String,
     ) -> ad4m_identity_core::Approval {
+        let vrc = self.vrc_with(guardian, OLD_CREDENTIAL_MS);
+        self.approval_with(
+            guardian,
+            head,
+            new_master,
+            next,
+            &self.nonce_for(guardian),
+            vrc,
+        )
+    }
+
+    /// [`Person::approval_at`] with the `nonce` and the credential `vrc` the approval signs.
+    pub fn approval_with(
+        &self,
+        guardian: &Person,
+        head: &ad4m_identity_core::GuardianHead,
+        new_master: &SigningKey,
+        next: &String,
+        nonce: &str,
+        vrc: ad4m_identity_core::vrc::Vrc,
+    ) -> ad4m_identity_core::Approval {
         let statement = ad4m_identity_core::recovery::approval_statement(
             &self.chain,
             &guardian.did(),
             head,
             &multikey(new_master),
             next,
+            nonce,
+            &vrc,
         );
-        ad4m_identity_core::recovery::sign_approval(&statement, "d1", &guardian.device_key(1))
+        ad4m_identity_core::recovery::sign_approval(&statement, "d1", vrc, &guardian.device_key(1))
             .unwrap()
+    }
+
+    /// The in-person nonce this person's recovering device shows `guardian`.
+    pub fn nonce_for(&self, guardian: &Person) -> String {
+        bs58::encode(&sha256(format!("nonce {} {}", self.name, guardian.name).as_bytes())[..16])
+            .into_string()
+    }
+
+    /// A relationship credential of this person and `other`, issued at `issued_ms`: both `d1`
+    /// keys sign at the heads their logs hold now.
+    pub fn vrc_with(&self, other: &Person, issued_ms: u64) -> ad4m_identity_core::vrc::Vrc {
+        let (a, b) = if self.did() < other.did() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let terms = ad4m_identity_core::vrc::VrcTerms {
+            a: a.did(),
+            b: b.did(),
+            context: "friends".into(),
+            issued_ms,
+            nonce: bs58::encode(&sha256(format!("vrc {} {}", a.name, b.name).as_bytes())[..16])
+                .into_string(),
+            key_a: "d1".into(),
+            key_b: "d1".into(),
+            kel_a: a.chain.head().hash,
+            kel_b: b.chain.head().hash,
+        };
+        let sig_a = ad4m_identity_core::vrc::sign_terms(&terms, &a.device_key(1)).unwrap();
+        let sig_b = ad4m_identity_core::vrc::sign_terms(&terms, &b.device_key(1)).unwrap();
+        ad4m_identity_core::vrc::Vrc::from_parts(&terms, sig_a, sig_b).unwrap()
     }
 
     /// The person holds `new_master` as the master key, after a `recover` to it was pushed.
@@ -767,6 +828,7 @@ impl Person {
         next: String,
         approvals: Vec<ad4m_identity_core::Approval>,
     ) -> Event {
-        build::recover(&self.chain, policy, new_master, next, approvals).unwrap()
+        let nonces = approvals.iter().map(|a| a.nonce.clone()).collect();
+        build::recover(&self.chain, policy, new_master, next, nonces, approvals).unwrap()
     }
 }
