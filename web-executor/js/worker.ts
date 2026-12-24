@@ -82,8 +82,11 @@ export function serveCore(
   files?: () => Promise<FileStore | null>,
   /** Runs after the `worker.close` ack was posted: the browser entry closes its Worker. */
   closed?: () => void,
+  /** How long `worker.close` waits for the calls already running. */
+  drainMs = 5_000,
 ): ServedCore {
-  const connections = new Map<number, CoreConnection>()
+  const connections = new Map<number, { connection: CoreConnection; end: () => void; ended: Promise<void> }>()
+  const pendingCalls = new Set<Promise<unknown>>()
   let calls: Record<string, (args: never) => Promise<unknown>> | null = null
   let booted = false
   let booting = false
@@ -134,11 +137,18 @@ export function serveCore(
         }
         let connection: CoreConnection
         try {
+          let end!: () => void
+          const ended = new Promise<void>((resolve) => { end = resolve })
           connection = core.connect(
             message.token ?? '',
             (text) => port.post({ op: 'frame', cid, text }),
             (sessionEnded) => {
-              if (connections.delete(cid)) {
+              const entry = connections.get(cid)
+              end()
+              if (entry !== undefined && connections.delete(cid)) {
+                // The socket already ended on the core's side; free() only drops the
+                // wasm-bindgen object. The map entry is the one owner, so no path frees twice.
+                entry.connection.free?.()
                 // A token that expired or was revoked closes 1008, as native does; any other end 1000.
                 port.post(sessionEnded
                   ? { op: 'closed', cid, code: CLOSE_TOKEN_ENDED, reason: TOKEN_ENDED_REASON }
@@ -146,6 +156,7 @@ export function serveCore(
               }
             },
           )
+          connections.set(cid, { connection, end, ended })
         } catch (error) {
           // A refused token (or a connect before boot): the core throws `{code, reason}`, the
           // close native sends a refused socket. Anything else is a trap for `guarded`.
@@ -154,13 +165,16 @@ export function serveCore(
           port.post({ op: 'closed', cid, code: refused.code, reason: closeReason(String(refused.reason ?? '')) })
           return
         }
-        connections.set(cid, connection)
       }); break
-      case 'send': guarded(() => { connections.get(message.cid)?.send(message.text) }); break
+      case 'send': guarded(() => { connections.get(message.cid)?.connection.send(message.text) }); break
       case 'close': guarded(() => {
-        const connection = connections.get(message.cid)
+        const entry = connections.get(message.cid)
         connections.delete(message.cid)
-        connection?.close()
+        // The worker no longer waits on this one; the core's own end, when it
+        // comes, finds no entry and frees nothing twice.
+        entry?.end()
+        entry?.connection.close()
+        entry?.connection.free?.()
       }); break
       // Answered only by a test build of the core; a release core ignores it.
       case 'panic-for-test': {
@@ -172,18 +186,32 @@ export function serveCore(
         // A worker op (localLanguage.load, linkLanguage.attach, ...): the reply
         // goes back once it resolves; a missing op or a throw answers the error.
         const { id, call, args } = message
+        // Once the stop started, no new work: a call that writes could finish
+        // after `worker.close` flushed and its write would be lost. The close
+        // op itself still runs (a second close is idempotent).
+        if (closing && call !== 'worker.close') {
+          port.post({ op: 'reply', id, ok: false, error: 'the web executor is stopping' })
+          break
+        }
         const op = calls?.[call]
         if (!op) {
           port.post({ op: 'reply', id, ok: false, error: `unknown call op: ${call}` })
           break
         }
-        void op(args as never).then(
+        const pending = op(args as never).then(
           (result) => port.post({ op: 'reply', id, ok: true, result }),
           (error) => {
             const text = String((error as Error)?.message ?? error)
             if (!fatal(error)) port.post({ op: 'reply', id, ok: false, error: text })
           },
         )
+        // `worker.close` waits for what is already running before it flushes.
+        // The close op itself is not tracked: its own promise is in the set only
+        // after its body is already awaiting the set — it would wait on itself.
+        if (call !== 'worker.close') {
+          pendingCalls.add(pending)
+          void pending.finally(() => pendingCalls.delete(pending))
+        }
         break
       }
     }
@@ -252,15 +280,28 @@ export function serveCore(
         'files.status': async () => ({ persistent: core.files_persistent() }),
         // Phase A2: the database's backend, `{ backend, persistent, skipped }`.
         'storage.status': async () => JSON.parse(core.storage_status()),
-        // A planned stop (stop.ts): flush once more, end every connection, take no new one,
-        // and ack; the entry's `closed` then ends the Worker (its OPFS handles with it).
+        // A planned stop (stop.ts): take no new work, end every connection and
+        // every call already running, THEN flush, then ack; the entry's `closed`
+        // then ends the Worker (its OPFS handles with it). Flushing first would
+        // lose the writes the calls still running commit before the ack.
         'worker.close': async () => {
-          await core.flush_database()
           closing = true
-          for (const [cid, connection] of [...connections]) {
-            connections.delete(cid)
-            connection.close()
-          }
+          // `close()` ends the socket's input; the core lets each call it already
+          // took finish and its reply leave before the session ends (session.rs).
+          // A connection's `ended` is that end; a call op's promise is its settle.
+          for (const entry of connections.values()) entry.connection.close()
+          // Bounded: one call that never settles (a stuck language or AI request) must not
+          // keep the Worker, and with it the lead lock every other tab waits for.
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const drained = await Promise.race([
+            Promise.all([...connections.values()].map((entry) => entry.ended))
+              .then(() => Promise.allSettled([...pendingCalls]))
+              .then(() => true),
+            new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), drainMs) }),
+          ])
+          clearTimeout(timer)
+          if (!drained) console.warn(`web executor: stopped with calls still running after ${drainMs} ms`)
+          await core.flush_database()
           if (closed) setTimeout(closed, 0)
           return { closed: true }
         },

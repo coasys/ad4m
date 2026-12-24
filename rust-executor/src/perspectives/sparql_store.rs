@@ -7662,7 +7662,7 @@ mod tests {
         assert_eq!(sources, vec!["ad4m://old".to_string()]);
     }
 
-    /// #2087 merge regression: `reload_rows` must build and run on the current
+    /// `reload_rows` must build and run on the current
     /// (flush-less) store API, natively and persistently, and survive a reopen.
     #[test]
     fn test_reload_rows_persists_without_flush() {
