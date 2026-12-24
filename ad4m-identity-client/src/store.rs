@@ -139,7 +139,10 @@ const MAX_INBOX_ROUND_BYTES: usize =
     INBOX_PAGES_PER_ROUND * ad4m_ldk::identity::MAX_INBOX_PAGE_BYTES;
 /// The calls that sign with this device's keys or write at the store, a caller's signed
 /// request passed on included.
-const SIGNS_OR_COMMITS: [&str; 11] = [
+const SIGNS_OR_COMMITS: [&str; 14] = [
+    "identity.approveRecovery",
+    "identity.postPending",
+    "identity.cancelPending",
     "identity.cosignIncept",
     "identity.publish",
     "identity.openOffer",
@@ -2094,6 +2097,82 @@ impl ViaStore {
         }
     }
 
+    /// `identity.pending`: `GET /v1/logs/{scid}/pending` signed by `device`.
+    async fn pending(&self) -> Result<Value, RpcError> {
+        let position = self.position().await?;
+        let path = format!("/v1/logs/{}/pending", position.scid);
+        let (status, body) = self.as_device(&position, "GET", &path, None).await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &body));
+        }
+        serde_json::from_slice(&body).map_err(|e| bad_reply(format!("the store served {e}")))
+    }
+
+    /// `identity.postPending`: `POST /v1/logs/{scid}/pending` with the raw event. The store
+    /// takes it with no signature and checks the event itself.
+    async fn post_pending(&self, params: &Value) -> Result<Value, RpcError> {
+        let event = event_of(&params["event"])?;
+        let scid = event.scid.clone();
+        let bytes = body_bytes(&params["event"])?;
+        let (status, body) = self
+            .send(
+                "POST",
+                &format!("/v1/logs/{scid}/pending"),
+                Some(bytes),
+                Auth::None,
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &body));
+        }
+        serde_json::from_slice(&body).map_err(|e| bad_reply(format!("the store served {e}")))
+    }
+
+    /// `identity.cancelPending`: `POST` to the caller request's own signed `path`, which the
+    /// current master key signed.
+    async fn cancel_pending(&self, params: &Value) -> Result<Value, RpcError> {
+        let request = signed_request_of(&params["request"])?;
+        let (status, body) = self
+            .send("POST", &request.req.path, None, Auth::Request(&request))
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &body));
+        }
+        serde_json::from_slice(&body).map_err(|e| bad_reply(format!("the store served {e}")))
+    }
+
+    /// `identity.approveRecovery`: this device approves the `recover` of `owner`, signed by
+    /// its device key at the head of its own identity's log.
+    async fn approve_recovery(&self, params: &Value) -> Result<Value, RpcError> {
+        let ask: crate::executor::ApprovalRequest = serde_json::from_value(params.clone())
+            .map_err(|e| bad_request(format!("the approval request: {e}")))?;
+        let position = self.position().await?;
+        let owner = scid_of(&ask.owner)
+            .ok_or_else(|| bad_request(format!("{} is not a did:scid:coasys:1", ask.owner)))?;
+        let (owner_chain, _) = self.chain(owner).await?;
+        if owner_chain.head().hash != ask.prev {
+            return Err(error(409, "the log of the owner is at another head"));
+        }
+        let guardian_head = ad4m_identity_core::GuardianHead {
+            seq: position.head.seq,
+            hash: position.head.hash.clone(),
+        };
+        let statement = ad4m_identity_core::recovery::approval_statement(
+            &owner_chain,
+            &position.did,
+            &guardian_head,
+            &ask.new_master,
+            &ask.next,
+        );
+        let approval = ad4m_identity_core::recovery::sign_approval(
+            &statement,
+            &position.key_id,
+            &*self.device,
+        )
+        .map_err(|e| internal(e.to_string()))?;
+        serde_json::to_value(approval).map_err(|e| internal(e.to_string()))
+    }
+
     /// `identity.keyOwner`: `GET /v1/keys/{key}` — the key index's identity of a key.
     async fn key_owner(&self, params: &Value) -> Result<Value, RpcError> {
         let key = params["key"].as_str().unwrap_or_default();
@@ -2204,6 +2283,10 @@ impl ExecutorRpc for ViaStore {
             "identity.postRequest" => self.post_request(&params).await,
             "identity.deleteRequest" => self.delete_request(&params).await,
             "identity.keyOwner" => self.key_owner(&params).await,
+            "identity.pending" => self.pending().await,
+            "identity.postPending" => self.post_pending(&params).await,
+            "identity.cancelPending" => self.cancel_pending(&params).await,
+            "identity.approveRecovery" => self.approve_recovery(&params).await,
             // The phone keeps no log cache to drop; it forgets the head it accepted for the
             // one identity named, as the executor drops that identity's accepted head.
             "identity.resetLog" => {

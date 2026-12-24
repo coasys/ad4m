@@ -80,6 +80,95 @@ pub struct IdentityStatus {
     /// The identity store this executor uses (the config's, else its universe seed's), and
     /// whether it trusts a key for it; `null` when it has none (a universe without a store).
     pub store: Option<StoreInfo>,
+    /// The identity's events that wait in the store before they join the log (a `guard`, a
+    /// `recover`), and those that ended there. Empty while the store does not answer or holds
+    /// none. Filled by `identity.status` only, as `store.protocol` is.
+    #[serde(default)]
+    pub pending: Vec<PendingChange>,
+}
+
+/// An event that waits in the identity store (`identity.pending`, `identity.status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChange {
+    /// The hash of the event.
+    pub id: String,
+    pub kind: PendingKind,
+    /// When the store appends the event, in unix milliseconds on the store's clock.
+    #[ts(type = "number")]
+    pub due_at_ms: u64,
+    pub state: PendingState,
+    /// Why a `failed` event failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The kind of a pending event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingKind {
+    Guard,
+    Recover,
+}
+
+/// Where a pending event stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingState {
+    Pending,
+    Appended,
+    Cancelled,
+    Failed,
+}
+
+/// `identity.approveRecovery` params: the `recover` of `owner` that a guardian approves. It
+/// extends the owner's log at `prev` and hands the identity to `newMaster`, which commits to
+/// `next`. The guardian's executor adds its own DID and head and signs with its device key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub owner: String,
+    pub prev: String,
+    pub new_master: String,
+    pub next: String,
+}
+
+/// `identity.approveRecovery` result: one guardian's approval of a `recover`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryApproval {
+    /// The guardian's DID.
+    pub guardian: String,
+    /// The guardian's device key id.
+    pub key_id: String,
+    pub head: ApprovalHead,
+    /// base58btc signature over the approval statement.
+    pub sig: String,
+}
+
+/// `identity.postPending` params: a `guard` or `recover` event (JSON) for the store to hold.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PostPendingParams {
+    pub event: Value,
+}
+
+/// `identity.cancelPending` params: the pending event and the request the current master key
+/// signed for `POST /v1/logs/{scid}/pending/{id}/cancel`.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelPendingParams {
+    pub id: String,
+    pub request: SignedRequest,
+}
+
+/// The head of the guardian's own log an approval names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalHead {
+    #[ts(type = "number")]
+    pub seq: u64,
+    pub hash: String,
 }
 
 /// The identity store an executor uses (`identity.status`).

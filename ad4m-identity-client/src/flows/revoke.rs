@@ -46,9 +46,11 @@ use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::unanswered;
 use crate::flows::rotate::MAX_TRIES;
 use crate::record;
-use crate::request::{chain_of, master_log_ending, publish_by_master, scid_of, Ending, MasterLog};
+use crate::request::{
+    chain_of, fold_checked, master_log_ending, publish_by_master, scid_of, Ending, MasterLog,
+};
 use crate::vault::{MasterSigner, MasterUse, Vault};
-use crate::{fold, ClientError, Clock, Random};
+use crate::{ClientError, Clock, Random};
 
 /// A revocation published.
 #[derive(Debug)]
@@ -407,6 +409,6 @@ pub async fn key_id_of<R: ExecutorRpc>(
     did: &str,
     device_key: &str,
 ) -> Result<Option<KeyId>, ClientError> {
-    let chain = fold(&executor.events(did).await?)?;
+    let chain = fold_checked(executor, &executor.events(did).await?).await?;
     Ok(chain.state().key_id_of(&device_key.to_string()).cloned())
 }

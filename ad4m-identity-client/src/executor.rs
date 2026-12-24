@@ -93,6 +93,38 @@ pub struct IdentityStatus {
     /// The identity store the executor uses (its config's, else its universe seed's) and whether
     /// it trusts a key for it; `None` without a store.
     pub store: Option<StoreInfo>,
+    /// The identity's events that wait in the store (a `guard`, a `recover`) or ended there.
+    #[serde(default)]
+    pub pending: Vec<PendingChange>,
+}
+
+/// An event that waits in the identity store before it joins the log (`identity.pending`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChange {
+    /// The hash of the event.
+    pub id: String,
+    /// `guard` or `recover`.
+    pub kind: String,
+    /// When the store appends the event, in unix milliseconds on the store's clock.
+    pub due_at_ms: u64,
+    /// `pending`, `appended`, `cancelled` or `failed`.
+    pub state: String,
+    /// Why a `failed` event failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What a guardian is asked to approve (`identity.approveRecovery`): the `recover` of `owner`
+/// that extends the log at `prev`, to `new_master` with the commitment `next`. The guardian's
+/// executor adds its own DID and head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub owner: String,
+    pub prev: String,
+    pub new_master: String,
+    pub next: String,
 }
 
 /// The executor's identity store (`identity.status.store`): its base URL, and whether the
@@ -305,6 +337,41 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
                 code: 502,
                 message: format!("identity.log served an event that does not parse: {e}"),
             })
+    }
+
+    /// The identity's pending events, asked of the store with the executor's device key.
+    pub async fn pending(&self) -> Result<Vec<PendingChange>, RpcError> {
+        self.call("identity.pending", json!({})).await
+    }
+
+    /// Puts a `guard` or `recover` event into the store's waiting list. The store checks it
+    /// and answers the waiting event.
+    pub async fn post_pending(&self, event: &Event) -> Result<PendingChange, RpcError> {
+        self.call("identity.postPending", json!({ "event": json_of(event)? }))
+            .await
+    }
+
+    /// Cancels pending event `id` with the master-signed `request`.
+    pub async fn cancel_pending(
+        &self,
+        id: &str,
+        request: &SignedRequest,
+    ) -> Result<PendingChange, RpcError> {
+        self.call(
+            "identity.cancelPending",
+            json!({ "id": id, "request": json_of(request)? }),
+        )
+        .await
+    }
+
+    /// The approval of this executor's identity for the `recover` in `request`, signed by the
+    /// executor's device key.
+    pub async fn approve_recovery(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ad4m_identity_core::Approval, RpcError> {
+        self.call("identity.approveRecovery", json_of(request)?)
+            .await
     }
 
     /// Adds the executor's device-key proof to `incept`.

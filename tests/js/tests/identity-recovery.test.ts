@@ -1,0 +1,328 @@
+/**
+ * Social recovery end to end (key log format 2): a person loses the 12 words and the master key;
+ * three of five guardians approve; after the delay the same `did:scid` has a new master key.
+ *
+ * One identity-store (with `test-clock`, `format-2`), and a named holder and executor for the
+ * owner, four guardians and a reader (`Cast`), the real identity client (`holder` example) and the
+ * real executors. A device that joins later (`new`) restores the identity with the new 12 words.
+ * An executor built from origin/dev (`AD4M_OLD_EXECUTOR`, the path of its `ad4m-executor`)
+ * stands for an old build: it must report `newerFormat` for the recovered identity.
+ *
+ * The delays are short (the store's `CHANGE_DELAY_S`, `MIN_RECOVER_DELAY_S`, the policy's
+ * `delayS`) and the test crosses them with `fastForward`, then waits for the store's sweep
+ * (every 60 s). A signed store request is good for 60 s on the store's clock, so the moves of
+ * the clock add up to less than that: every jump is a few seconds, and the steps that sign a
+ * request to the store (cancel, pending list) run with the clock moved by less than 60 s in all.
+ *
+ * Needs `pnpm run prepare-test-local` first, and `AD4M_OLD_EXECUTOR`.
+ */
+import { expect } from "chai";
+import fs from "fs";
+import { Ad4mClient, LinkQuery } from "@coasys/ad4m";
+import { baseUrl, pollUntil } from "../utils/utils";
+import { Cast, ClaimCommand, Holder, IdentityNode } from "../helpers/identity";
+
+const NAMES = ["owner", "guardian-1", "guardian-2", "guardian-3", "guardian-4", "reader"];
+const GUARDIANS = ["guardian-1", "guardian-2", "guardian-3", "guardian-4", "reader"];
+// The store holds a `guard` for CHANGE_DELAY_S and a `recover` for the policy's delay, cut to
+// MIN_RECOVER_DELAY_S .. MAX_RECOVER_DELAY_S. The sum of all jumps stays under 60 s.
+const CHANGE_DELAY_S = 5;
+const RECOVER_DELAY_S = 10;
+const SETTINGS = {
+    CHANGE_DELAY_S: String(CHANGE_DELAY_S),
+    MIN_RECOVER_DELAY_S: "5",
+    MAX_RECOVER_DELAY_S: "60",
+};
+const SWEEP_WAIT_MS = 150_000;
+const ADMIN = "admin-credential-0123456789";
+const CUSTODY = "custody-service-credential-0123456789";
+
+describe("Social recovery: three of five guardians give a new master key to the same did:scid", function () {
+    this.timeout(1_200_000);
+
+    let cast: Cast;
+    let did = "";
+    const dids = new Map<string, string>();
+    let ownerWords = "";
+    let ownerKey = "";
+    let policy: any;
+    let recoverer: Holder;
+    let newNode: IdentityNode;
+    let watch: IdentityNode;
+    let old: IdentityNode;
+    let sessionClient: Ad4mClient;
+    let perspective = "";
+    let startedAt = 0;
+    let jumpedMs = 0;
+
+    const note = (id: string) => ({ source: `rec://${id}`, predicate: "rec://type", target: "rec://note" });
+
+    async function jump(ms: number) {
+        jumpedMs += ms;
+        expect(jumpedMs, "the moves of the clock must keep signed requests valid").to.be.lessThan(55_000);
+        await cast.fastForward(ms);
+    }
+
+    /** The events of the identity's log, as the store serves them (no signed request). */
+    async function events(node: IdentityNode): Promise<any[]> {
+        return (await node.client.identity.log(did, 0, true)).events as any[];
+    }
+
+    /** Waits until the log of `did` has `count` events, as `node` reads it. */
+    async function logReaches(node: IdentityNode, count: number, label: string) {
+        await pollUntil(async () => (await events(node)).length >= count, {
+            timeoutMs: SWEEP_WAIT_MS,
+            intervalMs: 500,
+            label,
+        });
+    }
+
+    async function refused(call: Promise<unknown>): Promise<string> {
+        try {
+            await call;
+        } catch (e) {
+            return e instanceof Error ? e.message : String(e);
+        }
+        throw new Error("the call was not refused");
+    }
+
+    /** One attempt to recover: new words, approvals of the first three guardians, the post. */
+    async function attempt() {
+        const asked = await recoverer.send({ cmd: "recover-ask", did });
+        const approvals = [];
+        for (const name of GUARDIANS.slice(0, 3)) {
+            const answered = await cast.holder(name).send({ cmd: "guardian-approve", request: asked.request });
+            approvals.push(answered.approval);
+        }
+        const posted = await recoverer.send({ cmd: "recover", did, approvals, policy });
+        return { words: asked.words as string, pending: posted.pending };
+    }
+
+    before(async () => {
+        const oldExecutor = process.env.AD4M_OLD_EXECUTOR;
+        if (!oldExecutor || !fs.existsSync(oldExecutor)) {
+            throw new Error("AD4M_OLD_EXECUTOR must name the ad4m-executor built from origin/dev");
+        }
+        startedAt = Date.now();
+        cast = await Cast.start(NAMES, undefined, { storeSettings: SETTINGS });
+    });
+
+    after(async () => {
+        await recoverer?.stop();
+        await cast?.stop();
+    });
+
+    it("makes an identity for every holder", async () => {
+        for (const name of NAMES) {
+            const created = await cast.holder(name).send({ cmd: "create" });
+            dids.set(name, created.did);
+            if (name === "owner") ({ did, words: ownerWords } = created);
+        }
+        expect(new Set(dids.values()).size).to.equal(NAMES.length);
+        ownerKey = (await cast.node("owner").client.identity.status()).deviceKey;
+    });
+
+    it("links a second executor that runs the old build, and one that takes the owner's key as operator", async () => {
+        // The old build joins as a device of the owner's identity, so that it reads its log.
+        old = await cast.addExecutor("old", ["--operator", did], { executable: process.env.AD4M_OLD_EXECUTOR });
+        const opened = await cast.holder("owner").send({ cmd: "open", did, store: cast.store.url });
+        const claim = new ClaimCommand(old.ports[0], opened.link, "old build");
+        await claim.matchCode();
+        await cast.holder("owner").send({ cmd: "waitClaim" });
+        await cast.holder("owner").send({ cmd: "confirm" });
+        expect(await claim.exited).to.equal(0);
+        expect((await old.client.identity.status()).did).to.equal(did);
+
+        // An executor that has the owner as its operator: the owner's device key logs in to it.
+        watch = await cast.addExecutor("watch", ["--operator", did]);
+        const challenge = await watch.client.agent.sessionChallenge();
+        const proof = await cast.node("owner").client.agent.signSessionStatement({
+            v: 1,
+            purpose: "login",
+            executor: challenge.executor,
+            audience: baseUrl(watch.ports[0]),
+            challenge: challenge.challenge,
+            client: { kind: "native" },
+            issuedAt: Math.floor(Date.now() / 1000),
+        });
+        const session = await watch.client.agent.loginWithKey(proof, {
+            appName: "owner shell",
+            appDesc: "recovery test",
+            appDomain: "coasys.org",
+            capabilities: [{ with: { domain: "*", pointers: ["*"] }, can: ["*"] }],
+        });
+        sessionClient = new Ad4mClient(baseUrl(watch.ports[0]), session.token);
+        expect((await sessionClient.agent.currentSession()).role).to.equal("operator");
+    });
+
+    it("signs a link with the owner's device key before the recovery", async () => {
+        const owner = cast.node("owner").client;
+        perspective = (await owner.perspective.add("recovery")).uuid;
+        const link = await owner.perspective.addLink(perspective, note("before"), "local");
+        expect(link.verdict).to.deep.equal({ kind: "valid" });
+        expect(link.person).to.equal(did);
+    });
+
+    it("keeps a cancelled guard out of the log", async () => {
+        const owner = cast.holder("owner");
+        const before = (await events(cast.node("owner"))).length;
+        const guardians = GUARDIANS.map((n) => dids.get(n));
+        const set = await owner.send({ cmd: "guardians-set", did, guardians, threshold: 2, delayS: RECOVER_DELAY_S });
+        expect(set.pending).to.include({ kind: "guard", state: "pending" });
+        const listed = (await cast.node("owner").client.identity.status()).pending;
+        expect(listed.map((p) => [p.id, p.kind, p.state])).to.deep.include([set.pending.id, "guard", "pending"]);
+
+        const cancelled = await owner.send({ cmd: "cancel", did, id: set.pending.id });
+        expect(cancelled.pending).to.include({ id: set.pending.id, state: "cancelled" });
+        expect((await events(cast.node("owner"))).length).to.equal(before);
+        const after = (await owner.send({ cmd: "pending" })).pending;
+        expect(after.find((p: any) => p.id === set.pending.id).state).to.equal("cancelled");
+    });
+
+    it("sets three of five guardians: the log gets the guard when the delay has passed", async () => {
+        const owner = cast.holder("owner");
+        const before = (await events(cast.node("owner"))).length;
+        const guardians = GUARDIANS.map((n) => dids.get(n));
+        const set = await owner.send({ cmd: "guardians-set", did, guardians, threshold: 3, delayS: RECOVER_DELAY_S });
+        expect(set.pending).to.include({ kind: "guard", state: "pending" });
+        expect(set.policy).to.include({ threshold: 3, delayS: RECOVER_DELAY_S });
+        // Before the delay, the log has not changed.
+        expect((await events(cast.node("owner"))).length).to.equal(before);
+
+        await jump((CHANGE_DELAY_S + 1) * 1000);
+        await logReaches(cast.node("owner"), before + 1, "the guard joins the log");
+        const log = await events(cast.node("owner"));
+        expect(log[log.length - 1].op).to.equal("guard");
+        const listed = (await cast.node("owner").client.identity.status()).pending;
+        expect(listed.find((p) => p.id === set.pending.id)?.state).to.equal("appended");
+
+        // The policy is in the owner's private record; a surviving device reads it.
+        const read = await owner.send({ cmd: "guardians-get", did });
+        expect(read.policy).to.deep.equal(set.policy);
+        policy = read.policy;
+        // The log holds only the hash of the policy.
+        expect(JSON.stringify(log[log.length - 1])).to.not.contain(dids.get("guardian-1"));
+    });
+
+    it("refuses an approval of a guardian that does not see the owner's log at the head", async () => {
+        const recoverNew = new Holder();
+        // A new executor for the recovering device, with the owner as operator. It has a
+        // custody channel, as a restored computer keeps the new master key. The recovery's calls
+        // (`recover-ask`, `recover`) go over the admin credential, which `identity.postPending`
+        // needs; the restore goes over the custody credential.
+        newNode = await cast.addExecutor("new", ["--operator", did], {
+            env: { AD4M_CUSTODY_CHANNEL: "true" },
+            custodyCredential: CUSTODY,
+            credential: ADMIN,
+        });
+        await recoverNew.send({ cmd: "connect", url: baseUrl(newNode.ports[0]), token: ADMIN });
+        recoverer = recoverNew;
+        const asked = await recoverer.send({ cmd: "recover-ask", did });
+        const stale = { ...asked.request, prev: "z".repeat(asked.request.prev.length) };
+        const message = await refused(cast.holder("guardian-1").send({ cmd: "guardian-approve", request: stale }));
+        expect(message).to.contain("at another head");
+    });
+
+    it("lets the owner cancel a recovery with the master key: the log stays as it is", async () => {
+        const before = (await events(cast.node("owner"))).length;
+        const tried = await attempt();
+        expect(tried.pending).to.include({ kind: "recover", state: "pending" });
+        const seen = (await cast.node("owner").client.identity.status()).pending;
+        expect(seen.find((p) => p.id === tried.pending.id)?.kind).to.equal("recover");
+
+        const cancelled = await cast.holder("owner").send({ cmd: "cancel", did, id: tried.pending.id });
+        expect(cancelled.pending.state).to.equal("cancelled");
+        expect((await events(cast.node("owner"))).length).to.equal(before);
+    });
+
+    it("ends a pending recovery when the owner rotates the master key with the 12 words", async () => {
+        const tried = await attempt();
+        expect(tried.pending.state).to.equal("pending");
+        const before = (await events(cast.node("owner"))).length;
+        const rotated = await cast.holder("owner").send({ cmd: "rotate", did });
+        expect(rotated.seq).to.be.greaterThan(0);
+        expect((await events(cast.node("owner"))).length).to.equal(before + 1);
+        const after = await cast.holder("owner").send({ cmd: "pending" });
+        const row = after.pending.find((p: any) => p.id === tried.pending.id);
+        expect(row.state).to.equal("failed");
+    });
+
+    it("recovers with three guardians: after the delay the same did has a new master key", async () => {
+        const before = await events(cast.node("owner"));
+        const tried = await attempt();
+        expect(tried.pending).to.include({ kind: "recover", state: "pending" });
+        // The delay has not passed: the log has no recover yet.
+        expect(await events(cast.node("owner"))).to.have.length(before.length);
+
+        await jump((RECOVER_DELAY_S + 1) * 1000);
+        await logReaches(cast.node("reader"), before.length + 1, "the recover joins the log");
+        const log = await events(cast.node("reader"));
+        expect(log[log.length - 1].op).to.equal("recover");
+        // Every reader of the store gets the same log, and the executors on this build accept it.
+        expect((await events(cast.node("owner"))).length).to.equal(log.length);
+        expect((await cast.node("reader").client.identity.status()).newerFormat ?? null).to.be.null;
+
+        // The new device restores the identity with the new 12 words (named `did`: they are
+        // not master #0 of it). The recover unlinked every old device key: nothing to lock out.
+        const restorer = new Holder();
+        await restorer.send({ cmd: "connect", url: baseUrl(newNode.ports[0]), token: CUSTODY, custody: true });
+        const restored = await restorer.send({
+            cmd: "restore",
+            did,
+            words: tried.words,
+            name: "New",
+            kind: "desktop-app",
+            lockOut: [],
+        });
+        expect(restored.did).to.equal(did);
+        expect(restored.devices).to.deep.equal([]);
+        expect(restored.enrolled, `the restore enrolled the new device: ${JSON.stringify(restored)}`).to.equal(undefined);
+        const status = await newNode.client.identity.status();
+        expect(status.did, JSON.stringify(status)).to.equal(did);
+        expect(status.keyId).to.be.a("string");
+    });
+
+    it("ends the old device's key session and its device key", async () => {
+        // A read of the log on `watch` makes it learn of the recovery: the owner's key is
+        // unlinked, so its session ends.
+        await pollUntil(
+            async () => {
+                await events(watch);
+                const refusedNow = await sessionClient.agent.currentSession().then(() => null, (e) => e);
+                return refusedNow?.status === 401;
+            },
+            { timeoutMs: 60_000, intervalMs: 500, label: "the old device's key session ends" },
+        );
+        await pollUntil(
+            async () => {
+                const status = await cast.node("owner").client.identity.status();
+                return status.unlinked != null || status.deviceKey !== ownerKey;
+            },
+            { timeoutMs: 60_000, intervalMs: 500, label: "the old device learns that its key is unlinked" },
+        );
+    });
+
+    it("keeps the verdict of a link the old device signed, and judges a link of the new device valid", async () => {
+        const kept = await cast.node("owner").client.perspective.queryLinks(
+            perspective,
+            new LinkQuery({ source: "rec://before", predicate: "rec://type", includeUnverified: true }),
+        );
+        expect(kept).to.have.length(1);
+        expect(kept[0].verdict).to.deep.equal({ kind: "valid" });
+
+        const fresh = (await newNode.client.perspective.add("recovered")).uuid;
+        const link = await newNode.client.perspective.addLink(fresh, note("after"), "local");
+        expect(link.verdict).to.deep.equal({ kind: "valid" });
+        expect(link.person).to.equal(did);
+        expect(link.proof.anchor).to.equal((await events(newNode)).length - 1);
+    });
+
+    it("shows an executor of the old build that the log has a later format", async () => {
+        const status = await old.client.identity.status();
+        expect(status.did).to.equal(did);
+        expect(status.newerFormat?.format).to.equal("coasys/2");
+        console.log(
+            `[recovery] suite ${Math.round((Date.now() - startedAt) / 1000)} s, store clock moved ${jumpedMs / 1000} s`,
+        );
+    });
+});

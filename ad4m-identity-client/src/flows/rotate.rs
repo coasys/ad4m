@@ -68,12 +68,12 @@ use crate::flows::master::{self, unanswered, Sealer};
 use crate::flows::revoke::check_keys;
 use crate::record::{self, Change, Reader, RecoveryWrite};
 use crate::request::{
-    chain_of, mark_rotated, master_log_for, master_log_of, publish_rotates, scid_of, Ending,
-    Publishing,
+    chain_of, fold_checked, mark_rotated, master_log_for, master_log_of, publish_rotates, scid_of,
+    Ending, Publishing,
 };
 use crate::secret::Secret;
 use crate::vault::{CustodyNote, KeySigner, MasterSigner, StageToken, Stored, Vault, VaultError};
-use crate::{fold, ClientError, Clock, Random};
+use crate::{ClientError, Clock, Random};
 
 /// Rotations built and published before [`ClientError::LogBusy`]: the first, and a rebuild on
 /// the new head after each `409`.
@@ -186,7 +186,7 @@ async fn log_of<R: ExecutorRpc>(
         .map(Event::from_json)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ClientError::Protocol(format!("the log holds an unparsable event: {e}")))?;
-    Ok((log.head, fold(&events)?))
+    Ok((log.head, fold_checked(executor, &events).await?))
 }
 
 /// The `rotates` of one append are in `chain`, each at its seq with its hash.
@@ -751,6 +751,7 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fold;
     use ad4m_identity_core::build::{add_claimed, cosign, incept_human};
     use ad4m_identity_core::link::{claim_view, make_claim, Offer, OfferKind};
     use ad4m_identity_core::record::{DeviceKind, HolderFact, VaultId};

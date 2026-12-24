@@ -38,9 +38,11 @@ import type { AiUpdateModelParams } from "./AiUpdateModelParams";
 import type { AiUpdateTaskParams } from "./AiUpdateTaskParams";
 import type { AiUpstreamModelParams } from "./AiUpstreamModelParams";
 import type { ApplyTemplateRequest } from "./ApplyTemplateRequest";
+import type { ApprovalRequest } from "./ApprovalRequest";
 import type { Apps } from "./Apps";
 import type { CallSessionInfo } from "./CallSessionInfo";
 import type { CancelJoinParams } from "./CancelJoinParams";
+import type { CancelPendingParams } from "./CancelPendingParams";
 import type { ClaimOfferParams } from "./ClaimOfferParams";
 import type { ClaimOfferResult } from "./ClaimOfferResult";
 import type { ComputeLogEntry } from "./ComputeLogEntry";
@@ -157,6 +159,7 @@ import type { OnlineAgent } from "./OnlineAgent";
 import type { OpenLinkRequest } from "./OpenLinkRequest";
 import type { OpenOfferParams } from "./OpenOfferParams";
 import type { OverlayView } from "./OverlayView";
+import type { PendingChange } from "./PendingChange";
 import type { PermitCapabilityRequest } from "./PermitCapabilityRequest";
 import type { PerspectiveAddAutoProcessorParams } from "./PerspectiveAddAutoProcessorParams";
 import type { PerspectiveAddLinkExpressionParams } from "./PerspectiveAddLinkExpressionParams";
@@ -202,6 +205,7 @@ import type { PerspectiveUpdateLinkParams } from "./PerspectiveUpdateLinkParams"
 import type { PerspectiveUpdateParams } from "./PerspectiveUpdateParams";
 import type { PerspectiveUuidParams } from "./PerspectiveUuidParams";
 import type { PerspectiveVerifyFlowReceiptParams } from "./PerspectiveVerifyFlowReceiptParams";
+import type { PostPendingParams } from "./PostPendingParams";
 import type { PostRequestParams } from "./PostRequestParams";
 import type { PrepareDeviceParams } from "./PrepareDeviceParams";
 import type { PreparedDevice } from "./PreparedDevice";
@@ -215,6 +219,7 @@ import type { RecordKey } from "./RecordKey";
 import type { RecordParams } from "./RecordParams";
 import type { RecordPutParams } from "./RecordPutParams";
 import type { RecordStored } from "./RecordStored";
+import type { RecoveryApproval } from "./RecoveryApproval";
 import type { RedeemCodeParams } from "./RedeemCodeParams";
 import type { RegisterResult } from "./RegisterResult";
 import type { RemoveTenantParams } from "./RemoveTenantParams";
@@ -396,7 +401,9 @@ export interface RpcMethods {
   "hosting.wallet": { params: Record<string, never>; result: HostingWalletResult };
   "hosting.walletHistory": { params: Record<string, never>; result: JsonValue };
   "identity.acceptJoin": { params: AcceptJoinParams; result: JoinAccepted };
+  "identity.approveRecovery": { params: ApprovalRequest; result: RecoveryApproval };
   "identity.cancelJoin": { params: CancelJoinParams; result: JoinCancelled };
+  "identity.cancelPending": { params: CancelPendingParams; result: PendingChange };
   "identity.claimOffer": { params: ClaimOfferParams; result: ClaimOfferResult };
   "identity.cosignIncept": { params: CosignInceptParams; result: JsonValue };
   "identity.custodyStatus": { params: Record<string, never>; result: DeviceKeys };
@@ -412,6 +419,8 @@ export interface RpcMethods {
   "identity.log": { params: LogParams; result: IdentityLog };
   "identity.offers": { params: OffersParams; result: Array<OfferListing> };
   "identity.openOffer": { params: OpenOfferParams; result: OfferOpened };
+  "identity.pending": { params: Record<string, never>; result: Array<PendingChange> };
+  "identity.postPending": { params: PostPendingParams; result: PendingChange };
   "identity.postRequest": { params: PostRequestParams; result: RequestPosted };
   "identity.prepareDevice": { params: PrepareDeviceParams; result: PreparedDevice };
   "identity.publish": { params: PublishParams; result: SignedHead };
@@ -624,6 +633,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "identity.keyOwner",
   "identity.log",
   "identity.offers",
+  "identity.pending",
   "identity.record",
   "identity.requests",
   "identity.resolve",
