@@ -25,9 +25,9 @@ const ENTRY = join(root, 'bootstrap-languages/server-link-language/index.ts');
 const SIGN_EMIT_ENTRY = join(root, 'tests/web-executor/sign-emit-entry.mjs');
 const SHIM = join(root, 'web-executor/js/ad4m-host-shim.mjs');
 
-// esbuild ships with the link-server's install; the workspace root does not
-// depend on it itself.
-const require = createRequire(join(root, 'link-server/package.json'));
+// esbuild is a workspace dependency of `connect`; the workspace root does not
+// depend on it itself, and pnpm hoists no transitive copy into link-server.
+const require = createRequire(join(root, 'connect/package.json'));
 const esbuild = require('esbuild');
 
 // `ad4m:host` is a synthetic module on native (the executor's

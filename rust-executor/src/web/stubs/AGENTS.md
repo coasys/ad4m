@@ -41,8 +41,11 @@ Rules:
     decoded envelope on every read, as native `verify_expression_proof` does,
     through `check_signed_own` — the stub's one check under which a signature
     counts without a key map — and overwrites `proof.valid` / `proof.invalid`,
-    so a marker the URL carried never survives. Every other language address is
-    refused.
+    so a marker the URL carried never survives. A registered language's
+    `get_expression` goes through the host channel, and its answer's flags are
+    recomputed the same way — with `signature_holds`, the strongest check left
+    without a key map (a revoked signer's real signature still reads valid);
+    an unregistered one is refused.
 
 ## Link verdicts on wasm32 (`identity.rs`)
 

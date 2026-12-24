@@ -296,13 +296,42 @@ pub fn start_system_languages() {
 /// language language's failure ends it failed (native errors the same way);
 /// a system language that fails installs is logged, never propagated —
 /// native's per-language `error!`s.
+///
+/// The seed's known link languages start here, not in the boot-time load:
+/// their `init` can read the agent DID (server-link's does), which has no
+/// answer until `agent.generate`/`agent.unlock` — the calls that reach this
+/// wait — made one. Native installs them the same way, in the background
+/// after generate/unlock (`conductor_languages.rs`); a failed one retries on
+/// the next wait (`ensure_install` re-runs a `Failed` record).
 pub async fn wait_system_languages() -> Result<(), String> {
     start_system_languages();
     let record = SYSTEM_LOAD.with(|slot| slot.borrow().clone());
     let Some(record) = record else {
         return Ok(());
     };
-    wait_ready(&record).await
+    wait_ready(&record).await?;
+    crate::rt::spawn(start_known_link_languages());
+    Ok(())
+}
+
+/// `load_link_and_installed_languages`' share the web runs: the seed's
+/// `knownLinkLanguages`, in parallel, each failure logged and never
+/// propagated — native's `warn!`s. Awaited nowhere: a `generate`/`unlock`
+/// reply does not wait on them.
+async fn start_known_link_languages() {
+    let Some(seed) = boot::seed() else {
+        return;
+    };
+    let records: Vec<(String, Arc<InstallRecord>)> = seed
+        .known_link_languages
+        .iter()
+        .map(|address| (address.clone(), ensure_install(address, Pipeline::HashOnly)))
+        .collect();
+    for (address, record) in records {
+        if let Err(error) = wait_ready(&record).await {
+            log::warn!("known link language {address} failed to install: {error}");
+        }
+    }
 }
 
 async fn run_system_load(record: Arc<InstallRecord>) {
@@ -343,21 +372,17 @@ async fn run_system_load_inner() -> Result<(), String> {
 
     // The seed's system addresses install in native's order (agent,
     // neighbourhood, perspective — here sequential, each failure logged as
-    // native logs it and never stopping the rest), then the known link
-    // languages. Each address's slot is set whatever the outcome, as
-    // `sys.*_language = Some(...)` is set unconditionally on native.
+    // native logs it and never stopping the rest). Each address's slot is
+    // set whatever the outcome, as `sys.*_language = Some(...)` is set
+    // unconditionally on native. The known link languages are not here:
+    // their `init` can need the agent, so `wait_system_languages` starts
+    // them, as `load_link_and_installed_languages` does on native.
     for (slot, address) in system_slots(&seed) {
         let record = ensure_install(&address, Pipeline::HashOnly);
         if let Err(error) = wait_ready(&record).await {
             log::error!("system language {address} failed to install: {error}");
         }
         set_system_language(slot, address);
-    }
-    for address in &seed.known_link_languages {
-        let record = ensure_install(address, Pipeline::HashOnly);
-        if let Err(error) = wait_ready(&record).await {
-            log::error!("known link language {address} failed to install: {error}");
-        }
     }
     Ok(())
 }
@@ -533,12 +558,32 @@ async fn run_trusted(
     }
 
     let source_expression = fetch_meta_expression(language_language, &template_source).await?;
+    // The template's own meta is the approval: its proof must verify, its
+    // author must be trusted, and its signed data must name `template_source`
+    // — else a store can claim any DID published this template, or that a
+    // meta signed for another language did.
+    if !proof_valid(&source_expression) {
+        return Err(
+            "The meta of the language's template source does not have valid proof".to_string(),
+        );
+    }
     if !trusted.contains(&source_expression.author) {
         return Err(
             "Agent which created source language for language trying to be installed \
              is not a trustedAgent... aborting language install"
                 .to_string(),
         );
+    }
+    let source_meta_data = meta_data(&source_expression);
+    let source_meta_address = source_meta_data
+        .get("address")
+        .and_then(|a| a.as_str())
+        .unwrap_or("");
+    if source_meta_address != template_source {
+        return Err(format!(
+            "Language meta for the template source carries address {source_meta_address}: \
+             a meta that names another language does not approve this template"
+        ));
     }
 
     let template_params: serde_json::Map<String, JsonValue> = serde_json::from_str(&applied)
@@ -667,6 +712,10 @@ async fn apply_template_on_source(
 ) -> Result<LanguageLanguageInput, String> {
     let expression = fetch_meta_expression(language_language, template_address).await?;
     let source = fetch_source(language_language, template_address).await?;
+    // The template's address is a content address like the language's own:
+    // what the store serves under it must hash to it, or "templating T"
+    // could run the substitution on bytes T never named.
+    require_requested_hash(template_address, &source)?;
     let mut source_lines: Vec<String> = source.split('\n').map(String::from).collect();
 
     // `orderObject`: the substitution must be deterministic, so the hash is.

@@ -219,7 +219,40 @@ impl LanguageController {
         if !crate::language_host::is_registered(lang_address) {
             return Err(unavailable(lang_address));
         }
-        crate::language_host::language::expression_get(lang_address, expression_address).await
+        let mut expression =
+            crate::language_host::language::expression_get(lang_address, expression_address)
+                .await?;
+        // The stored flags the language kept are not the executor's verdict:
+        // native recomputes them on every read (`verify_expression_proof`),
+        // so does this. `signature_holds` is the tab's check — the key map a
+        // revocation verdict would read does not exist here (stubs AGENTS.md),
+        // so a revoked signer's real signature still reads valid.
+        if let Some(expr_json) = &mut expression {
+            Self::verify_stored_proof(expr_json);
+        }
+        Ok(expression)
+    }
+
+    /// `verify_expression_proof` for a language's stored expression: the
+    /// signature must hold under the expression's own `did:key` author
+    /// (`signature_holds`, the install path's check) — anything else, or no
+    /// parseable envelope at all, reads invalid. The flags are written only
+    /// onto an object that carries `proof`, as on native.
+    fn verify_stored_proof(expr_json: &mut JsonValue) {
+        let valid =
+            match serde_json::from_value::<crate::types::Expression<JsonValue>>(expr_json.clone())
+            {
+                Ok(mut expr) => {
+                    // Native signs over alphabetically sorted keys.
+                    expr.data = sort_json_value(&expr.data);
+                    crate::agent::signatures::signature_holds(&expr)
+                }
+                Err(_) => false,
+            };
+        if let Some(proof) = expr_json.get_mut("proof").and_then(|p| p.as_object_mut()) {
+            proof.insert("valid".to_string(), JsonValue::Bool(valid));
+            proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
+        }
     }
 
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
