@@ -57,12 +57,12 @@ pub mod ai_service;
 pub mod ai_sessions;
 #[path = "web/stubs/config_rpc.rs"]
 pub mod config_rpc;
-#[path = "web/stubs/email_service.rs"]
-pub mod email_service;
 #[path = "entanglement_service/mod.rs"]
 pub mod entanglement_service;
 #[path = "web/stubs/holochain_service.rs"]
 pub mod holochain_service;
+#[path = "web/stubs/hosting.rs"]
+pub mod hosting;
 // The real module: the link path (resolver, cache, backend) runs here; `identity/mod.rs`
 // keeps the rest behind `wasm32` gates (`web/stubs/identity_wasm.rs`).
 pub mod identity;

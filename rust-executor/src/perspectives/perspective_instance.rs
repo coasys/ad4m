@@ -81,9 +81,9 @@ mod containment;
 mod shapes;
 #[cfg(test)]
 pub(crate) use abstract_classes::faults::fail_next_index;
-pub(crate) use interaction_commands::complete_started_interaction_commands;
 pub(crate) use interaction_commands::{
-    defer_interaction_commands, language_interaction_attempted, track_language_interaction_effects,
+    complete_started_interaction_commands, defer_interaction_commands,
+    language_interaction_attempted, track_language_interaction_effects,
     with_owned_language_interaction_batch,
 };
 pub use shapes::{RegisterResult, ShapeSummary};
@@ -105,6 +105,8 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // The ordering entry for members just appended to a collection.
 mod order_appended;
+// The `cantCheck` tick's re-check of signers no re-check could discover yet.
+mod undiscovered_recheck;
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
@@ -116,6 +118,7 @@ mod import;
 mod language_broadcasts;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
+use commit_pending_row::is_transport_failure;
 // `perspective.status`: the records the loops keep, and the status read.
 mod status;
 pub use status::PerspectiveStatus;
@@ -1565,17 +1568,11 @@ impl PerspectiveInstance {
         // wasm32: the boot bar's "syncing <space>" — the first `Synced`
         // state (update_perspective_state) posts it done.
         #[cfg(target_arch = "wasm32")]
-        crate::language_host::install::emit_phase(&format!("sync {}", self.progress_name()), None);
-    }
-
-    /// The name the boot progress events show for this perspective.
-    #[cfg(target_arch = "wasm32")]
-    fn progress_name(&self) -> String {
-        self.persisted
-            .load()
-            .name
-            .clone()
-            .unwrap_or_else(|| self.uuid.clone())
+        {
+            let name = self.persisted.load().name.clone();
+            let name = name.unwrap_or_else(|| self.uuid.clone());
+            crate::language_host::install::emit_phase(&format!("sync {name}"), None);
+        }
     }
 
     async fn nh_sync_loop(&self) {
@@ -1741,7 +1738,9 @@ impl PerspectiveInstance {
                 // then takes the next row, it is parked before the next row's
                 // checkpoint, so a failed park leaves the next row queued, to go again
                 // after it; if it takes neither, it is down. A failed database write
-                // is not a refusal: it returns.
+                // is not a refusal: it returns. Nor is a second failure without an
+                // answer (`is_transport_failure`): the row stays first, and the next
+                // row is not tried.
                 if let [id] = pending_ids[..] {
                     match self
                         .send_pending_row(&mut link_language, id, &pending_diffs)
@@ -1758,6 +1757,10 @@ impl PerspectiveInstance {
                                 .await
                             {
                                 Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
+                                // No answer is not a refusal: the row stays first.
+                                Err(failure) if is_transport_failure(&failure) => {
+                                    return Err(failure);
+                                }
                                 Err(refusal) => {
                                     let next_diff = crate::db_backend::db_backend()
                                         .get_pending_diffs_among(&uuid, &[next])?;
@@ -1805,8 +1808,9 @@ impl PerspectiveInstance {
                     // of the queue. A failure alone does not prove a permanent
                     // refusal, so it is not deleted; it is not sent again
                     // either, since that would reorder it behind newer diffs.
-                    // If it takes neither, it is down: keep the batch and back
-                    // off.
+                    // If it takes neither, or the oldest alone gets no answer
+                    // (`is_transport_failure`), it is down: keep the batch and
+                    // back off.
                     Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
@@ -1815,6 +1819,13 @@ impl PerspectiveInstance {
                             .await
                         {
                             Ok(_) => oldest_ids,
+                            // No answer is not a refusal: the batch stays queued.
+                            Err(failure) if is_transport_failure(&failure) => {
+                                return Err(failure.context(format!(
+                                    "the oldest of a batch of {} diffs",
+                                    pending_ids.len()
+                                )));
+                            }
                             Err(refusal) => {
                                 // The batch's other rows, merged on their own: the
                                 // batch's merge may have cancelled the oldest's links
@@ -2224,12 +2235,15 @@ impl PerspectiveInstance {
         Ok(())
     }
 
+    /// Publishes `signal` to the recipients of this perspective. The caller judged it
+    /// (`verify_signatures`): the telepresence queue after the signers' key logs were read; a
+    /// signal this executor's own agent signed (`sendSignal`, `sendBroadcast`) on that agent's own
+    /// key (`verify_own_signatures`).
     pub async fn telepresence_signal_from_link_language(
         &self,
-        mut signal: PerspectiveExpression,
+        signal: PerspectiveExpression,
         recipient_did: Option<String>,
     ) {
-        signal.verify_signatures();
         let handle = self.persisted.snapshot();
 
         log::debug!("telepresence_signal_from_link_language: perspective={}, recipient_did={:?}, signal_author={}",
@@ -4678,7 +4692,7 @@ impl PerspectiveInstance {
                     if let Err(e) = read_back_logs(&stored).await {
                         unreadable.get_or_insert(e);
                     }
-                    let rewrites = self.rejudge(stored).await?;
+                    let rewrites = self.rejudge(stored, &mut unreadable).await?;
                     changed += rewrites.len();
                     self.publish_rewrites(rewrites).await;
                     if !full {
@@ -4708,27 +4722,14 @@ impl PerspectiveInstance {
                 if let Err(e) = read_back_logs(&stored).await {
                     unreadable.get_or_insert(e);
                 }
-                let rewrites = self.rejudge(stored).await?;
+                let rewrites = self.rejudge(stored, &mut unreadable).await?;
                 changed += rewrites.len();
                 self.publish_rewrites(rewrites).await;
                 // The continuation: signers whose counted links kept `valid` with no answer.
-                let due = self
-                    .undiscovered
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .due();
-                if !due.is_empty() {
-                    // Read before the scan: a write landing during it shows as a newer one.
-                    let generation = self.sparql_store.write_generation();
-                    let scope = super::Recheck::Signers(due.iter().cloned().collect());
-                    match Box::pin(self.recheck_links_paged(&scope, page)).await {
-                        Ok(more) => {
-                            changed += more;
-                            self.retire_empty_signers(&due, generation);
-                        }
-                        Err(e) => {
-                            unreadable.get_or_insert(e.to_string());
-                        }
+                match self.recheck_undiscovered(page).await {
+                    Ok(more) => changed += more,
+                    Err(e) => {
+                        unreadable.get_or_insert(e.to_string());
                     }
                 }
             }
@@ -4748,42 +4749,6 @@ impl PerspectiveInstance {
                 "re-check incomplete after {changed} rewrites: {e}"
             )),
             None => Ok(changed),
-        }
-    }
-
-    /// After a complete, successful scan of `signers`: forgets each that has no stored link
-    /// left (its links were deleted, so no re-check can settle it and it would be picked
-    /// every tick, starving later signers). When any write landed since `generation` was read,
-    /// the signer is uncertain: it is kept and rescheduled, and judged on a later tick.
-    fn retire_empty_signers(&self, signers: &[String], generation: u64) {
-        let mut empty = Vec::new();
-        for signer in signers {
-            match self
-                .sparql_store
-                .links_by_authors(std::slice::from_ref(signer), None, 1)
-            {
-                Ok(rows) if rows.is_empty() => empty.push(signer),
-                _ => {}
-            }
-        }
-        if empty.is_empty() {
-            return;
-        }
-        let mut undiscovered = self
-            .undiscovered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.sparql_store.write_generation() != generation {
-            // Uncertain: a write may have just given the author a link. Keep it, but push its
-            // deadline back (the usual backoff) so it does not hold the batch ahead of later
-            // signers on every tick while unrelated writes keep moving the generation.
-            for signer in empty {
-                undiscovered.defer(signer);
-            }
-            return;
-        }
-        for signer in empty {
-            undiscovered.settle(signer);
         }
     }
 
@@ -4831,13 +4796,17 @@ impl PerspectiveInstance {
     async fn rejudge(
         &self,
         stored: Vec<DecoratedLinkExpression>,
+        refresh_failed: &mut Option<String>,
     ) -> Result<Vec<(DecoratedLinkExpression, DecoratedLinkExpression)>, AnyError> {
         if stored.is_empty() {
             return Ok(vec![]);
         }
         let links: Vec<LinkExpression> = stored.iter().cloned().map(LinkExpression::from).collect();
         // Held until the last link below is judged.
-        let _signers = crate::identity::prepare_link_signers(&links).await;
+        let signers = crate::identity::prepare_link_signers(&links).await;
+        if let Some(person) = signers.refresh_failures().first() {
+            refresh_failed.get_or_insert_with(|| format!("refresh of {person} failed"));
+        }
         let _persisting = self
             .persist_lock
             .lock()
@@ -5542,7 +5511,7 @@ impl PerspectiveInstance {
                 handle.shared_url
             );
             let mut signal = payload;
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             super::publish_telepresence_signal(handle, signal, Some(remote_agent_did));
             return Ok(());
         }
@@ -5578,7 +5547,8 @@ impl PerspectiveInstance {
 
         if loopback {
             // send back to all clients through neighbourhood signal subscription
-            let payload_clone = payload.clone();
+            let mut payload_clone = payload.clone();
+            payload_clone.verify_own_signatures();
             let self_clone = self.clone();
             crate::rt::spawn(async move {
                 self_clone
@@ -5593,7 +5563,7 @@ impl PerspectiveInstance {
         // it, and a client drops its own messages. With `loopback` every owner gets it twice.
         if current_perspective_handle.shared_url.is_some() {
             let mut signal = payload.clone();
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             for recipient in super::event_recipients(&current_perspective_handle) {
                 super::publish_telepresence_signal(
                     current_perspective_handle.clone(),
@@ -8016,7 +7986,7 @@ mod tests {
             .iter()
             .map(|(email, did, last_seen)| {
                 serde_json::json!({
-                    "username": email, "did": did, "password_hash": "x", "last_seen": last_seen,
+                    "email": email, "did": did, "password_hash": "x", "last_seen": last_seen,
                 })
             })
             .collect();
@@ -8026,7 +7996,7 @@ mod tests {
         Ad4mDb::with_global_instance(|db| {
             rows.extend(db.list_users().unwrap().iter().map(|u| {
                 serde_json::json!({
-                    "username": u.username, "did": u.did,
+                    "email": u.email, "did": u.did,
                     "last_seen": u.last_seen,
                 })
             }));
@@ -9883,8 +9853,10 @@ mod tests {
             }
         };
         // The key is a managed user's agent on this executor.
-        Ad4mDb::with_global_instance(|db| db.add_user("own@test", &format!("did:key:{key}"), "pw"))
-            .unwrap();
+        Ad4mDb::with_global_instance(|db| {
+            db.add_user(&format!("did:key:{key}"), Some("own@test"), Some("pw"))
+        })
+        .unwrap();
         let mine = signed("mine");
         let theirs = signed("theirs");
         perspective.sparql_store.add_link(&mine).unwrap();
@@ -9968,7 +9940,11 @@ mod tests {
         stale(&foreign);
         stale(&own);
         Ad4mDb::with_global_instance(|db| {
-            db.add_user("own96@test", &format!("did:key:{}", own.device.key()), "pw")
+            db.add_user(
+                &format!("did:key:{}", own.device.key()),
+                Some("own96@test"),
+                Some("pw"),
+            )
         })
         .unwrap();
 
@@ -11008,7 +10984,8 @@ mod tests {
         let start = chrono::Utc::now().timestamp() as u64;
         let map = global_key_map();
         map.note_confirmed(&scid, start);
-        cache.note_refreshed(&scid, start);
+        // A real read notes throttle, read time and a successful outcome together.
+        cache.note_answered(&scid, start);
 
         let key = log.device.key();
         let data = create_link().normalize();
@@ -11155,12 +11132,16 @@ mod tests {
         let (scopes, _) =
             crate::identity::lag_scopes(&cache, std::collections::BTreeSet::new(), 0).await;
         for scope in scopes {
-            crate::identity::with_test_resolver(
+            // The store is down, so the due refresh fails: the sweep still gives the link its
+            // person from the cached log, but reports itself incomplete so it runs again.
+            if let Err(e) = crate::identity::with_test_resolver(
                 resolver.clone(),
                 perspective.recheck_links(&scope),
             )
             .await
-            .unwrap();
+            {
+                assert!(e.to_string().contains("refresh of"), "{e}");
+            }
         }
         let stored = perspective
             .sparql_store
@@ -11560,6 +11541,86 @@ mod tests {
         global_key_map().forget(&log.scid());
     }
 
+    /// The scan of the oldest due batch fails whenever it names exactly those authors (a
+    /// store error specific to that batch): the batch is rescheduled, so signer 65 behind it still gets its
+    /// turn and is attributed, and once settled it stays out of the set.
+    ///
+    /// Turns red on: a failed continuation leaving its selected signers at their old deadlines.
+    #[tokio::test]
+    async fn a_failing_batch_does_not_starve_a_signer_behind_it() {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        let log = TestLog::new(194);
+        let person = ad4m_identity_core::did_of(&log.scid());
+        let failing: Vec<String> = (0..crate::perspectives::undiscovered::TAKE_PER_TICK)
+            .map(|i| format!("did:key:zFail{i:03}"))
+            .collect();
+        {
+            let mut set = perspective.undiscovered.lock().unwrap();
+            for f in &failing {
+                set.defer(f);
+            }
+        }
+        perspective.sparql_store.fail_scans_of(&failing);
+        let link = restored_valid_row(&log.device, "ad4m://behind");
+        let retained = link.author.clone();
+        perspective
+            .sparql_store
+            .reload_rows(vec![(
+                link,
+                false,
+                Some(LinkVerdict::Valid),
+                crate::perspectives::sparql_store::RowReceipt::Fresh,
+            )])
+            .unwrap();
+        perspective.undiscovered.lock().unwrap().defer(&retained);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(
+                &dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache, backend, None, false));
+        for _ in 0..4 {
+            // Each tick reports the failed batch; it must not hold the retained signer out.
+            let _ = crate::identity::with_test_resolver(
+                resolver.clone(),
+                perspective.recheck_links(&crate::perspectives::Recheck::CantCheck),
+            )
+            .await;
+        }
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].person.as_deref(),
+            Some(person.as_str()),
+            "signer 65 was never reached behind the failing batch"
+        );
+        let set = perspective.undiscovered.lock().unwrap();
+        assert!(
+            set.attempts_of(std::slice::from_ref(&retained)).is_empty(),
+            "a settled signer came back"
+        );
+        assert!(
+            set.len() < failing.len(),
+            "the failing batch was never retried"
+        );
+        drop(set);
+        global_key_map().forget(&log.scid());
+    }
+
     /// Unrelated writes move the generation during every scan: 64 empty authors are never
     /// retired, but they are rescheduled, so signer 65 is still reached; a quiet tick retires them.
     #[tokio::test]
@@ -11704,6 +11765,71 @@ mod tests {
         global_key_map().forget(&log.scid());
     }
 
+    /// The boot `Logged` sweep refreshes each stored person's log. When the store does not
+    /// answer, the link is judged on the cached log, but the sweep answers failure, so
+    /// `run_recheck` runs it again; once the store answers, the retry succeeds.
+    ///
+    /// Turns red on: a failed refresh letting the sweep report success (never retried).
+    #[tokio::test]
+    async fn a_logged_sweep_whose_refresh_fails_reports_failure_until_the_store_answers() {
+        use crate::identity::cache::tests::{store_key, FakeStore, TestLog};
+        use crate::identity::cache::{global_key_map, KelCache};
+        use crate::identity::resolver::Resolver;
+        use std::sync::Arc;
+
+        let perspective = setup().await;
+        let log = TestLog::new(195);
+        let person = ad4m_identity_core::did_of(&log.scid());
+        let link = restored_valid_row(&log.device, "ad4m://refresh");
+        perspective
+            .sparql_store
+            .reload_rows(vec![(
+                link,
+                false,
+                Some(LinkVerdict::Valid),
+                crate::perspectives::sparql_store::RowReceipt::Fresh,
+            )])
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            KelCache::open(
+                &dir.path().join("ad4m_db.sqlite"),
+                vec![store_key().multikey()],
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let backend: Arc<dyn crate::identity::backend::IdentityBackend> = store.clone();
+        let resolver = Arc::new(Resolver::new(cache.clone(), backend, None, false));
+        let sweep = || {
+            crate::identity::with_test_resolver(
+                resolver.clone(),
+                perspective.recheck_links(&crate::perspectives::Recheck::Logged),
+            )
+        };
+        sweep().await.unwrap();
+        let stored = perspective
+            .sparql_store
+            .get_all_links(&EvalStop::none())
+            .unwrap();
+        assert_eq!(stored[0].person.as_deref(), Some(person.as_str()));
+
+        // A later boot: the log is cached but due a refresh, and the store is down.
+        store.store_down.store(true, Ordering::SeqCst);
+        cache.note_refreshed(&log.scid(), 0);
+        let failed = sweep().await;
+        assert!(
+            failed.is_err(),
+            "a failed refresh leaves the sweep incomplete: {failed:?}"
+        );
+
+        // The store answers again and the refresh is due once more: the retry completes.
+        store.store_down.store(false, Ordering::SeqCst);
+        cache.note_refreshed(&log.scid(), 0);
+        sweep().await.unwrap();
+        global_key_map().forget(&log.scid());
+    }
+
     /// The lag recovery's sweep of the links stored with a person reads each person's log back
     /// from the cache. When the cache cannot read it, the sweep keeps the link `valid` (never
     /// `cantCheck` over a stored `valid`) but answers failure, so `run_recheck` runs the
@@ -11796,7 +11922,7 @@ mod tests {
         let gone = LinkExpression::from(stored[0].clone());
         perspective.sparql_store.remove_link(&gone).unwrap();
         reach_seq_one(&log);
-        let rewrites = perspective.rejudge(stored).await.unwrap();
+        let rewrites = perspective.rejudge(stored, &mut None).await.unwrap();
         assert_eq!(rewrites.len(), 4, "the four links still stored");
         let held = perspective
             .sparql_store

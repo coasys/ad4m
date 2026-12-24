@@ -60,6 +60,7 @@ mod run_config;
 mod runtime;
 mod unyt;
 
+use ad4m_ldk::universe::Universe;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dev::DevFunctions;
@@ -114,6 +115,11 @@ enum Domain {
     /// Print the executor log
     Log,
     Dev {
+        /// The universe the command works on: development, staging, production or local.
+        /// Default: the universe this build is for. `generate-bootstrap` publishes to that
+        /// universe's bootstrap store and writes that universe's seed.
+        #[arg(long, env = "AD4M_UNIVERSE", value_parser = run_config::non_empty(Universe::parse))]
+        universe: Option<Universe>,
         #[command(subcommand)]
         command: DevFunctions,
     },
@@ -124,11 +130,18 @@ enum Domain {
         #[arg(short, long, action)]
         data_path: Option<String>,
         #[arg(short, long, action)]
-        network_bootstrap_seed: Option<String>,
+        bootstrap_seed: Option<String>,
+        /// The universe to initialise for: development, staging, production or local. Default:
+        /// the universe this build is for. Each universe has its own default data folder
+        /// (`~/.ad4m-dev`, `~/.ad4m-staging`, `~/.ad4m`, `~/.ad4m-local`) and compiled-in seed. A data folder
+        /// already initialised for another universe is refused; select its universe to reuse it.
+        /// Choosing production is announced loudly.
+        #[arg(long, env = "AD4M_UNIVERSE", value_parser = run_config::non_empty(Universe::parse))]
+        universe: Option<Universe>,
         /// The did:scid of the identity that operates this executor. Recorded only while the
         /// data folder has no operator; another identity never replaces it (only the recorded
         /// operator can). On a data folder already initialized, only the operator is recorded
-        /// (the seed stays, unless --network-bootstrap-seed is given too). The operator is
+        /// (the seed stays, unless --bootstrap-seed is given too). The operator is
         /// recorded in this data folder: give `init` the same --data-path that `run` uses.
         #[arg(long)]
         operator: Option<String>,
@@ -271,18 +284,27 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     });
 
-    if let Domain::Dev { command } = args.domain {
+    if let Domain::Dev { universe, command } = args.domain {
+        if let Err(e) = rust_executor::init::select_universe(universe) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         dev::run(command).await?;
         return Ok(());
     };
 
     if let Domain::Init {
         data_path,
-        network_bootstrap_seed,
+        bootstrap_seed,
+        universe,
         operator,
         reset,
     } = args.domain
     {
+        if let Err(e) = rust_executor::init::select_universe(universe) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         let with_operator = operator.is_some();
         let reset_port = if reset {
             startup::reset_executor_port(data_path.as_deref())?
@@ -291,7 +313,7 @@ async fn main() -> Result<()> {
         };
         let done = identity::init_with_operator(
             data_path,
-            network_bootstrap_seed,
+            bootstrap_seed,
             operator.as_deref(),
             reset,
             &crate::unyt::session_path(),
@@ -387,6 +409,11 @@ async fn main() -> Result<()> {
         command: ConfigCommand::Print(run_args),
     } = args.domain
     {
+        // As `run` does: the universe picks the data folder and the transport defaults printed.
+        if let Err(e) = rust_executor::init::select_universe(run_args.universe) {
+            eprintln!("{e}");
+            std::process::exit(rust_executor::exit::ExitReason::ConfigRefused.code());
+        }
         let resolved = run_args.resolve(process_env)?;
         println!(
             "{}",
@@ -420,6 +447,10 @@ async fn main() -> Result<()> {
             eprintln!("{message}");
             exit(rust_executor::exit::ExitReason::ConfigRefused.code());
         };
+        // Before anything resolves the data folder or reads a seed: both follow the universe.
+        if let Err(e) = rust_executor::init::select_universe(run_args.universe) {
+            refused(e);
+        }
         let ResolvedRun {
             mut config,
             unlock_passphrase,
@@ -626,11 +657,10 @@ mod tests {
         }
     }
 
-    /// A config file's SMTP block, with the password from the environment,
-    /// reaches the executor's `Ad4mConfig.smtp_config`, so a headless node
-    /// can send verification emails like the launcher does.
+    /// The executor sends no email, so a config file's SMTP block is a key `run` does not
+    /// know: the start stops and names it, rather than ignoring a setting that does nothing.
     #[test]
-    fn run_config_takes_smtp_from_the_config_file() {
+    fn run_config_refuses_an_smtp_block_in_the_config_file() {
         let _env = lock_env();
         let dir = std::env::temp_dir().join(format!("ad4m-cli-smtp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -653,24 +683,16 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("AD4M_CONFIG", &path);
-        std::env::set_var("AD4M_SMTP_PASSWORD", "smtp-secret");
         let config = parse_run(&["ad4m-executor", "run"])
             .resolve(crate::run_config::process_env)
             .map(|resolved| resolved.config);
         std::env::remove_var("AD4M_CONFIG");
-        std::env::remove_var("AD4M_SMTP_PASSWORD");
         let _ = std::fs::remove_dir_all(&dir);
 
-        let config = config.expect("the config resolves");
-        assert_eq!(config.enable_multi_user, Some(true));
-        let smtp = config
-            .smtp_config
-            .expect("the config file's SMTP settings reach Ad4mConfig");
-        assert!(smtp.enabled);
-        assert_eq!(smtp.host, "smtp.example");
-        assert_eq!(smtp.port, 465);
-        assert_eq!(smtp.username, "ad4m@example");
-        assert_eq!(smtp.from_address, "ad4m@example");
-        assert_eq!(smtp.password, "smtp-secret");
+        let error = format!("{:#}", config.err().expect("an SMTP block stops the start"));
+        assert!(
+            error.contains("unknown key `multi_user_config.smtp_config`"),
+            "{error}"
+        );
     }
 }

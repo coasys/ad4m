@@ -1,6 +1,6 @@
 {
   "name": "@coasys/ad4m-connect",
-  "description": "Lib for handling everything needed to setup a connection to a local or remote ad4m-executor",
+  "description": "Deprecated: @coasys/connect replaces this package. Its email sign-in does not work with an executor from the new release.",
   "license": "CAL-1.0",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -51,7 +51,7 @@
     "email": "nicolas@coasys.org"
   },
   "devDependencies": {
-    "@coasys/ad4m": "workspace:0.13.1-staging.29",
+    "@coasys/ad4m": "0.13.1-staging.31",
     "@types/node": "^16.11.11",
     "esbuild": "^0.15.5",
     "esbuild-plugin-copy": "^2.1.1",
@@ -75,5 +75,5 @@
     "url": "git+https://github.com/coasys/ad4m.git",
     "directory": "connect"
   },
-  "version": "0.13.1-staging.29"
+  "version": "0.13.1-staging.31"
 }

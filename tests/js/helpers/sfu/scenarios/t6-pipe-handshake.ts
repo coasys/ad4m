@@ -81,6 +81,7 @@ export const t6PipeHandshake: Scenario = {
       // announce broadcasts cross the gossip wire and the
       // higher-DID side calls establish_pipe.
       const sessions = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.id,
           admin: n.client,

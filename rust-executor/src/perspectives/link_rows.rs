@@ -204,6 +204,7 @@ pub struct RestoreStats {
 #[cfg(target_arch = "wasm32")]
 fn plan_restore(
     perspective_uuid: &str,
+    store: &SparqlStore,
     progress_label: Option<&str>,
 ) -> Result<
     (
@@ -222,6 +223,14 @@ fn plan_restore(
 > {
     let read_at = crate::rt::time::Instant::now();
     let rows = crate::db_backend::db_backend().get_link_rows(perspective_uuid)?;
+    // Removed links' receipts first: a proof received again after its link was deleted is
+    // judged against its first receipt, not the restart's clock.
+    let receipts: Vec<(String, String, u64)> = crate::db_backend::db_backend()
+        .get_link_receipts(perspective_uuid)?
+        .into_iter()
+        .map(|r| (r.key, r.signature, r.received_at))
+        .collect();
+    store.restore_receipts(&receipts)?;
     let read_ms = read_at.elapsed().as_millis() as u64;
 
     let mut rejudged = Vec::new();
@@ -330,7 +339,7 @@ pub fn restore(
     progress_label: Option<&str>,
 ) -> Result<RestoreStats, anyhow::Error> {
     let (read_ms, reloads, rejudged, phase, mut meter) =
-        plan_restore(perspective_uuid, progress_label)?;
+        plan_restore(perspective_uuid, store, progress_label)?;
     let count = reloads.len();
     let rebuild_at = crate::rt::time::Instant::now();
     let result = with_meter(&mut meter, move || {
@@ -381,7 +390,7 @@ pub async fn restore_boot_sliced(
     slice: std::time::Duration,
 ) -> Result<RestoreStats, anyhow::Error> {
     let (read_ms, reloads, rejudged, phase, mut meter) =
-        plan_restore(perspective_uuid, progress_label)?;
+        plan_restore(perspective_uuid, store, progress_label)?;
     let count = reloads.len();
     let rebuild_at = crate::rt::time::Instant::now();
     let progress = phase.as_ref().map(|phase| restore_progress(phase, count));

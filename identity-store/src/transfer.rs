@@ -10,6 +10,12 @@
 //! ([`Store::import_log`], [`Store::import_agent`], [`Store::import_record`]), each of which
 //! documents the checks of a new write that a replay cannot meet and what replaces them.
 //!
+//! A vouching note travels with its log. `import` keeps it only when it verifies for the log's
+//! DID under the keys the importing store knows without a network call (`VOUCH_KEYS`; the
+//! service key the serving store fetches is not known to the `import` command). A note that
+//! does not verify is not imported: the log is, `vouched` stays false, and `identity-store:`
+//! names the scid on stderr. Set `VOUCH_KEYS` for the `import` run to keep the notes.
+//!
 //! Not exported: inbox messages, requests, open offers and claims (short-lived: senders send
 //! again), the rate-limit buckets and nonces, and the head key file (the operator keeps it:
 //! the imported heads and the record receipts are signed by that key, so the new store must run
@@ -28,7 +34,7 @@ use std::path::Path;
 
 use ad4m_identity_core::record::{RecordReceipt, SealedRecord};
 use ad4m_identity_core::{did_of, Event, FoldError};
-use ad4m_ldk::identity::AgentRecord;
+use ad4m_ldk::identity::{AgentRecord, VouchNote};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -68,6 +74,9 @@ pub struct ExportedIdentity {
     /// The recorded fork events (rivals of a stored event), in the order they were recorded.
     pub rivals: Vec<Box<RawValue>>,
     pub admitted_by: Admission,
+    /// The log's vouching note (`notes`). Absent when the log has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<VouchNote>,
     /// When the old store took the log (`logs.created_at`).
     pub created_at: u64,
     /// The time the stored signed head carries; the new head is signed at it.
@@ -103,6 +112,7 @@ fn write_line(out: &mut impl Write, line: &impl Serialize) -> Result<(), String>
 /// Writes every identity of the database at `path` to `out` as NDJSON, one identity at a time
 /// (the memory held is one identity's log), and answers how many identities and `did:key` agent
 /// records it wrote. The file is opened read-only and as it is: nothing is created or changed.
+/// A database from before the `records` table existed exports with no private records.
 pub fn export(path: &Path, out: &mut impl Write) -> Result<(usize, usize), String> {
     if !path.exists() {
         return Err(format!("no database at {}", path.display()));
@@ -114,6 +124,16 @@ pub fn export(path: &Path, out: &mut impl Write) -> Result<(usize, usize), Strin
     // One read transaction: every line comes from one snapshot, even while the store serves.
     conn.execute_batch("BEGIN DEFERRED")
         .map_err(|e| format!("begin read: {e}"))?;
+    // `serve` creates missing tables on its first start; an export opens read-only and reads a
+    // database without `records` as one without private records.
+    let has_records = stored(
+        "tables",
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records')",
+            [],
+            |r| r.get::<_, bool>(0),
+        ),
+    )?;
     let mut logs = stored(
         "logs",
         conn.prepare("SELECT scid, created_at, admitted_by FROM logs ORDER BY created_at, scid"),
@@ -131,7 +151,13 @@ pub fn export(path: &Path, out: &mut impl Write) -> Result<(usize, usize), Strin
     let mut identities = 0;
     for row in rows {
         let (scid, created_at, admitted_by) = stored("logs", row)?;
-        let line = identity_of(&conn, &scid, from_sql(created_at), &admitted_by)?;
+        let line = identity_of(
+            &conn,
+            &scid,
+            from_sql(created_at),
+            &admitted_by,
+            has_records,
+        )?;
         write_line(out, &line)?;
         identities += 1;
     }
@@ -157,6 +183,7 @@ fn identity_of(
     scid: &str,
     created_at: u64,
     admitted_by: &str,
+    has_records: bool,
 ) -> Result<ExportedIdentity, String> {
     let admitted_by = match admitted_by {
         "vouch" => Admission::Vouch,
@@ -211,15 +238,19 @@ fn identity_of(
         .map(|text| serde_json::from_str(&text))
         .transpose()
         .map_err(|e| format!("agent record of {scid}: {e}"))?;
-    let private: Option<(String, String)> = stored(
-        "private record",
-        conn.query_row(
-            "SELECT sealed, receipt FROM records WHERE scid = ?1",
-            params![scid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional(),
-    )?;
+    let private: Option<(String, String)> = if has_records {
+        stored(
+            "private record",
+            conn.query_row(
+                "SELECT sealed, receipt FROM records WHERE scid = ?1",
+                params![scid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional(),
+        )?
+    } else {
+        None
+    };
     let (private_record, private_receipt) = match private {
         Some((sealed, receipt)) => (
             Some(serde_json::from_str(&sealed).map_err(|e| format!("record of {scid}: {e}"))?),
@@ -233,6 +264,8 @@ fn identity_of(
         appended_at,
         rivals,
         admitted_by,
+        note: crate::vouch::stored_note(conn, scid)
+            .map_err(|e| format!("note of {scid}: {}", e.body))?,
         created_at,
         head_time: head.time,
         agent_record,
@@ -249,6 +282,7 @@ pub(crate) struct LogImport<'a> {
     pub appended_at: &'a [u64],
     pub rivals: &'a [Event],
     pub admitted_by: Admission,
+    pub note: Option<&'a VouchNote>,
     pub created_at: u64,
     pub head_time: u64,
 }
@@ -285,6 +319,7 @@ fn import_identity(store: &Store, line: ExportedIdentity) -> Result<(), ApiError
         appended_at,
         rivals,
         admitted_by,
+        note,
         created_at,
         head_time,
         agent_record,
@@ -315,6 +350,7 @@ fn import_identity(store: &Store, line: ExportedIdentity) -> Result<(), ApiError
         appended_at: &appended_at,
         rivals: &rivals,
         admitted_by,
+        note: note.as_ref(),
         created_at,
         head_time,
     })?;

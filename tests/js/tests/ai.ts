@@ -59,6 +59,23 @@ export default function aiTests(testContext: TestContext) {
                 expect(byServer.map(m => m.id)).to.deep.equal(bySaved.map(m => m.id))
             })
 
+            it('scans the loopback ports and reports what every probe saw', async () => {
+                const scan = await testContext.ad4mClient!.ai.detectEndpoints()
+                // An `EndpointScan`, not a bare list: the servers that answered, and one report
+                // per probed `host:port`.
+                expect(scan.endpoints).to.be.an('array')
+                expect(scan.probes).to.be.an('array').that.is.not.empty
+                for (const probe of scan.probes) {
+                    expect(probe.baseUrl).to.match(/^http:\/\/[^/]+:\d+$/)
+                    expect(probe.state).to.be.oneOf(["ANSWERED", "REFUSED", "BLOCKED", "SILENT"])
+                }
+                // A server that answered is a probe that says ANSWERED.
+                for (const found of scan.endpoints) {
+                    expect(scan.probes.some(p => p.state === "ANSWERED")).to.be.true
+                    expect(found.baseUrl).to.be.a('string')
+                }
+            })
+
             it('adds, reads, updates and removes a model on the endpoint', async () => {
                 const ad4mClient = testContext.ad4mClient!
                 const id = await ad4mClient.ai.addModel({

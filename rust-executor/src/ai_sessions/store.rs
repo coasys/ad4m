@@ -192,11 +192,25 @@ impl AiSessionStore for DbAiSessionStore {
         &self,
         session_id: Option<&str>,
     ) -> Result<(u64, Vec<AiSessionMessage>), AnyError> {
+        #[cfg(test)]
+        if FAILING_SWEEPS
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(anyhow::anyhow!("the store is busy"));
+        }
         db_backend()
             .interrupt_running_ai_messages(session_id)
             .map_err(Into::into)
     }
 }
+
+/// Tests: how many of the next sweeps of `running` rows fail, as a busy store does.
+#[cfg(test)]
+pub(crate) static FAILING_SWEEPS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 static STORE: RwLock<Option<Arc<dyn AiSessionStore>>> = RwLock::new(None);
 

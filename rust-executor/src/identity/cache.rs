@@ -150,12 +150,26 @@ pub struct KeyMap {
 pub struct PendingHold {
     map: Option<Arc<KeyMap>>,
     keys: Vec<String>,
+    /// The people (DIDs) whose due refresh from the configured store failed in the prepare
+    /// that made this hold: their links were judged on the cached log.
+    refresh_failed: Vec<String>,
 }
 
 impl PendingHold {
     /// A hold of no key.
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// Records that the due refresh of `person`'s log failed.
+    pub(crate) fn note_refresh_failed(&mut self, person: String) {
+        self.refresh_failed.push(person);
+    }
+
+    /// The people whose due refresh failed: a sweep that must see their current logs is
+    /// not done ([`crate::perspectives::Recheck::Logged`] runs again).
+    pub fn refresh_failures(&self) -> &[String] {
+        &self.refresh_failed
     }
 }
 
@@ -402,6 +416,7 @@ impl KeyMap {
         PendingHold {
             map: Some(self.clone()),
             keys,
+            refresh_failed: Vec::new(),
         }
     }
 
@@ -542,6 +557,17 @@ pub enum CacheError {
     Storage(String),
 }
 
+impl CacheError {
+    /// `Some((seq, format))` when the store's events name a later format of this identity's log
+    /// ([`FormatError::later_format`]): this build cannot read the log past `seq`.
+    pub fn later_format(&self) -> Option<(u64, String)> {
+        match self {
+            CacheError::Fold(ChainError::Policy(FoldError::Format(f))) => f.later_format(),
+            _ => None,
+        }
+    }
+}
+
 impl From<IdentityError> for CacheError {
     fn from(e: IdentityError) -> Self {
         match e {
@@ -627,6 +653,58 @@ type AnsweredAtSlot = Option<(String, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>
 #[cfg(test)]
 static ANSWERED_AT: StdMutex<AnsweredAtSlot> = StdMutex::new(None);
 
+/// One log's refresh state ([`KelCache::refresh_check`]): the throttle time of its last
+/// attempt and the outcome `(attempt number, failed)` of its latest-started refresh. One
+/// entry, so evicting it forgets both at once.
+#[derive(Clone, Copy, Debug, Default)]
+struct RefreshState {
+    at: Option<u64>,
+    outcome: Option<(u64, bool)>,
+    /// Write order, for the bound's eviction (least recently written goes).
+    touched: u64,
+}
+
+/// What a link's read does about a log's refresh ([`KelCache::refresh_check`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshCheck {
+    /// Read from the store: no entry, no outcome, or the throttle window passed.
+    Refetch,
+    /// Throttled after a successful refresh.
+    Fresh,
+    /// Throttled after a failed refresh: no refetch, the failure stands.
+    FreshFailed,
+}
+
+fn refresh_check_of(state: Option<&RefreshState>, now: u64, window: u64) -> RefreshCheck {
+    let Some(state) = state else {
+        return RefreshCheck::Refetch;
+    };
+    let fresh = state.at.is_some_and(|at| now.saturating_sub(at) < window);
+    match (fresh, state.outcome) {
+        (true, Some((_, false))) => RefreshCheck::Fresh,
+        (true, Some((_, true))) => RefreshCheck::FreshFailed,
+        _ => RefreshCheck::Refetch,
+    }
+}
+
+/// Test hook: runs once inside [`KelCache::refresh_check`]'s lock, before the decision, to
+/// place a concurrent eviction exactly between the read and the decision.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static REFRESH_CHECK_HOOK: StdMutex<
+    Option<Box<dyn FnOnce(&mut HashMap<String, RefreshState>) + Send>>,
+> = StdMutex::new(None);
+
+/// Test hook: evicts `scid`'s entry inside the next [`KelCache::refresh_check`], between
+/// the read's lock and the decision.
+#[cfg(test)]
+pub(crate) fn evict_at_next_refresh_check(scid: &str) {
+    let scid = scid.to_string();
+    *REFRESH_CHECK_HOOK.lock().unwrap() = Some(Box::new(move |states| {
+        states.remove(&scid);
+    }));
+}
+
 /// The verified key logs, by SCID.
 pub struct KelCache {
     store: SqliteChainStore,
@@ -639,15 +717,20 @@ pub struct KelCache {
     /// cancelled mid-fetch leaves no gate a later refresh would find stale, and
     /// the map holds exactly the identities with a fetch in flight.
     fetching: StdMutex<HashMap<String, Arc<Gate>>>,
-    /// When each log last refreshed from the configured store (unix seconds), in memory only:
-    /// after a restart every log counts as stale ([`KelCache::refreshed_within`]). A failed
-    /// refresh notes one too, so a link's read keeps its backoff; a session admission counts
-    /// only `read_ok`.
-    refreshed: StdMutex<HashMap<String, u64>>,
+    /// Each log's refresh state, in memory only (after a restart every log counts as stale):
+    /// the throttle time of its last refresh attempt and the outcome of its latest-started
+    /// refresh, in ONE entry under ONE lock ([`RefreshState`]). Reads, transitions and the
+    /// bound's eviction see and change both together, so no reader can combine a "fresh"
+    /// throttle with an outcome that was evicted meanwhile ([`KelCache::refresh_check`]).
+    refresh_state: StdMutex<HashMap<String, RefreshState>>,
     /// When the store last answered each log's read (unix seconds), in memory only: what a
     /// session admission's freshness counts ([`KelCache::read_ok_within`]). A failed refresh
     /// never notes one, so an outage cannot age-stamp a stale head as fresh.
     read_ok: StdMutex<HashMap<String, u64>>,
+    /// Attempt numbers, taken when a refresh starts (before any await), so a failure of a
+    /// later-started refresh is never hidden by an earlier one's success, even when that
+    /// success's store-answer time is equal or newer. Also orders the bound's eviction.
+    attempt_seq: AtomicU64,
     /// The logs the configured store answers behind the cache ([`CacheError::Behind`]), in
     /// memory only, until a refresh succeeds ([`KelCache::store_behind`]).
     behind: StdMutex<HashMap<String, StoreBehind>>,
@@ -828,13 +911,33 @@ fn unsigned_rival(fork: &ForkEvidence) -> CacheError {
 }
 
 impl KelCache {
-    /// The events of a store's page, each checked by `Event::from_json`.
-    fn page_events(page: &ad4m_ldk::identity::LogPage) -> Result<Vec<Event>, CacheError> {
+    /// The events of a store's page, each checked by `Event::from_json`. The page's head
+    /// signature is checked before its events are read, so a later format is named only from a
+    /// page a store key signed. A later format at a seq the cached log (head at `cached_seq`)
+    /// already holds as a valid event contradicts that log: no later format, a broken page.
+    fn page_events(
+        page: &ad4m_ldk::identity::LogPage,
+        store_keys: &[String],
+        cached_seq: Option<u64>,
+    ) -> Result<Vec<Event>, CacheError> {
+        if !verify_head(&page.head, store_keys) {
+            return Err(CacheError::BadHeadSignature);
+        }
         page.events
             .iter()
             .map(Event::from_json)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CacheError::Fold(ChainError::Policy(e)))
+            .map_err(|e| {
+                let e = CacheError::Fold(ChainError::Policy(e));
+                match e.later_format() {
+                    Some((seq, format)) if cached_seq.is_some_and(|held| seq <= held) => {
+                        CacheError::Fold(ChainError::Malformed(format!(
+                            "the store's page names {format} at seq {seq}, which the cached log holds as coasys/1"
+                        )))
+                    }
+                    _ => e,
+                }
+            })
     }
 
     /// The cache in the database file at `path` (the executor's `ad4m_db.sqlite`), trusting
@@ -872,8 +975,9 @@ impl KelCache {
             meta: StdMutex::new(meta),
             chains: Mutex::new(HashMap::new()),
             fetching: StdMutex::new(HashMap::new()),
-            refreshed: StdMutex::new(HashMap::new()),
+            refresh_state: StdMutex::new(HashMap::new()),
             read_ok: StdMutex::new(HashMap::new()),
+            attempt_seq: AtomicU64::new(0),
             behind: StdMutex::new(HashMap::new()),
             store_keys,
             on_fork: None,
@@ -1259,8 +1363,8 @@ impl KelCache {
             tx.commit().map_err(storage)?;
         }
         chains.remove(scid);
-        if let Ok(mut refreshed) = self.refreshed.lock() {
-            refreshed.remove(scid);
+        if let Ok(mut state) = self.refresh_state.lock() {
+            state.remove(scid);
         }
         if let Ok(mut read_ok) = self.read_ok.lock() {
             read_ok.remove(scid);
@@ -1541,6 +1645,8 @@ impl KelCache {
         did: &str,
     ) -> Result<KelChain, CacheError> {
         let scid = scid_from(did).to_string();
+        // Numbered before any await: the order attempts started in, not when they ended.
+        let attempt = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let one_fetch = self.fetch_gate(&scid);
         let gate = one_fetch.gate.as_ref().unwrap();
         let asked = gate.begun.load(Ordering::SeqCst);
@@ -1587,27 +1693,40 @@ impl KelCache {
                 Err(e)
             }
         };
+        self.note_outcome(&scid, attempt, result.is_err());
         // `one_fetch`'s drop removes the map's entry once no other caller waits
         // on the gate — the same cleanup a cancelled refresh's drop runs.
         result
     }
 
-    /// Marks `scid`'s log as read from the store (or tried) at `at`. At [`REFRESHED_BOUND`] logs
-    /// the one read longest ago is forgotten, so many SCIDs (each failing read notes one) cannot
-    /// make every log stale at once.
+    /// Marks `scid`'s log as read from the store (or tried) at `at`: its throttle time. The
+    /// entry's outcome stays as it is; an entry without one reads as unknown, so it refetches
+    /// ([`KelCache::refresh_check`]). At [`REFRESHED_BOUND`] logs the least recently written
+    /// entry goes, throttle and outcome together, so many SCIDs (each failing read notes one)
+    /// cannot make every log stale at once.
     pub(crate) fn note_refreshed(&self, scid: &str, at: u64) {
-        if let Ok(mut refreshed) = self.refreshed.lock() {
-            if refreshed.len() >= REFRESHED_BOUND && !refreshed.contains_key(scid) {
-                let oldest = refreshed
-                    .iter()
-                    .min_by_key(|(_, at)| **at)
-                    .map(|(scid, _)| scid.clone());
-                if let Some(oldest) = oldest {
-                    refreshed.remove(&oldest);
-                }
+        let touched = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.with_state(scid, touched, |state| state.at = Some(at));
+    }
+
+    /// Runs `change` on `scid`'s entry under the one lock, creating it (and evicting the least
+    /// recently written entry at the bound) when absent. `touched` orders the eviction.
+    fn with_state(&self, scid: &str, touched: u64, change: impl FnOnce(&mut RefreshState)) {
+        let Ok(mut states) = self.refresh_state.lock() else {
+            return;
+        };
+        if states.len() >= REFRESHED_BOUND && !states.contains_key(scid) {
+            let oldest = states
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(scid, _)| scid.clone());
+            if let Some(oldest) = oldest {
+                states.remove(&oldest);
             }
-            refreshed.insert(scid.to_string(), at);
         }
+        let state = states.entry(scid.to_string()).or_default();
+        state.touched = state.touched.max(touched);
+        change(state);
     }
 
     /// Marks `scid`'s log as answered by the store at `at`: a refresh that folded. A
@@ -1645,14 +1764,67 @@ impl KelCache {
             .and_then(|read_ok| read_ok.get(scid).copied())
     }
 
-    /// Whether `scid`'s log refreshed from the configured store within `window` seconds before
-    /// `now` (in this run of the executor).
-    pub fn refreshed_within(&self, scid: &str, now: u64, window: u64) -> bool {
-        self.refreshed
+    /// Whether the latest-started refresh of `scid`'s log recorded a failure. Test-only view:
+    /// `false` here does NOT mean success (a missing outcome is unknown); the resolver decides
+    /// with [`KelCache::refresh_check`].
+    #[cfg(test)]
+    pub fn last_refresh_failed(&self, scid: &str) -> bool {
+        self.refresh_state
             .lock()
             .ok()
-            .and_then(|refreshed| refreshed.get(scid).copied())
+            .and_then(|states| states.get(scid).and_then(|state| state.outcome))
+            .is_some_and(|(_, failed)| failed)
+    }
+
+    /// One coherent read of `scid`'s throttle and outcome under the one lock: whether a link's
+    /// read may skip the store. [`RefreshCheck::Fresh`] only when the entry has BOTH a throttle
+    /// time within `window` before `now` AND a successful latest outcome;
+    /// [`RefreshCheck::FreshFailed`] when throttled after a failed one (no refetch, but the
+    /// failure stands). A missing entry, a missing outcome or an old throttle time is unknown:
+    /// [`RefreshCheck::Refetch`]. Missing never reads as success.
+    pub fn refresh_check(&self, scid: &str, now: u64, window: u64) -> RefreshCheck {
+        let Ok(states) = self.refresh_state.lock() else {
+            return RefreshCheck::Refetch;
+        };
+        #[cfg(test)]
+        let states = {
+            let mut states = states;
+            if let Some(hook) = REFRESH_CHECK_HOOK.lock().unwrap().take() {
+                hook(&mut states);
+            }
+            states
+        };
+        refresh_check_of(states.get(scid), now, window)
+    }
+
+    /// Records attempt `attempt`'s outcome for `scid` unless a later-started attempt already
+    /// recorded one, in the same entry as the throttle time ([`KelCache::note_refreshed`]).
+    fn note_outcome(&self, scid: &str, attempt: u64, failed: bool) {
+        let touched = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.with_state(scid, touched, |state| {
+            if state.outcome.is_some_and(|(latest, _)| latest > attempt) {
+                return;
+            }
+            state.outcome = Some((attempt, failed));
+        });
+    }
+
+    pub fn refreshed_within(&self, scid: &str, now: u64, window: u64) -> bool {
+        self.refresh_state
+            .lock()
+            .ok()
+            .and_then(|states| states.get(scid).and_then(|state| state.at))
             .is_some_and(|at| now.saturating_sub(at) < window)
+    }
+
+    /// Test fixture: `scid`'s log was read successfully at `at` (throttle, read time and a
+    /// successful outcome), as a completed [`KelCache::refresh`] leaves it.
+    #[cfg(test)]
+    pub(crate) fn note_answered(&self, scid: &str, at: u64) {
+        let attempt = self.attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.note_refreshed(scid, at);
+        self.note_read(scid, at);
+        self.note_outcome(scid, attempt, false);
     }
 
     /// Notes the configured store's answer for `scid`: `Some(seq)` behind the cache (the first
@@ -1688,6 +1860,8 @@ impl KelCache {
         backend: &dyn IdentityBackend,
         did: &str,
         seq: u64,
+        store_keys: &[String],
+        cached_seq: Option<u64>,
     ) -> Result<Vec<Event>, CacheError> {
         let mut events: Vec<Event> = Vec::new();
         let mut from = 0;
@@ -1702,7 +1876,7 @@ impl KelCache {
                     "the store's log of {did} up to seq {seq} passes {MAX_STORE_LOG_BYTES} bytes"
                 ))
             })?;
-            let page = Self::page_events(&page)?;
+            let page = Self::page_events(&page, store_keys, cached_seq)?;
             let Some(last) = page.iter().map(|e| e.seq).max() else {
                 break;
             };
@@ -1756,15 +1930,21 @@ impl KelCache {
                     _ => Err(CacheError::NotFound),
                 };
             };
-            let reached = match self
-                .accept(scid, &page.head, &Self::page_events(&page)?)
-                .await
-            {
+            let cached_seq = cached.as_ref().map(|c| c.head().seq);
+            let events = Self::page_events(&page, &self.store_keys, cached_seq)?;
+            let reached = match self.accept(scid, &page.head, &events).await {
                 // The head disagrees with the cached log below this page: read the store's log
                 // from seq 0 up to the head's seq once, so a rival event of its that holds is
                 // recorded as a fork wherever it sits.
                 Err(CacheError::Conflict(_)) if page.head.seq < from => {
-                    let events = Self::store_events_to(backend, &did, page.head.seq).await?;
+                    let events = Self::store_events_to(
+                        backend,
+                        &did,
+                        page.head.seq,
+                        &self.store_keys,
+                        cached_seq,
+                    )
+                    .await?;
                     answered = now();
                     self.accept(scid, &page.head, &events).await?
                 }
@@ -1892,7 +2072,124 @@ pub(crate) mod tests {
         );
         assert!(cache.refreshed_within("junk0", now, 60));
         assert!(cache.refreshed_within("another", now, 60));
-        assert_eq!(cache.refreshed.lock().unwrap().len(), REFRESHED_BOUND);
+        assert_eq!(cache.refresh_state.lock().unwrap().len(), REFRESHED_BOUND);
+    }
+
+    /// At the bound, L's one entry goes as a whole: throttle and outcome together. Every
+    /// other entry is written later with a distinct, newer timestamp, and only outcomes are
+    /// churned for them (as direct refresh failures do), so L is the least recently written
+    /// entry by construction and no tie can pick it by accident. L's throttle time is also the
+    /// newest, so a timestamp-ordered throttle map would have kept it: only the coupling drops
+    /// it. Afterwards L refetches.
+    #[test]
+    fn an_evicted_entry_takes_throttle_and_outcome_together() {
+        let cache = trusting();
+        let now = 1_000_000;
+        cache.note_outcome("L", 1, true);
+        cache.note_refreshed("L", now + 10);
+        assert_eq!(
+            cache.refresh_check("L", now + 10, 60),
+            RefreshCheck::FreshFailed
+        );
+        for i in 0..REFRESHED_BOUND as u64 - 1 {
+            let scid = format!("other{i}");
+            cache.note_outcome(&scid, 2 + i, false);
+            assert_eq!(
+                cache.refresh_check("L", now + 10, 60),
+                RefreshCheck::FreshFailed
+            );
+        }
+        // The map is full; one more new log evicts the least recently written: L.
+        cache.note_outcome("newcomer", 1_000_000, true);
+        let states = cache.refresh_state.lock().unwrap();
+        assert_eq!(states.len(), REFRESHED_BOUND);
+        assert!(!states.contains_key("L"), "L's whole entry went");
+        assert!(states.contains_key("other0"));
+        drop(states);
+        assert!(!cache.refreshed_within("L", now + 10, 60));
+        assert_eq!(
+            cache.refresh_check("L", now + 10, 60),
+            RefreshCheck::Refetch
+        );
+    }
+
+    /// Only an entry with BOTH a recent throttle time AND a successful latest outcome skips
+    /// the store. A throttle without an outcome is unknown, never success.
+    #[test]
+    fn a_missing_outcome_is_unknown_and_refetches() {
+        let cache = trusting();
+        let now = 1_000_000;
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Refetch);
+        cache.note_refreshed("L", now);
+        assert_eq!(
+            cache.refresh_check("L", now, 60),
+            RefreshCheck::Refetch,
+            "a throttle without an outcome is unknown"
+        );
+        cache.note_outcome("L", 1, false);
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Fresh);
+        assert_eq!(
+            cache.refresh_check("L", now + 60, 60),
+            RefreshCheck::Refetch
+        );
+        cache.note_outcome("M", 2, false);
+        assert_eq!(
+            cache.refresh_check("M", now, 60),
+            RefreshCheck::Refetch,
+            "an outcome without a throttle time is not fresh"
+        );
+    }
+
+    /// Interleaving (a): a reader would see L "fresh", then a concurrent eviction removes L's
+    /// outcome, then the reader decides. The hook places that eviction exactly between the
+    /// read's lock and the decision: the result is a refetch, never "fresh, not failed".
+    #[test]
+    fn an_eviction_between_read_and_decision_refetches() {
+        let cache = trusting();
+        let now = 1_000_000;
+        cache.note_answered("L", now);
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Fresh);
+        *REFRESH_CHECK_HOOK.lock().unwrap() = Some(Box::new(|states| {
+            states.remove("L");
+        }));
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Refetch);
+        // Even an eviction that left the throttle half behind (the old two-map shape) refetches.
+        cache.note_answered("L", now);
+        *REFRESH_CHECK_HOOK.lock().unwrap() = Some(Box::new(|states| {
+            states.get_mut("L").unwrap().outcome = None;
+        }));
+        assert_eq!(cache.refresh_check("L", now, 60), RefreshCheck::Refetch);
+    }
+
+    /// Interleaving (b): a refresh of L fails and records its outcome; another thread's
+    /// write evicts L's entry before the failed caller writes its throttle time. The throttle
+    /// write then makes an entry without an outcome, so the next access refetches instead of
+    /// reading "fresh, not failed".
+    #[tokio::test]
+    async fn a_failure_evicted_before_the_throttle_write_refetches() {
+        let log = TestLog::new(2);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = in_memory(vec![store.key.multikey()]);
+        let scid = scid_from(&log.scid()).to_string();
+        let now = 1_000_000;
+        store.store_down.store(true, Ordering::SeqCst);
+        assert!(cache.refresh(store.as_ref(), &log.scid()).await.is_err());
+        assert!(cache.last_refresh_failed(&scid));
+        // Concurrent writes fill the bound and evict L, the least recently written.
+        for i in 0..REFRESHED_BOUND as u64 {
+            cache.note_outcome(&format!("other{i}"), 1_000 + i, true);
+        }
+        assert!(!cache.refresh_state.lock().unwrap().contains_key(&scid));
+        // The failed caller's post-error throttle write lands now.
+        cache.note_refreshed(&scid, now);
+        assert_eq!(
+            cache.refresh_check(&scid, now + 1, 60),
+            RefreshCheck::Refetch
+        );
+        // The refetch runs; once the store answers, L is fresh and not failed.
+        store.store_down.store(false, Ordering::SeqCst);
+        cache.refresh(store.as_ref(), &log.scid()).await.unwrap();
+        assert_eq!(cache.refresh_check(&scid, now + 1, 60), RefreshCheck::Fresh);
     }
 
     /// An expired "no log" answer is no answer — `lookup` already reads the
@@ -2059,6 +2356,8 @@ pub(crate) mod tests {
     pub(crate) struct TestLog {
         pub master: SigningKey,
         pub device: SigningKey,
+        /// The key the log's `next` commits to: [`TestLog::rotate_master`] reveals it.
+        pub next_master: SigningKey,
         pub events: Vec<Event>,
     }
 
@@ -2072,7 +2371,8 @@ pub(crate) mod tests {
         /// did not mint here (this executor's own device key).
         pub(crate) fn with_device(seed: u8, device: SigningKey) -> Self {
             let master = SigningKey::from_bytes(&[seed; 32]);
-            let next = ad4m_identity_core::commitment(&master.key(), "salt");
+            let next_master = SigningKey::from_bytes(&[seed.wrapping_add(200); 32]);
+            let next = ad4m_identity_core::commitment(&next_master.key(), &Self::salt());
             let enc = crate::identity::device::enc_key_of(&device.key()).unwrap();
             let mut incept = incept_human(
                 &master,
@@ -2089,6 +2389,7 @@ pub(crate) mod tests {
             TestLog {
                 master,
                 device,
+                next_master,
                 events: vec![incept],
             }
         }
@@ -2104,6 +2405,29 @@ pub(crate) mod tests {
         /// Appends a `revoke` of d1 signed by m0.
         pub fn revoke_d1(&mut self) {
             self.revoke_d1_since(None);
+        }
+
+        /// The salt of the log's `next` commitments: base58 of 16 bytes, as a `rotate` reveals it.
+        fn salt() -> String {
+            bs58::encode([7u8; ad4m_identity_core::SALT_LEN]).into_string()
+        }
+
+        /// Appends the `rotate` that reveals [`TestLog::next_master`] (m1), which ends m0, and
+        /// makes it the log's `master`. Its own `next` is a key nobody holds.
+        pub fn rotate_master(&mut self) {
+            let after = ad4m_identity_core::commitment(
+                &SigningKey::from_bytes(&[250; 32]).key(),
+                &Self::salt(),
+            );
+            let event = ad4m_identity_core::build::rotate(
+                &self.chain(),
+                &self.next_master,
+                &Self::salt(),
+                Some(after),
+                &[],
+            )
+            .unwrap();
+            self.events.push(event);
         }
 
         /// [`TestLog::revoke_d1`] with the `since` (ms) of the revoke.
@@ -2196,6 +2520,9 @@ pub(crate) mod tests {
         /// How many times a page serves each of its events (1: once), as a store that pads its
         /// answers with copies.
         pub repeat: AtomicUsize,
+        /// A raw event the last page ends with: one the format-1 reader cannot fold (a later
+        /// format), under the head of the events before it.
+        pub raw_tail: StdMutex<Option<serde_json::Value>>,
     }
 
     impl FakeStore {
@@ -2229,6 +2556,7 @@ pub(crate) mod tests {
                 requests: StdMutex::new(vec![]),
                 page_limit: StdMutex::new(None),
                 repeat: AtomicUsize::new(1),
+                raw_tail: StdMutex::new(None),
             }
         }
 
@@ -2315,10 +2643,12 @@ pub(crate) mod tests {
             }
             let chain = ad4m_identity_core::fold(&events).unwrap();
             let head = chain.head();
-            let page: Vec<serde_json::Value> = events
+            let limit = self.page_limit.lock().unwrap().unwrap_or(usize::MAX);
+            let last_page = events.iter().filter(|e| e.seq >= from).count() <= limit;
+            let mut page: Vec<serde_json::Value> = events
                 .iter()
                 .filter(|e| e.seq >= from)
-                .take(self.page_limit.lock().unwrap().unwrap_or(usize::MAX))
+                .take(limit)
                 .flat_map(|e| {
                     std::iter::repeat_n(
                         serde_json::to_value(e).unwrap(),
@@ -2326,6 +2656,11 @@ pub(crate) mod tests {
                     )
                 })
                 .collect();
+            if let Some(tail) = self.raw_tail.lock().unwrap().clone() {
+                if last_page && tail["seq"].as_u64().is_some_and(|s| s >= from) {
+                    page.push(tail);
+                }
+            }
             Some(LogPage {
                 appended_at: vec![0; page.len()],
                 events: page,
@@ -3331,6 +3666,142 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_page_with_a_later_format_event_appends_nothing_and_names_the_format() {
+        let log = TestLog::new(1);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        // The store now serves event 1 in a format this build does not read.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert_eq!(err.later_format(), Some((1, "coasys/2".to_string())));
+        // The log it holds is unchanged and still readable.
+        assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            0
+        );
+        // A broken event of format 1 is no later format.
+        *store.raw_tail.lock().unwrap() = Some(serde_json::json!({"format": "coasys/1", "seq": 1}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::Fold(_)));
+        assert_eq!(err.later_format(), None);
+    }
+
+    /// A later format is named only from a signed page, and only above the cached head.
+    #[tokio::test]
+    async fn a_later_format_needs_a_signed_head_and_a_seq_above_the_cached_head() {
+        let mut log = TestLog::new(1);
+        let chain = log.chain();
+        let event = add_device_from(&chain, &log.master, [9u8; 32]);
+        log.events.push(event);
+        let store = FakeStore::new(log.events.clone());
+        let cache = in_memory(vec![store.key.multikey()]);
+        cache.refresh(&store, &log.scid()).await.unwrap();
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            1
+        );
+        // Seq 1 is held as a valid coasys/1 event: no later format there.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::Fold(_)), "{err:?}");
+        assert_eq!(err.later_format(), None);
+        // A page whose head no store key signed names nothing.
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 2, "kind": "unknown"}));
+        let other = in_memory(vec![TestStoreKey::new(3).multikey()]);
+        let err = other.refresh(&store, &log.scid()).await.unwrap_err();
+        assert!(matches!(err, CacheError::BadHeadSignature), "{err:?}");
+        // Signed and above the head: the later format is named.
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+        assert_eq!(err.later_format(), Some((2, "coasys/2".to_string())));
+        assert_eq!(
+            cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
+            1
+        );
+    }
+
+    /// The reread a conflicting lower head triggers is read like the first page: a later format
+    /// at a seq the cached log holds is a broken page (no `newer-format`), and a page no store
+    /// key signed names no later format.
+    #[tokio::test]
+    async fn a_conflict_reread_names_no_later_format_at_a_cached_seq_or_from_an_unsigned_page() {
+        let mut log = TestLog::new(1);
+        for seed in [40, 41] {
+            let event = add_device(&log.chain(), &log.master, seed);
+            log.events.push(event);
+        }
+        let scid = log.scid();
+        let did = ad4m_identity_core::did_of(&scid);
+        // The store's log forks at seq 1: its head is a signed one below the cached seq 2.
+        let mut forked = log.events[..1].to_vec();
+        let at_incept = ad4m_identity_core::fold(&forked).unwrap();
+        forked.push(add_device(&at_incept, &log.master, 42));
+        let store = FakeStore::new(forked);
+        let cache = in_memory(vec![store.key.multikey()]);
+        accept_signed(&cache, &log.events).await;
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+
+        let err = cache.refresh(&store, &scid).await.unwrap_err();
+        assert_eq!(err.later_format(), None, "{err:?}");
+        assert!(matches!(err, CacheError::Fold(_)), "{err:?}");
+
+        // The reread alone: a page whose head no store key signed is refused before its
+        // events are read, so it names no later format.
+        let other = vec![TestStoreKey::new(3).multikey()];
+        let err = KelCache::store_events_to(&store, &did, 1, &other, Some(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CacheError::BadHeadSignature), "{err:?}");
+    }
+
+    /// The pages before the one that holds a later-format event were accepted already; that
+    /// page appends nothing, and the head does not move past what was read.
+    #[tokio::test]
+    async fn an_earlier_page_stays_accepted_when_a_later_page_holds_a_later_format() {
+        let mut log = TestLog::new(1);
+        let mut chain = log.chain();
+        // One event more than a page holds, so the later format sits on the second page.
+        for n in 0..PAGE as u32 {
+            let mut seed = [7u8; 32];
+            seed[..4].copy_from_slice(&n.to_be_bytes());
+            let event = add_device_from(&chain, &log.master, seed);
+            chain
+                .append(&ad4m_identity_core::KelPolicy, &event)
+                .unwrap();
+            log.events.push(event);
+        }
+        let accepted = log.events.len() as u64;
+        let store = FakeStore::new(log.events.clone());
+        *store.page_limit.lock().unwrap() = Some(PAGE as usize);
+        *store.raw_tail.lock().unwrap() =
+            Some(serde_json::json!({"format": "coasys/2", "seq": accepted, "kind": "unknown"}));
+        let cache = in_memory(vec![store.key.multikey()]);
+
+        let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
+
+        assert_eq!(
+            err.later_format(),
+            Some((accepted, "coasys/2".to_string())),
+            "{err:?}"
+        );
+        assert!(
+            store.log_calls.load(Ordering::SeqCst) >= 2,
+            "the later format was on a later page"
+        );
+        let head = cache.chain(&log.scid()).await.unwrap().unwrap().head();
+        assert!(
+            head.seq >= PAGE - 1 && head.seq < accepted,
+            "the pages before the later format stay accepted: head {}",
+            head.seq
+        );
+    }
+
+    #[tokio::test]
     async fn a_restart_keeps_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ad4m_db.sqlite");
@@ -3437,6 +3908,55 @@ pub(crate) mod tests {
             ));
         }
         assert!(cache.fetching.lock().unwrap().is_empty());
+    }
+
+    /// Two overlapping refreshes in the same second: the earlier-started one succeeds, the
+    /// later-started one (waiting on the gate behind it) fails. The failure stands although
+    /// the success's read time is equal to the failed attempt's time, so a throttled retry
+    /// still reports it, and only a real refetch clears it.
+    #[tokio::test]
+    async fn an_earlier_success_does_not_hide_a_later_overlapping_failure() {
+        let log = TestLog::new(1);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let cache = Arc::new(in_memory(vec![store.key.multikey()]));
+        let scid = scid_from(&log.scid()).to_string();
+        let (entered_a, release_a) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered_a.clone(), release_a.clone()));
+        let first = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        entered_a.notified().await;
+        // The second fetch pauses too, so its failure is set after the first succeeded.
+        let (entered_b, release_b) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *store.pause_store.lock().unwrap() = Some((entered_b.clone(), release_b.clone()));
+        let second = tokio::spawn({
+            let (cache, store, did) = (cache.clone(), store.clone(), log.scid());
+            async move { cache.refresh(store.as_ref(), &did).await }
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        release_a.notify_one();
+        first.await.unwrap().unwrap();
+        let read_at = cache.read_ok_at(&scid).unwrap();
+        entered_b.notified().await;
+        store.store_down.store(true, Ordering::SeqCst);
+        release_b.notify_one();
+        assert!(second.await.unwrap().is_err());
+        // The resolver notes the failed attempt at its pre-await time: the same second.
+        cache.note_refreshed(&scid, read_at);
+        assert!(
+            cache.last_refresh_failed(&scid),
+            "the later-started failure stands over the earlier success"
+        );
+        // A throttled retry (no refetch) still sees it; only a real refetch clears it.
+        let calls = store.log_calls.load(Ordering::SeqCst);
+        assert!(cache.last_refresh_failed(&scid));
+        assert_eq!(store.log_calls.load(Ordering::SeqCst), calls);
+        store.store_down.store(false, Ordering::SeqCst);
+        cache.refresh(store.as_ref(), &log.scid()).await.unwrap();
+        assert!(!cache.last_refresh_failed(&scid));
     }
 
     /// A refresh that reuses a fetch another caller's store read made counts the log as read

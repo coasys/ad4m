@@ -222,6 +222,8 @@ export class Ad4mConnectElement extends LitElement {
   core: Ad4mConnect;
 
   // Global state
+  @state() private iceSaveError = "";
+
   @state() modalOpen = false;
   @state() private currentView: Views = "connection-options";
 
@@ -725,12 +727,21 @@ export class Ad4mConnectElement extends LitElement {
   }
 
   private saveIceServers(event: CustomEvent) {
-    writeIceServers(event.detail);
+    try {
+      writeIceServers(event.detail);
+      this.iceSaveError = "";
+    } catch (error) {
+      // Storage full or blocked: the next executor start would still use the old setting.
+      this.iceSaveError = `Could not save: ${(error as Error)?.message ?? error}. The old setting stays in effect.`;
+    }
+
     this.requestUpdate();
   }
 
   private resetIceServers() {
     clearIceServers();
+    this.iceSaveError = "";
+
     this.requestUpdate();
   }
 
@@ -906,6 +917,9 @@ export class Ad4mConnectElement extends LitElement {
           .iceServers=${this.iceServersJson}
           .iceServersSource=${this.iceServersSource}
           .adamStatus=${this.adamStatus}
+          .follower=${this.core.browserTab?.role === "follower"}
+          .iceSaveError=${this.iceSaveError}
+
           .adamRefreshing=${this.adamStatusRefreshing}
           .adamCopyState=${this.adamCopyState}
           .persistState=${this.persistState}

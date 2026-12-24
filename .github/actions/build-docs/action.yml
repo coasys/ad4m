@@ -1,7 +1,7 @@
 name: Build the docs site
 description: >-
   Builds docs-src into docs-src/out, with the portability and link checks when docs-src has them.
-  Used by the pull request check and both release workflows.
+  Used by the pull request check and the release workflow.
 
 runs:
   using: composite

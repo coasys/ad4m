@@ -13,7 +13,8 @@ default = []
 # Event builders: unsigned events, their signing inputs, attaching proofs, and the `Signer` trait.
 build = []
 # The 12 words (BIP-39), master key n (SLIP-0010 Ed25519), the next-key commitment and its salt,
-# and the private record's recovery key. Only the identity client enables it, never a node.
+# and the private record's recovery key. Only the identity client and the master key holder
+# (`wasm`) enable it, never a node.
 words = [
     "dep:bip39",
     "dep:hmac",
@@ -23,8 +24,9 @@ words = [
 # `fold_stored`: the replay of a host's own stored, already-verified log, without the signature
 # checks. Only the identity store enables it; never a client, an executor or a wallet.
 stored-fold = []
-# wasm-bindgen exports: the `KelChain` class with `fold` and `import`, and `KelHandle.didDocument`.
-wasm = ["dep:wasm-bindgen", "dep:js-sys"]
+# wasm-bindgen exports: the `KelChain` class with `fold` and `import`, `KelHandle.didDocument` and
+# the master key holder's steps (`holder`: the coasys.id site).
+wasm = ["dep:wasm-bindgen", "dep:js-sys", "build", "words", "rand_core/getrandom"]
 
 [dependencies]
 ad4m-hash-chain = { path = "../ad4m-hash-chain" }

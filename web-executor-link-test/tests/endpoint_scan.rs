@@ -61,6 +61,34 @@ async fn a_server_that_sends_headers_and_stalls_the_body_does_not_hold_the_scan(
     assert!(scan.endpoints.is_empty());
 }
 
+#[wasm_bindgen_test]
+async fn an_ollama_delete_whose_error_body_stalls_fails_at_the_deadline() {
+    let (server, port, _handler) = node_http_server_with(|res| {
+        call(&res, "writeHead", &[500.into()]);
+        // An error status, body started, never finished.
+        call(&res, "write", &[r#"{"error":"bo"#.into()]);
+    })
+    .await;
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    // The outer 10 s only guards the test; the call's own deadline is 1 s.
+    let outcome = rust_executor_timeout(
+        std::time::Duration::from_secs(10),
+        rust_executor::ai_service::providers::ollama::delete_model_within(
+            &base,
+            "qwen3:8b",
+            std::time::Duration::from_secs(1),
+        ),
+    )
+    .await;
+    let _ = call(&server, "closeAllConnections", &[]);
+    let _ = call(&server, "close", &[]);
+    let error = outcome
+        .expect("the delete gives up at its own deadline, not the test's")
+        .expect_err("a stalled error body is a failure");
+    let error = error.to_string();
+    assert!(error.contains("no complete answer"), "{error}");
+}
+
 async fn rust_executor_timeout<F: std::future::Future>(
     d: std::time::Duration,
     f: F,

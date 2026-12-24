@@ -35,7 +35,7 @@ fn validate_user_email_for_path(email: &str) -> Result<(), AnyError> {
 /// One of the executor's agents: the main agent (agent #0, owned by the operator), or the
 /// managed agent of a user. An agent is its DID: a managed agent is named by nothing else.
 /// An email is only the login name of the user account that owns a managed agent; it
-/// resolves to the DID where a caller names an address (login, signup, an RPC parameter).
+/// resolves to the DID where a caller names an address (an RPC parameter).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AgentContext {
     /// The main agent (agent #0). Its DID is read from `AgentService` once it exists.
@@ -143,9 +143,8 @@ fn warn_users_without_an_agent_key() {
     let wallet = wallet_backend();
     let without: Vec<String> = users
         .into_iter()
-        .filter(|user| !user.did.is_empty())
         .filter(|user| managed_key_name(wallet.as_ref(), &user.did).is_err())
-        .map(|user| user.username)
+        .map(|user| user.email.unwrap_or(user.did))
         .collect();
     if !without.is_empty() {
         log::warn!(
@@ -744,10 +743,11 @@ impl AgentService {
     /// Creates the key of a new managed agent and returns its DID. A wallet that can name keys
     /// freely names it by the DID. A shared wallet's service creates a key under the name it
     /// is given and cannot rename it, so there it is named by the user's email, where
-    /// [`AgentService::wallet_key_for_did`] finds it.
-    pub fn create_managed_agent_key(user_email: &str) -> Result<String, AnyError> {
+    /// [`AgentService::wallet_key_for_did`] finds it: a shared wallet cannot make a key for
+    /// an account without an email.
+    pub fn create_managed_agent_key(user_email: Option<&str>) -> Result<String, AnyError> {
         // A shared wallet's `get_or_create_keypair` would hand out the executor's own key.
-        if is_executor_key_name(user_email) {
+        if let Some(user_email) = user_email.filter(|email| is_executor_key_name(email)) {
             return Err(anyhow!(
                 "{} is the name of one of the executor's own keys",
                 user_email
@@ -757,6 +757,9 @@ impl AgentService {
         if backend.can_rename_keys() {
             return backend.generate_keypair_named_by_did();
         }
+        let user_email = user_email.ok_or_else(|| {
+            anyhow!("This executor's wallet names keys by email: an account needs an email here")
+        })?;
         backend.get_or_create_keypair(user_email)?;
         derived_did(backend.as_ref(), user_email)
             .ok_or_else(|| anyhow!("The wallet did not create a key for {}", user_email))
@@ -777,16 +780,6 @@ impl AgentService {
         Ok(did)
     }
 
-    /// The DID of the managed agent of the user `user_email` in this executor's `users` table,
-    /// without importing from a shared database: for publishers, which must not create users.
-    pub fn local_did_for_email(user_email: &str) -> Option<String> {
-        crate::db_backend::db_backend()
-            .get_user(user_email)
-            .ok()
-            .map(|user| user.did)
-            .filter(|did| !did.is_empty())
-    }
-
     /// The DID of the managed agent of the user `user_email`, writing nothing: the `users`
     /// table, else, on an executor with a shared database, the shared record read without
     /// importing the user. For lookups that anonymous callers trigger (D15), where
@@ -798,13 +791,23 @@ impl AgentService {
         }
     }
 
-    /// The email of the user who owns the managed agent `did`: the address to write to, and
-    /// the name of the user's profile directory. Not an identity: everything else names the
-    /// agent by its DID.
+    /// The email of the user who owns the managed agent `did`: the address to write to. Not an
+    /// identity: everything else names the agent by its DID. Fails when no user owns the agent
+    /// and when the account has no email.
     pub fn email_for_did(did: &str) -> Result<String, AnyError> {
         crate::db_backend::db_backend()
-            .get_username_by_did(did)?
-            .ok_or_else(|| anyhow!("No user owns the agent {}", did))
+            .get_email_by_did(did)?
+            .ok_or_else(|| anyhow!("No email is known for the agent {}", did))
+    }
+
+    /// The directory name of the stored profile of the managed agent `did`: the user's email
+    /// when it has one, else the DID with `:` made `_` (some filesystems refuse a `:`). Fails
+    /// when no user owns the agent.
+    fn profile_dir_name(did: &str) -> Result<String, AnyError> {
+        let user = crate::db_backend::db_backend()
+            .get_user_by_did(did)?
+            .ok_or_else(|| anyhow!("No user owns the agent {}", did))?;
+        Ok(user.email.unwrap_or_else(|| did.replace(':', "_")))
     }
 
     /// The DIDs of the executor's managed agents: every user with an agent.
@@ -813,7 +816,6 @@ impl AgentService {
             .list_users()?
             .into_iter()
             .map(|user| user.did)
-            .filter(|did| !did.is_empty())
             .collect())
     }
 
@@ -833,7 +835,10 @@ impl AgentService {
         sub: &str,
         email_hint: Option<&str>,
     ) -> Result<AgentContext, AnyError> {
-        if Self::email_for_did(sub).is_err() {
+        if crate::db_backend::db_backend()
+            .get_user_by_did(sub)?
+            .is_none()
+        {
             let imported = match email_hint {
                 Some(email) => crate::user_management::import_user_from_shared_db(email)?,
                 None => None,
@@ -863,8 +868,8 @@ impl AgentService {
         Ok(name)
     }
 
-    /// The file that holds a user's agent profile. Profiles sit in a directory named by the
-    /// user's email: a DID carries `:`, which some filesystems refuse in a name.
+    /// The file that holds a user's agent profile. Profiles sit in a directory named by
+    /// [`Self::profile_dir_name`].
     pub fn user_profile_path(&self, user_email: &str) -> Result<path::PathBuf, AnyError> {
         validate_user_email_for_path(user_email)?;
         Ok(path::Path::new(&self.users_dir)
@@ -875,14 +880,40 @@ impl AgentService {
     /// The stored profile of the managed agent `did`, if it has one.
     pub fn load_managed_agent_profile(did: &str) -> Result<Option<Agent>, AnyError> {
         // Resolved before the service lock: the lookup takes the database lock.
-        let email = Self::email_for_did(did)?;
-        Self::with_global_instance(|svc| svc.load_user_agent_profile(&email))
+        let dir = Self::profile_dir_name(did)?;
+        Self::with_global_instance(|svc| svc.load_user_agent_profile(&dir))
     }
 
     /// Stores the profile of the managed agent `did`.
     pub fn store_managed_agent_profile(did: &str, agent: &Agent) -> Result<(), AnyError> {
-        let email = Self::email_for_did(did)?;
-        Self::with_global_instance(|svc| svc.store_user_agent_profile(&email, agent))
+        let dir = Self::profile_dir_name(did)?;
+        Self::with_global_instance(|svc| svc.store_user_agent_profile(&dir, agent))
+    }
+
+    /// Gives the new managed agent `did` the empty profile it starts with (kept when it has
+    /// one) and publishes it to the agent language. Without a stored profile every read of the
+    /// agent fails with "User profile not found", until the agent sets one.
+    ///
+    /// The publish runs in the background: it is best-effort (a failure is only logged) and
+    /// serialized behind every other agent's publish, on an agent language that may still be
+    /// installing its DNA. `publish_agent_to_language` reads the profile under its lock, so a
+    /// profile update made right after still wins.
+    pub fn init_managed_agent_profile(did: &str) -> Result<(), AnyError> {
+        if Self::load_managed_agent_profile(did)?.is_none() {
+            let agent = Agent {
+                did: did.to_string(),
+                direct_message_language: None,
+                perspective: Some(crate::types::domain::Perspective { links: vec![] }),
+            };
+            Self::store_managed_agent_profile(did, &agent)?;
+        }
+        let ctx = AgentContext::managed(did.to_string());
+        crate::rt::spawn(async move {
+            if let Err(e) = Self::publish_agent_to_language(&ctx).await {
+                log::warn!("Failed to publish new user to agent language: {}", e);
+            }
+        });
+        Ok(())
     }
 
     /// Store agent profile for a specific user
@@ -1915,7 +1946,7 @@ mod tests {
         ensure_setup();
         let email = "test.keygeneration@example.com";
 
-        let did = AgentService::create_managed_agent_key(email).expect("key created");
+        let did = AgentService::create_managed_agent_key(Some(email)).expect("key created");
         let backend = wallet_backend();
         assert_eq!(
             backend.get_did_document(&did).map(|doc| doc.id),
@@ -1928,7 +1959,7 @@ mod tests {
         );
 
         // Each call makes a new agent: `create_user` refuses a taken email before it.
-        let other = AgentService::create_managed_agent_key(email).expect("second key");
+        let other = AgentService::create_managed_agent_key(Some(email)).expect("second key");
         assert_ne!(other, did);
     }
 
@@ -1961,15 +1992,17 @@ mod tests {
 
         let did1 = crate::test_utils::create_test_user("user1.list@example.com");
         let did2 = crate::test_utils::create_test_user("user2.list@example.com");
-        // A user without an agent is no agent.
+        // An account without an email is a managed agent too.
+        let did3 = format!("did:key:no-email-{}", uuid::Uuid::new_v4());
         crate::db_backend::db_backend()
-            .add_user("no.agent@example.com", "", "pw")
+            .add_user(&did3, None, None)
             .unwrap();
 
         let managed = AgentService::managed_agent_dids().unwrap();
-        assert_eq!(managed.len(), initial.len() + 2, "{managed:?}");
+        assert_eq!(managed.len(), initial.len() + 3, "{managed:?}");
         assert!(managed.contains(&did1));
         assert!(managed.contains(&did2));
+        assert!(managed.contains(&did3));
         assert!(
             !managed.contains(&did()),
             "the main agent is not a managed agent"
@@ -2211,7 +2244,7 @@ mod tests {
             crate::wallet::KEY_NAME_PLATFORM,
         ] {
             assert!(
-                AgentService::create_managed_agent_key(name).is_err(),
+                AgentService::create_managed_agent_key(Some(name)).is_err(),
                 "{name}"
             );
         }
@@ -2241,6 +2274,9 @@ mod tests {
         fn key_exists(&self, name: &str) -> bool {
             crate::wallet::WalletBackend::key_exists(&self.0, name)
         }
+        fn destroy_key(&self, name: &str) -> Result<(), AnyError> {
+            crate::wallet::WalletBackend::destroy_key(&self.0, name)
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -2259,7 +2295,7 @@ mod tests {
             wallet.generate_keypair(name).unwrap();
             let did = wallet.get_did_document(name).unwrap().id;
             crate::db_backend::db_backend()
-                .add_user(name, &did, "pw")
+                .add_user(&did, Some(name), Some("pw"))
                 .unwrap();
         }
         let did_of = |name: &str| wallet.get_did_document(name).unwrap().id;
