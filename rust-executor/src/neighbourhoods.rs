@@ -45,6 +45,11 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
         ));
     }
 
+    // Early, so a refused publish creates no neighbourhood and claims no room.
+    // `claim_neighbourhood` checks again under the membership lock.
+    let creator_did = did_for_context(context)?;
+    refuse_second_mount_owner(&perspective, uuid, &creator_did).await?;
+
     // The creator's link language loads before the URL exists: loading it is
     // what claims the neighbourhood's backing store (a server-link room makes
     // its first member the admin), so a joiner must not get there first. If
@@ -73,7 +78,6 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
 
     // Add shared perspective to original perspective and then update controller.
     // Initialize owners list with the creator's DID if not already set
-    let creator_did = did_for_context(context)?;
     let updating = span("publish.updateHandle");
     claim_neighbourhood(
         &perspective.uuid,
@@ -84,6 +88,28 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
     .await?;
     drop(updating);
     Ok(neighbourhood_url)
+}
+
+/// Refuses a publish by an agent who would become a second owner beside a
+/// mount's single owner. The answer holds only while the caller
+/// has `mount_membership_lock`; without it, it is an early hint.
+async fn refuse_second_mount_owner(
+    perspective: &crate::perspectives::perspective_instance::PerspectiveInstance,
+    uuid: &str,
+    creator_did: &str,
+) -> Result<(), AnyError> {
+    let creator =
+        crate::perspectives::perspective_instance::owner_context_of(Some(creator_did.to_string()));
+    if !perspective.is_owned_as(&creator).await
+        && (perspective.has_local_mount_presence().await?
+            || !perspective.mounts().await?.is_empty())
+    {
+        return Err(anyhow!(
+            "perspective {uuid} has a mount binding, local mount work, or mirror data for its owner on this executor; \
+             another local agent cannot publish it because a mount requires a single owner"
+        ));
+    }
+    Ok(())
 }
 
 /// Makes the perspective the neighbourhood at `url`, in one handle write that
@@ -103,17 +129,7 @@ async fn claim_neighbourhood(
 ) -> Result<(), AnyError> {
     let perspective = get_perspective(uuid).ok_or(anyhow!("Perspective not found"))?;
     let _membership = perspective.mount_membership_lock().await;
-    let creator =
-        crate::perspectives::perspective_instance::owner_context_of(Some(creator_did.to_string()));
-    if !perspective.is_owned_as(&creator).await
-        && (perspective.has_local_mount_presence().await?
-            || !perspective.mounts().await?.is_empty())
-    {
-        return Err(anyhow!(
-            "perspective {uuid} has a mount binding, local mount work, or mirror data for its owner on this executor; \
-             another local agent cannot publish it because a mount requires a single owner"
-        ));
-    }
+    refuse_second_mount_owner(&perspective, uuid, creator_did).await?;
     let mut shared_as = None;
     update_perspective_with(uuid, |h| {
         if h.shared_url.is_some() {
@@ -571,6 +587,18 @@ mod tests {
         )
         .await
         .expect_err("a second agent's publish claimed a mounted perspective");
+        assert!(error.to_string().contains("single owner"), "{error}");
+        // The whole publish refuses before it installs a language or creates a
+        // neighbourhood: this link language does not exist, so reaching the
+        // install would fail with another error.
+        let error = neighbourhood_publish_from_perspective_with_context(
+            &p.uuid,
+            "no-such-link-language".to_string(),
+            crate::types::Perspective::default(),
+            &AgentContext::managed(bob.clone()),
+        )
+        .await
+        .expect_err("a second agent published a mounted perspective");
         assert!(error.to_string().contains("single owner"), "{error}");
         assert!(
             get_perspective(&p.uuid)
