@@ -29,6 +29,7 @@ const within = (ms, promise, what) => Promise.race([
   promise,
   new Promise((_, reject) => setTimeout(() => reject(new Error(`no ${what} within ${ms} ms`)), ms)),
 ]);
+const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 // No fixed sleeps: a wait is an observable — a reply, a close event, or `cond`
 // polled at 20 ms until it shows (`ms` bounds the poll).
 const until = async (cond, ms = 2000) => {
