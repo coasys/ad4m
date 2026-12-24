@@ -105,14 +105,13 @@ impl PerspectiveInstance {
                 status: Some(LinkStatus::Local),
             });
         }
+        let mirror = self.mirror_view()?;
         {
             let _persisting = self
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.mirror_view()?
-                .sparql_store
-                .add_mount_links(&expressions, lang)?;
+            mirror.sparql_store.add_mount_links(&expressions, lang)?;
         }
         let decorated = DecoratedPerspectiveDiff::from_additions(
             expressions
@@ -122,7 +121,10 @@ impl PerspectiveInstance {
                 .collect(),
         );
         self.record_write(decorated.clone(), None);
-        self.pubsub_publish_diff(&decorated).await;
+        // On the owner handle: a `Local` link's event goes to the agent whose
+        // private store holds it — the mount's owner — which is who its
+        // queries can widen to see it.
+        mirror.pubsub_publish_diff(&decorated).await;
         Ok(expressions)
     }
 
@@ -161,12 +163,13 @@ impl PerspectiveInstance {
                 status: Some(LinkStatus::Local),
             });
         }
+        let mirror = self.mirror_view()?;
         let (written, removed) = {
             let _persisting = self
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.mirror_view()?
+            mirror
                 .sparql_store
                 .replace_mount_links(&removals, &expressions, lang)?
         };
@@ -179,7 +182,7 @@ impl PerspectiveInstance {
                     .collect(),
             );
             self.update_prolog_engines(decorated.clone()).await;
-            self.pubsub_publish_diff(&decorated).await;
+            mirror.pubsub_publish_diff(&decorated).await;
         }
         if !written.is_empty() {
             let decorated = DecoratedPerspectiveDiff::from_additions(
@@ -190,7 +193,7 @@ impl PerspectiveInstance {
                     .collect(),
             );
             self.record_write(decorated.clone(), None);
-            self.pubsub_publish_diff(&decorated).await;
+            mirror.pubsub_publish_diff(&decorated).await;
         }
         Ok((written, removed))
     }

@@ -226,6 +226,62 @@ async fn a_mounted_flow_uri_link_seeds_no_flow_bookkeeping() {
     );
 }
 
+/// A mirror link's raw events go to the mount's owner — the agent whose
+/// private store holds the link and the only one whose queries can widen to
+/// see it. Not to a DID the language reported as the record's author (a local
+/// agent who stores no copy of it), and not to the main-DID fallback
+/// `local_owner` lands on for a language address.
+#[tokio::test]
+async fn mirror_link_events_go_to_the_mounts_owner() {
+    let lang = load_mount_test_language().await;
+    let (mut p, _shapes, _ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let alice = crate::test_utils::create_test_user("mirror-events-owner@mount.test");
+    p.persisted.update(|h| h.add_owner(&alice)).await;
+    let bob = crate::test_utils::create_test_user("mirror-events-peer@mount.test");
+
+    let mut events = get_global_pubsub().await.subscribe_events();
+    let mut written = Vec::new();
+    for (i, author) in [lang.as_str(), bob.as_str()].into_iter().enumerate() {
+        written.extend(
+            p.add_mount_links_by(
+                &lang,
+                vec![Link {
+                    source: format!("{lang}://thing-{i}"),
+                    predicate: Some("mounttest://title".to_string()),
+                    target: "literal:string:x".to_string(),
+                }],
+                Some(author),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    p.replace_mount_record(&lang, written, Vec::new(), None, None)
+        .await
+        .unwrap();
+
+    let mut heard = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.perspective.as_deref() == Some(p.uuid.as_str())
+            && matches!(event.topic, Topic::LinkAdded | Topic::LinkRemoved)
+        {
+            heard.push((event.topic, event.audience.clone()));
+        }
+    }
+    assert_eq!(
+        heard,
+        vec![
+            (Topic::LinkAdded, Audience::Dids(vec![alice.clone()])),
+            (Topic::LinkAdded, Audience::Dids(vec![alice.clone()])),
+            (Topic::LinkRemoved, Audience::Dids(vec![alice.clone()])),
+            (Topic::LinkRemoved, Audience::Dids(vec![alice])),
+        ],
+        "each mirror link's event must reach only the mount's owner"
+    );
+}
+
 #[tokio::test]
 async fn a_shared_mount_link_mounts_nothing() {
     let lang = load_mount_test_language().await;
