@@ -165,7 +165,7 @@ impl Drop for Opened {
     fn drop(&mut self) {
         match &mut self.0.body {
             // A `MasterSecret` wipes itself when it drops.
-            InboxBody::Master { .. } => {}
+            InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
         }
     }
@@ -713,6 +713,16 @@ impl IdentityService {
                 log::error!(
                     "identity: a master key arrived in the pre-join inbox ({}); a master key \
                      never travels before a device joins, so it is dropped",
+                    message.id
+                );
+                self.ack_pre(read, &message.id).await;
+                return Taken::Nothing;
+            }
+            InboxBody::PendingNotice { .. } => {
+                drop(opened);
+                log::error!(
+                    "identity: a pending notice arrived in the pre-join inbox ({}); the store \
+                     writes notices to joined inboxes only, so it is dropped",
                     message.id
                 );
                 self.ack_pre(read, &message.id).await;

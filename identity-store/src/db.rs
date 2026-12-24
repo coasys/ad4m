@@ -139,6 +139,20 @@ CREATE TABLE IF NOT EXISTS fork_signers (
     theirs TEXT NOT NULL,
     PRIMARY KEY (scid, signer)
 );
+CREATE TABLE IF NOT EXISTS pending (
+    id          TEXT PRIMARY KEY,
+    scid        TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('guard', 'recover')),
+    event       TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    accepted_at INTEGER NOT NULL,
+    due_at      INTEGER NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('pending', 'appended', 'cancelled', 'failed')),
+    reason      TEXT,
+    ended_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS pending_of_log ON pending(scid, state);
+CREATE INDEX IF NOT EXISTS pending_due ON pending(due_at) WHERE state = 'pending';
 ";
 
 /// The store's database.

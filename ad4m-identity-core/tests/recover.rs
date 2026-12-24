@@ -10,9 +10,9 @@ use ad4m_identity_core::build;
 use ad4m_identity_core::recovery::approval_statement;
 use ad4m_identity_core::{
     event_hash, fold, fold_json, fold_json_with, fold_with, import, import_with, verify_recover,
-    Approval, ChainError, ChainLookup, Event, FoldError, FormatError, GuardianHead, ImportOutcome,
-    KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op, RecoverStatement, APPROVAL_DOMAIN,
-    EVENT_MAX_BYTES,
+    verify_recovers_from, Approval, ChainError, ChainLookup, Event, FoldError, FormatError,
+    GuardianHead, ImportOutcome, KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op,
+    RecoverStatement, APPROVAL_DOMAIN, EVENT_MAX_BYTES,
 };
 use format2::{
     changed, checked, events_with, format2_enc, logs_of, mk, sk, structure, with_approvals, Person,
@@ -781,4 +781,31 @@ fn option_3_evidence_outgrows_an_event() {
         "{} bytes of evidence for one approval, an event holds {EVENT_MAX_BYTES}",
         evidence.len()
     );
+}
+
+#[test]
+fn verify_recovers_from_leaves_the_earlier_recovers_alone() {
+    struct Down;
+    impl LogLookup for Down {
+        fn key_listed(
+            &self,
+            _: &str,
+            _: &str,
+            _: &GuardianHead,
+        ) -> Result<KeyListing, LookupError> {
+            Err(LookupError("store down".into()))
+        }
+    }
+    let world = World::new();
+    let honest = world.recover_by(&[0, 2]);
+    let chain = structure(&world.owner, &honest).unwrap();
+    let at = honest.seq;
+    let down = FoldError::GuardianLookupFailed("store down".into());
+    // The recover is at `at`: a check from there on, and the check of all, both look at it.
+    assert_eq!(verify_recovers_from(&chain, at, &Down).unwrap_err(), down);
+    assert_eq!(verify_recover(&chain, &Down).unwrap_err(), down);
+    // A check from the seq after it asks the lookup nothing, and with the lookup that has the
+    // logs it also passes.
+    verify_recovers_from(&chain, at + 1, &Down).unwrap();
+    verify_recovers_from(&chain, at, &ChainLookup::new(&world.logs())).unwrap();
 }

@@ -190,6 +190,8 @@ pub struct Person {
     pub chain: KelChain,
     /// The number of the current master key.
     pub n: u32,
+    /// The master key a `recover` handed the identity to, once the person holds it.
+    recovered: Option<SigningKey>,
     /// Offers made so far (gives each a fresh id and secret).
     offers: u32,
     /// The `did:key` of the store the person's signed requests are for.
@@ -215,6 +217,7 @@ impl Person {
             chain: fold(std::slice::from_ref(&event)).unwrap(),
             events: vec![event],
             n: 0,
+            recovered: None,
             offers: 0,
             store: test_store_did(),
         }
@@ -246,7 +249,9 @@ impl Person {
     }
 
     pub fn current_master(&self) -> SigningKey {
-        self.master(self.n)
+        self.recovered
+            .clone()
+            .unwrap_or_else(|| self.master(self.n))
     }
 
     pub fn master_id(&self) -> String {
@@ -675,4 +680,93 @@ pub fn did_key_record(signer: &SigningKey, profile: Value, version: u64) -> Agen
     };
     record.sig = sign_record(&record, signer);
     record
+}
+
+// ----- format 2: guard and recover -----
+
+#[cfg(feature = "format-2")]
+impl Person {
+    /// The policy that names `guardians` (sorted by DID) with `threshold` and a hold of
+    /// `delay_s` seconds.
+    pub fn policy(
+        guardians: &[&Person],
+        threshold: u32,
+        delay_s: u64,
+    ) -> ad4m_identity_core::GuardianPolicy {
+        let mut dids: Vec<String> = guardians.iter().map(|g| g.did()).collect();
+        dids.sort();
+        ad4m_identity_core::GuardianPolicy {
+            guardians: dids,
+            threshold,
+            delay_s,
+            salt: bs58::encode(&sha256(b"policy salt")[..16]).into_string(),
+        }
+    }
+
+    /// A `guard` that commits to `policy`, signed by the current master (not pushed).
+    pub fn guard_event(&self, policy: &ad4m_identity_core::GuardianPolicy) -> Event {
+        let hash = ad4m_identity_core::policy_hash(policy).unwrap();
+        build::guard(&self.chain, &self.current_master(), &hash).unwrap()
+    }
+
+    /// The master key a `recover` of this person hands the identity to, and the commitment to
+    /// the key after it.
+    pub fn recovery_target(&self) -> (SigningKey, String) {
+        self.recovery_target_of("recovered")
+    }
+
+    /// [`Person::recovery_target`] named `label`: a person recovers more than once, each time to
+    /// a master key of its own.
+    pub fn recovery_target_of(&self, label: &str) -> (SigningKey, String) {
+        let new = key(&format!("{} {label} master", self.name));
+        let after = key(&format!("{} {label} next", self.name));
+        let salt = bs58::encode(&sha256(format!("{label} salt").as_bytes())[..16]).into_string();
+        (new, commitment(&multikey(&after), &salt))
+    }
+
+    /// The head of this person's log, as a guardian's approval names it.
+    pub fn guardian_head(&self) -> ad4m_identity_core::GuardianHead {
+        let head = self.chain.head();
+        ad4m_identity_core::GuardianHead {
+            seq: head.seq,
+            hash: head.hash.clone(),
+        }
+    }
+
+    /// The approval of `guardian`'s key `d1` of a `recover` of this person to `new_master` and
+    /// `next`, naming `head` of the guardian's log.
+    pub fn approval_at(
+        &self,
+        guardian: &Person,
+        head: &ad4m_identity_core::GuardianHead,
+        new_master: &SigningKey,
+        next: &String,
+    ) -> ad4m_identity_core::Approval {
+        let statement = ad4m_identity_core::recovery::approval_statement(
+            &self.chain,
+            &guardian.did(),
+            head,
+            &multikey(new_master),
+            next,
+        );
+        ad4m_identity_core::recovery::sign_approval(&statement, "d1", &guardian.device_key(1))
+            .unwrap()
+    }
+
+    /// The person holds `new_master` as the master key, after a `recover` to it was pushed.
+    pub fn recovered_to(&mut self, new_master: SigningKey) {
+        self.recovered = Some(new_master);
+    }
+
+    /// A `recover` to `new_master` signed by it, with `approvals` (in ascending order of
+    /// guardian), not pushed.
+    pub fn recover_event(
+        &self,
+        policy: &ad4m_identity_core::GuardianPolicy,
+        new_master: &SigningKey,
+        next: String,
+        approvals: Vec<ad4m_identity_core::Approval>,
+    ) -> Event {
+        build::recover(&self.chain, policy, new_master, next, approvals).unwrap()
+    }
 }

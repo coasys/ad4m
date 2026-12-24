@@ -294,17 +294,20 @@ impl LogLookup for ChainLookup<'_> {
 /// A key that ends at the head or before it refuses the approval; a key that ends after it does
 /// not, so the check gives the same answer on every later day.
 pub fn verify_recover(chain: &KelChain, lookup: &dyn LogLookup) -> Result<(), FoldError> {
-    check_recovers(chain, 0, lookup)
+    verify_recovers_from(chain, 0, lookup)
 }
 
-/// [`verify_recover`] for the `recover` events from index `skip` on (the ones an import added).
-pub(crate) fn check_recovers(
+/// [`verify_recover`] for the `recover` events at seq `from_seq` or later. A host that checked the
+/// earlier ones when it appended them (a store that appends one `recover` at a time) needs only
+/// the guardians' logs of the new one; a verifier that folds a log it never saw uses
+/// [`verify_recover`], which checks them all.
+pub fn verify_recovers_from(
     chain: &KelChain,
-    skip: usize,
+    from_seq: u64,
     lookup: &dyn LogLookup,
 ) -> Result<(), FoldError> {
     let state = chain.state();
-    for recover in state.recovers.iter().skip(skip) {
+    for recover in state.recovers.iter().filter(|r| r.seq >= from_seq) {
         for approval in &recover.approvals {
             check_approval(lookup, &recover.statement(&state.scid, approval), approval)?;
         }

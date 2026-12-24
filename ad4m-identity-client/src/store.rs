@@ -91,8 +91,8 @@ use std::rc::Rc;
 use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes, Multikey};
 use ad4m_identity_core::build::{cosign, Signer};
 use ad4m_identity_core::inbox::{
-    check_payload, pre_address, sign_pre_auth, Accept, InboxAddress, InboxBody, InboxError,
-    InboxPayload, PreInboxAuth,
+    check_notice, check_payload, pre_address, sign_pre_auth, Accept, InboxAddress, InboxBody,
+    InboxError, InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
     decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned, ShownBy,
@@ -1644,6 +1644,20 @@ impl ViaStore {
                         let kind = match &payload.body {
                             InboxBody::Master { .. } => "master",
                             InboxBody::OfferTicket { .. } => "offer-ticket",
+                            // A notice reaches the user only when a store key this phone
+                            // trusts signed it; with no such key it is not listed.
+                            InboxBody::PendingNotice { .. } => {
+                                let noticed = check_notice(
+                                    &payload,
+                                    &self.device.key(),
+                                    &self.endpoint.keys,
+                                    self.clock.now(),
+                                );
+                                if noticed.is_err() {
+                                    continue;
+                                }
+                                "pending-notice"
+                            }
                         };
                         entries.push(json!({
                             "id": id,
@@ -1742,7 +1756,9 @@ impl ViaStore {
         };
         let scid = match &payload.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
-            InboxBody::Master { .. } => {
+            // A master key never travels before a device joins, and the store writes its
+            // notices to joined inboxes only.
+            InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {
                 self.ack_pre(pre, &id).await;
                 return Ok(None);
             }
@@ -2115,7 +2131,7 @@ impl Drop for Opened {
     fn drop(&mut self) {
         match &mut self.0.body {
             // A `MasterSecret` wipes itself when it drops.
-            InboxBody::Master { .. } => {}
+            InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
         }
     }

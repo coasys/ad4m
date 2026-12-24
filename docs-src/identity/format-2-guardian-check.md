@@ -101,9 +101,17 @@ closed:
 - A raw `KelChain::append(&KelPolicy, ..)`, `ad4m_hash_chain::{fold, import}` and `fold_stored`
   check the structure only. This is a known hole. `option_2_refuses_a_forged_approval_in_every_checked_entry_point`
   shows that a forged `recover` appends on the raw chain and that `verify_recover` then refuses
-  it. The workstream that lets the store take format 2 must call `import_with` or
-  `verify_recover`. The store stays a format-1 build until then: without the feature `format-2`,
-  `coasys/2` is refused with `Version` (`tests/format2_off.rs`).
+  it. The store calls `verify_recovers_from` for the new `recover` only, with the logs of the
+  guardians that approved it, at accept and again at append (`identity-store/src/pending.rs`).
+  A second `recover` of a log thus needs the logs of its own guardians, not of the first
+  one's (`a_second_recover_needs_only_the_logs_of_its_own_guardians`). `verify_recover` checks
+  every `recover` of the chain, for a verifier that folds a log it never saw;
+  `verify_recovers_from(chain, seq, lookup)` checks the `recover`s from `seq` on
+  (`verify_recovers_from_leaves_the_earlier_recovers_alone`). `import_with` uses it for the
+  events it adds. The identity store's import (`transfer.rs`) refuses format 2 while
+  `accept_format_2` is off and calls `verify_recover` on each imported log with the guardians'
+  logs of the same import and of the store. Without the feature `format-2`, `coasys/2` is
+  refused with `Version` (`tests/format2_off.rs`).
 
 ## Verdict
 
@@ -144,8 +152,16 @@ allow. The fold, the events and the policy hash do not change.
 - A thief with a stolen guardian key can sign an approval that names a guardian head from before
   the guardian revoked the key. The check accepts it, by design: a key revoked after the named
   head stays valid for that approval, so that an old `recover` stays valid when the guardian
-  revokes a key later. A store that wants more may add a stricter lookup (for example, a head
-  that is not older than a limit, or a delay with a cancel). This is an open question.
+  revokes a key later. The core rule does not change. The identity store applies a stricter rule
+  when it accepts a `recover` and again when it appends it (`CurrentGuardians` in
+  `identity-store/src/pending.rs`): the key must be valid at the named head and at the head of
+  the guardian's log that the store holds now. The thief's old head is then refused, as long as
+  the store has the guardian's log up to the revoke. A guardian that revokes after the accept
+  and before the due time fails the append; the delay and the cancel give the owner time to
+  notice. A guardian whose log moved on with the key still valid keeps its approval. What stays
+  open: a guardian log the store holds only up to a point before the revoke (the store is
+  behind) gives the thief the old answer, and the store holds no clock rule for the age of the
+  named head.
 - A format-2 `rotate` without `recovery` leaves a thief's `guard` in force
   (`a_rotate_without_a_recovery_keeps_the_guard_in_place`). A wallet that rotates by the 12 words
   after a theft must send `recovery`.
@@ -153,7 +169,9 @@ allow. The fold, the events and the policy hash do not change.
   features, so another crate in the same build could turn the feature of the core on. The store
   fails to compile in that case (`const` assert in `identity-store/src/lib.rs`), and without the
   feature it refuses `coasys/2` (`identity-store/tests/format_2_opt_in.rs`).
-- `delayS` is hashed and carried. The fold reads no clock, so a store enforces it.
+- `delayS` is hashed and carried. The fold reads no clock, so a store enforces it. The identity
+  store holds a `recover` for `delayS` cut to its own range (`MIN_RECOVER_DELAY_S`,
+  `MAX_RECOVER_DELAY_S`; both are open decisions) and never refuses a policy for its delay.
 
 ## Compatibility with the origin fold
 

@@ -358,7 +358,8 @@ export interface InboxStored {
 /** Who wrote an inbox message, as the store checked it. */
 export type InboxWriter =
     | { kind: "offer"; scid: string; offerId: string }
-    | { kind: "master"; scid: string; keyId: string };
+    | { kind: "master"; scid: string; keyId: string }
+    | { kind: "store"; key: string };
 
 export interface InboxMessage {
     /** The store's order of arrival; pass the last one as `after` to read the next page. */

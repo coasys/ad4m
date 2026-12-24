@@ -103,6 +103,15 @@ fn settings() -> Result<Settings, String> {
         identity_refill_s: number("IDENTITY_REFILL_S", defaults.identity_refill_s)?,
         held_log_bytes: number("HELD_LOG_BYTES", defaults.held_log_bytes)?,
         log_fold_bytes: number("LOG_FOLD_BYTES", defaults.log_fold_bytes)?,
+        change_delay_s: number("CHANGE_DELAY_S", defaults.change_delay_s)?,
+        min_recover_delay_s: number("MIN_RECOVER_DELAY_S", defaults.min_recover_delay_s)?,
+        max_recover_delay_s: number("MAX_RECOVER_DELAY_S", defaults.max_recover_delay_s)?,
+        max_pending_per_identity: number(
+            "MAX_PENDING_PER_IDENTITY",
+            defaults.max_pending_per_identity,
+        )?,
+        // `true` or `false`.
+        accept_format_2: number("ACCEPT_FORMAT_2", defaults.accept_format_2)?,
     };
     settings.check()?;
     Ok(settings)
