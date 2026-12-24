@@ -416,6 +416,25 @@ mod tests {
             .map(|h| h.owners.unwrap_or_default())
     }
 
+    /// An AI session of `owner`: only id, owner and title vary between the tests.
+    fn ai_session(
+        id: impl Into<String>,
+        owner: &str,
+        title: &str,
+    ) -> crate::ai_sessions::types::AiSession {
+        crate::ai_sessions::types::AiSession {
+            id: id.into(),
+            owner_did: Some(owner.into()),
+            title: title.into(),
+            model: None,
+            default_perspective: None,
+            library_perspective: None,
+            capabilities: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
     /// The real standing check: a key the store has revoked is `Gone` while the store answers,
     /// and while it is down a cached log that still lists the key is no verdict (`Unknown`),
     /// not `Valid`.
@@ -634,18 +653,8 @@ mod tests {
                 Some(owner),
             )
             .unwrap();
-            db.create_ai_session(&crate::ai_sessions::types::AiSession {
-                id: format!("session-of-{owner}"),
-                owner_did: Some(owner.into()),
-                title: "t".into(),
-                model: None,
-                default_perspective: None,
-                library_perspective: None,
-                capabilities: vec![],
-                created_at: "2026-01-01T00:00:00Z".into(),
-                updated_at: "2026-01-01T00:00:00Z".into(),
-            })
-            .unwrap();
+            db.create_ai_session(&ai_session(format!("session-of-{owner}"), owner, "t"))
+                .unwrap();
         }
         let left = LiveEnv.leave_person("leave-delete", false).await.unwrap();
         assert!(db.get_tasks_owned_by(Some(did)).unwrap().is_empty());
@@ -718,18 +727,8 @@ mod tests {
         let task = db
             .add_task("t".into(), "m".into(), "p".into(), vec![], None, Some(old))
             .unwrap();
-        db.create_ai_session(&crate::ai_sessions::types::AiSession {
-            id: "rejoin-session".into(),
-            owner_did: Some(old.into()),
-            title: "kept".into(),
-            model: None,
-            default_perspective: None,
-            library_perspective: None,
-            capabilities: vec![],
-            created_at: "2026-01-01T00:00:00Z".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-        })
-        .unwrap();
+        db.create_ai_session(&ai_session("rejoin-session", old, "kept"))
+            .unwrap();
         LiveEnv.leave_person("rejoin-keep", true).await.unwrap();
 
         let failed = crate::identity::rekey::move_from_retired(&[old.to_string()], new).await;
@@ -897,18 +896,8 @@ mod tests {
         let old = "did:key:rejoin-flow-old";
         db.add_user(old, None, None).unwrap();
         db.set_agent_credits(old, 7.5).unwrap();
-        db.create_ai_session(&crate::ai_sessions::types::AiSession {
-            id: "rejoin-flow-session".into(),
-            owner_did: Some(old.into()),
-            title: "kept".into(),
-            model: None,
-            default_perspective: None,
-            library_perspective: None,
-            capabilities: vec![],
-            created_at: "2026-01-01T00:00:00Z".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-        })
-        .unwrap();
+        db.create_ai_session(&ai_session("rejoin-flow-session", old, "kept"))
+            .unwrap();
         db.insert_tenant(&crate::db::TenantRow {
             id: "t-rejoin-flow".into(),
             did_scid: ad4m_identity_core::did_of(&scid),
