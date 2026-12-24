@@ -8208,7 +8208,12 @@ mod tests {
             .reload_rows(vec![
                 (kept, false, Some(LinkVerdict::Valid), RowReceipt::Fresh),
                 (fresh, false, None, RowReceipt::Fresh),
-                (no_status, false, Some(LinkVerdict::Valid), RowReceipt::Fresh),
+                (
+                    no_status,
+                    false,
+                    Some(LinkVerdict::Valid),
+                    RowReceipt::Fresh
+                ),
             ])
             .is_err());
 

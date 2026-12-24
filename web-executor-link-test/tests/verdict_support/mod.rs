@@ -9,9 +9,8 @@ use std::rc::Rc;
 use ad4m_hash_chain::{encode_ed25519_multikey, encode_proof_value};
 use ad4m_identity_core::build::{cosign, incept_human, revoke};
 use ad4m_identity_core::{
-    commitment, derive_scid, did_of, event_hash, fold, signing_bytes,
-    x25519_multikey_of, x25519_secret_of_ed25519, DeviceKey, Event, HeadStatement, KeyLife,
-    LINK_DOMAIN,
+    commitment, derive_scid, did_of, event_hash, fold, signing_bytes, x25519_multikey_of,
+    x25519_secret_of_ed25519, DeviceKey, Event, HeadStatement, KeyLife, LINK_DOMAIN,
 };
 use ed25519_dalek::SigningKey;
 use rust_executor::identity::types::SignedHead;

@@ -217,8 +217,11 @@ async fn a_supplied_literal_signed_by_a_local_key_gets_no_own_exception_and_a_ba
     // key earns no own-write exception. Marked pending — asked about, unanswered — the
     // signer is `cantCheck` under the non-own check (native's `agent::signatures::verify`),
     // which never counts, where the own check the read must not use would admit it.
-    rust_executor::identity::cache::global_key_map()
-        .note_pending(agent_did().strip_prefix("did:key:").expect("a did:key agent"));
+    rust_executor::identity::cache::global_key_map().note_pending(
+        agent_did()
+            .strip_prefix("did:key:")
+            .expect("a did:key agent"),
+    );
 
     let good = read_literal(&part).await;
     assert_eq!(good["proof"]["valid"], json!(false), "{good}");
