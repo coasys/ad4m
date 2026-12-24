@@ -679,10 +679,7 @@ impl PerspectiveInstance {
                     .get_shape(class)
                     .map(|shape| shape.target_class.clone())
                     .unwrap_or_else(|_| class.clone());
-                if !holders
-                    .iter()
-                    .any(|p| p.classes().iter().any(|claimed| *claimed == iri))
-                {
+                if !holders.iter().any(|p| p.classes().contains(&iri)) {
                     let names: Vec<&str> = holders.iter().map(|p| p.purpose.as_str()).collect();
                     return Err(anyhow!(
                         "interaction command of {iri} refused: purpose {} holds language {lang} but \
