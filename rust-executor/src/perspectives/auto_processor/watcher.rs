@@ -926,6 +926,21 @@ pub fn elect_author(authors: &[String], online_dids: &[String], self_did: &str) 
     AuthorElection::NoneOnline
 }
 
+/// The `(agent DID, last_seen)` of the users who own `perspective`: the only users the
+/// supervisor runs a loop for. A user without an agent has no loop to run, and a user who
+/// does not own the perspective cannot author in it. Without this filter every perspective
+/// ran a loop for every online user (members² × perspectives loops on a multi-user host).
+pub fn owners_among(
+    users: Vec<crate::types::UserInfo>,
+    perspective: &crate::types::PerspectiveHandle,
+) -> Vec<(String, Option<i64>)> {
+    users
+        .into_iter()
+        .filter(|u| !u.did.is_empty() && perspective.is_owned_by(&u.did))
+        .map(|u| (u.did, u.last_seen))
+        .collect()
+}
+
 /// Pure filter: from a list of `(user_email, last_seen_seconds)` tuples, return
 /// the emails of users online at `now_s` under the shared presence window.
 ///
@@ -1927,6 +1942,44 @@ mod tests {
             elect_author(&authors, &online, "did:key:me"),
             AuthorElection::Other("did:key:alice".into())
         );
+    }
+
+    // ---- owners_among -------------------------------------------------------
+
+    /// Only the perspective's owners get a loop: an online member who does not own it,
+    /// and a user without an agent, get none.
+    #[test]
+    fn only_the_owners_of_a_perspective_get_a_loop() {
+        let user = |did: &str| crate::types::UserInfo {
+            did: did.into(),
+            email: None,
+            last_seen: Some(1),
+        };
+        let perspective = crate::types::PerspectiveHandle {
+            owners: Some(vec!["did:key:alice".into(), "did:key:carol".into()]),
+            ..Default::default()
+        };
+        let owners = owners_among(
+            vec![
+                user("did:key:alice"),
+                user("did:key:bob"),
+                user(""),
+                user("did:key:carol"),
+            ],
+            &perspective,
+        );
+        assert_eq!(
+            owners,
+            vec![
+                ("did:key:alice".to_string(), Some(1)),
+                ("did:key:carol".to_string(), Some(1))
+            ]
+        );
+        assert!(owners_among(
+            vec![user("did:key:alice")],
+            &crate::types::PerspectiveHandle::default()
+        )
+        .is_empty());
     }
 
     // ---- select_online_managed_users ---------------------------------------

@@ -1230,7 +1230,9 @@ impl PerspectiveInstance {
     ///   forever and no pass ever runs — the exact symptom we hit on Marvin
     ///   with James in a live call.
     async fn managed_user_auto_processor_supervisor(&self) {
-        use crate::perspectives::auto_processor::watcher::select_online_managed_users;
+        use crate::perspectives::auto_processor::watcher::{
+            owners_among, select_online_managed_users,
+        };
         use crate::rt::time::{SystemTime, UNIX_EPOCH};
         use crate::rt::JoinHandle;
         use std::collections::HashMap;
@@ -1256,12 +1258,8 @@ impl PerspectiveInstance {
                 .list_users()
                 .map_err(|e| e.to_string());
             let user_tuples: Vec<(String, Option<i64>)> = match users_result {
-                // Keyed by agent DID: a user without an agent has no loop to run.
-                Ok(users) => users
-                    .into_iter()
-                    .filter(|u| !u.did.is_empty())
-                    .map(|u| (u.did, u.last_seen))
-                    .collect(),
+                // Owners are read each tick: they change when a member joins or leaves.
+                Ok(users) => owners_among(users, &self.persisted.snapshot()),
                 Err(e) => {
                     log::warn!(
                         "auto_processor supervisor `{uuid}`: could not list users ({e}); \

@@ -262,7 +262,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   did. It keeps its config, transcript and cursor reads in `WatcherState` (`TickReads`) while the
   generation is unchanged; the transcript keeps text only for turns that may still be queued
   (consumed or out-of-window turns are id + timestamp), one copy per processor per loop (one loop
-  per perspective and per online managed user). After writes that only added links, the tick
+  per perspective and per online managed user who owns it). After writes that only added links, the tick
   reads only what they add to the kept transcript (`SparqlStore::additions_since`,
   `auto_processor/delta_read.rs`: the scope query with one triple pattern at a time restricted
   by `VALUES` to the added terms) and merges it where a fresh read puts each turn (`ORDER BY
