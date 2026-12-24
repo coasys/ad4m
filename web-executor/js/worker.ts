@@ -84,7 +84,11 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
             message.token ?? '',
             (text) => port.post({ op: 'frame', cid, text }),
             (sessionEnded) => {
-              if (connections.delete(cid)) {
+              const connection = connections.get(cid)
+              if (connection !== undefined && connections.delete(cid)) {
+                // The socket already ended on the core's side; free() only drops the
+                // wasm-bindgen object. The map entry is the one owner, so no path frees twice.
+                connection.free?.()
                 // A token that expired or was revoked closes 1008, as native does; any other end 1000.
                 port.post(sessionEnded
                   ? { op: 'closed', cid, code: CLOSE_TOKEN_ENDED, reason: TOKEN_ENDED_REASON }
@@ -107,6 +111,7 @@ export function serveCore(core: WebExecutorCore, port: Port): ServedCore {
         const connection = connections.get(message.cid)
         connections.delete(message.cid)
         connection?.close()
+        connection?.free?.()
       }); break
       // Answered only by a test build of the core; a release core ignores it.
       case 'panic-for-test': {

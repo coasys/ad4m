@@ -1,7 +1,8 @@
 // The WebSocket surface `ApiClient` uses on a `WorkerSocket` (core/src/apiClient.ts `_ensureWs`:
 // the constructor, `onopen`, `onmessage`, `onclose`, `onerror`, `readyState`, `send`, `close`),
 // checked against a `WorkerHost` whose Worker is a recorder: no Wasm, no build needed.
-// One line per case; exit 0 when all pass.
+// The last cases drive `serveCore` (the Worker's side, web-executor/js/worker.ts) against a
+// recording core. One line per case; exit 0 when all pass.
 //
 //   node tests/web-executor/worker-socket.test.mjs
 
@@ -11,9 +12,35 @@ import path from 'node:path';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
 const { WorkerHost } = await import(path.join(root, 'web-executor/js/WorkerSocket.ts'));
+const { serveCore } = await import(path.join(root, 'web-executor/js/worker.ts'));
 const fail = (msg) => { throw new Error(msg); };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const json = (value) => JSON.stringify(value);
+
+/** A `serveCore` against a recording core: `deliver` posts it a message, `posted` is what it answered. */
+function serveHarness() {
+  const posted = [];
+  const connections = [];
+  const core = {
+    boot() {},
+    on_panic() {},
+    connect(token, onFrame, onClosed) {
+      const connection = {
+        closed: false,
+        freed: 0,
+        onClosed,
+        send() { return true },
+        close() { this.closed = true },
+        free() { this.freed++ },
+      };
+      connections.push(connection);
+      return connection;
+    },
+  };
+  let handler;
+  serveCore(core, { post: (m) => posted.push(m), listen: (h) => { handler = h } });
+  return { posted, connections, deliver: (m) => handler(m) };
+}
 
 /** A host whose Worker records what it is sent; `events` logs what the socket emits. */
 function harness(url = 'ws://web-executor.invalid/api/v1/ws') {
@@ -113,6 +140,42 @@ const cases = [
     host.died('web executor panicked: boom');
     if (json(events) !== json([['open', 1], ['error', 3], ['close', 1011, false, 3]])) fail(json(events));
     return 'error before close';
+  }],
+  ['a local close frees the core connection once', async () => {
+    const { connections, deliver } = serveHarness();
+    deliver({ op: 'boot', config: '{}' });
+    deliver({ op: 'connect', cid: 7, token: '' });
+    if (connections.length !== 1) fail('connect opened nothing');
+    deliver({ op: 'close', cid: 7 });
+    const conn = connections[0];
+    if (!conn.closed || conn.freed !== 1) fail(`closed ${conn.closed}, freed ${conn.freed}`);
+    // The core's own end can still arrive after the local close: no second free.
+    conn.onClosed(false);
+    if (conn.freed !== 1) fail(`freed ${conn.freed}`);
+    return 'closed, freed 1, stayed 1';
+  }],
+  ['a core-initiated end frees the connection once', async () => {
+    const { posted, connections, deliver } = serveHarness();
+    deliver({ op: 'boot', config: '{}' });
+    deliver({ op: 'connect', cid: 3, token: '' });
+    const conn = connections[0];
+    conn.onClosed(false);
+    if (conn.freed !== 1) fail(`freed ${conn.freed}`);
+    if (json(posted.at(-1)) !== json({ op: 'closed', cid: 3, code: 1000, reason: 'the core ended the connection' })) fail(json(posted));
+    // A late local close of the same connection frees nothing again.
+    deliver({ op: 'close', cid: 3 });
+    if (conn.freed !== 1) fail(`freed ${conn.freed}`);
+    return 'freed 1, closed 1000';
+  }],
+  ['a session end frees the connection and closes 1008', async () => {
+    const { posted, connections, deliver } = serveHarness();
+    deliver({ op: 'boot', config: '{}' });
+    deliver({ op: 'connect', cid: 4, token: '' });
+    const conn = connections[0];
+    conn.onClosed(true);
+    if (conn.freed !== 1) fail(`freed ${conn.freed}`);
+    if (posted.at(-1)?.code !== 1008) fail(json(posted.at(-1)));
+    return 'freed 1, closed 1008';
   }],
 ];
 
