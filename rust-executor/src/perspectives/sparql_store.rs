@@ -6291,7 +6291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store_dir = dir.path().join("sparql_store");
         std::fs::create_dir_all(&store_dir).unwrap();
-        std::fs::write(store_dir.join("AD4M_FORMAT"), "1").unwrap();
+        std::fs::write(store_dir.join("AD4M_FORMAT"), "3").unwrap();
         {
             // The options before the bound: RocksDB's default flushes nothing here.
             let old = Store::open(&store_dir).unwrap();

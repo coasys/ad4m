@@ -3,7 +3,7 @@
 //!
 //! | File | What |
 //! |---|---|
-//! | `export.rs` | `ExportFile`, `export_owned` and `import_into`: links move with their proofs as stored |
+//! | `export.rs` | `ExportFile`, `export_owned` and `import_into`: links move with their proofs as stored. An export reads the owner's view with the unadmitted links (the shared links and the owner's `Local` links); an import writes as the owner, so a `Local` link lands in the owner's private store |
 //! | `live.rs` | `LiveEnv`: the real wallet, users table and identity service |
 //! | `policy.rs` | `HostPolicy` (sign-up setting, cap, label, pinned fields) in the `settings` row `host_policy`; `seed_from_config` |
 //! | `tenants.rs` | `TenantRecord`, its states, the gate and `join`, activation, expiry and the revocation sweep, `leave`, `remove_tenant`, `admit_claimed_guest`, `admit_call` (the Held rule), invites |

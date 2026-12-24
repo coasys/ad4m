@@ -244,6 +244,14 @@ pub async fn import_into(
     Ok(report)
 }
 
+/// The agent whose links an export reads and an import writes: `owner`, or the main agent
+/// for the perspectives that have no owner (`None` before a main agent exists).
+fn acting_agent(owner: Option<&str>) -> Option<String> {
+    owner.map(str::to_string).or_else(|| {
+        crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).ok()
+    })
+}
+
 /// The executor's real sink: perspectives owned by `owner` (`None`: the main agent, whose
 /// perspectives have no owner), links through `PerspectiveInstance::add_link_expression` (a
 /// proof that arrived with the link is judged as a peer's is).
@@ -271,8 +279,10 @@ impl LinkSink for LivePerspectives {
     }
 
     async fn write(&mut self, perspective: &str, link: LinkExpression) -> Result<bool, String> {
+        // As the owner, so a `Local` link lands in the owner's private store.
         let mut instance = crate::perspectives::get_perspective(perspective)
-            .ok_or_else(|| format!("no perspective {perspective}"))?;
+            .ok_or_else(|| format!("no perspective {perspective}"))?
+            .viewed_as(acting_agent(self.owner.as_deref()).as_deref());
         let status = link
             .status
             .clone()
@@ -333,7 +343,11 @@ pub async fn export_owned(
         // A space carries its URL and no links: its links are not read.
         if handle.shared_url.is_none() {
             let mut over = None;
+            // The owner's view with the links that are not admitted: the shared links, the
+            // owner's `Local` links, each with its verdict.
             instance
+                .viewed_as(acting_agent(owner).as_deref())
+                .with_unadmitted()
                 .sparql_store
                 .for_each_matched_link(
                     &crate::perspectives::sparql_store::EvalStop::none(),
