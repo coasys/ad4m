@@ -5,10 +5,32 @@
 //! Stubbed: `RuntimeService` without a seed. Trusted agents are the agent itself plus the
 //! ones stored in the database (native adds the seed's); there is no direct message language.
 
+// The native file's helpers that only the native runtime_service calls stay
+// compiled but uncalled here.
+#[allow(dead_code)]
 #[path = "../../runtime_service/notification_access.rs"]
 pub(crate) mod notification_access;
 
-use crate::agent::did;
+use crate::agent::{did_for_context, AgentContext};
+
+/// The web executor has no seed and no data folder to name: staging, the universe of a
+/// seed without the field.
+pub fn built_for() -> ad4m_ldk::universe::Universe {
+    ad4m_ldk::universe::Universe::default()
+}
+
+/// Web builds have no local seed selection; report their existing universe default.
+pub fn selected_universe() -> ad4m_ldk::universe::Universe {
+    built_for()
+}
+
+/// The web executor has no seed and no service URLs to report: only its universe default.
+pub fn universe_info() -> crate::types::UniverseDescriptor {
+    crate::types::UniverseDescriptor {
+        name: built_for().to_string(),
+        ..Default::default()
+    }
+}
 
 pub struct RuntimeService;
 
@@ -28,11 +50,13 @@ impl RuntimeService {
         String::new()
     }
 
-    pub fn get_trusted_agents(&self) -> Vec<String> {
+    /// As the native one: not a method on the instance, so it is called without its lock, and
+    /// the main agent is left out while there is none.
+    pub fn trusted_agents() -> Vec<String> {
         let mut trusted_agents = crate::db_backend::db_backend()
             .get_all_trusted_agents()
             .unwrap_or_default();
-        trusted_agents.push(did());
+        trusted_agents.extend(did_for_context(&AgentContext::main_agent()).ok());
         trusted_agents.sort();
         trusted_agents.dedup();
         trusted_agents

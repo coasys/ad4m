@@ -1,6 +1,7 @@
 {
   "$schema": "https://turborepo.org/schema.json",
-  "globalEnv": ["AD4M_EXECUTOR_SNAPSHOT", "AD4M_EXECUTOR_DIGESTS"],
+  "globalEnv": ["AD4M_UNIVERSE", "AD4M_EXECUTOR_SNAPSHOT", "AD4M_EXECUTOR_DIGESTS"],
+  "globalDependencies": ["universes.json", "bootstrap-languages/universe-build.ts"],
   "globalPassThroughEnv": ["CARGO_PROFILE_RELEASE_STRIP", "AD4M_GIT_COMMIT", "GITHUB_SHA", "CIRCLE_SHA1"],
   "tasks": {
     "build": {
@@ -10,7 +11,8 @@
     "build-npm-packages": {
       "dependsOn": [
         "@coasys/ad4m#build",
-        "@coasys/ad4m-connect#build"
+        "@coasys/ad4m-connect#build",
+        "@coasys/connect#build"
       ]
     },
     "build-libs": {
@@ -19,6 +21,7 @@
         "@coasys/dapp#build",
         "@coasys/ad4m#build",
         "@coasys/ad4m-connect#build",
+        "@coasys/connect#build",
         "@coasys/rust-ad4m-executor#build",
         "@coasys/ad4m-cli#build",
         "@coasys/link-server#build"
@@ -40,8 +43,7 @@
         "@coasys/centralized-file-storage#build",
         "@coasys/eas#build",
         "@coasys/embedding-vector-language#build",
-        "@coasys/server-link-language#build",
-        "@coasys/local-bootstrap-languages#build"
+        "@coasys/server-link-language#build"
       ],
       "outputs": ["dist/**", "lib/**", "build/**"]
     },
@@ -90,7 +92,7 @@
     },
 
     "build-dapp": {
-      "dependsOn": ["@coasys/ad4m#build", "@coasys/ad4m-connect#build", "@coasys/dapp#build"],
+      "dependsOn": ["@coasys/ad4m#build", "@coasys/dapp#build"],
       "outputs": ["dist/**", "lib/**", "build/**"]
     },
 

@@ -8,7 +8,7 @@
 // trapped), the Worker posts `dead` with the panic's message, so the host closes every socket
 // with that reason, and it answers any later `connect` the same way.
 
-import { closeReason, CLOSE_DEAD, type BootProgress, type FromWorker, type ToWorker } from './protocol.ts'
+import { closeReason, CLOSE_DEAD, CLOSE_TOKEN_ENDED, TOKEN_ENDED_REASON, type BootProgress, type FromWorker, type ToWorker } from './protocol.ts'
 import { createLanguageHost, testLanguageFixture, TEST_FIXTURE_LANGUAGE } from './language-host.ts'
 import { localLanguageCalls, loadFetchedLanguage } from './local-language.ts'
 import type { FileStore } from './file-store.ts'
@@ -24,9 +24,10 @@ export interface WebExecutorCore {
   agent_peek(): string
   executor_status(): string
   flush_database(): Promise<void>
-  connect(onFrame: (text: string) => void, onClosed: () => void): CoreConnection
+  connect(token: string, onFrame: (text: string) => void, onClosed: (sessionEnded: boolean) => void): CoreConnection
   on_panic(callback: (message: string) => void): void
-  panic_for_test(message: string): void
+  /** Only in a `test-hooks` build (`build.sh node test`); a release core has no such export. */
+  panic_for_test?(message: string): void
   register_language_host(
     call: (language: string, exportName: string, argsJson: string) => Promise<string>,
   ): void
@@ -249,16 +250,32 @@ export function serveCore(
         }
         let ended!: () => void
         connectionEnded.set(cid, new Promise<void>((resolve) => { ended = resolve }))
-        connections.set(cid, core.connect(
-          (text) => { if (!fenced) port.post({ op: 'frame', cid, text }) },
-          () => {
-            connectionEnded.delete(cid)
-            ended()
-            if (connections.delete(cid)) {
-              port.post({ op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
-            }
-          },
-        ))
+        let connection: CoreConnection
+        try {
+          connection = core.connect(
+            message.token ?? '',
+            (text) => { if (!fenced) port.post({ op: 'frame', cid, text }) },
+            (sessionEnded) => {
+              connectionEnded.delete(cid)
+              ended()
+              if (connections.delete(cid)) {
+                // A token that expired or was revoked closes 1008, as native does; any other end 1000.
+                port.post(sessionEnded
+                  ? { op: 'closed', cid, code: CLOSE_TOKEN_ENDED, reason: TOKEN_ENDED_REASON }
+                  : { op: 'closed', cid, code: 1000, reason: 'the core ended the connection' })
+              }
+            },
+          )
+        } catch (error) {
+          // A refused token (or a connect before boot): the core throws `{code, reason}`, the
+          // close native sends a refused socket. Anything else is a trap for `guarded`.
+          const refused = error as { code?: unknown; reason?: unknown }
+          if (typeof refused?.code !== 'number') throw error
+          connectionEnded.delete(cid)
+          port.post({ op: 'closed', cid, code: refused.code, reason: closeReason(String(refused.reason ?? '')) })
+          return
+        }
+        connections.set(cid, connection)
       }); break
       case 'send': guarded(() => { if (!closing) connections.get(message.cid)?.send(message.text) }); break
       case 'close': guarded(() => {
@@ -266,7 +283,12 @@ export function serveCore(
         connections.delete(message.cid)
         connection?.close()
       }); break
-      case 'panic-for-test': guarded(() => core.panic_for_test(message.message)); break
+      // Answered only by a test build of the core; a release core ignores it.
+      case 'panic-for-test': {
+        const panic = core.panic_for_test
+        if (typeof panic === 'function') guarded(() => panic.call(core, message.message))
+        break
+      }
       case 'call': {
         // A worker op (localLanguage.load, linkLanguage.attach, ...): the reply
         // goes back once it resolves; a missing op or a throw answers the error.

@@ -17,10 +17,10 @@ routes install this checkout's `plugins/ad4m`.
 
 | Scenario/route | Harness | Proves |
 | --- | --- | --- |
-| `a2/external-native` | OpenClaw | its native MCP client signs up, logs in and reads its DID |
-| `a2/external-plugin` | OpenClaw + `plugins/ad4m` | `openclaw ad4m-setup` provisions a user on an external executor |
+| `a2/external-native` | OpenClaw | its native MCP client, with the operator's credential, reads its DID |
+| `a2/external-plugin` | OpenClaw + `plugins/ad4m` | `openclaw ad4m-setup` reaches an external executor's capability flow |
 | `a2/managed` | OpenClaw + `plugins/ad4m` | managed mode starts its own executor and generates an agent, with no network |
-| `a2/hermes` | Hermes | `mcp_servers.ad4m` with a user JWT: a turn reads the DID and creates a perspective |
+| `a2/hermes` | Hermes | `mcp_servers.ad4m` with the operator's credential: a turn reads the DID and creates a perspective |
 | `a2/sovereign` | Sovereign | its injected ad4m MCP: a turn creates a perspective |
 | `a4/openclaw` | OpenClaw | channel subscription (`generate_waker_query`) → 1 wake per message, debounce, liveness → `/hooks/wake` → a turn |
 | `a4/hermes` | Hermes | the same subscription → signed `/webhooks/wake` → a turn |
@@ -47,8 +47,8 @@ read verified links another agent wrote.
   ```
 
   It wraps `target/release/{ad4m-executor,ad4m}` (or `AD4M_BIN_DIR`) with
-  `docker-entrypoint.sh` (and the `docker/ai-env.sh` it sources) and the
-  `bootstrap-languages/local` seed. Every
+  `docker-entrypoint.sh` (and the `docker/ai-env.sh` it sources); the image runs
+  the `local` universe. Every
   script fails if the image is missing.
 - `pnpm install --ignore-workspace` in this directory (it is not a workspace
   package; `@coasys/ad4m` links to `../../core`).
@@ -99,9 +99,10 @@ two concurrent runs of the *same* script will.
 
 ## CI
 
-The CircleCI job `integration-tests-agent-harness` runs these scenarios nightly
-in the `nightly-llm-e2e` workflow (serial group `nightly-agent-harness`, on
-`coasys/marvin`), not on pushes. It builds the binaries from the commit
+The CircleCI job `integration-tests-agent-harness` runs these scenarios. No
+workflow runs it now: it needs Docker, and no runner host has it. To run it
+again, put it back in the `nightly-llm-e2e` workflow (serial group
+`nightly-agent-harness`, on `coasys/marvin`). It builds the binaries from the commit
 (`setup_integration_test_environment` with `build_binaries: true`), builds the
 executor image with `build-image.sh`, and runs all scenarios with every
 OpenClaw and Hermes route required:

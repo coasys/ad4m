@@ -297,6 +297,8 @@ struct Entry {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     result: Check,
     guard: Option<Guard>,
+    /// [`MethodFlags::read`]: a `Held` tenant's session may call it.
+    read: bool,
     /// [`MethodFlags::or_null`]: answer `null` where the method would answer 404.
     or_null: bool,
     /// [`MethodFlags::local_only`]: only the operator on this machine may call it.
@@ -314,8 +316,11 @@ pub struct MethodFlags<'a> {
 }
 
 impl MethodFlags<'_> {
-    pub fn read(self) -> Self {
+    pub fn read(mut self) -> Self {
         self.spec.read = true;
+        if let Some(entry) = self.entry.as_mut() {
+            entry.read = true;
+        }
         self
     }
     pub fn long(self) -> Self {
@@ -418,6 +423,12 @@ pub struct HandlerMap {
     specs: Vec<MethodSpec>,
 }
 
+impl Default for HandlerMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandlerMap {
     pub fn new() -> Self {
         Self {
@@ -443,6 +454,7 @@ impl HandlerMap {
             params: check::<P>,
             result: check::<R>,
             guard: None,
+            read: false,
             or_null: false,
             local_only: false,
             opens: false,
@@ -527,6 +539,9 @@ impl HandlerMap {
         let entry = self.entry(msg_type)?;
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
+            // An interaction command in it runs a language interaction, so a handler that
+            // can run one (`perspective.mutate`) requires `expression:update` of the session
+            // itself before writing, as `expression.interact` does.
             Ok(()) => {
                 let did = ctx.session.acts_as_did();
                 crate::metrics::as_caller(did.as_deref(), (entry.handler)(params, ctx)).await
@@ -584,6 +599,12 @@ impl HandlerMap {
                 if entry.local_only && !ctx.session.is_operator_on_this_machine() {
                     return Err(WsRpcError::forbidden(super::guards::LOCAL_ONLY));
                 }
+                // A `Held` tenant's session is limited to reads, exports, its usage and
+                // leaving (AR-05 R64). The one place a session is admitted. It reads the
+                // tenant table, so it comes after every refusal that needs no database.
+                if let Some(did) = ctx.session.managed_did() {
+                    crate::hosting::tenants::admit_call(did, msg_type, entry.read)?;
+                }
                 Ok(())
             }
             // `require_guards` stops a map with such a method at start-up; a map built
@@ -597,6 +618,11 @@ impl HandlerMap {
     /// Number of registered handlers (useful for logging at startup).
     pub fn len(&self) -> usize {
         self.handlers.len()
+    }
+
+    /// Whether no handler is registered.
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
     }
 
     /// Panics, naming them, if any dispatched method has no guard. The API thread builds the
@@ -639,6 +665,8 @@ pub fn build_handler_map() -> HandlerMap {
     super::neighbourhoods_ws::register_ws_handlers(&mut map);
     super::users_ws::register_ws_handlers(&mut map);
     super::hosting_ws::register_ws_handlers(&mut map);
+    super::host_ws::register_ws_handlers(&mut map);
+    super::data_ws::register_ws_handlers(&mut map);
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
     super::key_login_ws::register_ws_handlers(&mut map);

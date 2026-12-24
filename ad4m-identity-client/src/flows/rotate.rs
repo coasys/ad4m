@@ -1,4 +1,4 @@
-//! `rotate`: replace the master key. A `rotate` reveals master *n*+1 and is signed by it alone,
+//! `rotate`: rotate the master key. A `rotate` reveals master *n*+1 and is signed by it alone,
 //! so it needs the 12 words, not master *n*: a stolen device that holds master *n* cannot
 //! rotate, and the words rotate even when no device holds a master key any more.
 //!
@@ -12,14 +12,19 @@
 //!    unsigned too ([`ClientError::ServedLog`]), as is every later read the new master signs on.
 //! 2. **Custody before publish**: the vault stages master *n*+1 ([`Vault::stage_master`]); a
 //!    vault that refuses leaves nothing public. The vault keeps the `rotate`, then it is
-//!    published through the executor (`request::publish_by_master`): no later use of the master
+//!    published through the executor (`request::publish_rotates`): no later use of the master
 //!    key accepts a log without it. **A `409`** (another event landed on the head first) reads
 //!    the log again and builds the rotation again on the new head, at most [`MAX_TRIES`] builds
 //!    in all, then stops with [`ClientError::LogBusy`]. Each rebuild takes *n* from the new head (after
 //!    a rotation by another app with the same words, the words derive the next master on), and
 //!    unlinks only the listed keys still valid there. A rotation that landed while its answer
 //!    was lost is found in the log by its hash and not published again. A kept `rotate` that did
-//!    not land is never published again by a rotation, whose own build replaces it. Other uses of
+//!    not land is never published again by a rotation, whose own build replaces it. **That build
+//!    goes past the master the kept one names**: it rotates twice in one append, to *n*+2, since
+//!    the store may have recorded the kept one as a fork by master *n*+1 and would freeze the
+//!    identity once that key is current ([`ad4m_identity_core::rotate_past`]). This holds for a
+//!    `409`, for a lost answer and for a later call; "*n*+1" in the steps below is then *n*+2.
+//!    A vault that did not keep it, on another device with the same words, cannot know. Other uses of
 //!    the master key publish it again where the log ends under its seq and the vault still holds
 //!    the key it names. While its seq stays free they are refused, until the log holds it or a
 //!    rotation to its master, or a rotation replaces it. When another event holds its seq, which
@@ -48,25 +53,26 @@
 //!    rotation lets keep it ([`ad4m_identity_core::link::may_keep_master`]; the record's device
 //!    kind grants nothing, any linked device can write the record), sealed to its `enc` key in its joined inbox ([`super::master`], with the retry list). The store
 //!    drops every message master *n* wrote when the rotation lands, so no device takes the
-//!    replaced key after it. Each device sent the key is marked `holdsMaster: "offered"`.
+//!    rotated-out key after it. Each device sent the key is marked `holdsMaster: "offered"`.
 
-use ad4m_identity_core::build::{rotate as rotate_event, Signer};
+use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::link::may_keep_master;
 use ad4m_identity_core::record::{held_master, DeviceEntry, HoldsMaster, PrivateRecord};
+use ad4m_identity_core::rotate_past::rotate_past;
 use ad4m_identity_core::words::{self, Seed, Words};
-use ad4m_identity_core::{event_hash, x25519_multikey_of, Event, KelChain, KeyId, Multikey};
+use ad4m_identity_core::{event_hash, x25519_multikey_of, Event, KelChain, KeyId, Multikey, Op};
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::flows::master::{self, unanswered, Sealer};
 use crate::flows::revoke::check_keys;
-use crate::record::{self, Change, Reader};
+use crate::record::{self, Change, Reader, RecoveryWrite};
 use crate::request::{
-    chain_of, mark_published, master_log_for, master_log_of, publish_by_master, scid_of, Ending,
+    chain_of, mark_rotated, master_log_for, master_log_of, publish_rotates, scid_of, Ending,
     Publishing,
 };
 use crate::secret::Secret;
-use crate::vault::{KeySigner, MasterSigner, StageToken, Stored, Vault, VaultError};
+use crate::vault::{CustodyNote, KeySigner, MasterSigner, StageToken, Stored, Vault, VaultError};
 use crate::{fold, ClientError, Clock, Random};
 
 /// Rotations built and published before [`ClientError::LogBusy`]: the first, and a rebuild on
@@ -77,7 +83,7 @@ pub const MAX_TRIES: usize = 3;
 #[derive(Debug)]
 pub struct Rotated {
     pub head: SignedHead,
-    /// The new master's index *n*+1 (its key id is `m<n+1>`).
+    /// The new master's index: *n*+1 (its key id is `m<n+1>`), or *n*+2 past a spent one.
     pub index: u32,
     /// The device keys the rotation unlinked (dropped): those asked for that were still valid
     /// at the head it was built on. Unlinked, not revoked: the links they made before the
@@ -150,7 +156,8 @@ pub(crate) fn stage(
 /// already (a `NotFound` while the vault keeps master `index` or a later one), or kept a later
 /// rotation's key before this one's promotion ran ([`Stored::AlreadyNewer`]). Answers the
 /// index the vault keeps and, when this call installed `index`, the custody epoch it moved
-/// to; `Err` when the vault keeps no master at `index` or later.
+/// to: only then is the key this device's acquisition. `Err` when the vault keeps no master at
+/// `index` or later.
 pub(crate) fn promote(
     vault: &dyn Vault,
     scid: &str,
@@ -182,9 +189,19 @@ async fn log_of<R: ExecutorRpc>(
     Ok((log.head, fold(&events)?))
 }
 
-/// `event` is in `chain`, at its seq with its hash.
-fn landed(chain: &KelChain, event: &Event) -> bool {
-    event_hash(event).is_ok_and(|hash| chain.hash_at(event.seq) == Some(&hash))
+/// The `rotates` of one append are in `chain`, each at its seq with its hash.
+fn landed(chain: &KelChain, rotates: &[Event]) -> bool {
+    rotates
+        .iter()
+        .all(|e| event_hash(e).is_ok_and(|hash| chain.hash_at(e.seq) == Some(&hash)))
+}
+
+/// Whether a `rotate` to `master`, which `chain` does not list, was signed before: `vault` keeps
+/// it until the log lists its master or another rotation replaces it. It may have been sent, by
+/// this call or an earlier one, so its key is spent ([`rotate_past`]).
+fn is_spent(vault: &dyn Vault, scid: &str, master: &Multikey) -> Result<bool, VaultError> {
+    let kept = vault.pending_publish(scid)?;
+    Ok(kept.is_some_and(|e| matches!(&e.op, Op::Rotate { master: to, .. } if to == master)))
 }
 
 /// A rotation in the log.
@@ -201,7 +218,7 @@ pub(crate) type Admit<'a> = &'a dyn Fn(&KelChain) -> Result<(), ClientError>;
 
 /// Builds the rotation of `did` to the master after its current one, unlinking those of
 /// `unlink` valid at the head (a key already revoked or unlinked is left out), and publishes it
-/// (`request::publish_by_master`: kept in `vault` first, then the head mark, though the words
+/// (`request::publish_rotates`: kept in `vault` first, then the head mark, though the words
 /// sign it); a `409`, or an answer that never came, reads the log and builds it again, at most
 /// [`MAX_TRIES`] times. `revokes` are the keys the caller revokes after it, as far as `how`: the
 /// rotation may replace a kept `revoke` of them that cannot land and does not end them further
@@ -280,18 +297,22 @@ async fn publish_staged<R: ExecutorRpc>(
     admit: Admit<'_>,
     attempt: &mut Attempt,
 ) -> Result<Published, ClientError> {
-    let mut sent: Vec<(Event, Vec<KeyId>, u32)> = Vec::new();
+    let mut sent: Vec<(Vec<Event>, Vec<KeyId>, u32)> = Vec::new();
     let mut tries = 0;
     loop {
         let (head, chain) = log_of(executor, did).await?;
-        if let Some((event, unlinked, index)) =
-            sent.iter().find(|(event, ..)| landed(&chain, event))
+        if let Some((rotates, unlinked, index)) =
+            sent.iter().find(|(rotates, ..)| landed(&chain, rotates))
         {
             // It landed and its answer was lost: the head read now is past it.
             let head = head.ok_or_else(|| {
                 ClientError::Protocol("the executor accepted no head for the log".into())
             })?;
-            mark_published(vault, &chain, event);
+            mark_rotated(vault, &chain, rotates);
+            if let Some(later) = attempt.staged.filter(|staged| staged != index) {
+                // Best effort, as in `publish_rotation`: a later build staged a key no log names.
+                let _ = vault.discard_staged(scid, later, Some(&attempt.owner));
+            }
             // The master this rotation made, also when a later one has rotated past it: what
             // follows reports that.
             return Ok(Published {
@@ -305,27 +326,25 @@ async fn publish_staged<R: ExecutorRpc>(
             return Err(ClientError::LogBusy);
         }
         tries += 1;
-        let index = current_index(&chain, seed)? + 1;
-        let signer = master_of(seed, index)?;
+        let next_index = current_index(&chain, seed)? + 1;
+        let next_key = master_of(seed, next_index)?.key();
         // A served prefix of the log would have this rotation signed at a position a rotation
         // already took: a second event by the same master there is a fork. The words need no
         // memory of the log, so the key index is asked: it lists every master a rotation named,
         // one index after the other, so master *n*+1 shows a log any number of rotations short.
-        let listed = executor.key_owner(&signer.key()).await?;
+        let listed = executor.key_owner(&next_key).await?;
         if listed.is_some_and(|owner| owner.did == did) {
-            return Err(ClientError::LogBehind { index });
+            return Err(ClientError::LogBehind { index: next_index });
         }
         // A log short of an event that is no rotation, which the key index does not show.
         let next = Publishing::Rotation { revokes, how };
         let checked = master_log_for(executor, vault, did, next).await?;
         let chain = checked.chain;
-        if current_index(&chain, seed)? + 1 != index {
+        if current_index(&chain, seed)? + 1 != next_index {
             // Another rotation reached the log between the two reads.
             continue;
         }
         admit(&chain)?;
-        let salt = bs58::encode(words::salt(seed, index)).into_string();
-        let (next, _) = words::next_commitment(seed, index + 1)?;
         let state = chain.state();
         let at = chain.head().seq;
         let unlinked: Vec<KeyId> = unlink
@@ -333,12 +352,15 @@ async fn publish_staged<R: ExecutorRpc>(
             .filter(|id| state.keys.contains_key(*id) && state.key_valid_at(id, at))
             .cloned()
             .collect();
-        let event = rotate_event(&chain, &signer, &salt, Some(next), &unlinked)?;
+        let spent = is_spent(vault, scid, &next_key)?;
+        let rotates = rotate_past(&chain, seed, next_index, &unlinked, spent)?;
+        let index = next_index + u32::from(spent);
+        let signer = master_of(seed, index)?;
         // The new master is in the vault before anything names it publicly.
         stage(vault, scid, seed, index, &attempt.owner)?;
         attempt.staged = Some(index);
         let replaces = checked.replaces.as_ref();
-        match publish_by_master(executor, vault, &chain, &event, replaces).await {
+        match publish_rotates(executor, vault, &chain, &rotates, replaces).await {
             Ok(head) => {
                 return Ok(Published {
                     head,
@@ -348,7 +370,7 @@ async fn publish_staged<R: ExecutorRpc>(
                 })
             }
             Err(ClientError::Rpc(e)) if e.code == 409 => {
-                sent.push((event, unlinked, index));
+                sent.push((rotates, unlinked, index));
             }
             Err(e @ ClientError::SignedMeanwhile { .. }) => {
                 attempt.keep = true;
@@ -356,7 +378,7 @@ async fn publish_staged<R: ExecutorRpc>(
             }
             Err(e) if unanswered(&e) => {
                 attempt.keep = true;
-                sent.push((event, unlinked, index));
+                sent.push((rotates, unlinked, index));
             }
             Err(e) => return Err(e),
         }
@@ -368,7 +390,7 @@ async fn publish_staged<R: ExecutorRpc>(
 /// ([`held_master`], which also needs the key valid at `chain`'s head), and let keep it by the
 /// log `events` (`chain`'s events, [`may_keep_master`]). Any linked device can write the record,
 /// so neither the record's device kind nor its `holdsMaster` grants anything on its own. A
-/// fact that names a replaced master counts: that device was away at a rotation.
+/// fact that names a rotated-out master counts: that device was away at a rotation.
 pub(crate) fn kept_holders(
     record: &PrivateRecord,
     events: &[Event],
@@ -405,11 +427,14 @@ pub(crate) struct ThisDevice {
 /// among them — is refused [`ClientError::RecoveryNeedsReattest`] rather than seal the record
 /// without it. Where the flow installed the new master (`this.installed`), `signer` proves
 /// this device's holder fact before that write ([`master::prove_custody`]). The write marks
-/// `this` as the vault's custody, fenced by the custody epoch ([`master::write_custody`]); where
-/// the vault refused the proof and keeps the key with none, it lists `this` as holding none.
-/// Then master `signer` (now current) to every kept holder of the log and record read after
-/// that write, then the pushes' marks. Answers the pushes and the last record write; a read that
-/// fails sends nothing and is that answer.
+/// `this` as the vault's custody through the custody gate ([`master::mark_this`]): the index
+/// the vault keeps, fenced by the custody epoch and this device's custody note, so a removal
+/// that released the copy since leaves it `holdsMaster: false`; where the vault refused the
+/// proof and keeps the key with none, it lists `this` as holding none. `owed` is the caller's
+/// intent ([`CustodyNote::MarkOwed`], written before its store or promote): cleared once the
+/// mark lands under it. Then master `signer` (now current) to every kept holder of the log and
+/// record read after that write, then the pushes' marks. Answers the pushes and the last record
+/// write; a read that fails sends nothing and is that answer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -418,6 +443,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
     signer: &KeySigner,
     reader: &Reader<'_>,
     this: ThisDevice,
+    owed: Option<CustodyNote>,
     recovery_key: &Multikey,
     exclude: &[KeyId],
     clock: &dyn Clock,
@@ -437,6 +463,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         installed,
     } = this;
     let mut unproven = None;
+    let mut uncleared = None;
     if let Some(epoch) = installed {
         // While the master is in hand. Custody that moved on since keeps nothing, and the
         // mark below follows the vault.
@@ -449,27 +476,31 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
     // The master-signed write comes before the pushes: it re-attests the recovery key with
     // the new master — while the stored pair is stale, a device that took the key could not
     // write the record at all — and it lists `this` device.
-    let listed: Vec<Change> = entry
-        .map(|entry| Change::Device {
-            key_id: own.clone(),
-            entry,
-        })
-        .into_iter()
-        .collect();
-    let written = master::write_custody(
+    let written = match master::mark_this(
         executor,
         vault,
         did,
         &scid,
         &own,
         reader,
-        &listed,
-        Some(recovery_key),
+        entry.as_ref(),
+        RecoveryWrite::Replace(recovery_key),
         unproven,
         random,
     )
     .await
-    .map(|(version, _)| version);
+    {
+        // Met when written under the caller's own intent; a note written since is its
+        // writer's. The mark landed but its note could not be cleared: the pushes go on, and
+        // the answer names the failure.
+        Ok(marked) => {
+            if let Some(owed) = &owed {
+                uncleared = master::clear_own(vault, &scid, &own, owed.token(), &marked).err();
+            }
+            Ok(marked.version)
+        }
+        Err(e) => Err(e),
+    };
     if written.is_err() {
         return (Vec::new(), written);
     }
@@ -537,7 +568,7 @@ pub(crate) async fn hand_over<R: ExecutorRpc>(
         )
         .await
     };
-    (pushes, record)
+    (pushes, uncleared.map_or(record, Err))
 }
 
 /// Rotates the master key of `did`, the executor's identity, with the 12 `words`, dropping the
@@ -648,12 +679,40 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
     .await?;
     let index = published.signer.index();
     // The rotation is public from here: what fails after it is reported, not returned.
-    let (kept, installed) = match keep(vault, &scid, &seed, index, before) {
-        Ok((kept, installed)) => (Ok(kept), installed),
-        Err(e) => (Err(e), None),
+    // The vault keeps the new master ([`keep`]); `kept` names the index it keeps. The
+    // intent before the promote or store, with the epoch read before it: a crash right
+    // after them leaves the note that says this device owes its mark, and a release of this
+    // device's copy written after it wins over it ([`master::note_owed`]). A vault whose
+    // epoch does not read, or that refuses the note, acquires nothing; the new master is
+    // handed over all the same.
+    let owed = vault
+        .custody_epoch(&scid)
+        .map_err(ClientError::from)
+        .and_then(|epoch| {
+            let note = CustodyNote::owed(index, epoch, random);
+            master::note_owed(vault, &scid, &own, &note).map(|_| note)
+        });
+    // Settled right after: a receipt only for this rotation's own promote or store. A promote
+    // that another app made first, or a newer key kept, takes the intent out, so nothing here
+    // says this device holds a key it did not install. So does a failed acquisition, where the
+    // vault does not keep the index ([`master::abandon`]).
+    let (kept, installed, owed) = match owed {
+        Ok(owed) => match keep(vault, &scid, &seed, index, before) {
+            Ok((kept, installed)) => (
+                master::settle(vault, &scid, &own, &owed, installed.is_some()).map(|()| kept),
+                installed,
+                Some(owed),
+            ),
+            Err(e) => (
+                master::abandon(vault, &scid, &own, &owed).and(Err(e)),
+                None,
+                Some(owed),
+            ),
+        },
+        Err(e) => (Err(e), None, None),
     };
     // The record's rewrite is the new master's: it re-attests the recovery key, which a
-    // device-signed write cannot install.
+    // device-signed write cannot install, and marks this device through the custody gate.
     let secret = words::recovery_secret(&seed);
     let reader = Reader::Recovery {
         secret: &secret,
@@ -671,6 +730,7 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
             entry: None,
             installed,
         },
+        owed,
         &recovery_key_of(&seed),
         exclude,
         clock,
@@ -686,4 +746,91 @@ pub(crate) async fn rotate_excluding<R: ExecutorRpc>(
         record,
         kept,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad4m_identity_core::build::{add_claimed, cosign, incept_human};
+    use ad4m_identity_core::link::{claim_view, make_claim, Offer, OfferKind};
+    use ad4m_identity_core::record::{DeviceKind, HolderFact, VaultId};
+    use ad4m_identity_core::{DeviceKey, KeyLife};
+    use ed25519_dalek::SigningKey;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// The log of an identity with `d1`, and `d2` added from an offer of `kind` by a claim that
+    /// said `canKeepMaster`, as a store without the claim check would take it.
+    fn log_with(kind: OfferKind) -> (Vec<Event>, KelChain) {
+        let enc = |seed| ad4m_identity_core::encode_x25519_multikey(&[seed; 32]);
+        let d1 = DeviceKey {
+            id: "d1".into(),
+            sign: Signer::key(&key(1)),
+            enc: enc(1),
+            life: KeyLife::Standing,
+        };
+        let next = ad4m_identity_core::commitment(&Signer::key(&key(8)), "salt");
+        let mut incept = incept_human(&key(9), next, vec![d1]).unwrap();
+        cosign(&mut incept, "d1", &key(1)).unwrap();
+        let chain = fold(std::slice::from_ref(&incept)).unwrap();
+        let offer = Offer {
+            scid: chain.id().clone(),
+            offer_id: bs58::encode([3u8; 16]).into_string(),
+            kind,
+            commit: ad4m_identity_core::link::offer_commit(&[4; 32]),
+            expires: 0,
+            device_key: None,
+        };
+        let claim = make_claim(
+            &offer.scid,
+            &offer.offer_id,
+            [4; 32],
+            &key(2),
+            enc(2),
+            true,
+            None,
+        )
+        .unwrap();
+        let add = add_claimed(&chain, &key(9), &offer, &claim_view(&claim, 0)).unwrap();
+        let events = vec![incept, add];
+        let chain = fold(&events).unwrap();
+        (events, chain)
+    }
+
+    /// The record says `d2` keeps master #0, and `d2` signed that itself with the master's proof:
+    /// everything a holder shows. A rotation hands the new master to a standing key and never to
+    /// a sign-in key.
+    #[test]
+    fn a_rotation_sends_nothing_to_a_sign_in_key() {
+        for (kind, sent) in [(OfferKind::Device, true), (OfferKind::SignIn, false)] {
+            let (events, chain) = log_with(kind);
+            let mut fact = HolderFact::unsigned(chain.id(), "d2", Some((0, VaultId([5; 16]))), 1);
+            let bytes = fact.signing_bytes().unwrap();
+            fact.sig = ad4m_hash_chain::encode_proof_value(&Signer::sign(&key(2), &bytes));
+            fact.prove(&key(9)).unwrap();
+            let entry = DeviceEntry {
+                name: "d2".into(),
+                kind: DeviceKind::DesktopApp,
+                place: None,
+                address: None,
+                runs_executor: true,
+                holds_master: HoldsMaster::Yes,
+                master_index: Some(0),
+                vault: Some(VaultId([5; 16])),
+                operator: None,
+                holder_fact: Some(fact),
+            };
+            let record = PrivateRecord {
+                devices: [("d2".to_string(), entry)].into(),
+                ..Default::default()
+            };
+            let holders = kept_holders(&record, &events, &chain, Some("d1"), &[]);
+            assert_eq!(!holders.is_empty(), sent, "{kind:?}");
+            // The push itself refuses the key too, whoever asks for it.
+            let pushed = master::check_keeper(&events, &chain, "d2");
+            assert_eq!(pushed.is_ok(), sent, "{kind:?}");
+        }
+    }
 }

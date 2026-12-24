@@ -1,5 +1,5 @@
-//! The web executor's start, [`boot`], and its one-frame way in for tests, [`dispatch`]. The
-//! connections a page opens (the RPC socket's loop, events per connection) are `web::session`.
+//! The web executor's start, [`boot`]. The connections a page opens (the RPC socket's loop,
+//! events per connection) are `web::session`, the only way in for calls.
 //!
 //! `boot` does, in memory, the part of native `run()` (`lib_native.rs`) that ring 2 needs:
 //! the config, the database, the wallet, the agent service and the handler map. SQLite is on
@@ -10,10 +10,10 @@
 //! reload when the page restored it from a file store before `boot` (`rt::fs::restore`, phase
 //! A1); `boot` then reads the agent file in, locked. There is no HTTP server, no language runtime and no Holochain.
 //!
-//! The caller is the page that started the Worker. It is the operator, with no token
-//! (decision 6): the context is native's own for an empty token on a loopback listener of an
-//! executor without an admin credential ([`RequestContext::open`]), so the web executor adds
-//! no new way to become the operator. Any script on the page is the operator.
+//! A connection without a token is the operator: the context is native's own for an empty
+//! token on a loopback listener of an executor without an admin credential
+//! ([`RequestContext::open`]), so the web executor adds no new way to become the operator.
+//! `boot` checks that this holds. A token selects its own session (`web::session::connect`).
 //!
 //! No JS type is named here: the `web-executor` crate turns these into wasm-bindgen exports.
 
@@ -221,14 +221,10 @@ pub(crate) fn handlers() -> Option<Arc<HandlerMap>> {
     CORE.with(|core| core.borrow().as_ref().map(|core| core.handlers.clone()))
 }
 
-/// One request frame in, its reply frame out, as on the RPC socket (`api/ws_rpc.rs`):
-/// `{"id", "type", "params"}` gives `{"id", "result"}` or `{"id", "error": {"code",
-/// "message", "data"?}}`. Never fails: a frame it cannot read, or a call before `boot`,
-/// answers with an error frame.
-///
-/// One frame, outside any connection: no `events.watch`, no `request.cancel`, and its context
-/// has no `connection_id`, so a live query opened here is bound to nothing. The smoke test's
-/// entry; a page uses `web::session::connect`.
+/// One request frame (`{"id", "type", "params"}`) dispatched on the operator context,
+/// its reply frame (`{"id", "result"}` or `{"id", "error"}`) back as a JSON string.
+/// The web-executor crate's `dispatch` export is the one-shot way in, beside the
+/// per-connection `web::session::connect` loop.
 pub async fn dispatch(frame_json: String) -> String {
     let frame: Value = match serde_json::from_str(&frame_json) {
         Ok(frame) => frame,

@@ -54,6 +54,8 @@ no_handlers!(
     ai_sessions_ws,
     ai_ws,
     config_ws,
+    data_ws,
+    host_ws,
     hosting_ws,
     key_login_ws,
     sfu_ws,

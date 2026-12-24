@@ -46,7 +46,9 @@ export class IdentityClient {
     /**
      * This agent's identity, device key, `enc` key and the cached head. `storeBehind` is set
      * (`{ since, seq }`) while the configured store answers the log behind the executor's cache,
-     * and `null` once it catches up. `store` is the identity store this executor uses
+     * and `null` once it catches up. `newerFormat` is set (`{ seq, format }`) while the store's
+     * log holds an event in a format this build cannot read (install the latest Coasys), else
+     * `null`; `log` with `fresh` and `unlinkSelf` then fail `409 newer-format: …`. `store` is the identity store this executor uses
      * (`{ url, trusted }`: its config's, else its network's) and whether it trusts a key for it;
      * `null` when its network has no store, so identities cannot be created or linked there.
      */
@@ -54,7 +56,10 @@ export class IdentityClient {
         return this.#apiClient.call("identity.status", {});
     }
 
-    /** A log through the executor's cache; `fresh` refreshes it from the store first. */
+    /**
+     * A log through the executor's cache; `fresh` refreshes it from the store first and fails
+     * when it cannot (`503` store unavailable, `409 newer-format: …` a later format).
+     */
     async log(did: string, from?: number, fresh?: boolean): Promise<IdentityLog> {
         return this.#apiClient.call("identity.log", { did, from, fresh });
     }
@@ -98,10 +103,14 @@ export class IdentityClient {
 
     /**
      * Appends signed events through the agent language. For the main agent the admin
-     * credential only; a user's session for its own agent.
+     * credential only; a user's session for its own agent. `vouchToken` goes with event #0 of
+     * a new log: the one-use token the identity services' email check gave, bound to the DID.
      */
-    async publish(events: unknown[]): Promise<SignedHead> {
-        return this.#apiClient.call("identity.publish", { events: events as any[] });
+    async publish(events: unknown[], vouchToken?: string): Promise<SignedHead> {
+        return this.#apiClient.call("identity.publish", {
+            events: events as any[],
+            ...(vouchToken === undefined ? {} : { vouchToken }),
+        });
     }
 
     /**
@@ -293,16 +302,17 @@ export class IdentityClient {
     }
 
     /**
-     * This device's signed word on the master key it keeps (`masterIndex`; none without it),
-     * for its entry of the private record, as its fact number `n`: higher than that of every
+     * This device's signed word on the master key it keeps (`masterIndex`) and the vault that
+     * keeps it (`vault`, a vault id; none without both), for its entry of the private record,
+     * as its fact number `n`: higher than that of every
      * earlier fact of this device, since a reader refuses a lower one than it has seen. The
      * executor takes the identity and the key id from the device itself, and signs for the
      * custody channel only: every other caller gets 403. The device key alone signs: a fact
      * that names a master counts in the record once the app that keeps that master adds
      * `masterSig`, its signature over the same bytes.
      */
-    async signHolderFact(n: number, masterIndex?: number): Promise<HolderFact> {
-        return this.#apiClient.call("identity.signHolderFact", { masterIndex, n });
+    async signHolderFact(n: number, masterIndex?: number, vault?: string): Promise<HolderFact> {
+        return this.#apiClient.call("identity.signHolderFact", { masterIndex, vault, n });
     }
 
     /** The request box, since `since` (unix seconds). */

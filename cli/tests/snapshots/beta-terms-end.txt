@@ -1,0 +1,32 @@
+            ┌Accept the beta terms?────────────────────────────────────────────────────┐
+ ┌ad4m tui  │A term.                                                                   │──────────┐
+ │Node statu│A term.                                                                   │          │
+ └──────────│A term.                                                                   │──────────┘
+ ┌──────────│A term.                                                                   │──────────┐
+ │Executor: │A term.                                                                   │          │
+ │Agent stat│A term.                                                                   │          │
+ │Runtime in│A term.                                                                   │          │
+ │Health: ch│A term.                                                                   │          │
+ │Uptime: un│A term.                                                                   │          │
+ │Network: u│A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ │          │A term.                                                                   │          │
+ └──────────│A term.                                                                   │──────────┘
+ ┌Status────│A term.                                                                   │──────────┐
+ │          │A term.                                                                   │          │
+ └──────────│A term.                                                                   │──────────┘
+ ┌Keys──────│                                                                          │──────────┐
+ │1-5/tab sc│FINAL TERM                                                                │          │
+ └──────────│y yes  n/Esc no  j/k/PgUp/PgDn scroll                                     │──────────┘
+            └──────────────────────────────────────────────────────────────────────────┘

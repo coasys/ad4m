@@ -134,7 +134,7 @@ check "workflow cache: a one-line file is a miss" 0 '^run: PR #52 targets dev$' 
   CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfold FAKE_BODY="[$(pr 52 false dev)]"
 
 # `light`: the question of the jobs that run on every PR (build, fmt, clippy, ...).
-# Only a draft halts them; a stacked PR or a branch with no PR still runs them.
+# A draft and a branch with no PR halt them; a ready stacked PR still runs them.
 echo "should-run-heavy.sh light"
 light "light: draft PR to dev skips" 10 '^skip: PR #30 is a draft' \
   CIRCLE_BRANCH=feat/x CIRCLE_WORKFLOW_ID=wfd30 FAKE_BODY="[$(pr 30 true dev)]"
@@ -150,7 +150,10 @@ light "light: ready PR to dev runs" 0 '^run: PR #32 is ready' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 32 false dev)]"
 light "light: ready PR to a stack branch runs" 0 '^run: PR #33 is ready' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 33 false feat/base)]"
-light "light: branch with no PR runs" 0 '^run: no open PR' CIRCLE_BRANCH=spike/x FAKE_BODY='[]'
+light "light: branch with no PR skips" 10 '^skip: no open PR' \
+  CIRCLE_BRANCH=spike/x CIRCLE_WORKFLOW_ID=wfnopr FAKE_BODY='[]'
+light "light: branch with no PR and no workflow cache runs, unsure" 11 '^run: no open PR for this branch, but no workflow cache' \
+  CIRCLE_BRANCH=spike/x FAKE_BODY='[]'
 light "light: full-ci label on a draft runs" 0 '^force: PR #34 has the full-ci label' \
   CIRCLE_BRANCH=feat/x FAKE_BODY="[$(pr 34 true dev full-ci)]"
 light "light: [full-ci] in the commit message on a draft runs, no API call" 0 '^force: \[full-ci\]' \

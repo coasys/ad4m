@@ -77,6 +77,7 @@ export const f4NetworkPartition: Scenario = {
       const [nodeA, nodeB] = cluster.nodes;
 
       clusterSessions = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.did,
           admin: n.client,
@@ -151,6 +152,7 @@ export const f4NetworkPartition: Scenario = {
       // Probe: a fresh peer joining A should NOT be redirected — B is
       // no longer reachable from A's view.
       const [probeCs] = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.did,
           admin: n.client,

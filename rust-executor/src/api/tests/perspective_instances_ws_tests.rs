@@ -19,7 +19,7 @@ use std::sync::Arc;
 const TASK_SHACL: &str = r#"{
   "target_class": "ns://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"ns://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Task"}
   ],
   "properties": [
     {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -40,7 +40,7 @@ const TASK_SHACL: &str = r#"{
 const OTHER_TASK_SHACL: &str = r#"{
   "target_class": "other://Task",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"other://Task"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"other://Task"}
   ],
   "properties": [
     {"path":"other://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
@@ -805,7 +805,7 @@ async fn a_restaged_committed_link_still_goes_with_the_instance() {
         .as_array()
         .expect("links")
         .iter()
-        .find(|l| l["data"]["predicate"] == "rdf://type")
+        .find(|l| l["data"]["predicate"] == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
         .expect("the instance's type link")
         .clone();
 

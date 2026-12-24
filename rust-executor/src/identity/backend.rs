@@ -51,7 +51,7 @@ pub enum IdentityError {
     #[error("the identity store is unavailable: {0}")]
     Unavailable(String),
     /// The loaded agent language does not serve the call (a language without the identity
-    /// interface, such as a local test language): no store answers through it, now or after a
+    /// interface, such as a third-party language): no store answers through it, now or after a
     /// retry. Not [`IdentityError::Unavailable`], which a later call may get past.
     #[error("the agent language does not serve {0}")]
     NotServed(String),

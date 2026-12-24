@@ -148,7 +148,7 @@ async fn expression_calls_reach_the_registered_language() {
         "runtime.info",
         "ai.prompt",
         "sfu.status",
-        "user.login",
+        "user.redeemCode",
     ] {
         let reply = frame(method, json!({})).await;
         assert_eq!(reply["error"]["code"], 501, "{method}: {reply}");

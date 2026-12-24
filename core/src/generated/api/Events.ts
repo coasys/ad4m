@@ -12,6 +12,7 @@ import type { BootProgressEvent } from "./BootProgressEvent";
 import type { ConfigChanged } from "./ConfigChanged";
 import type { ExceptionOccurredEvent } from "./ExceptionOccurredEvent";
 import type { FlowStateChangedEvent } from "./FlowStateChangedEvent";
+import type { HostPolicyView } from "./HostPolicyView";
 import type { HostingUserInfo } from "./HostingUserInfo";
 import type { IdentityForkEvent } from "./IdentityForkEvent";
 import type { InboxMessageEvent } from "./InboxMessageEvent";
@@ -31,6 +32,9 @@ import type { SfuDataMessage } from "./SfuDataMessage";
 import type { SfuMigrateEvent } from "./SfuMigrateEvent";
 import type { SfuRoomRoster } from "./SfuRoomRoster";
 import type { SfuSessionReplaced } from "./SfuSessionReplaced";
+import type { TenantJoinedEvent } from "./TenantJoinedEvent";
+import type { TenantLeftEvent } from "./TenantLeftEvent";
+import type { TenantUsageChangedEvent } from "./TenantUsageChangedEvent";
 import type { TranscriptionTextFilter } from "./TranscriptionTextFilter";
 
 /** Every event the executor emits: its payload (the message without `type`). */
@@ -67,6 +71,10 @@ export interface EventMap {
   "config-changed": ConfigChanged;
   "link-ticket": LinkTicketEvent;
   "inbox-message": InboxMessageEvent;
+  "tenant-usage-changed": TenantUsageChangedEvent;
+  "tenant-joined": TenantJoinedEvent;
+  "tenant-left": TenantLeftEvent;
+  "host-policy-changed": HostPolicyView;
   "boot-progress": BootProgressEvent;
 }
 
