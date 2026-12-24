@@ -57,6 +57,21 @@ impl PerspectiveInstance {
         ))
     }
 
+    /// `(language, address)` when `link` is a marked mirror link, read before
+    /// the store deletes the mark with the link.
+    pub(super) fn mirror_drop_of(&self, link: &LinkExpression) -> Option<(String, String)> {
+        let decorated = DecoratedLinkExpression::from((link.clone(), LinkStatus::Local));
+        if !self.sparql_store.is_mount_link(&decorated).unwrap_or(false) {
+            return None;
+        }
+        let (lang, address) = link.data.source.split_once("://")?;
+        // `lang://` is a stored source, so an empty address still counts.
+        if lang.is_empty() {
+            return None;
+        }
+        Some((lang.to_string(), address.to_string()))
+    }
+
     /// [`Self::add_mount_links_by`] with the language as the author and now
     /// as the time.
     #[cfg(test)]
