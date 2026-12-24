@@ -14,6 +14,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Admin credential** (`Ad4mConfig.admin_credential`, `is_admin_credential_token_on`, `insecure_no_admin_credential`): The static secret token that makes a caller the operator. `run` does not start the executor without one, unless the config sets `insecure_no_admin_credential`. Example: "The launcher holds the admin credential." [Operator and main agent](agents/access/operator-and-main-agent.md)
 
+**Admission rule** (`AdmissionRule` in `perspectives/admission.rs`, `neighbourhood.setAdmissionRule`): The creator's link in a neighbourhood that says `open`, or `vouches` with a count, a context and `membersOnly`. Under `vouches`, member executors keep only the links of members, and a newcomer is admitted by k vouches. Example: "The admission rule asks for three vouches of the context `space:<uuid>:member`." [Neighbourhood admission](perspectives/neighbourhoods/admission.md)
+
 **Agent** (`AgentContext`, `did_for_context`): An Ed25519 key pair in the executor's wallet, named by its `did:key` DID. The executor signs and stores data on behalf of the agent. Example: "The executor signs the link as the agent." [Agents](agents/README.md)
 
 **Agent context** (`AgentContext::{Main, Managed { did }}`): The value that names the agent a call acts as. Each language call carries its own; the call's script holds it as a call token. Example: "A language call runs in the agent context of the main agent." [Identity](agents/identity/README.md)

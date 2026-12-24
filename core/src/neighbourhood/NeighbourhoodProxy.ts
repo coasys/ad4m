@@ -2,6 +2,7 @@ import { DID } from "../DID";
 import { OnlineAgent } from "../language/Language";
 import { Perspective, PerspectiveExpression, PerspectiveUnsignedInput } from "../perspectives/Perspective";
 import { NeighbourhoodClient } from "./NeighbourhoodClient";
+import type { AdmissionOutcome, AdmissionRule } from "./AdmissionRule";
 import type {
     SfuCascadeStatus,
     SfuConfig,
@@ -31,6 +32,21 @@ export class NeighbourhoodProxy {
     //
     // Link-language ephemeral messaging: presence, signalling, broadcast.
     // Routes through the neighbourhood's link language.
+
+    /** Sets who may join (the creator only). */
+    async setAdmissionRule(rule: AdmissionRule): Promise<boolean> {
+        return await this.#client.setAdmissionRule(this.#pID, rule)
+    }
+
+    /** The rule this executor holds, or `null` while none has arrived. */
+    async admissionRule(): Promise<AdmissionRule | null> {
+        return await this.#client.admissionRule(this.#pID)
+    }
+
+    /** Asks the members to count the caller in. */
+    async requestAdmission(): Promise<AdmissionOutcome> {
+        return await this.#client.requestAdmission(this.#pID)
+    }
 
     /** List DIDs of agents who have joined this neighbourhood. */
     async otherAgents(): Promise<DID[]> {

@@ -6,6 +6,7 @@ import { Perspective, PerspectiveExpression, PerspectiveUnsignedInput } from "..
 import { PerspectiveHandle } from "../perspectives/PerspectiveHandle"
 import { keepNewPerspective, perspectiveList } from "../perspectives/perspectiveList"
 import { NeighbourhoodProxy } from "./NeighbourhoodProxy"
+import type { AdmissionOutcome, AdmissionRule } from "./AdmissionRule"
 import type {
     CallSessionInfo,
     SfuAnswerResult,
@@ -56,6 +57,24 @@ export class NeighbourhoodClient {
 
     async otherAgents(perspectiveUUID: string): Promise<DID[]> {
         return this.#apiClient.call('neighbourhood.otherAgents', { uuid: perspectiveUUID })
+    }
+
+    /** The creator's rule for who may join (`neighbourhood.setAdmissionRule`). */
+    async setAdmissionRule(perspectiveUUID: string, rule: AdmissionRule): Promise<boolean> {
+        return this.#apiClient.call('neighbourhood.setAdmissionRule', { uuid: perspectiveUUID, rule })
+    }
+
+    /** The rule this executor derives from the links it holds, or `null` while none has arrived. */
+    async admissionRule(perspectiveUUID: string): Promise<AdmissionRule | null> {
+        return this.#apiClient.call('neighbourhood.admissionRule', { uuid: perspectiveUUID })
+    }
+
+    /**
+     * Asks the members to count the caller in. Under a `vouches` rule the executor shows the
+     * caller's credentials of the rule's context to one member, sealed, never as links.
+     */
+    async requestAdmission(perspectiveUUID: string): Promise<AdmissionOutcome> {
+        return this.#apiClient.call('neighbourhood.requestAdmission', { uuid: perspectiveUUID })
     }
 
     async hasTelepresenceAdapter(perspectiveUUID: string): Promise<boolean> {

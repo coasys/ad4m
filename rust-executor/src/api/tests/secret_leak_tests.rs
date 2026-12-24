@@ -197,10 +197,17 @@ fn params(method: &str, fx: &Fixture) -> Value {
             json!({ "url": "literal://string:leak" })
         }
         "expression.getMany" => json!({ "urls": ["literal://string:leak"] }),
+        "identity.vrcCheck" => json!({ "vrc": {
+            "id": "leak", "a": "did:scid:coasys:1:a", "b": "did:scid:coasys:1:b",
+            "context": "leak", "issuedMs": 0, "nonce": "00",
+            "sigA": { "keyId": "d1", "kelHash": "00", "sig": "00" },
+            "sigB": { "keyId": "d1", "kelHash": "00", "sig": "00" },
+        } }),
         "language.get" | "language.meta" | "language.source" => {
             json!({ "address": "literal" })
         }
         "neighbourhood.hasTelepresence"
+        | "neighbourhood.admissionRule"
         | "neighbourhood.ownOnlineStatus"
         | "neighbourhood.onlineAgents"
         | "neighbourhood.otherAgents"

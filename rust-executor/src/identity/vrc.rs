@@ -93,7 +93,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -123,7 +123,7 @@ fn vrc_error(e: VrcError) -> WsRpcError {
     error(409, format!("vrc-{code}: {e}"))
 }
 
-fn to_core(v: &Vrc) -> Result<CoreVrc, WsRpcError> {
+pub(super) fn to_core(v: &Vrc) -> Result<CoreVrc, WsRpcError> {
     convert(v).map_err(|e| WsRpcError::bad_request(format!("vrc: {e}")))
 }
 
@@ -134,7 +134,7 @@ fn from_core(v: &CoreVrc) -> Result<Vrc, WsRpcError> {
 /// A log the check reads and the seq it is trusted up to.
 type Held = (KelChain, u64);
 
-fn lookup_of<'a>(held: &'a [Held]) -> ChainLookup<'a> {
+pub(super) fn lookup_of<'a>(held: &'a [Held]) -> ChainLookup<'a> {
     held.iter().fold(ChainLookup::new(), |l, (chain, seq)| {
         l.with_trusted(chain, *seq)
     })
@@ -150,7 +150,7 @@ fn end_in(terms: &VrcTerms, did: &str) -> Result<End, WsRpcError> {
 impl IdentityService {
     /// The trusted log of `did` after a refresh that may fail: a store that does not answer
     /// leaves the cached log. `None` when the executor holds no trusted log of it.
-    async fn held_log(&self, did: &str) -> Result<Option<Held>, WsRpcError> {
+    pub(super) async fn held_log(&self, did: &str) -> Result<Option<Held>, WsRpcError> {
         if let Err(e) = self.cache.refresh(self.backend.as_ref(), did).await {
             log::info!("identity: vrc: refresh of {did} failed ({e}); reading the cache");
         }
@@ -629,7 +629,7 @@ async fn stored_vrcs(agent: &AgentContext) -> Result<Vec<Vrc>, WsRpcError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::identity::cache::tests::accept_signed;
     use crate::identity::record::tests::Bound;
@@ -665,12 +665,21 @@ mod tests {
 
     /// Alice offers, Bob proposes, Alice receives, Bob receives the accept: the credential.
     async fn exchange(w: &World, context: &str) -> Vrc {
-        let offer = w.alice.service.vrc_offer(&w.alice.agent).await.unwrap();
-        let proposal = w
-            .bob
+        exchange_between(&w.alice, &w.bob, context).await
+    }
+
+    /// `offerer` offers, `proposer` proposes, `offerer` receives, `proposer` receives the accept:
+    /// the credential both keep.
+    pub(in crate::identity) async fn exchange_between(
+        offerer: &Bound,
+        proposer: &Bound,
+        context: &str,
+    ) -> Vrc {
+        let offer = offerer.service.vrc_offer(&offerer.agent).await.unwrap();
+        let proposal = proposer
             .service
             .vrc_propose(
-                &w.bob.agent,
+                &proposer.agent,
                 &VrcProposeParams {
                     offer,
                     context: context.into(),
@@ -678,11 +687,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let answered = w
-            .alice
+        let answered = offerer
             .service
             .vrc_receive(
-                &w.alice.agent,
+                &offerer.agent,
                 &VrcReceiveParams {
                     sealed: proposal.sealed,
                 },
@@ -690,10 +698,9 @@ mod tests {
             .await
             .unwrap();
         let reply = answered.reply.clone().expect("the accept for the proposer");
-        let completed = w
-            .bob
+        let completed = proposer
             .service
-            .vrc_receive(&w.bob.agent, &VrcReceiveParams { sealed: reply })
+            .vrc_receive(&proposer.agent, &VrcReceiveParams { sealed: reply })
             .await
             .unwrap();
         assert_eq!(completed.reply, None);

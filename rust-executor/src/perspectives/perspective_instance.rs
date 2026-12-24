@@ -2073,6 +2073,7 @@ impl PerspectiveInstance {
         // Held until the store has judged them (`persist_remote_diff`).
         let signers = crate::identity::prepare_link_signers(&unique_additions).await;
         super::ingest::retain_ingestible(&mut unique_additions);
+        self.retain_members(&mut unique_additions).await;
 
         #[cfg(test)]
         if let Some(hook) = self.ingest_gap_hook.lock().unwrap().take() {
