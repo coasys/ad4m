@@ -198,9 +198,16 @@ makes `format_number("coasys/2")` return 2. Without it every build refuses forma
 `recover` exist. `fold`, `fold_json`, `import` and `import_json` refuse a `recover` with
 `ApprovalsUnchecked`; `fold_with`, `fold_json_with`, `import_with` and `import_json_with` take a
 `LogLookup` and run `verify_recover` after the structure rules. A raw `KelChain::append` checks
-the structure only, so a host that appends events itself calls `verify_recover` next.
-`tests/recover.rs` holds every rule and forged variant and the comparison of the three ways to
-check an approval; `tests/prop_format2.rs` mixes the formats; `tests/format2_off.rs` runs
+the structure only, so a host that appends events itself calls `verify_recover` next. An
+`Approval` names the head of the guardian's log (`GuardianHead`), the guardian signs it, and
+`LogLookup::key_listed` answers as of that head. A format-2 `rotate` may carry `recovery`, which
+replaces the policy hash at once; without it the hash stays. `KNOWS_FORMAT_2` tells a crate whether
+the core was built with the feature (`identity-store` refuses to compile when the core has it
+and the store's own `format-2` feature is off).
+`tests/recover.rs` holds the approval rules, the forged variants and the comparison of the three
+ways to check an approval; `tests/recover_rules.rs` the `guard`, `rotate` and structure rules of
+`recover`; `tests/wasm_recovery.rs` the wasm exports (`foldWith`, `importWith`, `verifyRecover`,
+`policyHash`, `approvalBytes`; wasm32, features `wasm,format-2`); `tests/prop_format2.rs` mixes the formats; `tests/format2_off.rs` runs
 without the feature; `tests/format2/mod.rs` holds the fixtures and the vector builders of
 `vectors/guard.json` and `vectors/recover.json` (`tests/vectors_format2.rs`, native and wasm32 with
 `--features build,words,wasm,format-2`; regenerate with `AD4M_IDENTITY_WRITE_VECTORS=1`).

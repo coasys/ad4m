@@ -752,7 +752,7 @@ fn rival_steps(below: KelChain, rival: &Event) -> Result<(), CacheError> {
 
 /// The master of `chain` (a log holding `rival.seq`) that signed `rival`, as the identity store
 /// charges a fork: the master current before `rival.seq`, or for a `rotate` the key it names
-/// (the log's successor there, or the committed next key). `None` for an `incept`, or unless
+/// (the log's successor there, or the committed next key). `None` for an `incept` or a `recover`, or unless
 /// `rival` carries exactly one proof and it verifies under that key. One proof check, no fold: a
 /// body no master of the log signed alone is refused before the prefix is read, and a fork is
 /// charged to one master.
@@ -769,8 +769,11 @@ pub fn rival_signer(chain: &KelChain, rival: &Event) -> Option<String> {
                 == Some(&ad4m_identity_core::commitment(master, salt)))
             .then(|| master.clone())?,
         },
-        Op::Incept { .. } => return None,
-        _ => masters[at].sign.clone(),
+        // A `recover` is signed by the master it adds, which no master of the log held yet.
+        Op::Incept { .. } | Op::Recover { .. } => return None,
+        Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => {
+            masters[at].sign.clone()
+        }
     };
     // A later event has one signer, so `KelPolicy` takes exactly one proof, and it must verify
     // (K4, K10): a copy with any other proof fails there and is refused here, before it costs a
@@ -3183,6 +3186,32 @@ pub(crate) mod tests {
             cache.chain(&log.scid()).await.unwrap().unwrap().head(),
             log.chain().head()
         );
+    }
+
+    #[test]
+    fn a_rival_recover_is_charged_to_no_master_of_the_log() {
+        let log = TestLog::new(1);
+        let chain = log.chain();
+        let mut rival = log.events[0].clone();
+        rival.seq = 1;
+        rival.proof.clear();
+        rival.op = ad4m_identity_core::Op::Recover {
+            policy: ad4m_identity_core::GuardianPolicy {
+                guardians: Vec::new(),
+                threshold: 1,
+                delay_s: 0,
+                salt: "s".into(),
+            },
+            new_master: log.next_master.key(),
+            next: "Qmnext".into(),
+            approvals: Vec::new(),
+            unlink: vec!["d1".into()],
+        };
+        // The master of the log signs the body, as a forger would: the answer is still none,
+        // because a `recover` is signed by the master it adds, not by one the log held.
+        ad4m_identity_core::build::cosign(&mut rival, "m0", &log.master).unwrap();
+        assert_eq!(rival.proof.len(), 1);
+        assert_eq!(rival_signer(&chain, &rival), None);
     }
 
     #[tokio::test]

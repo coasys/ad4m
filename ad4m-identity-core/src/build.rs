@@ -212,6 +212,30 @@ pub fn rotate_unsigned(
             salt: salt.to_string(),
             next,
             unlink: unlink.to_vec(),
+            recovery: None,
+        },
+    )
+}
+
+/// [`rotate_unsigned`] in format 2 with `recovery`: the rotate replaces the guardian policy hash
+/// at once (the words remove a thief's guardians).
+pub fn rotate_guarding_unsigned(
+    chain: &KelChain,
+    master: &Multikey,
+    salt: &str,
+    next: Option<Hash>,
+    unlink: &[KeyId],
+    recovery: &Hash,
+) -> Result<Event, BuildError> {
+    later_in(
+        chain,
+        FORMAT_2,
+        Op::Rotate {
+            master: master.clone(),
+            salt: salt.to_string(),
+            next,
+            unlink: unlink.to_vec(),
+            recovery: Some(recovery.clone()),
         },
     )
 }
@@ -361,6 +385,29 @@ pub fn rotate(
         });
     }
     let mut event = rotate_unsigned(chain, &key, salt, next, unlink)?;
+    let id = chain.state().next_master_id();
+    cosign(&mut event, &id, revealed)?;
+    Ok(event)
+}
+
+/// [`rotate`] in format 2 with `recovery`: replaces the guardian policy hash at once.
+pub fn rotate_guarding(
+    chain: &KelChain,
+    revealed: &dyn Signer,
+    salt: &str,
+    next: Option<Hash>,
+    unlink: &[KeyId],
+    recovery: &Hash,
+) -> Result<Event, BuildError> {
+    let key = revealed.key();
+    if chain.state().next.as_deref() != Some(commitment(&key, salt).as_str()) {
+        return Err(if chain.state().ended {
+            BuildError::Ended
+        } else {
+            BuildError::NextMismatch
+        });
+    }
+    let mut event = rotate_guarding_unsigned(chain, &key, salt, next, unlink, recovery)?;
     let id = chain.state().next_master_id();
     cosign(&mut event, &id, revealed)?;
     Ok(event)

@@ -15,7 +15,8 @@ tests build (`tests/recover.rs`):
 - a signature by the attacker under a guardian's DID and key id;
 - a signature in another signing domain;
 - an approval by a key that the guardian's log does not list, or lists as a master key;
-- an approval by a key that the guardian has revoked or unlinked since;
+- an approval by a key that the guardian had revoked or unlinked at the head that the approval names;
+- an approval that names a head that is not in the guardian's log;
 - an approval of a guardian whose log is not available;
 - one guardian twice, a person who is no guardian, the owner as its own guardian.
 
@@ -44,13 +45,14 @@ not released. Not chosen.
 ### Option 3: each approval carries evidence
 
 An approval would carry the guardian's log up to the key. The fold could then check alone. Two
-tests show why not:
+reasons:
 
-- `option_3_accepts_an_approval_of_a_key_the_guardian_has_since_revoked`. A model of option 3
-  on the public API accepts a thief's approval whose evidence is the guardian's log from before
-  the guardian revoked the key. The evidence is the attacker's to choose, so it always shows a
-  time when the key was valid. Option 2 asks the guardian's log as it is now and refuses
-  (`GuardianKeyRevoked`).
+- The evidence is the attacker's to choose. A thief who holds a guardian's key can pick the
+  guardian's log from before the revoke. In option 2 the approval names a head, and the verifier
+  reads the guardian's log itself and checks that the head is in it. The head in the approval is
+  the thief's choice too (see Limits), so the head does not make option 2 safer than option 3 on
+  this point. It makes the check repeatable: the answer for one approval does not change when
+  the guardian revokes a key later.
 - `option_3_evidence_outgrows_an_event`. A guardian with 120 linked devices has a log longer
   than `EVENT_MAX_BYTES` (64 KB). One approval would need more than one whole event.
 
@@ -73,10 +75,20 @@ Not chosen.
 
 The fold records each `recover` in `KeyState.recovers`, because a `Chain` keeps no events.
 `verify_recover(&chain, &lookup)` then builds the statement
-`JCS({scid, prev, newMaster, next})` of each recover, asks the lookup whether the approval's key
-is a device key of the guardian that is listed and valid, and checks the signature in the
-domain `coasys:recover-approval`. Its errors are `ApprovalBadSignature`, `GuardianKeyRevoked`,
-`GuardianKeyUnlisted`, `GuardianLogUnavailable` and `GuardianLookupFailed`.
+`JCS({scid, prev, newMaster, next, guardian, guardianHead})` of each approval of each recover.
+It asks `LogLookup::key_listed(guardian, keyId, head)` with the head that the approval names, and
+checks the signature in the domain `coasys:recover-approval`. The lookup answers:
+
+- the head is not in the guardian's log (a head of a fork): `GuardianHeadNotInLog`;
+- the key is no device key that the log listed at `head.seq`: `GuardianKeyUnlisted`;
+- the key was revoked or unlinked at a seq up to `head.seq`: `GuardianKeyRevoked`;
+- the key was revoked after `head.seq`: the approval is valid;
+- no log for the guardian: `GuardianLogUnavailable`.
+
+The other errors are `ApprovalBadSignature` and `GuardianLookupFailed`. Each guardian signs its
+own statement, with its own DID and head, so one signature serves one guardian only. The vector
+`vectors/recover.json` holds a case of each answer, and the list `alsoAccepted` holds the log
+in which the key is revoked after the head.
 
 The weak point of option 2 is a caller that forgets the second step. So the entry points fail
 closed:
@@ -97,11 +109,26 @@ closed:
 
 Option 2 with fail-closed entry points. The forged forms above are all refused through the
 checked entry points (`a_forged_approval_is_refused_by_the_guardians_logs`,
-`an_approval_of_a_guardian_whose_key_ended_is_refused`,
+`an_approval_made_after_the_guardians_key_ended_is_refused`,
+`a_head_that_is_not_in_the_guardians_log_is_refused`,
 `a_guardian_the_lookup_cannot_give_refuses_the_recover`,
 `the_approvals_must_meet_the_threshold_with_distinct_guardians`). The vector file
-`vectors/recover.json` holds one accepted log and four refused ones, and runs on native and on
-wasm32.
+`vectors/recover.json` holds one accepted log, one more accepted log (`alsoAccepted`) and the
+refused ones, and runs on native and on wasm32. The wasm exports `foldWith`, `importWith`,
+`verifyRecover`, `policyHash` and `approvalBytes` are tested on wasm32 against the same vectors
+(`tests/wasm_recovery.rs`).
+
+## The words replace the guard
+
+A format-2 `rotate` may have the member `recovery`. With it, the policy hash of the log is
+replaced at once by that value; without it, the hash stays as it was. A format-1 `rotate` is
+unchanged and has no such member. The reason: a thief with the master key can add a `guard` of
+his own guardians. The holder of the 12 words, who rotates to the committed next key, must be
+able to end that `guard` in the same event, else the thief's guardians can take the identity
+back later. The tests are `a_rotate_without_a_recovery_keeps_the_guard_in_place`,
+`a_rotate_with_a_recovery_replaces_the_policy_hash_at_once` and
+`a_rotate_with_a_recovery_works_on_a_log_that_never_had_a_guard`; the vector `guard.json` has the
+section `rotateWithRecovery`.
 
 ## Where a guardian-kind check goes
 
@@ -114,12 +141,18 @@ allow. The fold, the events and the policy hash do not change.
 
 ## Limits
 
-- An approval carries no guardian head. To check an old `recover` again later, the guardian's
-  log is read as it is then. If the guardian has revoked the key since, the check fails.
-  A signed head in the approval would fix it (an open question).
-- A `rotate` by the 12 words leaves a thief's `guard` in force
-  (`a_rotate_by_the_words_leaves_a_guard_in_place`). A format-2 `rotate` has no `recovery`
-  member.
+- A thief with a stolen guardian key can sign an approval that names a guardian head from before
+  the guardian revoked the key. The check accepts it, by design: a key revoked after the named
+  head stays valid for that approval, so that an old `recover` stays valid when the guardian
+  revokes a key later. A store that wants more may add a stricter lookup (for example, a head
+  that is not older than a limit, or a delay with a cancel). This is an open question.
+- A format-2 `rotate` without `recovery` leaves a thief's `guard` in force
+  (`a_rotate_without_a_recovery_keeps_the_guard_in_place`). A wallet that rotates by the 12 words
+  after a theft must send `recovery`.
+- The store can take format 2 only through its own cargo feature `format-2`. Cargo unifies
+  features, so another crate in the same build could turn the feature of the core on. The store
+  fails to compile in that case (`const` assert in `identity-store/src/lib.rs`), and without the
+  feature it refuses `coasys/2` (`identity-store/tests/format_2_opt_in.rs`).
 - `delayS` is hashed and carried. The fold reads no clock, so a store enforces it.
 
 ## Compatibility with the origin fold

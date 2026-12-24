@@ -246,6 +246,11 @@ impl KelChainJs {
 /// policyHash(policy: GuardianPolicy): string;
 /// approvalBytes(statement: RecoverStatement): Uint8Array;           // what a guardian's key signs
 /// ```
+///
+/// A `RecoverStatement` is `{ scid, prev, newMaster, next, guardian, guardianHead: { seq, hash } }`:
+/// each guardian signs the statement with its own DID and the head of its own log. An `Approval`
+/// is `{ guardian, keyId, head: { seq, hash }, sig }`. `ChainErrorCode` of a head that the
+/// guardian's log does not hold is `GuardianHeadNotInLog`.
 #[cfg(feature = "format-2")]
 mod recovery_exports {
     use super::*;
@@ -320,6 +325,9 @@ mod recovery_exports {
         crate::approval_bytes(&statement).map_err(|e| malformed(&e.to_string()))
     }
 }
+
+#[cfg(feature = "format-2")]
+pub use recovery_exports::{approval_bytes, policy_hash};
 
 fn failed(f: Failure) -> JsValue {
     thrown(json!({"code": f.code, "reason": f.reason, "detail": f.detail}))

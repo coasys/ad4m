@@ -141,6 +141,10 @@ pub enum FoldError {
     GuardianKeyUnlisted(String),
     #[error("GuardianLogUnavailable: no log of {0}")]
     GuardianLogUnavailable(String),
+    #[error(
+        "GuardianHeadNotInLog: the head the approval of {0} names is not in the guardian's log"
+    )]
+    GuardianHeadNotInLog(String),
     #[error("GuardianLookupFailed: {0}")]
     GuardianLookupFailed(String),
 }
@@ -229,6 +233,7 @@ impl FoldError {
             FoldError::GuardianKeyRevoked(_) => "GuardianKeyRevoked",
             FoldError::GuardianKeyUnlisted(_) => "GuardianKeyUnlisted",
             FoldError::GuardianLogUnavailable(_) => "GuardianLogUnavailable",
+            FoldError::GuardianHeadNotInLog(_) => "GuardianHeadNotInLog",
             FoldError::GuardianLookupFailed(_) => "GuardianLookupFailed",
         }
     }
@@ -402,12 +407,16 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
             salt,
             next,
             unlink,
+            recovery,
         } => {
             if !is_ed25519_multikey(master) {
                 return Err(FoldError::UnsupportedKeyType);
             }
             if let Some(next) = next {
                 check_hash(next)?;
+            }
+            if let Some(recovery) = recovery {
+                check_hash(recovery)?;
             }
             check_salt(salt)?;
             if state.next.as_deref() != Some(commitment(master, salt).as_str()) {
@@ -446,6 +455,12 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 bot: false,
                 sign_in: false,
             });
+            // A rotate by the words replaces the guardian policy at once; without `recovery`
+            // the policy the log holds stays.
+            if let Some(recovery) = recovery {
+                state.recovery = Some(recovery.clone());
+                state.guard_seq = Some(seq);
+            }
             state.next = next.clone();
             if next.is_none() {
                 // `next: null` ends the log: every key stops at this seq.
@@ -581,7 +596,16 @@ fn check_format(event: &Event, before: Option<u32>) -> Result<u32, FoldError> {
         Some(from) if number < from => return Err(FoldError::FormatDecrease { from, to: number }),
         _ => {}
     }
-    if matches!(event.op, Op::Guard { .. } | Op::Recover { .. }) && number != 2 {
+    let format_2_only = matches!(
+        event.op,
+        Op::Guard { .. }
+            | Op::Recover { .. }
+            | Op::Rotate {
+                recovery: Some(_),
+                ..
+            }
+    );
+    if format_2_only && number != 2 {
         return Err(FoldError::OpNotInFormat {
             op: event.op.name(),
             format: event.format.clone(),

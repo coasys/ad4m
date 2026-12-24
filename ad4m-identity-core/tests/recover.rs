@@ -1,6 +1,7 @@
-//! Format 2 of the key log: `guard` and `recover` (social recovery). Every rule of the format,
-//! every forged variant of a `recover`, and the comparison of the three ways to check a
-//! guardian's approval (`docs-src/identity/format-2-guardian-check.md`).
+//! Format 2 of the key log: the approvals of a `recover` (social recovery), every forged variant,
+//! the guardian head an approval names, and the comparison of the three ways to check a
+//! guardian's approval (`docs-src/identity/format-2-guardian-check.md`). The `guard`, the
+//! format rules and the policy are in `recover_rules.rs`.
 #![cfg(all(feature = "build", feature = "format-2"))]
 
 mod format2;
@@ -9,546 +10,18 @@ use ad4m_identity_core::build;
 use ad4m_identity_core::recovery::approval_statement;
 use ad4m_identity_core::{
     event_hash, fold, fold_json, fold_json_with, fold_with, import, import_with, verify_recover,
-    verify_signed, Approval, ChainError, ChainLookup, Event, FoldError, FormatError,
-    GuardianPolicy, Hash, ImportOutcome, KelChain, KelPolicy, KeyListing, LogLookup, LookupError,
-    Op, RecoverStatement, APPROVAL_DOMAIN, EVENT_MAX_BYTES,
+    Approval, ChainError, ChainLookup, Event, FoldError, FormatError, GuardianHead, ImportOutcome,
+    KelChain, KelPolicy, KeyListing, LogLookup, LookupError, Op, RecoverStatement, APPROVAL_DOMAIN,
+    EVENT_MAX_BYTES,
 };
-use format2::{logs_of, mk, sk, Person, World};
+use format2::{
+    changed, checked, events_with, format2_enc, logs_of, mk, sk, structure, with_approvals, Person,
+    World,
+};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
-
-fn policy_error(e: ChainError<FoldError>) -> FoldError {
-    match e {
-        ChainError::Policy(e) => e,
-        other => panic!("not a policy error: {other:?}"),
-    }
-}
-
-/// The structure rules only: the raw chain of the log, as a store appends.
-fn structure(owner: &Person, event: &Event) -> Result<KelChain, FoldError> {
-    let mut chain = owner.chain.clone();
-    chain
-        .append(&KelPolicy, event)
-        .map(|_| chain)
-        .map_err(policy_error)
-}
-
-/// The structure rules, then the approvals against the guardians' logs.
-fn checked(
-    owner: &Person,
-    logs: &BTreeMap<String, KelChain>,
-    event: &Event,
-) -> Result<KelChain, FoldError> {
-    let chain = structure(owner, event)?;
-    verify_recover(&chain, &ChainLookup::new(logs))?;
-    Ok(chain)
-}
-
-fn events_with(owner: &Person, last: &Event) -> Vec<Event> {
-    let mut events = owner.events.clone();
-    events.push(last.clone());
-    events
-}
-
-/// `event` with its op changed by `f`, signed again by the new master (as `recover` is).
-fn changed(owner: &Person, honest: &Event, f: impl FnOnce(&mut Op)) -> Event {
-    let mut event = honest.clone();
-    f(&mut event.op);
-    event.proof.clear();
-    let id = owner.chain.state().next_master_id();
-    let (new, _) = owner.recovery_target();
-    build::cosign(&mut event, &id, &new).unwrap();
-    event
-}
-
-fn with_approvals(owner: &Person, honest: &Event, f: impl FnOnce(&mut Vec<Approval>)) -> Event {
-    changed(owner, honest, |op| match op {
-        Op::Recover { approvals, .. } => f(approvals),
-        _ => unreachable!(),
-    })
-}
-
-/// An owner `ada` that committed to `policy` (the same DID as the world's owner).
-fn guarded_by(policy: &GuardianPolicy) -> Person {
-    let mut owner = Person::new("ada");
-    owner.add_device();
-    owner.guard(policy);
-    owner
-}
-
-// ---- guard ------------------------------------------------------------------------------------
-
-#[test]
-fn a_guard_commits_the_log_to_a_policy_hash() {
-    let world = World::new();
-    let state = world.owner.chain.state();
-    let hash = ad4m_identity_core::policy_hash(&world.policy).unwrap();
-    assert_eq!(state.recovery.as_ref(), Some(&hash));
-    assert_eq!(state.guard_seq, Some(2));
-    assert_eq!(state.format, 2);
-    // The hash is multihash(JCS(policy)) and hides the guardians: the event holds only the hash.
-    let guard = world.owner.events.last().unwrap();
-    assert_eq!(guard.format, "coasys/2");
-    let text = serde_json::to_string(guard).unwrap();
-    for g in &world.policy.guardians {
-        assert!(!text.contains(g));
-    }
-    assert!(matches!(&guard.op, Op::Guard { recovery } if recovery == &hash));
-}
-
-#[test]
-fn a_later_guard_replaces_the_commitment() {
-    let mut world = World::new();
-    let mut other = world.policy.clone();
-    other.threshold = 3;
-    world.owner.guard(&other);
-    let state = world.owner.chain.state();
-    assert_eq!(
-        state.recovery,
-        Some(ad4m_identity_core::policy_hash(&other).unwrap())
-    );
-    assert_eq!(state.guard_seq, Some(3));
-    // The first policy no longer opens a recover.
-    let event = world.recover_by(&[0, 2]);
-    assert_eq!(
-        structure(&world.owner, &event).unwrap_err(),
-        FoldError::PolicyHashMismatch
-    );
-}
-
-#[test]
-fn a_guard_needs_the_master_key_and_no_other_key() {
-    let world = World::new();
-    let hash = ad4m_identity_core::policy_hash(&world.policy).unwrap();
-    // by a device key
-    let mut event = build::guard_unsigned(&world.owner.chain, &hash).unwrap();
-    build::cosign(&mut event, "d1", &world.owner.dev()).unwrap();
-    assert_eq!(
-        structure(&world.owner, &event).unwrap_err(),
-        FoldError::MissingProof("m0".into())
-    );
-    // by a key that is no key of the log
-    let mut event = build::guard_unsigned(&world.owner.chain, &hash).unwrap();
-    build::cosign(&mut event, "m0", &sk("thief")).unwrap();
-    assert_eq!(
-        structure(&world.owner, &event).unwrap_err(),
-        FoldError::BadProof("m0".into())
-    );
-    // a hash that is no multihash
-    let mut event = build::guard_unsigned(&world.owner.chain, &"nonsense".to_string()).unwrap();
-    build::cosign(&mut event, "m0", &world.owner.master).unwrap();
-    assert!(matches!(
-        structure(&world.owner, &event).unwrap_err(),
-        FoldError::Format(FormatError::BadHash(_))
-    ));
-}
-
-// ---- format rules -----------------------------------------------------------------------------
-
-#[test]
-fn the_first_format_2_event_links_to_the_format_1_hash_before_it() {
-    let world = World::new();
-    let events = &world.owner.events;
-    assert_eq!(events[1].format, "coasys/1");
-    let guard = &events[2];
-    assert_eq!(guard.format, "coasys/2");
-    assert_eq!(guard.prev.as_ref(), Some(&event_hash(&events[1]).unwrap()));
-    // The format-1 events keep their hashes: format 2 changes no earlier hash.
-    let hashes = world.owner.chain.hashes();
-    for (event, hash) in events.iter().zip(hashes) {
-        assert_eq!(&event_hash(event).unwrap(), hash);
-    }
-    // The hash of an event is the hash of its JCS without the proof, in both formats.
-    let mut bare = guard.clone();
-    bare.proof.clear();
-    assert_eq!(event_hash(&bare).unwrap(), event_hash(guard).unwrap());
-}
-
-#[test]
-fn guard_and_recover_belong_to_format_2_only() {
-    let world = World::new();
-    // On the wire: format 1 has no such op.
-    let mut value = serde_json::to_value(world.owner.events.last().unwrap()).unwrap();
-    value["format"] = json!("coasys/1");
-    assert!(matches!(
-        Event::from_json(&value).unwrap_err(),
-        FoldError::Format(FormatError::UnknownOp(op)) if op == "guard"
-    ));
-    // As a value of the type: the fold refuses the op under a format-1 event.
-    let mut young = Person::new("ada");
-    young.add_device();
-    let mut event = young.guard_event(&world.policy);
-    event.format = "coasys/1".into();
-    event.proof.clear();
-    build::cosign(&mut event, "m0", &young.master).unwrap();
-    assert_eq!(
-        structure(&young, &event).unwrap_err(),
-        FoldError::OpNotInFormat {
-            op: "guard",
-            format: "coasys/1".into()
-        }
-    );
-    // A format-2 event may not carry a member that the op does not have.
-    let mut value = serde_json::to_value(world.owner.events.last().unwrap()).unwrap();
-    value["extra"] = json!(1);
-    assert!(matches!(
-        Event::from_json(&value).unwrap_err(),
-        FoldError::Format(FormatError::UnknownField(f)) if f == "extra"
-    ));
-}
-
-#[test]
-fn the_format_never_decreases() {
-    let mut world = World::new();
-    // A format-1 rotate after the guard.
-    let mut event = world.owner.rotate_event(&[]);
-    assert_eq!(
-        event.format, "coasys/2",
-        "the builder follows the log's format"
-    );
-    event.format = "coasys/1".into();
-    event.proof.clear();
-    build::cosign(&mut event, "m1", &world.owner.pending.0).unwrap();
-    assert_eq!(
-        structure(&world.owner, &event).unwrap_err(),
-        FoldError::FormatDecrease { from: 2, to: 1 }
-    );
-    // The same rotate in format 2 is accepted, and the log stays in format 2.
-    world.owner.rotate(&[]);
-    assert_eq!(world.owner.chain.state().format, 2);
-}
-
-#[test]
-fn a_log_opens_in_format_1() {
-    let world = World::new();
-    let mut value = serde_json::to_value(&world.owner.events[0]).unwrap();
-    value["format"] = json!("coasys/2");
-    let err = fold_json(&[value]).unwrap_err();
-    let ChainError::Policy(FoldError::Format(version)) = err else {
-        panic!("not a format error");
-    };
-    assert_eq!(
-        version,
-        FormatError::Version {
-            format: "coasys/2".into(),
-            seq: Some(0)
-        }
-    );
-    // At seq 0 it is not a later format of an identity that exists.
-    assert_eq!(version.later_format(), None);
-}
-
-#[test]
-fn a_rotate_by_the_committed_next_key_is_accepted_at_any_seq() {
-    let mut world = World::new();
-    // after the guard
-    world.owner.rotate(&[]);
-    assert_eq!(world.owner.events.last().unwrap().format, "coasys/2");
-    assert_eq!(world.owner.chain.state().masters.len(), 2);
-    // and again, and after more adds
-    world.owner.add_device();
-    world.owner.rotate(&["d1"]);
-    assert_eq!(world.owner.chain.state().masters.len(), 3);
-    // A format-2 rotate may end the log, as in format 1.
-    let event = {
-        let owner = &world.owner;
-        build::rotate(&owner.chain, &owner.pending.0, &owner.pending.1, None, &[]).unwrap()
-    };
-    let chain = structure(&world.owner, &event).unwrap();
-    assert!(chain.state().ended);
-}
-
-#[test]
-fn a_rotate_by_the_words_leaves_a_guard_in_place() {
-    // A known gap, pinned: the 12 words rotate the master, and the guard of the master before
-    // it stays in force. The guardians then still recover the identity from the words' holder.
-    let mut world = World::new();
-    let before = world.owner.chain.state().recovery.clone();
-    world.owner.rotate(&[]);
-    assert_eq!(world.owner.chain.state().recovery, before);
-    assert!(before.is_some());
-}
-
-// ---- recover: the accepted path ---------------------------------------------------------------
-
-#[test]
-fn a_recover_by_enough_guardians_hands_the_identity_to_a_new_master() {
-    let mut world = World::new();
-    let logs = world.logs();
-    let did = world.owner.did();
-    let event = world.recover_by(&[0, 2]);
-    let (new, next) = world.owner.recovery_target();
-    let mut chain = world.owner.chain.clone();
-    let outcome = import_with(
-        &mut chain,
-        std::slice::from_ref(&event),
-        &ChainLookup::new(&logs),
-    )
-    .unwrap();
-    assert!(matches!(outcome, ImportOutcome::Appended { .. }));
-    let state = chain.state();
-    // The DID stays, the new master is in force, the old master and every device key ended.
-    assert_eq!(state.did, did);
-    assert_eq!(state.format, 2);
-    assert_eq!(state.masters.len(), 2);
-    assert_eq!(state.masters[0].revoked, Some(3));
-    assert_eq!(state.current_master().unwrap().sign, mk(&new));
-    assert_eq!(state.current_master().unwrap().id, "m1");
-    assert_eq!(state.next.as_ref(), Some(&next));
-    for id in ["d1", "d2"] {
-        assert_eq!(state.keys[id].unlinked, Some(3), "{id}");
-        assert!(state.key_valid_at(id, 2));
-        assert!(!state.key_valid_at(id, 3));
-        // unlinked, never revoked: what the keys signed before stays valid
-        assert_eq!(state.keys[id].revoked, None);
-    }
-    // The policy is revealed, so the commitment is spent.
-    assert_eq!(state.recovery, None);
-    assert_eq!(state.guard_seq, None);
-    assert_eq!(state.recovers.len(), 1);
-    // The event round-trips through JSON and folds the same through the checked entry.
-    let value = serde_json::to_value(&event).unwrap();
-    assert_eq!(Event::from_json(&value).unwrap(), event);
-    let events = events_with(&world.owner, &event);
-    let again = fold_with(&events, &ChainLookup::new(&logs)).unwrap();
-    assert_eq!(again.hashes(), chain.hashes());
-    assert_eq!(
-        serde_json::to_value(again.state()).unwrap(),
-        serde_json::to_value(state).unwrap()
-    );
-    // The new master works the log, and the old master does not.
-    world.owner.push(event);
-    world.owner.took_recover();
-    let id = world.owner.add_device();
-    assert_eq!(id, "d3");
-    let mut stale = build::add_unsigned(
-        &world.owner.chain,
-        ad4m_identity_core::DeviceKey {
-            id: "d4".into(),
-            sign: mk(&sk("late")),
-            enc: format2_enc(),
-            life: ad4m_identity_core::KeyLife::Standing,
-        },
-        "offer",
-        "z3coSig",
-    )
-    .unwrap();
-    build::cosign(&mut stale, "m1", &sk("ada master 0")).unwrap();
-    assert!(structure(&world.owner, &stale).is_err());
-    // And the new master's committed next key rotates, in format 2.
-    world.owner.rotate(&[]);
-    assert_eq!(world.owner.chain.state().masters.len(), 3);
-}
-
-fn format2_enc() -> String {
-    ad4m_identity_core::encode_x25519_multikey(&{
-        let mut key = ad4m_hash_chain::sha256(b"enc late");
-        key[31] &= 0x7f;
-        key
-    })
-}
-
-#[test]
-fn every_guardian_may_approve() {
-    let world = World::new();
-    let logs = world.logs();
-    let event = world.recover_by(&[0, 1, 2]);
-    checked(&world.owner, &logs, &event).unwrap();
-}
-
-#[test]
-fn a_recover_cannot_follow_a_recover_without_a_new_guard() {
-    let mut world = World::new();
-    let logs = world.logs();
-    let event = world.recover_by(&[0, 2]);
-    let first_approvals = match &event.op {
-        Op::Recover { approvals, .. } => approvals.clone(),
-        _ => unreachable!(),
-    };
-    world.owner.push(event);
-    world.owner.took_recover();
-    // The policy is revealed and the commitment spent.
-    let again = world.recover_by(&[0, 2]);
-    assert_eq!(
-        structure(&world.owner, &again).unwrap_err(),
-        FoldError::NoGuardians
-    );
-    // A new master guards afresh, and the first recover's approvals do not carry over: they
-    // sign the old head and the old new master.
-    world.owner.guard(&world.policy);
-    let replay = world.owner.recover_event(&world.policy, first_approvals);
-    let chain = structure(&world.owner, &replay).unwrap();
-    assert!(matches!(
-        verify_recover(&chain, &ChainLookup::new(&logs)).unwrap_err(),
-        FoldError::ApprovalBadSignature(_)
-    ));
-    // Fresh approvals work.
-    let fresh = world.recover_by(&[1, 2]);
-    checked(&world.owner, &logs, &fresh).unwrap();
-}
-
-// ---- recover: the policy ----------------------------------------------------------------------
-
-#[test]
-fn a_policy_that_breaks_a_rule_is_refused_when_the_recover_reveals_it() {
-    let world = World::new();
-    let g = world.refs();
-    let owner_did = world.owner.did();
-    let cases: Vec<(&str, GuardianPolicy, FoldError)> = vec![
-        (
-            "threshold 0",
-            {
-                let mut p = world.policy.clone();
-                p.threshold = 0;
-                p
-            },
-            FoldError::ThresholdOutOfRange {
-                threshold: 0,
-                guardians: 3,
-            },
-        ),
-        (
-            "threshold above the guardians",
-            {
-                let mut p = world.policy.clone();
-                p.threshold = 4;
-                p
-            },
-            FoldError::ThresholdOutOfRange {
-                threshold: 4,
-                guardians: 3,
-            },
-        ),
-        (
-            "no guardians",
-            {
-                let mut p = world.policy.clone();
-                p.guardians.clear();
-                p.threshold = 1;
-                p
-            },
-            FoldError::ThresholdOutOfRange {
-                threshold: 1,
-                guardians: 0,
-            },
-        ),
-        (
-            "a duplicate guardian",
-            {
-                let mut p = world.policy.clone();
-                p.guardians = vec![g[0].did(), g[0].did(), g[1].did()];
-                p.guardians.sort();
-                p
-            },
-            FoldError::DuplicateGuardian(g[0].did()),
-        ),
-        (
-            "guardians out of order",
-            {
-                let mut p = world.policy.clone();
-                p.guardians.reverse();
-                p
-            },
-            FoldError::GuardiansNotSorted,
-        ),
-        (
-            "the owner is a guardian",
-            {
-                let mut p = world.policy.clone();
-                p.guardians[0] = owner_did.clone();
-                p.guardians.sort();
-                p
-            },
-            FoldError::OwnerIsGuardian,
-        ),
-        (
-            "a guardian that is no DID",
-            {
-                let mut p = world.policy.clone();
-                p.guardians = vec!["did:key:z6Mkbare".into(), g[0].did()];
-                p.guardians.sort();
-                p
-            },
-            FoldError::GuardianNotDid("did:key:z6Mkbare".into()),
-        ),
-        (
-            "a bad salt",
-            {
-                let mut p = world.policy.clone();
-                p.salt = "short".into();
-                p
-            },
-            FoldError::Format(FormatError::BadSalt("short".into())),
-        ),
-    ];
-    for (name, policy, want) in cases {
-        // The guard accepts any hash: the policy stays private until the recover reveals it.
-        let owner = guarded_by(&policy);
-        let event = owner.honest_recover(&policy, &[g[0], g[1]]);
-        assert_eq!(structure(&owner, &event).unwrap_err(), want, "{name}");
-    }
-}
-
-#[test]
-fn a_recover_reveals_the_policy_the_log_committed_to() {
-    let world = World::new();
-    let g = world.refs();
-    // a policy that differs in one number
-    let mut other = world.policy.clone();
-    other.delay_s += 1;
-    let event = world.owner.honest_recover(&other, &[g[0], g[2]]);
-    assert_eq!(
-        structure(&world.owner, &event).unwrap_err(),
-        FoldError::PolicyHashMismatch
-    );
-    // a policy with another salt
-    let mut other = world.policy.clone();
-    other.salt = format2::salt_of("another");
-    let event = world.owner.honest_recover(&other, &[g[0], g[2]]);
-    assert_eq!(
-        structure(&world.owner, &event).unwrap_err(),
-        FoldError::PolicyHashMismatch
-    );
-    // a log with no guard at all
-    let mut bare = Person::new("ada");
-    bare.add_device();
-    let event = bare.honest_recover(&world.policy, &[g[0], g[2]]);
-    assert_eq!(
-        structure(&bare, &event).unwrap_err(),
-        FoldError::NoGuardians
-    );
-}
-
-#[test]
-fn the_policy_hash_is_the_jcs_multihash_of_the_camel_case_policy() {
-    let policy = GuardianPolicy {
-        guardians: vec!["did:scid:coasys:1:a".into()],
-        threshold: 1,
-        delay_s: 5,
-        salt: "s".into(),
-    };
-    let value = serde_json::to_value(&policy).unwrap();
-    assert_eq!(
-        value,
-        json!({"guardians": ["did:scid:coasys:1:a"], "threshold": 1, "delayS": 5, "salt": "s"})
-    );
-    let text = ad4m_hash_chain::canonical_json(&value).unwrap();
-    assert_eq!(
-        text,
-        r#"{"delayS":5,"guardians":["did:scid:coasys:1:a"],"salt":"s","threshold":1}"#
-    );
-    assert_eq!(
-        ad4m_identity_core::policy_hash(&policy).unwrap(),
-        ad4m_hash_chain::hash_bytes(text.as_bytes())
-    );
-    // A policy with an unknown member does not parse.
-    let mut bad = value;
-    bad["extra"] = json!(1);
-    assert!(serde_json::from_value::<GuardianPolicy>(bad).is_err());
-}
 
 // ---- recover: the approvals -------------------------------------------------------------------
 
@@ -599,6 +72,7 @@ fn the_approvals_must_meet_the_threshold_with_distinct_guardians() {
         a[1] = Approval {
             guardian: world.owner.did(),
             key_id: "d1".into(),
+            head: world.owner.guardian_head(),
             sig: bs58::encode([0u8; 64]).into_string(),
         };
     });
@@ -630,7 +104,7 @@ fn a_forged_approval_is_refused_by_the_guardians_logs() {
 
     // The signature is the thief's, under the guardian's name and key id.
     let impostor = with_approvals(&world.owner, &honest, |a| {
-        let statement = approval_statement(&world.owner.chain, &mk(&new), &next);
+        let statement = statement_of(&world, g[0], &mk(&new), &next);
         a[0].sig =
             bs58::encode(build::sign_domain(APPROVAL_DOMAIN, &statement, &sk("thief")).unwrap())
                 .into_string();
@@ -642,7 +116,7 @@ fn a_forged_approval_is_refused_by_the_guardians_logs() {
 
     // A signature in another domain (a link signature of the same key) does not count.
     let wrong_domain = with_approvals(&world.owner, &honest, |a| {
-        let statement = approval_statement(&world.owner.chain, &mk(&new), &next);
+        let statement = statement_of(&world, g[0], &mk(&new), &next);
         let sig = build::sign_domain("coasys:link", &statement, &g[0].dev()).unwrap();
         a[0].sig = bs58::encode(sig).into_string();
     });
@@ -674,14 +148,8 @@ fn a_forged_approval_is_refused_by_the_guardians_logs() {
 
     // An approval signed by the guardian's own master key under a master id: not a device key.
     let by_master = with_approvals(&world.owner, &honest, |a| {
-        let statement = approval_statement(&world.owner.chain, &mk(&new), &next);
-        a[0] = ad4m_identity_core::recovery::sign_approval(
-            &statement,
-            &g[0].did(),
-            "m0",
-            &g[0].master,
-        )
-        .unwrap();
+        let statement = statement_of(&world, g[0], &mk(&new), &next);
+        a[0] = ad4m_identity_core::recovery::sign_approval(&statement, "m0", &g[0].master).unwrap();
     });
     assert_eq!(
         checked(&world.owner, &logs, &by_master).unwrap_err(),
@@ -689,40 +157,215 @@ fn a_forged_approval_is_refused_by_the_guardians_logs() {
     );
 }
 
+/// The statement `guardian` signs for a `recover` of the world's owner now, at its own head.
+fn statement_of(
+    world: &World,
+    guardian: &Person,
+    new_master: &ad4m_identity_core::Multikey,
+    next: &ad4m_identity_core::Hash,
+) -> RecoverStatement {
+    approval_statement(
+        &world.owner.chain,
+        &guardian.did(),
+        &guardian.guardian_head(),
+        new_master,
+        next,
+    )
+}
+
+/// `honest` with the approval of `guardian` replaced by `approval`.
+fn replacing(world: &World, honest: &Event, guardian: &Person, approval: Approval) -> Event {
+    with_approvals(&world.owner, honest, |a| {
+        let at = a.iter().position(|x| x.guardian == guardian.did()).unwrap();
+        a[at] = approval;
+    })
+}
+
+/// The guardian `g` after `end` appended its events: ends its key `d1` in one of three ways.
+type EndWay = (&'static str, fn(&mut Person));
+
+fn ended_ways() -> Vec<EndWay> {
+    fn revoke(p: &mut Person) {
+        p.revoke(&["d1"]);
+    }
+    fn unlink(p: &mut Person) {
+        let event = build::unlink(&p.chain, &p.master, &"d1".to_string()).unwrap();
+        p.push(event);
+    }
+    fn end_log(p: &mut Person) {
+        let event = build::rotate(&p.chain, &p.pending.0, &p.pending.1, None, &[]).unwrap();
+        p.push(event);
+    }
+    vec![
+        ("revoked", revoke),
+        ("unlinked", unlink),
+        ("log ended", end_log),
+    ]
+}
+
 #[test]
-fn an_approval_of_a_guardian_whose_key_ended_is_refused() {
+fn an_approval_made_after_the_guardians_key_ended_is_refused() {
     let world = World::new();
     let honest = world.recover_by(&[0, 2]);
     let g = world.refs();
-    // revoked
-    let mut revoked = g[2].clone();
-    revoked.revoke(&["d1"]);
-    let mut logs = world.logs();
-    logs.insert(revoked.did(), revoked.chain.clone());
+    for (how, end) in ended_ways() {
+        let mut ended = g[0].clone();
+        end(&mut ended);
+        // The approval names the head at which the key had ended.
+        let (new, next) = world.owner.recovery_target();
+        let late = world.owner.approval(&ended, &mk(&new), &next);
+        assert_eq!(late.head, ended.guardian_head(), "{how}");
+        let event = replacing(&world, &honest, g[0], late);
+        let mut logs = world.logs();
+        logs.insert(ended.did(), ended.chain.clone());
+        assert_eq!(
+            checked(&world.owner, &logs, &event).unwrap_err(),
+            FoldError::GuardianKeyRevoked(g[0].did()),
+            "{how}"
+        );
+    }
+}
+
+#[test]
+fn an_approval_made_before_the_guardians_key_ended_stays_valid() {
+    let world = World::new();
+    let honest = world.recover_by(&[0, 2]);
+    let g = world.refs();
+    for (how, end) in ended_ways() {
+        // The guardian approved at its head, and ended the key after it.
+        let mut ended = g[0].clone();
+        end(&mut ended);
+        let mut logs = world.logs();
+        logs.insert(ended.did(), ended.chain.clone());
+        checked(&world.owner, &logs, &honest).unwrap_or_else(|e| panic!("{how}: {e:?}"));
+    }
+}
+
+#[test]
+fn the_guardian_head_is_inside_what_the_guardian_signs() {
+    let mut world = World::new();
+    let head_a = world.guardians[0].guardian_head();
+    world.guardians[0].add_device();
+    let head_b = world.guardians[0].guardian_head();
+    assert_ne!(head_a, head_b);
+    let logs = world.logs();
+    let (new, next) = world.owner.recovery_target();
+    let g = world.refs();
+    // Both heads list the key `d1`, so an approval at the older head holds.
+    let at_a = world.owner.approval_at(g[0], &head_a, &mk(&new), &next);
+    assert_eq!(at_a.head, head_a);
+    let honest = world.recover_by(&[0, 2]);
+    let event = replacing(&world, &honest, g[0], at_a.clone());
+    checked(&world.owner, &logs, &event).unwrap();
+    // The statement the guardian signs holds the head, bound to the guardian's DID.
+    let statement = approval_statement(&world.owner.chain, &g[0].did(), &head_a, &mk(&new), &next);
+    assert_eq!(statement.guardian, g[0].did());
+    assert_eq!(statement.guardian_head, head_a);
+    let value = serde_json::to_value(&statement).unwrap();
+    assert_eq!(value["guardianHead"]["seq"], head_a.seq);
+    assert_eq!(value["guardianHead"]["hash"], json!(head_a.hash));
+    // Another head in the same log, written into the approval, breaks the signature.
+    let moved = replacing(&world, &honest, g[0], {
+        let mut a = at_a;
+        a.head = head_b;
+        a
+    });
     assert_eq!(
-        checked(&world.owner, &logs, &honest).unwrap_err(),
-        FoldError::GuardianKeyRevoked(g[2].did())
+        checked(&world.owner, &logs, &moved).unwrap_err(),
+        FoldError::ApprovalBadSignature(g[0].did())
     );
-    // unlinked
-    let mut unlinked = g[0].clone();
-    let event = build::unlink(&unlinked.chain, &unlinked.master, &"d1".to_string()).unwrap();
-    unlinked.push(event);
-    let mut logs = world.logs();
-    logs.insert(unlinked.did(), unlinked.chain.clone());
-    assert_eq!(
-        checked(&world.owner, &logs, &honest).unwrap_err(),
-        FoldError::GuardianKeyRevoked(g[0].did())
-    );
-    // a guardian log that ended
-    let mut ended = g[0].clone();
-    let event = build::rotate(&ended.chain, &ended.pending.0, &ended.pending.1, None, &[]).unwrap();
-    ended.push(event);
-    let mut logs = world.logs();
-    logs.insert(ended.did(), ended.chain.clone());
-    assert_eq!(
-        checked(&world.owner, &logs, &honest).unwrap_err(),
-        FoldError::GuardianKeyRevoked(g[0].did())
-    );
+    // The head must be in the approval: an unknown member of the approval does not parse.
+    let mut value = serde_json::to_value(&honest).unwrap();
+    value["approvals"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("head");
+    assert!(Event::from_json(&value).is_err());
+}
+
+#[test]
+fn a_head_that_is_not_in_the_guardians_log_is_refused() {
+    let world = World::new();
+    let honest = world.recover_by(&[0, 2]);
+    let g = world.refs();
+    let logs = world.logs();
+    let (new, next) = world.owner.recovery_target();
+    let head = g[0].guardian_head();
+    let other_hash = event_hash(&honest).unwrap();
+    let beyond = GuardianHead {
+        seq: head.seq + 5,
+        hash: head.hash.clone(),
+    };
+    let wrong_hash = GuardianHead {
+        seq: head.seq,
+        hash: other_hash,
+    };
+    // A fork: the guardian's log from the same prefix with another event at the same seq.
+    let mut fork = g[0].clone();
+    fork.add_device();
+    let forked = fork.guardian_head();
+    let mut real = g[0].clone();
+    real.revoke(&["d1"]);
+    assert_eq!(forked.seq, real.guardian_head().seq);
+    assert_ne!(forked.hash, real.guardian_head().hash);
+    for (name, head, logs) in [
+        ("beyond the log", beyond, logs.clone()),
+        ("a hash of no event of the log", wrong_hash, logs.clone()),
+        ("the head of a fork", forked, {
+            let mut l = logs.clone();
+            l.insert(real.did(), real.chain.clone());
+            l
+        }),
+    ] {
+        // Signed by the right key over the right statement: only the head is wrong.
+        let approval = world.owner.approval_at(g[0], &head, &mk(&new), &next);
+        let event = replacing(&world, &honest, g[0], approval);
+        assert_eq!(
+            checked(&world.owner, &logs, &event).unwrap_err(),
+            FoldError::GuardianHeadNotInLog(g[0].did()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_lookup_is_asked_about_the_head_the_approval_names() {
+    use std::cell::RefCell;
+    struct Recording<'a> {
+        inner: ChainLookup<'a>,
+        asked: RefCell<Vec<(String, String, GuardianHead)>>,
+    }
+    impl LogLookup for Recording<'_> {
+        fn key_listed(
+            &self,
+            did: &str,
+            key_id: &str,
+            at_head: &GuardianHead,
+        ) -> Result<KeyListing, LookupError> {
+            self.asked
+                .borrow_mut()
+                .push((did.into(), key_id.into(), at_head.clone()));
+            self.inner.key_listed(did, key_id, at_head)
+        }
+    }
+    let world = World::new();
+    let honest = world.recover_by(&[0, 2]);
+    let logs = world.logs();
+    let chain = structure(&world.owner, &honest).unwrap();
+    let lookup = Recording {
+        inner: ChainLookup::new(&logs),
+        asked: RefCell::new(Vec::new()),
+    };
+    verify_recover(&chain, &lookup).unwrap();
+    let g = world.refs();
+    let mut want: Vec<(String, String, GuardianHead)> = [g[0], g[2]]
+        .iter()
+        .map(|p| (p.did(), "d1".to_string(), p.guardian_head()))
+        .collect();
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut asked = lookup.asked.into_inner();
+    asked.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(asked, want);
 }
 
 #[test]
@@ -749,7 +392,7 @@ fn a_guardian_the_lookup_cannot_give_refuses_the_recover() {
             &self,
             _: &str,
             _: &str,
-            _: Option<&Hash>,
+            _: &GuardianHead,
         ) -> Result<KeyListing, LookupError> {
             Err(LookupError("store down".into()))
         }
@@ -764,32 +407,45 @@ fn a_guardian_the_lookup_cannot_give_refuses_the_recover() {
 #[test]
 fn the_chain_lookup_answers_by_head() {
     let mut guardian = Person::new("bo");
-    let at_incept = guardian.chain.head().hash;
-    guardian.revoke(&["d1"]);
+    let at_incept = guardian.guardian_head();
+    guardian.add_device();
+    let before_revoke = guardian.guardian_head();
+    guardian.revoke(&["d2"]);
+    let at_revoke = guardian.guardian_head();
     let logs = logs_of(&[&guardian]);
     let lookup = ChainLookup::new(&logs);
     let did = guardian.did();
+    // The key `d2` was not yet added at the incept.
+    assert_eq!(
+        lookup.key_listed(&did, "d2", &at_incept).unwrap(),
+        KeyListing::Unlisted
+    );
+    // Revoked after the head: valid at the head.
     assert!(matches!(
-        lookup.key_listed(&did, "d1", Some(&at_incept)).unwrap(),
+        lookup.key_listed(&did, "d2", &before_revoke).unwrap(),
         KeyListing::Valid { .. }
     ));
+    // Revoked at the head: ended.
     assert_eq!(
-        lookup.key_listed(&did, "d1", None).unwrap(),
+        lookup.key_listed(&did, "d2", &at_revoke).unwrap(),
         KeyListing::Revoked
     );
+    // A head the log does not hold.
+    let wrong = GuardianHead {
+        seq: at_revoke.seq,
+        hash: before_revoke.hash.clone(),
+    };
     assert_eq!(
-        lookup
-            .key_listed(&did, "d1", Some(&"Qmnotahead".to_string()))
-            .unwrap(),
-        KeyListing::LogUnavailable
+        lookup.key_listed(&did, "d2", &wrong).unwrap(),
+        KeyListing::HeadNotInLog
     );
     assert_eq!(
-        lookup.key_listed(&did, "d7", None).unwrap(),
+        lookup.key_listed(&did, "d7", &at_revoke).unwrap(),
         KeyListing::Unlisted
     );
     assert_eq!(
         lookup
-            .key_listed("did:scid:coasys:1:other", "d1", None)
+            .key_listed("did:scid:coasys:1:other", "d1", &at_revoke)
             .unwrap(),
         KeyListing::LogUnavailable
     );
@@ -1110,61 +766,6 @@ fn option_2_refuses_a_forged_approval_in_every_checked_entry_point() {
     let raw = structure(&world.owner, &forged).unwrap();
     assert_eq!(raw.state().recovers.len(), 1);
     assert_eq!(verify_recover(&raw, &lookup).unwrap_err(), want);
-}
-
-/// Option 3 (each approval carries evidence: the guardian's log at the time of approval) as a
-/// model on the public API. The evidence proves that the key was listed at the time; it cannot
-/// show that the guardian revoked it since, and a log of evidence does not fit an event.
-#[test]
-fn option_3_accepts_an_approval_of_a_key_the_guardian_has_since_revoked() {
-    fn option_3_accepts(
-        statement: &RecoverStatement,
-        approval: &Approval,
-        evidence: &[Value],
-    ) -> bool {
-        let Ok(chain) = fold_json(evidence) else {
-            return false;
-        };
-        let logs = BTreeMap::from([(chain.state().did.clone(), chain)]);
-        let Ok(KeyListing::Valid { sign }) =
-            ChainLookup::new(&logs).key_listed(&approval.guardian, &approval.key_id, None)
-        else {
-            return false;
-        };
-        let sig = bs58::decode(&approval.sig).into_vec().unwrap_or_default();
-        approval.guardian == chain_did(evidence)
-            && verify_signed(APPROVAL_DOMAIN, statement, &sign, &sig)
-    }
-    fn chain_did(evidence: &[Value]) -> String {
-        fold_json(evidence).unwrap().state().did.clone()
-    }
-
-    let world = World::new();
-    let g = world.refs();
-    let (new, next) = world.owner.recovery_target();
-    let statement = approval_statement(&world.owner.chain, &mk(&new), &next);
-    // The guardian's device is stolen. The thief signs an approval; the evidence is the
-    // guardian's log as it was before the guardian revoked the key.
-    let stale_evidence = g[0].json();
-    let thief_approval = world.owner.approval(g[0], &mk(&new), &next);
-    assert!(option_3_accepts(
-        &statement,
-        &thief_approval,
-        &stale_evidence
-    ));
-    // The guardian then revokes the key. Option 3 cannot know: the evidence is the thief's to give.
-    let mut revoked = g[0].clone();
-    revoked.revoke(&["d1"]);
-    let mut logs = world.logs();
-    logs.insert(revoked.did(), revoked.chain.clone());
-    let honest = world.recover_by(&[0, 2]);
-    // Option 2 asks the log of the guardian and refuses.
-    assert_eq!(
-        checked(&world.owner, &logs, &honest).unwrap_err(),
-        FoldError::GuardianKeyRevoked(g[0].did())
-    );
-    // Evidence made of a log that is not the guardian's does not pass either.
-    assert!(!option_3_accepts(&statement, &thief_approval, &g[1].json()));
 }
 
 #[test]

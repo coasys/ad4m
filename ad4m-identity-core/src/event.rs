@@ -57,12 +57,15 @@ pub enum Op {
     Unlink { unlink: KeyId },
     /// `unlink` lists device keys the rotation drops: each is unlinked at this seq, as by an
     /// `unlink` event (never revoked: links it made earlier stay valid). Left out of the JSON
-    /// when empty; an explicit `"unlink": []` is refused.
+    /// when empty; an explicit `"unlink": []` is refused. `recovery` (format 2 only; left out of
+    /// the JSON when absent) replaces the guardian policy hash at once; a rotate without it keeps
+    /// the hash the log holds.
     Rotate {
         master: Multikey,
         salt: String,
         next: Option<Hash>,
         unlink: Vec<KeyId>,
+        recovery: Option<Hash>,
     },
     /// Format 2. Commits the log to a guardian policy: `recovery` is the hash of the policy
     /// ([`crate::policy_hash`]); the policy itself stays private until a `recover` reveals it.
@@ -199,12 +202,16 @@ impl Serialize for Event {
                 salt,
                 next,
                 unlink,
+                recovery,
             } => {
                 map.serialize_entry("master", master)?;
                 map.serialize_entry("salt", salt)?;
                 map.serialize_entry("next", next)?;
                 if !unlink.is_empty() {
                     map.serialize_entry("unlink", unlink)?;
+                }
+                if let Some(recovery) = recovery {
+                    map.serialize_entry("recovery", recovery)?;
                 }
             }
             Op::Guard { recovery } => map.serialize_entry("recovery", recovery)?,
@@ -391,6 +398,7 @@ impl Event {
             "add" => &["add", "offer", "coSig"],
             "revoke" => &["revoke", "since"],
             "unlink" => &["unlink"],
+            "rotate" if number >= 2 => &["master", "salt", "next", "unlink", "recovery"],
             "rotate" => &["master", "salt", "next", "unlink"],
             _ => return Err(format_err(FormatError::UnknownOp(op_name))),
         };
@@ -446,6 +454,10 @@ impl Event {
                         }
                         list
                     }
+                },
+                recovery: match map.get("recovery") {
+                    None => None,
+                    Some(_) => Some(string(map, "recovery")?),
                 },
             },
         };

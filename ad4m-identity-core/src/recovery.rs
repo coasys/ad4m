@@ -10,6 +10,10 @@
 //! - [`verify_recover`] checks each approval against the guardian's log through a [`LogLookup`].
 //!   [`crate::import_with`] and [`crate::fold_with`] call it; [`crate::import`] and
 //!   [`crate::fold`] refuse every log that holds a `recover`, so no caller of those can skip it.
+//!
+//! An approval names the head of the guardian's own log, and the guardian signs it. The lookup
+//! confirms that the head is in that log, and answers for the key as of that head: a key ended
+//! at or before the head is refused, a key ended after it is accepted.
 
 use ad4m_hash_chain::{canonical_json, hash_bytes, Hash, Multikey};
 use serde::{Deserialize, Serialize};
@@ -88,8 +92,21 @@ pub struct Approval {
     pub guardian: String,
     /// A device key of that guardian (`d<n>`).
     pub key_id: KeyId,
+    /// The head of the guardian's log at which the guardian signed. The key is checked at this
+    /// head, not at the head of any later day.
+    pub head: GuardianHead,
     /// base58btc of the 64-byte signature over [`approval_bytes`].
     pub sig: String,
+}
+
+/// A head of a guardian's log: the seq of an event and its hash. An approval names it, so a
+/// verifier checks the guardian's key as the log showed it then; the hash must be the hash of the
+/// event at that seq in the guardian's log (a head of a fork is not a head).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GuardianHead {
+    pub seq: u64,
+    pub hash: Hash,
 }
 
 /// What a guardian signs: one `recover` of one log at one head, to one new master key and one
@@ -103,6 +120,10 @@ pub struct RecoverStatement {
     pub prev: Hash,
     pub new_master: Multikey,
     pub next: Hash,
+    /// The DID of the guardian that signs.
+    pub guardian: String,
+    /// The head of the guardian's log at which the guardian signs.
+    pub guardian_head: GuardianHead,
 }
 
 /// The bytes a guardian's device key signs: `JCS(statement + {"domain": "coasys:recover-approval"})`.
@@ -128,12 +149,14 @@ pub struct AppliedRecover {
 
 impl AppliedRecover {
     /// What each of its approvals signed, for the log `scid`.
-    pub fn statement(&self, scid: &str) -> RecoverStatement {
+    pub fn statement(&self, scid: &str, approval: &Approval) -> RecoverStatement {
         RecoverStatement {
             scid: scid.to_string(),
             prev: self.prev.clone(),
             new_master: self.new_master.clone(),
             next: self.next.clone(),
+            guardian: approval.guardian.clone(),
+            guardian_head: approval.head.clone(),
         }
     }
 }
@@ -175,14 +198,22 @@ pub(crate) fn check_approvals(
 /// What a guardian's log says about one key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyListing {
-    /// The log lists the key as a device key that speaks for the person, and it is not ended.
+    /// At the head asked for, the log lists the key as a device key that speaks for the person,
+    /// and no event at or before that head ended it. A later `revoke`, `unlink` or `recover`
+    /// does not change this answer: an approval stays valid after the key ends, as an anchored
+    /// link verdict does.
     Valid { sign: Multikey },
-    /// The log listed the key and has ended it (revoked, unlinked, or the log ended).
+    /// The log listed the key and an event at or before the head ended it (revoked, unlinked, or
+    /// the log ended).
     Revoked,
-    /// The log does not list the key as a device key that speaks for the person.
+    /// At the head asked for, the log does not list the key as a device key that speaks for the
+    /// person.
     Unlisted,
-    /// The lookup holds no log of that DID (or none at the head asked for).
+    /// The lookup holds no log of that DID.
     LogUnavailable,
+    /// The lookup holds a log of that DID, and the head asked for is not in it: no event with
+    /// that hash at that seq (a fork, or a head the lookup does not hold yet).
+    HeadNotInLog,
 }
 
 /// The lookup itself failed (a store that cannot be reached, a corrupt cache). It is not an
@@ -194,14 +225,15 @@ pub struct LookupError(pub String);
 /// Where a verifier finds a guardian's key. The verifier decides how much it trusts the logs
 /// behind it: a store resolves and folds the guardian's log itself.
 pub trait LogLookup {
-    /// What the log of `did` says about its key `key_id` at the head with hash `at_head`
-    /// (`None`: the latest head the lookup holds). [`verify_recover`] asks with `None`: a key
-    /// ended since the approval does not count.
+    /// What the log of `did` says about its key `key_id` at the head `at_head`. The lookup must
+    /// first confirm that `at_head` is in the log (the event at `at_head.seq` has the hash
+    /// `at_head.hash`) and answer [`KeyListing::HeadNotInLog`] when it is not. The key is then
+    /// read as of that head: an event after it does not change the answer.
     fn key_listed(
         &self,
         did: &str,
         key_id: &str,
-        at_head: Option<&Hash>,
+        at_head: &GuardianHead,
     ) -> Result<KeyListing, LookupError>;
 }
 
@@ -222,18 +254,19 @@ impl LogLookup for ChainLookup<'_> {
         &self,
         did: &str,
         key_id: &str,
-        at_head: Option<&Hash>,
+        at_head: &GuardianHead,
     ) -> Result<KeyListing, LookupError> {
         let Some(chain) = self.logs.get(did).filter(|c| c.state().did == did) else {
             return Ok(KeyListing::LogUnavailable);
         };
-        let at = match at_head {
-            None => chain.head().seq,
-            Some(hash) => match chain.hashes().iter().position(|h| h == hash) {
-                Some(seq) => seq as u64,
-                None => return Ok(KeyListing::LogUnavailable),
-            },
-        };
+        let in_log = usize::try_from(at_head.seq)
+            .ok()
+            .and_then(|seq| chain.hashes().get(seq))
+            .is_some_and(|hash| *hash == at_head.hash);
+        if !in_log {
+            return Ok(KeyListing::HeadNotInLog);
+        }
+        let at = at_head.seq;
         let state = chain.state();
         // A master key signs log events only; a device key signs for the person.
         let Some(record) = state.keys.get(key_id) else {
@@ -253,14 +286,13 @@ impl LogLookup for ChainLookup<'_> {
 }
 
 /// Checks the approvals of every `recover` in `chain` against the guardians' logs. Each approval
-/// must verify: a listed, unended device key of the named guardian, and a signature over the
-/// statement of that `recover`. Fails closed: a guardian whose log the lookup cannot give, or
-/// a lookup that fails, refuses the `recover`.
+/// must verify: its head is in the guardian's log, a device key of the guardian is listed and
+/// not ended at that head, and the signature covers the statement of that `recover` (which
+/// names the guardian and the head). Fails closed: a guardian whose log or head the lookup
+/// cannot give, or a lookup that fails, refuses the `recover`.
 ///
-/// It reads the state of the chain only, so any verifier can call it on a chain it holds. A key
-/// that a guardian ended after the `recover` was appended fails this check for a verifier that
-/// asks later; a verifier checks a new `recover` once, when it imports it
-/// ([`crate::import_with`]).
+/// A key that ends at the head or before it refuses the approval; a key that ends after it does
+/// not, so the check gives the same answer on every later day.
 pub fn verify_recover(chain: &KelChain, lookup: &dyn LogLookup) -> Result<(), FoldError> {
     check_recovers(chain, 0, lookup)
 }
@@ -273,9 +305,8 @@ pub(crate) fn check_recovers(
 ) -> Result<(), FoldError> {
     let state = chain.state();
     for recover in state.recovers.iter().skip(skip) {
-        let statement = recover.statement(&state.scid);
         for approval in &recover.approvals {
-            check_approval(lookup, &statement, approval)?;
+            check_approval(lookup, &recover.statement(&state.scid, approval), approval)?;
         }
     }
     Ok(())
@@ -287,7 +318,7 @@ fn check_approval(
     approval: &Approval,
 ) -> Result<(), FoldError> {
     let listing = lookup
-        .key_listed(&approval.guardian, &approval.key_id, None)
+        .key_listed(&approval.guardian, &approval.key_id, &approval.head)
         .map_err(|e| FoldError::GuardianLookupFailed(e.0))?;
     let sign = match listing {
         KeyListing::Valid { sign } => sign,
@@ -299,6 +330,9 @@ fn check_approval(
         }
         KeyListing::LogUnavailable => {
             return Err(FoldError::GuardianLogUnavailable(approval.guardian.clone()))
+        }
+        KeyListing::HeadNotInLog => {
+            return Err(FoldError::GuardianHeadNotInLog(approval.guardian.clone()))
         }
     };
     // A rule that depends on the guardian itself (only a person may be a guardian: an open
@@ -316,6 +350,8 @@ fn check_approval(
 #[cfg(feature = "build")]
 pub fn approval_statement(
     chain: &KelChain,
+    guardian: &str,
+    guardian_head: &GuardianHead,
     new_master: &Multikey,
     next: &Hash,
 ) -> RecoverStatement {
@@ -324,6 +360,8 @@ pub fn approval_statement(
         prev: chain.head().hash,
         new_master: new_master.clone(),
         next: next.clone(),
+        guardian: guardian.to_string(),
+        guardian_head: guardian_head.clone(),
     }
 }
 
@@ -331,14 +369,14 @@ pub fn approval_statement(
 #[cfg(feature = "build")]
 pub fn sign_approval(
     statement: &RecoverStatement,
-    guardian: &str,
     key_id: &str,
     signer: &dyn crate::build::Signer,
 ) -> Result<Approval, DomainError> {
     let signature = crate::build::sign_domain(APPROVAL_DOMAIN, statement, signer)?;
     Ok(Approval {
-        guardian: guardian.to_string(),
+        guardian: statement.guardian.clone(),
         key_id: key_id.to_string(),
+        head: statement.guardian_head.clone(),
         sig: bs58::encode(signature).into_string(),
     })
 }

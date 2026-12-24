@@ -22,6 +22,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{watch, Notify};
 
+// Cargo unifies features: any crate in one build that turns on `format-2` of the identity core
+// turns it on for the store too, and the store would then append a format-2 log it has no
+// pending table, delay or approval lookup for. The store takes format 2 only by its own feature.
+const _: () = assert!(
+    !ad4m_identity_core::KNOWS_FORMAT_2 || cfg!(feature = "format-2"),
+    "ad4m-identity-core has `format-2` on, but identity-store does not: turn on the store's own `format-2` feature, or build without the core feature"
+);
+
 pub mod agents;
 pub mod db;
 pub mod error;

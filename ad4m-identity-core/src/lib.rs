@@ -68,7 +68,8 @@ pub use keys::{
 pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use recovery::{
     approval_bytes, policy_hash, verify_recover, AppliedRecover, Approval, ChainLookup,
-    GuardianPolicy, KeyListing, LogLookup, LookupError, RecoverStatement, APPROVAL_DOMAIN,
+    GuardianHead, GuardianPolicy, KeyListing, LogLookup, LookupError, RecoverStatement,
+    APPROVAL_DOMAIN,
 };
 pub use state::{KeyRecord, KeyState};
 #[cfg(feature = "build")]
@@ -81,12 +82,18 @@ pub const FORMAT: &str = "coasys/1";
 /// with the `format-2` feature (spike); without it, `coasys/2` is a later format (`Format(Version)`).
 pub const FORMAT_2: &str = "coasys/2";
 
+/// Whether this build of the crate accepts format 2 (the `format-2` feature). Cargo turns a
+/// feature on for every crate of one build when any crate asks for it, so a crate that must
+/// never accept format 2 unless it opted in checks this constant at compile time (the store:
+/// `identity-store/src/lib.rs`).
+pub const KNOWS_FORMAT_2: bool = cfg!(feature = "format-2");
+
 /// The number of a format this build accepts: 1 for `coasys/1`, 2 for `coasys/2` with the
 /// `format-2` feature; `None` for any other string.
 pub fn format_number(format: &str) -> Option<u32> {
     match format {
         FORMAT => Some(1),
-        FORMAT_2 if cfg!(feature = "format-2") => Some(2),
+        FORMAT_2 if KNOWS_FORMAT_2 => Some(2),
         _ => None,
     }
 }

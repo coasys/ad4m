@@ -278,7 +278,8 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   read; `salt` is 16 random bytes in base58btc. The policy stays private. A later `guard`
   replaces the commitment.
 - **`recover`.** `{"op":"recover","policy":<policy>,"newMaster":<key>,"next":<hash>,
-  "approvals":[{"guardian":<DID>,"keyId":<id>,"sig":<base58btc>}],"unlink":[<key id>]}`. It has
+  "approvals":[{"guardian":<DID>,"keyId":<id>,"head":{"seq":<n>,"hash":<hash>},
+  "sig":<base58btc>}],"unlink":[<key id>]}`. It has
   no proof by a key of this log. Its one proof is by `newMaster`, with id `m<n>` of the master
   that it adds. The fold checks, in this order: a `guard` is in force; the hash of `policy`
   equals the latest `recovery`; the policy is valid; the approvals are by distinct guardians of
@@ -286,15 +287,26 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   Ed25519 key; `unlink` lists exactly the device keys that are active before the event; the proof.
   The event ends every device key (at its seq, as `unlink`), ends the master, adds `newMaster`
   with commitment `next`, and clears the `guard`. The DID stays.
-- **Approval.** A guardian signs `JCS({scid, prev, newMaster, next})` in the domain
+- **Approval.** A guardian signs
+  `JCS({scid, prev, newMaster, next, guardian, guardianHead})` in the domain
   `coasys:recover-approval` (section 16) with a device key. The statement names the identity,
-  the head that the recover follows and the new keys, so an approval does not carry to another
-  identity, another head or another new master. A verifier gets the guardian's log (a
-  `LogLookup`) and checks that the key is a device key of the guardian that is listed and not
-  ended, and that the signature is valid. The fold checks the structure only; the guardians' logs
-  are checked by `verify_recover` (see `format-2-guardian-check.md`).
+  the head that the recover follows, the new keys, the guardian and the guardian's own log head
+  (`guardianHead`, `{seq, hash}`; the approval carries the same `head`). So an approval does not
+  carry to another identity, another head, another new master or another guardian. A verifier
+  gets the guardian's log (a `LogLookup`) and asks `key_listed(guardian, keyId, head)`. The log
+  must contain `head` at its `seq` (else `GuardianHeadNotInLog`; a head of a fork is not in the
+  log). The key must be a device key that the log listed at `head.seq` (added at or before it,
+  not a bot key, not a sign-in key). A key that the guardian revoked or unlinked at a seq up to
+  `head.seq` is refused (`GuardianKeyRevoked`). A key revoked after `head.seq` stays valid for
+  this approval. The fold checks the structure only; the guardians' logs are checked by
+  `verify_recover` (see `format-2-guardian-check.md`).
 - **`rotate`.** A `rotate` by the committed next key stays valid at any seq, also after a
-  `guard`: the 12 words win every race. A `rotate` does not clear a `guard`.
+  `guard`: the 12 words win every race. A format-1 `rotate` does not change a `guard`. A
+  format-2 `rotate` may have the member `recovery` (a hash, as in `guard`): then the policy
+  hash is replaced at once by that value, and the former `guard` is void; without the member
+  the hash stays. A `rotate` with `recovery` is a format-2 event: a `coasys/1` event with the member
+  is refused as an unknown member, and a fold of it under format 1 gives `OpNotInFormat`. A holder of the 12 words so replaces a thief's `guard` in the same event
+  that takes the identity back.
 
 ## 6. Key validity
 
