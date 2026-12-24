@@ -29,7 +29,6 @@ const GUARDIANS = ["guardian-1", "guardian-2", "guardian-3", "guardian-4", "read
 const CHANGE_DELAY_S = 5;
 const RECOVER_DELAY_S = 10;
 const SETTINGS = {
-    ACCEPT_FORMAT_2: "true",
     CHANGE_DELAY_S: String(CHANGE_DELAY_S),
     MIN_RECOVER_DELAY_S: "5",
     MAX_RECOVER_DELAY_S: "60",

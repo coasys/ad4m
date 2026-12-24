@@ -122,7 +122,7 @@ export function buildIdentityTools({
     const features = ["ad4m-identity-client/ws", "ad4m-identity-client/test-vault"];
     if (testClock) features.push("identity-store/test-clock");
     // `format2` turns key log format 2 (guardians and recovery) on in the executor, the store and
-    // the holder; the store still takes it only with `ACCEPT_FORMAT_2` set.
+    // the holder. The build is the only gate: a store built with `format-2` always accepts it.
     if (format2) features.push("identity-store/format-2", "ad4m/format-2", "ad4m-identity-client/format-2");
     // One invocation with `ad4m`, as CI builds them: only `ad4m`'s graph vendors OpenSSL.
     execSync(
@@ -147,7 +147,7 @@ export class IdentityStore {
         return path.join(this.dir, "store.sqlite");
     }
 
-    /** `settings` are added to the store's environment (`CHANGE_DELAY_S`, `ACCEPT_FORMAT_2`, ...). */
+    /** `settings` are added to the store's environment (`CHANGE_DELAY_S`, `MIN_RECOVER_DELAY_S`, ...). */
     static async start(dir: string, port: number, settings: Record<string, string> = {}): Promise<IdentityStore> {
         rmSync(dir, { recursive: true, force: true });
         mkdirSync(dir, { recursive: true });

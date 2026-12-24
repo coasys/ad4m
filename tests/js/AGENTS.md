@@ -32,8 +32,8 @@ names the missing feature. `scripts/social-demo.ts` runs the cast for a human an
 
 The store and the executors are built with the `format-2` features (`identity-store/format-2`,
 `ad4m/format-2`, `ad4m-identity-client/format-2`), so the social suites read and write key log
-format 2. `Cast.start(names, dir, { storeSettings })` sets the store's env (`ACCEPT_FORMAT_2`,
-`CHANGE_DELAY_S`, `MIN_RECOVER_DELAY_S`, `MAX_RECOVER_DELAY_S`). `cast.addExecutor(name, initArgs,
+format 2. `Cast.start(names, dir, { storeSettings })` sets the store's env (`CHANGE_DELAY_S`,
+`MIN_RECOVER_DELAY_S`, `MAX_RECOVER_DELAY_S`); format 2 itself has no setting, the build decides. `cast.addExecutor(name, initArgs,
 { executable, env, custodyCredential, credential })` starts one more executor, with no holder: for a
 device that joins later, or an executor of another build (`executable`).
 
