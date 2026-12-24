@@ -2004,3 +2004,37 @@ async fn the_registry_reads_the_newest_adoption_link() {
     perspective.forget_derived_shapes();
     assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
 }
+
+/// While a class points at two shape nodes (a move that has not synced), the
+/// registry reads the rule of the current node, as the pass does: a newer
+/// adoption link on the other node does not hide it.
+#[tokio::test]
+async fn the_registry_reads_the_rule_of_the_current_shape_node() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    let signer = TestSigner::generate();
+    let now = chrono::Utc::now();
+    use crate::perspectives::shacl_parser::{ADOPTION_PREDICATE as ADOPTION, SHAPE_PREDICATE};
+    // `ns://NoteShape` is the current node (`current_shape_uri` takes the smallest).
+    for (source, predicate, target, age) in [
+        ("ns://NoteShape", ADOPTION, "literal:string:never", 120),
+        ("ns://Note", SHAPE_PREDICATE, "ns://ZNoteShape", 90),
+        ("ns://ZNoteShape", ADOPTION, "literal:string:auto", 60),
+    ] {
+        let mut link = LinkExpression::from(signer.sign_at(
+            Link {
+                source: source.to_string(),
+                predicate: Some(predicate.to_string()),
+                target: target.to_string(),
+            },
+            now - chrono::Duration::seconds(age),
+        ));
+        link.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&link).unwrap();
+    }
+    perspective.forget_derived_shapes();
+    assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
+}

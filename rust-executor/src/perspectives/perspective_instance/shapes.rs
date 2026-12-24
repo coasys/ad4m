@@ -24,8 +24,9 @@ use ts_rs::TS;
 use super::PerspectiveInstance;
 use crate::agent::AgentContext;
 use crate::perspectives::shacl_parser::{
-    canonical_json, class_name_of, is_own_link, newest_counting_adoption, shape_from_links,
-    shape_links, SHACLShape, ShapeNode, ADOPTION_PREDICATE, SHAPE_PREDICATE, SUBJECT_CLASS,
+    canonical_json, class_name_of, current_shape_uri, is_own_link, newest_counting_adoption,
+    shape_from_links, shape_links, SHACLShape, ShapeNode, ADOPTION_PREDICATE, SHAPE_PREDICATE,
+    SUBJECT_CLASS,
 };
 use crate::perspectives::sparql_store::canonical_target;
 use crate::perspectives::sparql_store::EvalStop;
@@ -166,8 +167,23 @@ impl PerspectiveInstance {
                     .collect::<BTreeSet<Triple>>(),
             );
             // The shape reads the rule the pass reads: the newest adoption
-            // link that counts, whatever others the store holds.
-            let ruling = newest_counting_adoption(&stored).cloned();
+            // link that counts on the current shape node, whatever others the
+            // store holds (a class points at two nodes while a move syncs).
+            let current = current_shape_uri(
+                stored
+                    .iter()
+                    .filter(|l| {
+                        l.data.source == target_class
+                            && l.data.predicate.as_deref() == Some(SHAPE_PREDICATE)
+                    })
+                    .map(|l| l.data.target.as_str()),
+            );
+            let on_current: Vec<DecoratedLinkExpression> = stored
+                .iter()
+                .filter(|l| Some(l.data.source.as_str()) == current)
+                .cloned()
+                .collect();
+            let ruling = newest_counting_adoption(&on_current).cloned();
             let links: Vec<Link> = stored
                 .into_iter()
                 .filter(|l| !is_adoption(&l.data.predicate) || ruling.as_ref() == Some(l))

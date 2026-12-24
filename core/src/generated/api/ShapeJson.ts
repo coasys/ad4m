@@ -39,9 +39,11 @@ parent_shapes?: Array<string>,
  */
 abstract?: boolean, 
 /**
- * What an interpretation pass does with items it finds of this class:
- * `auto` or `never`; absent or any other value is `ask`. Emitted as one
- * [`ADOPTION_PREDICATE`] link on the shape node. See
- * `perspectives::interpretation::adoption`.
+ * What an interpretation pass does with items it finds of this class.
+ * `auto` or `never` is emitted as one [`ADOPTION_PREDICATE`] link on the
+ * shape node; `ask` emits none and, registered, removes the stored link.
+ * Absent leaves the stored rule untouched: the rule is the space's
+ * choice, not the app's code. A shape read back carries the rule stored.
+ * See `perspectives::interpretation::adoption`.
  */
 adoption?: string, };
