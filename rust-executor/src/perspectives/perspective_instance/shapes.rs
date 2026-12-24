@@ -97,7 +97,7 @@ impl PerspectiveInstance {
                 .get_links_by_source(&EvalStop::none(), source)?
                 .into_iter()
                 .filter(|l| {
-                    l.counts()
+                    l.authorizes()
                         && l.data
                             .predicate
                             .as_deref()
