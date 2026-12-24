@@ -67,9 +67,9 @@ pub use keys::{
 };
 pub use policy::{newer_format_message, FoldError, FormatError, KelPolicy};
 pub use recovery::{
-    approval_bytes, policy_hash, verify_recover, AppliedRecover, Approval, ChainLookup,
-    GuardianHead, GuardianPolicy, KeyListing, LogLookup, LookupError, RecoverStatement,
-    APPROVAL_DOMAIN,
+    approval_bytes, policy_hash, verify_recover, verify_recovers_from, AppliedRecover, Approval,
+    ChainLookup, GuardianHead, GuardianPolicy, KeyListing, LogLookup, LookupError,
+    RecoverStatement, APPROVAL_DOMAIN,
 };
 pub use state::{KeyRecord, KeyState};
 #[cfg(feature = "build")]
@@ -209,9 +209,9 @@ pub fn import_with(
     lookup: &dyn LogLookup,
 ) -> Result<ImportOutcome<Event>, ChainError<FoldError>> {
     let mut trial = chain.clone();
-    let before = trial.state().recovers.len();
+    let first_new = chain.head().seq.saturating_add(1);
     let outcome = ad4m_hash_chain::import(&mut trial, &KelPolicy, events)?;
-    recovery::check_recovers(&trial, before, lookup).map_err(ChainError::Policy)?;
+    recovery::verify_recovers_from(&trial, first_new, lookup).map_err(ChainError::Policy)?;
     *chain = trial;
     Ok(outcome)
 }

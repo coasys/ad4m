@@ -105,6 +105,8 @@ pub enum InboxError {
     Master(u32),
     #[error("the message is older than its kind lives")]
     Expired,
+    #[error("a pending notice is written by the identity store: read it with check_notice")]
+    Notice,
     #[error("{0}")]
     Domain(#[from] DomainError),
 }
@@ -122,6 +124,7 @@ impl InboxError {
             InboxError::Ticket(_) => "ticket",
             InboxError::Master(_) => "master",
             InboxError::Expired => "expired",
+            InboxError::Notice => "notice",
             InboxError::Domain(_) => "domain",
         }
     }
@@ -206,6 +209,25 @@ pub enum InboxBody {
         /// The Ed25519 secret of that master key, 32 bytes, base58btc.
         secret: MasterSecret,
     },
+    /// A notice from the identity store that a `guard` or a `recover` of the identity changed
+    /// its state in the store's pending table. The store holds no master key: it signs the
+    /// payload with its store key (`by.key_id` is that key, `by.kel_seq` and `by.kel_hash` the
+    /// head the notice speaks about). A device reads it with [`check_notice`] against the store
+    /// keys it trusts, shows it, and learns the truth from the store's list of pending events,
+    /// never from the notice alone.
+    #[serde(rename_all = "camelCase")]
+    PendingNotice {
+        /// The identity, bare.
+        scid: String,
+        /// The pending event: the hash of the event.
+        id: String,
+        /// `guard` or `recover`.
+        kind: String,
+        /// `pending`, `appended`, `cancelled` or `failed`.
+        state: String,
+        /// When the store appends the event, in unix milliseconds.
+        due_at_ms: u64,
+    },
 }
 
 impl InboxBody {
@@ -215,6 +237,7 @@ impl InboxBody {
         match self {
             InboxBody::OfferTicket(_) => JOINED_TTL_S,
             InboxBody::Master { .. } => MASTER_TTL_S,
+            InboxBody::PendingNotice { .. } => JOINED_TTL_S,
         }
     }
 }
@@ -263,6 +286,20 @@ impl fmt::Debug for InboxBody {
                 .field("did", did)
                 .field("index", index)
                 .finish_non_exhaustive(),
+            InboxBody::PendingNotice {
+                scid,
+                id,
+                kind,
+                state,
+                due_at_ms,
+            } => f
+                .debug_struct("PendingNotice")
+                .field("scid", scid)
+                .field("id", id)
+                .field("kind", kind)
+                .field("state", state)
+                .field("due_at_ms", due_at_ms)
+                .finish(),
         }
     }
 }
@@ -421,6 +458,9 @@ pub fn check_payload(
     if p.sent_at.saturating_add(p.body.ttl_s()) < now {
         return Err(InboxError::Expired);
     }
+    if matches!(p.body, InboxBody::PendingNotice { .. }) {
+        return Err(InboxError::Notice);
+    }
     // Before the master lookup: a log that is behind may not hold the signing master yet.
     if p.by.kel_seq > chain.head().seq {
         return Err(InboxError::Behind(p.by.kel_seq));
@@ -468,7 +508,40 @@ pub fn check_payload(
                 Accept::Stale
             })
         }
+        InboxBody::PendingNotice { .. } => Err(InboxError::Notice),
     }
+}
+
+/// The checks of a store's pending notice: `to` is `me`, `sentAt` is at most the notice's
+/// [`InboxBody::ttl_s`] before `now`, `by.key_id` is one of `store_keys` (the store keys the
+/// device trusts, `identity.storeKeys`), and its signature verifies over
+/// [`payload_signing_bytes`]. A device with no trusted store key refuses every notice. The notice
+/// is still only a hint: the device reads the store's pending list and checks it against the log.
+/// Any other body is refused as `Malformed`.
+pub fn check_notice(
+    p: &InboxPayload,
+    me: &str,
+    store_keys: &[Multikey],
+    now: u64,
+) -> Result<(), InboxError> {
+    if !matches!(p.body, InboxBody::PendingNotice { .. }) {
+        return Err(malformed("the message is not a pending notice"));
+    }
+    if p.to != me {
+        return Err(InboxError::Recipient);
+    }
+    if p.sent_at.saturating_add(p.body.ttl_s()) < now {
+        return Err(InboxError::Expired);
+    }
+    if !store_keys.iter().any(|k| k == &p.by.key_id) {
+        return Err(InboxError::Signer);
+    }
+    let sig = decode_proof_value(&p.sig).ok_or(InboxError::Signature)?;
+    let signed = json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by });
+    if !verify_signed(INBOX_DOMAIN, &signed, &p.by.key_id, &sig) {
+        return Err(InboxError::Signature);
+    }
+    Ok(())
 }
 
 fn check_ticket(

@@ -17,7 +17,7 @@ use crate::request::Incoming;
 use crate::{Settings, Store, StoreKey};
 
 #[path = "../tests/common/agent.rs"]
-mod agent;
+pub(crate) mod agent;
 
 use agent::{Device, Person, TEST_STORE_SECRET, UNOPENABLE_SEALED};
 
@@ -245,4 +245,70 @@ fn an_inbox_page_reads_the_clock_once_it_holds_the_database_lock() {
     watched.set(Arc::downgrade(&store)).unwrap();
     assert!(store.inbox_list("pre/zAddress", 0).is_ok());
     assert_eq!(*held.lock().unwrap(), [true]);
+}
+
+/// The sweep's append of a pending event is one transaction with its check: a second process
+/// that appends to the log between the sweep's replay and its write waits for the lock, so the
+/// log has exactly one event at the pending event's seq.
+#[cfg(feature = "format-2")]
+#[test]
+fn no_append_commits_between_the_sweeps_check_and_its_write_of_a_pending_event() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let open = |dir: &tempfile::TempDir| {
+        let read = clock.clone();
+        Store::new(
+            Db::open(dir.path().join("store.sqlite")).unwrap(),
+            StoreKey::from_secret(TEST_STORE_SECRET),
+            Arc::new(move || read.load(Ordering::SeqCst)),
+            Settings::default(),
+        )
+    };
+    let store = open(&dir);
+    let alice = Person::new("alice");
+    let gina = Person::new("gina");
+    append(&store, &alice.scid(), &alice.events[0]).unwrap();
+    let other = open(&dir);
+    other
+        .db
+        .lock()
+        .unwrap()
+        .busy_timeout(Duration::ZERO)
+        .unwrap();
+
+    let scid = alice.scid();
+    let guard = alice.guard_event(&Person::policy(&[&gina], 1, 86_400));
+    let body = serde_json::to_vec(&guard).unwrap();
+    store.accept_pending(&scid, &body).unwrap();
+    clock.store(NOW + store.settings.change_delay_s, Ordering::SeqCst);
+
+    // A revoke at the same seq: a rival of the guard.
+    let rival = alice.revoke(&["d1"]);
+    let committed = Arc::new(Mutex::new(None));
+    let (seen, second, id, attempt) = (
+        committed.clone(),
+        other.clone(),
+        scid.clone(),
+        rival.clone(),
+    );
+    *store.after_check.lock().unwrap() = Some(Box::new(move || {
+        *seen.lock().unwrap() = Some(append(&second, &id, &attempt).is_ok());
+    }));
+    assert_eq!(store.sweep_pending().unwrap(), 1);
+    assert_eq!(
+        *committed.lock().unwrap(),
+        Some(false),
+        "the log changed between the sweep's check and its write"
+    );
+    // The guard is in the log, and the rival no longer extends the head.
+    assert_eq!(store.head(&scid).unwrap().unwrap().seq, 1);
+    assert!(append(&other, &scid, &rival).is_err());
+    assert_eq!(store.head(&scid).unwrap().unwrap().seq, 1);
+    assert_eq!(
+        count(&store, "pending WHERE state = 'appended'"),
+        1,
+        "the pending row ends in the transaction of the append"
+    );
 }

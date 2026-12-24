@@ -395,6 +395,9 @@ pub enum InboxWriter {
     Offer { scid: String, offer_id: String },
     /// A joined message: the master key `keyId` of the identity.
     Master { scid: String, key_id: String },
+    /// A message of the store itself (a pending notice): the store key `key` signed it, the
+    /// key that signs the store's heads. The store holds no master key.
+    Store { key: String },
 }
 
 /// One stored inbox message. The store reads only these outer fields.

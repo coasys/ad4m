@@ -13,13 +13,16 @@
 //!
 //! An approval names the head of the guardian's own log, and the guardian signs it. The lookup
 //! confirms that the head is in that log, and answers for the key as of that head: a key ended
-//! at or before the head is refused, a key ended after it is accepted.
+//! at or before the head is refused, a key ended after it is accepted. Only a person may
+//! guard: the answer carries the `Kind` of the guardian's log, and any kind but `Human` is
+//! refused.
 
 use ad4m_hash_chain::{canonical_json, hash_bytes, Hash, Multikey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::domain::{signing_bytes, verify_signed, DomainError};
+use crate::event::Kind;
 use crate::policy::{check_salt, FoldError, FormatError};
 use crate::{scid_of, KelChain, KeyId};
 
@@ -202,7 +205,10 @@ pub enum KeyListing {
     /// and no event at or before that head ended it. A later `revoke`, `unlink` or `recover`
     /// does not change this answer: an approval stays valid after the key ends, as an anchored
     /// link verdict does.
-    Valid { sign: Multikey },
+    ///
+    /// `kind` is the `Kind` of the log's `incept`: only a person's log may guard (the check is
+    /// in [`verify_recover`], so every lookup answers with the kind and none can skip it).
+    Valid { sign: Multikey, kind: Kind },
     /// The log listed the key and an event at or before the head ended it (revoked, unlinked, or
     /// the log ended).
     Revoked,
@@ -281,6 +287,7 @@ impl LogLookup for ChainLookup<'_> {
         }
         Ok(KeyListing::Valid {
             sign: record.sign.clone(),
+            kind: state.kind,
         })
     }
 }
@@ -294,17 +301,20 @@ impl LogLookup for ChainLookup<'_> {
 /// A key that ends at the head or before it refuses the approval; a key that ends after it does
 /// not, so the check gives the same answer on every later day.
 pub fn verify_recover(chain: &KelChain, lookup: &dyn LogLookup) -> Result<(), FoldError> {
-    check_recovers(chain, 0, lookup)
+    verify_recovers_from(chain, 0, lookup)
 }
 
-/// [`verify_recover`] for the `recover` events from index `skip` on (the ones an import added).
-pub(crate) fn check_recovers(
+/// [`verify_recover`] for the `recover` events at seq `from_seq` or later. A host that checked the
+/// earlier ones when it appended them (a store that appends one `recover` at a time) needs only
+/// the guardians' logs of the new one; a verifier that folds a log it never saw uses
+/// [`verify_recover`], which checks them all.
+pub fn verify_recovers_from(
     chain: &KelChain,
-    skip: usize,
+    from_seq: u64,
     lookup: &dyn LogLookup,
 ) -> Result<(), FoldError> {
     let state = chain.state();
-    for recover in state.recovers.iter().skip(skip) {
+    for recover in state.recovers.iter().filter(|r| r.seq >= from_seq) {
         for approval in &recover.approvals {
             check_approval(lookup, &recover.statement(&state.scid, approval), approval)?;
         }
@@ -320,8 +330,8 @@ fn check_approval(
     let listing = lookup
         .key_listed(&approval.guardian, &approval.key_id, &approval.head)
         .map_err(|e| FoldError::GuardianLookupFailed(e.0))?;
-    let sign = match listing {
-        KeyListing::Valid { sign } => sign,
+    let (sign, kind) = match listing {
+        KeyListing::Valid { sign, kind } => (sign, kind),
         KeyListing::Revoked => {
             return Err(FoldError::GuardianKeyRevoked(approval.guardian.clone()))
         }
@@ -335,9 +345,11 @@ fn check_approval(
             return Err(FoldError::GuardianHeadNotInLog(approval.guardian.clone()))
         }
     };
-    // A rule that depends on the guardian itself (only a person may be a guardian: an open
-    // decision) goes here: `KeyListing::Valid` would carry the kind of the guardian's log, and
-    // the rule would refuse with its own `FoldError` before the signature is checked.
+    // Only a person may guard. The policy is a hash until a `recover` reveals it, so no earlier
+    // step can know the kind of a guardian: the rule lives here.
+    if kind != Kind::Human {
+        return Err(FoldError::GuardianNotAPerson(approval.guardian.clone()));
+    }
     let signature = bs58::decode(&approval.sig).into_vec().unwrap_or_default();
     if !verify_signed(APPROVAL_DOMAIN, statement, &sign, &signature) {
         return Err(FoldError::ApprovalBadSignature(approval.guardian.clone()));

@@ -19,7 +19,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/main.rs` | `identity-store [serve]`, `keygen`, `export`, `import`; configuration from the environment |
 | `src/transfer.rs` | `export` (NDJSON, one line per identity) and `import` (replay through `Store::import_log`, `import_agent`, `import_record`) |
 | `src/lib.rs` | `Store` (database, head key, clock, settings, the change signal for waits), `Settings`, `Clock`, `Fault` |
-| `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`, `notes`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
+| `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`, `notes`, `pending`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
 | `src/held.rs` | `HeldLogs`: the folds of recently used logs at their stored heads, bounded, least recently used out; `Store::held_chain`; `fold_bytes_of` (a fold's whole heap and its live part, for the bound and the per-log budget); `state_before` (a log's state before a seq, rebuilt from a later state) |
 | `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the proof-of-work and `vouch-required` gate, and the brake's place) |
 | `src/vouch.rs` | vouching notes: the redeem at the identity services' vouching service, the service key (`VOUCH_KEYS`, or fetched from `GET /api/vouch/key` and kept), the `notes` table, `POST /notes/{scid}`, `vouched` on pages |
@@ -28,7 +28,8 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/inbox.rs` | the device inbox: pre-join and joined writes, reads (`X-Coasys-Inbox` for a pre-join read) and acknowledgements; `purge_ended` and `drop_closed_offer_messages`, which the append and the offer state changes call in their transactions |
 | `src/private.rs` | the private details record: one per identity, versioned, wrapped to exactly the log's readers |
 | `src/request_box.rs` | the request box: post, list, delete |
-| `src/limits.rs` | the identity bucket and, inside it, one bucket per writing key (`take_identity_write`) |
+| `src/pending.rs` | with the feature `format-2`: pending events (see "Pending events"): accept, list, cancel, the sweep that appends them, the guardian lookup, the notices |
+| `src/limits.rs` | the identity bucket and, inside it, one bucket per writing key (`take_identity_write`); with `format-2`, one bucket per identity for pending posts (`take_pending_post`) |
 | `src/agents.rs` | agent records under a `did:key` or a `did:scid`; the store checks the record signature and never reads `profile` (the agent language writes a `did:key` agent's signed AD4M expression there) |
 | `src/head.rs` | `StoreKey` (key file, `keygen`), `sign_head` (the core's `HeadStatement`; executors verify it with the same type) |
 | `src/routes.rs` | the axum router, body limit, CORS, waits, the feed (token compared in constant time) |
@@ -38,6 +39,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `tests/common/mod.rs` | `TestStore`: a real store on a temp file with an injected clock, called through the router |
 | `tests/notes.rs`, `tests/common/vouch.rs` | admission by a vouching token against a local fake vouching service (`common::vouch::VouchServer`: redeem and key routes, spent, failing and corrupt-note switches): a note with event #0, the required and the optional policy, the replayed, spent and unknown token, a service that fails or signs wrongly, the fetched and the configured key, `POST /notes/{scid}` and its signers, `vouched` after a restart, no note on a settled page |
 | `tests/logs.rs`, `tests/offers.rs`, `tests/devices.rs` | the store's acceptance tests: logs, heads, the key index, signed requests, limits and agent records; offers, claims, the state poll and the claim check; the inbox, the record, the request box, the purges, the sweeper and the identity bucket |
+| `tests/pending.rs` | with `format-2`: a guard held for the change delay and appended by the sweep (not before), a guard without the master proof, `guard` and `recover` refused on `/events`, a recover's delay cut to both ends of the store range, cancel by the master and not by a device, a rotate or any append failing the waiting event, the notices (every listed device, no ended key), a restart, `max_pending_per_identity` and the pending bucket, a frozen identity, a guardian log the store lacks, the thief's old guardian head, a guardian that revokes the key before the due time. `src/race_tests.rs` has the race of the sweep's append; `src/guardian_tests.rs` has a guardian that is not a person (`GuardianNotAPerson` from `CurrentGuardians`: the store's JSON parser refuses such a log, so the test swaps the lookup) |
 | `tests/unlink.rs` | `unlink` signed by the key itself or the master, a third device's unlink refused (and a device-signed rival no fork), an unlinked key's requests refused and a revoke after it, the `since` bounds against the store's append time |
 | `tests/held.rs` | the held folds: no replay per request (the inbox, record and request-box writes included), a forged request reads no log, an append's head in force at once (a revoke refuses the key's next write), the bound, rival events (one that does not replay refused on the held fold with no replay), `state_before` against a fold at every seq |
 | `tests/append_copies.rs` | an append copies the held fold once, taken or refused at its last event (a counting allocator) |
@@ -78,6 +80,9 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `POST /requests/{scid}` `{body, expires}` signed by a device key | `201 {id}` · `400 malformed`/`expires`/`canonical` (the body not sent as its JCS) · `403 signer` · `429 identity` (16 open, 4 per posting key, or the bucket) |
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
+| `POST /logs/{scid}/pending` an `Event` (feature `format-2`) | `202 PendingEvent` (a repeat of a waiting event answers it again) · `400` (`not-pending` for an event that is no `guard` or `recover`; `wrong-chain`; a `ChainError` or `FoldError` name, e.g. a guard without the master proof, or `GuardianLogUnavailable`, `GuardianKeyRevoked` and `GuardianNotAPerson` for a recover's approvals) · `404` · `409 {head}` (the event does not extend the head) · `409 forked` (a frozen identity) · `409 key-taken` · `429 identity` (`max_pending_per_identity` waiting, or the pending bucket) |
+| `GET /logs/{scid}/pending` signed (any key of the identity) | `200 [PendingEvent]` (the waiting ones and those that ended in the last 30 days), not public: a waiting `recover` shows the guardians |
+| `POST /logs/{scid}/pending/{id}/cancel` signed by the current master key | `200 PendingEvent` (`cancelled`) · `403 signer` (a device key) · `404` · `409 not-pending {state}` |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
 | `GET /health` | `200 {ok, version, protocol}` (`protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
 
@@ -535,6 +540,18 @@ tests name them by these names.
 | `HELD_LOG_BYTES` | `268435456` (256 MiB) | the most heap the logs held folded in memory take together (`held::held_bytes_of`); at least twice `LOG_FOLD_BYTES`, else `serve` refuses to start |
 | `LOG_FOLD_BYTES` | `16777216` (16 MiB) | the per-log budget: the most heap one log's fold may take without the records of revoked keys, and half the most its whole fold may take; an append past either is `400 log-too-large`, unless all its events are `rotate`s |
 
+With the feature `format-2` the store reads four more. The delay range is settled: 24 hours to 30 days, the owner picks the delay in it, 7 days by default. The cap per identity is a store default.
+
+| Variable | Default | |
+|---|---|---|
+| `CHANGE_DELAY_S` | `604800` (7 days) | how long the store holds a `guard` (settled) |
+| `MIN_RECOVER_DELAY_S` | `86400` (24 h) | the least a `recover` is held: a policy delay below it is raised to it (settled) |
+| `MAX_RECOVER_DELAY_S` | `2592000` (30 days) | the most a `recover` is held: a policy delay above it is cut to it (settled). `serve` refuses to start when the minimum is above the maximum |
+| `MAX_PENDING_PER_IDENTITY` | `8` | the most pending events an identity has waiting at once (`429 identity`); a store default, not a policy of the owner |
+
+There is no setting for format 2 itself: the build decides. A store built with `format-2` always
+accepts format 2, and the default build refuses it.
+
 `serve` prints `identity-store listening on http://<addr> store-key <multikey>` once it listens.
 
 ## Format 2 of the key log (spike)
@@ -542,15 +559,69 @@ tests name them by these names.
 The store has the cargo feature `format-2` (off by default; it turns on `ad4m-identity-core/format-2`).
 Without it the store refuses `coasys/2` with `Version`, also when another crate of the same cargo
 build turned the core's feature on: `src/lib.rs` then fails to compile (`KNOWS_FORMAT_2`), and
-`tests/format_2_opt_in.rs` pins the default build. The store does not check guardians' logs yet
-(it appends through the raw chain, which checks the structure only), so a store built with the
-feature must not be run for real until it calls `verify_recover`. The log rules treat `recover` as a
+`tests/format_2_opt_in.rs` pins the default build. The log rules treat `recover` as a
 rotation of the master (`next_commitment_of`, `indexed_signer`, the supersede rule).
+`POST /logs/{scid}/events` refuses a `guard` and a `recover` (`400 pending-only`): they wait in
+the store first. A `rotate` of format 2 (with `recovery`) appends there at once. `transfer.rs`
+`import` calls `verify_recover` on
+each imported log with the guardians' logs of the same import and of the store (a guardian
+line after the owner's line is fine: the owner's line is retried after the whole input; a
+guardian log that is missing gives `GuardianLogUnavailable`). Export and import carry the
+`pending` rows (`ExportedPending`, with `acceptedAtMs`, `dueAtMs`, state, reason and end time).
+
+### Pending events
+
+A `guard` or a `recover` is posted to `POST /logs/{scid}/pending` and waits in the table
+`pending` (`id` = the event's hash, `scid`, `kind`, the event, `seq`, `accepted_at` and `due_at`
+in unix ms, `state`, `reason`, `ended_at`). It survives a restart with its times.
+
+- **Accept.** The event must extend the stored head and replay on it: a `guard` needs the proof
+  of the current master key, a `recover` the proof of its new master key and the approvals. A
+  `recover` also passes `verify_recovers_from` for its own seq, against the logs of the guardians
+  that approved it and that the store holds (a guardian log the store lacks gives
+  `GuardianLogUnavailable`). A second `recover` of a log needs only the logs of its own
+  guardians. A frozen identity (a fork)
+  refuses both (`409 forked`) and still takes a `rotate` on `/events`. Every check runs before
+  the row is written.
+- **Hold.** A `guard` waits `change_delay_s`. A `recover` waits the delay of its policy, cut to
+  `min_recover_delay_s`..`max_recover_delay_s`: cut, not refused, because the policy and its
+  delay are fixed in the log before the store sees them, so a refusal would strand a recovery
+  made under other limits. `dueAtMs` always shows the real time.
+- **The guardian's head.** `verify_recover` accepts a key that the guardian revoked after the
+  head the approval names. A thief with a guardian's key could name a head from before the
+  guardian revoked it. The store therefore also asks the guardian's log at the head it holds
+  now (`CurrentGuardians`): the key must be valid at the named head and at the current head. Only a person may guard: a guardian whose log is not of kind person refuses the approval (`GuardianNotAPerson`; the policy is a hash until a `recover`, so `guard` cannot check it). A
+  guardian whose log moved on with the key still valid keeps the approval. The sweep asks again
+  at the due time, so a revoke between accept and due fails the append.
+- **Cancel.** `POST …/pending/{id}/cancel` is a signed store request (`X-Coasys-Request`) by
+  the current master key: it binds the id in its path, takes effect at once, and a device key is
+  refused. It is not a `DeviceRequestBody` kind: that is a message the master reads later, and
+  it would need a migration of the request box.
+- **Sweep.** `Store::sweep` (every 60 s in `serve`) appends each event whose `due_at` has come.
+  One transaction holds the replay, the check of the approvals, the append, the key rows, the
+  feed items, the notices and the end of the row (`Store::record_append`, the same tail as an
+  append of `/events`). Each pending event names the head it extends: any other append before
+  that makes every waiting event of the log `failed` in the append's own transaction (a rotate
+  by the words included), and the sweep fails one whose checks no longer hold. Ended rows stay
+  30 days.
+- **Notices.** `InboxBody::PendingNotice {scid, id, kind, state, dueAtMs}` goes to every device
+  key valid at the head (not a bot or sign-in key, and with an `enc` key) when an event is
+  accepted, appended, cancelled or failed, and to no key that ended. The store holds no master
+  key, so it signs the notice with its store key (`StoreKey::sign_notice`; `by.keyId` is the
+  store's multikey, `by.kelSeq` and `by.kelHash` the head the notice speaks about).
+  `inbox::check_notice` takes the store keys the reader trusts and refuses a notice of any other
+  signer, so a reader with no trusted store key refuses it. The row's `writer_key` is `store`
+  and the inbox lists it with the writer `{kind: "store", key}`. A notice is a hint: a device
+  lists `GET /pending` for the truth. Store notices stay when the master rotates, do not count in the 16 messages of
+  the master's room, and an address keeps the newest 8.
+- **Limits.** The bucket `pending:{scid}` (the identity bucket's burst and refill) and
+  `max_pending_per_identity` waiting events per identity.
 
 ## Tests
 
 ```bash
 cargo test -p identity-store
+cargo test -p identity-store --features format-2
 cargo clippy -p identity-store --all-targets -- -D warnings
 cargo fmt -p identity-store --check
 # the agent language suites start this store and drive examples/test_agent.rs:

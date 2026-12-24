@@ -123,11 +123,15 @@ pub enum KeyLife {
     SignIn,
 }
 
-/// The kind of identity. `"group"` is reserved: format 1 refuses it.
+/// The kind of identity. `Human` is a person. `Group` is reserved: the fold refuses an `incept`
+/// that names it (`parse_kind` reads `"human"` only), so no log of that kind exists yet. The
+/// variant exists so that a rule on the kind of a log (only a person may be a guardian) has a
+/// value to refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Human,
+    Group,
 }
 
 impl Entry for Event {

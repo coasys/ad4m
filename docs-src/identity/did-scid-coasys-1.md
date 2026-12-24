@@ -298,8 +298,11 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   log). The key must be a device key that the log listed at `head.seq` (added at or before it,
   not a bot key, not a sign-in key). A key that the guardian revoked or unlinked at a seq up to
   `head.seq` is refused (`GuardianKeyRevoked`). A key revoked after `head.seq` stays valid for
-  this approval. The fold checks the structure only; the guardians' logs are checked by
-  `verify_recover` (see `format-2-guardian-check.md`).
+  this approval. The guardian's log must be of kind person (the `Kind` of its `incept` is
+  `Human`), else `GuardianNotAPerson`; the policy is a hash until a `recover` reveals it, so the
+  rule cannot be checked at `guard`. The fold checks the structure only; the guardians' logs are checked by
+  `verify_recover` (every `recover` of a log) or `verify_recovers_from` (those from a seq on;
+  see `format-2-guardian-check.md`).
 - **`rotate`.** A `rotate` by the committed next key stays valid at any seq, also after a
   `guard`: the 12 words win every race. A format-1 `rotate` does not change a `guard`. A
   format-2 `rotate` may have the member `recovery` (a hash, as in `guard`): then the policy
@@ -307,6 +310,21 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   the hash stays. A `rotate` with `recovery` is a format-2 event: a `coasys/1` event with the member
   is refused as an unknown member, and a fold of it under format 1 gives `OpNotInFormat`. A holder of the 12 words so replaces a thief's `guard` in the same event
   that takes the identity back.
+- **The store holds a `guard` and a `recover`.** The shared identity store does not append them
+  when it gets them. It accepts them on `POST /v1/logs/{scid}/pending` (the event as the body),
+  holds a `guard` for its change delay (7 days by default) and a `recover` for the `delayS` of the
+  policy cut to its own range (24 hours to 30 days by default), and appends the event at that
+  time, in one transaction, after replaying it and checking the approvals of that `recover` again (`verify_recovers_from`:
+  it needs the logs of its own guardians only). The master
+  key cancels a waiting event; any other event that appends first makes it fail. For an
+  approval of the `recover` it checks, the store also asks that the guardian's key is valid at
+  the head of the guardian's log that it holds now, so a thief cannot name a head from before
+  the guardian revoked the key. The store tells the devices of the identity about each change of
+  a waiting event with a `PendingNotice` in their inbox. The store signs it with its store key
+  (`by.keyId` is that key; a reader checks it against the store keys it trusts and refuses it
+  without one) and lists it with the writer kind `store`. A notice is a hint: `GET /pending`
+  gives the truth. The store's import and export carry the waiting events with their times. The fold reads no clock: the delay is the store's rule
+  (`identity-store/AGENTS.md`, "Pending events").
 
 ## 6. Key validity
 
