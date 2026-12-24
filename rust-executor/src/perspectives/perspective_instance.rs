@@ -724,6 +724,10 @@ pub(crate) type MutateGapHook =
 #[cfg(test)]
 pub(crate) type IngestGapHook = Box<dyn FnOnce() + Send>;
 
+/// The parked neighbourhood read `PerspectiveInstance::recovery_read` holds.
+type RecoveryRead =
+    crate::rt::JoinHandle<Result<Option<DecoratedNeighbourhoodExpression>, AnyError>>;
+
 #[derive(Clone)]
 pub struct PerspectiveInstance {
     pub persisted: Arc<PersistedHandle>,
@@ -764,13 +768,7 @@ pub struct PerspectiveInstance {
     /// Promise — the runtime abandons no started call) stays the
     /// perspective's one outstanding read, which the next pass polls again
     /// instead of stacking another.
-    recovery_read: Arc<
-        Mutex<
-            Option<
-                crate::rt::JoinHandle<Result<Option<DecoratedNeighbourhoodExpression>, AnyError>>,
-            >,
-        >,
-    >,
+    recovery_read: Arc<Mutex<Option<RecoveryRead>>>,
     trigger_notification_check: Arc<AtomicBool>,
     trigger_subscription_check: Arc<AtomicBool>,
     /// Predicates of links changed since last subscription check.
@@ -6012,7 +6010,7 @@ impl PerspectiveInstance {
             // `proof.valid == Some(true)` cut every schema reader makes. A
             // definition link a peer sent whose verdict does not count must
             // not decide what an authorised write runs.
-            .filter(|l| l.counts())
+            .filter(|l| l.authorizes())
             .map(|l| l.data.target)
             .min())
     }

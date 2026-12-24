@@ -473,7 +473,9 @@ pub async fn resolve_children_where(
 /// for: everything E says each row holds, merged across the classes it is an
 /// instance of. A row read as one class carries only that class's `children`;
 /// a `Block` that also holds through `has_child` holds both, so `children`,
-/// `links: ["children"]` and `parent: { id }` agree (rule 9).
+/// `links: ["children"]` and `parent: { id }` agree (rule 9). A child row
+/// also carries the link's stored `verdict`, so an `includeUnverified` read
+/// tells `cantCheck`/`flagged` children apart from `invalid` ones.
 ///
 /// `selected` says whether the query returns `children` at all (no
 /// `properties` selection, or one naming it). A row without the key gets it
@@ -520,7 +522,7 @@ pub async fn fill_container_rows(
     // Required patterns before the first OPTIONAL (see `links::attach_links`): after it,
     // oxigraph leaves the joins before the OPTIONALs unkeyed, a cartesian product.
     let sparql = format!(
-        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?person ?byBot WHERE {{
+        r#"SELECT ?source ?predicate ?target ?wireTarget ?author ?timestamp ?wireTimestamp ?proofKey ?proofSig ?proofAnchor ?proofValid ?linkVerdict ?person ?byBot WHERE {{
     {{ {} }}
     {}
     ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
@@ -530,6 +532,7 @@ pub async fn fill_container_rows(
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofSignature> ?proofSig . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofAnchor> ?proofAnchor . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/proofValid> ?proofValid . }}
+    OPTIONAL {{ ?_reifier <ad4m://ontology/linkVerdict> ?linkVerdict . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTarget> ?wireTarget . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/wireTimestamp> ?wireTimestamp . }}
     OPTIONAL {{ ?_reifier <ad4m://ontology/person> ?person . }}
