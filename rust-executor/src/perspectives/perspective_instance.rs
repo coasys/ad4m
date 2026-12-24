@@ -4059,12 +4059,22 @@ impl PerspectiveInstance {
                 batch_id.as_deref(),
             )
             .await;
-        let targets: Vec<String> = existing_order_links
+        // Same split as `collection_append_link`: a Shared write chains on
+        // Shared entries only, and the stamp still outranks every entry this
+        // agent holds, Local ones included.
+        let stamp_targets: Vec<String> = existing_order_links
             .iter()
-            .map(|l| l.data.target.clone())
+            .map(|link| link.data.target.clone())
+            .collect();
+        let stamp_entries =
+            crate::perspectives::ordering::parse_ordering_entries(&stamp_targets, predicate);
+        let chain_targets: Vec<String> = existing_order_links
+            .iter()
+            .filter(|link| ordering_append::ordering_entry_in_chain(&status, link.status.as_ref()))
+            .map(|link| link.data.target.clone())
             .collect();
         let current_entries =
-            crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
+            crate::perspectives::ordering::parse_ordering_entries(&chain_targets, predicate);
 
         let agent_did = crate::agent::did();
         // Same stamp as `collection_append_link`. An append that lands on an
@@ -4072,7 +4082,7 @@ impl PerspectiveInstance {
         // loses to that entry, and reversing two members cycles.
         let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
             chrono::Utc::now().timestamp_millis().max(0) as u64,
-            &current_entries,
+            &stamp_entries,
         );
 
         let entries = if current_entries.is_empty() {

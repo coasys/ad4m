@@ -1343,6 +1343,14 @@ mod tests {
             "the Shared chain keeps B, so C follows B: {entry:?}"
         );
         assert_eq!(status, Some(LinkStatus::Shared));
+        let shared = chain_of_status(&perspective, parent, &LinkStatus::Shared).await;
+        assert_eq!(
+            shared.unwrap_or_else(|why| panic!("peers cannot walk the Shared chain: {why}")),
+            ["we://a", "we://b", "we://c"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
     }
 
     fn store_counted_link(
