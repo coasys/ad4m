@@ -838,6 +838,11 @@ jobs:
           name: Test the free_disk step
           command: bash scripts/ci-free-disk.test.sh
       - run:
+          # Reads the nightly-llm-e2e workflow in this file. No network. A self-hosted
+          # job with its own serial group fails this step.
+          name: Test the nightly serial group
+          command: bash scripts/ci-nightly-serial-group.test.sh
+      - run:
           # Fake executor, local git repo, local HTTP server; about a second. The nightly
           # coasys-spaces job's executor fetch, skip and model check.
           name: Test coasys-spaces.sh
