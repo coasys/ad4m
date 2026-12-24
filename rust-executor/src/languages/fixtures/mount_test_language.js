@@ -15,9 +15,10 @@ let counter = 0;
 // version reported by mountShapes(); setVersion changes it so a remount
 // can be told apart from the first install
 let mountVersion = "2";
-// the classes mountShapes() reports: [{ name, target, nodeShapeUri? }];
+// the classes mountShapes() reports: [{ name, target, nodeShapeUri?, properties? }];
 // setShapes changes them so tests can collide with another mount's names,
-// class IRIs and shape nodes
+// class IRIs and shape nodes; a class's `properties` replaces the default
+// MountThing property set (tests put one class's property node on another's)
 let shapeClasses = [{ name: CLASS, target: "mounttest://MountThing" }];
 // mountSnapshot() throws this message while it is set (setSnapshotFault)
 let snapshotFailure = null;
@@ -167,14 +168,14 @@ export function mountShapes() {
   const update = [{ action: "interact", source: "this", predicate: "update", target: "{}" }];
   return {
     version: mountVersion,
-    shapes: shapeClasses.map(({ name, target, nodeShapeUri }) => ({
+    shapes: shapeClasses.map(({ name, target, nodeShapeUri, properties }) => ({
       name,
       shape: {
         ...(nodeShapeUri ? { node_shape_uri: nodeShapeUri } : {}),
         target_class: target,
         constructor_actions: [{ action: "interact", source: lang + "://class/" + name, predicate: "create", target: "{}" }],
         destructor_actions: [{ action: "interact", source: "this", predicate: "delete", target: "{}" }],
-        properties: [
+        properties: properties ?? [
           { path: "http://www.w3.org/1999/02/22-rdf-syntax-ns#type", name: "type", has_value: target, min_count: 1, max_count: 1 },
           { path: "mounttest://title", name: "title", max_count: 1, writable: true, alias: { TextContent: "text" }, setter: update },
           { path: "mounttest://done", name: "done", max_count: 1, writable: true, setter: update },

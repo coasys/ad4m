@@ -490,6 +490,261 @@ async fn unmount_leaves_nothing_under_the_language() {
     assert!(crate::perspectives::perspectives_for_mount(&lang).is_empty());
 }
 
+/// `a://Thing` property `x.y` and `a://Thing.x` property `y` are the same
+/// property node, `a://Thing.x.y`. Dropping the mounted class must keep
+/// the links the registered class stores on that node.
+#[tokio::test]
+async fn unmount_keeps_a_registered_class_on_a_shared_property_node() {
+    use crate::perspectives::shacl_parser::SHACLShape;
+    let lang = load_mount_test_language().await;
+    let (p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let mut p = p.viewed_as(Some(&crate::agent::did()));
+    p.register_shapes(
+        vec![serde_json::from_value::<SHACLShape>(json!({
+            "target_class": "a://Thing.x",
+            "properties": [{
+                "path": "mounttest://nested",
+                "name": "y",
+                "max_count": 1,
+                "writable": true
+            }]
+        }))
+        .unwrap()],
+        &ctx,
+    )
+    .await
+    .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "setShapes",
+        json!({"shapes": [{
+            "name": "Thing",
+            "target": "a://Thing",
+            "properties": [{
+                "path": "mounttest://shared",
+                "name": "x.y",
+                "max_count": 1,
+                "writable": true
+            }]
+        }]}),
+    )
+    .await
+    .unwrap();
+    p.mount(&lang).await.unwrap();
+
+    p.unmount(&lang).await.unwrap();
+
+    // The surviving class still resolves its property with path and
+    // settings from the shared node.
+    let shape = p.get_shape("a://Thing.x").expect("a://Thing.x dropped");
+    let property = shape
+        .properties
+        .iter()
+        .find(|p| p.name == "y")
+        .expect("property y lost");
+    assert_eq!(property.predicate, "mounttest://nested");
+    let stored = p
+        .shapes(Some(vec!["a://Thing.x".to_string()]))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a://Thing.x unregistered")
+        .shape;
+    let property = stored
+        .properties
+        .iter()
+        .find(|p| p.name.as_deref() == Some("y"))
+        .expect("property y lost");
+    assert_eq!(property.path, "mounttest://nested");
+    assert_eq!(property.max_count, Some(1));
+    assert_eq!(property.writable, Some(true));
+    // The mounted class is gone, and so is every link only it wrote.
+    assert!(p.get_shape("a://Thing").is_err());
+    let node_links = p
+        .get_links(&LinkQuery {
+            source: Some("a://Thing.x.y".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !node_links.iter().any(|l| l.data.target == "mounttest://shared"),
+        "the dropped class's link stayed: {node_links:?}"
+    );
+}
+
+/// The same shared node, the other way around: the registered class is
+/// the outer one, the mounted class `a://Thing.x` is dropped.
+#[tokio::test]
+async fn unmount_keeps_the_outer_class_on_a_shared_property_node() {
+    use crate::perspectives::shacl_parser::SHACLShape;
+    let lang = load_mount_test_language().await;
+    let (p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let mut p = p.viewed_as(Some(&crate::agent::did()));
+    p.register_shapes(
+        vec![serde_json::from_value::<SHACLShape>(json!({
+            "target_class": "a://Thing",
+            "properties": [{
+                "path": "mounttest://shared",
+                "name": "x.y",
+                "max_count": 1,
+                "writable": true
+            }]
+        }))
+        .unwrap()],
+        &ctx,
+    )
+    .await
+    .unwrap();
+    interact(
+        &format!("{lang}://project"),
+        "setShapes",
+        json!({"shapes": [{
+            "name": "Thing.x",
+            "target": "a://Thing.x",
+            "properties": [{
+                "path": "mounttest://nested",
+                "name": "y",
+                "max_count": 1,
+                "writable": true
+            }]
+        }]}),
+    )
+    .await
+    .unwrap();
+    p.mount(&lang).await.unwrap();
+
+    p.unmount(&lang).await.unwrap();
+
+    let shape = p.get_shape("a://Thing").expect("a://Thing dropped");
+    let property = shape
+        .properties
+        .iter()
+        .find(|p| p.name == "x.y")
+        .expect("property x.y lost");
+    assert_eq!(property.predicate, "mounttest://shared");
+    assert!(p.get_shape("a://Thing.x").is_err());
+    let node_links = p
+        .get_links(&LinkQuery {
+            source: Some("a://Thing.x.y".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !node_links.iter().any(|l| l.data.target == "mounttest://nested"),
+        "the dropped class's link stayed: {node_links:?}"
+    );
+}
+
+/// A remount drops the classes the old install held through
+/// `install_mount_shapes`' `dropped` — the same shared-node rule holds on
+/// that path.
+#[tokio::test]
+async fn remount_keeps_a_registered_class_on_a_shared_property_node() {
+    use crate::perspectives::shacl_parser::SHACLShape;
+    let lang = load_mount_test_language().await;
+    let project = format!("{lang}://project");
+    let (p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let mut p = p.viewed_as(Some(&crate::agent::did()));
+    p.register_shapes(
+        vec![serde_json::from_value::<SHACLShape>(json!({
+            "target_class": "a://Thing",
+            "properties": [{
+                "path": "mounttest://shared",
+                "name": "x.y",
+                "max_count": 1,
+                "writable": true
+            }]
+        }))
+        .unwrap()],
+        &ctx,
+    )
+    .await
+    .unwrap();
+    interact(
+        &project,
+        "setShapes",
+        json!({"shapes": [{
+            "name": "Thing.x",
+            "target": "a://Thing.x",
+            "properties": [{
+                "path": "mounttest://nested",
+                "name": "y",
+                "max_count": 1,
+                "writable": true
+            }]
+        }]}),
+    )
+    .await
+    .unwrap();
+    p.mount(&lang).await.unwrap();
+
+    // A new mountShapes version replaces `a://Thing.x` with `a://Other`:
+    // the install drops the old class on the shared node.
+    interact(
+        &project,
+        "setShapes",
+        json!({"shapes": [{"name": "Other", "target": "a://Other", "properties": []}]}),
+    )
+    .await
+    .unwrap();
+    interact(&project, "setVersion", json!({"version": "3"}))
+        .await
+        .unwrap();
+    p.mount(&lang).await.unwrap();
+
+    let shape = p.get_shape("a://Thing").expect("a://Thing dropped");
+    assert!(
+        shape.properties.iter().any(|p| p.name == "x.y"
+            && p.predicate == "mounttest://shared"),
+        "a://Thing lost property x.y"
+    );
+    assert!(p.get_shape("a://Other").is_ok());
+    assert!(p.get_shape("a://Thing.x").is_err());
+}
+
+/// Control: nothing else uses the node — an unmount removes the dropped
+/// class's links on it.
+#[tokio::test]
+async fn unmount_removes_a_property_node_nothing_else_uses() {
+    let lang = load_mount_test_language().await;
+    interact(
+        &format!("{lang}://project"),
+        "setShapes",
+        json!({"shapes": [{
+            "name": "Thing",
+            "target": "a://Thing",
+            "properties": [{
+                "path": "mounttest://shared",
+                "name": "x.y",
+                "max_count": 1,
+                "writable": true
+            }]
+        }]}),
+    )
+    .await
+    .unwrap();
+    let (mut p, _ctx) = mounted(&lang).await;
+
+    p.unmount(&lang).await.unwrap();
+
+    assert!(p.get_shape("a://Thing").is_err());
+    assert!(
+        p.get_links(&LinkQuery {
+            source: Some("a://Thing.x.y".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_empty(),
+        "links stayed on the property node"
+    );
+}
+
 #[tokio::test]
 async fn a_mount_survives_a_restart() {
     let lang = load_mount_test_language().await;
