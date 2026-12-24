@@ -29,7 +29,15 @@ const within = (ms, promise, what) => Promise.race([
   promise,
   new Promise((_, reject) => setTimeout(() => reject(new Error(`no ${what} within ${ms} ms`)), ms)),
 ]);
-const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+// No fixed sleeps: a wait is an observable — a reply, a close event, or `cond`
+// polled at 20 ms until it shows (`ms` bounds the poll).
+const until = async (cond, ms = 2000) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error('condition not met in time');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
 
 const { startTab } = await import(path.join(root, 'web-executor/js/multitab.ts'));
 const { WorkerHost } = await import(path.join(root, 'web-executor/js/WorkerSocket.ts'));
@@ -70,7 +78,8 @@ test('the first tab leads; a second follows', async () => {
   const a = startTab({ ...n, startLeader: echoLeader });
   await within(2000, a.leading, 'leader A');
   const b = startTab({ ...n, startLeader: echoLeader });
-  await tick(50);
+  // B's call reaching A's Worker proves it saw the leader's announce and follows.
+  await within(2000, b.call('storage.status'), 'B reached the leader');
   if (a.role !== 'leader') fail(`A is ${a.role}`);
   if (b.role !== 'follower') fail(`B is ${b.role}`);
   if (boots !== 1) fail(`${boots} Workers booted, want 1`);
@@ -164,15 +173,20 @@ test('three tabs: the leader closes, one follower leads, the other reconnects to
   await a.leading;
   const b = startTab({ ...n, startLeader: echoLeader });
   const c = startTab({ ...n, startLeader: echoLeader });
-  await tick(50);
+  // Both calls reaching A's Worker prove both tabs follow before A closes.
+  await within(2000, Promise.all([b.call('storage.status'), c.call('storage.status')]), 'B and C reached A');
   const before = boots;
   a.close();
   await within(2000, Promise.race([b.leading, c.leading]), 'a new leader');
-  await tick(50);
   const roles = [b.role, c.role].sort().join(',');
   if (roles !== 'follower,leader') fail(`roles ${roles}`);
   if (boots !== before + 1) fail(`${boots - before} Workers booted, want 1`);
   const follower = b.role === 'follower' ? b : c;
+  // A call answered by the winner proves the loser saw its announce and follows
+  // it — a call sent during the change is refused and retried by the poll.
+  await within(2000, until(async () => {
+    try { await follower.call('storage.status'); return true; } catch { return false; }
+  }), 'follower reached the new leader');
   const socket = new follower.WorkerSocket('ws://x');
   await within(2000, opened(socket), 'open');
   socket.send('x');
@@ -192,7 +206,6 @@ test('a follower opened before any leader waits for one', async () => {
   const socket = new b.WorkerSocket('ws://x');
   await opened(socket);
   socket.send('early');
-  await tick(50);
   release();
   // B itself gets the lock: its follower socket closes 1012, the client redials locally.
   const close = await within(2000, closeOf(socket), 'close');
@@ -212,7 +225,7 @@ test("a closed follower's connections end on the leader", async () => {
   await nextMessage(socket);
   if (a.served !== 1) fail(`leader serves ${a.served}`);
   b.close();
-  await tick(50);
+  await within(2000, until(() => a.served === 0), 'leader drop of the closed follower');
   if (a.served !== 0) fail(`leader still serves ${a.served} after the follower closed`);
   a.close();
 });
@@ -231,18 +244,23 @@ test('a close during boot keeps the lock until the booting Worker stopped', asyn
   let stopDone;
   const stopping = new Promise((resolve) => { stopDone = resolve; });
   let stopCalled = false;
+  let startCalled = false;
   const a = startTab({ ...n, startLeader: async () => {
+    startCalled = true;
     await boot;
     const leader = await echoLeader();
     return { host: leader.host, stop: () => { stopCalled = true; return stopping; } };
   } });
-  await tick(20);
+  await within(2000, until(() => startCalled), 'A\'s startLeader invoked');
   a.close(); // while startLeader is pending
   a.leading.catch(() => {});
   booted();
   const c = probe(n);
-  await tick(50);
-  if (!stopCalled) fail('the booted Worker was not stopped');
+  // The probe's lock request queued behind A's is the sentinel: while the stop is
+  // still pending the lock cannot pass, so led must stay false at that point.
+  await within(2000, until(async () =>
+    (await navigator.locks.query()).pending.some((l) => l.name === n.lockName)), 'probe lock queued');
+  await within(2000, until(() => stopCalled), 'the Worker was stopped');
   if (c.led) fail('another tab led while the closed tab\'s Worker was still stopping');
   stopDone();
   await within(2000, c.tab.leading, 'probe leading after the stop');
@@ -254,7 +272,7 @@ test('close() inside onRoleChange releases the lock', async () => {
   const a = startTab({ ...n, startLeader: echoLeader });
   a.onRoleChange = (role) => { if (role === 'leader') a.close(); };
   a.leading.catch(() => {});
-  await tick(50);
+  await within(2000, until(() => a.role === 'closed'), 'A closed');
   if (a.role !== 'closed') fail(`A is ${a.role}`);
   const c = probe(n);
   await within(2000, c.tab.leading, 'probe leading after A closed in onRoleChange');
@@ -270,9 +288,11 @@ test('a throw in onRoleChange does not release the lock around a live Worker', a
     const a = startTab({ ...n, startLeader: echoLeader });
     a.onRoleChange = () => { throw new Error('listener bug'); };
     await within(2000, a.leading, 'A leading');
-    await tick(50);
     const c = probe(n);
-    await tick(50);
+    // The probe's request queued behind A's held lock is the sentinel: it cannot
+    // have been granted — and so it cannot have led — while A's Worker runs.
+    await within(2000, until(async () =>
+      (await navigator.locks.query()).pending.some((l) => l.name === n.lockName)), 'probe lock queued');
     if (a.role !== 'leader') fail(`A is ${a.role}`);
     if (c.led) fail('a second tab led while A\'s Worker runs');
     if (!reported.some((e) => e?.message === 'listener bug')) fail('the listener error was not reported');
@@ -313,7 +333,7 @@ test('browser stop: flush, closed ack, then terminate; a flush error surfaces', 
     const exec = await startWebExecutor({ files: null });
     log.length = 0;
     const stopped = exec.terminate();
-    await tick(30);
+    await within(2000, until(() => log.join(',') === 'files.flush,worker.close'), 'flush then close call');
     if (log.join(',') !== 'files.flush,worker.close') fail(`before the ack: ${log.join(',')}`);
     ackClose();
     await within(2000, stopped, 'stop');
@@ -323,7 +343,7 @@ test('browser stop: flush, closed ack, then terminate; a flush error surfaces', 
     const second = await startWebExecutor({ files: null });
     log.length = 0;
     const outcome = second.terminate().then(() => 'ok', (e) => e.message);
-    await tick(30);
+    await within(2000, until(() => log.includes('worker.close')), 'close call');
     ackClose();
     const result = await within(2000, outcome, 'failing stop');
     if (!/disk full/.test(result)) fail(`flush error not surfaced: ${result}`);
