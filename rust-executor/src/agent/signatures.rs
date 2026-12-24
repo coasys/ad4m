@@ -45,7 +45,7 @@ fn verify_with<T: Serialize>(
     // The envelope first: a malformed one is an error, not a verdict.
     hex::decode(&expr.proof.signature)?;
     parse_timestamp(&expr.timestamp)?;
-    Ok(check(expr).verdict.counts())
+    Ok(check(expr).verdict.authorizes())
 }
 
 /// Whether `expr`'s signature holds under its author's `did:key`, over the bytes its proof
