@@ -18,7 +18,9 @@ impl PerspectiveInstance {
     /// already last would otherwise become its own predecessor. A Shared
     /// append leaves out a member whose links are all Local, because peers
     /// receive the entry and never a Local member. A member that also has a
-    /// Shared link stays. A Local append still uses every member.
+    /// Shared link stays. A Shared append also reads only Shared ordering
+    /// entries, so it does not follow a position peers never store. A Local
+    /// append still uses every member and every entry.
     ///
     /// Every member with no entry gets one, then `item`. A pointer whose
     /// `after` is a raw member is not reachable from the head, so an append
@@ -113,12 +115,22 @@ impl PerspectiveInstance {
                 batch_id,
             )
             .await;
-        let targets: Vec<String> = existing_order_links
+        // The chain a Shared write publishes is Shared entries only. The
+        // stamp still sees every entry, including Local ones, so the new pid
+        // outranks a Local entry this agent already holds.
+        let stamp_targets: Vec<String> = existing_order_links
             .iter()
             .map(|l| l.data.target.clone())
             .collect();
+        let stamp_entries =
+            crate::perspectives::ordering::parse_ordering_entries(&stamp_targets, predicate);
+        let chain_targets: Vec<String> = existing_order_links
+            .iter()
+            .filter(|link| ordering_entry_in_chain(status, link.status.as_ref()))
+            .map(|l| l.data.target.clone())
+            .collect();
         let current_entries =
-            crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
+            crate::perspectives::ordering::parse_ordering_entries(&chain_targets, predicate);
 
         // `seq` restarts at 0 on every call, and an equal pid is tie-broken
         // on `after`. That tie can keep the old pointer, so the neighbour
@@ -128,7 +140,7 @@ impl PerspectiveInstance {
         // append that was itself bumped.
         let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
             chrono::Utc::now().timestamp_millis().max(0) as u64,
-            &current_entries,
+            &stamp_entries,
         );
         let agent_did = crate::agent::did();
         // A member with no entry is not reachable from the head, so an append
@@ -183,6 +195,18 @@ impl PerspectiveInstance {
 /// A Local write stays on this executor and may chain on every member.
 pub(crate) fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Option<bool>) -> bool {
     *write_status != LinkStatus::Shared || not_local.unwrap_or(true)
+}
+
+/// Whether an ordering entry may sit in the chain of a write that stores
+/// its entries as `write_status`.
+///
+/// A Shared write keeps a Shared entry and an entry with no status. It drops
+/// a Local entry, which peers never store. A Local write keeps every entry.
+pub(crate) fn ordering_entry_in_chain(
+    write_status: &LinkStatus,
+    status: Option<&LinkStatus>,
+) -> bool {
+    ordering_target_in_chain(write_status, Some(status != Some(&LinkStatus::Local)))
 }
 
 /// For each target, whether any of its links is not Local.
@@ -893,6 +917,54 @@ mod tests {
         assert!(
             a < c,
             "the shared chain still puts A before C, got {read:?}"
+        );
+    }
+
+    /// B is a Shared member whose only ordering entry is Local. A Shared
+    /// append of C has to record B's position as Shared too, or peers, who
+    /// never store the Local entry, cannot walk from the head to B or to C.
+    #[tokio::test]
+    async fn a_shared_append_records_a_shared_position_for_a_local_entry() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shared-append-local-entry";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member_as(&mut perspective, parent, "we://a", false).await;
+        add_ordered_member_as(&mut perspective, parent, "we://b", true).await;
+        let local_stamp = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                target: Some("we://b".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|link| link.counts() && link.status.as_ref() == Some(&LinkStatus::Local))
+            .map(|link| link.timestamp)
+            .expect("B's Local link");
+        let shared_at = chrono::DateTime::parse_from_rfc3339(&local_stamp)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            + chrono::Duration::seconds(1);
+        store_counted_link(
+            &perspective,
+            &TestSigner::generate(),
+            parent,
+            "we://children",
+            "we://b",
+            shared_at,
+        );
+
+        add_ordered_member_as(&mut perspective, parent, "we://c", false).await;
+
+        let shared = chain_of_status(&perspective, parent, &LinkStatus::Shared).await;
+        assert_eq!(
+            shared.unwrap_or_else(|why| panic!("peers cannot walk the Shared chain: {why}")),
+            ["we://a", "we://b", "we://c"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1678,6 +1750,51 @@ mod tests {
             .map(|l| l.data.target)
             .collect();
         crate::perspectives::ordering::parse_ordering_entries(&targets, "we://children")
+    }
+
+    /// The chain peers can walk: counting member links and counting ordering
+    /// entries of `status` only.
+    async fn chain_of_status(
+        perspective: &PerspectiveInstance,
+        parent: &str,
+        status: &LinkStatus,
+    ) -> Result<Vec<String>, String> {
+        let mut members: Vec<String> = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("member links")
+            .into_iter()
+            .filter(|link| link.counts() && link.status.as_ref() == Some(status))
+            .map(|link| link.data.target)
+            .collect();
+        members.sort();
+        members.dedup();
+        let entries: Vec<crate::perspectives::ordering::OrderingEntry> = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .expect("order links")
+            .into_iter()
+            .filter(|link| link.counts() && link.status.as_ref() == Some(status))
+            .filter_map(|link| {
+                crate::perspectives::ordering::parse_ordering_entries(
+                    std::slice::from_ref(&link.data.target),
+                    "we://children",
+                )
+                .into_iter()
+                .next()
+            })
+            .collect();
+        chain_from_head(&entries, &members)
     }
 
     /// Winning `after` pointer per item, then the members in the order a walk
