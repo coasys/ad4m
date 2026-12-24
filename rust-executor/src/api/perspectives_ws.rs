@@ -64,6 +64,14 @@ fn perspective_not_found(uuid: &str) -> WsRpcError {
 
 /// Fetch perspective metadata from the shared backend, create it locally, and populate links.
 fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveInstance>, String> {
+    // A hosted tenant unit opens the perspectives its own database lists at start and those
+    // it is given (created, joined, imported): the directory places a perspective, and a
+    // perspective that another instance holds has a shared row too. Opening that one here
+    // would start an empty copy beside it.
+    if crate::perspectives::is_tenant_unit() {
+        return Ok(None);
+    }
+
     let backend = crate::db_backend::db_backend();
 
     // Fetch perspective metadata
@@ -75,11 +83,6 @@ fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveIn
         Some(m) => m,
         None => return Ok(None),
     };
-    // The perspective lives on the executor the row names (a shard that moved there, or one
-    // created there): opening it here would start an empty copy beside it.
-    if crate::perspectives::shared_row_held_elsewhere(&meta, &crate::agent::did()) {
-        return Ok(None);
-    }
 
     let name = meta
         .get("name")
@@ -105,7 +108,7 @@ fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveIn
         .map_err(|e| e.to_string())?;
 
     // Create the PerspectiveInstance
-    let p = PerspectiveInstance::new(handle.clone(), None);
+    let p = PerspectiveInstance::try_new(handle.clone(), None)?;
 
     // Register in the global PERSPECTIVES map
     crate::perspectives::register_perspective(uuid.to_string(), p.clone());
@@ -256,7 +259,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     // thread stalls the tokio runtime while a slow platform Worker
     // responds. Wrap the whole scan in `spawn_blocking`.
     let config = crate::config::get_global_config();
-    if config.db_backend.as_deref() == Some("shared") {
+    if config.db_backend.as_deref() == Some("shared") && !crate::perspectives::is_tenant_unit() {
         crate::rt::spawn_blocking(|| {
             let backend = crate::db_backend::db_backend();
             if let Ok(remote_perspectives) = backend.list("shared:platform", "perspectives") {

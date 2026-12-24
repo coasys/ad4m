@@ -2,14 +2,18 @@
 //! [`crate::shard`]).
 //!
 //! - `shard.export { uuid }` closes the write gate of the perspective, waits for the writes in
-//!   flight and answers its handle and the archive of its checkpointed store (base64).
-//! - `shard.import { handle, archive }` opens that perspective here.
+//!   flight, checkpoints its store into a staging file and answers its handle, a token, the
+//!   size of the archive and its SHA-256.
+//! - `shard.chunk { token, offset, len }` serves a slice (at most 4 MiB, base64) of that file.
+//! - `shard.import { handle, source, token, bytes, sha256 }` pulls the archive from the source
+//!   executor chunk by chunk, checks the hash and opens that perspective here.
 //! - `shard.release { uuid }` removes the exported perspective, once the other side holds it.
-//! - `shard.reopen { uuid }` opens the gate again: the move was abandoned.
+//! - `shard.reopen { uuid }` opens the gate again and removes the staging file: the move was
+//!   abandoned.
 
 use super::guards::Guard;
 use super::ws_handler::{HandlerMap, WsRpcError};
-use crate::shard::{gate, transfer};
+use crate::shard::transfer::{self, Source};
 use crate::types::{PerspectiveHandle, RequestContext};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -33,9 +37,13 @@ pub struct ShardUuidParams {
 #[ts(export)]
 pub struct ShardExport {
     pub handle: PerspectiveHandle,
-    /// The tar.gz of the checkpointed store, base64.
-    pub archive: String,
-    pub archive_bytes: u32,
+    /// Names the staged archive to `shard.chunk`.
+    pub token: String,
+    /// The size of the tar.gz of the checkpointed store.
+    #[ts(type = "number")]
+    pub bytes: u64,
+    /// The SHA-256 of the archive, hex.
+    pub sha256: String,
     pub drain_ms: u32,
     pub checkpoint_ms: u32,
 }
@@ -43,10 +51,33 @@ pub struct ShardExport {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
+pub struct ShardChunkParams {
+    pub token: String,
+    #[ts(type = "number")]
+    pub offset: u64,
+    #[ts(type = "number")]
+    pub len: u64,
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ShardChunk {
+    /// The bytes, base64.
+    pub data: String,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
 pub struct ShardImportParams {
     pub handle: PerspectiveHandle,
-    /// The tar.gz of the checkpointed store, base64.
-    pub archive: String,
+    /// The source executor's socket, with its credential (`ws://…/api/v1/ws?token=…`).
+    pub source: String,
+    pub token: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, WsRpcError> {
@@ -69,21 +100,37 @@ async fn export(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpc
         .map_err(refusal)?;
     Ok(serde_json::to_value(ShardExport {
         handle: exported.handle,
-        archive_bytes: exported.archive.len() as u32,
-        archive: base64::engine::general_purpose::STANDARD.encode(&exported.archive),
+        token: exported.token,
+        bytes: exported.bytes,
+        sha256: exported.sha256,
         drain_ms: exported.drain_ms as u32,
         checkpoint_ms: exported.checkpoint_ms as u32,
     })?)
 }
 
-async fn import(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: ShardImportParams = parse(params)?;
-    let archive = base64::engine::general_purpose::STANDARD
-        .decode(body.archive.as_bytes())
-        .map_err(|e| WsRpcError::bad_request(format!("the archive is not base64: {e}")))?;
-    let handle = transfer::import(body.handle, archive)
+async fn chunk(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: ShardChunkParams = parse(params)?;
+    let data = transfer::chunk(&body.token, body.offset, body.len)
         .await
         .map_err(refusal)?;
+    Ok(serde_json::to_value(ShardChunk {
+        data: base64::engine::general_purpose::STANDARD.encode(data),
+    })?)
+}
+
+async fn import(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: ShardImportParams = parse(params)?;
+    let handle = transfer::import(
+        body.handle,
+        Source {
+            url: body.source,
+            token: body.token,
+            bytes: body.bytes,
+            sha256: body.sha256,
+        },
+    )
+    .await
+    .map_err(refusal)?;
     Ok(serde_json::to_value(handle)?)
 }
 
@@ -95,12 +142,14 @@ async fn release(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRp
 
 async fn reopen(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: ShardUuidParams = parse(params)?;
-    gate::reopen(&body.uuid);
+    transfer::reopen(&body.uuid);
     Ok(Value::Bool(true))
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<ShardUuidParams, ShardExport>("shard.export", export)
+        .guard(Guard::Operator);
+    map.method::<ShardChunkParams, ShardChunk>("shard.chunk", chunk)
         .guard(Guard::Operator);
     map.method::<ShardImportParams, PerspectiveHandle>("shard.import", import)
         .guard(Guard::Operator);

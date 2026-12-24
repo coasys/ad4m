@@ -52,7 +52,7 @@ A refusal before the lock is taken keeps no trace, not even an `executor.lock`; 
 Hosted mode (`wallet_backend = "shared"`, `db_backend = "shared"`):
 
 1. `SharedWallet` fetches key material from `wallet_backend_url` with `internal_api_token`.
-2. `SharedDb` sends only the key-value methods (`get`, `list`, `upsert`, `delete`) to the hosting service: users and perspective metadata under the fixed namespace `shared:platform`. It runs every other method on the executor's SQLite database, as `LocalDb` does. A user created on one executor is imported on first login to another (`import_user_from_shared_db`). `perspective.all` loads the perspectives that other executors created (`rehydrate_perspective_from_backend`), except those whose row names another executor as holder ([space shards](space-shards.md)).
+2. `SharedDb` sends only the key-value methods (`get`, `list`, `upsert`, `delete`) to the hosting service: users and perspective metadata under the fixed namespace `shared:platform`. It runs every other method on the executor's SQLite database, as `LocalDb` does. A user created on one executor is imported on first login to another (`import_user_from_shared_db`). `perspective.all` loads the perspectives that other executors created (`rehydrate_perspective_from_backend`), except in a hosted tenant unit, which opens only what it holds ([space shards](space-shards.md)).
 3. `perspective_snapshot` restores perspective stores at start and backs them up every `snapshot_interval_secs`.
 4. `run()` panics if `internal_api_token` equals `admin_credential`.
 

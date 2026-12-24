@@ -738,10 +738,14 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("host.revokeInvite", || json!({ "inviteId": "i" })),
     ("host.removeTenant", || json!({ "tenantId": "t" })),
+    (
+        "shard.chunk",
+        || json!({ "token": "t", "offset": 0, "len": 1 }),
+    ),
     ("shard.export", || json!({ "uuid": "p" })),
     (
         "shard.import",
-        || json!({ "handle": { "uuid": "p", "name": "n", "state": "Private" }, "archive": "" }),
+        || json!({ "handle": { "uuid": "p", "name": "n", "state": "Private" }, "source": "ws://127.0.0.1:1/", "token": "t", "bytes": 0, "sha256": "" }),
     ),
     ("shard.release", || json!({ "uuid": "p" })),
     ("shard.reopen", || json!({ "uuid": "p" })),
@@ -1575,6 +1579,7 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.unytWalletBalance",
             "runtime.unytWalletHistory",
             "sfu.ensureMembership",
+            "shard.chunk",
             "shard.export",
             "shard.import",
             "shard.release",

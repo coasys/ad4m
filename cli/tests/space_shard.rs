@@ -13,7 +13,8 @@
 //! `--nocapture`.
 //!
 //! `shards_move_at_random_under_load` is the stress run (`#[ignore]`: 3 instances, 20
-//! perspectives, `STRESS_SECS`, `STRESS_MOVERS`).
+//! perspectives, `STRESS_SECS`, `STRESS_MOVERS`; `STRESS_BIG` of them hold `STRESS_BIG_LINKS`
+//! links each).
 #![cfg(unix)]
 
 use futures::{SinkExt, StreamExt};
@@ -96,6 +97,44 @@ fn env_count(name: &str, default: usize) -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// The peak resident memory (KiB) of one process while it is sampled, every 20 ms.
+struct PeakRss {
+    peak: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PeakRss {
+    fn start(pid: u32) -> PeakRss {
+        let peak = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let (peak, stop) = (peak.clone(), stop.clone());
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                        let kib = status
+                            .lines()
+                            .find_map(|l| l.strip_prefix("VmRSS:"))
+                            .and_then(|v| v.split_whitespace().next())
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        peak.fetch_max(kib, Ordering::Relaxed);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        });
+        PeakRss { peak, stop, task }
+    }
+
+    async fn finish(self) -> u64 {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.task.await;
+        self.peak.load(Ordering::Relaxed)
+    }
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -402,6 +441,28 @@ impl Fleet {
         None
     }
 
+    /// The data folder of `instance` (it exists on the node that runs it).
+    fn data_folder(&self, instance: &str) -> PathBuf {
+        self._roots
+            .iter()
+            .map(|r| r.path().join("tenants").join(instance))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| panic!("no data folder of {instance}"))
+    }
+
+    /// The files in the shard staging folder of `instance`.
+    fn staged_files(&self, instance: &str) -> Vec<String> {
+        let dir = self.data_folder(instance).join(".shard-stage");
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn mover(&self) -> Mover {
         Mover {
             directory: DirectoryClient::new(&self.dir.url(), GATEWAY_TOKEN),
@@ -443,9 +504,17 @@ impl Client {
                 .headers_mut()
                 .insert("host", host.parse().map_err(|_| "host".to_string())?);
         }
-        let (ws, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(
+                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                    .max_message_size(Some(256 * 1024 * 1024))
+                    .max_frame_size(Some(256 * 1024 * 1024)),
+            ),
+            false,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
         tokio::spawn(async move {
@@ -568,6 +637,24 @@ impl Client {
             }
         }
         found
+    }
+
+    /// Adds `links` bulk links to `uuid`, 2,000 to a call.
+    async fn load_links(&self, uuid: &str, links: usize) {
+        let chunk = 2_000;
+        for from in (0..links).step_by(chunk) {
+            let batch: Vec<Value> = (from..(from + chunk).min(links))
+                .map(|n| {
+                    json!({"source": format!("test://bulk/{n}"), "predicate": "test://has",
+                        "target": format!("test://payload/{n}-{}", "x".repeat(40))})
+                })
+                .collect();
+            self.ok(
+                "perspective.addLinks",
+                json!({"uuid": uuid, "links": batch}),
+            )
+            .await;
+        }
     }
 
     async fn subscribe(&self, uuid: &str, id: &str) -> Value {
@@ -1097,6 +1184,19 @@ async fn shards_move_at_random_under_load() {
         uuids.push(member.create_perspective(&format!("p{p}")).await);
     }
     eprintln!("stress: {count} perspectives created");
+    // STRESS_BIG perspectives (the first ones) hold STRESS_BIG_LINKS links each before the run.
+    let big = env_count("STRESS_BIG", 0).min(count);
+    let big_links = env_count("STRESS_BIG_LINKS", 50_000);
+    let loading = Instant::now();
+    for uuid in uuids.iter().take(big) {
+        member.load_links(uuid, big_links).await;
+    }
+    if big > 0 {
+        println!(
+            "stress: {big} perspectives loaded with {big_links} links each in {:?}",
+            loading.elapsed()
+        );
+    }
     let mut first_results = Vec::new();
     for (n, uuid) in uuids.iter().enumerate() {
         first_results.push(member.subscribe(uuid, &format!("sub-{n}")).await);
@@ -1244,6 +1344,18 @@ async fn shards_move_at_random_under_load() {
             .filter(|(n, _, _)| !present.contains_key(n))
             .count();
         doubled += present.values().filter(|c| **c > 1).count();
+        for (n, c) in present.iter().filter(|(_, c)| **c > 1) {
+            let position = uuids.iter().position(|u| u == uuid).unwrap_or(usize::MAX);
+            let took = writes
+                .acked
+                .iter()
+                .find(|(m, _, _)| m == n)
+                .map(|(_, _, t)| *t);
+            println!(
+                "doubled: write {n} is on {uuid} {c} times (perspective #{position}, big: {}, acknowledged after {took:?})",
+                position < big
+            );
+        }
         for (_, _, took) in &writes.acked {
             let ms = took.as_secs_f64() * 1000.0;
             longest = longest.max(ms);
@@ -1340,22 +1452,19 @@ async fn a_large_shard_moves_under_load() {
     );
     let p = member.create_perspective("large").await;
     let loading = Instant::now();
-    let chunk = 2_000;
-    for from in (0..links).step_by(chunk) {
-        let batch: Vec<Value> = (from..(from + chunk).min(links))
-            .map(|n| {
-                json!({"source": format!("test://bulk/{n}"), "predicate": "test://has",
-                    "target": format!("test://payload/{n}-{}", "x".repeat(40))})
-            })
-            .collect();
-        member
-            .ok("perspective.addLinks", json!({"uuid": p, "links": batch}))
-            .await;
-    }
+    member.load_links(&p, links).await;
     println!("large: {links} links loaded in {:?}", loading.elapsed());
     let writer = Writer::start(member.clone(), p.clone());
     tokio::time::sleep(Duration::from_millis(500)).await;
+    let source_rss = PeakRss::start(fleet.executor_pid("acme").expect("the source runs"));
+    let target_rss = PeakRss::start(fleet.executor_pid("acme-b").expect("the target runs"));
     let report = fleet.mover().move_shard(&p, "acme-b").await;
+    let (source_kib, target_kib) = (source_rss.finish().await, target_rss.finish().await);
+    println!(
+        "large: peak RSS during the move: source {} MiB, target {} MiB",
+        source_kib / 1024,
+        target_kib / 1024
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
     let writes = writer.finish().await;
     match &report {
@@ -1387,4 +1496,119 @@ async fn a_large_shard_moves_under_load() {
     report.expect("the move");
     assert_eq!(lost, 0);
     assert_eq!(total, links + present.len());
+}
+
+/// A shard whose archive is larger than one 16 MiB frame (the limit of the first design, which
+/// sent the archive in one reply) moves in chunks, and the staging files are gone after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_larger_than_one_frame_moves_in_chunks() {
+    let links = env_count("CHUNKED_LINKS", 16_000);
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let gateway = fleet.gateway(true).await;
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let p = member.create_perspective("chunked").await;
+    member.load_links(&p, links).await;
+    member.write(&p, 0).await.unwrap();
+
+    let report = fleet.mover().move_shard(&p, "acme-b").await.unwrap();
+    assert!(
+        report.archive_bytes > 16 * 1024 * 1024,
+        "the archive must pass one frame to prove the chunks: {report:?}"
+    );
+    let total = member
+        .ok("perspective.queryLinks", json!({"uuid": p}))
+        .await
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(total, links + 1, "every link arrived");
+    for instance in ["acme", "acme-b"] {
+        assert_eq!(
+            fleet.staged_files(instance),
+            Vec::<String>::new(),
+            "{instance} keeps no staging file"
+        );
+    }
+}
+
+/// A move that fails in the import abandons cleanly: the source's staging file goes, its gate
+/// opens, and the perspective takes writes where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_move_removes_its_staging_file_and_reopens_the_source() {
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let gateway = fleet.gateway(true).await;
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let p = member.create_perspective("abandoned").await;
+    member.write(&p, 0).await.unwrap();
+    // A folder of that uuid on the target: the import refuses to merge.
+    let blocker = fleet.data_folder("acme-b").join("perspectives").join(&p);
+    std::fs::create_dir_all(&blocker).unwrap();
+
+    let failed = fleet.mover().move_shard(&p, "acme-b").await.unwrap_err();
+    assert!(failed.contains("never merges"), "{failed}");
+    assert_eq!(fleet.staged_files("acme"), Vec::<String>::new());
+    assert_eq!(fleet.staged_files("acme-b"), Vec::<String>::new());
+    member.write(&p, 1).await.unwrap();
+    assert_eq!(member.written(&p).await.len(), 2);
+    let placed = fleet.dir.shard(&p).await;
+    assert_eq!(placed["value"]["state"], "placed", "{placed}");
+}
+
+/// `perspective.queryLinks` of every link of a large perspective, asked of the executor through
+/// its node's proxy and through the gateway: the reply is one frame of tens of MiB.
+/// `LARGE_LINKS` sets the size (default 100000).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement: LARGE_LINKS; run by name"]
+async fn a_query_of_every_link_of_a_large_perspective_replies() {
+    let links = env_count("LARGE_LINKS", 100_000);
+    let fleet = Fleet::start(&["acme"]).await;
+    let gateway = fleet.gateway(true).await;
+    let direct = Client::open(&fleet.node_of("acme").await.direct_url("acme"), None)
+        .await
+        .unwrap();
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let p = member.create_perspective("every-link").await;
+    member.load_links(&p, links).await;
+    for (route, client) in [("node proxy", &direct), ("gateway", &member)] {
+        let began = Instant::now();
+        let reply = client
+            .frame("perspective.queryLinks", json!({"uuid": p}))
+            .await;
+        match reply {
+            Ok(frame) => println!(
+                "every-link: {route}: {} links in {:?}, {} bytes",
+                frame["result"].as_array().map_or(0, Vec::len),
+                began.elapsed(),
+                frame.to_string().len()
+            ),
+            Err(e) => println!(
+                "every-link: {route}: failed after {:?}: {e} (socket: {:?})",
+                began.elapsed(),
+                client.closed.lock().unwrap()
+            ),
+        }
+    }
 }

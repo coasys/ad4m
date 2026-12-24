@@ -952,7 +952,19 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
 }
 
 impl PerspectiveInstance {
+    /// [`Self::try_new`] for callers that cannot go on without the perspective: a store that
+    /// does not open panics.
     pub fn new(handle: PerspectiveHandle, created_from_join: Option<bool>) -> Self {
+        Self::try_new(handle, created_from_join)
+            .expect("Failed to create per-perspective SPARQL service")
+    }
+
+    /// A perspective instance, or the error of its store not opening. A caller that answers a
+    /// request (`add_perspective`, a shard import) uses this one.
+    pub fn try_new(
+        handle: PerspectiveHandle,
+        created_from_join: Option<bool>,
+    ) -> Result<Self, String> {
         // Build per-perspective data path for persistent SPARQL store
         let sparql_data_path = crate::perspectives::get_app_data_path().map(|base| {
             let p = std::path::PathBuf::from(&base)
@@ -961,7 +973,17 @@ impl PerspectiveInstance {
             p.to_string_lossy().to_string()
         });
 
-        PerspectiveInstance {
+        let sparql_store = Arc::new(
+            crate::perspectives::sparql_store::SparqlStore::new(sparql_data_path.as_deref())
+                .map_err(|e| {
+                    format!(
+                        "the store of perspective {} does not open: {e}",
+                        handle.uuid
+                    )
+                })?,
+        );
+
+        Ok(PerspectiveInstance {
             persisted: Arc::new(PersistedHandle::new(handle.clone())),
             uuid: handle.uuid.clone(),
 
@@ -988,10 +1010,7 @@ impl PerspectiveInstance {
             batch_store: Arc::new(RwLock::new(HashMap::new())),
             last_successful_fallback_sync: Arc::new(Mutex::new(None)),
             fallback_sync_interval: Arc::new(Mutex::new(Duration::from_secs(30))),
-            sparql_store: Arc::new(
-                crate::perspectives::sparql_store::SparqlStore::new(sparql_data_path.as_deref())
-                    .expect("Failed to create per-perspective SPARQL service"),
-            ),
+            sparql_store,
             persist_lock: Arc::new(std::sync::Mutex::new(())),
             shape_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             receipt_verdict_memo: Arc::new(Default::default()),
@@ -1014,7 +1033,7 @@ impl PerspectiveInstance {
             fail_next_commit: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             force_shape_sync_wait: Arc::new(AtomicBool::new(false)),
-        }
+        })
     }
 
     /// Test seam (#981): make the *next* [`Self::add_link_expression`] call

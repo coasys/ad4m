@@ -19,9 +19,13 @@ impl ShardRpc {
     /// proxy's `/t/<instance>/api/v1/ws`).
     pub async fn open(url: &str) -> Result<ShardRpc, String> {
         let request = url.into_client_request().map_err(|e| e.to_string())?;
-        let (ws, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(crate::gateway::session::dial_config()),
+            false,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(ShardRpc { ws, seq: 0 })
     }
 
@@ -74,5 +78,41 @@ impl ShardRpc {
 
     pub async fn close(mut self) {
         let _ = self.ws.close(None).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// A server that answers the first call with one frame of `bytes` bytes, as an executor
+    /// answers a query of every link of a large perspective.
+    async fn serve_one_frame(bytes: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let Some(Ok(Message::Text(call))) = ws.next().await else {
+                return;
+            };
+            let call: Value = serde_json::from_str(call.as_str()).unwrap();
+            let reply = json!({"id": call["id"], "result": "x".repeat(bytes)});
+            let _ = ws.send(Message::text(reply.to_string())).await;
+            let _ = ws.next().await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_reply_of_one_frame_above_the_library_default_arrives() {
+        let url = serve_one_frame(20 * 1024 * 1024).await;
+        let mut rpc = ShardRpc::open(&url).await.unwrap();
+        let reply = rpc
+            .call("perspective.queryLinks", json!({}), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(reply.as_str().unwrap().len(), 20 * 1024 * 1024);
     }
 }

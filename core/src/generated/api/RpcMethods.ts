@@ -278,6 +278,8 @@ import type { SfuSendDataParams } from "./SfuSendDataParams";
 import type { SfuSetConfigParams } from "./SfuSetConfigParams";
 import type { SfuStatus } from "./SfuStatus";
 import type { ShapeSummary } from "./ShapeSummary";
+import type { ShardChunk } from "./ShardChunk";
+import type { ShardChunkParams } from "./ShardChunkParams";
 import type { ShardExport } from "./ShardExport";
 import type { ShardImportParams } from "./ShardImportParams";
 import type { ShardUuidParams } from "./ShardUuidParams";
@@ -566,6 +568,7 @@ export interface RpcMethods {
   "sfu.startRoom": { params: SfuRoomParams; result: SfuRoomInfo };
   "sfu.status": { params: Record<string, never>; result: SfuStatus };
   "sfu.stopRoom": { params: SfuRoomParams; result: boolean };
+  "shard.chunk": { params: ShardChunkParams; result: ShardChunk };
   "shard.export": { params: ShardUuidParams; result: ShardExport };
   "shard.import": { params: ShardImportParams; result: PerspectiveHandle };
   "shard.release": { params: ShardUuidParams; result: boolean };

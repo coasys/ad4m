@@ -905,6 +905,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     // Set app data path for perspectives module
     perspectives::set_app_data_path(config.app_data_path.clone().unwrap());
+    // A shard move that a crash cut short leaves its staging files.
+    shard::transfer::sweep_staging(config.app_data_path.as_ref().unwrap());
 
     perspectives::open_at_start();
 

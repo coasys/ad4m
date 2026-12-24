@@ -3,6 +3,14 @@ import type { PerspectiveHandle } from "./PerspectiveHandle";
 
 export type ShardExport = { handle: PerspectiveHandle, 
 /**
- * The tar.gz of the checkpointed store, base64.
+ * Names the staged archive to `shard.chunk`.
  */
-archive: string, archiveBytes: number, drainMs: number, checkpointMs: number, };
+token: string, 
+/**
+ * The size of the tar.gz of the checkpointed store.
+ */
+bytes: number, 
+/**
+ * The SHA-256 of the archive, hex.
+ */
+sha256: string, drainMs: number, checkpointMs: number, };

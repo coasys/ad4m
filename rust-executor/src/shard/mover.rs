@@ -3,8 +3,9 @@
 //! 1. `BeginShardMove` (directory): the shard is `moving`, at the next epoch. Gateways hold the
 //!    perspective's calls from here on.
 //! 2. `shard.export` on the source: the perspective's write gate closes, the writes in flight
-//!    finish, the store is checkpointed and archived.
-//! 3. `shard.import` on the target: the archive is unpacked and the perspective opens.
+//!    finish, the store is checkpointed and archived to a staging file.
+//! 3. `shard.import` on the target: it pulls the archive from the source in chunks, checks its
+//!    hash, unpacks it and opens the perspective.
 //! 4. `FinishShardMove` (directory): the shard is on the target. Held calls go there.
 //! 5. `shard.release` on the source: the perspective is removed there.
 //!
@@ -22,6 +23,10 @@ use std::time::{Duration, Instant};
 
 /// How long one call of a move may take.
 const CALL_LIMIT: Duration = Duration::from_secs(60);
+/// The export checkpoints and compresses the whole store.
+const EXPORT_LIMIT: Duration = Duration::from_secs(600);
+/// The import pulls the archive, unpacks it and opens the store.
+const IMPORT_LIMIT: Duration = Duration::from_secs(1800);
 const DIRECTORY_DEADLINE_MS: u32 = 10_000;
 
 /// The operator credential of an instance, to open its socket.
@@ -95,15 +100,30 @@ impl Mover {
         ))
     }
 
-    /// Opens the gate of `perspective` on `instance` again, on a socket of its own: the one the
-    /// move used sat unread while the target worked, and the executor closes such a socket.
-    async fn reopen(&self, instance: &str, perspective: &str) -> Result<Value, String> {
+    /// One call on `instance`'s executor, on a socket of its own: a socket that sat unread while
+    /// another call ran (a long import) is closed by the executor.
+    async fn call_on(
+        &self,
+        instance: &str,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, String> {
         let mut socket = ShardRpc::open(&self.socket_of(instance).await?).await?;
-        let reopened = socket
-            .call("shard.reopen", json!({"uuid": perspective}), CALL_LIMIT)
-            .await;
+        let reply = socket.call(method, params, limit).await;
         socket.close().await;
-        reopened
+        reply
+    }
+
+    /// Opens the gate of `perspective` on `instance` again, and removes its staging file.
+    async fn reopen(&self, instance: &str, perspective: &str) -> Result<Value, String> {
+        self.call_on(
+            instance,
+            "shard.reopen",
+            json!({"uuid": perspective}),
+            CALL_LIMIT,
+        )
+        .await
     }
 
     /// Moves the shard `perspective` to the instance `to`.
@@ -111,8 +131,9 @@ impl Mover {
         let began = Instant::now();
         let shard = self.shard_of(perspective).await?;
         let from = shard.instance.clone();
-        let mut source = ShardRpc::open(&self.socket_of(&from).await?).await?;
-        let mut target = ShardRpc::open(&self.socket_of(to).await?).await?;
+        // Fail before the move begins when an instance has no socket.
+        let source_url = self.socket_of(&from).await?;
+        self.socket_of(to).await?;
 
         let epoch = match self
             .ask(DirectoryRequest::BeginShardMove {
@@ -126,7 +147,7 @@ impl Mover {
         };
         let held = Instant::now();
 
-        let transfer = match self.transfer(&mut source, &mut target, perspective).await {
+        let transfer = match self.transfer(&from, &source_url, to, perspective).await {
             Ok(done) => done,
             Err(e) => {
                 // The source still has the perspective: it takes writes again, and the shard
@@ -138,8 +159,6 @@ impl Mover {
                         epoch,
                     })
                     .await;
-                source.close().await;
-                target.close().await;
                 return Err(format!(
                     "move of {perspective} to {to} failed: {e} (reopen: {reopened:?}, abandon: {abandoned:?})"
                 ));
@@ -156,8 +175,13 @@ impl Mover {
             Ok(DirectoryReply::Shard(_)) => {}
             other => {
                 let _ = self.reopen(&from, perspective).await;
-                let _ = target
-                    .call("shard.release", json!({"uuid": perspective}), CALL_LIMIT)
+                let _ = self
+                    .call_on(
+                        to,
+                        "shard.release",
+                        json!({"uuid": perspective}),
+                        CALL_LIMIT,
+                    )
                     .await;
                 let _ = self
                     .ask(DirectoryRequest::AbandonShardMove {
@@ -165,20 +189,21 @@ impl Mover {
                         epoch,
                     })
                     .await;
-                source.close().await;
-                target.close().await;
                 return Err(format!("finish the move of {perspective}: {other:?}"));
             }
         }
         let held_ms = held.elapsed().as_millis() as u64;
 
         let released = Instant::now();
-        let release = source
-            .call("shard.release", json!({"uuid": perspective}), CALL_LIMIT)
+        let release = self
+            .call_on(
+                &from,
+                "shard.release",
+                json!({"uuid": perspective}),
+                CALL_LIMIT,
+            )
             .await;
         let release_ms = released.elapsed().as_millis() as u64;
-        source.close().await;
-        target.close().await;
         release
             .map_err(|e| format!("{perspective} is on {to}; the release on {from} failed: {e}"))?;
 
@@ -197,29 +222,43 @@ impl Mover {
         })
     }
 
+    /// Export on `from`, then import on `to`, which pulls the archive from `from` itself
+    /// (`source_url` is `from`'s socket).
     async fn transfer(
         &self,
-        source: &mut ShardRpc,
-        target: &mut ShardRpc,
+        from: &str,
+        source_url: &str,
+        to: &str,
         perspective: &str,
     ) -> Result<Transfer, String> {
         let began = Instant::now();
-        let exported = source
-            .call("shard.export", json!({"uuid": perspective}), CALL_LIMIT)
+        let exported = self
+            .call_on(
+                from,
+                "shard.export",
+                json!({"uuid": perspective}),
+                EXPORT_LIMIT,
+            )
             .await?;
         let export_ms = began.elapsed().as_millis() as u64;
         let began = Instant::now();
-        target
-            .call(
-                "shard.import",
-                json!({"handle": exported["handle"], "archive": exported["archive"]}),
-                CALL_LIMIT,
-            )
-            .await?;
+        self.call_on(
+            to,
+            "shard.import",
+            json!({
+                "handle": exported["handle"],
+                "source": source_url,
+                "token": exported["token"],
+                "bytes": exported["bytes"],
+                "sha256": exported["sha256"],
+            }),
+            IMPORT_LIMIT,
+        )
+        .await?;
         Ok(Transfer {
             drain_ms: ms(&exported, "drainMs"),
             checkpoint_ms: ms(&exported, "checkpointMs"),
-            archive_bytes: ms(&exported, "archiveBytes"),
+            archive_bytes: ms(&exported, "bytes"),
             export_ms,
             import_ms: began.elapsed().as_millis() as u64,
         })

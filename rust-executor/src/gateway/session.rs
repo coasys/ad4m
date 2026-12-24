@@ -83,6 +83,15 @@ fn closes_for_a_move(frame: &Option<tungstenite::protocol::CloseFrame>) -> bool 
 /// How long one try of an upstream connection may take before the route is asked for again.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The limits of a socket this process dials to an executor. An executor sends a reply (a query
+/// of every link of a large perspective) as one frame, so the library default of 16 MiB per
+/// frame ends the socket on a reply of about 60 MB, and the caller gets no answer.
+pub(crate) fn dial_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(256 * 1024 * 1024))
+        .max_frame_size(Some(256 * 1024 * 1024))
+}
+
 /// One try of a connection on `route`: the same path, query and headers the client sent.
 pub(crate) async fn connect_once(
     route: &Route,
@@ -106,8 +115,11 @@ pub(crate) async fn connect_once(
     }
     // A node that accepts the connection and never answers (stopped, or cut off) must not hold
     // the call to its deadline on a route the directory has replaced: the retry asks again.
-    let Ok(connected) =
-        tokio::time::timeout(DIAL_TIMEOUT, tokio_tungstenite::connect_async(request)).await
+    let Ok(connected) = tokio::time::timeout(
+        DIAL_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(request, Some(dial_config()), false),
+    )
+    .await
     else {
         return Outcome::Retry(HoldReason::FailedOver);
     };

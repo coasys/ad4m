@@ -3,6 +3,6 @@ import type { PerspectiveHandle } from "./PerspectiveHandle";
 
 export type ShardImportParams = { handle: PerspectiveHandle, 
 /**
- * The tar.gz of the checkpointed store, base64.
+ * The source executor's socket, with its credential (`ws://…/api/v1/ws?token=…`).
  */
-archive: string, };
+source: string, token: string, bytes: number, sha256: string, };
