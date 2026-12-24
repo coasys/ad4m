@@ -750,7 +750,7 @@ fn decode_proof_valid(s: &str) -> bool {
 /// The verdict of a stored link: its `linkVerdict` annotation; for a link stored before
 /// verdicts (none), its `proofValid`: `valid`, or `invalid` with a bad signature, the only way
 /// such a link failed. [`SparqlStore::migrate_link_verdicts`] writes the same.
-fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
+pub(crate) fn decode_verdict(verdict: &str, proof_valid: &str) -> LinkVerdict {
     LinkVerdict::from_stored(verdict).unwrap_or_else(|| {
         if decode_proof_valid(proof_valid) {
             LinkVerdict::Valid
