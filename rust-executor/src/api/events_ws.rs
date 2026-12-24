@@ -178,6 +178,10 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::config_rpc::ConfigChanged>(ConfigChanged, false),
         EventSpec::of::<crate::identity::types::LinkTicketEvent>(LinkTicket, false),
         EventSpec::of::<crate::identity::types::InboxMessageEvent>(InboxMessage, false),
+        EventSpec::of::<crate::hosting::TenantUsageChangedEvent>(TenantUsageChanged, false),
+        EventSpec::of::<crate::hosting::TenantJoinedEvent>(TenantJoined, false),
+        EventSpec::of::<crate::hosting::TenantLeftEvent>(TenantLeft, false),
+        EventSpec::of::<crate::hosting::policy::HostPolicyView>(HostPolicyChanged, false),
         EventSpec::of::<BootProgressEvent>(BootProgress, false),
     ]
 }
@@ -316,6 +320,10 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::ConfigChanged
         | Topic::LinkTicket
         | Topic::InboxMessage
+        | Topic::TenantUsageChanged
+        | Topic::TenantJoined
+        | Topic::TenantLeft
+        | Topic::HostPolicyChanged
         | Topic::BootProgress => None,
     }
 }
@@ -460,6 +468,7 @@ mod app_approval_event_tests {
             app_icon_path: None,
             capabilities: Some(vec![AGENT_READ_CAPABILITY.clone()]),
             user_email: None,
+            app_id: None,
         };
         let request_id = request_capability(auth.clone(), AgentContext::main_agent())
             .await
@@ -1760,7 +1769,8 @@ mod audience_matrix_tests {
         sessions.push(("user manager", Arc::new(app("users", vec![users.clone()]))));
 
         let info = crate::types::HostingUserInfo {
-            email: email.clone(),
+            did: did.clone(),
+            email: Some(email.clone()),
             remaining_credits: "7".into(),
             hot_wallet_address: None,
             free_access: false,
@@ -1796,7 +1806,7 @@ mod audience_matrix_tests {
         crate::test_utils::setup_agent();
         database();
         let real = format!("hosting-real-{}@example.org", uuid::Uuid::new_v4());
-        crate::test_utils::create_test_user(&real);
+        let real_did = crate::test_utils::create_test_user(&real);
         let ghost_did = "did:key:ghost";
         assert!(crate::agent::AgentService::email_for_did(ghost_did).is_err());
 
@@ -1807,7 +1817,8 @@ mod audience_matrix_tests {
         let mut operator_stream = open(Arc::new(Session::for_test(Principal::Operator))).await;
 
         let info = crate::types::HostingUserInfo {
-            email: real.clone(),
+            did: real_did,
+            email: Some(real.clone()),
             remaining_credits: "5".into(),
             hot_wallet_address: None,
             free_access: false,
@@ -2515,6 +2526,51 @@ mod event_spec_tests {
             (
                 Topic::InboxMessage,
                 serde_json::to_value(crate::identity::types::InboxMessageEvent { id: "m".into() }),
+            ),
+            (
+                Topic::TenantJoined,
+                serde_json::to_value(crate::hosting::TenantJoinedEvent {
+                    tenant_id: "t".into(),
+                    did_scid: "did:scid:coasys:1:Qm".into(),
+                    route: "anyone".into(),
+                }),
+            ),
+            (
+                Topic::TenantLeft,
+                serde_json::to_value(crate::hosting::TenantLeftEvent {
+                    tenant_id: "t".into(),
+                    did_scid: "did:scid:coasys:1:Qm".into(),
+                    kept: true,
+                    cause: "leave".into(),
+                }),
+            ),
+            (
+                Topic::TenantUsageChanged,
+                serde_json::to_value(crate::hosting::TenantUsageChangedEvent {
+                    tenant_id: "t".into(),
+                }),
+            ),
+            (
+                Topic::HostPolicyChanged,
+                serde_json::to_value(crate::hosting::policy::HostPolicyView {
+                    signup: crate::hosting::policy::SignupPolicy::NoOne,
+                    max_tenants: None,
+                    display: Default::default(),
+                    pinned: vec![],
+                    choice_needed: true,
+                }),
+            ),
+            (
+                Topic::BootProgress,
+                serde_json::to_value(super::BootProgressEvent {
+                    phase: "languages".into(),
+                    language: Some("l".into()),
+                    status: Some("loaded".into()),
+                    index: Some(1),
+                    total: Some(2),
+                    pending: Some(vec!["p".into()]),
+                    error: None,
+                }),
             ),
         ];
         let unscoped: BTreeSet<&str> = event_specs()

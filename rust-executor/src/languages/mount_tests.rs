@@ -49,6 +49,19 @@ pub(crate) async fn interact(url: &str, name: &str, params: Value) -> Result<Val
     })
 }
 
+/// The `MountThing` shape `mount-test` exports as its `mountShapes`
+/// reports it — the `interact`-command shape a perspective can `add_sdna`
+/// to make creates, updates and deletes language interactions.
+pub(crate) async fn mount_thing_shape(lang: &str) -> String {
+    LanguageController::global_instance()
+        .mount_shapes(lang)
+        .await
+        .unwrap()
+        .shapes[0]
+        .shape
+        .to_string()
+}
+
 #[tokio::test]
 async fn create_on_a_static_class_address_returns_a_delta() {
     let addr = load_mount_test_language().await;
@@ -179,7 +192,7 @@ async fn mount_shapes_returns_the_parsed_shapes() {
         .mount_shapes(&addr)
         .await
         .unwrap();
-    assert_eq!(shapes.version, "1");
+    assert_eq!(shapes.version, "2");
     assert_eq!(shapes.shapes.len(), 1);
     assert_eq!(shapes.shapes[0].name, "MountThing");
     assert_eq!(
@@ -274,5 +287,56 @@ fn the_bootstrap_copies_the_mount_exports() {
             list.contains(&format!("\"{name}\"")),
             "language_bootstrap.js does not copy {name} onto the language instance"
         );
+    }
+}
+
+/// A language whose `expressionCreate` counts its invocations; `count` on
+/// its `project` address reads the count back.
+pub(crate) async fn load_counting_resolve_language() -> String {
+    let source = format!(
+        "export const name = \"counting-resolve\";\n\
+         let count = 0;\n\
+         export async function init() {{}}\n\
+         export function isPublic() {{ return false; }}\n\
+         export async function expressionCreate(content) {{ count++; return \"counted://\" + count; }}\n\
+         export function interactions(a) {{ return a === \"project\" ? [{{ name: \"count\", label: \"count\", parameters: [], execute: async () => count }}] : []; }}\n\
+         // instance {}\n",
+        uuid::Uuid::new_v4()
+    );
+    let controller = crate::languages::LanguageController::global_instance();
+    let address = crate::content_hash::content_hash(&source);
+    let path = controller
+        .save_language_bundle(&address, &source, None)
+        .unwrap();
+    controller.load_language(path, false).await.unwrap()
+}
+
+#[tokio::test]
+async fn fixture_removes_children_from_missing_and_populated_collections() {
+    let lang = load_mount_test_language().await;
+    for (values, removed, expected) in [
+        (
+            json!({"title":"empty"}),
+            json!(["test://absent"]),
+            json!([]),
+        ),
+        (
+            json!({"children":["test://a","test://b"]}),
+            json!(["test://a"]),
+            json!(["test://b"]),
+        ),
+    ] {
+        let created = interact(&format!("{lang}://class/MountThing"), "create", values)
+            .await
+            .unwrap();
+        let delta = interact(
+            &format!("{lang}://project"),
+            "removeChildren",
+            json!({"id":created["address"],"children":removed}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delta["changed"][0]["data"]["children"], expected);
+        assert_eq!(delta["address"], created["address"]);
     }
 }

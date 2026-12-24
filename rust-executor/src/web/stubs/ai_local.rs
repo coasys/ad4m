@@ -69,6 +69,7 @@ pub mod onnx_runtime {
     /// Whether the speech gate's ONNX Runtime is loaded. Never, on wasm32: `SpeechGate`
     /// treats this as "no runtime", passes every utterance, and warns at open — the same
     /// answer as a native executor before a local AI install put it in the store.
+    #[allow(dead_code)]
     pub(crate) fn ready() -> bool {
         false
     }

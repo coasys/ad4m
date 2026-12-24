@@ -6,17 +6,18 @@
 import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parentPort, workerData } from 'node:worker_threads'
 import { serveCore, consoleTail, type WebExecutorCore } from './worker.ts'
 import { directoryFileStore } from './node-file-store.ts'
 
 const options = (workerData ?? {}) as { glue?: string; quiet?: boolean; files?: string }
 if (options.quiet) {
-  console.error = () => {}
-  console.warn = () => {}
+  // The core's records go to console.error/warn/log/info/debug/trace by level: drop them all.
+  for (const level of ['error', 'warn', 'log', 'info', 'debug', 'trace'] as const) console[level] = () => {}
 }
 const logTail = consoleTail()
-const glue = options.glue ?? new URL('../pkg/node/web_executor.js', import.meta.url).pathname
+const glue = options.glue ?? fileURLToPath(new URL('../pkg/node/web_executor.js', import.meta.url))
 const core = createRequire(import.meta.url)(glue) as WebExecutorCore
 const port = parentPort!
 

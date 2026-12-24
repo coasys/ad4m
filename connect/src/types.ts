@@ -110,7 +110,8 @@ export type PricingItem = {
 
 /** User account data returned by the host after auth */
 export type UserInfo = {
-  email: string;
+  did?: string;
+  email?: string;
   remainingCredits: number;  // in wHOT equivalent
   hotWalletAddress: string | null;  // user's wHOT public address (null until set)
   freeAccess: boolean;
@@ -119,7 +120,8 @@ export type UserInfo = {
 /** A single compute activity log entry */
 export type ComputeLogEntryData = {
   id: number;
-  userEmail: string;
+  agentDid: string;
+  email?: string | null;
   timestamp: string;
   operation: string;
   summary: string | null;

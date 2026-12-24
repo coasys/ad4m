@@ -24,7 +24,7 @@ use tokio::time::Instant;
 
 use crate::agent::{did_for_context, AgentContext};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
-use crate::types::{DecoratedLinkExpression, Link, LinkExpression, LinkStatus};
+use crate::types::{Link, LinkExpression, LinkStatus};
 
 use super::config_policy::config_links_query;
 pub(crate) use super::config_policy::neighbourhood_perspective;

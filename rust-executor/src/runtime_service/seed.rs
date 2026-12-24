@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// its signed heads must carry. A list, so the store's key can rotate. Both are required; a
 /// field this build does not know (one a newer seed adds) is ignored, so a newer seed stays
 /// readable to an older executor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentityStoreSeed {
     pub url: String,

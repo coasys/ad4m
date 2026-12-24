@@ -16,11 +16,13 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 
 | File | What |
 |---|---|
-| `src/main.rs` | `identity-store [serve]`, `identity-store keygen`; configuration from the environment |
+| `src/main.rs` | `identity-store [serve]`, `keygen`, `export`, `import`; configuration from the environment |
+| `src/transfer.rs` | `export` (NDJSON, one line per identity) and `import` (replay through `Store::import_log`, `import_agent`, `import_record`) |
 | `src/lib.rs` | `Store` (database, head key, clock, settings, the change signal for waits), `Settings`, `Clock`, `Fault` |
-| `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
+| `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`, `notes`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
 | `src/held.rs` | `HeldLogs`: the folds of recently used logs at their stored heads, bounded, least recently used out; `Store::held_chain`; `fold_bytes_of` (a fold's whole heap and its live part, for the bound and the per-log budget); `state_before` (a log's state before a seq, rebuilt from a later state) |
-| `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the brake's place) |
+| `src/log.rs` | `POST …/events` with the admission checks (below), log pages, heads, the key index; `admit_new_log` (the proof-of-work and `vouch-required` gate, and the brake's place) |
+| `src/vouch.rs` | vouching notes: the redeem at the identity services' vouching service, the service key (`VOUCH_KEYS`, or fetched from `GET /api/vouch/key` and kept), the `notes` table, `POST /notes/{scid}`, `vouched` on pages |
 | `src/offers.rs` | the offer routes, the claim route, the device's state poll, the store's side of the claim check (`check_spend`, `spend`, `supersede`) |
 | `src/request.rs` | signed requests (`X-Coasys-Request`): checks, nonce replay guard (`take_nonce`, shared with pre-join reads), `SignedTx` (the transaction that keeps a spent nonce when its route refuses), `percent_decode` |
 | `src/inbox.rs` | the device inbox: pre-join and joined writes, reads (`X-Coasys-Inbox` for a pre-join read) and acknowledgements; `purge_ended` and `drop_closed_offer_messages`, which the append and the offer state changes call in their transactions |
@@ -34,6 +36,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `src/race_tests.rs` | no revoke or rotate commits between the request check and the write of a record, an inbox message, a request post or an offer cancel: a second process on the same file appends at the `#[cfg(test)]` seam `Store::checked`; an inbox page reads the clock under the database lock |
 | `tests/common/agent.rs` | a test person: fixed keys, a log built with the core's builders, offers, claims, signed requests, records |
 | `tests/common/mod.rs` | `TestStore`: a real store on a temp file with an injected clock, called through the router |
+| `tests/notes.rs`, `tests/common/vouch.rs` | admission by a vouching token against a local fake vouching service (`common::vouch::VouchServer`: redeem and key routes, spent, failing and corrupt-note switches): a note with event #0, the required and the optional policy, the replayed, spent and unknown token, a service that fails or signs wrongly, the fetched and the configured key, `POST /notes/{scid}` and its signers, `vouched` after a restart, no note on a settled page |
 | `tests/logs.rs`, `tests/offers.rs`, `tests/devices.rs` | the store's acceptance tests: logs, heads, the key index, signed requests, limits and agent records; offers, claims, the state poll and the claim check; the inbox, the record, the request box, the purges, the sweeper and the identity bucket |
 | `tests/unlink.rs` | `unlink` signed by the key itself or the master, a third device's unlink refused (and a device-signed rival no fork), an unlinked key's requests refused and a revoke after it, the `since` bounds against the store's append time |
 | `tests/held.rs` | the held folds: no replay per request (the inbox, record and request-box writes included), a forged request reads no log, an append's head in force at once (a revoke refuses the key's next write), the bound, rival events (one that does not replay refused on the held fold with no replay), `state_before` against a fold at every seq |
@@ -42,6 +45,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `tests/held_memory.rs` | the heap a held fold takes per event (a counting allocator; the bound stated under "Held folds") |
 | `tests/miss.rs` | a miss in the held folds checks no stored signature (every stored proof replaced, the miss still folds; a new event is still checked); the per-log budget (`log-too-large`) on the live part and the whole fold, a `rotate` taken past either, the owner's recovery from a log a thief padded (rotate, revoke the thief's bot keys, add a device), and pad-revoke-pad stopped at the whole-fold bound |
 | `tests/miss_cost.rs` | ignored: the wall time of one signed request on a miss on a full rotation log; of a rival that does not replay on a held full rotation log (`-- --ignored --nocapture`, release) |
+| `tests/transfer.rs` | export then import: heads byte-equal, logs, agents, private, key index and freeze state the same; a tampered line; a vouch note kept by the round trip and a tampered note not imported; importing twice; another head key; a missing database; a database from before the `records` table |
 | `tests/serve.rs` | the `serve` process stops cleanly on SIGTERM and SIGINT |
 | `examples/test_agent.rs` | the test person over JSON lines, for the agent language suites |
 | `Dockerfile` | the container image (build from the repo root) |
@@ -50,12 +54,12 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 
 | Route | Answers |
 |---|---|
-| `POST /logs/{scid}/events` `AppendRequest` | `200 {head}` · `400 {error}` (`malformed`, `too-many-events`, `log-full`, `log-too-large`, `vouch-and-pow`, a `ChainError` or `FoldError` name; an event that does not parse names its `FormatError`, e.g. `DuplicateMember`) · `403 pow` · `403 claim` · `404` a first event that is not #0 · `409 {head}` · `409 forked {head, fork}` · `409 key-taken` · `413` · `503 vouch-unavailable` |
-| `GET /logs/{scid}?from=` (public host profile) | `200 LogPage` (≤ 256 events; `vouched: false`, no note) · `404` |
+| `POST /logs/{scid}/events` `AppendRequest` | `200 {head}` · `400 {error}` (`malformed`, `too-many-events`, `log-full`, `log-too-large`, `vouch-and-pow`, a `ChainError` or `FoldError` name; an event that does not parse names its `FormatError`, e.g. `DuplicateMember`) · `403 pow` · `403 vouch` (the token is spent, expired or its address vouched another identity) · `403 vouch-required` (`VOUCH_REQUIRED` and a new log without a token) · `403 claim` · `404` a first event that is not #0 · `409 {head}` · `409 forked {head, fork}` · `409 key-taken` · `413` · `503 vouch-unavailable` (no `IDENTITY_SERVICES`, the service failed or its note did not verify) |
+| `GET /logs/{scid}?from=` (public host profile) | `200 LogPage` (≤ 256 events; the page with the head carries the log's `note` and `vouched`, true when the note verifies under a key the store trusts) · `404` |
 | `GET /heads/{scid}` (public host profile) | `200 SignedHead` · `404` |
 | `GET /keys/{multikey}?wait=0..8` | `200 KeyIndexEntry` · `404` (at once, or at the timeout) · `400` wait > 8 |
 | `GET /pow` | `200 {bits, previousBits, changedAt}` |
-| `POST /notes/{scid}` `{token}` + signed request | `403 signer`/`store` · `503 vouch-unavailable` (no vouching service exists yet) |
+| `POST /notes/{scid}` `{token}` + signed request | `201 VouchNote` · `400 malformed` · `403 signer`/`store` · `403 vouch` · `409 already-vouched` (checked before the redeem, so no token is spent) · `503 vouch-unavailable` |
 | `GET /agents/{did}` | `200 AgentRecord` · `404` |
 | `PUT /agents/{did}` | `200` · `400 malformed`/`anchor`/`version` · `403 signer`/`store` · `409 {version}` · `409 forked` |
 | `POST /offers/{scid}` `SignedOffer` | `201 {offerId}` · `400` · `403 signer` · `404` · `409 {head}` · `409 offer-exists` · `429 identity` (5 open offers, or the identity bucket) |
@@ -66,7 +70,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `PUT /inbox/pre/{a}` `{sealed, bind:{scid, offerId, sign}, ttl?}` (no `r`: a body with it is `400`) + master-signed request | `201 {id, expires}` (expires = the offer's, or `ttl` from now when sooner) · `400` (`ttl` 0 included) · `403 writer` · `413` · `429 identity` (2 messages per writing identity at the address, 2 per offer over every address, or the bucket) |
 | `GET /inbox/pre/{a}?after=&wait=` `X-Coasys-Inbox` | `200 [InboxMessage]` by `seq`, one page · `403 signer`/`store` |
 | `DELETE /inbox/pre/{a}/{id}` `X-Coasys-Inbox` | `204` · `403 signer`/`store` · `404` |
-| `PUT /inbox/{scid}/{keyId}` `{sealed, ttl?}` + master-signed request | `201 {id, expires}` (`ttl` seconds, at most and by default 30 days) · `400` (`ttl` 0 included) · `403 writer` · `404` no such key valid at the head without the bot mark · `413` · `429 identity` (16 messages, or the bucket) |
+| `PUT /inbox/{scid}/{keyId}` `{sealed, ttl?}` + master-signed request | `201 {id, expires}` (`ttl` seconds, at most and by default 30 days) · `400` (`ttl` 0 included) · `403 writer` · `404` no such key valid at the head without the bot or the sign-in mark · `413` · `429 identity` (16 messages, or the bucket) |
 | `GET /inbox/{scid}/{keyId}?after=&wait=` signed by `keyId` | `200 [InboxMessage]` by `seq`, one page · `403 signer` |
 | `DELETE /inbox/{scid}/{keyId}/{id}` signed by `keyId` | `204` · `403 signer` · `404` |
 | `GET /private/{scid}` signed (device key or master) | `200 {record: SealedRecord, receipt: RecordReceipt}` · `403` · `404` none yet |
@@ -75,7 +79,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
-| `GET /health` | `200` |
+| `GET /health` | `200 {ok, version, protocol}` (`protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
 
 ### The public did:scid host profile
 
@@ -92,8 +96,8 @@ agent language never fetches a `src`: it talks only to its configured store.
   never change); `public, max-age=10` for the page that holds the head and for an empty page
   past it; `no-store` on `404`, so a log published a moment later is not hidden. A settled
   page's `head` is the head when it was served: a reader takes the current head from the last
-  page or `/heads`. When vouching notes come, the `note` field must leave settled pages (or
-  their cache header must change), since a note attached later would not reach a cached page.
+  page or `/heads`. `note` and `vouched` appear only on the page that holds the head (`routes::log_page`
+  drops them from a settled page), since a note attached later would not reach a cached page.
 
 ## Admission checks
 
@@ -124,7 +128,8 @@ tests name them by these names.
    2. the offer's signer is still the current master key;
    3. the offer's confirm time (`expires` + `CONFIRM_GRACE_S`) has not passed;
    4. the `add` lists one key, and its `sign`, `enc` and `coSig` are the claim's;
-   5. a bot offer adds a bot key, and only a bot offer adds a bot key;
+   5. a bot offer adds a bot key and a sign-in offer a sign-in key, and no other offer adds
+      either; a sign-in claim does not say `canKeepMaster`;
    6. the append spends the claim and closes the offer, in the append's transaction.
 
    Conditions 2–5 are the core's `link::check_add`. A failure is `403 {error:"claim"}`.
@@ -195,12 +200,19 @@ tests name them by these names.
   key) and no hash (a hash only tells forked branches apart, and the store keeps one branch).
   The old four-field anchor object does not parse: `400 malformed`. Offers' `by` and signed
   requests keep `kelSeq`/`kelHash`: they prove freshness at the head, once per action.
-- **No brake yet**: a `#0` without a note is admitted with `admitted_by = 'brake'`; a `pow`
-  that is sent must meet `POW_BITS` (`403 pow` otherwise); no address or global buckets, no
-  `/metrics`. A vouching token answers `503 vouch-unavailable` and commits nothing. No pairing
-  routes, no vouching notes. The brake (per-address buckets, a store-wide ceiling, a required
-  proof of work) belongs in `log::admit_new_log`, which runs once event #0 has replayed and
-  before the rest of the append replays.
+- **Vouching token** (`vouch` with event #0, never with `pow`: `400 vouch-and-pow`): `append`
+  runs every check of the append without committing (`Admission::VouchCheck`), redeems the
+  token at `IDENTITY_SERVICES` (`Store::redeem`, outside the database lock, so a token is spent
+  only on an append that would pass), then commits the log and the note in one transaction
+  with `admitted_by = 'vouch'`. A note that does not verify under the service key is `503
+  vouch-unavailable` and commits nothing. `POST /notes/{scid}` attaches a note to a log the
+  store holds (at most one per log).
+- **Without a token** a `#0` is admitted with `admitted_by = 'brake'` when `VOUCH_REQUIRED` is
+  off: a `pow` that is sent must meet `POW_BITS` (`403 pow` otherwise). With `VOUCH_REQUIRED`
+  on it is `403 vouch-required`, a proof of work included. No address or global buckets, no
+  `/metrics`, no pairing routes. The brake (per-address buckets, a store-wide ceiling) belongs
+  in `log::admit_new_log`, which runs once event #0 has replayed and before the rest of the
+  append replays.
 - The store reads the clock only through `Store::now` (tests inject it). A `wait` read
   watches one `Topic`: the identity's offers (`GET /offers/{scid}`, master-signed), the
   identity's offers for the device's unauthenticated state poll (`OfferState`, its own
@@ -302,7 +314,7 @@ tests name them by these names.
   bounds from one walk of the state (`held::fold_bytes_of`, a `FoldBytes {total, live}`):
   the **live part** of one log's fold, the fold without the records of keys revoked at the
   head (`KeyRecord::revoked` set: device keys revoked, with their strings and map
-  entries, and masters a `rotate` replaced, with their strings), at most `LOG_FOLD_BYTES`;
+  entries, and masters a `rotate` rotated out, with their strings), at most `LOG_FOLD_BYTES`;
   the **whole fold** (`total`, what `held::held_bytes_of` gives and the held folds count;
   revoked records stay in it in full, as `held::state_before` rebuilds earlier states from
   them) at most twice it. The masters' vector, the event hashes and the fixed part count in
@@ -332,11 +344,78 @@ tests name them by these names.
   count toward the budget; their own caps bound them (2 pre-join messages per address and
   writing identity, at most 5 open offers each; 16 joined messages per address; one record
   per identity; 16 open requests per identity and 4 per posting key; the 64 kB body).
-- **A fresh database**: the store has never been deployed, and a store file from before the
-  agent-record version ceiling, the `fork_signers` table and the key index's `keys.master` and
-  `logs.next` columns is not upgraded: start such a store on an empty database. Records
-  stored above the store's clock, forks recorded without their signing master and key rows
-  without their role would otherwise stay as they are. There are no migrations.
+- **No migrations; export and import instead**: a store file from before a breaking schema
+  change (for example the agent-record version ceiling, the `fork_signers` table, the key
+  index's `keys.master` and `logs.next` columns) is not upgraded in place. Records stored above
+  the store's clock, forks recorded without their signing master and key rows without their
+  role would otherwise stay as they are. Run `identity-store export` with the old build and
+  `identity-store import` into an empty database with the new one ("Export and import", below).
+  One exception needs no export: a file whose `offers` table does not allow kind `sign-in` (a file
+  made before it, or while it was called `browser`) loses
+  all its open offers and claims (`db::drop_offers_without_sign_in`) when the new build opens
+  it. Both tables are made again, empty. Logs, notes, records and the key index stay. Export
+  and import do not carry offers and claims either ("Not exported", below); an offer lives
+  minutes, so a person whose link was open scans again.
+- **Export and import**: `identity-store export [--db <file>]` streams every identity of the
+  database (default `IDENTITY_STORE_DB`) as NDJSON on stdout, reading the file directly and
+  read-only (a missing file is an error and creates nothing) in one read transaction, so every
+  line comes from one snapshot while the store keeps serving; a count goes to stderr. A file from
+  before the `records` table exports with no private records (it can hold none).
+  `identity-store import [--db <new-file>]` reads NDJSON on stdin into the database through the
+  functions the routes use: the fold of every event, first-event authentication, fork recording
+  with the one-fork-per-master rule (so the freeze state follows), the key index, the feed, the
+  agent-record and private-record logic. The key log format does not change.
+  - **Format**: one JSON object per line. An identity line is `{scid, events, appendedAt,
+    rivals, admittedBy, createdAt, headTime, agentRecord, privateRecord, privateReceipt}`:
+    `events` are the stored event texts in seq order, `appendedAt` the store's append time of
+    each (a revoke's `since` is checked against it, so a line whose times go back is refused), `rivals` the recorded fork events,
+    `admittedBy` is `vouch` or `brake`, `headTime` the time of the signed head, `agentRecord`
+    the `did:scid` agent record or null, `privateRecord` and `privateReceipt` the sealed record with
+    the old store's receipt (both or neither). A `did:key` agent record belongs to no log and
+    is its own line, `{agentRecord}`, after the identities. Unknown fields are refused.
+  - **The format is the contract between builds**: the old build exports and the new build
+    imports, so a build's `import` must read the export of the build before it. Change the
+    format only by adding a field the import may miss; never rename or remove one. The store
+    in production must run a build with `export` before its next breaking change.
+  - **Replay order**: the events in appends of at most `MAX_EVENTS` (32), then each rival, then
+    the agent record, then the private record. The log, its rivals and its key rows are one
+    transaction; the agent and private records follow, one write each.
+  - **Vouch notes**: a log's note is exported with it (`note`, optional, so an export of a
+    build that did not export notes still imports). `import` keeps the note only when it
+    verifies for the log's DID under the keys known without a network call (`VOUCH_KEYS`). A
+    note that does not verify is not imported: the log is, with no note (`vouched: false`), and
+    `identity-store:` with the scid goes to stderr. Set `VOUCH_KEYS` for the `import` run to
+    keep the notes.
+  - **Not exported**: the inbox, the request box, open offers and claims (short-lived; senders
+    send again), the rate-limit buckets and nonces, the feed's cursors (the replay makes new
+    ones), and the head key file.
+  - **The head key**: the operator keeps `IDENTITY_STORE_KEY` and the new store runs under the
+    same file. Imported heads are signed again at their old `headTime` (Ed25519 is
+    deterministic, so they are byte-equal), and a private record's receipt is checked against
+    this store's key (`record::verify_receipt`). Under another key the records are refused.
+    `import` needs the key file to exist; it never makes one.
+  - **Exceptions to a new write's checks** (each in the doc comment of its function):
+    `Store::import_log` skips the admission of event #0 (proof of work, vouch, brake: the old
+    store admitted it), the clock, the offer claim checks and `supersede`, and the inbox purge
+    (the inbox is not imported), and the per-log fold budget (the old store enforced it at each
+    append, and the import's batches are not those appends; the length cap stays); it checks
+    the `since` of a revoke against the exported append times instead of the clock. A rival
+    skips the freeze guard of `authenticate_first` (`409 forked` while the master current at
+    the head has a fork: the head is not the one the rival was filed against), and keeps its
+    signature check, its replay below its seq and the one-fork-per-master rule; the freeze
+    after the import follows from the forks and the log as before. `Store::import_agent`
+    skips the signed request, the version ceiling, the rule that a version beats the stored one
+    and the check that the signer is valid at the head; the record keeps its version, and its
+    signer must be valid at the record's anchor. `Store::import_record` skips the signed
+    request, the version-plus-one rule, the write token, and `check_sealed` and the attestation
+    at the head; it keeps the old receipt and version, and a record whose writer the log
+    distrusts now (`RecordError::Distrusted`: revoked with a `since` at or before the receipt)
+    as it is; any other failure of the receipt or the writer's signature refuses.
+  - **A duplicate is refused**, not skipped: a log the store holds is `409 exists` (a `did:key`
+    agent record already held too), and nothing of it changes. A second run over the same input
+    refuses every line and changes nothing. A failing line goes to stderr with its scid (or
+    `line N`); the import goes on, prints `identities`, `key agents` and `failed` counts to
+    stdout, and exits non-zero when any line failed.
 - **Forks**: an event at a seq the store holds, with another hash than the stored one, that
   replays on the stored events before it (its own proofs checked) is a fork. The store records
   it in `chain_forks` with the event's JSON (`SqliteChainStore::record_fork_in`) and its signing
@@ -349,7 +428,9 @@ tests name them by these names.
   so a fork means two master-signed events at one seq: duplicity, two wallets with the same
   words racing, or a retired (stolen) master signing on the prefix where it was current. A
   resent stored event, an event past the head and one that does not replay are plain
-  `409 {head}`.
+  `409 {head}`. This holds for a resent event #0 that carries a vouching token or a proof of
+  work: the answer is `409 {head}` and the token is not redeemed again (a lost answer to the
+  first append is thus recoverable). A token or proof with a later event is `400 malformed`.
 - **The freeze** (`db::freezing_fork` on the held log for a signed request, the key index's
   current master for an append; derived from the fork rows each time, no stored flag): the
   identity is frozen only while a recorded fork's signing master is the current master at
@@ -380,7 +461,7 @@ tests name them by these names.
   write's `ttl`; a joined message lives for `ttl`, at most and by default 30 days (a `Master`
   message is sent with 24 hours, `InboxBody::ttl_s`; the store cannot see the kind). A joined write
   needs the current master (`403 writer`) and a receiving device key valid at the head without
-  the bot mark (`404`). The signed request (`Store::verify_request_in`) and each check run
+  the bot or the sign-in mark (`404`). The signed request (`Store::verify_request_in`) and each check run
   inside the write's transaction, on the log's fold at the head that transaction reads
   (`Store::held_chain`, no replay) and the offers as it reads them, so a revoke or an offer
   change that lands first is seen. A joined inbox is
@@ -392,9 +473,10 @@ tests name them by these names.
   An acknowledgement checks the reader and deletes in one transaction.
   Pre-join messages go whenever their offer leaves `open` (`offers::end`, the claim,
   `supersede`, `refresh`).
-- **Record rules.** Readers and writers are the identity's device keys without the bot mark and
+- **Record rules.** Readers are the identity's device keys without the bot mark, writers those without the
+  sign-in mark too, and both
   the current master (`Signer::AnyKey`). The envelope must be signed by its writer, a device key
-  without the bot mark valid at the head or the current master (`record::verify_envelope`,
+  without either mark valid at the head or the current master (`record::verify_envelope`,
   `400 signer`/`signature`; the writer need not be the request's signer), and wrapped to
   exactly the log's readers at the head, none of whose keys is another key's `enc`
   (`record::check_sealed`, `400 wrapped`), its version must be the stored one plus
@@ -414,7 +496,7 @@ tests name them by these names.
   receipt, after the signed request's checks, and takes no token. The signed
   request is checked inside the write's transaction (`Store::verify_request_in`), against the
   held fold at the head it reads; the request box's post and delete do the same.
-- **Request box rules.** Only a device key without the bot mark posts (a master gets
+- **Request box rules.** Only a device key without the bot or the sign-in mark posts (a master gets
   `403 signer`); a new `send-master` replaces the poster's older one; a request lives at most 7
   days; the poster or the current master deletes. The stored `signed` is the post's own signed
   request, so a reader checks the poster without trusting the store.
@@ -442,6 +524,10 @@ tests name them by these names.
 | `IDENTITY_STORE_KEY` | `store-key` | the head key file (32-byte secret, base58btc); `serve` makes one when missing |
 | `IDENTITY_STORE_LISTEN` | `0.0.0.0:8080` | port 0 picks a free port |
 | `POW_BITS` | `22` | what `GET /v1/pow` publishes and a sent proof must meet |
+| `IDENTITY_SERVICES` | none | base URL of the identity services (no path, e.g. `https://coasys.id`); the vouching service is `{IDENTITY_SERVICES}/api/vouch` |
+| `VOUCH_CREDENTIAL_FILE` / `VOUCH_CREDENTIAL` | none | the store's bearer credential at the vouching service (the file wins); never logged |
+| `VOUCH_KEYS` | none | comma-separated multikeys a note must verify under; without it the store fetches the service key from `GET /api/vouch/key`, keeps it, and refetches once when a note does not verify |
+| `VOUCH_REQUIRED` | `false` | `true` makes a vouching token necessary for a new log (`403 vouch-required`); needs `IDENTITY_SERVICES`, else `serve` refuses to start |
 | `CORS_ORIGINS` | none | comma-separated browser origins, or `*` for any (all routes but the public host profile's, which allow any origin) |
 | `FEED_TOKEN` | none | the mirror token; without one the feed answers `401` |
 | `IDENTITY_BURST` | `10` | writes per identity at once (the identity bucket), 0 counts as 1; each writing key gets 6/10 of it, at least 1 |
@@ -458,5 +544,18 @@ cargo test -p identity-store
 cargo clippy -p identity-store --all-targets -- -D warnings
 cargo fmt -p identity-store --check
 # the agent language suites start this store and drive examples/test_agent.rs:
-cd bootstrap-languages/centralized-agent-language && pnpm test
+(cd bootstrap-languages/centralized-agent-language && pnpm test)
+# the same tests inside the image's build stage (what the image workflow runs first):
+docker build -f identity-store/Dockerfile --target test .
 ```
+
+Images: a push to the branch `staging` or `main` that touches the store's or the link server's sources makes
+`.github/workflows/services.yml` run the tests and push `ghcr.io/coasys/identity-store:<commit sha>`.
+Deploy by the digest.
+
+Deploys: the same run calls `deploy/services/deploy.sh` on the environment's host, over SSH with that
+environment's deploy key: a push to `staging` deploys staging (`https://store-staging.coasys.app`) at once, a push
+to `main` deploys production (`https://store.coasys.id`) after the `production` environment's
+reviewers approve. The two universes share no database, head key or
+host. The container's settings are the host's env file; its `/v1/health` is the deploy's gate.
+Host setup, the head key's `keygen` and rollback by hand: `deploy/services/README.md`.

@@ -208,6 +208,7 @@
         "revoked": 6,
         "revokedSince": null,
         "sign": "z6MkoLDHstjfesQKtngXMequRUhP96dNkWrGDghVxxCoksYQ",
+        "signIn": false,
         "unlinked": 4
       },
       "d2": {
@@ -218,6 +219,7 @@
         "revoked": 3,
         "revokedSince": 1700000000000,
         "sign": "z6MkkesFdL6qqCLG8gJ2PB4PaWF5j9YGxVgr7RfvX7WggnUr",
+        "signIn": false,
         "unlinked": 2
       },
       "d3": {
@@ -228,6 +230,7 @@
         "revoked": 6,
         "revokedSince": null,
         "sign": "z6Mkmu4QQQajcBEcm7r2iumaUyNZ45t5tUuojTUUSzdX3kYr",
+        "signIn": false,
         "unlinked": null
       },
       "d4": {
@@ -238,6 +241,7 @@
         "revoked": 6,
         "revokedSince": null,
         "sign": "z6MkqSRMEYA6z9ToJjGrH8vYKtjjnRseu48jLPdYDXN8brSa",
+        "signIn": false,
         "unlinked": null
       }
     },
@@ -251,6 +255,7 @@
         "revoked": 4,
         "revokedSince": null,
         "sign": "z6Mkpuq56j9kNo4YqZvGtWoxCzKZfbFK329q3zsYWQVjEqMq",
+        "signIn": false,
         "unlinked": null
       },
       {
@@ -261,6 +266,7 @@
         "revoked": 6,
         "revokedSince": null,
         "sign": "z6Mko91TaXkMdgzgpaQXWcwqQJCYz6rHsopLB4fScGjwWhQK",
+        "signIn": false,
         "unlinked": null
       },
       {
@@ -271,6 +277,7 @@
         "revoked": 6,
         "revokedSince": null,
         "sign": "z6MkiHTZ9xT973Yj5KJCXbHKw8j7XyzYYEW5BZTmzppkKEoP",
+        "signIn": false,
         "unlinked": null
       }
     ],

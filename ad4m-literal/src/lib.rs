@@ -82,8 +82,8 @@ impl Literal {
 
     pub fn parse_url(&self) -> Result<LiteralValue> {
         if let Some(url) = &self.url {
-            let body = if url.starts_with("literal:") {
-                &url[8..]
+            let body = if let Some(body) = url.strip_prefix("literal:") {
+                body
             } else {
                 return Err(anyhow!("Not a literal URL"));
             };

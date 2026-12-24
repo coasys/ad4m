@@ -3,8 +3,9 @@
 //   const host = await startWebExecutor()
 //   const ad4m = new Ad4mClient(location.origin, '', { webSocketImpl: host.WorkerSocket })
 //
-// Every WorkerSocket is one operator connection in the core (no token, decision 6): any
-// script on the page is the operator. Bundle this file with its Worker (`new URL(...,
+// Each WorkerSocket is one connection in the core, for the token in its URL (`?token=`, where
+// `Ad4mClient` puts it), as on the native socket. An empty token is the operator: a script on
+// the page that has none is the operator. Bundle this file with its Worker (`new URL(...,
 // import.meta.url)` is the pattern Vite, webpack and esbuild follow).
 
 import { WorkerHost } from './WorkerSocket.ts'
@@ -89,16 +90,20 @@ export interface WebExecutor {
 }
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
-  const url = options.workerUrl ?? new URL('./browser-worker.ts', import.meta.url)
   const { name, persist } = resolveExecutorName(options)
   const workerAt = performance.now()
-  const worker = new Worker(url, { type: 'module', name: JSON.stringify({ name, persist, assets: options.assets }) })
+  // The inline `new Worker(new URL(...), { type: 'module' })` is the shape bundlers recognise as a
+  // Worker entry; Vite also needs the options constant. So name and persist go in the first message.
+  // `assets` still ride the Worker's `name`: a blob: script is no base for the files it resolves.
+  const worker = options.workerUrl != null
+    ? new Worker(options.workerUrl, { type: 'module', name: JSON.stringify({ name, persist, assets: options.assets }) })
+    : new Worker(new URL('./browser-worker.ts', import.meta.url), { type: 'module' })
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
   // A script that does not load (404, CSP, cross-origin) fires `error` with no message.
   worker.addEventListener('error', (event) =>
-    host.died(`web executor Worker failed: ${event.message || `could not load ${String(url)}`}`))
+    host.died(`web executor Worker failed: ${event.message || `could not load ${String(options.workerUrl ?? './browser-worker.ts')}`}`))
   worker.addEventListener('messageerror', () => host.died('web executor Worker sent a message that could not be read'))
   // The Worker's first progress post ends the worker-start measurement: script fetched and
   // evaluated (its own phases — 'wasm' on — follow). This watches once, hands the post on,
@@ -127,8 +132,9 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
     worker.terminate()
     host.died('the web executor boot was aborted: this tab lost the leader lock')
   })
-  host.boot(options.config ?? {}, options.logLevel)
   try {
+    worker.postMessage({ op: 'identity', name, persist })
+    host.boot(options.config ?? {}, options.logLevel)
     await host.ready
     console.log('[ad4m boot] worker started')
     ready = true
