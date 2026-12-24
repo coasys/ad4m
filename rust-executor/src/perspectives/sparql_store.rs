@@ -8004,9 +8004,9 @@ mod tests {
         no_status.status = None;
         assert!(svc
             .reload_rows(vec![
-                (kept, false, Some(LinkVerdict::Valid)),
-                (fresh, false, None),
-                (no_status, false, Some(LinkVerdict::Valid)),
+                (kept, false, Some(LinkVerdict::Valid), RowReceipt::Fresh),
+                (fresh, false, None, RowReceipt::Fresh),
+                (no_status, false, Some(LinkVerdict::Valid), RowReceipt::Fresh),
             ])
             .is_err());
 
@@ -8032,7 +8032,9 @@ mod tests {
                 .add_link(&make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://x"))
                 .unwrap();
             let row = make_link(&signer, "ad4m://src", "ad4m://pred", "ad4m://tgt");
-            store.reload_rows(vec![(row, true, None)]).unwrap();
+            store
+                .reload_rows(vec![(row, true, None, RowReceipt::Fresh)])
+                .unwrap();
         }
         let store = SparqlStore::new(Some(path)).unwrap();
         let links = store.get_all_links(&EvalStop::none()).unwrap();
