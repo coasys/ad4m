@@ -196,6 +196,54 @@ async fn a_container_row_holds_every_edge_of_every_reading() {
     );
 }
 
+/// A child link's `__links.children` row carries the verdict the store kept for it, not
+/// one guessed from `proofValid`: an anchored child the store cannot check reads
+/// `cantCheck` — a UI can mark it — instead of the `invalid:badSignature` the
+/// `proofValid` fallback would give.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_rows_child_links_carry_their_stored_verdict() {
+    use crate::agent::signatures::TestSigner;
+    let (mut p, ctx) = setup().await;
+    let block = "ad4m://block/v";
+    create(&mut p, &ctx, "Block", block).await;
+
+    // The child link is anchored: an anchor a `did:key` signer cannot prove without a
+    // key log judges `cantCheck`, whatever the signature — and `proofValid` stays false.
+    let signed = TestSigner::generate().sign_anchored(
+        Link {
+            source: block.to_string(),
+            predicate: Some(HAS_CHILD.to_string()),
+            target: "ad4m://c/v".to_string(),
+        }
+        .normalize(),
+        1,
+    );
+    p.sparql_store
+        .add_link(&LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+    p.forget_derived_shapes();
+
+    let rows = query(
+        &p,
+        CONTAINER_URI,
+        json!({"where": {"id": block}, "links": ["children"], "includeUnverified": true}),
+    )
+    .await;
+    let row = &rows[0];
+    let links = row["__links"]["children"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{row}"));
+    assert_eq!(links.len(), 1, "{row}");
+    assert_eq!(links[0]["proof"]["valid"], json!(false), "{row}");
+    assert_eq!(links[0]["verdict"]["kind"], "cantCheck", "{row}");
+}
+
 /// A Block whose children are all `has_child` links: its own `we://child`
 /// reading is empty, and hydration leaves an empty relation out of the row.
 /// The Container row still holds the child, as `parent: { id }` says (rule
