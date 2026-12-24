@@ -128,6 +128,21 @@ export class TenantFactory {
     }
 
     /**
+     * Joins the host with `offer`, again while the host says `store-unreachable`: it reads the
+     * person's log through its agent language, which it loads after its API is up. Nothing is
+     * spent by that refusal. Any other refusal fails at once.
+     */
+    private async join(anonymous: Ad4mClient, didScid: string, offer: string, label: string) {
+        let answer: Promise<Awaited<ReturnType<Ad4mClient["host"]["join"]>>>;
+        await pollUntil(async () => {
+            answer = anonymous.host.join(didScid, offer);
+            const refusal = await refusalOf(() => answer);
+            return !refusal?.includes("store-unreachable");
+        }, { timeoutMs: 60_000, intervalMs: 200, label: `the host reads the log of ${label}` });
+        return answer!;
+    }
+
+    /**
      * A new tenant of `host`, `label` for the failure messages. Several `mint`s may run at once.
      */
     async mint(host: TenantHost, label: string): Promise<Tenant> {
@@ -155,7 +170,7 @@ export class TenantFactory {
 
             const opened = await holder.send({ cmd: "open", did: didScid, store: this.store.url });
             const anonymous = new Ad4mClient(baseUrl(host.port));
-            const joined = await anonymous.host.join(didScid, opened.offerString);
+            const joined = await this.join(anonymous, didScid, opened.offerString, label);
             await holder.send({ cmd: "waitClaim" });
             await holder.send({ cmd: "confirm", name: label, kind: "server", keepMaster: false });
             await pollUntil(async () => (await host.admin.host.joinStatus(joined.joinHandle)).state === "active", {
