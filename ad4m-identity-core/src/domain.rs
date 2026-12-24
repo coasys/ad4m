@@ -143,6 +143,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         owner: "server link language",
         scheme: Scheme::DomainField,
     },
+    Domain {
+        name: "coasys:vrc",
+        signs: "a relationship credential (VRC): the terms both ends sign, by a device key of each",
+        owner: "relationship credentials",
+        scheme: Scheme::DomainField,
+    },
 ];
 
 /// The labels: strings that enter a hash or a key derivation. No key signs

@@ -10,6 +10,7 @@ use ad4m_identity_core::inbox::InboxAddress;
 use ad4m_identity_core::record::{
     HolderFact, RecordReceipt, SealedRecord, VaultId, RECORD_KEY_LEN,
 };
+use ad4m_identity_core::vrc::Vrc;
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
     DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
@@ -271,6 +272,43 @@ fn address_json(address: &InboxAddress) -> Value {
     }
 }
 
+/// `identity.vrcOffer`: what a person shows as a QR code so another can propose a credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcOffer {
+    pub did: String,
+    pub key_id: String,
+    pub enc: String,
+    pub nonce: String,
+    pub kel_hash: String,
+    pub expires: u64,
+}
+
+#[derive(Deserialize)]
+struct VrcSealed {
+    sealed: String,
+}
+
+/// `identity.vrcReceive`: the credential the executor stored, and for a proposal the sealed
+/// accept to carry back to the proposer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcReceived {
+    pub vrc: Vrc,
+    pub reply: Option<String>,
+}
+
+/// `identity.vrcCheck`: `code` names a refusal (`key-revoked-since`, `log-unavailable`, ...) and
+/// `end` the end (`a` or `b`) it concerns.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcVerdict {
+    pub valid: bool,
+    pub code: Option<String>,
+    pub end: Option<String>,
+    pub message: Option<String>,
+}
+
 /// The executor's identity calls, typed.
 pub struct ViaExecutor<R: ExecutorRpc> {
     rpc: R,
@@ -510,6 +548,35 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
     /// keys included); `None` when it is in no log.
     pub async fn key_owner(&self, key: &str) -> Result<Option<KeyOwner>, RpcError> {
         self.call("identity.keyOwner", json!({ "key": key })).await
+    }
+
+    /// `identity.vrcOffer`: an offer for a relationship credential, to show as a QR code.
+    pub async fn vrc_offer(&self) -> Result<VrcOffer, RpcError> {
+        self.call("identity.vrcOffer", json!({})).await
+    }
+
+    /// `identity.vrcPropose`: the sealed proposal for the offer another person showed.
+    pub async fn vrc_propose(&self, offer: &VrcOffer, context: &str) -> Result<String, RpcError> {
+        let answer: VrcSealed = self
+            .call(
+                "identity.vrcPropose",
+                json!({ "offer": json_of(offer)?, "context": context }),
+            )
+            .await?;
+        Ok(answer.sealed)
+    }
+
+    /// `identity.vrcReceive`: opens a sealed relationship message; the executor stores the
+    /// credential it carries.
+    pub async fn vrc_receive(&self, sealed: &str) -> Result<VrcReceived, RpcError> {
+        self.call("identity.vrcReceive", json!({ "sealed": sealed }))
+            .await
+    }
+
+    /// `identity.vrcCheck`: the executor's verdict on a credential.
+    pub async fn vrc_check(&self, vrc: &Vrc) -> Result<VrcVerdict, RpcError> {
+        self.call("identity.vrcCheck", json!({ "vrc": json_of(vrc)? }))
+            .await
     }
 
     /// Claims the offer `offer` (its string or link) with this executor's device key, the

@@ -6,6 +6,8 @@ import { Perspective, PerspectiveExpression, PerspectiveUnsignedInput } from "..
 import { PerspectiveHandle } from "../perspectives/PerspectiveHandle"
 import { keepNewPerspective, perspectiveList } from "../perspectives/perspectiveList"
 import { NeighbourhoodProxy } from "./NeighbourhoodProxy"
+import type { AdmissionOutcome, AdmissionRule } from "./AdmissionRule"
+import type { Vrc } from "../generated/api/Vrc"
 import type {
     CallSessionInfo,
     SfuAnswerResult,
@@ -56,6 +58,26 @@ export class NeighbourhoodClient {
 
     async otherAgents(perspectiveUUID: string): Promise<DID[]> {
         return this.#apiClient.call('neighbourhood.otherAgents', { uuid: perspectiveUUID })
+    }
+
+    /** The creator's rule for who may join (`neighbourhood.setAdmissionRule`). */
+    async setAdmissionRule(perspectiveUUID: string, rule: AdmissionRule): Promise<boolean> {
+        return this.#apiClient.call('neighbourhood.setAdmissionRule', { uuid: perspectiveUUID, rule })
+    }
+
+    /** The rule this executor derives from the links it holds, or `null` while none has arrived. */
+    async admissionRule(perspectiveUUID: string): Promise<AdmissionRule | null> {
+        return this.#apiClient.call('neighbourhood.admissionRule', { uuid: perspectiveUUID })
+    }
+
+    /**
+     * Asks the members to count the caller in. `vrcs` are the caller's credentials, as the
+     * identity's private record holds them (`vouch::credentials` of the identity client). Under a
+     * `vouches` rule the executor shows those of the rule's context to one member, sealed, never
+     * as links; every member checks each one itself. An open rule needs none.
+     */
+    async requestAdmission(perspectiveUUID: string, vrcs: Vrc[] = []): Promise<AdmissionOutcome> {
+        return this.#apiClient.call('neighbourhood.requestAdmission', { uuid: perspectiveUUID, vrcs })
     }
 
     async hasTelepresenceAdapter(perspectiveUUID: string): Promise<boolean> {

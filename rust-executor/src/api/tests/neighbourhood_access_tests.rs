@@ -117,6 +117,15 @@ async fn a_user_cannot_set_status_or_read_presence_in_another_users_neighbourhoo
 
     for (op, params) in [
         ("neighbourhood.setOnlineStatus", status.clone()),
+        ("neighbourhood.admissionRule", uuid.clone()),
+        (
+            "neighbourhood.requestAdmission",
+            json!({ "uuid": hers.uuid, "vrcs": [] }),
+        ),
+        (
+            "neighbourhood.setAdmissionRule",
+            json!({ "uuid": hers.uuid, "rule": { "kind": "open" } }),
+        ),
         ("neighbourhood.onlineAgents", uuid.clone()),
         ("neighbourhood.hasTelepresence", uuid.clone()),
         ("neighbourhood.otherAgents", uuid.clone()),

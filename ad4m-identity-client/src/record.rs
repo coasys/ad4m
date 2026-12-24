@@ -75,6 +75,7 @@ use ad4m_identity_core::record::{
     HoldsMaster, PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery,
     SealedRecord, Seen, VaultId, RECOVERY_ENTRY,
 };
+use ad4m_identity_core::vrc::Vrc;
 use ad4m_identity_core::{GuardianPolicy, KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
 
@@ -204,6 +205,9 @@ pub enum Change {
     /// in a `recover`. It lives in the record's `safeguards` under [`GUARDIANS_MEMBER`]; the log
     /// holds only its hash.
     Guardians(GuardianPolicy),
+    /// A relationship credential, as both ends signed it. One with the same `id` stands as it
+    /// is: no writer changes a credential, and two devices that put the same one in leave one.
+    Credential(Vrc),
 }
 
 /// The record as this app opened it.
@@ -377,6 +381,11 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                     .any(|p| p.key_id == pending.key_id)
                 {
                     record.pending_revocations.push(pending.clone());
+                }
+            }
+            Change::Credential(vrc) => {
+                if !record.credentials.iter().any(|held| held.id == vrc.id) {
+                    record.credentials.push(vrc.clone());
                 }
             }
         }

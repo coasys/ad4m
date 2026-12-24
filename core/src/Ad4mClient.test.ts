@@ -201,6 +201,9 @@ const MOCK_RESPONSES: Record<string, RpcHandler> = {
     },
     'neighbourhood.otherAgents': ['did:other:1', 'did:other:2'],
     'neighbourhood.hasTelepresence': true,
+    'neighbourhood.setAdmissionRule': true,
+    'neighbourhood.admissionRule': { kind: 'vouches', minCount: 3, context: 'space:one:member', membersOnly: true },
+    'neighbourhood.requestAdmission': { admitted: true, reason: 'vouched' },
     'neighbourhood.onlineAgents': [{ did: 'did:test:1', status: new Perspective() }],
     'sfu.status': { reachability: 'nat', isPublic: false, bindAddress: '127.0.0.1:9000', detail: 'nat', loopIterations: 0, datagramsSent: 0 },
     'sfu.servesAllMembers': true,
@@ -1095,6 +1098,27 @@ describe('NeighbourhoodClient', () => {
     test('hasTelepresenceAdapter() checks adapter', async () => {
         const has = await ad4m.neighbourhood.hasTelepresenceAdapter('uuid-1');
         expect(has).toBe(true);
+    });
+
+    test('the admission calls pass the rule and the outcome', async () => {
+        const rule = { kind: 'vouches' as const, minCount: 3, context: 'space:one:member', membersOnly: true as const };
+        expect(await ad4m.neighbourhood.setAdmissionRule('uuid-1', rule)).toBe(true);
+        expect(await ad4m.neighbourhood.admissionRule('uuid-1')).toEqual(rule);
+        expect(await ad4m.neighbourhood.requestAdmission('uuid-1')).toEqual({ admitted: true, reason: 'vouched' });
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1', vrcs: [] });
+    });
+
+    test('requestAdmission passes the credentials the app gives', async () => {
+        const vrc = {
+            id: 'v1', a: 'did:scid:coasys:1:a', b: 'did:scid:coasys:1:b', context: 'space:one:member',
+            issuedMs: 1, nonce: '00',
+            sigA: { keyId: 'd1', kelHash: '00', sig: '00' }, sigB: { keyId: 'd1', kelHash: '00', sig: '00' },
+        };
+        await ad4m.neighbourhood.requestAdmission('uuid-1', [vrc]);
+        expect(lastRpcCall).toEqual({
+            type: 'neighbourhood.requestAdmission',
+            params: { uuid: 'uuid-1', vrcs: [vrc] },
+        });
     });
 
     test('onlineAgents() returns online agents', async () => {

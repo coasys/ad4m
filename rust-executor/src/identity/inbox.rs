@@ -167,6 +167,8 @@ impl Drop for Opened {
             // A `MasterSecret` wipes itself when it drops.
             InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
+            // Signed terms and a credential: nothing secret.
+            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {}
         }
     }
 }
@@ -708,6 +710,16 @@ impl IdentityService {
         };
         let scid = match &opened.0.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
+            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {
+                drop(opened);
+                log::error!(
+                    "identity: a relationship message arrived in the pre-join inbox ({}); \
+                     it is dropped",
+                    message.id
+                );
+                self.ack_pre(read, &message.id).await;
+                return Taken::Nothing;
+            }
             InboxBody::Master { .. } => {
                 drop(opened);
                 log::error!(

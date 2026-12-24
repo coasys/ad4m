@@ -111,7 +111,6 @@ impl World {
             Settings {
                 pow_bits: 8,
                 identity_burst: 100,
-                accept_format_2: true,
                 change_delay_s: CHANGE_DELAY_S,
                 min_recover_delay_s: 60,
                 max_recover_delay_s: 3600,

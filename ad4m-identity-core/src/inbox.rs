@@ -45,6 +45,9 @@ pub const JOINED_TTL_S: u64 = 30 * 86_400;
 /// A master key waits up to 24 hours: it is the one secret the inbox carries that does not
 /// expire by itself.
 pub const MASTER_TTL_S: u64 = 86_400;
+/// A relationship message waits up to 1 hour: the exchange happens between two people who are
+/// together.
+pub const VRC_TTL_S: u64 = 3_600;
 /// The longest sealed text (base64url) the store keeps.
 pub const MAX_SEALED_BYTES: usize = 8 * 1024;
 /// Pre-join messages per writing identity at one address, and per offer over every address.
@@ -228,6 +231,12 @@ pub enum InboxBody {
         /// When the store appends the event, in unix milliseconds.
         due_at_ms: u64,
     },
+    /// A relationship credential's half, signed by its proposer, for the other end to sign. The
+    /// sender is another identity: the payload's `by` names a device key of the sender, not a
+    /// master key of the recipient (checked by [`check_vrc_payload`]).
+    VrcProposal(Box<crate::vrc::VrcProposal>),
+    /// The relationship credential both ends signed, sent back to the proposer.
+    VrcAccept { vrc: Box<crate::vrc::Vrc> },
 }
 
 impl InboxBody {
@@ -238,6 +247,7 @@ impl InboxBody {
             InboxBody::OfferTicket(_) => JOINED_TTL_S,
             InboxBody::Master { .. } => MASTER_TTL_S,
             InboxBody::PendingNotice { .. } => JOINED_TTL_S,
+            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => VRC_TTL_S,
         }
     }
 }
@@ -300,6 +310,8 @@ impl fmt::Debug for InboxBody {
                 .field("state", state)
                 .field("due_at_ms", due_at_ms)
                 .finish(),
+            InboxBody::VrcProposal(p) => f.debug_tuple("VrcProposal").field(p).finish(),
+            InboxBody::VrcAccept { vrc } => f.debug_struct("VrcAccept").field("vrc", vrc).finish(),
         }
     }
 }
@@ -421,6 +433,9 @@ pub fn open(
     serde_json::from_slice(&bytes).map_err(|e| malformed(e.to_string()))
 }
 
+const NOT_MASTER_SIGNED: &str =
+    "a relationship message is not signed by a master key: use check_vrc_payload";
+
 /// What a device does with a payload that passed [`check_payload`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Accept {
@@ -460,6 +475,12 @@ pub fn check_payload(
     }
     if matches!(p.body, InboxBody::PendingNotice { .. }) {
         return Err(InboxError::Notice);
+    }
+    if matches!(
+        p.body,
+        InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. }
+    ) {
+        return Err(malformed(NOT_MASTER_SIGNED));
     }
     // Before the master lookup: a log that is behind may not hold the signing master yet.
     if p.by.kel_seq > chain.head().seq {
@@ -509,6 +530,9 @@ pub fn check_payload(
             })
         }
         InboxBody::PendingNotice { .. } => Err(InboxError::Notice),
+        InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {
+            Err(malformed(NOT_MASTER_SIGNED))
+        }
     }
 }
 
@@ -542,6 +566,82 @@ pub fn check_notice(
         return Err(InboxError::Signature);
     }
     Ok(())
+}
+
+/// What a device does with a relationship message that passed [`check_vrc_payload`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VrcMessage {
+    /// The other end proposes: check the nonce against the offer, sign, answer with `VrcAccept`.
+    Proposal(Box<crate::vrc::VrcProposal>),
+    /// The other end signed: store the credential.
+    Accept(Box<crate::vrc::Vrc>),
+}
+
+/// A relationship message's checks: `to` is `me` (the recipient device's signing key), `me_did`
+/// is one end of the terms, `sentAt` is at most [`VRC_TTL_S`] before `now`, the body checks
+/// ([`crate::vrc::check_proposal`] for the proposer's end, [`crate::vrc::check_vrc`] for both),
+/// and the payload's `by` names the sender's end key at the log head it signed at, with a
+/// signature under `coasys:inbox`. `by.kel_seq` is not read: a device key's position in the log
+/// is the head hash the terms already carry.
+pub fn check_vrc_payload<L: crate::lookup::LogLookup + ?Sized>(
+    p: &InboxPayload,
+    me: &str,
+    me_did: &str,
+    lookup: &L,
+    now: u64,
+) -> Result<VrcMessage, InboxError> {
+    use crate::vrc::{check_proposal, check_vrc, End};
+    if p.to != me {
+        return Err(InboxError::Recipient);
+    }
+    if p.sent_at.saturating_add(p.body.ttl_s()) < now {
+        return Err(InboxError::Expired);
+    }
+    let now_ms = now.saturating_mul(1000);
+    let (sender_did, sender_end, message) = match &p.body {
+        InboxBody::VrcProposal(proposal) => {
+            if proposal.terms.end_of(me_did) != Some(proposal.end.other()) {
+                return Err(InboxError::Recipient);
+            }
+            check_proposal(proposal, lookup, now_ms).map_err(|e| malformed(e.to_string()))?;
+            (
+                proposal.terms.did(proposal.end).to_string(),
+                proposal.end,
+                VrcMessage::Proposal(proposal.clone()),
+            )
+        }
+        InboxBody::VrcAccept { vrc } => {
+            let mine = vrc.terms().end_of(me_did).ok_or(InboxError::Recipient)?;
+            check_vrc(vrc, lookup, now_ms).map_err(|e| malformed(e.to_string()))?;
+            let end: End = mine.other();
+            (
+                vrc.terms().did(end).to_string(),
+                end,
+                VrcMessage::Accept(vrc.clone()),
+            )
+        }
+        _ => return Err(malformed("not a relationship message")),
+    };
+    let terms = match &message {
+        VrcMessage::Proposal(p) => p.terms.clone(),
+        VrcMessage::Accept(v) => v.terms(),
+    };
+    if p.by.key_id != terms.key_id(sender_end) {
+        return Err(InboxError::Signer);
+    }
+    let sign = match lookup
+        .key_listed(&sender_did, &p.by.key_id, Some(&p.by.kel_hash))
+        .map_err(|_| InboxError::Signer)?
+    {
+        crate::lookup::KeyListing::Valid { sign } => sign,
+        _ => return Err(InboxError::Signer),
+    };
+    let sig = decode_proof_value(&p.sig).ok_or(InboxError::Signature)?;
+    let signed = WipedJson(json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by }));
+    if !verify_secret_signed(INBOX_DOMAIN, signed, &sign, &sig) {
+        return Err(InboxError::Signature);
+    }
+    Ok(message)
 }
 
 fn check_ticket(

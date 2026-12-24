@@ -12,6 +12,7 @@ pub mod restore;
 pub mod revoke;
 pub mod rotate;
 pub mod unlink;
+pub mod vouch;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
 use crate::vault::Vault;

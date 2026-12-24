@@ -180,7 +180,10 @@ pub(crate) fn take_from(
                             secret: Secret::new(*secret),
                         })
                     }
-                    InboxBody::OfferTicket(_) | InboxBody::PendingNotice { .. } => None,
+                    InboxBody::OfferTicket(_)
+                    | InboxBody::PendingNotice { .. }
+                    | InboxBody::VrcProposal(_)
+                    | InboxBody::VrcAccept { .. } => None,
                 };
                 match master {
                     Some(master) => {
@@ -331,6 +334,8 @@ impl<R: ExecutorRpc> WithEncKey<R> {
                 // This adapter holds no store key to check a notice against, so it does not
                 // list one: `ViaStore` (which pins the store keys) does.
                 InboxBody::PendingNotice { .. } => continue,
+                InboxBody::VrcProposal(_) => "vrc-proposal",
+                InboxBody::VrcAccept { .. } => "vrc-accept",
             };
             entries.push(json!({
                 "id": message.id,

@@ -25,11 +25,13 @@ pub mod domain;
 pub mod inbox;
 pub mod key_log_file;
 pub mod link;
+pub mod lookup;
 pub mod pow;
 pub mod record;
 pub mod recovery;
 pub mod requests;
 pub mod vouch;
+pub mod vrc;
 
 #[cfg(all(feature = "build", feature = "words"))]
 pub mod browser_link;

@@ -14,6 +14,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Admin credential** (`Ad4mConfig.admin_credential`, `is_admin_credential_token_on`, `insecure_no_admin_credential`): The static secret token that makes a caller the operator. `run` does not start the executor without one, unless the config sets `insecure_no_admin_credential`. Example: "The launcher holds the admin credential." [Operator and main agent](agents/access/operator-and-main-agent.md)
 
+**Admission rule** (`AdmissionRule` in `perspectives/admission.rs`, `neighbourhood.setAdmissionRule`): The creator's link in a neighbourhood that says `open`, or `vouches` with a count, a context and `membersOnly`. Under `vouches`, member executors keep only the links of members, and a newcomer is admitted by k vouches. Example: "The admission rule asks for three vouches of the context `space:<uuid>:member`." [Neighbourhood admission](perspectives/neighbourhoods/admission.md)
+
 **Agent** (`AgentContext`, `did_for_context`): An Ed25519 key pair in the executor's wallet, named by its `did:key` DID. The executor signs and stores data on behalf of the agent. Example: "The executor signs the link as the agent." [Agents](agents/README.md)
 
 **Agent context** (`AgentContext::{Main, Managed { did }}`): The value that names the agent a call acts as. Each language call carries its own; the call's script holds it as a call token. Example: "A language call runs in the agent context of the main agent." [Identity](agents/identity/README.md)
@@ -323,6 +325,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **ViaStore** (`ad4m-identity-client/src/store.rs`): The part of the client library that answers the `identity.*` calls from the identity store, for a device without an executor. Example: "The phone runs the take flow through ViaStore." [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
 
 **Vouch note** (`VouchNote`, table `notes`, `vouched` on a log page): The statement that the identity services signed after they checked one email address for one identity. The identity store keeps at most one beside a log, and a reader checks it under the service key. Example: "The log page has a vouch note, so `vouched` is true." [Admission](agents/identity/person-identity/admission.md)
+
+**VRC (relationship credential)** (`ad4m_identity_core::vrc::Vrc`, `identity.vrcOffer`, `PrivateRecord::credentials`): A statement that two people signed together, each with a device key of the person's identity, with the terms (the two DIDs, a context, a time and a nonce) and the head of each key log. Anyone checks it against both logs. Each person keeps theirs in the identity's private record, in no perspective. Example: "Carol checks the VRC of Ada and Bo against their two key logs." [Relationship credentials](agents/identity/person-identity/relationship-credentials.md)
 
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
 

@@ -1661,6 +1661,8 @@ impl ViaStore {
                                 }
                                 "pending-notice"
                             }
+                            InboxBody::VrcProposal(_) => "vrc-proposal",
+                            InboxBody::VrcAccept { .. } => "vrc-accept",
                         };
                         entries.push(json!({
                             "id": id,
@@ -1759,9 +1761,12 @@ impl ViaStore {
         };
         let scid = match &payload.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
-            // A master key never travels before a device joins, and the store writes its
-            // notices to joined inboxes only.
-            InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {
+            // A pre-join address holds linking messages only: a master key never travels
+            // before a device joins, and the store writes its notices to joined inboxes only.
+            InboxBody::Master { .. }
+            | InboxBody::PendingNotice { .. }
+            | InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. } => {
                 self.ack_pre(pre, &id).await;
                 return Ok(None);
             }
@@ -2212,6 +2217,8 @@ impl Drop for Opened {
             // A `MasterSecret` wipes itself when it drops.
             InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
+            // Signed terms and a credential: nothing secret.
+            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {}
         }
     }
 }
