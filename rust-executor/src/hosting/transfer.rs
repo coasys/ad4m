@@ -152,7 +152,15 @@ impl Transfers {
         self.imports.retain(|_, i| i.expires_at > now);
     }
 
-    fn may_prepare(&mut self, person: &str, now: u64) -> Result<(), TransferError> {
+    /// Admission for one more export of `person`: none open or being read, under the hourly
+    /// limit, and room for `requested` more bytes in the host's `host_max` export budget.
+    fn may_prepare(
+        &mut self,
+        person: &str,
+        now: u64,
+        requested: u64,
+        host_max: u64,
+    ) -> Result<(), TransferError> {
         self.purge(now);
         if self.reading.contains_key(person) || self.exports.values().any(|e| e.person == person) {
             return Err(TransferError::Busy);
@@ -164,6 +172,9 @@ impl Transfers {
             return Err(TransferError::RateLimited {
                 retry_after_secs: (oldest + HOUR_SECS).saturating_sub(now).max(1),
             });
+        }
+        if self.held().saturating_add(requested) > host_max {
+            return Err(TransferError::Busy);
         }
         Ok(())
     }
@@ -177,10 +188,7 @@ impl Transfers {
         reserve: u64,
         host_max: u64,
     ) -> Result<(), TransferError> {
-        self.may_prepare(person, now)?;
-        if self.held().saturating_add(reserve) > host_max {
-            return Err(TransferError::Busy);
-        }
+        self.may_prepare(person, now, reserve, host_max)?;
         self.reading.insert(person.to_string(), reserve);
         Ok(())
     }
@@ -220,10 +228,7 @@ impl Transfers {
         now: u64,
         host_max: u64,
     ) -> Result<Prepared, TransferError> {
-        self.may_prepare(person, now)?;
-        if self.held().saturating_add(gzip.held()) > host_max {
-            return Err(TransferError::Busy);
-        }
+        self.may_prepare(person, now, gzip.held(), host_max)?;
         let mut sha = Sha256::new();
         for piece in &gzip.0 {
             sha.update(piece);
