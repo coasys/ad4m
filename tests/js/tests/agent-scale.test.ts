@@ -289,6 +289,8 @@ describe("Agent scale: one executor, many agents", function () {
         for (const u of users.slice(1)) {
           const joined = await timed(() => u.client.neighbourhood.joinFromUrl(url));
           joinMs.push(joined.ms);
+          // bisect of the slow joins (ad4m nightly 16433): the index and the clock time of every join
+          console.log(`[agent-scale] join ${joinMs.length} of ${users.length - 1} at ${agents} agents: ${joined.ms.toFixed(1)} ms at ${new Date().toISOString()}`);
           const proxy = await u.client.perspective.byUUID(joined.value.uuid);
           expect(proxy, `${u.label} has the joined perspective`).to.not.equal(null);
           members.push(proxy!);
