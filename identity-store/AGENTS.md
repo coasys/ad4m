@@ -85,7 +85,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `GET /logs/{scid}/pending` signed (any key of the identity) | `200 [PendingEvent]` (the waiting ones and those that ended in the last 30 days), not public: a waiting `recover` shows the guardians |
 | `POST /logs/{scid}/pending/{id}/cancel` signed by the current master key | `200 PendingEvent` (`cancelled`) · `403 signer` (a device key) · `404` · `409 not-pending {state}` |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
-| `GET /health` | `200 {ok, version, protocol}` (`protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
+| `GET /health` | `200 {ok, version, protocol, changeDelayS, minRecoverDelayS, maxRecoverDelayS}` (the three delays are the store's settings, which the custody service shows before it posts a `guard` or a `recover`; `protocol` is `ad4m_ldk::identity::STORE_PROTOCOL`; an executor calls a store without it, or with a lower number, out of date) |
 
 ### The public did:scid host profile
 

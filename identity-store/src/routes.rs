@@ -164,11 +164,17 @@ fn ok(value: impl serde::Serialize) -> Answer {
     Ok(Json(value).into_response())
 }
 
-async fn health() -> Answer {
+/// The store's version and interface number, and the delays a client shows a person before it
+/// asks for them: how long a change waits (`changeDelayS`) and the range a `recover` may name
+/// (`minRecoverDelayS`, `maxRecoverDelayS`).
+async fn health(State(store): Shared) -> Answer {
     ok(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": ad4m_ldk::identity::STORE_PROTOCOL,
+        "changeDelayS": store.settings.change_delay_s,
+        "minRecoverDelayS": store.settings.min_recover_delay_s,
+        "maxRecoverDelayS": store.settings.max_recover_delay_s,
     }))
 }
 

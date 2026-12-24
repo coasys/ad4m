@@ -10,6 +10,12 @@
 //! - `forgetUnlinked` → `null` once the master key of an identity this computer left is deleted
 //!   ([`CustodyHandle::forget_unlinked`])
 //! - `start` `{step}` → `{screen, outcome}`: the first [`crate::Screen`] of that step
+//! - `credentials` → the credentials of the private record: `[{did, context, madeAtMs, credential}]`
+//!   ([`CustodyHandle::credentials`])
+//! - `keepCredential` `{sealed}` → the credential written to the record from the sealed text of a
+//!   proposal or an accept ([`CustodyHandle::keep_credential`])
+//! - `acceptShare` `{code}` → `null` once a guardian's share is in this identity's record
+//!   ([`CustodyHandle::accept_share`])
 //! - `step` `{input}` → `{screen, outcome}`: the next screen
 //! - `cancel` → `null` once the open step ended and was wiped, or `{screen, outcome}` when it could
 //!   not be: the screen to show instead, and the window stays ([`CustodyHandle::cancel`])
@@ -366,6 +372,16 @@ struct StartParams {
 }
 
 #[derive(Deserialize)]
+struct KeepParams {
+    sealed: String,
+}
+
+#[derive(Deserialize)]
+struct ShareParams {
+    code: String,
+}
+
+#[derive(Deserialize)]
 struct StepParams {
     input: StepInput,
 }
@@ -413,6 +429,9 @@ fn read_request(line: &[u8]) -> Result<(Value, Result<Call, String>), String> {
 enum Call {
     PublicState,
     ForgetUnlinked,
+    Credentials,
+    KeepCredential(String),
+    AcceptShare(String),
     Start(IdentityStep),
     Step(StepInput),
     Cancel,
@@ -423,6 +442,11 @@ impl Call {
         Ok(match method {
             "publicState" => Call::PublicState,
             "forgetUnlinked" => Call::ForgetUnlinked,
+            "credentials" => Call::Credentials,
+            "keepCredential" => {
+                Call::KeepCredential(params_of::<KeepParams>(method, params)?.sealed)
+            }
+            "acceptShare" => Call::AcceptShare(params_of::<ShareParams>(method, params)?.code),
             "start" => Call::Start(params_of::<StartParams>(method, params)?.step),
             "step" => Call::Step(params_of::<StepParams>(method, params)?.input),
             "cancel" => Call::Cancel,
@@ -436,6 +460,13 @@ impl Call {
             Call::PublicState => serde_json::to_value(custody.public_state().await.map_err(fail)?),
             Call::ForgetUnlinked => {
                 serde_json::to_value(custody.forget_unlinked().await.map_err(fail)?)
+            }
+            Call::Credentials => Ok(custody.credentials().await.map_err(fail)?),
+            Call::KeepCredential(sealed) => {
+                Ok(custody.keep_credential(sealed).await.map_err(fail)?)
+            }
+            Call::AcceptShare(code) => {
+                serde_json::to_value(custody.accept_share(code).await.map_err(fail)?)
             }
             Call::Start(step) => {
                 serde_json::to_value(Shown::of(custody.start(step).await.map_err(fail)?))
