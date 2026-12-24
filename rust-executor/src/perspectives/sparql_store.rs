@@ -7635,6 +7635,33 @@ mod tests {
         }
     }
 
+    /// A rows reload is one transaction: one that fails part way (here on a link
+    /// without a status, which the store refuses) rolls back the clear, and the
+    /// old link stays.
+    #[test]
+    fn a_reload_of_rows_that_fails_leaves_the_old_contents() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        let old = make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://t");
+        svc.add_link(&old).unwrap();
+
+        let kept = make_link(&signer, "ad4m://kept", "ad4m://p", "ad4m://t");
+        let fresh = make_link(&signer, "ad4m://fresh", "ad4m://p", "ad4m://t");
+        let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
+        no_status.status = None;
+        assert!(svc
+            .reload_rows(vec![(kept, false), (fresh, false), (no_status, false)])
+            .is_err());
+
+        let sources: Vec<String> = svc
+            .get_all_links(&EvalStop::none())
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.source)
+            .collect();
+        assert_eq!(sources, vec!["ad4m://old".to_string()]);
+    }
+
     /// #2087 merge regression: `reload_rows` must build and run on the current
     /// (flush-less) store API, natively and persistently, and survive a reopen.
     #[test]
