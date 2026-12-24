@@ -1,6 +1,6 @@
 # Mounts
 
-Mounted records are unsigned, unverified local cache data in the mounting agent’s private store (`ad4m://graph/unadmitted`). Read them with `includeUnverified: true` or enable `includeUnverifiedByDefault` on the perspective; the same option on `perspective.mutate` lets its ops reach unadmitted records, with `includeUnverifiedByDefault` the fallback for both. Neither setting grants another agent access or makes records evidence for flows or governance.
+Mounted records are unsigned, unverified local cache data in the mounting agent’s private store (`ad4m://graph/unadmitted`). Read them with `includeUnverified: true` or enable `includeUnverifiedByDefault` on the perspective; the same option on `perspective.mutate` lets its ops reach unadmitted records, with `includeUnverifiedByDefault` the fallback for both. Neither setting grants another agent access or makes records evidence for flows or governance. Raw link events carry no such option: `link-added` and `link-removed` of mirror links always reach the mount's owner, and only the owner.
 
 A **mount entry** is a signed Shared link that binds a **purpose** to a language and its subject classes. Each executor reads the language's records into a local **mirror**. The web executor has no language runtime and no mount engine: its `perspective.mount`, `perspective.unmount` and `perspective.syncMount` answer 501, while `perspective.mounts` answers what the store holds.
 
