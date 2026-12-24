@@ -1,18 +1,31 @@
 import { expect } from "chai";
 import { ChildProcess } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Ad4mClient, LanguageMetaInput, Perspective } from "@coasys/ad4m";
 import { startExecutor, baseUrl, gracefulShutdown } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
+import { TenantFactory } from "../helpers/tenants";
 import path from "node:path";
 import { languageAddress } from "../utils/sharedStores";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-describe("Mount integration", () => {
+/**
+ * The tests that need a second user mint a tenant of this executor: a host has no email and
+ * password sign-up, so the person joins with a key of their key log (`helpers/tenants.ts`).
+ * Join and key login reach the identity store through the agent language, so this suite seeds
+ * the centralized one and points it at the factory's local identity store. Needs
+ * `pnpm run prepare-test-local` first (it publishes the centralized agent language and writes
+ * its address to scripts/centralized-agent-language-hash).
+ */
+describe("Mount integration", function () {
+  // Minting a tenant starts the person's own executor; the suite's 120 s default is per test.
+  this.timeout(600_000);
+
   let ad4m: Ad4mClient;
   let executor: ChildProcess | null = null;
+  let tenants: TenantFactory | null = null;
   let ports: number[] = [];
   let directory: string;
   const credential = "mount-test-admin";
@@ -31,12 +44,23 @@ describe("Mount integration", () => {
     // bundle the suite already published, and a shared store would replace
     // that meta (including possibleTemplateParams) for every later test.
     const neighbourhoodLanguage = languageAddress(neighbourhoodBundle);
+    // The agent language the host's join and key login go through. Its bundle goes on disk
+    // too: a published (CIDv1) address would otherwise be fetched from the shared store this
+    // suite keeps off.
+    const agentLanguageHashPath = path.resolve(__dirname,
+      "../scripts/centralized-agent-language-hash");
+    const agentLanguage = existsSync(agentLanguageHashPath)
+      ? readFileSync(agentLanguageHashPath, "utf8").trim() : "";
+    if (!agentLanguage) throw new Error("run prepare-test-local first: no centralized agent language");
+    const agentLanguageBundle = readFileSync(path.resolve(__dirname,
+      "../tst-tmp/languages/centralized-agent-language/build/bundle.js"), "utf8");
+    tenants = await TenantFactory.start("mount");
     // The suite's seed holds the fields a seed must name; this suite only sets its languages.
     const suiteSeed = JSON.parse(readFileSync(path.resolve(__dirname, "../bootstrapSeed.json"), "utf8"));
     writeFileSync(seed, JSON.stringify({
       ...suiteSeed,
       trustedAgents: [], knownLinkLanguages: [], directMessageLanguage: "",
-      agentLanguage: "", perspectiveLanguage: "", fileStorageLanguage: "", neighbourhoodLanguage,
+      agentLanguage, perspectiveLanguage: "", fileStorageLanguage: "", neighbourhoodLanguage,
       languageLanguageBundle: readFileSync(path.resolve(__dirname,
         "../../../bootstrap-languages/local/language-language.js"), "utf8"),
     }));
@@ -44,11 +68,16 @@ describe("Mount integration", () => {
     registerPorts(ports);
     executor = await startExecutor(path.join(directory, "agent"), seed,
       ports[0], ports[1], ports[2], false, credential, undefined, undefined, undefined,
-      false, undefined, false, false, false, {}, [], undefined, undefined,
+      false, undefined, false, false, false, tenants.executorEnv(), [], undefined, undefined,
       (dataPath) => {
-        const dir = path.join(dataPath, "ad4m", "languages", neighbourhoodLanguage);
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(path.join(dir, "bundle.js"), neighbourhoodBundle);
+        for (const [address, bundle] of [
+          [neighbourhoodLanguage, neighbourhoodBundle],
+          [agentLanguage, agentLanguageBundle],
+        ]) {
+          const dir = path.join(dataPath, "ad4m", "languages", address);
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(path.join(dir, "bundle.js"), bundle);
+        }
       });
     ad4m = new Ad4mClient(baseUrl(ports[0]), credential);
     await ad4m.agent.generate("mount-test");
@@ -60,6 +89,7 @@ describe("Mount integration", () => {
 
   after(async () => {
     await gracefulShutdown(executor, "mount executor");
+    await tenants?.stop();
     deregisterPorts(ports);
     if (directory) rmSync(directory, { recursive: true, force: true });
   });
@@ -81,12 +111,8 @@ describe("Mount integration", () => {
 
     it("refuses a second owner joining a mounted neighbourhood", async () => {
       await ad4m.runtime.setMultiUserEnabled(true);
-      const email = "mount-joiner@example.com";
-      const created = await ad4m.agent.createUser(email, "mount-joiner");
-      expect(created.success, created.error ?? "create joiner").to.equal(true);
-      await ad4m.runtime.setUserFreeAccess(email, true);
-      const token = await ad4m.agent.loginUser(email, "mount-joiner");
-      const joiner = new Ad4mClient(baseUrl(ports[0]), token);
+      const joiner = await tenants!.mint({ admin: ad4m, port: ports[0] }, "mount-joiner");
+      await ad4m.runtime.setUserFreeAccess(joiner.did, true);
       const perspective = await ad4m.perspective.add("single mount owner");
       try {
         const linkLanguage = await ad4m.languages.publish(path.resolve(__dirname,
@@ -100,33 +126,29 @@ describe("Mount integration", () => {
         await perspective.mount(language);
         expect(await perspective.get({source: `${language}://private`, includeUnverified: true})).not.to.be.empty;
         let error: unknown;
-        try { await joiner.neighbourhood.joinFromUrl(url); } catch (e) { error = e; }
+        try { await joiner.client.neighbourhood.joinFromUrl(url); } catch (e) { error = e; }
         expect(String(error)).to.contain("mount requires a single owner");
-        expect((await joiner.perspective.all()).some(p => p.uuid === perspective.uuid)).to.equal(false);
+        expect((await joiner.client.perspective.all()).some(p => p.uuid === perspective.uuid)).to.equal(false);
         expect(await perspective.mounts()).to.have.length(1);
         expect((await ad4m.neighbourhood.joinFromUrl(url)).uuid).to.equal(perspective.uuid);
         await perspective.unmount(language);
         expect(await perspective.mounts()).to.have.length(0);
         expect(await perspective.get({source: `${language}://private`, includeUnverified: true})).to.have.length(0);
-        const joined = await joiner.neighbourhood.joinFromUrl(url);
+        const joined = await joiner.client.neighbourhood.joinFromUrl(url);
         expect(joined.uuid).to.equal(perspective.uuid);
-        expect(await joiner.perspective.queryLinks(joined.uuid, {source: `${language}://private`, includeUnverified: true})).to.have.length(0);
+        expect(await joiner.client.perspective.queryLinks(joined.uuid, {source: `${language}://private`, includeUnverified: true})).to.have.length(0);
       } finally {
         await ad4m.perspective.remove(perspective.uuid);
-        joiner.close();
+        joiner.client.close();
         await interact("setSnapshotFault", {});
       }
     });
 
     it("requires the owner even when unmount only retries cleanup", async () => {
       await ad4m.runtime.setMultiUserEnabled(true);
-      const email = "mount-cleanup-owner@example.com";
-      const created = await ad4m.agent.createUser(email, "mount-cleanup");
-      expect(created.success, created.error ?? "create owner").to.equal(true);
-      await ad4m.runtime.setUserFreeAccess(email, true);
-      const token = await ad4m.agent.loginUser(email, "mount-cleanup");
-      const owner = new Ad4mClient(baseUrl(ports[0]), token);
-      const perspective = await owner.perspective.add("cleanup owner");
+      const owner = await tenants!.mint({ admin: ad4m, port: ports[0] }, "mount-cleanup-owner");
+      await ad4m.runtime.setUserFreeAccess(owner.did, true);
+      const perspective = await owner.client.perspective.add("cleanup owner");
       try {
         await perspective.mount(language);
         await perspective.unmount(language);
@@ -136,8 +158,8 @@ describe("Mount integration", () => {
         expect(await perspective.unmount(language)).to.equal(true);
         expect(await perspective.mounts()).to.have.length(0);
       } finally {
-        await owner.perspective.remove(perspective.uuid);
-        owner.close();
+        await owner.client.perspective.remove(perspective.uuid);
+        owner.client.close();
       }
     });
 
