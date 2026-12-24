@@ -1648,9 +1648,6 @@ pub async fn run_interpretation_with_harness_and_model(
     })
 }
 
-/// Which AD4M tools a pass sees: the read tools generated for `offered` classes, by exact
-/// name. Not a name prefix: offered classes come from graph state neighbourhood peers write,
-/// and a class named `List` would otherwise admit the static `list_perspectives`.
 /// The SHACL classes a harness pass offers for `shapes`: each loaded by its
 /// own target class IRI and named by its pass label. A bare name reads the
 /// class with the least IRI, which can be a namesake the adoption rules
@@ -1678,6 +1675,9 @@ async fn offered_shacl_classes(
     offered
 }
 
+/// Which AD4M tools a pass sees: the read tools generated for `offered` classes, by exact
+/// name. Not a name prefix: offered classes come from graph state neighbourhood peers write,
+/// and a class named `List` would otherwise admit the static `list_perspectives`.
 fn offered_class_tools(
     offered: &[crate::mcp::shacl::ShaclClass],
 ) -> impl Fn(&ToolSchema) -> bool + Send + Sync + 'static {
