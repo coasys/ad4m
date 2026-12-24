@@ -252,6 +252,84 @@ export async function teardown() {}`, '{}');
     }
     return "a bundle calling agentSign got the core's signature";
   }],
+  ['httpFetch carries the host contract: byte cap, timeout, native error text', async () => {
+    // The contract a link language's retry path reads (`is_transport_failure`
+    // matches `httpFetch <m> <url> failed:`/` timed out after `): a stalled
+    // server ends in the timeout text, an oversized reply in a "too-large"
+    // refusal — streamed, never buffered whole — and the URL's credentials
+    // and query stay out of every message.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const http = await import('node:http');
+    const languageHost = {
+      registered: {},
+      register(address, module) { this.registered[address] = module; },
+      unregister() {},
+    };
+    const core = fakeCore();
+    const server = http.createServer((req, res) => {
+      if (req.url.startsWith('/stall')) return; // never answered: the fetch's timeout ends it
+      if (req.url.startsWith('/declared')) {
+        res.writeHead(200, { 'content-length': '2048' });
+        return res.end('x'.repeat(2048));
+      }
+      if (req.url.startsWith('/stream')) {
+        res.writeHead(200);
+        res.write('x'.repeat(2048));
+        return res.end('y'.repeat(2048));
+      }
+      res.end('ok-body');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      await loadFetchedLanguage(core, languageHost, 'QmFetch', `import { httpFetch } from "ad4m:host";
+export async function init() {}
+export async function teardown() {}
+export const probe = async (url, method, headers, body, maxBytes) => {
+  try { return 'ok:' + JSON.stringify(await httpFetch(url, method, headers, body, maxBytes)); }
+  catch (e) { return 'err:' + (e.code ? e.code + ':' : '') + e.message; }
+}`, '{}');
+      const probe = languageHost.registered.QmFetch.probe;
+
+      const ok = await probe(`${base}/plain`, 'GET', '{}');
+      if (ok !== 'ok:{"status":200,"body":"ok-body"}') throw new Error(`plain: ${ok}`);
+
+      // A declared length over the caller's maxBytes refuses before a byte is read.
+      const declared = await probe(`${base}/declared`, 'GET', '{}', undefined, 100);
+      if (!/^err:too-large:httpFetch GET .* larger than 100 bytes$/.test(declared)) {
+        throw new Error(`declared: ${declared}`);
+      }
+      // An undeclared stream refuses as it passes the limit, not after it.
+      const stream = await probe(`${base}/stream`, 'GET', '{}', undefined, 100);
+      if (!/^err:too-large:httpFetch GET .* larger than 100 bytes$/.test(stream)) {
+        throw new Error(`stream: ${stream}`);
+      }
+      // No maxBytes at all leaves the 32 MiB host cap, so 4 KiB passes whole.
+      const uncapped = await probe(`${base}/stream`, 'GET', '{}');
+      if (uncapped !== 'ok:{"status":200,"body":"' + 'x'.repeat(2048) + 'y'.repeat(2048) + '"}') {
+        throw new Error(`uncapped: ${uncapped.slice(0, 80)}…`);
+      }
+      // The query of a refused URL is redacted out of the message.
+      const secret = await probe(`${base}/declared?api_key=s3cret`, 'GET', '{}', undefined, 100);
+      if (secret.includes('s3cret') || !secret.includes('?redacted')) {
+        throw new Error(`redaction: ${secret}`);
+      }
+      // A refused connection is a transport failure in native's words.
+      const closed = await probe('http://127.0.0.1:1/', 'GET', '{}');
+      if (!/^err:httpFetch GET http:\/\/127\.0\.0\.1:1\/ failed: /.test(closed)) {
+        throw new Error(`closed: ${closed}`);
+      }
+      // A server that accepts and never answers ends in the timeout text.
+      const stalled = await probe(`${base}/stall`, 'GET', '{}');
+      if (stalled !== `err:httpFetch GET ${base}/stall timed out after 10000 ms`) {
+        throw new Error(`stalled: ${stalled}`);
+      }
+      return 'cap streamed and declared, timeout and error text as native';
+    } finally {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  }],
 ];
 
 let passed = 0;

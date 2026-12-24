@@ -295,8 +295,19 @@ async fn a_hung_call_blocks_only_its_own_language() {
     rt::spawn(async move {
         let _ = host::call(HANGS, "hang", vec![]).await;
     });
-    // Let the owner task pick it up before the healthy language is called.
-    rt::time::sleep(Duration::from_millis(50)).await;
+    // The overlap the case asserts: the hung request reached the host before
+    // the healthy language is called — the fixture records it on entry, so
+    // SERVED is the signal, not a guess off the caller's clock.
+    rt::time::timeout(Duration::from_secs(5), async {
+        while !served()
+            .iter()
+            .any(|s| s.starts_with(&format!("{HANGS}:hang")))
+        {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the hung call never reached the host");
     let expression = rt::time::timeout(
         Duration::from_secs(5),
         LanguageController::global_instance().get_expression(ANSWERS, "fixture://b"),
@@ -716,11 +727,20 @@ async fn an_unregister_fails_queued_calls_and_stops_the_old_owner() {
     })
     .await
     .expect("the running call never reached the host");
-    // Queued behind it.
+    // Queued behind it — and confirmed queued: the request is on the queue
+    // before the unregister, proved by the queue's admission counter, not by
+    // a wait the caller guesses at.
+    let admitted = host::enqueued_calls(RELOAD);
     let queued = rt::spawn(async move {
         host::call(RELOAD, "expressionGet", vec![json!("reload://queued")]).await
     });
-    rt::time::sleep(Duration::from_millis(50)).await;
+    rt::time::timeout(Duration::from_secs(5), async {
+        while host::enqueued_calls(RELOAD) == admitted {
+            rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queued call was never admitted to the queue");
 
     // The reload: unregister, then register the address again.
     host::unregister_language(RELOAD);
