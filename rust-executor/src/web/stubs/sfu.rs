@@ -6,6 +6,9 @@
 //! its `maxMeshParticipants`); the caching side stays stubbed: no member is ever
 //! local and nothing is recorded.
 
+// The native file carries the whole payload/config surface; the stub re-exports
+// only what ring 2 names.
+#[allow(dead_code)]
 #[path = "../../sfu/types.rs"]
 mod types;
 

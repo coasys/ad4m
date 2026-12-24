@@ -25,7 +25,7 @@ export const STATIC_TOOL_DEFS: McpTool[] =
   },
   {
     "name": "auth_status",
-    "description": "Check the current authentication status of the MCP session: whether its token (the Authorization header, or the one a login tool set) works, who it acts as and which capabilities it holds.",
+    "description": "Check the current authentication status of the MCP session: whether its token (the Authorization header, or the one generate_jwt set) works, who it acts as and which capabilities it holds.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "AuthStatusParams",
@@ -33,31 +33,7 @@ export const STATIC_TOOL_DEFS: McpTool[] =
       "type": "object"
     }
   },
-  {
-    "name": "login_email",
-    "description": "Login to a multi-user AD4M executor using email and password. Returns a JWT token on success that will be used for subsequent operations.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "title": "LoginEmailParams",
-      "description": "Parameters for email/password login (multi-user mode)",
-      "type": "object",
-      "properties": {
-        "email": {
-          "description": "User email address",
-          "type": "string"
-        },
-        "password": {
-          "description": "User password",
-          "type": "string"
-        }
-      },
-      "required": [
-        "email",
-        "password"
-      ]
-    }
-  },
-  {
+{
     "name": "set_agent_profile",
     "description": "Set the current agent's public profile (username, name, bio, email). These fields are visible to other agents and to the human users of whichever app renders the neighbourhood. Only provided fields are updated; omitted fields keep their current values.",
     "inputSchema": {
@@ -92,59 +68,6 @@ export const STATIC_TOOL_DEFS: McpTool[] =
           "nullable": true
         }
       }
-    }
-  },
-  {
-    "name": "signup",
-    "description": "Create a new user account (multi-user mode). Sends a verification email with a code. Use verify_email_code to complete signup.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "title": "SignupParams",
-      "description": "Parameters for user signup (multi-user mode)",
-      "type": "object",
-      "properties": {
-        "email": {
-          "description": "User email address",
-          "type": "string"
-        },
-        "password": {
-          "description": "User password",
-          "type": "string"
-        }
-      },
-      "required": [
-        "email",
-        "password"
-      ]
-    }
-  },
-  {
-    "name": "verify_email_code",
-    "description": "Verify an email code to complete signup or login. Returns a JWT token on success. The verification_type must be 'signup' or 'login'.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "title": "VerifyEmailCodeParams",
-      "description": "Parameters for verifying an email code (multi-user mode)",
-      "type": "object",
-      "properties": {
-        "email": {
-          "description": "User email address",
-          "type": "string"
-        },
-        "code": {
-          "description": "6-digit verification code",
-          "type": "string"
-        },
-        "verification_type": {
-          "description": "Type: \"signup\" or \"login\"",
-          "type": "string"
-        }
-      },
-      "required": [
-        "email",
-        "code",
-        "verification_type"
-      ]
     }
   },
   {

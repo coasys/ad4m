@@ -998,8 +998,7 @@ fn proof_valid(expression: &Expression<JsonValue>) -> bool {
 /// the executor's own DID — the stub's answer, as native's is the seed's
 /// plus the database's) and the seed's `trustedAgents` beside them.
 fn trusted_agents(seed: &BootSeed) -> Vec<String> {
-    let mut trusted =
-        crate::runtime_service::RuntimeService::with_global_instance(|rs| rs.get_trusted_agents());
+    let mut trusted = crate::runtime_service::RuntimeService::trusted_agents();
     for did in &seed.trusted_agents {
         if !trusted.contains(did) {
             trusted.push(did.clone());

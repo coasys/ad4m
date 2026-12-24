@@ -487,6 +487,7 @@ fn identity_offer_and_claim_calls() {
     );
     block_on(lang.identity_cancel_offer(did(), "zOffer".into(), request())).unwrap();
     let claim = Claim {
+        reveal: None,
         offer_id: "zOffer".into(),
         s: "zS".into(),
         device_key: "z6MkNew".into(),
@@ -926,6 +927,7 @@ fn offer_wire_types_use_ar02_field_names() {
     );
 
     let claim = Claim {
+        reveal: None,
         offer_id: "zOffer".into(),
         s: "zS".into(),
         device_key: "z6MkNew".into(),
@@ -948,6 +950,7 @@ fn offer_wire_types_use_ar02_field_names() {
     );
 
     let view = ClaimView {
+        reveal: None,
         device_key: "z6MkNew".into(),
         enc_key: "z6LSNew".into(),
         can_keep_master: true,

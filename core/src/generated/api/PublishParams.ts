@@ -2,11 +2,17 @@
 import type { JsonValue } from "./serde_json/JsonValue";
 
 /**
- * `identity.publish` params. No vouching token or proof of work: the store has no brake yet
- * and admits a new log without one.
+ * `identity.publish` params. A vouching token comes only with event #0 of a new log: the store
+ * redeems it at the vouching service and admits the log on the note it answers. There is no
+ * proof of work.
  */
 export type PublishParams = { 
 /**
  * Signed events that continue the log's head (or start a log), as JSON.
  */
-events: Array<JsonValue>, };
+events: Array<JsonValue>, 
+/**
+ * The one-use token the vouching service gave after it checked an email address, bound to
+ * the log's DID.
+ */
+vouchToken?: string, };

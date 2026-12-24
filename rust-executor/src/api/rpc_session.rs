@@ -69,11 +69,39 @@ const LATE_PONG: Duration = Duration::from_secs(1);
 /// An RPC that takes longer than this from its arrival to its reply is logged.
 pub(crate) const SLOW_RPC: Duration = Duration::from_secs(2);
 
+/// What [`ConnStats::wrote`] needs of a frame, taken before the writer hands the frame off.
+#[derive(Clone, Copy)]
+pub(crate) struct Written {
+    pub(crate) len: usize,
+    pong: bool,
+}
+
+impl Written {
+    pub(crate) fn of(frame: &str) -> Self {
+        Self {
+            len: frame.len(),
+            pong: frame == PONG,
+        }
+    }
+}
+
 impl ConnStats {
     pub(crate) fn sent(&self, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         self.bytes_sent.fetch_add(bytes as u64, Relaxed);
         self.frames_sent.fetch_add(1, Relaxed);
+    }
+
+    /// The writer wrote a frame it measured with [`Written::of`] before the send: count it as
+    /// sent and, when it is a pong, pop the ping the reader recorded for it (logged when
+    /// late), so the ping queue does not grow. `queued` is the number of frames still waiting
+    /// in the writer. Both writers (the axum socket and the web executor's connection) call
+    /// it after each frame they wrote.
+    pub(crate) fn wrote(&self, frame: Written, ctx: Option<&RequestContext>, queued: usize) {
+        if frame.pong {
+            self.pong_left(ctx, queued);
+        }
+        self.sent(frame.len);
     }
 
     pub(crate) fn bytes_sent(&self) -> u64 {
@@ -124,7 +152,8 @@ impl ConnStats {
 /// `{"id": "<some-cancel-id>", "type": "request.cancel",
 ///   "params": {"targetId": "<original-request-id>"}}`.
 /// The dispatcher cancels the matching tokens: `.0` drops the call's
-/// future, `.1` is its `ctx.cancel_token`, which stops its eval.
+/// future unless a mutation has attempted a language interaction; `.1` is
+/// its `ctx.cancel_token`, which stops its eval.
 type InflightRegistry = Arc<Mutex<HashMap<String, (CancellationToken, CancellationToken)>>>;
 
 pub(crate) type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = String> + Send>>;
@@ -319,10 +348,12 @@ impl Connection {
         // Allocate the request's CancellationTokens and stash them in
         // the registry under the request id.  If the client sends
         // `request.cancel`, the drop token's race fires immediately and we
-        // reply with an `AbortError` (code 499).
+        // reply with an `AbortError` (code 499), unless language effects require
+        // the mutation to finish and report its result.
         let opens_live_query = self.handler_map.opens(&msg_type);
         // Two tokens, two jobs:
-        // - `drop_token` drops the call's future in the select below, on
+        // - `drop_token` drops the call's future unless language effects have
+        //   started, on
         //   `request.cancel` or the session ending — and, for a call that
         //   opens a live query, on the connection closing too (#1595: its
         //   first result has nobody left to receive it). So is a key login: its
@@ -394,7 +425,9 @@ impl Connection {
             let handler_started = std::sync::OnceLock::new();
 
             // Race the handler against a `request.cancel` or the session
-            // ending.  On cancel, we drop the handler future — its eval
+            // ending. After a mutation attempts a language interaction it finishes
+            // to return its minted ids or partial-effects error. Otherwise we
+            // drop the handler future on cancel — its eval
             // gate's drop stops the work it was doing (e.g. a
             // `spawn_blocking` SPARQL eval inside Oxigraph) — the network
             // reply is skipped and the first select arm fires first.
@@ -402,18 +435,7 @@ impl Connection {
             // `ctx_token` still stops the call's eval, and the call ends
             // with it.
             let ((response, model_fields), phases) = crate::call_diag::timed(crate::call_diag::model::collect(async {
-                tokio::select! {
-                biased;
-                _ = drop_token.cancelled() => {
-                    if session_over.is_cancelled() {
-                        json!({"id": id, "error": {"code": 401, "message": TOKEN_ENDED_REASON}})
-                    } else {
-                        // 499 mirrors nginx's "Client Closed Request" status —
-                        // the OpenAPI SDKs and most HTTP clients recognise it.
-                        json!({"id": id, "error": {"code": 499, "message": "Request cancelled by client"}})
-                    }
-                }
-                result = async {
+                let result = crate::perspectives::perspective_instance::complete_started_interaction_commands(async {
                     // Waits for a turn, cancellably: `request.cancel` drops the
                     // wait with the call's future; the connection closing ends
                     // it on `ctx_token` — a queued live query has nobody left
@@ -444,12 +466,19 @@ impl Connection {
                             .and(Err(e)),
                         None => handler_map.dispatch(&msg_type, params, req_ctx).await,
                     }
-                } => {
-                    match result {
-                        Ok(val) => json!({"id": id, "result": val}),
-                        Err(e) => json!({"id": id, "error": e.to_wire()}),
+                }, drop_token.cancelled()).await;
+                match result {
+                    Some(Ok(val)) => json!({"id": id, "result": val}),
+                    Some(Err(e)) => json!({"id": id, "error": e.to_wire()}),
+                    None => {
+                        if session_over.is_cancelled() {
+                            json!({"id": id, "error": {"code": 401, "message": TOKEN_ENDED_REASON}})
+                        } else {
+                            // 499 mirrors nginx's "Client Closed Request" status —
+                            // the OpenAPI SDKs and most HTTP clients recognise it.
+                            json!({"id": id, "error": {"code": 499, "message": "Request cancelled by client"}})
+                        }
                     }
-                }
                 }
             })).await;
             // Clean up the registry entry BEFORE sending the response —
@@ -538,14 +567,38 @@ fn outcome(response: &str) -> String {
         .map_or("ok".to_string(), |code| format!("error:{code}"))
 }
 
-/// Serve one connection until `incoming` ends or the token stops working:
-/// answer each client message and forward `events`, a stream built with the
-/// connection's [`Connection::interest`] and its `connection_id`. When the
+/// Serve one connection until `incoming` ends or the token stops working. A transport
+/// supplies only frames in (`incoming`) and frames out (the connection's `tx`): the event
+/// stream comes from the connection's own context. An authenticated session gets
+/// `build_event_stream` with the connection's [`Connection::interest`] and its
+/// `connection_id`; an anonymous one (no token, for example on an executor that has an admin
+/// credential) gets a stream that never yields. The stream carries the updates of the live
+/// queries this connection opens, watched or not.
+pub(crate) async fn serve<S>(conn: Connection, incoming: S)
+where
+    S: futures::Stream<Item = String>,
+{
+    let events: EventStream = if conn.ctx.session.is_authenticated() {
+        super::events_ws::build_event_stream(
+            conn.ctx.session.clone(),
+            conn.interest(),
+            conn.ctx.connection_id.clone(),
+        )
+        .await
+    } else {
+        Box::pin(futures::stream::pending())
+    };
+    serve_with_events(conn, incoming, events).await;
+}
+
+/// [`serve`] with a given event stream: answer each client message and forward `events`, a
+/// stream built with the connection's [`Connection::interest`] and its `connection_id`. Tests
+/// use it to supply a stream for a listener of their choice. When the
 /// client is gone the event task stops, the connection's subscriptions end,
 /// and calls still in flight finish and reply to `tx`. `events` ends when the
 /// token stops working (see `build_event_stream`), and that ends the session
 /// too.
-pub(crate) async fn serve<S>(conn: Connection, incoming: S, mut events: EventStream)
+pub(crate) async fn serve_with_events<S>(conn: Connection, incoming: S, mut events: EventStream)
 where
     S: futures::Stream<Item = String>,
 {

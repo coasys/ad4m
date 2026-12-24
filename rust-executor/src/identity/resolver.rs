@@ -60,6 +60,10 @@ const PAGE_EVENTS: usize = 256;
 /// How long (seconds) a log refreshed from the configured store may admit a key before the
 /// next admission refreshes it again ([`verify_expression`]).
 pub const ADMIT_FRESHNESS: u64 = 60;
+/// How long (seconds) after a read of a log [`Resolver::prepare`] leaves it alone although the
+/// store confirmed no head in the last [`ADMIT_FRESHNESS`]: a read that failed, or ended on a
+/// head the store did not confirm, is tried again after this, not after the whole window.
+pub const REFRESH_RETRY: u64 = 5;
 /// The most signers the key map does not know that one [`Resolver::prepare`] asks the key
 /// index about; the rest wait for a later batch or the re-check.
 pub const DISCOVERY_PER_BATCH: usize = 64;
@@ -73,6 +77,10 @@ pub const BREAKER: Duration = Duration::from_secs(30);
 /// unreachable store is not paid a read timeout per login attempt.
 #[cfg(not(target_arch = "wasm32"))]
 const SESSION_READ_BACKOFF: Duration = Duration::from_secs(5);
+/// The least time between two fresh store reads of one identity that a login for a key its
+/// cached log does not list asks for ([`Resolver::unlisted_read_due`]): a few seconds, so an
+/// anonymous caller with self-made keys cannot make one store read per challenge.
+pub const UNLISTED_READ_FLOOR: Duration = Duration::from_secs(5);
 
 /// The most identities `admission_failed` remembers a failed read for: past it the
 /// oldest goes, as `note_refreshed`'s bound does. Per-identity backoff, never a
@@ -99,7 +107,7 @@ pub async fn key_speaks_for(cache: &KelCache, did: &str, key: &str) -> bool {
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    !state.is_bot(&id) && state.key_valid_at(&id, trusted)
+    state.speaks_for_person(&id) && state.key_valid_at(&id, trusted)
 }
 
 /// The id (`d<n>`) of the device key whose signing multikey is `key`; `None` for a master key
@@ -255,7 +263,7 @@ pub async fn key_valid_at_anchor(cache: &KelCache, did: &str, key: &str, anchor:
     let Some(id) = device_key_id(state, key) else {
         return false;
     };
-    !state.is_bot(&id) && state.key_valid_at(&id, anchor)
+    state.speaks_for_person(&id) && state.key_valid_at(&id, anchor)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -302,6 +310,9 @@ fn author_in(scid: &str, log: &TrustedLog, key: &str) -> Author {
             owner: did_of(scid),
             key_id: id,
         }
+    } else if state.is_sign_in(&id) {
+        // It signs web logins only: a link under it is nobody's word.
+        Author::NoLog
     } else {
         Author::Person {
             did: did_of(scid),
@@ -840,7 +851,7 @@ pub fn is_public(ip: IpAddr) -> bool {
 enum Source {
     /// A `src` of the DID URL, checked.
     Foreign(HttpsBase),
-    /// The executor's store (`identity.storeUrl`, else the network seed's), through
+    /// The executor's store (`identity.storeUrl`, else the universe seed's), through
     /// `KelCache::refresh` so that its signed head counts.
     Store,
     /// A source that was not used, with why.
@@ -879,6 +890,12 @@ pub struct SessionKey {
     pub verdict: KeyVerdict,
     /// The key carries the bot mark at the trusted seq.
     pub bot: bool,
+    /// The key is a master key of the log (`m1`), not a device key. Only a web login admits it:
+    /// a master key signs for the person only in the browser of the site that holds it, never
+    /// in a native sign-in (`key_login::admitted_key`).
+    pub master: bool,
+    /// The key carries the sign-in mark: it signs a web login only.
+    pub sign_in: bool,
     /// The trusted seq the verdict was read at.
     pub head_seq: u64,
     /// When (Unix seconds) the store last answered this log: the last successful check, which
@@ -891,6 +908,12 @@ impl SessionKey {
     /// Whether the key may open or keep a person's session: valid, and not a bot's.
     pub fn admits(&self) -> bool {
         self.verdict == KeyVerdict::Valid && !self.bot
+    }
+
+    /// Whether an agent of this executor whose own device key this is speaks for the person: a
+    /// sign-in key opens a web session ([`SessionKey::admits`]) and is no agent's.
+    pub fn is_agents(&self) -> bool {
+        self.admits() && !self.sign_in && !self.master
     }
 }
 
@@ -908,7 +931,10 @@ pub enum SessionKeyError {
     StoreUnavailable,
 }
 
-/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`. A master key is not a device key and is never listed here.
+/// [`SessionKey`] of `key` in the log `state` of `scid` at the trusted seq `trusted`: a device
+/// key, or a master key of the log (`master` set, for the caller to admit or refuse by what the
+/// statement is for). A master rotated out or past the end of the log reads as revoked, as a
+/// revoked device key does.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn session_key_in(
     scid: &str,
@@ -917,14 +943,27 @@ pub fn session_key_in(
     key: &str,
     checked_at: u64,
 ) -> Result<SessionKey, SessionKeyError> {
-    let id = device_key_id(state, key).ok_or(SessionKeyError::NotListed)?;
-    if state.keys.get(&id).is_none_or(|r| r.added > trusted) {
+    let (id, master) = match device_key_id(state, key) {
+        Some(id) => (id, false),
+        None => match state.masters.iter().find(|m| m.sign == key) {
+            Some(m) => (m.id.clone(), true),
+            None => return Err(SessionKeyError::NotListed),
+        },
+    };
+    let added = if master {
+        state.masters.iter().find(|m| m.id == id).map(|r| r.added)
+    } else {
+        state.keys.get(&id).map(|r| r.added)
+    };
+    if added.is_none_or(|added| added > trusted) {
         return Err(SessionKeyError::NotListed);
     }
     Ok(SessionKey {
         scid: scid.to_string(),
         verdict: super::verdict::key_verdict(state, trusted, key),
         bot: state.is_bot(&id),
+        sign_in: state.is_sign_in(&id),
+        master,
         key_id: id,
         head_seq: trusted,
         checked_at,
@@ -998,6 +1037,10 @@ pub struct Resolver {
     /// counts the cached head as a fresh read.
     #[cfg(not(target_arch = "wasm32"))]
     admission_failed: StdMutex<HashMap<String, Instant>>,
+    /// When a login for a key the cached log does not list last had its fresh read, by SCID
+    /// ([`UNLISTED_READ_FLOOR`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    unlisted_reads: StdMutex<HashMap<String, Instant>>,
     /// One "stale? → refresh → record the outcome" per identity at a time
     /// ([`Resolver::admission_read`]): the cache's fetch gate shares successful
     /// reads, not failures, so a caller that waited on a peer's read sees the
@@ -1045,6 +1088,8 @@ impl Resolver {
             index_down_until: StdMutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             admission_failed: StdMutex::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            unlisted_reads: StdMutex::new(HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             admission_reads: StdMutex::new(HashMap::new()),
             discovery_tried: StdMutex::new(HashMap::new()),
@@ -1140,12 +1185,25 @@ impl Resolver {
             .await
         {
             Ok(_) => {}
-            Err(CacheError::Unavailable(e)) => {
+            Err(CacheError::NotFound) => {}
+            // A refresh that cannot finish yet says nothing of whether the log lists the key (a
+            // later format, an outage, a store behind): the link is judged again when it reads.
+            Err(e)
+                if e.later_format().is_some()
+                    || matches!(e, CacheError::Unavailable(_) | CacheError::Behind { .. }) =>
+            {
                 log::info!("identity: refresh of {} failed ({e})", did_of(&scid));
-                self.index_failed();
+                if matches!(e, CacheError::Unavailable(_)) {
+                    self.index_failed();
+                }
                 map.note_pending(key);
                 return KeyLookup::Unknown;
             }
+            // A log that does not read (a broken event, a fork, a page that does not parse):
+            // judged on what the cache holds, as before. This is final even where waiting could
+            // change it: a store that serves a bad page for a short time, or a later format
+            // that breaks the members frozen across formats (spec section 5, "Later formats"),
+            // which this build cannot name.
             Err(e) => log::info!("identity: refresh of {} failed ({e})", did_of(&scid)),
         }
         if let found @ KeyLookup::Listed { .. } = self.trusted_listing(&scid, key).await {
@@ -1218,9 +1276,9 @@ impl Resolver {
     /// it (or unanchored) by the next admission, as [`verify_expression`] does for records.
     /// Offline, a failed refresh confirms nothing: past the window a new link on the cached
     /// head is `CantCheck` ([`KeyMap::admits`] in [`check_signed_with`]) until a read
-    /// succeeds. The failed attempt still counts as the window's read, so an unreachable
-    /// store is tried once per window per log, not on every batch; the periodic re-check
-    /// of `cantCheck` links retries it. At most [`DISCOVERY_PER_BATCH`] signers the key map
+    /// succeeds. A log whose head the store confirmed is read once per window; one it did
+    /// not (a failed read, or an unreachable store) is tried again after [`REFRESH_RETRY`],
+    /// not on every batch, and not only after the window. At most [`DISCOVERY_PER_BATCH`] signers the key map
     /// does not know are looked up per call; the others stay unknown until a later one.
     ///
     /// The returned hold keeps every signer of the batch pending in the key map
@@ -1459,6 +1517,24 @@ impl Resolver {
             }
         }
         failed.insert(scid.to_string(), Instant::now());
+    }
+
+    /// Whether a login for a key that the cached log of `scid` does not list may read the
+    /// store afresh now: not when one did less than [`UNLISTED_READ_FLOOR`] ago. Asking
+    /// counts as the read. Entries past the floor go, and a map full of live ones answers
+    /// no: the floor holds for every identity at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unlisted_read_due(&self, scid: &str) -> bool {
+        let scid = scid_from(scid);
+        let Ok(mut reads) = self.unlisted_reads.lock() else {
+            return false;
+        };
+        reads.retain(|_, at| at.elapsed() < UNLISTED_READ_FLOOR);
+        if reads.contains_key(scid) || reads.len() >= ADMISSION_FAILED_BOUND {
+            return false;
+        }
+        reads.insert(scid.to_string(), Instant::now());
+        true
     }
 
     /// Test seam: drops every recorded admission-read failure, so the next
@@ -2292,8 +2368,8 @@ pub(crate) mod tests {
     /// Test seam: the next [`Resolver::cached_session_key`] of the multikey in the slot
     /// notifies `entered`, then waits for `release`, as a lookup that waits on the cache does.
     /// Keyed by the multikey, as the static is process-wide; a lookup of any other key passes.
-    pub(crate) static PAUSE_CACHED_KEY: StdMutex<Option<(String, Arc<Notify>, Arc<Notify>)>> =
-        StdMutex::new(None);
+    type PauseSlot = Option<(String, Arc<Notify>, Arc<Notify>)>;
+    pub(crate) static PAUSE_CACHED_KEY: StdMutex<PauseSlot> = StdMutex::new(None);
 
     pub(crate) async fn pause_cached_key(key: &str) {
         let pause = {
@@ -4588,6 +4664,97 @@ mod link_check_tests {
         assert!(hold.refresh_failures().is_empty());
     }
 
+    /// The key index lists a signer, but the read of its log cannot finish yet (a later
+    /// format, an outage): no verdict is stored, whether the link is anchored or not. Only an
+    /// outage opens the key-index breaker. Once the log reads, the links are `Valid`. A log that
+    /// is just invalid is not a reason to wait: see
+    /// `a_broken_log_read_gets_a_final_verdict_not_pending`.
+    #[tokio::test]
+    async fn a_failed_log_read_leaves_the_signers_links_pending_never_not_listed() {
+        for (tail, outage) in [
+            (
+                Some(serde_json::json!({"format": "coasys/2", "seq": 1})),
+                false,
+            ),
+            (None, true),
+        ] {
+            let log = TestLog::new(76);
+            let store = Arc::new(FakeStore::new(log.events.clone()));
+            *store.raw_tail.lock().unwrap() = tail;
+            store.store_down.store(outage, Ordering::SeqCst);
+            let resolver = resolver_on(store.clone());
+            let now = crate::identity::now();
+            let links = [
+                signed_with(&log.device, Some(0)),
+                signed_with(&log.device, None),
+            ];
+            let signers: Vec<(String, Option<u64>)> = links
+                .iter()
+                .map(|l| (l.author.clone(), l.proof.anchor))
+                .collect();
+            let _hold = resolver.prepare_at(&signers, now).await;
+            for link in &links {
+                assert_eq!(
+                    check_signed_with(link, resolver.cache.key_map(), None, now).verdict,
+                    LinkVerdict::CantCheck,
+                    "outage: {outage}"
+                );
+            }
+            assert_eq!(
+                resolver.index_down_until.lock().unwrap().is_some(),
+                outage,
+                "only an outage opens the breaker"
+            );
+
+            // The log reads again: both links hold.
+            *store.raw_tail.lock().unwrap() = None;
+            store.store_down.store(false, Ordering::SeqCst);
+            *resolver.index_down_until.lock().unwrap() = None;
+            let _hold = resolver.prepare_at(&signers, now).await;
+            assert_eq!(
+                check_signed_with(&links[0], resolver.cache.key_map(), None, now),
+                valid_for(Some(did_of(&log.scid()))),
+                "outage: {outage}"
+            );
+        }
+    }
+
+    /// The key index lists a signer, but its log in the store has a broken `coasys/1` tail (an
+    /// invalid event, not a later format). That is no reason to wait: the key stays unlisted
+    /// and the links get a final verdict, as before later formats were named. The store is
+    /// not asked again on every prepare, and the breaker stays shut.
+    #[tokio::test]
+    async fn a_broken_log_read_gets_a_final_verdict_not_pending() {
+        let log = TestLog::new(77);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        *store.raw_tail.lock().unwrap() = Some(serde_json::json!({"format": "coasys/1", "seq": 1}));
+        let resolver = resolver_on(store.clone());
+        let now = crate::identity::now();
+        let links = [
+            signed_with(&log.device, Some(0)),
+            signed_with(&log.device, None),
+        ];
+        let signers: Vec<(String, Option<u64>)> = links
+            .iter()
+            .map(|l| (l.author.clone(), l.proof.anchor))
+            .collect();
+        let _hold = resolver.prepare_at(&signers, now).await;
+        let verdicts: Vec<_> = links
+            .iter()
+            .map(|l| check_signed_with(l, resolver.cache.key_map(), None, now).verdict)
+            .collect();
+        eprintln!("broken-tail verdicts: {verdicts:?}");
+        assert_eq!(
+            verdicts,
+            [
+                LinkVerdict::Invalid(InvalidReason::NotListed),
+                LinkVerdict::Valid
+            ],
+            "the verdicts a log that does not read had before later formats were named"
+        );
+        assert!(resolver.index_down_until.lock().unwrap().is_none());
+    }
+
     /// Whoever holds a revoked device key (a thief, say) signs a link today, after the
     /// revocation is accepted, and names an anchor before it, or no anchor at all. The
     /// executor knows no space order, so the link is flagged and speaks for nobody.
@@ -4658,6 +4825,56 @@ mod link_check_tests {
         }
     }
 
+    /// A read of a log that ran without the store confirming its head (`refreshed` is young,
+    /// the confirmation is older than `ADMIT_FRESHNESS`) leaves a new link `CantCheck`. The next
+    /// `prepare` reads the log again, however young `refreshed` is, once
+    /// [`REFRESH_RETRY`] has passed since that read: a signal waits for no more than that.
+    #[tokio::test]
+    async fn a_read_that_confirmed_no_head_is_repeated_after_a_short_pause() {
+        let log = TestLog::new(76);
+        let store = Arc::new(FakeStore::new(log.events.clone()));
+        let resolver = resolver_on(store.clone());
+        let device = format!("did:key:{}", log.device.key());
+        let scid = log.scid();
+        let now = crate::identity::now();
+        let link = signed_with(&log.device, Some(0));
+        let judge = |at: u64| check_signed_with(&link, resolver.cache.key_map(), None, at);
+
+        let _hold = resolver.prepare_at(&[(device.clone(), Some(0))], now).await;
+        assert_eq!(judge(now), valid_for(Some(did_of(&scid))), "setup: read");
+
+        // The last read ended without a confirmed head: a failed one counts as read, and
+        // the confirmation is older than the window.
+        let stale = |read_at: u64| {
+            resolver
+                .cache
+                .key_map()
+                .note_confirmed(&scid, now - ADMIT_FRESHNESS - 5);
+            resolver.cache.note_refreshed(&scid, read_at);
+        };
+        stale(now - 1);
+        assert_eq!(
+            judge(now).verdict,
+            LinkVerdict::CantCheck,
+            "setup: stale head"
+        );
+        let reads = store.log_calls.load(Ordering::SeqCst);
+        let _hold = resolver.prepare_at(&[(device.clone(), Some(0))], now).await;
+        assert_eq!(
+            store.log_calls.load(Ordering::SeqCst),
+            reads,
+            "a read a second ago is not repeated"
+        );
+
+        stale(now - REFRESH_RETRY - 1);
+        let _hold = resolver.prepare_at(&[(device.clone(), Some(0))], now).await;
+        assert!(
+            store.log_calls.load(Ordering::SeqCst) > reads,
+            "the head is not confirmed and the last read is past the pause: read again"
+        );
+        assert_eq!(judge(now), valid_for(Some(did_of(&scid))));
+    }
+
     /// `DISCOVERY_PER_BATCH` signers the key index fails on every time stand before one it
     /// knows, in every batch. Each pass trips the breaker on a failing one; the signers not
     /// asked yet go first on the next pass, so the known one is found within a few passes,
@@ -4720,8 +4937,7 @@ mod link_check_tests {
         assert_eq!(judge(), valid_for(None));
     }
 
-    /// An agent language without the key index (a local test language, the server-link suite's
-    /// executors): no store answers through it, so a plain did:key signer is a key no log lists,
+    /// An agent language without the key index (a third-party language): no store answers through it, so a plain did:key signer is a key no log lists,
     /// as with no store. Its links count with no person, past the discovery cap too; nothing
     /// waits for an answer that cannot come. The same signer while the index is merely down
     /// does wait (`CantCheck`).

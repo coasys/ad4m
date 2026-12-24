@@ -16,7 +16,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 const DOC_SDNA: &str = r#"{
   "target_class": "t://Doc",
   "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"rdf://type","target":"t://Doc"}
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"t://Doc"}
   ],
   "properties": [
     {"path":"t://doc_content","name":"content","datatype":"xsd:string","resolve_language":"literal","min_count":1,"max_count":1,"writable":true,
@@ -80,6 +80,11 @@ fn agent_did() -> String {
 
 #[wasm_bindgen_test]
 async fn a_literal_resolved_property_stores_a_signed_envelope() {
+    let doc: serde_json::Value = serde_json::from_str(DOC_SDNA).unwrap();
+    assert_eq!(
+        doc["constructor_actions"][0],
+        json!({"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"t://Doc"})
+    );
     let ctx = test_agent();
     let mut perspective = test_perspective();
     perspective

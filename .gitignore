@@ -5,6 +5,8 @@
 .hc-toolchain/
 # Per-job CI test artifacts (.circleci/config.yml test_artifacts_dir)
 /test-artifacts/
+# Profiles that the executor's unit tests write for key-only managed agents
+/rust-executor/test/did_key_*/
 *.js
 !executor/scripts/*.js
 !skills/ad4m/waker/*.js
@@ -64,7 +66,6 @@ tests/ad4m1
 tests/ad4m2
 /tests/ad4mJS
 
-test-runner/.ad4m-test
 
 temp
 
@@ -78,6 +79,10 @@ rust-executor/src/resources/alliance_*.dna
 
 .npmrc
 docs-src/out
+# The docs site is built and deployed by CI, never committed. Only the CLI TUI snapshots
+# (cli/src/tui/snapshots.rs) live in docs/.
+/docs/*
+!/docs/assets/
 docs-src/api.md
 docs-src/typedoc
 docs-src/_book
@@ -110,3 +115,6 @@ rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
 
 # Multi-machine verification config (contains SSH hosts / network details)
 tests/js/helpers/sfu/multi-machine.config.json
+
+# A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
+/we/

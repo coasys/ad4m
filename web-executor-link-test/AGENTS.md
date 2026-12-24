@@ -12,7 +12,8 @@ wasm32-unknown-unknown`, which also gives the Wasm size.
   `perspective.*`, Prolog reads answer empty matches, removing a perspective pool
   succeeds, `rt::fs` keeps files in memory, `rt::JoinSet` reaps and aborts its tasks, the
   timers (`rt::time`) keep firing after many cancelled sleeps, links get the verdict their
-  signature earns (`verdict.rs`, through `boot` and `dispatch`), and the endpoint scan probes
+  signature earns (`verdict.rs`, through `boot` and `dispatch`), the scope index opens off
+  (`scope_index.rs`), and the endpoint scan probes
   `localhost` and `127.0.0.1` — never `[::1]` — reporting a dead port refused and a listening
   one answered (`endpoint_scan.rs`). The executor's own `--lib` tests do
   not build for wasm32 (its ring-2 test modules use native-only helpers), so tests that need

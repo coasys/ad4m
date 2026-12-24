@@ -5,7 +5,7 @@ use ad4m_hash_chain::{Hash, Multikey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-use crate::event::Kind;
+use crate::event::{KeyLife, Kind};
 use crate::KeyId;
 
 /// The replayed state of one log.
@@ -38,7 +38,7 @@ pub struct KeyRecord {
     pub enc: Option<Multikey>,
     /// The seq that added it.
     pub added: u64,
-    /// The seq that revoked it, replaced it (a master at a `rotate`) or ended the log.
+    /// The seq that revoked it, rotated it out (a master at a `rotate`) or ended the log.
     pub revoked: Option<u64>,
     /// The seq of the `unlink` that stopped it signing anything new. A revoke may follow.
     pub unlinked: Option<u64>,
@@ -47,9 +47,21 @@ pub struct KeyRecord {
     pub revoked_since: Option<u64>,
     /// The bot flag: the `add` that listed the key marked it `kind: "bot"`.
     pub bot: bool,
+    /// The sign-in mark: the `add` that listed the key marked it `kind: "sign-in"`.
+    #[serde(default)]
+    pub sign_in: bool,
 }
 
 impl KeyRecord {
+    /// The mark the log gives the key (a master has none).
+    pub fn life(&self) -> KeyLife {
+        match (self.bot, self.sign_in) {
+            (true, _) => KeyLife::Bot,
+            (_, true) => KeyLife::SignIn,
+            _ => KeyLife::Standing,
+        }
+    }
+
     fn valid_at(&self, seq: u64) -> bool {
         self.added <= seq
             && self.revoked.is_none_or(|r| seq < r)
@@ -73,7 +85,7 @@ impl KeyState {
     }
 
     /// True when `key` (a key id or a signing multikey) was added at or before `seq`
-    /// and not revoked, replaced or unlinked at or before `seq`.
+    /// and not revoked, rotated out or unlinked at or before `seq`.
     pub fn key_valid_at(&self, key: &str, seq: u64) -> bool {
         self.record(key).is_some_and(|r| r.valid_at(seq))
     }
@@ -81,6 +93,19 @@ impl KeyState {
     /// True when `key` (a key id or a signing multikey) carries the bot flag.
     pub fn is_bot(&self, key: &str) -> bool {
         self.record(key).is_some_and(|r| r.bot)
+    }
+
+    /// True when `key` (a key id or a signing multikey) carries the sign-in mark.
+    pub fn is_sign_in(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| r.sign_in)
+    }
+
+    /// Whether what `key` signs counts as the person's word (links, records, native logins): a
+    /// key with neither mark. A bot is not the person, and a sign-in key only proves the person is here.
+    /// Validity at a seq is `key_valid_at`, and a master is no content signer either
+    /// ([`KeyState::device_key_id_of`]).
+    pub fn speaks_for_person(&self, key: &str) -> bool {
+        self.record(key).is_some_and(|r| !r.bot && !r.sign_in)
     }
 
     /// The master key in force at the head; `None` once the log has ended.
@@ -104,7 +129,8 @@ impl KeyState {
     /// Use this, not `key_id_of`, to find who signed content (links, records, logins): a master
     /// never signs for the person (spec section 9). It signs log events and offers only, and the
     /// DID document omits it. A content signature under a master key is not the person's. The
-    /// caller still checks validity at its seq (`key_valid_at`) and the bot flag (`is_bot`).
+    /// caller still checks validity at its seq (`key_valid_at`) and the marks
+    /// (`speaks_for_person`).
     pub fn device_key_id_of(&self, sign: &Multikey) -> Option<&KeyId> {
         self.keys.values().find(|r| &r.sign == sign).map(|r| &r.id)
     }

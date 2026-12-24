@@ -308,32 +308,13 @@ pub(crate) async fn track_last_seen_at(agent_did: &str, now: i64) {
 }
 
 /// What a caller without a token may do: request a capability and read whether multi-user
-/// mode is on, plus sign up, log in and verify an email when it is. Reading users is left out,
-/// so anonymous callers cannot list them.
+/// mode is on. Reading users is left out, so anonymous callers cannot list them. An account
+/// opens by a key (`user.loginWithKey`, `host.join`), never by a call open to everyone.
 pub fn anonymous_capabilities() -> Vec<Capability> {
-    anonymous_capabilities_when(
-        crate::db_backend::db_backend()
-            .get_multi_user_enabled()
-            .unwrap_or(false),
-    )
-}
-
-/// [`anonymous_capabilities`] with multi-user mode on or off.
-pub fn anonymous_capabilities_when(multi_user_enabled: bool) -> Vec<Capability> {
-    if multi_user_enabled {
-        vec![
-            AGENT_AUTH_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_LOGIN_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_VERIFY_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY.clone(),
-        ]
-    } else {
-        vec![
-            AGENT_AUTH_CAPABILITY.clone(),
-            RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY.clone(),
-        ]
-    }
+    vec![
+        AGENT_AUTH_CAPABILITY.clone(),
+        RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY.clone(),
+    ]
 }
 
 /// The agent that a capability request names (#1399, D11, D16): `agent` is a managed user's
@@ -702,7 +683,8 @@ mod tests {
                         "did": did,
                         "password_hash": "x",
                         "last_seen": t0,
-                    }]
+                    }],
+                    "unyt_settlements": [],
                 }),
                 None,
             )
@@ -761,14 +743,6 @@ mod tests {
         assert_eq!(capability.with.domain, "runtime.user_management");
         assert_eq!(capability.with.pointers, vec!["enabled"]);
         assert_eq!(capability.can, vec!["READ"]);
-    }
-
-    #[test]
-    fn runtime_user_management_login_capability_is_expected() {
-        let capability = &RUNTIME_USER_MANAGEMENT_LOGIN_CAPABILITY;
-        assert_eq!(capability.with.domain, "runtime.user_management");
-        assert_eq!(capability.with.pointers, vec!["*"]);
-        assert_eq!(capability.can, vec!["LOGIN"]);
     }
 
     #[test]
@@ -917,19 +891,17 @@ mod tests {
         assert!(session.may(&AGENT_READ_CAPABILITY));
     }
 
-    // A caller without a token may always check the multi-user setting and request a
-    // capability, and may log in, sign up and verify an email only in multi-user mode.
+    // A caller without a token may check the multi-user setting and request a capability, in
+    // either mode; nothing else, and no call that makes or opens an email account.
     #[test]
-    fn anonymous_callers_may_check_the_mode_and_log_in_only_in_multi_user_mode() {
-        for multi_user in [false, true] {
-            let caps = anonymous_capabilities_when(multi_user);
-            let may = |cap: &Capability| check_capability(&Ok(caps.clone()), cap).is_ok();
-            assert!(may(&RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY));
-            assert!(may(&AGENT_AUTH_CAPABILITY));
-            assert_eq!(may(&RUNTIME_USER_MANAGEMENT_LOGIN_CAPABILITY), multi_user);
-            assert_eq!(may(&RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY), multi_user);
-            assert!(!may(&AGENT_READ_CAPABILITY));
-        }
+    fn anonymous_callers_may_only_check_the_mode_and_request_a_capability() {
+        let caps = anonymous_capabilities();
+        let may = |cap: &Capability| check_capability(&Ok(caps.clone()), cap).is_ok();
+        assert!(may(&RUNTIME_USER_MANAGEMENT_READ_ENABLED_CAPABILITY));
+        assert!(may(&AGENT_AUTH_CAPABILITY));
+        assert!(!may(&RUNTIME_USER_MANAGEMENT_READ_CAPABILITY));
+        assert!(!may(&AGENT_READ_CAPABILITY));
+        assert_eq!(caps.len(), 2);
     }
 }
 
@@ -949,6 +921,7 @@ mod app_token_tests {
             app_icon_path: None,
             capabilities: Some(vec![ALL_CAPABILITY.clone()]),
             user_email: None,
+            app_id: None,
         }
     }
 
@@ -1311,7 +1284,10 @@ mod app_token_tests {
         let alice = AgentContext::managed("did:key:z6MkAlice".into());
         let user = get_user_default_capabilities();
         assert_eq!(
-            caps_text(&grant_caps_for(&alice, &[ALL_CAPABILITY.clone()])),
+            caps_text(&grant_caps_for(
+                &alice,
+                std::slice::from_ref(&*ALL_CAPABILITY)
+            )),
             caps_text(&user)
         );
         assert!(!capability_matches(&user, &AGENT_LOCK_CAPABILITY));
@@ -1320,17 +1296,17 @@ mod app_token_tests {
                 &alice,
                 &[AGENT_LOCK_CAPABILITY.clone(), AGENT_READ_CAPABILITY.clone()]
             )),
-            caps_text(&[AGENT_READ_CAPABILITY.clone()])
+            caps_text(std::slice::from_ref(&*AGENT_READ_CAPABILITY))
         );
-        assert!(grant_caps_for(&alice, &[AGENT_LOCK_CAPABILITY.clone()]).is_empty());
+        assert!(grant_caps_for(&alice, std::slice::from_ref(&*AGENT_LOCK_CAPABILITY)).is_empty());
 
         // The main agent holds every capability.
         assert_eq!(
             caps_text(&grant_caps_for(
                 &AgentContext::main_agent(),
-                &[ALL_CAPABILITY.clone()]
+                std::slice::from_ref(&*ALL_CAPABILITY)
             )),
-            caps_text(&[ALL_CAPABILITY.clone()])
+            caps_text(std::slice::from_ref(&*ALL_CAPABILITY))
         );
     }
 
@@ -1351,7 +1327,7 @@ mod app_token_tests {
     fn an_approval_of_several_actions_keeps_those_the_agent_holds() {
         let alice = AgentContext::managed("did:key:x".into());
         let read_update = perspective_cap(&["p1"], &[READ, UPDATE]);
-        let caps = grant_caps_for(&alice, &[read_update.clone()]);
+        let caps = grant_caps_for(&alice, std::slice::from_ref(&read_update));
         assert!(!caps.is_empty());
         for action in [READ, UPDATE] {
             assert!(capability_matches(
@@ -1393,8 +1369,8 @@ mod app_token_tests {
             &perspective_cap(&["p1"], &[UPDATE])
         ));
         assert!(caps_within(&reader, &[perspective_cap(&["p1"], &[UPDATE])]).is_empty());
-        assert!(caps_within(&reader, &[AGENT_READ_CAPABILITY.clone()]).is_empty());
-        let caps = caps_within(&reader, &[ALL_CAPABILITY.clone()]);
+        assert!(caps_within(&reader, std::slice::from_ref(&*AGENT_READ_CAPABILITY)).is_empty());
+        let caps = caps_within(&reader, std::slice::from_ref(&*ALL_CAPABILITY));
         assert_eq!(caps_text(&caps), caps_text(&reader));
     }
 
@@ -1415,7 +1391,7 @@ mod app_token_tests {
             &expected()
         ));
         assert!(!capability_matches_any_pointer(
-            &[AGENT_READ_CAPABILITY.clone()],
+            std::slice::from_ref(&*AGENT_READ_CAPABILITY),
             &expected()
         ));
         // `*` in pointers, in the domain or in `can` admits as `capability_matches` does.
@@ -1424,7 +1400,7 @@ mod app_token_tests {
             &expected()
         ));
         assert!(capability_matches_any_pointer(
-            &[ALL_CAPABILITY.clone()],
+            std::slice::from_ref(&*ALL_CAPABILITY),
             &expected()
         ));
         // Every action the expected capability names must be held.
@@ -1453,11 +1429,15 @@ mod app_token_tests {
             None
         );
         assert_eq!(
-            pointers_covered(&[ALL_CAPABILITY.clone()], PERSPECTIVE, READ),
+            pointers_covered(std::slice::from_ref(&*ALL_CAPABILITY), PERSPECTIVE, READ),
             None
         );
         assert_eq!(
-            pointers_covered(&[AGENT_READ_CAPABILITY.clone()], PERSPECTIVE, READ),
+            pointers_covered(
+                std::slice::from_ref(&*AGENT_READ_CAPABILITY),
+                PERSPECTIVE,
+                READ
+            ),
             Some(std::collections::BTreeSet::new())
         );
     }

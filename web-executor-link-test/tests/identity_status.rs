@@ -183,6 +183,7 @@ async fn identity_status_answers_unbound_bound_and_cached_and_keeps_its_guard() 
         "head",
         "fork",
         "storeBehind",
+        "newerFormat",
     ] {
         assert!(
             unbound[absent].is_null(),
@@ -192,7 +193,12 @@ async fn identity_status_answers_unbound_bound_and_cached_and_keeps_its_guard() 
     }
     assert_eq!(
         unbound["store"],
-        json!({ "url": "https://identity-store.test", "trusted": true }),
+        json!({
+            "url": "https://identity-store.test",
+            "trusted": true,
+            "protocol": null,
+            "outdated": false,
+        }),
         "the seed's store"
     );
     assert_no_key_material(&unbound, &secrets);

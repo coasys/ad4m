@@ -54,7 +54,7 @@ use super::device::{device_key, WalletSigner};
 use super::service::IdentityService;
 use super::types::{PublishParams, SignedHead};
 use super::verdict::{key_verdict, KeyVerdict, VerdictChange};
-use super::{db, error, mirror_head, now};
+use super::{cache_error, db, error, mirror_head, now};
 use crate::agent::grants::Grants;
 use crate::agent::{AgentContext, AgentService};
 use crate::api::ws_handler::WsRpcError;
@@ -120,10 +120,13 @@ impl IdentityService {
                     "no-identity: this agent speaks for no identity, so there is nothing to unlink",
                 )),
             };
+        // The log is read from the store, not the cache: an unlink signed against a cached
+        // prefix could rival an event the cache cannot read.
         let chain = self
-            .refreshed_or_cached(&scid)
-            .await?
-            .ok_or_else(|| WsRpcError::not_found("not-found: no log of this identity"))?;
+            .cache
+            .refresh(self.backend.as_ref(), &scid)
+            .await
+            .map_err(cache_error)?;
         let record = chain
             .state()
             .device_key_id_of(&key)
@@ -163,6 +166,7 @@ impl IdentityService {
                 agent,
                 &PublishParams {
                     events: vec![serde_json::to_value(&event)?],
+                    vouch_token: None,
                 },
             )
             .await;

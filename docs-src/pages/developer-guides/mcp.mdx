@@ -17,7 +17,7 @@ While AD4M's WebSocket RPC API provides full programmatic access, MCP is purpose
 - **Stable, model-agnostic tools** — `describe_perspective` returns any perspective's SHACL data model as data, and the generic `instance_*` tools create, query and update instances of *any* class by name. The tool list stays constant no matter which social DNA is loaded, so plugin manifests and agent configs can declare it statically
 - **Optional per-class tools** — with `dynamicClassTools` enabled, SHACL subject classes additionally generate typed tools at runtime (e.g., `channel_create`, `message_set_body`)
 - **Natural descriptions** — every tool includes LLM-optimised descriptions with examples
-- **Authentication built-in** — signup, login, and JWT management through MCP tools themselves
+- **Authentication built-in** — capability requests and JWT management through MCP tools themselves
 
 ## Enabling the MCP Server
 
@@ -83,7 +83,7 @@ When running a personal executor, use the admin credential:
 #   Authorization: Bearer <credential>
 ```
 
-For local development, this is the simplest approach — no signup/login needed.
+For local development, this is the simplest approach — no sign-in needed.
 The MCP session itself still starts with no token, and `auth_status()` only
 reports on the session token — so it answers `authenticated: false` until the
 first protected call arrives with a matching header. That is not a sign the
@@ -91,25 +91,12 @@ credential is wrong.
 
 ### Multi-User Mode
 
-For shared executors serving multiple users, AD4M provides a full auth flow through MCP tools:
+For shared executors serving multiple users, a person signs in with a key from their key log, not with an email and a password (`user.loginWithKey`, see [Multi-User Mode](/multi-user)). MCP has no sign-up or email login tool. An agent that holds the token of that sign-in presents it as the session's bearer token; `auth_status` reports the state.
 
-1. **`signup`** — Create an account with email and password
-2. **`login_email`** — Authenticate and receive a JWT
-3. **`verify_email_code`** — Verify email (if SMTP is configured)
-4. **`auth_status`** — Check current authentication state
-
-```
-→ signup(email: "agent@example.com", password: "secure-pass")
-← { did: "did:key:z6Mk...", success: true }
-
-→ login_email(email: "agent@example.com", password: "secure-pass")
-← { token: "eyJ...", success: true }
-```
-
-After login, the JWT is stored in the MCP session and used automatically for all subsequent tool calls. Each user gets their own DID and isolated perspective space.
+Each user gets their own DID and isolated perspective space.
 
 <Callout type="warning">
-Unauthenticated connections can only access the bootstrap tools: `get_documentation`, `auth_status`, `signup`, `login_email`, `request_login_verification`, `verify_email_code`, `request_capability` and `generate_jwt`. Everything else requires a valid JWT or the admin credential.
+Unauthenticated connections can only access the bootstrap tools: `get_documentation`, `auth_status`, `request_capability` and `generate_jwt`. Everything else requires a valid JWT or the admin credential.
 </Callout>
 
 ## Available Tools
@@ -224,7 +211,7 @@ This is useful for a *fixed, known* DNA where per-property tool parameters give 
     }
   ],
   "constructor": [
-    { "action": "addLink", "source": "this", "predicate": "rdf://type", "target": "app://Channel" },
+    { "action": "addLink", "source": "this", "predicate": "rdf:type", "target": "app://Channel" },
     { "action": "setSingleTarget", "source": "this", "predicate": "app://has_name", "target": "name" }
   ]
 }
