@@ -1,4 +1,5 @@
 // AI: not in the web executor (wasm32).
+pub(crate) mod admission;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod agent_session;
 #[cfg(target_arch = "wasm32")]
@@ -856,6 +857,13 @@ pub(crate) fn publish_telepresence_signal(
     signal: PerspectiveExpression,
     recipient_did: Option<String>,
 ) {
+    // A request or a reply of admission is for this executor, not for its clients.
+    if admission::is_admission_signal(&signal) {
+        if let Some(perspective) = get_perspective(&handle.uuid) {
+            crate::rt::spawn(async move { perspective.handle_admission_signal(signal).await });
+        }
+        return;
+    }
     // A signal from a member this executor does not host ends an "every
     // member local" verdict, so the next broadcast reaches that member.
     // Only a verified author counts: the language names the author, and a

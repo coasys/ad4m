@@ -12,6 +12,8 @@ import type { AISessionUpdateRequest } from "./AISessionUpdateRequest";
 import type { AITask } from "./AITask";
 import type { AcceptJoinParams } from "./AcceptJoinParams";
 import type { AddAgentInfosRequest } from "./AddAgentInfosRequest";
+import type { AdmissionOutcome } from "./AdmissionOutcome";
+import type { AdmissionRule } from "./AdmissionRule";
 import type { Agent } from "./Agent";
 import type { AgentAddEntanglementProofsParams } from "./AgentAddEntanglementProofsParams";
 import type { AgentByDidParams } from "./AgentByDidParams";
@@ -144,8 +146,10 @@ import type { LoginWithKeyParams } from "./LoginWithKeyParams";
 import type { LoginWithKeyResult } from "./LoginWithKeyResult";
 import type { Model } from "./Model";
 import type { ModelStatus } from "./ModelStatus";
+import type { NeighbourhoodAdmissionRuleParams } from "./NeighbourhoodAdmissionRuleParams";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
 import type { NeighbourhoodOnlineStatusParams } from "./NeighbourhoodOnlineStatusParams";
+import type { NeighbourhoodRequestAdmissionParams } from "./NeighbourhoodRequestAdmissionParams";
 import type { NeighbourhoodSignalParams } from "./NeighbourhoodSignalParams";
 import type { NeighbourhoodUuidParams } from "./NeighbourhoodUuidParams";
 import type { Notification } from "./Notification";
@@ -445,14 +449,17 @@ export interface RpcMethods {
   "language.remove": { params: LanguageAddressParams; result: boolean };
   "language.source": { params: LanguageAddressParams; result: string };
   "language.writeSettings": { params: LanguageWriteSettingsParams; result: boolean };
+  "neighbourhood.admissionRule": { params: NeighbourhoodUuidParams; result: AdmissionRule | null };
   "neighbourhood.hasTelepresence": { params: NeighbourhoodUuidParams; result: boolean };
   "neighbourhood.join": { params: JoinNeighbourhoodRequest; result: PerspectiveHandle };
   "neighbourhood.onlineAgents": { params: NeighbourhoodUuidParams; result: Array<OnlineAgent> };
   "neighbourhood.otherAgents": { params: NeighbourhoodUuidParams; result: Array<string> };
   "neighbourhood.ownOnlineStatus": { params: NeighbourhoodUuidParams; result: PerspectiveExpression | null };
   "neighbourhood.publish": { params: PublishNeighbourhoodRequest; result: string };
+  "neighbourhood.requestAdmission": { params: NeighbourhoodRequestAdmissionParams; result: AdmissionOutcome };
   "neighbourhood.sendBroadcast": { params: NeighbourhoodBroadcastParams; result: boolean };
   "neighbourhood.sendSignal": { params: NeighbourhoodSignalParams; result: boolean };
+  "neighbourhood.setAdmissionRule": { params: NeighbourhoodAdmissionRuleParams; result: boolean };
   "neighbourhood.setOnlineStatus": { params: NeighbourhoodOnlineStatusParams; result: boolean };
   "perspective.acceptFlowProposal": { params: PerspectiveFlowProposalParams; result: Array<FireOutcome> };
   "perspective.acceptInterpretation": { params: PerspectiveResolveInterpretationParams; result: boolean };
@@ -644,6 +651,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "language.get",
   "language.meta",
   "language.source",
+  "neighbourhood.admissionRule",
   "neighbourhood.hasTelepresence",
   "neighbourhood.onlineAgents",
   "neighbourhood.otherAgents",
@@ -724,6 +732,7 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "language.publish",
   "neighbourhood.join",
   "neighbourhood.publish",
+  "neighbourhood.requestAdmission",
   "perspective.runAgent",
   "perspective.runInterpretation",
   "perspective.runInterpretationWithHarness",

@@ -460,6 +460,15 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "neighbourhood.setOnlineStatus",
         || json!({ "uuid": "p", "status": { "links": [] } }),
     ),
+    ("neighbourhood.admissionRule", || json!({ "uuid": "p" })),
+    (
+        "neighbourhood.requestAdmission",
+        || json!({ "uuid": "p", "vrcs": [] }),
+    ),
+    (
+        "neighbourhood.setAdmissionRule",
+        || json!({ "uuid": "p", "rule": { "kind": "open" } }),
+    ),
     ("neighbourhood.hasTelepresence", || json!({ "uuid": "p" })),
     ("neighbourhood.onlineAgents", || json!({ "uuid": "p" })),
     ("neighbourhood.otherAgents", || json!({ "uuid": "p" })),

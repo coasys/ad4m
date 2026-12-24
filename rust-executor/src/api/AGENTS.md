@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-276 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 11. Local only (the operator on this machine): 22.
+279 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 69, UserLoginOrOperator 1, UserOrOperator 11. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -349,14 +349,17 @@ the guard checked:
 | `language.remove` | `Executor(language:DELETE)` |
 | `language.source` | `Cap(language:READ)` |
 | `language.writeSettings` | `Executor(language:UPDATE)` |
+| `neighbourhood.admissionRule` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.hasTelepresence` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.join` | `Cap(neighbourhood:READ)` |
 | `neighbourhood.onlineAgents` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.otherAgents` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.ownOnlineStatus` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.publish` | `Owns(Perspective perspectiveUuid or perspectiveUUID, neighbourhood:CREATE)` |
+| `neighbourhood.requestAdmission` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `neighbourhood.sendBroadcast` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `neighbourhood.sendSignal` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
+| `neighbourhood.setAdmissionRule` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `neighbourhood.setOnlineStatus` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `perspective.acceptFlowProposal` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.acceptInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |

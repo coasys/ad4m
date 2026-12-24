@@ -10,19 +10,17 @@
 //! `HKDF-SHA256(shared, salt = ephemeral public ‖ recipient public, info = SEALED_BOX_INFO)`
 //! as an AES-256-GCM key, a random 12-byte nonce. Every field is hex. The server link
 //! language seals in the same format with noble (`sealToDid` in `src/encryption.ts`); the
-//! executor only opens, and seals only in tests.
+//! executor opens, and seals for the admission request of a neighbourhood space
+//! (`perspectives::admission`).
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::anyhow;
 use anyhow::Error as AnyError;
-#[cfg(test)]
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::montgomery::MontgomeryPoint;
-#[cfg(test)]
 use did_key::KeyMaterial;
 use hkdf::Hkdf;
-#[cfg(test)]
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -44,7 +42,6 @@ pub struct SealedBox {
 }
 
 /// The X25519 public key of an Ed25519 `did:key` (a `#key-id` suffix is ignored).
-#[cfg(test)]
 fn x25519_public_key_of_did(did: &str) -> Result<[u8; 32], AnyError> {
     let did = did.split('#').next().unwrap_or(did);
     // Multicodec 0xed01 in base58btc: every Ed25519 did:key starts with z6Mk.
@@ -98,7 +95,6 @@ fn seal_key(
 }
 
 /// Seals `plaintext` to `recipient_public` with the given ephemeral secret and nonce.
-#[cfg(test)]
 fn seal_with(
     recipient_public: &[u8; 32],
     ephemeral_secret: &[u8; 32],
@@ -120,7 +116,6 @@ fn seal_with(
 }
 
 /// Seals `plaintext` to the agent `did`. Needs no key: anyone may seal to any DID.
-#[cfg(test)]
 pub fn seal_to_did(did: &str, plaintext: &[u8]) -> Result<SealedBox, AnyError> {
     let recipient_public = x25519_public_key_of_did(did)?;
     let mut ephemeral_secret = Zeroizing::new([0u8; 32]);

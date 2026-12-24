@@ -28,6 +28,7 @@ pub mod store_protocol;
 pub mod types;
 pub mod unlink;
 pub mod verdict;
+pub mod vouches;
 pub mod vrc;
 
 use std::collections::BTreeSet;
