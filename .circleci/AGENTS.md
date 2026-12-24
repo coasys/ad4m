@@ -226,7 +226,11 @@ skip-if-already-passed checks). Delete any trigger that sets `run-dev-2-hourly`:
 refuses a pipeline with a parameter that no longer exists.
 Every job is in one serial group, `nightly-box`: one job runs at a time, so the timing and
 scale jobs never share the box with another heavy job. The night takes the sum of the jobs
-(about 2.5 hours). The jobs: `llm-e2e`,
+(about 2.5 hours). CircleCI cancels a job that waits in a serial group for more than five
+hours, so a second trigger on the same night can lose the last jobs of the second pipeline;
+it adds the time of the first pipeline to its own queue. A pipeline with a lower number than
+one that waits in the group is skipped, so a rerun of an old night's workflow needs the
+group empty. The jobs: `llm-e2e`,
 `integration-tests-sfu`, `integration-tests-sfu-browsers` (see below),
 `integration-tests-sfu-capacity` (executor CPU for 3, 8 and 16 participants,
 recorded in the perf history),

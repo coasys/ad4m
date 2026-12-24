@@ -603,8 +603,8 @@ commands:
   # Nothing of the history outlives the job on the runner: the key (in ~/.ssh, its
   # ~/.ssh/config lines and this build's copy, found by fixed paths, so a failed
   # perf_history_key is cleaned too), and any clone a killed command left (each
-  # command removes its own). Only this job's clones: each nightly job has its own
-  # serial group (all of them are in `nightly-box`, one job at a time), so none of them is in use.
+  # command removes its own). Only this job's clones: the nightly jobs run one at a time
+  # (serial group `nightly-box`), so none of them is in use.
   perf_history_cleanup:
     parameters:
       job:
