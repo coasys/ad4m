@@ -4749,6 +4749,16 @@ impl SparqlStore {
             .map_err(|e| anyhow!("SPARQL store flush failed: {}", e))
     }
 
+    /// Flush, then compact the whole store (a full RocksDB compaction). Slow on a large store:
+    /// call it where nothing waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn optimize(&self) -> Result<(), Error> {
+        self.flush()?;
+        self.store
+            .optimize()
+            .map_err(|e| anyhow!("SPARQL store compaction failed: {}", e))
+    }
+
     /// Write a consistent point-in-time copy of this store to `target`, which
     /// must not exist yet: a RocksDB checkpoint, with the data files
     /// hard-linked when `target` is on the same filesystem. Copying the live

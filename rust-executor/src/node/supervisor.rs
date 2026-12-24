@@ -497,6 +497,32 @@ impl Supervisor {
             .map_err(|e| NodeError::Other(format!("removing the folder of {}: {e}", t.name)))
     }
 
+    /// A tenant executor that starts may hold perspectives that moved to another instance while
+    /// it was down: asks the directory and drops them. The start does not fail when this does;
+    /// the next start tries again.
+    async fn drop_moved_away(&self, t: &Arc<Tenant>, api_port: u16) {
+        let Some(link) = self.cfg.directory.as_ref() else {
+            return;
+        };
+        let directory = crate::directory::client::DirectoryClient::new(&link.url, &link.token);
+        match crate::shard::reconcile::drop_moved_away(
+            &directory,
+            &t.name,
+            api_port,
+            &t.admin_credential,
+        )
+        .await
+        {
+            Ok(dropped) if dropped.is_empty() => {}
+            Ok(dropped) => log::info!(
+                "node: tenant {} dropped {} perspective(s) the directory placed elsewhere: {dropped:?}",
+                t.name,
+                dropped.len()
+            ),
+            Err(e) => log::warn!("node: tenant {}: shard reconcile failed: {e}", t.name),
+        }
+    }
+
     /// Whether the node may serve `tenant` now: always without a directory, else while the
     /// lease holds and the directory places the tenant here.
     pub fn admits(&self, tenant: &str) -> Result<(), NodeError> {
@@ -628,7 +654,10 @@ impl Supervisor {
                 match tenant_unit::settle_agent(handle.api_port, &t.admin_credential, &passphrase)
                     .await
                 {
-                    Ok(()) => Ok(handle),
+                    Ok(()) => {
+                        self.drop_moved_away(t, handle.api_port).await;
+                        Ok(handle)
+                    }
                     Err(e) => {
                         if let Err(kill) = tenant_unit::kill(handle).await {
                             log::warn!("node: tenant {}: {kill}", t.name);

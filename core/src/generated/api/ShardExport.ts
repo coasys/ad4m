@@ -13,4 +13,8 @@ bytes: number,
 /**
  * The SHA-256 of the archive, hex.
  */
-sha256: string, drainMs: number, checkpointMs: number, };
+sha256: string, 
+/**
+ * With a delta: the name of every file of the store.
+ */
+keep?: Array<string> | null, drainMs: number, checkpointMs: number, };

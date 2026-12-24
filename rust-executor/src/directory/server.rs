@@ -640,7 +640,8 @@ fn allowed(caller: Caller, request: &DirectoryRequest) -> bool {
         DirectoryRequest::NodeHeartbeat { .. } | DirectoryRequest::NodeLeaving { .. }
     );
     match caller {
-        Caller::Node => node_request,
+        // A node also asks where a shard is, to drop a copy that moved away while it was down.
+        Caller::Node => node_request || matches!(request, DirectoryRequest::ResolveShard { .. }),
         Caller::Gateway => !node_request,
     }
 }

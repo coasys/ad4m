@@ -1,21 +1,26 @@
 //! The operator's move of one shard between two instances.
 //!
+//! 0. `shard.prepare` on the source and `shard.stage` on the target, with writes going on and no
+//!    call held: the source checkpoints the store (the base), the target pulls and unpacks it.
 //! 1. `BeginShardMove` (directory): the shard is `moving`, at the next epoch. Gateways hold the
 //!    perspective's calls from here on.
-//! 2. `shard.export` on the source: the perspective's write gate closes, the writes in flight
-//!    finish, the store is checkpointed and archived to a staging file.
-//! 3. `shard.import` on the target: it pulls the archive from the source in chunks, checks its
-//!    hash, unpacks it and opens the perspective.
+//! 2. `shard.export` (delta) on the source: the perspective's write gate closes, the writes in
+//!    flight finish, the store is checkpointed again and only the files the base lacks are
+//!    archived.
+//! 3. `shard.import` on the target: it pulls that archive in chunks, checks its hash, lays it
+//!    over the base and opens the perspective. The hold does not grow with the size of the store.
 //! 4. `FinishShardMove` (directory): the shard is on the target. Held calls go there.
 //! 5. `shard.release` on the source: the perspective is removed there.
 //!
-//! A failure before step 4 opens the source's gate again and abandons the move: the shard stays
-//! where it was. After step 4 the shard is on the target for good, and a failed release leaves
-//! a copy on the source that no call reaches.
+//! A failure before step 4 opens the source's gate again, stops and cleans the target (`shard.abandon`:
+//! an import whose call timed out here may still run there) and abandons the move: the shard stays
+//! where it was. After step 4 the shard is on the target for good; the release is tried again
+//! for a while, and a copy it could not remove is dropped when that executor starts the next
+//! time (the node agent asks the directory, `crate::node::supervisor`).
 
 use super::rpc::ShardRpc;
 use crate::directory::client::DirectoryClient;
-use crate::directory::{DirectoryReply, DirectoryRequest, ShardView};
+use crate::directory::{DirectoryReply, DirectoryRequest, ShardState, ShardView};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -28,6 +33,8 @@ const EXPORT_LIMIT: Duration = Duration::from_secs(600);
 /// The import pulls the archive, unpacks it and opens the store.
 const IMPORT_LIMIT: Duration = Duration::from_secs(1800);
 const DIRECTORY_DEADLINE_MS: u32 = 10_000;
+/// How long the release on the source is tried again after the finish.
+const RELEASE_RETRY: Duration = Duration::from_secs(120);
 
 /// The operator credential of an instance, to open its socket.
 pub type Credentials = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -44,6 +51,11 @@ pub struct ShardMoveReport {
     pub perspective: String,
     pub from: String,
     pub to: String,
+    /// The first phase: the base copied to the target while the perspective took writes. Not
+    /// part of `held_ms`.
+    pub prepare_ms: u64,
+    /// The size of the base archive, moved in phase one.
+    pub base_bytes: u64,
     /// The source waited for writes in flight, with its gate closed.
     pub drain_ms: u64,
     /// The source checkpointed and archived the store.
@@ -56,6 +68,7 @@ pub struct ShardMoveReport {
     pub held_ms: u64,
     pub release_ms: u64,
     pub total_ms: u64,
+    /// The size of the delta archive, moved with the gate closed.
     pub archive_bytes: u64,
 }
 
@@ -126,6 +139,46 @@ impl Mover {
         .await
     }
 
+    /// Stops an import of `perspective` on `instance` that may still run, and removes what it
+    /// left. Repeating it is harmless.
+    async fn abandon_on(&self, instance: &str, perspective: &str) -> Result<Value, String> {
+        self.call_on(
+            instance,
+            "shard.abandon",
+            json!({"uuid": perspective}),
+            CALL_LIMIT,
+        )
+        .await
+    }
+
+    /// Removes `perspective` from the source after the move. The call is repeated until it
+    /// answers: an executor that was killed between the finish and the release comes back
+    /// (the node starts it again on the next call), and a copy left on it would be stale the
+    /// next time the shard moves there. Gives up after [`RELEASE_RETRY`]; the next start of
+    /// that executor drops the copy then (the node asks the directory where it lives).
+    async fn release_on(&self, instance: &str, perspective: &str) -> Result<Value, String> {
+        let end = Instant::now() + RELEASE_RETRY;
+        let mut pause = Duration::from_millis(100);
+        loop {
+            match self
+                .call_on(
+                    instance,
+                    "shard.release",
+                    json!({"uuid": perspective}),
+                    CALL_LIMIT,
+                )
+                .await
+            {
+                Ok(done) => return Ok(done),
+                Err(e) if Instant::now() >= end => return Err(e),
+                Err(_) => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(2));
+                }
+            }
+        }
+    }
+
     /// Moves the shard `perspective` to the instance `to`.
     pub async fn move_shard(&self, perspective: &str, to: &str) -> Result<ShardMoveReport, String> {
         let began = Instant::now();
@@ -135,6 +188,20 @@ impl Mover {
         let source_url = self.socket_of(&from).await?;
         self.socket_of(to).await?;
 
+        // Phase one, with writes going on and nobody held: the target gets a base.
+        let prepare = Instant::now();
+        let base_bytes = match self.base(&from, &source_url, to, perspective).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let reopened = self.reopen(&from, perspective).await;
+                let cleaned = self.abandon_on(to, perspective).await;
+                return Err(format!(
+                    "move of {perspective} to {to} failed in its first phase: {e} (source cleanup: {reopened:?}, target cleanup: {cleaned:?})"
+                ));
+            }
+        };
+        let prepare_ms = prepare.elapsed().as_millis() as u64;
+
         let epoch = match self
             .ask(DirectoryRequest::BeginShardMove {
                 perspective: perspective.to_string(),
@@ -143,16 +210,26 @@ impl Mover {
             .await?
         {
             DirectoryReply::Shard(view) => view.epoch,
-            other => return Err(format!("begin the move of {perspective}: {other:?}")),
+            other => {
+                let _ = self.reopen(&from, perspective).await;
+                let _ = self.abandon_on(to, perspective).await;
+                return Err(format!("begin the move of {perspective}: {other:?}"));
+            }
         };
         let held = Instant::now();
 
-        let transfer = match self.transfer(&from, &source_url, to, perspective).await {
+        let transfer = match self
+            .transfer(&from, &source_url, to, perspective, prepare_ms, base_bytes)
+            .await
+        {
             Ok(done) => done,
             Err(e) => {
                 // The source still has the perspective: it takes writes again, and the shard
                 // stays where it was.
                 let reopened = self.reopen(&from, perspective).await;
+                // The target may still import (its call timed out here, not there): it
+                // stops, and what it holds goes.
+                let cleaned = self.abandon_on(to, perspective).await;
                 let abandoned = self
                     .ask(DirectoryRequest::AbandonShardMove {
                         perspective: perspective.to_string(),
@@ -160,7 +237,7 @@ impl Mover {
                     })
                     .await;
                 return Err(format!(
-                    "move of {perspective} to {to} failed: {e} (reopen: {reopened:?}, abandon: {abandoned:?})"
+                    "move of {perspective} to {to} failed: {e} (reopen: {reopened:?}, target cleanup: {cleaned:?}, abandon: {abandoned:?})"
                 ));
             }
         };
@@ -174,15 +251,19 @@ impl Mover {
         {
             Ok(DirectoryReply::Shard(_)) => {}
             other => {
+                // The reply may be what was lost: when the directory has the shard placed on
+                // the target, the move is done and must not be undone.
+                let finished = matches!(
+                    self.shard_of(perspective).await,
+                    Ok(view) if view.instance == to && view.state == ShardState::Placed
+                );
+                if finished {
+                    return self
+                        .released(began, held, transfer, perspective, &from, to)
+                        .await;
+                }
                 let _ = self.reopen(&from, perspective).await;
-                let _ = self
-                    .call_on(
-                        to,
-                        "shard.release",
-                        json!({"uuid": perspective}),
-                        CALL_LIMIT,
-                    )
-                    .await;
+                let _ = self.abandon_on(to, perspective).await;
                 let _ = self
                     .ask(DirectoryRequest::AbandonShardMove {
                         perspective: perspective.to_string(),
@@ -192,25 +273,33 @@ impl Mover {
                 return Err(format!("finish the move of {perspective}: {other:?}"));
             }
         }
-        let held_ms = held.elapsed().as_millis() as u64;
+        self.released(began, held, transfer, perspective, &from, to)
+            .await
+    }
 
+    /// The last step of a move the directory has finished: the source lets go of the shard.
+    async fn released(
+        &self,
+        began: Instant,
+        held: Instant,
+        transfer: Transfer,
+        perspective: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<ShardMoveReport, String> {
+        let held_ms = held.elapsed().as_millis() as u64;
         let released = Instant::now();
-        let release = self
-            .call_on(
-                &from,
-                "shard.release",
-                json!({"uuid": perspective}),
-                CALL_LIMIT,
-            )
-            .await;
+        let release = self.release_on(from, perspective).await;
         let release_ms = released.elapsed().as_millis() as u64;
         release
             .map_err(|e| format!("{perspective} is on {to}; the release on {from} failed: {e}"))?;
 
         Ok(ShardMoveReport {
             perspective: perspective.to_string(),
-            from,
+            from: from.to_string(),
             to: to.to_string(),
+            prepare_ms: transfer.prepare_ms,
+            base_bytes: transfer.base_bytes,
             drain_ms: transfer.drain_ms,
             checkpoint_ms: transfer.checkpoint_ms,
             export_ms: transfer.export_ms,
@@ -222,21 +311,56 @@ impl Mover {
         })
     }
 
-    /// Export on `from`, then import on `to`, which pulls the archive from `from` itself
-    /// (`source_url` is `from`'s socket).
+    /// Phase one: `from` checkpoints the perspective (the base) and `to` pulls and unpacks it.
+    /// The perspective takes writes meanwhile.
+    async fn base(
+        &self,
+        from: &str,
+        source_url: &str,
+        to: &str,
+        perspective: &str,
+    ) -> Result<u64, String> {
+        let prepared = self
+            .call_on(
+                from,
+                "shard.prepare",
+                json!({"uuid": perspective}),
+                EXPORT_LIMIT,
+            )
+            .await?;
+        self.call_on(
+            to,
+            "shard.stage",
+            json!({
+                "uuid": perspective,
+                "source": source_url,
+                "token": prepared["token"],
+                "bytes": prepared["bytes"],
+                "sha256": prepared["sha256"],
+            }),
+            IMPORT_LIMIT,
+        )
+        .await?;
+        Ok(ms(&prepared, "bytes"))
+    }
+
+    /// Phase two: export on `from` what the base lacks, then import on `to`, which pulls it from
+    /// `from` itself (`source_url` is `from`'s socket).
     async fn transfer(
         &self,
         from: &str,
         source_url: &str,
         to: &str,
         perspective: &str,
+        prepare_ms: u64,
+        base_bytes: u64,
     ) -> Result<Transfer, String> {
         let began = Instant::now();
         let exported = self
             .call_on(
                 from,
                 "shard.export",
-                json!({"uuid": perspective}),
+                json!({"uuid": perspective, "delta": true}),
                 EXPORT_LIMIT,
             )
             .await?;
@@ -251,11 +375,14 @@ impl Mover {
                 "token": exported["token"],
                 "bytes": exported["bytes"],
                 "sha256": exported["sha256"],
+                "keep": exported["keep"],
             }),
             IMPORT_LIMIT,
         )
         .await?;
         Ok(Transfer {
+            prepare_ms,
+            base_bytes,
             drain_ms: ms(&exported, "drainMs"),
             checkpoint_ms: ms(&exported, "checkpointMs"),
             archive_bytes: ms(&exported, "bytes"),
@@ -266,6 +393,8 @@ impl Mover {
 }
 
 struct Transfer {
+    prepare_ms: u64,
+    base_bytes: u64,
     drain_ms: u64,
     checkpoint_ms: u64,
     archive_bytes: u64,

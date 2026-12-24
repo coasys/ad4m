@@ -1,13 +1,24 @@
 //! `shard.*`: moving one perspective between executors (the operator's calls; see
 //! [`crate::shard`]).
 //!
-//! - `shard.export { uuid }` closes the write gate of the perspective, waits for the writes in
+//! - `shard.prepare { uuid }` checkpoints the store while writes go on and answers a token, the
+//!   size and the SHA-256 of that base archive (served by `shard.chunk`); the checkpoint stays on
+//!   the source until the move ends.
+//! - `shard.stage { uuid, source, token, bytes, sha256 }` on the target pulls the base and
+//!   unpacks it into a staging folder; the perspective is not opened.
+//! - `shard.export { uuid, delta? }` closes the write gate of the perspective, waits for the writes in
 //!   flight, checkpoints its store into a staging file and answers its handle, a token, the
 //!   size of the archive and its SHA-256.
 //! - `shard.chunk { token, offset, len }` serves a slice (at most 4 MiB, base64) of that file.
-//! - `shard.import { handle, source, token, bytes, sha256 }` pulls the archive from the source
-//!   executor chunk by chunk, checks the hash and opens that perspective here.
+//!   With `delta` it archives only the files the base lacks, and names every file of the store
+//!   (`keep`).
+//! - `shard.import { handle, source, token, bytes, sha256, keep? }` pulls the archive from the
+//!   source executor chunk by chunk, checks the hash and opens that perspective here. With
+//!   `keep` the archive is a delta laid over the staged base.
 //! - `shard.release { uuid }` removes the exported perspective, once the other side holds it.
+//!   It can be repeated: a perspective that is gone is not an error.
+//! - `shard.abandon { uuid }` on the target of a move that was given up: stops an import that
+//!   still runs, waits for it, and removes what it left. Also repeatable.
 //! - `shard.reopen { uuid }` opens the gate again and removes the staging file: the move was
 //!   abandoned.
 
@@ -32,6 +43,40 @@ pub struct ShardUuidParams {
     pub uuid: String,
 }
 
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ShardExportParams {
+    pub uuid: String,
+    /// Send only what the base of `shard.prepare` does not hold.
+    #[serde(default)]
+    pub delta: bool,
+}
+
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ShardPrepared {
+    /// Names the staged base archive to `shard.chunk`.
+    pub token: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ShardStageParams {
+    pub uuid: String,
+    /// The source executor's socket, with its credential (`ws://…/api/v1/ws?token=…`).
+    pub source: String,
+    pub token: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    pub sha256: String,
+}
+
 #[derive(Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -44,6 +89,9 @@ pub struct ShardExport {
     pub bytes: u64,
     /// The SHA-256 of the archive, hex.
     pub sha256: String,
+    /// With a delta: the name of every file of the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Vec<String>>,
     pub drain_ms: u32,
     pub checkpoint_ms: u32,
 }
@@ -78,6 +126,10 @@ pub struct ShardImportParams {
     #[ts(type = "number")]
     pub bytes: u64,
     pub sha256: String,
+    /// Set when the archive is a delta over the base `shard.stage` unpacked: the name of every
+    /// file of the store.
+    #[serde(default)]
+    pub keep: Option<Vec<String>>,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, WsRpcError> {
@@ -94,8 +146,8 @@ fn refusal(message: String) -> WsRpcError {
 }
 
 async fn export(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: ShardUuidParams = parse(params)?;
-    let exported = transfer::export(&body.uuid, DRAIN_LIMIT)
+    let body: ShardExportParams = parse(params)?;
+    let exported = transfer::export(&body.uuid, DRAIN_LIMIT, body.delta)
         .await
         .map_err(refusal)?;
     Ok(serde_json::to_value(ShardExport {
@@ -103,6 +155,7 @@ async fn export(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpc
         token: exported.token,
         bytes: exported.bytes,
         sha256: exported.sha256,
+        keep: exported.keep,
         drain_ms: exported.drain_ms as u32,
         checkpoint_ms: exported.checkpoint_ms as u32,
     })?)
@@ -128,15 +181,48 @@ async fn import(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpc
             bytes: body.bytes,
             sha256: body.sha256,
         },
+        body.keep,
     )
     .await
     .map_err(refusal)?;
     Ok(serde_json::to_value(handle)?)
 }
 
+async fn prepare(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: ShardUuidParams = parse(params)?;
+    let prepared = transfer::prepare(&body.uuid).await.map_err(refusal)?;
+    Ok(serde_json::to_value(ShardPrepared {
+        token: prepared.token,
+        bytes: prepared.bytes,
+        sha256: prepared.sha256,
+    })?)
+}
+
+async fn stage(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: ShardStageParams = parse(params)?;
+    transfer::stage(
+        &body.uuid,
+        Source {
+            url: body.source,
+            token: body.token,
+            bytes: body.bytes,
+            sha256: body.sha256,
+        },
+    )
+    .await
+    .map_err(refusal)?;
+    Ok(Value::Bool(true))
+}
+
 async fn release(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: ShardUuidParams = parse(params)?;
     transfer::release(&body.uuid).await.map_err(refusal)?;
+    Ok(Value::Bool(true))
+}
+
+async fn abandon(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: ShardUuidParams = parse(params)?;
+    transfer::abandon(&body.uuid).await.map_err(refusal)?;
     Ok(Value::Bool(true))
 }
 
@@ -147,7 +233,11 @@ async fn reopen(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpc
 }
 
 pub fn register_ws_handlers(map: &mut HandlerMap) {
-    map.method::<ShardUuidParams, ShardExport>("shard.export", export)
+    map.method::<ShardUuidParams, ShardPrepared>("shard.prepare", prepare)
+        .guard(Guard::Operator);
+    map.method::<ShardStageParams, bool>("shard.stage", stage)
+        .guard(Guard::Operator);
+    map.method::<ShardExportParams, ShardExport>("shard.export", export)
         .guard(Guard::Operator);
     map.method::<ShardChunkParams, ShardChunk>("shard.chunk", chunk)
         .guard(Guard::Operator);
@@ -156,5 +246,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<ShardUuidParams, bool>("shard.release", release)
         .guard(Guard::Operator);
     map.method::<ShardUuidParams, bool>("shard.reopen", reopen)
+        .guard(Guard::Operator);
+    map.method::<ShardUuidParams, bool>("shard.abandon", abandon)
         .guard(Guard::Operator);
 }

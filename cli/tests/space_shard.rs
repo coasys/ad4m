@@ -1404,7 +1404,7 @@ async fn shards_move_at_random_under_load() {
     let stats = gateway.shard_stats.as_ref().unwrap();
     println!(
         "stress: {} moves done, {} failed, {} writes acknowledged, {} failed, {} lost, {} doubled, \
-         longest write {:.0} ms; gateway calls {} holds {} resubscribes {} dropped updates {}; \
+         longest write {:.0} ms; gateway calls {} holds {} resubscribes {} dropped updates {} resent writes {} unsure writes {}; \
          member socket closed: {:?}",
         moves.load(Ordering::Relaxed),
         failures.lock().unwrap().len(),
@@ -1417,6 +1417,8 @@ async fn shards_move_at_random_under_load() {
         stats.holds.load(Ordering::Relaxed),
         stats.resubscribes.load(Ordering::Relaxed),
         stats.dropped_updates.load(Ordering::Relaxed),
+        stats.resent_writes.load(Ordering::Relaxed),
+        stats.unsure_writes.load(Ordering::Relaxed),
         member.closed.lock().unwrap()
     );
     for failure in failures.lock().unwrap().iter().take(5) {
@@ -1520,8 +1522,12 @@ async fn a_shard_larger_than_one_frame_moves_in_chunks() {
 
     let report = fleet.mover().move_shard(&p, "acme-b").await.unwrap();
     assert!(
-        report.archive_bytes > 16 * 1024 * 1024,
-        "the archive must pass one frame to prove the chunks: {report:?}"
+        report.base_bytes > 16 * 1024 * 1024,
+        "the base must pass one frame to prove the chunks: {report:?}"
+    );
+    assert!(
+        report.archive_bytes < report.base_bytes / 100,
+        "the delta, which moves with the gate closed, is far smaller than the base: {report:?}"
     );
     let total = member
         .ok("perspective.queryLinks", json!({"uuid": p}))
@@ -1567,6 +1573,125 @@ async fn a_failed_move_removes_its_staging_file_and_reopens_the_source() {
     assert_eq!(member.written(&p).await.len(), 2);
     let placed = fleet.dir.shard(&p).await;
     assert_eq!(placed["value"]["state"], "placed", "{placed}");
+}
+
+/// An executor killed between the directory's finish and the release comes back with the
+/// perspective's row. The directory places the shard elsewhere, so the node agent has the
+/// executor drop it when it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_executor_drops_a_perspective_the_directory_places_elsewhere() {
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let gateway = fleet.gateway(true).await;
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let p = member.create_perspective("left-behind").await;
+    member.write(&p, 0).await.unwrap();
+    let listed = |all: Value| -> BTreeSet<String> {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["uuid"].as_str().map(str::to_string))
+            .collect()
+    };
+    // The mover died after the finish: the directory places the shard on acme-b, and acme
+    // still holds its row.
+    let begun = fleet
+        .dir
+        .gateway(json!({"type": "beginShardMove", "perspective": p, "to": "acme-b"}))
+        .await;
+    let epoch = begun["value"]["epoch"].as_u64().expect("begun");
+    let finished = fleet
+        .dir
+        .gateway(json!({"type": "finishShardMove", "perspective": p, "epoch": epoch}))
+        .await;
+    assert_eq!(finished["value"]["instance"], "acme-b", "{finished}");
+    let home = Client::open(&fleet.node_of("acme").await.direct_url("acme"), None)
+        .await
+        .unwrap();
+    assert!(listed(home.ok("perspective.all", json!({})).await).contains(&p));
+    drop(home);
+
+    let old = fleet
+        .executor_pid("acme")
+        .expect("the executor of acme runs");
+    kill_pid(old);
+    wait_for("the executor of acme to run again", DEADLINE, || async {
+        fleet.executor_pid("acme").filter(|pid| *pid != old)
+    })
+    .await;
+    let node = fleet.node_of("acme").await;
+    wait_for(
+        "acme to drop the perspective it does not hold",
+        DEADLINE,
+        || async {
+            let home = Client::open(&node.direct_url("acme"), None).await.ok()?;
+            let all = home.frame("perspective.all", json!({})).await.ok()?;
+            all.get("result")
+                .is_some_and(|r| !listed(r.clone()).contains(&p))
+                .then_some(())
+        },
+    )
+    .await;
+}
+
+/// The source is killed right after the directory finished the move: the mover repeats the
+/// release until the node has the executor back, and the perspective moves back with the
+/// target's latest data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_moves_back_after_its_source_was_killed_before_the_release() {
+    let fleet = Arc::new(Fleet::start(&["acme", "acme-b"]).await);
+    let gateway = fleet.gateway(true).await;
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let p = member.create_perspective("killed-source").await;
+    for n in 0..3 {
+        member.write(&p, n).await.unwrap();
+    }
+    let moving = {
+        let (fleet, p) = (fleet.clone(), p.clone());
+        tokio::spawn(async move { fleet.mover().move_shard(&p, "acme-b").await })
+    };
+    // As soon as the directory has the shard on acme-b, the source dies.
+    wait_for("the shard to be placed on acme-b", DEADLINE, || async {
+        let placed = fleet.dir.shard(&p).await;
+        (placed["value"]["instance"] == "acme-b" && placed["value"]["state"] == "placed")
+            .then_some(())
+    })
+    .await;
+    if let Some(pid) = fleet.executor_pid("acme") {
+        kill_pid(pid);
+    }
+    moving
+        .await
+        .unwrap()
+        .expect("the move ends, release included");
+
+    // A write on the target, then back.
+    member.write(&p, 3).await.unwrap();
+    fleet.mover().move_shard(&p, "acme").await.unwrap();
+    let present = member.written(&p).await;
+    assert_eq!(
+        present.keys().copied().collect::<Vec<_>>(),
+        vec![0, 1, 2, 3],
+        "the perspective on acme is the target's latest"
+    );
+    assert!(present.values().all(|c| *c == 1), "no write is doubled");
+    let placed = fleet.dir.shard(&p).await;
+    assert_eq!(placed["value"]["instance"], "acme", "{placed}");
 }
 
 /// `perspective.queryLinks` of every link of a large perspective, asked of the executor through

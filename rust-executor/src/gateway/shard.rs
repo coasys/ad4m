@@ -76,6 +76,11 @@ pub struct ShardStats {
     /// after the whole result of the new instance): the whole result covers them, so they are
     /// dropped.
     pub dropped_updates: AtomicU64,
+    /// Writes whose reply was lost with the backend's socket and that were not sent again
+    /// (the client got a 503: it may have been done).
+    pub unsure_writes: AtomicU64,
+    /// Writes whose reply was lost and that were sent again.
+    pub resent_writes: AtomicU64,
 }
 
 /// What every session of a shard-mode gateway shares.
@@ -86,6 +91,8 @@ pub struct Front {
     hold_deadline: Duration,
     /// The param that names the perspective, by method.
     methods: HashMap<String, IdParam>,
+    /// The methods that only read.
+    reads: std::collections::HashSet<String>,
     /// Where each perspective is, as the directory last said, for the ones that are `placed`.
     routes: Mutex<HashMap<String, ShardView>>,
     pub stats: Arc<ShardStats>,
@@ -98,17 +105,20 @@ impl Front {
         directory: DirectoryClient,
         hold_deadline: Duration,
     ) -> Front {
-        let methods = crate::api::ws_handler::build_handler_map()
+        let map = crate::api::ws_handler::build_handler_map();
+        let methods = map
             .perspective_methods()
             .into_iter()
             .map(|(name, id)| (name.to_string(), id))
             .collect();
+        let reads = map.read_methods().into_iter().map(String::from).collect();
         Front {
             router,
             directory,
             credentials: cfg.credentials.clone(),
             hold_deadline,
             methods,
+            reads,
             routes: Mutex::new(HashMap::new()),
             stats: Arc::new(ShardStats::default()),
         }
@@ -119,6 +129,12 @@ impl Front {
             .send(request, 10_000)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// Whether a call of `kind` whose reply was lost may be sent again: it reads, or it does
+    /// the same twice.
+    fn may_resend(&self, kind: &str) -> bool {
+        self.reads.contains(kind) || STAMPED.contains(&kind) || REPEATABLE.contains(&kind)
     }
 
     fn forget(&self, perspective: &str) {
@@ -205,10 +221,30 @@ struct Sess {
 /// What came of one try of a call on one backend.
 enum Tried {
     Reply(Value),
-    /// The backend went away, or never was there: the route is stale.
+    /// The call never went out: the backend is not there, the route is stale.
     Lost,
+    /// The call went out and the backend's socket ended before its reply: the call may have
+    /// been done.
+    Dropped,
     Timeout,
 }
+
+/// The writes whose links a gateway signs at a time it sets once per call (`at` of the
+/// frame). A second attempt writes the same link, not another, so these may be sent again
+/// after a lost reply.
+const STAMPED: &[&str] = &[
+    "perspective.addLink",
+    "perspective.addLinks",
+    "perspective.updateLink",
+];
+
+/// The writes that are the same when done twice, though not stamped: a link that comes
+/// signed (its timestamp is its own) and the removal of links.
+const REPEATABLE: &[&str] = &[
+    "perspective.addLinkExpression",
+    "perspective.removeLink",
+    "perspective.removeLinks",
+];
 
 async fn serve(
     socket: WebSocket,
@@ -532,6 +568,7 @@ impl Sess {
         instance: &str,
         kind: &str,
         params: &Value,
+        at: Option<i64>,
         deadline: Instant,
     ) -> Tried {
         let backend = match self.backend(instance, deadline).await {
@@ -544,14 +581,18 @@ impl Sess {
             .lock()
             .unwrap()
             .insert(gid.clone(), (instance.to_string(), tx));
-        let frame = json!({"id": gid, "type": kind, "params": params}).to_string();
+        let mut frame = json!({"id": gid, "type": kind, "params": params});
+        if let Some(at) = at {
+            frame["at"] = json!(at);
+        }
+        let frame = frame.to_string();
         if backend.tx.send(UpMessage::text(frame)).is_err() {
             self.pending.lock().unwrap().remove(&gid);
             return Tried::Lost;
         }
         match tokio::time::timeout_at(deadline.into(), rx).await {
             Ok(Ok(reply)) => Tried::Reply(reply),
-            Ok(Err(_)) => Tried::Lost,
+            Ok(Err(_)) => Tried::Dropped,
             Err(_) => {
                 self.pending.lock().unwrap().remove(&gid);
                 Tried::Timeout
@@ -660,6 +701,13 @@ impl Sess {
         deadline: Instant,
     ) -> Value {
         let uuid = self.front.methods.get(kind).and_then(|p| p.read(params));
+        // The time the call's links are signed at, set once: a second attempt writes the very
+        // link the first may have written (same reifier), not another.
+        let at = STAMPED.contains(&kind).then(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64)
+        });
         let mut tries = 0u32;
         loop {
             let instance = match &uuid {
@@ -669,13 +717,29 @@ impl Sess {
                 },
                 None => self.home.clone(),
             };
-            let tried = self.try_call(&instance, kind, params, deadline).await;
+            let tried = self.try_call(&instance, kind, params, at, deadline).await;
             let mut reply = match tried {
                 Tried::Reply(reply) => reply,
                 Tried::Timeout => {
                     return error_reply(id, 429, "the call was held past its deadline")
                 }
-                Tried::Lost => {
+                Tried::Dropped if !self.front.may_resend(kind) => {
+                    // The call went out and the connection ended before its reply: the write
+                    // may have landed, and sending it again could write it twice.
+                    self.front.stats.unsure_writes.fetch_add(1, Relaxed);
+                    if let Some(uuid) = &uuid {
+                        self.front.forget(uuid);
+                    }
+                    return error_reply(
+                        id,
+                        503,
+                        "the instance went away during the call: it may have been done",
+                    );
+                }
+                gone @ (Tried::Lost | Tried::Dropped) => {
+                    if matches!(gone, Tried::Dropped) && !self.front.reads.contains(kind) {
+                        self.front.stats.resent_writes.fetch_add(1, Relaxed);
+                    }
                     if let Some(uuid) = &uuid {
                         self.front.forget(uuid);
                     }
@@ -782,7 +846,7 @@ impl Sess {
             async move {
                 (
                     instance.clone(),
-                    sess.try_call(instance, kind, &sent, deadline).await,
+                    sess.try_call(instance, kind, &sent, None, deadline).await,
                 )
             }
         });
@@ -820,7 +884,7 @@ impl Sess {
         let calls = instances.iter().map(|instance| {
             let sess = self.clone();
             async move {
-                sess.try_call(instance, "perspective.all", &json!({}), deadline)
+                sess.try_call(instance, "perspective.all", &json!({}), None, deadline)
                     .await
             }
         });
@@ -889,11 +953,11 @@ impl Sess {
                 sub.queue.clear();
             }
             let tried = self
-                .try_call(&instance, "perspective.subscribe", params, deadline)
+                .try_call(&instance, "perspective.subscribe", params, None, deadline)
                 .await;
             let reply = match tried {
                 Tried::Reply(reply) => reply,
-                Tried::Lost | Tried::Timeout => {
+                Tried::Lost | Tried::Dropped | Tried::Timeout => {
                     self.front.forget(&uuid);
                     if Instant::now() >= deadline {
                         self.abort_sub(&sid, again.is_none());
@@ -1000,6 +1064,143 @@ mod tests {
         assert!(says_not_here(404, "Perspective abc not found"));
         assert!(!says_not_here(404, "no such link"));
         assert!(!says_not_here(503, "perspective-moving: try again"));
+    }
+
+    /// A session whose only backend, `i1`, is a task the test drives: it gets every frame
+    /// the gateway sends and answers with `answer`, which may end the socket's calls instead.
+    fn session_on_a_fake_backend<F>(mut answer: F) -> (Arc<Sess>, mpsc::UnboundedReceiver<Message>)
+    where
+        F: FnMut(&Arc<Sess>, Value) -> Option<Value> + Send + 'static,
+    {
+        let cfg = ShardConfig {
+            credentials: Arc::new(|_| String::new()),
+        };
+        let directory = || DirectoryClient::new("http://127.0.0.1:1", "t");
+        let router = Arc::new(NodeRouter::new(
+            directory(),
+            Arc::new(super::super::fanin::Metrics::default()),
+        ));
+        let front = Arc::new(Front::new(
+            &cfg,
+            router,
+            directory(),
+            Duration::from_secs(5),
+        ));
+        let placed = ShardView {
+            perspective: "p1".into(),
+            home: "i1".into(),
+            instance: "i1".into(),
+            state: ShardState::Placed,
+            epoch: 1,
+            moving_to: None,
+        };
+        front
+            .routes
+            .lock()
+            .unwrap()
+            .insert("p1".into(), placed.clone());
+        let (out, out_rx) = mpsc::unbounded_channel();
+        let (lost_tx, _lost_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel::<UpMessage>();
+        let sess = Arc::new(Sess {
+            front,
+            home: "i1".into(),
+            peer: "127.0.0.1:1".parse().unwrap(),
+            out,
+            backends: tokio::sync::Mutex::new(HashMap::from([(
+                "i1".to_string(),
+                Arc::new(Backend { tx }),
+            )])),
+            pending: Mutex::new(HashMap::new()),
+            seq: AtomicU64::new(0),
+            watch: Mutex::new(None),
+            subs: Mutex::new(HashMap::new()),
+            ended: CancellationToken::new(),
+            lost_tx,
+        });
+        // The directory, which the gateway asks again after a lost reply, still places p1 on i1.
+        let route = sess.clone();
+        tokio::spawn(async move {
+            loop {
+                route
+                    .front
+                    .routes
+                    .lock()
+                    .unwrap()
+                    .insert("p1".into(), placed.clone());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let driver = sess.clone();
+        tokio::spawn(async move {
+            let _keep = _lost_rx;
+            while let Some(UpMessage::Text(raw)) = rx.recv().await {
+                let frame: Value = serde_json::from_str(raw.as_str()).unwrap();
+                let gid = frame["id"].as_str().unwrap().to_string();
+
+                match answer(&driver, frame) {
+                    Some(mut reply) => {
+                        reply["id"] = json!(gid);
+                        driver.from_backend("i1", &reply.to_string());
+                    }
+                    // The socket ended after the call landed: no reply will come.
+                    None => driver.pending.lock().unwrap().clear(),
+                }
+            }
+        });
+        (sess, out_rx)
+    }
+
+    /// The reply of a write is lost after the write landed (the backend's socket ends). The
+    /// gateway sends it again with the time of the first attempt, so the executor signs the
+    /// same link, and the client gets the reply of the second.
+    #[tokio::test]
+    async fn a_stamped_write_whose_reply_was_lost_is_sent_again_with_the_same_time() {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let (sess, mut out) = session_on_a_fake_backend(move |_, frame| {
+            let mut seen = log.lock().unwrap();
+            seen.push(frame);
+            (seen.len() > 1).then(|| json!({"result": {"ok": true}}))
+        });
+        sess.call(
+            &json!({"id": 7, "type": "perspective.addLink", "params": {"uuid": "p1"}}).to_string(),
+        )
+        .await;
+        let Message::Text(reply) = out.recv().await.unwrap() else {
+            panic!("a text reply")
+        };
+        let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+        assert_eq!(reply["id"], json!(7));
+        assert_eq!(reply["result"], json!({"ok": true}), "{reply}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0]["at"].is_i64());
+        assert_eq!(seen[0]["at"], seen[1]["at"]);
+        assert_eq!(sess.front.stats.resent_writes.load(Relaxed), 1);
+    }
+
+    /// A write that cannot be sent twice safely is not: the client is told it may have been
+    /// done, and the backend saw it once.
+    #[tokio::test]
+    async fn a_write_that_cannot_repeat_is_not_sent_again_after_a_lost_reply() {
+        let seen = Arc::new(Mutex::new(0usize));
+        let count = seen.clone();
+        let (sess, mut out) = session_on_a_fake_backend(move |_, _| {
+            *count.lock().unwrap() += 1;
+            None
+        });
+        sess.call(
+            &json!({"id": 8, "type": "perspective.mutate", "params": {"uuid": "p1"}}).to_string(),
+        )
+        .await;
+        let Message::Text(reply) = out.recv().await.unwrap() else {
+            panic!("a text reply")
+        };
+        let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+        assert_eq!(error_of(&reply).unwrap().0, 503, "{reply}");
+        assert_eq!(*seen.lock().unwrap(), 1);
+        assert_eq!(sess.front.stats.unsure_writes.load(Relaxed), 1);
     }
 
     #[test]

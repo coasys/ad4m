@@ -415,6 +415,35 @@ pub fn check_keys_and_create(did: String) -> did_key::Document {
     }
 }
 
+tokio::task_local! {
+    /// The time a call asked to be signed at (the `at` of its frame): the link a retried write
+    /// signs has the same timestamp, so the same reifier, as the first attempt's.
+    static WRITE_AT: chrono::DateTime<chrono::Utc>;
+}
+
+/// How far from this executor's clock the `at` of a call may be, in milliseconds. A retry
+/// that comes later is refused rather than written again under a new time.
+pub const WRITE_AT_SKEW_MS: i64 = 10 * 60 * 1000;
+
+/// Runs `call` with every expression it signs stamped `at_ms` (unix milliseconds) instead of
+/// the clock's time. `Err` when `at_ms` is further than [`WRITE_AT_SKEW_MS`] from the clock.
+/// Without `at_ms` the call runs as it is.
+pub async fn with_write_time<F: std::future::Future>(
+    at_ms: Option<i64>,
+    call: F,
+) -> Result<F::Output, String> {
+    let Some(at_ms) = at_ms else {
+        return Ok(call.await);
+    };
+    let now = chrono::Utc::now();
+    let at = chrono::DateTime::from_timestamp_millis(at_ms)
+        .filter(|at| (*at - now).num_milliseconds().abs() <= WRITE_AT_SKEW_MS)
+        .ok_or_else(|| {
+            format!("the write time {at_ms} is not within {WRITE_AT_SKEW_MS} ms of this executor's clock")
+        })?;
+    Ok(WRITE_AT.scope(at, call).await)
+}
+
 pub fn create_signed_expression<T: Serialize>(
     data: T,
     context: &AgentContext,
@@ -429,7 +458,9 @@ pub fn create_signed_expression_anchored<T: Serialize>(
     context: &AgentContext,
     anchor: Option<u64>,
 ) -> Result<Expression<T>, AnyError> {
-    let now = chrono::Utc::now();
+    let now = WRITE_AT
+        .try_with(|at| *at)
+        .unwrap_or_else(|_| chrono::Utc::now());
     let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let payload = match anchor {
         Some(anchor) => signatures::anchored_signing_bytes(&data, &timestamp, anchor)?,
@@ -1512,6 +1543,37 @@ mod tests {
     use once_cell::sync::OnceCell;
 
     static SETUP: OnceCell<()> = OnceCell::new();
+
+    /// A call that carries a write time signs with it: a gateway that resends a write after a
+    /// lost reply gets the same timestamp, so the same link identity, as the first attempt.
+    #[tokio::test]
+    async fn a_write_time_stamps_what_the_call_signs() {
+        ensure_setup();
+        let ctx = AgentContext::main_agent();
+        let at = chrono::Utc::now().timestamp_millis() - 1_000;
+        let sign = || {
+            create_signed_expression(json!({"x": 1}), &ctx)
+                .unwrap()
+                .timestamp
+        };
+        let first = with_write_time(Some(at), async { sign() }).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let second = with_write_time(Some(at), async { sign() }).await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(&first)
+                .unwrap()
+                .timestamp_millis(),
+            at
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_time_far_from_the_clock_is_refused() {
+        let far = chrono::Utc::now().timestamp_millis() - WRITE_AT_SKEW_MS - 60_000;
+        assert!(with_write_time(Some(far), async {}).await.is_err());
+        assert!(with_write_time(None, async {}).await.is_ok());
+    }
 
     fn ensure_setup() {
         SETUP.get_or_init(|| {

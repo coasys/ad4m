@@ -665,6 +665,19 @@ impl HandlerMap {
         perspective_named(self.handlers.get(msg_type)?, params)
     }
 
+    /// The names of the methods that only read: a call of one may be sent again whenever its
+    /// reply is lost.
+    pub fn read_methods(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .handlers
+            .iter()
+            .filter(|(_, entry)| entry.read)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// The methods whose guard names a perspective, with the param that holds its uuid.
     pub fn perspective_methods(&self) -> Vec<(&str, super::guards::IdParam)> {
         let mut methods: Vec<_> = self

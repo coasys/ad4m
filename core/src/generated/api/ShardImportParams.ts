@@ -5,4 +5,9 @@ export type ShardImportParams = { handle: PerspectiveHandle,
 /**
  * The source executor's socket, with its credential (`ws://…/api/v1/ws?token=…`).
  */
-source: string, token: string, bytes: number, sha256: string, };
+source: string, token: string, bytes: number, sha256: string, 
+/**
+ * Set when the archive is a delta over the base `shard.stage` unpacked: the name of every
+ * file of the store.
+ */
+keep: Array<string> | null, };

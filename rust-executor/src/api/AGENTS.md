@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-277 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 57, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+280 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 60, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -474,11 +474,14 @@ the guard checked:
 | `sfu.startRoom` | `Cap(neighbourhood:UPDATE)` |
 | `sfu.status` | `Cap(neighbourhood:READ)` |
 | `sfu.stopRoom` | `Cap(neighbourhood:UPDATE)` |
+| `shard.abandon` | `Operator` |
 | `shard.chunk` | `Operator` |
 | `shard.export` | `Operator` |
 | `shard.import` | `Operator` |
+| `shard.prepare` | `Operator` |
 | `shard.release` | `Operator` |
 | `shard.reopen` | `Operator` |
+| `shard.stage` | `Operator` |
 | `user.credits` | `Operator` |
 | `user.currentSession` | `Open` |
 | `user.endAllSessions` | `Open` |
