@@ -569,7 +569,9 @@ async fn unmount_keeps_a_registered_class_on_a_shared_property_node() {
         .await
         .unwrap();
     assert!(
-        !node_links.iter().any(|l| l.data.target == "mounttest://shared"),
+        !node_links
+            .iter()
+            .any(|l| l.data.target == "mounttest://shared"),
         "the dropped class's link stayed: {node_links:?}"
     );
 }
@@ -618,13 +620,27 @@ async fn unmount_keeps_the_outer_class_on_a_shared_property_node() {
 
     p.unmount(&lang).await.unwrap();
 
-    let shape = p.get_shape("a://Thing").expect("a://Thing dropped");
-    let property = shape
+    // `a://Thing` still works: its `x.y` keeps a path and the settings the
+    // node holds. On a shared node the classes resolve the least path —
+    // `a://Thing` read `mounttest://nested` for `x.y` ever since the mount
+    // wrote it — so that is the link that stays; `mounttest://shared`, the
+    // path no class's stored shape resolves to any more, is removed.
+    let stored = p
+        .shapes(Some(vec!["a://Thing".to_string()]))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a://Thing unregistered")
+        .shape;
+    let property = stored
         .properties
         .iter()
-        .find(|p| p.name == "x.y")
+        .find(|p| p.name.as_deref() == Some("x.y"))
         .expect("property x.y lost");
-    assert_eq!(property.predicate, "mounttest://shared");
+    assert_eq!(property.path, "mounttest://nested");
+    assert_eq!(property.max_count, Some(1));
+    assert_eq!(property.writable, Some(true));
+    assert!(p.get_shape("a://Thing").is_ok());
     assert!(p.get_shape("a://Thing.x").is_err());
     let node_links = p
         .get_links(&LinkQuery {
@@ -634,8 +650,10 @@ async fn unmount_keeps_the_outer_class_on_a_shared_property_node() {
         .await
         .unwrap();
     assert!(
-        !node_links.iter().any(|l| l.data.target == "mounttest://nested"),
-        "the dropped class's link stayed: {node_links:?}"
+        !node_links
+            .iter()
+            .any(|l| l.data.target == "mounttest://shared"),
+        "a link no surviving class claims stayed: {node_links:?}"
     );
 }
 
@@ -697,12 +715,24 @@ async fn remount_keeps_a_registered_class_on_a_shared_property_node() {
         .unwrap();
     p.mount(&lang).await.unwrap();
 
-    let shape = p.get_shape("a://Thing").expect("a://Thing dropped");
-    assert!(
-        shape.properties.iter().any(|p| p.name == "x.y"
-            && p.predicate == "mounttest://shared"),
-        "a://Thing lost property x.y"
-    );
+    // `a://Thing` keeps its property on the shared node (the merge
+    // resolution, `mounttest://nested`) and `a://Thing.x` is gone.
+    let stored = p
+        .shapes(Some(vec!["a://Thing".to_string()]))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a://Thing unregistered")
+        .shape;
+    let property = stored
+        .properties
+        .iter()
+        .find(|p| p.name.as_deref() == Some("x.y"))
+        .expect("property x.y lost");
+    assert_eq!(property.path, "mounttest://nested");
+    assert_eq!(property.max_count, Some(1));
+    assert_eq!(property.writable, Some(true));
+    assert!(p.get_shape("a://Thing").is_ok());
     assert!(p.get_shape("a://Other").is_ok());
     assert!(p.get_shape("a://Thing.x").is_err());
 }

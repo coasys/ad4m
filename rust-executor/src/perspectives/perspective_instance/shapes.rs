@@ -134,22 +134,7 @@ impl PerspectiveInstance {
             }
             cache.generation
         };
-        let classes: BTreeSet<String> = self
-            .sparql_store
-            .admitted_shared()
-            .query_links(
-                &EvalStop::none(),
-                None,
-                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
-                Some(SUBJECT_CLASS),
-                None,
-                None,
-                None,
-            )?
-            .into_iter()
-            .filter(|l| l.counts())
-            .map(|l| l.data.source)
-            .collect();
+        let classes = self.registered_classes()?;
         let mut registry = Vec::new();
         let mut own_links = BTreeMap::new();
         for target_class in classes {
@@ -183,6 +168,28 @@ impl PerspectiveInstance {
             cache.registry = Some(registry.clone());
         }
         Ok(registry)
+    }
+
+    /// Every class IRI the store holds a counting index link for: the
+    /// classes a write's drop or rewrite must not strip shared links from.
+    /// Parsed or not — an unparseable class still owns the links it has.
+    fn registered_classes(&self) -> Result<BTreeSet<String>, AnyError> {
+        Ok(self
+            .sparql_store
+            .admitted_shared()
+            .query_links(
+                &EvalStop::none(),
+                None,
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+                Some(SUBJECT_CLASS),
+                None,
+                None,
+                None,
+            )?
+            .into_iter()
+            .filter(|l| l.counts())
+            .map(|l| l.data.source)
+            .collect())
     }
 
     /// The own-link triple sets cached beside the registry, keyed by target
@@ -409,13 +416,40 @@ impl PerspectiveInstance {
         let mut written = Vec::new();
         let mut mutations = extra;
         // A property node is `{namespace}{Class}.{property}`. `a://Thing`
-        // property `x.y` and `a://Thing.x` property `y` are the same node.
-        // Dropping one class must not delete links the classes being written
-        // still store on that node.
+        // property `x.y` and `a://Thing.x` property `y` are the same node,
+        // so a link on it can be the own link of more than one class — and
+        // the node's own links do not say which class's shape wrote one.
+        // The links a drop or a rewrite must not remove are therefore the
+        // ones each surviving class's stored shape still produces: the
+        // links the classes being written are about to store, plus what
+        // every other registered class's shape resolves to now.
         let mut retained_triples = BTreeSet::new();
-        for class in expected.keys() {
-            for link in self.own_shape_links(class)? {
-                retained_triples.insert(triple(&link.data));
+        for links in expected.values() {
+            retained_triples.extend(links.iter().map(triple));
+        }
+        let handled: BTreeSet<&str> = expected
+            .keys()
+            .map(String::as_str)
+            .chain(drop_classes.iter().map(String::as_str))
+            .collect();
+        for class in self.registered_classes()? {
+            if handled.contains(class.as_str()) {
+                continue;
+            }
+            let own: Vec<Link> = self
+                .own_shape_links(&class)?
+                .into_iter()
+                .map(|l| l.data)
+                .collect();
+            match shape_from_links(&class, &own) {
+                Some(shape) => retained_triples.extend(
+                    shape_links(shape, &class_name_of(&class))?
+                        .iter()
+                        .map(triple),
+                ),
+                // A class whose stored links do not parse keeps the whole
+                // of them: nothing else can say which are its shape's.
+                None => retained_triples.extend(own.iter().map(triple)),
             }
         }
         for target_class in drop_classes {
@@ -450,7 +484,7 @@ impl PerspectiveInstance {
             mutations.removals.extend(
                 stored
                     .into_iter()
-                    .filter(|l| !wanted.contains(&triple(&l.data)))
+                    .filter(|l| !retained_triples.contains(&triple(&l.data)))
                     .map(Into::into),
             );
             written.push(target_class);
