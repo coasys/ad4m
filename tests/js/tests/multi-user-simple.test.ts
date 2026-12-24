@@ -317,19 +317,18 @@ describe("Multi-User Simple integration tests", () => {
             console.log("✅ Last seen timestamp is recent:", diffSeconds, "seconds ago");
         });
 
-        it("leaves no client of the stopped person executor redialling after a mint", async () => {
-            // `mint` stops the person's executor before it returns. A client it left open on
-            // that executor redials the dead port (first retry after 500 ms) and logs a
-            // "WebSocket error" each time; the 2 s window holds the first two retries.
-            const errors = sinon.spy(console, "error");
+        it("closes the clients a mint opens, so none redials the stopped person executor", async () => {
+            // `mint` opens a client on the person's executor and an anonymous one for
+            // `host.join`, then stops that executor. A client left open redials the dead port
+            // for the rest of the run. The tenant's own client stays open: the test uses it.
+            await adminAd4mClient!.runtime.setMultiUserEnabled(true);
+            const closes = sinon.spy(Ad4mClient.prototype, "close");
             try {
-                await createTestUser("no-redial@example.com");
-                const afterMint = errors.callCount;
-                await sleep(2000);
-                const redials = errors.getCalls().slice(afterMint).filter((c) => c.args[0] === "WebSocket error:");
-                expect(redials.length, "WebSocket errors after mint returned").to.equal(0);
+                const tenant = await createTestUser("no-redial@example.com");
+                expect(closes.callCount, "clients closed by mint").to.equal(2);
+                expect(closes.thisValues, "the tenant's client stays open").to.not.include(tenant.client);
             } finally {
-                errors.restore();
+                closes.restore();
             }
         });
     });
