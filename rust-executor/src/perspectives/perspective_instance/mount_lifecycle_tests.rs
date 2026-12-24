@@ -12,7 +12,7 @@ use super::mounts_tests::{create, lang_links, mounted, mounted_and_registered, t
 use super::*;
 use crate::languages::mount_tests::{interact, load_mount_test_language};
 use crate::languages::mount_types::MountState;
-use crate::languages::mount_types::{MountDelta, MountEntry};
+use crate::languages::mount_types::{MountDelta, MountEntry, MountSyncReport};
 use crate::perspectives::handle_mount_delta_from_language_impl;
 use crate::perspectives::instances::mutate::mutate;
 use serde_json::{json, Value};
@@ -295,6 +295,92 @@ async fn an_older_delta_after_a_newer_one_does_not_regress() {
     crate::perspectives::remove_perspective(&p.uuid).await;
     assert_eq!(instances.len(), 1, "{instances:?}");
     assert_eq!(instances[0]["title"], "new", "the older delta regressed t1");
+}
+
+/// Two records for one address in a single delta apply in order: a delta's
+/// own sequence number does not make its later record look old.
+#[tokio::test]
+async fn a_delta_applies_repeated_addresses_in_order() {
+    let lang = load_mount_test_language().await;
+    let (p, _ctx) = mounted_and_registered(&lang).await;
+
+    handle_mount_delta_from_language_impl(
+        MountDelta {
+            address: Some("t1".to_string()),
+            changed: vec![
+                MountEntry {
+                    r#class: "MountThing".to_string(),
+                    address: "t1".to_string(),
+                    data: json!({"title": "first"}),
+                    author: None,
+                    timestamp: None,
+                },
+                MountEntry {
+                    r#class: "MountThing".to_string(),
+                    address: "t1".to_string(),
+                    data: json!({"title": "second"}),
+                    author: None,
+                    timestamp: None,
+                },
+            ],
+            removed: vec![],
+        },
+        lang.clone(),
+        crate::agent::AgentContext::main_agent(),
+    )
+    .await;
+
+    let instances = things(&p).await;
+    crate::perspectives::remove_perspective(&p.uuid).await;
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    assert_eq!(instances[0]["title"], "second", "{instances:?}");
+}
+
+/// An address in `removed` and `changed` in one delta: the delta applies
+/// removals before changed records, as a diff removes before it adds
+/// (`SparqlStore::apply_diff`), so the record the change reports is the
+/// mirror afterwards.
+#[tokio::test]
+async fn a_delta_removes_an_address_before_rewriting_it() {
+    let lang = load_mount_test_language().await;
+    create(&lang, json!({"title": "a"})).await;
+    let (mut p, _ctx) = mounted(&lang).await;
+    crate::perspectives::unregister_mount(&lang, &p.uuid);
+    let generation = p.active_mount_generation(&lang).await.unwrap();
+
+    let report = p
+        .apply_mount_delta(
+            &lang,
+            &MountDelta {
+                address: None,
+                changed: vec![MountEntry {
+                    r#class: "MountThing".to_string(),
+                    address: "t1".to_string(),
+                    data: json!({"title": "b"}),
+                    author: None,
+                    timestamp: None,
+                }],
+                removed: vec!["t1".to_string()],
+            },
+            generation,
+            super::mount_lifecycle::next_mount_seq(),
+        )
+        .await
+        .unwrap();
+
+    // The removal ran: every marked link of t1 (flag, title, done) left
+    // before the changed record wrote its two links (flag, title).
+    assert_eq!(
+        report,
+        MountSyncReport {
+            added: 2,
+            removed: 3,
+            skipped: vec![],
+        }
+    );
+    let instances = things(&p).await;
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    assert_eq!(instances[0]["title"], "b");
 }
 
 // --- A mount owns only its own classes ----------------------------------------

@@ -1123,6 +1123,9 @@ impl PerspectiveInstance {
     }
 
     /// [`Self::apply_mount_delta`]'s work, under the apply lock `slot`.
+    /// `removed` runs before `changed`, as a diff's removals run before its
+    /// additions (`SparqlStore::apply_diff`): an address that is removed and
+    /// written again in one delta keeps the record the change reports.
     async fn apply_delta_in(
         &mut self,
         lang_address: &str,
@@ -1139,8 +1142,43 @@ impl PerspectiveInstance {
         let mut written = self.mount_written(lang_address)?;
         let (records, skipped) = self.stage_records(lang_address, &own, &delta.changed);
         report.skipped = skipped;
+        // One seq names the whole delta, so freshness is judged once per
+        // address against the state before it: the delta's own write must
+        // not make a later record of the same address look old.
+        let applies: HashSet<String> = delta
+            .removed
+            .iter()
+            .chain(delta.changed.iter().map(|entry| &entry.address))
+            .filter(|address| slot.delta_applies(address, seq))
+            .cloned()
+            .collect();
+        for address in &delta.removed {
+            if !applies.contains(address) {
+                continue;
+            }
+            #[cfg(test)]
+            MIRROR_READS.fetch_add(1, Ordering::SeqCst);
+            let doomed: Vec<LinkExpression> = self
+                .mirror_view()?
+                .get_links(&LinkQuery {
+                    source: Some(format!("{lang_address}://{address}")),
+                    ..Default::default()
+                })
+                .await?
+                .into_iter()
+                .filter(|l| written.contains(l))
+                .map(LinkExpression::from)
+                .collect();
+            if !doomed.is_empty() {
+                report.removed += self.remove_mirror_links(lang_address, doomed).await?;
+            }
+            // A failed removal leaves the sequence unapplied and the digest
+            // in place, so the next sync removes the address again.
+            slot.delta_applied(address, seq);
+            slot.forget_record(address);
+        }
         for mut record in records {
-            if !slot.delta_applies(&record.address, seq) {
+            if !applies.contains(&record.address) {
                 continue;
             }
             let address = record.address.clone();
@@ -1164,31 +1202,6 @@ impl PerspectiveInstance {
             slot.remember_record(&address, digest, complete, !current.is_empty());
             report.added += r.added;
             report.removed += r.removed;
-        }
-        for address in &delta.removed {
-            if !slot.delta_applies(address, seq) {
-                continue;
-            }
-            #[cfg(test)]
-            MIRROR_READS.fetch_add(1, Ordering::SeqCst);
-            let doomed: Vec<LinkExpression> = self
-                .mirror_view()?
-                .get_links(&LinkQuery {
-                    source: Some(format!("{lang_address}://{address}")),
-                    ..Default::default()
-                })
-                .await?
-                .into_iter()
-                .filter(|l| written.contains(l))
-                .map(LinkExpression::from)
-                .collect();
-            if !doomed.is_empty() {
-                report.removed += self.remove_mirror_links(lang_address, doomed).await?;
-            }
-            // A failed removal leaves the sequence unapplied and the digest
-            // in place, so the next sync removes the address again.
-            slot.delta_applied(address, seq);
-            slot.forget_record(address);
         }
         Ok(report)
     }
