@@ -214,9 +214,12 @@ async fn a_supplied_literal_signed_by_a_local_key_gets_no_own_exception_and_a_ba
     let part = url.strip_prefix("literal:").unwrap().to_string();
 
     // The envelope arrives as a caller-supplied URL: this read did not sign it, so a local
-    // key earns no own-write exception. Judged as any foreign author is (native's
-    // `agent::signatures::verify`, the non-own check): no key log here, so `cantCheck`,
-    // which never counts.
+    // key earns no own-write exception. Marked pending — asked about, unanswered — the
+    // signer is `cantCheck` under the non-own check (native's `agent::signatures::verify`),
+    // which never counts, where the own check the read must not use would admit it.
+    rust_executor::identity::cache::global_key_map()
+        .note_pending(agent_did().strip_prefix("did:key:").expect("a did:key agent"));
+
     let good = read_literal(&part).await;
     assert_eq!(good["proof"]["valid"], json!(false), "{good}");
     assert_eq!(good["proof"]["invalid"], json!(true), "{good}");
@@ -230,7 +233,12 @@ async fn a_supplied_literal_signed_by_a_local_key_gets_no_own_exception_and_a_ba
     assert_eq!(
         checked,
         rust_executor::identity::verdict::LinkVerdict::CantCheck,
-        "the non-own check is cantCheck"
+        "the non-own check holds a pending signer as cantCheck"
+    );
+    assert_eq!(
+        rust_executor::identity::check_signed_own(&envelope, None, None).verdict,
+        rust_executor::identity::verdict::LinkVerdict::Valid,
+        "the own check would admit a local key — the read does not use it"
     );
     assert!(!checked.counts(), "a cantCheck verdict never counts");
 
@@ -291,6 +299,10 @@ async fn a_supplied_literal_from_a_nonlocal_author_with_an_unknown_log_reads_not
         old_did,
         "the author is no longer a local agent"
     );
+    // The signer was asked about and left unanswered: pending, its genuine signature is
+    // `cantCheck`, never `valid` — a stranger the map never heard of would count `Valid`.
+    rust_executor::identity::cache::global_key_map()
+        .note_pending(old_did.strip_prefix("did:key:").expect("a did:key author"));
     let read = read_literal(&part).await;
     let envelope: rust_executor::types::Expression<serde_json::Value> =
         serde_json::from_value(read.clone()).expect("envelope");
