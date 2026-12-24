@@ -7650,31 +7650,32 @@ impl PerspectiveInstance {
                         }
                     }
                 }
-                _ => match {
+                _ => {
                     #[cfg(test)]
                     crate::perspectives::auto_processor::watcher::test_hooks::count_transcript_read(
                     );
-                    crate::perspectives::interpretation::gather_transcript_sparql(
+                    match crate::perspectives::interpretation::gather_transcript_sparql(
                         self,
                         &cfg.source_scope_query,
                     )
                     .await
-                } {
-                    Ok(t) => watcher.reads.set_transcript(
-                        cfg,
-                        generation,
-                        t.iter().map(PendingTurn::from_transcript).collect(),
-                        queueable,
-                    ),
-                    Err(e) => {
-                        log::warn!(
-                            "auto_processor `{}` [{}]: gather_transcript_sparql failed: {e:#}",
-                            cfg.processor_id,
-                            uuid
-                        );
-                        continue;
+                    {
+                        Ok(t) => watcher.reads.set_transcript(
+                            cfg,
+                            generation,
+                            t.iter().map(PendingTurn::from_transcript).collect(),
+                            queueable,
+                        ),
+                        Err(e) => {
+                            log::warn!(
+                                "auto_processor `{}` [{}]: gather_transcript_sparql failed: {e:#}",
+                                cfg.processor_id,
+                                uuid
+                            );
+                            continue;
+                        }
                     }
-                },
+                }
             };
             for turn in transcript.iter() {
                 // A turn kept without text was not queueable at this tick's `now_ms` (checked above).
