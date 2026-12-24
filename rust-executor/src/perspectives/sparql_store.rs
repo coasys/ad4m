@@ -7733,7 +7733,11 @@ mod tests {
         let mut no_status = make_link(&signer, "ad4m://bad", "ad4m://p", "ad4m://t");
         no_status.status = None;
         assert!(svc
-            .reload_rows(vec![(kept, false), (fresh, false), (no_status, false)])
+            .reload_rows(vec![
+                (kept, false, Some(LinkVerdict::Valid)),
+                (fresh, false, None),
+                (no_status, false, Some(LinkVerdict::Valid)),
+            ])
             .is_err());
 
         let sources: Vec<String> = svc
@@ -7758,7 +7762,7 @@ mod tests {
                 .add_link(&make_link(&signer, "ad4m://old", "ad4m://p", "ad4m://x"))
                 .unwrap();
             let row = make_link(&signer, "ad4m://src", "ad4m://pred", "ad4m://tgt");
-            store.reload_rows(vec![(row, true)]).unwrap();
+            store.reload_rows(vec![(row, true, None)]).unwrap();
         }
         let store = SparqlStore::new(Some(path)).unwrap();
         let links = store.get_all_links(&EvalStop::none()).unwrap();
