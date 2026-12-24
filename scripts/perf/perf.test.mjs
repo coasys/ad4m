@@ -447,6 +447,66 @@ describe("check", () => {
     assert.equal(evaluateRun(h.records(), h.checks(), "dev-8", [], { window: 7, minRuns: 1 }).results[0].median, 100);
   });
 
+  test("--accept of a run whose branch is not dev is refused, and the dev baseline stays", () => {
+    const h = history();
+    recordValue(h, "dev-1", 1, 100, { branch: "dev" });
+    recordValue(h, "dev-2", 2, 110, { branch: "dev" });
+    recordValue(h, "dev-3", 3, 90, { branch: "dev" });
+    recordValue(h, "pr-4", 4, 25, { branch: "fix/x" });
+    const refused = check(h, null, ["--accept", "pr-4"]);
+    assert.equal(refused.code, 2);
+    assert.match(refused.err, /run 'pr-4' is on branch 'fix\/x'; only a dev run can become the baseline/);
+    assert.equal(h.checks().some((c) => c.verdict === "accepted"), false, "a refused accept writes no marker");
+    // 400 is 4x the median of the three dev runs (90, 100, 110). An accepted fix/x would have
+    // cleared them and left this report-only.
+    recordValue(h, "dev-5", 5, 400, { branch: "dev" });
+    const r = check(h, "dev-5");
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.out, /median 100 ms of 3 runs/);
+    // A dev run, and a legacy run with no branch, can still become the baseline.
+    assert.equal(check(h, null, ["--accept", "dev-3"]).code, 0, "branch dev");
+    recordValue(h, "legacy-6", 6, 100);
+    assert.equal(h.records().find((row) => row.run_id === "legacy-6").branch, null);
+    assert.equal(check(h, null, ["--accept", "legacy-6"]).code, 0, "no branch");
+    assert.deepEqual(h.checks().filter((c) => c.verdict === "accepted").map((c) => c.run_id), ["dev-3", "legacy-6"]);
+  });
+
+  test("a stale accepted marker of a non-dev run does not clear the dev baseline", () => {
+    const rec = (id, day, value, branch) => ({
+      job: "j", metric: "m.latency_ms", value, unit: "ms", better: "lower", params: {},
+      run_id: id, run_at: `2026-11-${String(day).padStart(2, "0")}T02:00:00Z`, status: "passed", branch,
+    });
+    // 90, 100, 110: median 100 only when all three stay. One of them has no branch (legacy).
+    const records = [
+      rec("dev-1", 1, 100, "dev"),
+      rec("dev-2", 2, 110, null),
+      rec("dev-3", 3, 90, "dev"),
+      rec("pr-4", 4, 25, "fix/x"),
+      rec("dev-5", 5, 400, "dev"),
+    ];
+    const open = evaluateRun(records, [], "dev-5", []).results[0];
+    assert.equal(open.median, 100);
+    assert.equal(open.reportOnly, false);
+    // The marker is already in the history (an older tool wrote it). pr-4 is the newest accepted
+    // run, but it is not dev, so it must not move the cutoff.
+    const stale = evaluateRun(records, [{ run_id: "pr-4", verdict: "accepted" }], "dev-5", []).results[0];
+    assert.equal(stale.median, 100);
+    assert.equal(stale.reportOnly, false);
+    // A dev accept still resets. A later non-dev accept does not move the cutoff past it:
+    // old (1000) drops, step/a/b stay (median 200), pr does not empty them.
+    const later = [
+      rec("old", 1, 1000, "dev"),
+      rec("step", 2, 200, "dev"),
+      rec("a", 3, 200, "dev"),
+      rec("b", 4, 210, "dev"),
+      rec("pr", 5, 1, "fix/x"),
+      rec("next", 6, 500, "dev"),
+    ];
+    const reset = evaluateRun(later, [{ run_id: "step", verdict: "accepted" }, { run_id: "pr", verdict: "accepted" }], "next", []).results[0];
+    assert.equal(reset.median, 200);
+    assert.equal(reset.reportOnly, false);
+  });
+
   test("record takes the branch from CIRCLE_BRANCH when --branch is not given", () => {
     const h = history({ CIRCLE_BRANCH: "marvin/x" });
     const f = writeResults(tmp(), "a.json", [{ metric: "a.x", value: 1, unit: "ms", better: "lower" }]);

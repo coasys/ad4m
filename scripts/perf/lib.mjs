@@ -195,15 +195,18 @@ export function verdicts(checkLines) {
 
 /**
  * The runs a baseline may use, oldest first: passed, of the dev branch (or of no recorded branch),
- * not found regressed (unless accepted), and not older than the newest accepted run. An accepted run resets the baseline: its numbers are
- * the new normal, so the runs before it no longer count.
+ * not found regressed (unless accepted), and not older than the newest accepted run of that same
+ * set. An accepted dev run resets the baseline: its numbers are the new normal, so the runs before
+ * it no longer count. An accepted run of another branch does not move that cutoff.
  */
 export function passingRuns(records, verdictOf) {
-  const since = records.reduce((t, r) => (verdictOf.get(r.run_id) === "accepted" ? Math.max(t, Date.parse(r.run_at)) : t), -Infinity);
+  // Same rule as the filter below: no `branch` (written before the field) counts as dev.
+  const onDev = (r) => !r.branch || r.branch === BASELINE_BRANCH;
+  const since = records.reduce((t, r) => (onDev(r) && verdictOf.get(r.run_id) === "accepted" ? Math.max(t, Date.parse(r.run_at)) : t), -Infinity);
   const runs = new Map();
   for (const r of records) {
     if (r.status === "failed" || verdictOf.get(r.run_id) === "regressed" || Date.parse(r.run_at) < since) continue;
-    if (r.branch && r.branch !== BASELINE_BRANCH) continue;
+    if (!onDev(r)) continue;
     if (!runs.has(r.run_id)) runs.set(r.run_id, { run_id: r.run_id, run_at: r.run_at, records: [] });
     runs.get(r.run_id).records.push(r);
   }
