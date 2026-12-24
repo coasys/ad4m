@@ -1,9 +1,8 @@
-// The platform's real billing Worker, run locally for the usage tests of the executor.
+// The platform's real Worker (accounts, sessions and the ledger in one Worker and one D1),
+// run locally for the usage tests of the executor.
 //
-// It builds the billing Worker and the api Worker (the one billing reaches through the
-// ACCOUNTS service binding) from the platform repo and runs both in one Miniflare, the engine
-// behind `wrangler dev --local`. Nothing talks to a Cloudflare account. The platform repo is
-// only read.
+// It builds the Worker from the platform repo and runs it in Miniflare, the engine behind
+// `wrangler dev --local`. Nothing talks to a Cloudflare account. The platform repo is only read.
 //
 //   node billing-worker.mjs --platform <repo> --state <dir> --port <n> --control-port <n>
 //
@@ -44,9 +43,9 @@ const serviceToken = process.env.SERVICE_TOKEN;
 const hmacSecret = process.env.SERVICE_HMAC_SECRET;
 if (!serviceToken || !hmacSecret) throw new Error("SERVICE_TOKEN and SERVICE_HMAC_SECRET must be set");
 
-const fromBilling = createRequire(join(platform, "apps/billing/package.json"));
+const fromApi = createRequire(join(platform, "apps/api/package.json"));
 const fromLedger = createRequire(join(platform, "packages/ledger-core/package.json"));
-const { build } = fromBilling("esbuild");
+const { build } = fromApi("esbuild");
 const { Miniflare, convertV4MiniflareOptions } = fromLedger("miniflare");
 
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -106,18 +105,17 @@ function statements(file) {
   return out;
 }
 
-const apiToken = randomBytes(32).toString("hex");
 const apiOrigin = "https://api.example.test";
 const signingJwk = {
   ...generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" }),
   kid: `local-${randomBytes(4).toString("hex")}`,
 };
 
-const apiWorker = {
+const worker = {
   name: "coasys-api",
   compatibilityDate: "2026-12-01",
   modules: [{ type: "ESModule", path: "index.js", contents: await bundle(join(platform, "apps/api/src/index.ts")) }],
-  d1Databases: { DB: "api-db" },
+  d1Databases: { DB: "platform-db" },
   bindings: {
     API_ORIGIN: apiOrigin,
     CORS_ORIGINS: "https://app.example.test",
@@ -125,53 +123,31 @@ const apiWorker = {
     IDENTITY_STORE_KEYS: throwawayDidKey(),
     VOUCH_KEYS: throwawayDidKey(),
     SESSION_SIGNING_JWK: JSON.stringify(signingJwk),
-    INTERNAL_SERVICE_TOKEN: apiToken,
-  },
-};
-
-const billingWorker = {
-  name: "coasys-billing",
-  compatibilityDate: "2026-12-01",
-  modules: [{ type: "ESModule", path: "index.js", contents: await bundle(join(platform, "apps/billing/src/index.ts")) }],
-  d1Databases: { BILLING_DB: "billing-db" },
-  serviceBindings: { ACCOUNTS: "coasys-api" },
-  bindings: {
     LEDGER_UNIT: "credit",
     SERVICE_TOKEN: serviceToken,
     SERVICE_HMAC_SECRET: hmacSecret,
-    INTERNAL_SERVICE_TOKEN: apiToken,
-    API_ORIGIN: apiOrigin,
-    SESSION_AUDIENCE: "coasys-platform",
-    SESSION_PUBLIC_KEYS: JSON.stringify({
-      keys: [{ kty: "OKP", crv: "Ed25519", kid: signingJwk.kid, x: signingJwk.x }],
-    }),
-    CORS_ORIGINS: "https://app.example.test",
   },
 };
 
-// Miniflare 5 takes a new option shape; the converter reads the one the platform tests use.
+// Miniflare 5 takes a new option shape; the converter reads the old one.
 const options = convertV4MiniflareOptions({
   host: "127.0.0.1",
   port: Number(args.port),
-  workers: [billingWorker, apiWorker],
+  workers: [worker],
 });
 // Without this root the D1 files live in a temporary folder of this process.
 options.resourcePersistencePath = state;
 const mf = new Miniflare(options);
 await mf.ready;
 
-const billingDb = await mf.getD1Database("BILLING_DB", "coasys-billing");
-const apiDb = await mf.getD1Database("DB", "coasys-api");
-
-async function migrate(db, file) {
-  await db.batch(statements(file).map((sql) => db.prepare(sql)));
-}
-await migrate(billingDb, join(platform, "packages/ledger-core/migrations/0001_init.sql"));
-await migrate(apiDb, join(platform, "apps/api/migrations/0001_init.sql"));
+const db = await mf.getD1Database("DB", "coasys-api");
+await db.batch(
+  statements(join(platform, "apps/api/migrations/0001_init.sql")).map((sql) => db.prepare(sql)),
+);
 
 /** Seeds an active account; safe to call twice. */
 async function seed({ did, accountId }) {
-  await apiDb
+  await db
     .prepare(
       `INSERT OR IGNORE INTO accounts (id, did, status, plan_id, terms_version, terms_accepted_at, created_at, updated_at)
        VALUES (?, ?, 'active', 'free', 'test', 1, 1, 1)`,
@@ -182,8 +158,8 @@ async function seed({ did, accountId }) {
 
 /** A top up the platform made. The ledger counts a key once. */
 async function grant({ accountId, micro, key }) {
-  const [inserted] = await billingDb.batch([
-    billingDb
+  const [inserted] = await db.batch([
+    db
       .prepare(
         `INSERT OR IGNORE INTO ledger_entries (account_id, bucket, delta_micro, kind, ref, idempotency_key, created_at)
          VALUES (?, 'top_up', ?, 'purchase', '', ?, ?)`,
@@ -191,7 +167,7 @@ async function grant({ accountId, micro, key }) {
       .bind(accountId, micro, `grant:${key}`, Date.now()),
   ]);
   if (inserted.meta.changes === 0) return;
-  await billingDb
+  await db
     .prepare(
       `INSERT INTO balances (account_id, bucket, micro) VALUES (?, 'top_up', ?)
        ON CONFLICT (account_id, bucket) DO UPDATE SET micro = micro + excluded.micro`,
@@ -201,7 +177,7 @@ async function grant({ accountId, micro, key }) {
 }
 
 async function ledger() {
-  const rows = async (sql) => (await billingDb.prepare(sql).all()).results;
+  const rows = async (sql) => (await db.prepare(sql).all()).results;
   return {
     usage: await rows("SELECT * FROM usage_entries ORDER BY received_at, key"),
     usageEntries: await rows("SELECT * FROM ledger_entries WHERE kind = 'usage' ORDER BY id"),
