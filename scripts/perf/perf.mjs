@@ -37,7 +37,7 @@
 // ---- record ----------------------------------------------------------------------------------
 //
 //   scripts/perf/record --job JOB [--status passed|failed] [--ad4m-sha SHA] [--we-sha SHA]
-//                       [--run-id ID] [--run-at ISO] RESULTS...
+//                       [--run-id ID] [--run-at ISO] [--branch NAME] RESULTS...
 //
 //   RESULTS: results JSON files, or directories (every *.json directly inside). Writes one line
 //   per metric to $PERF_ARTIFACTS_DIR/records.jsonl, then appends them to the history, commits
@@ -45,7 +45,9 @@
 //   key, no network, not CI) it prints "perf record <job>: history not pushed: <reason>" and
 //   still exits 0. Defaults: --status passed; --ad4m-sha $CIRCLE_SHA1, else git HEAD; --we-sha
 //   $WE_SHA, else null; --run-id $PERF_RUN_ID, else circleci-$CIRCLE_BUILD_NUM, else
-//   local-<time>; --run-at now (--run-id and --run-at: to import older runs).
+//   local-<time>; --run-at now (--run-id and --run-at: to import older runs); --branch
+//   $CIRCLE_BRANCH, else null. A run of a branch other than dev is recorded with its `branch`
+//   but never makes a baseline (check judges it against dev's runs).
 //   Exit 2: a usage or input error, or no metrics in a passed run (a failed run with no
 //   metrics writes nothing and exits 0).
 //
@@ -144,7 +146,7 @@ function gitHead() {
 // ---- record ----------------------------------------------------------------------------------
 
 export function cmdRecord(argv, env = process.env) {
-  const a = parseArgs(argv, ["job", "status", "ad4m-sha", "we-sha", "run-id", "run-at"]);
+  const a = parseArgs(argv, ["job", "status", "ad4m-sha", "we-sha", "run-id", "run-at", "branch"]);
   const job = checkJob(a.one("job"));
   const status = a.one("status") ?? "passed";
   if (status !== "passed" && status !== "failed") throw new UsageError("--status must be passed or failed");
@@ -185,6 +187,7 @@ export function cmdRecord(argv, env = process.env) {
     host: os.hostname(),
     run_id: a.one("run-id") ?? defaultRunId(env) ?? `local-${runAt.replace(/[-:]/g, "")}`,
     status,
+    branch: a.one("branch") ?? (env.CIRCLE_BRANCH || null),
   };
   const records = metrics.map((m) => makeRecord(job, m, run));
   // The artifacts first: they keep the run when the history cannot be written.

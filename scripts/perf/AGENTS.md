@@ -38,7 +38,7 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   metric (a rule with `params` narrows to those series), and live only in `scripts/perf/thresholds.json`; a ceiling or floor
   fails at any history. With fewer than 3 earlier runs, the factor rule only
   reports. Values with different `params` (such as another LLM
-  model) never compare. A regressed run stays out of later baselines.
+  model) never compare. A regressed run stays out of later baselines. So does a run of any branch other than `dev`: `record` writes `branch` (`--branch`, else `$CIRCLE_BRANCH`), and `check` judges every run against the dev runs only. A record with no `branch` (written before the field) counts as a dev run.
   `scripts/perf/check --job J --accept <run_id>` takes it as the new normal: it
   resets the baseline, so later runs compare only with it and the runs after it.
 - **What each job measures.**

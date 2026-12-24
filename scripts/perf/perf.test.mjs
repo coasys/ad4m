@@ -62,10 +62,11 @@ function writeResults(dir, name, metrics) {
 }
 
 /** Record `value` of metric m (lower is better, ms) as run `id` at day `day`. */
-function recordValue(h, id, day, value, { metric = "m.latency_ms", params, status, job = "j" } = {}) {
+function recordValue(h, id, day, value, { metric = "m.latency_ms", params, status, job = "j", branch } = {}) {
   const f = writeResults(tmp(), "r.json", [{ metric, value, unit: "ms", better: "lower", ...(params ? { params } : {}) }]);
   const args = ["record", "--job", job, "--ad4m-sha", SHA, "--run-id", id, "--run-at", `2026-11-${String(day).padStart(2, "0")}T02:00:00Z`];
   if (status) args.push("--status", status);
+  if (branch) args.push("--branch", branch);
   const r = perf([...args, f], h.env);
   assert.equal(r.code, 0, r.err);
   return r;
@@ -261,8 +262,9 @@ describe("record", () => {
     const lines = h.records();
     assert.equal(lines.length, 2);
     assert.deepEqual(Object.keys(lines[0]), [
-      "job", "metric", "value", "unit", "better", "ad4m_sha", "we_sha", "run_at", "pipeline", "workflow_id", "job_number", "host", "params", "run_id", "status",
+      "job", "metric", "value", "unit", "better", "ad4m_sha", "we_sha", "run_at", "pipeline", "workflow_id", "job_number", "host", "params", "run_id", "status", "branch",
     ]);
+    assert.equal(lines[0].branch, null);
     assert.equal(lines[0].we_sha, SHA2);
     assert.equal(lines[0].pipeline, 77);
     assert.equal(lines[0].job_number, 123);
@@ -417,6 +419,39 @@ describe("check", () => {
     assert.equal(evaluateRun(records, before, "r17", [], { window: 1, minRuns: 1 }).results[0].median, 100);
     // --accept of a run the history does not have is refused.
     assert.equal(check(h, null, ["--accept", "nope"]).code, 2);
+  });
+
+  test("a run of another branch is recorded with its branch and never makes a baseline; a run with no branch counts as dev", () => {
+    const h = history();
+    // Three dev runs at 100, then two runs of a PR branch that are 4 times faster.
+    recordValue(h, "dev-1", 1, 100, { branch: "dev" });
+    recordValue(h, "dev-2", 2, 100);
+    recordValue(h, "dev-3", 3, 100, { branch: "dev" });
+    recordValue(h, "pr-4", 4, 25, { branch: "fix/x" });
+    recordValue(h, "pr-5", 5, 25, { branch: "fix/x" });
+    assert.deepEqual(h.records().map((r) => r.branch), ["dev", null, "dev", "fix/x", "fix/x"]);
+    // The next dev run is judged against 100 (3 dev runs), not against the branch's 25.
+    recordValue(h, "dev-6", 6, 120, { branch: "dev" });
+    let r = check(h, "dev-6");
+    assert.equal(r.code, 0, r.out);
+    const records = h.records();
+    const checks = h.checks();
+    assert.equal(evaluateRun(records, checks, "dev-6", [], { window: 7, minRuns: 1 }).results[0].median, 100);
+    // A branch run is checked too, against dev's runs only: 400 is 4x their median.
+    recordValue(h, "pr-7", 7, 400, { branch: "fix/y" });
+    r = check(h, "pr-7");
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /median 100 ms of 4 runs/);
+    // The branch run stays out of the next dev baseline.
+    recordValue(h, "dev-8", 8, 130, { branch: "dev" });
+    assert.equal(evaluateRun(h.records(), h.checks(), "dev-8", [], { window: 7, minRuns: 1 }).results[0].median, 100);
+  });
+
+  test("record takes the branch from CIRCLE_BRANCH when --branch is not given", () => {
+    const h = history({ CIRCLE_BRANCH: "marvin/x" });
+    const f = writeResults(tmp(), "a.json", [{ metric: "a.x", value: 1, unit: "ms", better: "lower" }]);
+    assert.equal(perf(["record", "--job", "j", "--ad4m-sha", SHA, f], h.env).code, 0);
+    assert.equal(h.records()[0].branch, "marvin/x");
   });
 
   test("--accept resets the baseline (default window 7, min 3 runs): after a step change the next run is report-only, not a regression, then compares with the new level", () => {
