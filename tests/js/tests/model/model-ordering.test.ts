@@ -314,6 +314,38 @@ describe("Ad4mModel — CRDT-ordered collections", function () {
     expect(await readTasks(column.id)).to.deep.equal([c.id, b.id, a.id]);
   });
 
+  // ── 3b. A relation with Local and Shared links ──────────────────────────────
+
+  it("keeps the saved order of the shared members when a member was added locally", async () => {
+    const { a, b, c } = await seedTasks();
+    const column = await OrderColumn.create(perspective, {
+      tasks: [a.id, b.id, c.id],
+    });
+
+    // A member only this agent has: a Local link in a relation that is Shared.
+    // A Shared save writes ordering entries peers can walk, so none of them may
+    // chain on this member, and the reorder must read back as saved.
+    const d = await OrderTask.create(perspective, { title: "d" });
+    await perspective.add(
+      new Link({ source: column.id, predicate: "test://ord/tasks", target: d.id }),
+      "local",
+    );
+
+    column.tasks = [c.id, a.id, b.id];
+    await column.save();
+    expect(
+      (await readTasks(column.id)).filter((id) => id !== d.id),
+      "the shared members read back in the saved order",
+    ).to.deep.equal([c.id, a.id, b.id]);
+
+    // A second Shared reorder after the first: it diffs against what the first wrote.
+    column.tasks = [b.id, c.id, a.id];
+    await column.save();
+    expect(
+      (await readTasks(column.id)).filter((id) => id !== d.id),
+    ).to.deep.equal([b.id, c.id, a.id]);
+  });
+
   // ── 4. The unordered control ────────────────────────────────────────────────
 
   it("leaves an unordered relation as a set", async () => {
