@@ -411,9 +411,14 @@ impl PerspectiveInstance {
             let own = self.own_shape_links(&target_class)?;
             // A shape that names no rule keeps the stored one. Moved to a new
             // node, it takes the rule along: both readers read the new node.
+            // On a move the node's adoption links are reconciled to the rule
+            // in force (none: ask), so a stale link there is removed.
             let mut carried = None;
+            let mut moved = false;
             if keeps {
                 let node = current_node(&target_class, &links);
+                let old_node = current_node(&target_class, own.iter().map(|l| &l.data));
+                moved = matches!((node, old_node), (Some(n), Some(o)) if n != o);
                 let ruling = ruling_adoption(&target_class, &own);
                 if let (Some(node), Some(ruling)) = (node, ruling) {
                     if ruling.data.source != node {
@@ -429,7 +434,7 @@ impl PerspectiveInstance {
             let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
             let stored: Vec<DecoratedLinkExpression> = own
                 .into_iter()
-                .filter(|l| !(keeps && carried.is_none() && is_adoption(&l.data.predicate)))
+                .filter(|l| !(keeps && !moved && is_adoption(&l.data.predicate)))
                 .collect();
             let held: BTreeSet<Triple> = stored.iter().map(|l| triple(&l.data)).collect();
             if wanted == held {

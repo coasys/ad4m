@@ -351,7 +351,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   pins the links and the SDK test decodes the same file, so update it in the same change.
   `adoption` is the one field whose absence means "leave the stored value": `register_shapes`
   neither compares nor removes the `ad4m://adoption` link of a shape without it (a shape moved to
-  a new node URI gets the rule copied to the new node); an explicit `ask` writes no link and
+  a new node URI gets the rule in force copied to the new node, and a stale link there is removed
+  when none is in force); an explicit `ask` writes no link and
   removes the stored one. Both readers take the rule from the class's current shape node only
   (`current_shape_uri`).
 - Flow transition URIs are `{ns}{flow}.transition/{from}/{to}/{action}`, each part

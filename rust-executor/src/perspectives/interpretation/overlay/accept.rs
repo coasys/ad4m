@@ -330,10 +330,11 @@ pub(crate) async fn accept_interpretation(
 pub(crate) async fn adopt_interpretation(
     perspective: &mut PerspectiveInstance,
     base: &str,
+    run: &str,
     context: &AgentContext,
 ) -> anyhow::Result<()> {
     let all = links_from(perspective, base).await?;
-    adopt_from_snapshot(perspective, base, &all, context).await
+    adopt_from_snapshot(perspective, base, &all, run, context).await
 }
 
 /// [`adopt_interpretation`] from `all`, the links of `base` as one read found
@@ -342,12 +343,18 @@ async fn adopt_from_snapshot(
     perspective: &mut PerspectiveInstance,
     base: &str,
     all: &[DecoratedLinkExpression],
+    expected_run: &str,
     context: &AgentContext,
 ) -> anyhow::Result<()> {
     if first_target(all, OVERLAY_KIND_PRED).is_none() {
         anyhow::bail!("adopt_interpretation: no overlay on `{base}`");
     }
     let run = first_target(all, OVERLAY_RUN_PRED);
+    if run.as_deref() != Some(expected_run) {
+        anyhow::bail!(
+            "adopt_interpretation: the overlay on `{base}` is of another run than `{expected_run}`"
+        );
+    }
     // The overlay links, and any `adopted` link an earlier adoption left (the
     // new one replaces it).
     let removals: Vec<LinkExpression> = all
@@ -382,6 +389,11 @@ async fn adopt_from_snapshot(
             .collect();
         predicates.sort_unstable();
         predicates.dedup();
+        // A staged value at a predicate the snapshot lacks is not among the
+        // exact reads: guard the whole `inferred/` set of the base too.
+        perspective
+            .record_read_prefix(&Some(batch_id.clone()), base, INFERRED_PREFIX, all)
+            .await;
         for predicate in predicates {
             let held: Vec<DecoratedLinkExpression> = all
                 .iter()
@@ -704,7 +716,9 @@ mod tests {
         )
         .await;
 
-        adopt_interpretation(&mut p, base, &ctx).await.unwrap();
+        adopt_interpretation(&mut p, base, "ad4m://interp/run/r9", &ctx)
+            .await
+            .unwrap();
 
         assert_eq!(targets_of(&p, base, "soa://title").await, [title]);
         assert_eq!(
@@ -737,7 +751,11 @@ mod tests {
         assert!(!before.inferred.is_empty());
 
         p.fail_next_commit_batch();
-        assert!(adopt_interpretation(&mut p, base, &ctx).await.is_err());
+        assert!(
+            adopt_interpretation(&mut p, base, "ad4m://interp/run/r1", &ctx)
+                .await
+                .is_err()
+        );
 
         let after = overlay_of(&p, base).await.unwrap().unwrap();
         assert_eq!(
@@ -746,7 +764,9 @@ mod tests {
         );
         assert!(targets_of(&p, base, OVERLAY_ADOPTED_PRED).await.is_empty());
 
-        adopt_interpretation(&mut p, base, &ctx).await.unwrap();
+        adopt_interpretation(&mut p, base, "ad4m://interp/run/r1", &ctx)
+            .await
+            .unwrap();
         assert!(overlay_of(&p, base).await.unwrap().is_none());
     }
 
@@ -774,7 +794,7 @@ mod tests {
         add(&mut p, base, &inferred, "literal:string:Other", &ctx).await;
         let changed = preds_on(&p, base).await;
 
-        let err = adopt_from_snapshot(&mut p, base, &snapshot, &ctx)
+        let err = adopt_from_snapshot(&mut p, base, &snapshot, "ad4m://interp/run/r1", &ctx)
             .await
             .unwrap_err();
         assert!(
@@ -799,6 +819,57 @@ mod tests {
             serde_json::to_value(&before).unwrap(),
             "the newer value is the suggestion"
         );
+    }
+
+    /// A staged value at a predicate the snapshot did not have (written after
+    /// the read) fails the adoption whole: the commit must not remove `kind`
+    /// and `run` and leave the new `inferred/<p>` link without its overlay.
+    #[tokio::test]
+    async fn adopt_fails_whole_when_an_inferred_link_appeared_since_the_read() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
+        let base = "soa://ext/Task/adopt-new-pred";
+        seed_create(&mut p, base, "soa://title", "literal:string:Fix", &ctx).await;
+
+        let snapshot = links_from(&p, base).await.unwrap();
+        let fresh = format!("{INFERRED_PREFIX}soa://body");
+        add(&mut p, base, &fresh, "literal:string:New", &ctx).await;
+        let changed = preds_on(&p, base).await;
+
+        let err = adopt_from_snapshot(&mut p, base, &snapshot, "ad4m://interp/run/r1", &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.is::<crate::perspectives::perspective_instance::LinksChanged>(),
+            "{err:#}"
+        );
+        let mut after = preds_on(&p, base).await;
+        let mut expected = changed;
+        after.sort();
+        expected.sort();
+        assert_eq!(after, expected, "no link was taken or added");
+        assert_eq!(targets_of(&p, base, OVERLAY_KIND_PRED).await, ["create"]);
+    }
+
+    /// An adoption for run `r1` refuses an overlay another run staged on the
+    /// base since: the record stays that run's suggestion.
+    #[tokio::test]
+    async fn adopt_refuses_an_overlay_of_another_run() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[]).await;
+        let base = "soa://ext/Task/adopt-other-run";
+        seed_create(&mut p, base, "soa://title", "literal:string:Fix", &ctx).await;
+
+        let other = "ad4m://interp/run/other";
+        let err = adopt_interpretation(&mut p, base, other, &ctx)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("another run"), "{err:#}");
+        assert!(overlay_of(&p, base).await.unwrap().is_some());
+        assert!(targets_of(&p, base, OVERLAY_ADOPTED_PRED).await.is_empty());
+
+        adopt_interpretation(&mut p, base, "ad4m://interp/run/r1", &ctx)
+            .await
+            .unwrap();
+        assert!(overlay_of(&p, base).await.unwrap().is_none());
     }
 
     #[tokio::test]

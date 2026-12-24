@@ -2046,6 +2046,46 @@ async fn a_moved_shape_without_adoption_keeps_the_rule() {
     );
 }
 
+/// A move onto a node that carries a stale rule, while the class has none in
+/// force, leaves the class with no rule: the stale link goes.
+#[tokio::test]
+async fn a_move_onto_a_node_with_a_stale_rule_keeps_ask() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    let signer = TestSigner::generate();
+    use crate::perspectives::shacl_parser::{ADOPTION_PREDICATE as ADOPTION, SHAPE_PREDICATE};
+    // `ns://NoteShape` is the current node and carries no rule.
+    for (source, predicate, target) in [
+        ("ns://Note", SHAPE_PREDICATE, "ns://ZNoteShape"),
+        ("ns://ZNoteShape", ADOPTION, "literal:string:auto"),
+    ] {
+        let mut link = LinkExpression::from(signer.sign_at(
+            Link {
+                source: source.to_string(),
+                predicate: Some(predicate.to_string()),
+                target: target.to_string(),
+            },
+            chrono::Utc::now(),
+        ));
+        link.status = Some(LinkStatus::Shared);
+        perspective.sparql_store.add_link(&link).unwrap();
+    }
+    perspective.forget_derived_shapes();
+    assert_eq!(stored_adoption(&perspective), None);
+
+    let mut moved = note_with_adoption(None);
+    moved.node_shape_uri = Some("ns://ZNoteShape".into());
+    perspective
+        .register_shapes(vec![moved], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(stored_adoption(&perspective), None);
+    assert_eq!(adoption_links(&perspective), 0);
+}
+
 /// While a class points at two shape nodes (a move that has not synced), the
 /// registry reads the rule of the current node, as the pass does: a newer
 /// adoption link on the other node does not hide it.

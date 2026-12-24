@@ -1231,6 +1231,8 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     // `bases` mix created and updated indistinguishably.
     let created = crate::perspectives::flow_spawn::created_bases_of(&ops);
     let adopted = auto_created_bases(&ops, auto_classes);
+    // The `run` link of every overlay this pass staged (`mint_interpretation_run`).
+    let run_uri = format!("ad4m://interp/run/{run_id}");
     let bases = apply_with_overlay(
         perspective,
         shapes,
@@ -1249,7 +1251,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     for base in &adopted {
         // The batch and cursor are written already: a failure leaves the record a
         // normal suggestion and must not end the pass before the flow passes.
-        if let Err(e) = adopt_interpretation(perspective, base, context).await {
+        if let Err(e) = adopt_interpretation(perspective, base, &run_uri, context).await {
             log::warn!("interpretation: '{base}' stays a suggestion, adopting it failed: {e:#}");
         }
     }
