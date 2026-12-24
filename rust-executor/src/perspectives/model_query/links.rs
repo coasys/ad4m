@@ -193,6 +193,12 @@ pub(super) fn resolve_link_keys(
 /// than the store's canonical one), and the verdict was computed over those
 /// same bytes, so the verdict and a consumer's own re-verification agree.
 ///
+/// A row also carries the stored `verdict` when the query binds `linkVerdict`
+/// (the container's child rows): decoded the way `sparql_store` does (a row
+/// without the annotation falls back to `proofValid`). `verdict.kind` is the
+/// judgement a UI marks "unverified" — a `cantCheck` or `flagged` link is told
+/// apart from `invalid` there, not by `proof.valid` alone.
+///
 /// Not viewer-scoped: like the rest of `model_query` on `dev`, this read does
 /// not take a `viewer_did`. When #1058 threads `viewer_author_filter` through
 /// `model_query`, this query needs it too, after `{local_status}`. It accepts
@@ -344,6 +350,18 @@ pub(super) fn decorated_link(row: &Value) -> Value {
         if s("byBot") == "true" {
             row["byBot"] = json!(true);
         }
+    }
+    // The stored verdict, on the queries that bind `linkVerdict` (the container's child
+    // rows): decoded the way `sparql_store` decodes it. `verdict.kind != "valid"` is what
+    // a UI marks "unverified" — a `cantCheck` or `flagged` child shows beside the row's
+    // `proof.valid`, and a row read under `include_unverified` says which it is.
+    let link_verdict = s("linkVerdict");
+    if !link_verdict.is_empty() {
+        row["verdict"] = serde_json::to_value(crate::perspectives::sparql_store::decode_verdict(
+            &link_verdict,
+            &s("proofValid"),
+        ))
+        .expect("a LinkVerdict always serializes");
     }
     row
 }
