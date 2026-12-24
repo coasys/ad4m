@@ -311,7 +311,7 @@ mod tests {
     use super::super::config_policy::{creators_latest, from_literal};
     use super::super::MAX_MESH_PARTICIPANTS;
     use super::*;
-    use crate::types::DecoratedExpressionProof;
+    use crate::types::{DecoratedExpressionProof, DecoratedLinkExpression};
 
     fn link(author: &str, timestamp: &str, target: String, valid: bool) -> DecoratedLinkExpression {
         DecoratedLinkExpression {

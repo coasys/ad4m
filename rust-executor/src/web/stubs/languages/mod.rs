@@ -288,9 +288,11 @@ impl LanguageController {
 
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native
     /// `verify_expression_proof` does on every read. Whatever the URL carried in those fields is
-    /// overwritten. The check is `identity::check_signed_own`, the stubs' one real-work path:
-    /// a good signature counts for an author that is one of this executor's agents; any other
-    /// signer is `cantCheck` (no key log here), so not valid. A value that is not a signed
+    /// overwritten. The check is the verdict of `identity::check_signed` and it must be `Valid`
+    /// (never `counts()`: the proof flag says the signature is admitted, which `cantCheck` is
+    /// not), no own-write exception (the envelope came from the caller, not from this call).
+    /// Here no key log exists, so a good signature from any author, a local key included, is
+    /// `cantCheck`, so not valid. A value that is not a signed
     /// envelope, or a malformed one, reads invalid.
     fn verify_literal_proof(expression: &mut JsonValue) {
         let valid =
@@ -299,10 +301,15 @@ impl LanguageController {
                 Ok(mut expr) => {
                     // Native signs over alphabetically sorted keys.
                     expr.data = sort_json_value(&expr.data);
-                    hex::decode(&expr.proof.signature).is_ok()
-                        && crate::identity::check_signed_own(&expr, None, None)
-                            .verdict
-                            .counts()
+                    // The call native makes: the non-own judgement, the same for any author. A
+                    // supplied envelope was not signed by this call, so a local key earns no
+                    // own-write exception; with no key log here a good signature is `cantCheck`.
+                    // Valid only, never `counts()`: the proof flag admits a signature the
+                    // executor verified, and a `cantCheck` verdict is not that.
+                    matches!(
+                        crate::identity::check_signed(&expr).verdict,
+                        crate::identity::verdict::LinkVerdict::Valid
+                    )
                 }
                 Err(_) => false,
             };

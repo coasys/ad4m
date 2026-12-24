@@ -2570,6 +2570,7 @@ mod event_spec_tests {
                     total: Some(2),
                     pending: Some(vec!["p".into()]),
                     error: None,
+                    detail: None,
                 }),
             ),
         ];

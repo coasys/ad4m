@@ -1347,9 +1347,14 @@ impl Resolver {
                 }
             };
             // One coherent read of throttle and outcome: only a recent successful refresh
-            // skips the store; a missing outcome is unknown and refetches.
+            // skips the store; a missing outcome is unknown and refetches. A read whose
+            // head the store did not confirm (a failed read, or an unreachable store) is
+            // tried again once REFRESH_RETRY has passed, however young the throttle.
             let check = self.cache.refresh_check(&scid, now, ADMIT_FRESHNESS);
-            if check == RefreshCheck::Refetch {
+            let due = check == RefreshCheck::Refetch
+                || (!map.admits(&scid, now, ADMIT_FRESHNESS)
+                    && !self.cache.refreshed_within(&scid, now, REFRESH_RETRY));
+            if due {
                 if let Err(e) = self
                     .cache
                     .refresh(self.backend.as_ref(), &did_of(&scid))
