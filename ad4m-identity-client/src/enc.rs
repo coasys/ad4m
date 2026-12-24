@@ -180,7 +180,9 @@ pub(crate) fn take_from(
                             secret: Secret::new(*secret),
                         })
                     }
-                    InboxBody::OfferTicket(_) => None,
+                    InboxBody::OfferTicket(_)
+                    | InboxBody::VrcProposal(_)
+                    | InboxBody::VrcAccept { .. } => None,
                 };
                 match master {
                     Some(master) => {
@@ -328,6 +330,8 @@ impl<R: ExecutorRpc> WithEncKey<R> {
             let kind = match payload.body {
                 InboxBody::Master { .. } => "master",
                 InboxBody::OfferTicket(_) => "offer-ticket",
+                InboxBody::VrcProposal(_) => "vrc-proposal",
+                InboxBody::VrcAccept { .. } => "vrc-accept",
             };
             entries.push(json!({
                 "id": message.id,

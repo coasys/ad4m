@@ -811,11 +811,25 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
 `coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:inbox`, `coasys:inbox-read`,
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
-`coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
+`coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:vrc`. These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
 prefix: `coasys:offer` (the offer commit) and `coasys:inbox` (the inbox seal, section 17).
+
+**Relationship credential (`coasys:vrc`).** A relationship credential (VRC) says that two
+identities, each by one device key, agreed on a context. The signed value is
+`{a, b, context, issuedMs, nonce, keyA, keyB, kelA, kelB}`: `a` is the lower of the two DIDs (by
+byte order), `context` is 1 to 128 bytes, `nonce` is 16 random bytes in base58btc, `keyA` and
+`keyB` are device key ids, and `kelA` and `kelB` are event hashes of the heads of the two logs
+that each end signed at (a log has no clock; the head is the anchor). Both ends sign the same
+value and the same nonce. The VRC is the value, the two proofs and `id`, the hash of the signing
+bytes. A checker reads both logs and refuses unless, for each end: the anchor is an event of the
+log; the key is listed at the anchor and neither unlinked nor revoked there; the key is not revoked
+later, except by a revoke whose `since` (ms) is after `issuedMs`; and the signature is valid. A
+revoke without `since` ends every VRC of the key. `issuedMs` is set by the signers, so a key that
+an attacker holds can date a VRC before the `since` of its revoke, but only with an anchor from
+before that revoke. `issuedMs` may be at most five minutes after the checker's time.
 
 ## 17. The device inbox, the private record and the request box
 

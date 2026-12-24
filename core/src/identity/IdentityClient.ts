@@ -28,6 +28,11 @@ import type { RequestPosted } from "../generated/api/RequestPosted";
 import type { SealedInboxMessage } from "../generated/api/SealedInboxMessage";
 import type { SealedRecord } from "../generated/api/SealedRecord";
 import type { StoredRecord } from "../generated/api/StoredRecord";
+import type { Vrc } from "../generated/api/Vrc";
+import type { VrcOffer } from "../generated/api/VrcOffer";
+import type { VrcReceived } from "../generated/api/VrcReceived";
+import type { VrcSealed } from "../generated/api/VrcSealed";
+import type { VrcVerdict } from "../generated/api/VrcVerdict";
 
 /**
  * The executor's `did:scid:coasys:1` calls.
@@ -206,6 +211,43 @@ export class IdentityClient {
      */
     async devices(): Promise<DeviceView[]> {
         return this.#apiClient.call("identity.devices", {});
+    }
+
+    /**
+     * Opens an offer for a relationship credential (VRC) with this device key; show it as a QR
+     * code. It stays open for 5 minutes and takes one proposal.
+     */
+    async vrcOffer(): Promise<VrcOffer> {
+        return this.#apiClient.call("identity.vrcOffer", {});
+    }
+
+    /**
+     * Answers the offer of another person with a proposal for `context` (1 to 128 bytes), sealed
+     * to the device of the offer. Hand `sealed` to that person by QR code or NFC.
+     */
+    async vrcPropose(offer: VrcOffer, context: string): Promise<VrcSealed> {
+        return this.#apiClient.call("identity.vrcPropose", { offer, context });
+    }
+
+    /**
+     * Opens a sealed proposal or accept. A proposal gives the credential (signed by both, stored)
+     * and the sealed `reply` to hand back; an accept stores the credential on the proposer.
+     */
+    async vrcReceive(sealed: string): Promise<VrcReceived> {
+        return this.#apiClient.call("identity.vrcReceive", { sealed });
+    }
+
+    /** The credentials this agent holds (also `VerifiableRelationship` in the perspective `vrc-relationships`). */
+    async vrcs(): Promise<Vrc[]> {
+        return this.#apiClient.call("identity.vrcs", {});
+    }
+
+    /**
+     * Checks a credential of any two people against both key logs. `valid: false` names the
+     * refusal in `code` and the end (`a` or `b`) in `end`.
+     */
+    async vrcCheck(vrc: Vrc): Promise<VrcVerdict> {
+        return this.#apiClient.call("identity.vrcCheck", { vrc });
     }
 
     /**

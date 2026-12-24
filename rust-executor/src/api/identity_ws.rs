@@ -24,7 +24,8 @@ use crate::identity::types::{
     PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
     RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
     ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
-    StoredRecord, UnwrapRecordKeyParams,
+    StoredRecord, UnwrapRecordKeyParams, Vrc, VrcCheckParams, VrcOffer, VrcProposeParams,
+    VrcReceiveParams, VrcReceived, VrcSealed, VrcVerdict,
 };
 use crate::types::RequestContext;
 
@@ -386,6 +387,46 @@ async fn custody_status(_params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     answer(crate::identity::custody::main_device_keys()?)
 }
 
+/// `identity.vrcOffer`: an offer for a relationship credential, for this agent's device key.
+async fn vrc_offer(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(
+        crate::identity::service()?
+            .vrc_offer(&ctx.acts_as())
+            .await?,
+    )
+}
+
+/// `identity.vrcPropose`: the sealed proposal for another person's offer.
+async fn vrc_propose(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: VrcProposeParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .vrc_propose(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.vrcReceive`: opens a sealed relationship message and stores its credential.
+async fn vrc_receive(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: VrcReceiveParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .vrc_receive(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.vrcCheck`: a credential against the logs of both its identities.
+async fn vrc_check(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: VrcCheckParams = parse(params)?;
+    answer(crate::identity::service()?.vrc_check(&p).await?)
+}
+
+/// `identity.vrcs`: the credentials this agent stored.
+async fn vrcs(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(crate::identity::service()?.vrcs(&ctx.acts_as()).await?)
+}
+
 /// The `identity.*` methods and their guards.
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // This agent's identity: a key log is public, the agent's own status is its session's.
@@ -517,6 +558,21 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .local_only()
         .guard(Guard::Operator);
+    // Relationship credentials: the exchange signs with this device's key and keeps the result
+    // in this agent's local perspective, so only the person (or the operator) makes one; an app
+    // on the main agent does not. A check reads public logs and no secret.
+    map.method::<NoParams, VrcOffer>("identity.vrcOffer", vrc_offer)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<VrcProposeParams, VrcSealed>("identity.vrcPropose", vrc_propose)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<VrcReceiveParams, VrcReceived>("identity.vrcReceive", vrc_receive)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<VrcCheckParams, VrcVerdict>("identity.vrcCheck", vrc_check)
+        .read()
+        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
+    map.method::<NoParams, Vec<Vrc>>("identity.vrcs", vrcs)
+        .read()
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
 }
 
 #[cfg(test)]
@@ -661,6 +717,20 @@ mod tests {
                 ),
             ),
             ("identity.unwrapRecordKey", format!("{:?}", Guard::Operator)),
+            ("identity.vrcCheck", cap(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.vrcOffer",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.vrcPropose",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.vrcReceive",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            ("identity.vrcs", user_or_operator(&AGENT_READ_CAPABILITY)),
         ];
         let got: Vec<(String, String)> = map
             .guards()
@@ -704,6 +774,16 @@ mod tests {
                     "ciphertext": "c", "signer": "d1", "sig": "z",
                 } }),
             ),
+            ("identity.vrcOffer", serde_json::json!({})),
+            (
+                "identity.vrcPropose",
+                serde_json::json!({ "offer": {
+                    "did": "did:scid:coasys:1:x", "keyId": "d1", "enc": "z6LS",
+                    "nonce": "n", "kelHash": "Qm", "expires": 1,
+                }, "context": "friend" }),
+            ),
+            ("identity.vrcReceive", serde_json::json!({ "sealed": "s" })),
+            ("identity.vrcs", serde_json::json!({})),
         ] {
             let refused = map
                 .dispatch(method, params.clone(), app.clone())
@@ -746,6 +826,8 @@ mod tests {
                 "identity.requests",
                 "identity.resolve",
                 "identity.status",
+                "identity.vrcCheck",
+                "identity.vrcs",
             ]
         );
     }
