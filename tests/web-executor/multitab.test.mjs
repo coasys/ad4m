@@ -13,7 +13,7 @@
 // Not covered here: two real browser tabs (separate event loops, the lock released by a tab
 // kill rather than a call), OPFS SAHPool ownership. That is A5 (Playwright).
 //
-//   node tests/web-executor/multitab.test.mjs                  # part 1 only, if no build
+//   node tests/web-executor/multitab.test.mjs                  # part 2 fails without the build
 //   bash scripts/web-executor/build.sh && (cd core && pnpm run build)   # for part 2
 
 import { fileURLToPath } from 'node:url';
@@ -353,10 +353,12 @@ test('browser stop: flush, closed ack, then terminate; a flush error surfaces', 
   }
 });
 
-// Part 2: the real core behind the leader.
+// Part 2: the real core behind the leader. The build is a precondition: missing it
+// fails the case (a missing prerequisite is a failure, not a skip).
 const built = existsSync(path.join(root, 'web-executor/pkg/node')) && existsSync(path.join(root, 'core/lib/index.js'));
-if (built) {
+{
   test('real core: a follower generates an agent, the leader closes, the follower leads and sees it', async () => {
+    if (!built) fail('needs web-executor/pkg/node and core/lib (`build.sh node` and `cd core && pnpm run build`)');
     const { Ad4mClient } = await import(path.join(root, 'core/lib/index.js'));
     const { startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts'));
     const dir = await mkdtemp(path.join(tmpdir(), 'ad4m-web-a4-'));
@@ -396,6 +398,5 @@ for (const [name, fn] of cases) {
     console.log(`${name}: FAIL ${e.message.split('\n')[0]}`);
   }
 }
-if (!built) console.log('real core case: skipped (no web-executor/pkg/node or core/lib)');
 console.log(`${cases.length - failed} passed${failed ? `, ${failed} failed` : ''}`);
 process.exit(failed ? 1 : 0);
