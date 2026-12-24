@@ -158,17 +158,24 @@ pub(crate) fn handlers() -> Option<Arc<HandlerMap>> {
 
 // ── Attaching a link language ──
 //
-// `neighbourhood.publish` and `neighbourhood.join` have no wasm handlers
-// (api/mod_wasm.rs): the page gives a perspective its link language directly,
-// by writing the neighbourhood expression `update_perspective_with` wakes the
-// `ensure_link_language` loop with (perspective_instance.rs). The loop
-// attaches the language the host channel registered under that address —
-// registering a bundle under the neighbourhood's `linkLanguage` address is
-// the attach; there is no install-by-address in the web executor.
+// `neighbourhood.publish`/`neighbourhood.join` run the native handlers
+// (api/mod_wasm.rs): they install the link language by address through the
+// language language (`language_host::install`, the install-by-address below
+// the RPC) and write the neighbourhood expression onto the handle. The
+// loaded bundle's `init` — or the page, for a language it loaded directly —
+// then reports the attach through the `linkLanguage.attach` host op, which
+// lands here.
 //
-// `update_perspective_with` also caches the link-language → perspective route
-// the emit functions deliver on, so an attach made before the bundle's `init`
-// runs is what lets a diff the init emits reach the perspective.
+// This is the attach under that RPC: `update_perspective_with` wakes the
+// `ensure_link_language` loop (perspective_instance.rs), which attaches the
+// language the host channel registered under the address the handle's
+// neighbourhood names. When publish/join already wrote one, the
+// neighbourhood check below passes it through; a page-driven attach that
+// ran no publish writes the signed neighbourhood expression itself.
+// `update_perspective_with` also caches the link-language → perspective
+// route the emit functions deliver on, so an attach made before the
+// bundle's `init` runs is what lets a diff the init emits reach the
+// perspective.
 
 thread_local! {
     /// The link language this Worker attached to each perspective uuid.
