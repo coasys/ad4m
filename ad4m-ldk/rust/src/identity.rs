@@ -458,6 +458,12 @@ pub struct SealedRecord {
     /// The current master's attestation of `recovery_key`; present exactly when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_attestation: Option<RecoveryAttestation>,
+    /// The public half of the guardians key (`"guardians"` entry of `wrapped`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardians_key: Option<String>,
+    /// The current master's attestation of `guardians_key`; present exactly when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardians_attestation: Option<RecoveryAttestation>,
     pub nonce: String,
     pub ciphertext: String,
     /// The writer's key id: a device key without the bot or the sign-in mark, or the current master.

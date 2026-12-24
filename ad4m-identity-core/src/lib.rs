@@ -23,6 +23,7 @@ pub mod device;
 pub mod discovery;
 pub mod document;
 pub mod domain;
+pub mod guardian_shares;
 pub mod inbox;
 pub mod key_log_file;
 pub mod link;

@@ -491,7 +491,9 @@ tests name them by these names.
   the stored record's counting recovery key and attestation unchanged (`record::recovery_of`),
   or carries none when the stored record names none (`400 recovery-key`). Only a master-signed
   write installs, replaces or drops it. After a rotation the old master's attestation no longer
-  counts, and the store takes no device write until the new master attests the key again. A kept write gets a receipt
+  counts, and the store takes no device write until the new master attests the key again. The
+  `guardiansKey` (format 2) follows the same rules under the domain `coasys:guardians-key`,
+  `"guardians"` in `wrapped` and its own error (`400 guardians-key`). A kept write gets a receipt
   signed by the store's head key (`StoreKey::sign_receipt`, `record::RecordReceipt`,
   `coasys:record-receipt` over `{scid, version, envelope, seq, kelHash, time, store}`, `seq` and
   `kelHash` the head the write was checked at and `time` the store's clock then), stored in `records.receipt` and

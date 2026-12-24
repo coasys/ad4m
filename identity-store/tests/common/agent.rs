@@ -17,8 +17,8 @@ use ad4m_identity_core::link::{
     SignedOffer,
 };
 use ad4m_identity_core::record::{
-    attest_recovery_key, seal_record, DeviceEntry, DeviceKind, HoldsMaster, Place, PrivateRecord,
-    Recovery, SealedRecord, Seen,
+    attest_guardians_key, attest_recovery_key, seal_record, DeviceEntry, DeviceKind, HoldsMaster,
+    Place, PrivateRecord, Recovery, SealedRecord, Seen, Specials,
 };
 use ad4m_identity_core::REQUEST_DOMAIN;
 use ad4m_identity_core::{
@@ -566,22 +566,27 @@ impl Person {
         attest_recovery_key(&self.chain, key, &Seen::default(), &self.current_master()).unwrap()
     }
 
-    /// [`Person::sealed_record`] carrying `recovery` as given, signed by `signer`, a device key
-    /// or a master key of the log.
+    /// `key` attested as the guardians key by the current master.
+    pub fn attest_guardians(&self, key: String) -> Recovery {
+        attest_guardians_key(&self.chain, key, &Seen::default(), &self.current_master()).unwrap()
+    }
+
+    /// [`Person::sealed_record`] carrying `specials` as given (an `Option<Recovery>` is a
+    /// recovery key alone), signed by `signer`, a device key or a master key of the log.
     pub fn sealed_record_by(
         &self,
         version: u64,
-        recovery: Option<Recovery>,
+        specials: impl Into<Specials>,
         signer: &SigningKey,
     ) -> SealedRecord {
-        self.try_sealed_record_by(version, recovery, signer)
+        self.try_sealed_record_by(version, specials, signer)
             .unwrap()
     }
 
     fn try_sealed_record_by(
         &self,
         version: u64,
-        recovery: Option<Recovery>,
+        specials: impl Into<Specials>,
         signer: &SigningKey,
     ) -> Result<SealedRecord, String> {
         let mut record = PrivateRecord::default();
@@ -604,7 +609,7 @@ impl Person {
             &self.chain,
             version,
             &record,
-            recovery,
+            specials,
             signer,
             &mut rand::rngs::OsRng,
         )

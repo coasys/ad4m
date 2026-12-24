@@ -11,16 +11,19 @@ use ad4m_identity_client::executor::PendingChange;
 use ad4m_identity_client::flows::approve::approve;
 use ad4m_identity_client::flows::cancel::cancel;
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
-use ad4m_identity_client::flows::guardians::GuardiansDraft;
-use ad4m_identity_client::flows::guardians::GuardiansFlow;
-use ad4m_identity_client::flows::recover::{ask_of, recover, RecoveryAsk};
+use ad4m_identity_client::flows::guardians::{accept_share, GuardiansDraft, GuardiansFlow};
+use ad4m_identity_client::flows::recover::{
+    ask_of, recover, recover_record, RecoveryAsk, ShareKey,
+};
+use ad4m_identity_client::flows::rotate::rotate;
 use ad4m_identity_client::flows::FlowCtx;
-use ad4m_identity_client::record::{self, Change};
+use ad4m_identity_client::record::{self, Change, Reader};
 use ad4m_identity_client::store::{
     HttpClient, HttpError, HttpRequest, HttpResponse, StoreEndpoint, ViaStore,
 };
 use ad4m_identity_client::{ClientError, Clock, MemoryVault, OsRandom, SoftEncKey, ViaExecutor};
 use ad4m_identity_core::build::Signer;
+use ad4m_identity_core::guardian_shares::{SealedShare, ShareError};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster};
 use ad4m_identity_core::recovery::{approval_statement, sign_approval};
 use ad4m_identity_core::vrc::{sign_terms, Vrc, VrcTerms};
@@ -286,6 +289,18 @@ fn ctx<'a>(world: &'a World, who: &'a Person) -> FlowCtx<'a, ViaStore> {
     }
 }
 
+/// A guardian takes the share that was sealed to one of its devices.
+async fn hand_over(guardian: &FlowCtx<'_, ViaStore>, owner: &str, sealed: &[SealedShare]) {
+    let mut last = None;
+    for share in sealed {
+        match accept_share(guardian, owner, share).await {
+            Ok(()) => return,
+            Err(e) => last = Some(e),
+        }
+    }
+    panic!("no sealed share opens for the guardian: {last:?}");
+}
+
 /// An owner with `guardians` guardians, their `guard` landed in the log.
 struct Family {
     world: World,
@@ -318,9 +333,14 @@ async fn family(guardians: usize, threshold: u32) -> Family {
     .await
     .unwrap();
     let policy = draft.policy.clone();
-    let waiting = GuardiansFlow::finish(&owner_ctx, &owner.did, draft)
+    let waiting = GuardiansFlow::finish(&owner_ctx, &owner.did, &words_of(owner.entropy), &draft)
         .await
         .unwrap();
+    // The owner hands each guardian its sealed share; the guardian keeps it in its record.
+    for guardian in &people {
+        let sealed = &draft.shares[&guardian.did];
+        hand_over(&ctx(&world, guardian), &owner.did, sealed).await;
+    }
     assert_eq!(waiting.kind, "guard");
     assert_eq!(waiting.state, "pending");
     world.advance_and_sweep(CHANGE_DELAY_S + 1);
@@ -362,12 +382,19 @@ async fn family_with_late_guardian() -> Family {
     let master = words::master_key(&words::seed(&words_of(owner.entropy)), 0).unwrap();
     let commitment = ad4m_identity_core::build::guard_commitment(&policy).unwrap();
     let event = ad4m_identity_core::build::guard(&chain, &master, &commitment).unwrap();
+    // No guardian holds a share here: these tests check the credentials and the nonces, not the
+    // record.
+    let guardians_key =
+        ad4m_identity_core::x25519_multikey_of(&ad4m_identity_core::X25519Secret::from([9u8; 32]));
     GuardiansFlow::finish(
         &ctx(&world, &owner),
         &owner.did,
-        GuardiansDraft {
+        &words_of(owner.entropy),
+        &GuardiansDraft {
             policy: policy.clone(),
             event,
+            guardians_key,
+            shares: Default::default(),
         },
     )
     .await
@@ -392,11 +419,13 @@ async fn approvals_of(
 ) -> (Vec<ad4m_identity_core::Approval>, Vec<String>) {
     let mut out = Vec::new();
     let mut issued = Vec::new();
+    let key = ShareKey::new(&OsRandom);
     for &index in guardians {
         let ask = ask_of(
             &ctx(&family.world, &family.owner),
             &family.owner.did,
             new_words,
+            &key,
         )
         .await
         .unwrap();
@@ -405,7 +434,8 @@ async fn approvals_of(
         out.push(
             approve(&ctx(&family.world, guardian), &guardian.did, &ask)
                 .await
-                .unwrap(),
+                .unwrap()
+                .approval,
         );
     }
     (out, issued)
@@ -499,6 +529,7 @@ async fn a_guardian_without_a_listed_key_is_refused() {
         &ctx(&family.world, &family.owner),
         &family.owner.did,
         &new_words,
+        &ShareKey::new(&OsRandom),
     )
     .await
     .unwrap();
@@ -639,30 +670,258 @@ async fn a_guardian_without_a_credential_cannot_be_named() {
     );
 }
 
+/// A recovery that landed, as the new device of the owner sees it: the shares the guardians gave
+/// with their approvals, sealed to the share key this device made for the recovery.
+struct Landed {
+    executor: ViaExecutor<ViaStore>,
+    vault: MemoryVault,
+    key: ShareKey,
+    shares: Vec<SealedShare>,
+    new_words: Words,
+}
+
+impl Landed {
+    fn ctx<'a>(&'a self, world: &'a World) -> FlowCtx<'a, ViaStore> {
+        FlowCtx {
+            executor: &self.executor,
+            vault: &self.vault,
+            clock: &world.clock,
+            random: &OsRandom,
+        }
+    }
+}
+
+/// The first `count` guardians approve a recovery and give their shares, sealed to a share key
+/// the new device made. Then the owner's master key moves on, as a recovery moves it: a rotation
+/// of the same words stands in for the `recover` here, because the store client of a phone cannot
+/// fold a log that holds a `recover` (an executor can; `identity-recovery.test.ts` lands the
+/// real one). A new device (`phone(77)`) holds nothing of the owner yet.
+async fn landed(family: &Family, count: usize) -> Landed {
+    let key = ShareKey::new(&OsRandom);
+    let mut shares = Vec::new();
+    for guardian in family.guardians.iter().take(count) {
+        let ask = ask_of(
+            &ctx(&family.world, &family.owner),
+            &family.owner.did,
+            &words_of(95),
+            &key,
+        )
+        .await
+        .unwrap();
+        let given = approve(&ctx(&family.world, guardian), &guardian.did, &ask)
+            .await
+            .unwrap();
+        shares.extend(given.share);
+    }
+    let new_words = words_of(family.owner.entropy);
+    rotate(
+        &family.owner.executor,
+        &family.owner.vault,
+        &family.owner.did,
+        &new_words,
+        &[],
+        &family.world.clock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    Landed {
+        executor: phone(&family.world, 77),
+        vault: MemoryVault::new(),
+        key,
+        shares,
+        new_words,
+    }
+}
+
+/// The record of the owner as the new words open it, through the recovery key.
+async fn opened_by_new_words(family: &Family, landed: &Landed) -> record::Opened {
+    let seed = words::seed(&landed.new_words);
+    let secret = words::recovery_secret(&seed);
+    let master = ad4m_identity_client::vault::KeySigner::new(
+        &words::master_key(&seed, 1).unwrap().to_bytes(),
+        1,
+    );
+    let mut chain = recovered_chain(family).await;
+    record::read_as(
+        &landed.executor,
+        &landed.vault,
+        &family.owner.did,
+        &mut chain,
+        &Reader::Recovery {
+            secret: &secret,
+            master: &master,
+            clock: &family.world.clock,
+        },
+        &OsRandom,
+    )
+    .await
+    .unwrap()
+    .expect("the owner's record is stored")
+}
+
+/// A name in the owner's record that only its readers can see.
+const TABLET: &str = "Kitchen tablet";
+
+async fn name_the_device(family: &Family) {
+    let key_id = family
+        .owner
+        .executor
+        .status()
+        .await
+        .unwrap()
+        .key_id
+        .unwrap();
+    record::write(
+        &family.owner.executor,
+        &family.owner.vault,
+        &family.owner.did,
+        &[record::Change::Rename {
+            key_id,
+            name: TABLET.to_string(),
+        }],
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
-async fn an_approval_carries_the_guardians_credential_and_the_nonce_it_was_shown() {
+async fn the_setup_splits_the_guardians_key_into_a_share_for_each_guardian() {
+    let family = family(5, 3).await;
+    // Each guardian keeps its share in its own record, made for the log's policy.
+    let commitment = policy_hash(&family.policy).unwrap();
+    for guardian in &family.guardians {
+        let kept = record::read(&guardian.executor, &guardian.vault, &guardian.did)
+            .await
+            .unwrap()
+            .unwrap()
+            .record;
+        assert_eq!(kept.guardian_shares.len(), 1);
+        let held = &kept.guardian_shares[0];
+        assert_eq!(held.for_did, family.owner.did);
+        assert_eq!(held.policy_hash, commitment);
+        assert_eq!(held.threshold, 3);
+    }
+    // The owner's record names the guardians key, and the owner's device still opens it.
+    let owner = record::read(
+        &family.owner.executor,
+        &family.owner.vault,
+        &family.owner.did,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(owner.guardians.is_some(), "the guardians key counts");
+}
+
+#[tokio::test]
+async fn three_of_five_guardians_restore_the_whole_record() {
+    let family = family(5, 3).await;
+    name_the_device(&family).await;
+    let landed = landed(&family, 3).await;
+    assert_eq!(landed.shares.len(), 3);
+
+    // Two shares cannot rebuild the key.
+    let too_few = recover_record(
+        &landed.ctx(&family.world),
+        &family.owner.did,
+        &landed.new_words,
+        &landed.key,
+        &landed.shares[..2],
+        &family.policy,
+    )
+    .await
+    .expect_err("two shares are under the threshold");
+    assert!(
+        matches!(
+            too_few,
+            ClientError::Share(ShareError::TooFew { have: 2, need: 3 })
+        ),
+        "{too_few:?}"
+    );
+
+    // Three do; the new words then read what the owner wrote before the loss.
+    recover_record(
+        &landed.ctx(&family.world),
+        &family.owner.did,
+        &landed.new_words,
+        &landed.key,
+        &landed.shares,
+        &family.policy,
+    )
+    .await
+    .unwrap();
+    let opened = opened_by_new_words(&family, &landed).await;
+    let names: Vec<&str> = opened
+        .record
+        .devices
+        .values()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert!(names.contains(&TABLET), "{names:?}");
+    // The recover revealed the policy, so the old guardians key is gone from the record.
+    assert!(opened.guardians_key.is_none());
+    assert!(
+        opened.recovery.is_some(),
+        "the new words' recovery key counts"
+    );
+}
+
+#[tokio::test]
+async fn a_share_for_another_policy_is_refused() {
+    let family = family(5, 3).await;
+    let landed = landed(&family, 3).await;
+    let other = GuardianPolicy {
+        salt: "another-salt".to_string(),
+        ..family.policy.clone()
+    };
+    let refused = recover_record(
+        &landed.ctx(&family.world),
+        &family.owner.did,
+        &landed.new_words,
+        &landed.key,
+        &landed.shares,
+        &other,
+    )
+    .await
+    .expect_err("the shares were made for another policy");
+    assert!(
+        matches!(refused, ClientError::Share(ShareError::WrongPolicy)),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_approval_carries_the_guardians_credential_the_nonce_and_the_share() {
     let family = family(3, 2).await;
+    let key = ShareKey::new(&OsRandom);
     let ask = ask_of(
         &ctx(&family.world, &family.owner),
         &family.owner.did,
         &words_of(95),
+        &key,
     )
     .await
     .unwrap();
-    // A fresh nonce for each ask.
+    // A fresh nonce for each ask; the share key is the one of the recovery.
     let again = ask_of(
         &ctx(&family.world, &family.owner),
         &family.owner.did,
         &words_of(95),
+        &key,
     )
     .await
     .unwrap();
     assert_ne!(ask.nonce, again.nonce);
+    assert_eq!(ask.share_key, again.share_key);
+    assert_eq!(&ask.share_key, key.public());
 
     let guardian = &family.guardians[0];
-    let approval = approve(&ctx(&family.world, guardian), &guardian.did, &ask)
+    let approved = approve(&ctx(&family.world, guardian), &guardian.did, &ask)
         .await
         .unwrap();
+    let approval = approved.approval;
     assert_eq!(approval.nonce, ask.nonce);
     let vrc = approval
         .vrc
@@ -671,6 +930,31 @@ async fn an_approval_carries_the_guardians_credential_and_the_nonce_it_was_shown
     assert_eq!(
         vrc.partner_of(&guardian.did),
         Some(family.owner.did.as_str())
+    );
+    assert!(
+        approved.share.is_some(),
+        "the guardian holds a share for the policy in force"
+    );
+}
+
+#[tokio::test]
+async fn shares_sealed_to_another_share_key_do_not_open() {
+    let family = family(5, 3).await;
+    let landed = landed(&family, 3).await;
+    let stranger = ShareKey::new(&OsRandom);
+    let refused = recover_record(
+        &landed.ctx(&family.world),
+        &family.owner.did,
+        &landed.new_words,
+        &stranger,
+        &landed.shares,
+        &family.policy,
+    )
+    .await
+    .expect_err("the shares are not sealed to this key");
+    assert!(
+        matches!(refused, ClientError::Share(ShareError::Open)),
+        "{refused:?}"
     );
 }
 
@@ -681,6 +965,7 @@ async fn a_guardian_that_lost_its_credential_does_not_approve() {
         &ctx(&family.world, &family.owner),
         &family.owner.did,
         &words_of(94),
+        &ShareKey::new(&OsRandom),
     )
     .await
     .unwrap();
@@ -776,4 +1061,53 @@ async fn two_guardians_who_hold_old_credentials_recover_without_the_third() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_guardian_gives_no_share_for_a_policy_the_log_no_longer_commits_to() {
+    let family = family(3, 2).await;
+    let key = ShareKey::new(&OsRandom);
+    let ask = ask_of(
+        &ctx(&family.world, &family.owner),
+        &family.owner.did,
+        &words_of(92),
+        &key,
+    )
+    .await
+    .unwrap();
+    let guardian = &family.guardians[0];
+    let given = approve(&ctx(&family.world, guardian), &guardian.did, &ask)
+        .await
+        .unwrap();
+    assert!(given.share.is_some(), "the share of the policy in force");
+
+    // The owner sets a new policy; the guardians have not taken its shares yet.
+    let owner_ctx = ctx(&family.world, &family.owner);
+    let dids: Vec<String> = family.guardians.iter().map(|g| g.did.clone()).collect();
+    let words = words_of(family.owner.entropy);
+    let draft = GuardiansFlow::start(
+        &owner_ctx,
+        &family.owner.did,
+        &words,
+        &dids,
+        2,
+        POLICY_DELAY_S,
+    )
+    .await
+    .unwrap();
+    GuardiansFlow::finish(&owner_ctx, &family.owner.did, &words, &draft)
+        .await
+        .unwrap();
+    family.world.advance_and_sweep(CHANGE_DELAY_S + 1);
+
+    let ask = ask_of(&owner_ctx, &family.owner.did, &words_of(92), &key)
+        .await
+        .unwrap();
+    let given = approve(&ctx(&family.world, guardian), &guardian.did, &ask)
+        .await
+        .unwrap();
+    assert!(
+        given.share.is_none(),
+        "a share of an older policy is not given"
+    );
 }

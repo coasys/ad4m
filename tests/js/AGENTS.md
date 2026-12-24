@@ -39,11 +39,16 @@ device that joins later, or an executor of another build (`executable`).
 
 `tests/identity-recovery.test.ts` runs a social recovery (owner, four guardians, a reader, a new
 device) on real executors. Each guardian first makes a relationship credential with the owner
-(`vrcOffer`, `vrcPropose`, `vrcReceive`) before the `guard`; every approval carries that credential
-and a nonce that the recovering device issued (`recover-ask` with `count`); the cases cover no
-credential, a repeated nonce, a nonce not issued, and a credential younger than the change delay
-(refused until `fastForward` ages it; that case runs before the first `fastForward`, because the
-store's clock offset only grows). It needs `AD4M_OLD_EXECUTOR`, the path of an `ad4m-executor` built
+(`vrcOffer`, `vrcPropose`, `vrcReceive`) before the `guard`; the owner hands each guardian its
+sealed share of the guardians key (`guardians-accept`). Every approval carries that credential, a
+nonce that the recovering device issued, and the guardian's share (`recover-ask` with `count`
+answers one ask for each guardian: each ask holds the nonce and the share key; `guardian-approve`
+answers the approval and the sealed share). The cases cover no credential, a repeated nonce, a
+nonce not issued, and a credential younger than the change delay (refused until `fastForward` ages
+it; that case runs before the first `fastForward`, because the store's clock offset only grows).
+After three guardians approved and the `recover` landed, `recover-record` opens the old record, so
+that the restore reads the same policy and the same credentials of the owner. It needs
+`AD4M_OLD_EXECUTOR`, the path of an `ad4m-executor` built
 from origin/dev (no `format-2` feature): the suite fails when it is unset, and checks that this build
 reports `newerFormat` for the recovered identity. The test crosses the delays with `fastForward`
 and then waits for the store's sweep (every 60 s). A signed store request is good for 60 s on the

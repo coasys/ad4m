@@ -282,7 +282,7 @@ impl SiteRecord {
             return None;
         };
         let enc = enc.multikey();
-        readers(chain.state(), chain.head().seq, None)
+        readers(chain.state(), chain.head().seq, None, None)
             .into_iter()
             .find_map(|(id, key)| (key == enc).then_some(id))
     }
@@ -396,6 +396,7 @@ impl SiteRecord {
             chain.state(),
             chain.head().seq,
             sealed.recovery_key.as_ref(),
+            sealed.guardians_key.as_ref(),
         );
         let recoverable = recovery.is_some();
         Ok(Some(Listed {

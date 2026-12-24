@@ -57,6 +57,7 @@ x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
 rand_core = "0.6.4"
 wasm-bindgen = { version = "0.2.127", optional = true }
 js-sys = { version = "0.3.104", optional = true }
+vsss-rs = { version = "=5.2.0", default-features = false, features = ["std"] }
 
 # getrandom's backend on wasm32: the browser's or Node's crypto. `words::generate` draws from it;
 # and hpke's AEAD crates turn on `aead/getrandom`, so getrandom is in every wasm32 build and needs
