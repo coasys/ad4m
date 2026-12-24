@@ -23,9 +23,10 @@ import os from "node:os";
 import { Link } from "@coasys/ad4m";
 import { sleep } from "../utils/utils";
 import { cpuPercent, percentile } from "../helpers/agent-scale.js";
-import { activeCount, parseTopology, readTopology, sampleProcs, type Topology } from "../helpers/svc/topology";
+import { ADMIN_CREDENTIAL, activeCount, parseTopology, readTopology, sampleProcs, type Topology } from "../helpers/svc/topology";
 import { TenantDriver, newCallLog, runLoad } from "../helpers/svc/tenants";
-import { RunSampler, folderSize, startSweepHost, writePoint, type SweepHost, type RestartTiming } from "../helpers/svc/sweep";
+import { setupSharedSpaces } from "../helpers/svc/shared";
+import { RunSampler, eventCensus, folderSize, sampleEstablished, sampleOwnConnections, startSweepHost, threadCpuWindow, writePoint, type SweepHost, type RestartTiming, type ThreadGroup } from "../helpers/svc/sweep";
 
 const expect = chai.expect;
 const LINKS = Number(process.env.SVC_SWEEP_LINKS ?? 50);
@@ -35,6 +36,15 @@ const RSS_STOP_MIB = Number(process.env.SVC_SWEEP_RSS_STOP_MIB ?? 13000);
 const MINT_CONCURRENCY = Number(process.env.SVC_SWEEP_MINT_CONCURRENCY ?? 8);
 const SEED_BATCH = Number(process.env.SVC_SWEEP_SEED_BATCH ?? 100);
 const POINT = process.env.SVC_SWEEP_POINT ?? "point";
+const JOIN_CONCURRENCY = Number(process.env.SVC_SWEEP_JOIN_CONCURRENCY ?? 8);
+/** SVC_SWEEP_THREADS=1: every idle window samples the CPU of each thread of the executor. */
+const THREAD_SAMPLES = process.env.SVC_SWEEP_THREADS === "1";
+/** SVC_SWEEP_CLOSE_SOCKETS=1: after the idle windows, every member closes its connections, then one more idle window. */
+const CLOSE_SOCKETS = process.env.SVC_SWEEP_CLOSE_SOCKETS === "1";
+/** SVC_SWEEP_STOP_AFTER_IDLE=1: the point ends after the idle windows (no load, no restart). */
+const STOP_AFTER_IDLE = process.env.SVC_SWEEP_STOP_AFTER_IDLE === "1";
+/** SVC_SWEEP_EVENT_CENSUS=1: in the first idle window, two sockets count the events the executor sends them. */
+const EVENT_CENSUS = process.env.SVC_SWEEP_EVENT_CENSUS === "1";
 const CLOCK_TICKS_PER_SECOND = 100;
 
 const topology: Topology = process.env.SVC_TOPOLOGY ? readTopology(process.env.SVC_TOPOLOGY) : parseTopology('{"isolation":"shared-process"}');
@@ -85,6 +95,18 @@ describe("Svc sweep: one point", function () {
     aborted.catch(() => {});
     const guarded = <T>(work: Promise<T>): Promise<T> => Promise.race([work, aborted]);
 
+    // Every WebSocket this process opens, so a diagnostic can close them all (SVC_SWEEP_CLOSE_SOCKETS).
+    const openSockets: WebSocket[] = [];
+    if (CLOSE_SOCKETS) {
+      const Base = globalThis.WebSocket;
+      globalThis.WebSocket = class extends Base {
+        constructor(...args: ConstructorParameters<typeof Base>) {
+          super(...args);
+          openSockets.push(this);
+        }
+      } as typeof WebSocket;
+    }
+
     const calls = newCallLog();
     let drivers: TenantDriver[] = [];
     try {
@@ -114,10 +136,37 @@ describe("Svc sweep: one point", function () {
       })));
       body.seedMs = performance.now() - seedStart;
 
+      const shared = topology.sharedSpaces.spaces;
+      if (shared > 0) {
+        stage = "shared";
+        const sharedStart = performance.now();
+        body.shared = await guarded(setupSharedSpaces(drivers, shared, LINKS, JOIN_CONCURRENCY));
+        body.sharedMs = performance.now() - sharedStart;
+        body.openPerspectives = topology.tenants * topology.perspectivesPerTenant + shared;
+        body.totalLinks = topology.tenants * topology.perspectivesPerTenant * LINKS + shared * LINKS;
+      }
+
       stage = "idle";
+      // One idle window: a plain wait, or (SVC_SWEEP_THREADS=1) a wait that samples every thread's CPU.
+      const threadWindows: Record<string, ThreadGroup[]> = {};
+      body.idleThreads = threadWindows;
+      const idleWindow = async (label: string) => {
+        if (EVENT_CENSUS && label === "connected-1") {
+          // Two sockets that watch every event type, one with the admin token, one with a member's.
+          const seconds = Math.max(1, IDLE_SECONDS - 5);
+          const census = Promise.all([eventCensus(host!.port, ADMIN_CREDENTIAL, seconds), eventCensus(host!.port, host!.tenants[0].token, seconds)]);
+          if (THREAD_SAMPLES) threadWindows[label] = await guarded(threadCpuWindow(hostPid, IDLE_SECONDS, 2000));
+          else await guarded(sleep(IDLE_SECONDS * 1000));
+          const [admin, member] = await guarded(census);
+          body.eventsPerSecond = { admin, member0: member };
+          return;
+        }
+        if (THREAD_SAMPLES) threadWindows[label] = await guarded(threadCpuWindow(hostPid, IDLE_SECONDS, 2000));
+        else await guarded(sleep(IDLE_SECONDS * 1000));
+      };
       const ticksBefore = sampleProcs([hostPid]).cpuTicks;
       const idleStart = performance.now();
-      await guarded(sleep(IDLE_SECONDS * 1000));
+      await idleWindow("connected-1");
       const settled = sampleProcs([hostPid]);
       body.settled = settled;
       body.idleCpuPct = cpuPercent(ticksBefore, settled.cpuTicks, (performance.now() - idleStart) / 1000, CLOCK_TICKS_PER_SECOND);
@@ -125,12 +174,32 @@ describe("Svc sweep: one point", function () {
       const later: number[] = [];
       for (let w = 0, from = settled; w < EXTRA_IDLE_WINDOWS; w++) {
         const windowStart = performance.now();
-        await guarded(sleep(IDLE_SECONDS * 1000));
+        await idleWindow(`connected-${w + 2}`);
         const now = sampleProcs([hostPid]);
         later.push(cpuPercent(from.cpuTicks, now.cpuTicks, (performance.now() - windowStart) / 1000, CLOCK_TICKS_PER_SECOND));
         from = now;
       }
       body.idleCpuPctLater = later;
+      if (CLOSE_SOCKETS) {
+        // The same executor, the same data, no member connected: what is left is not the sockets' cost.
+        body.connectionsBeforeClose = sampleEstablished(host.port);
+        body.ownConnectionsBeforeClose = sampleOwnConnections(host.port);
+        for (const d of drivers) d.handle.client.close();
+        // client.close() ends the event sockets only: end every socket this process still holds open.
+        for (const ws of openSockets) if (ws.readyState <= 1) ws.close();
+        const closedBefore = sampleProcs([hostPid]).cpuTicks;
+        const closedStart = performance.now();
+        await idleWindow("closed");
+        body.idleCpuPctClosed = cpuPercent(closedBefore, sampleProcs([hostPid]).cpuTicks, (performance.now() - closedStart) / 1000, CLOCK_TICKS_PER_SECOND);
+        body.connectionsAfterClose = sampleEstablished(host.port);
+        body.ownConnectionsAfterClose = sampleOwnConnections(host.port);
+      }
+      if (STOP_AFTER_IDLE) {
+        body.peak = sampler.peak;
+        sampler.stop();
+        console.log("stopping after the idle windows (SVC_SWEEP_STOP_AFTER_IDLE)");
+        return;
+      }
 
       stage = "load";
       const active = drivers.slice(0, activeCount(topology));

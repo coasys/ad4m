@@ -10,10 +10,11 @@
  */
 
 import { ChildProcess } from "node:child_process";
-import { lstatSync, readdirSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ad4mClient } from "@coasys/ad4m";
+import WebSocket from "ws";
 import { baseUrl, pollUntil, executorDataPath, gracefulShutdown, spawnExecutor, startExecutor } from "../../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../ports.js";
 import { Tenant, TenantFactory } from "../tenants";
@@ -249,4 +250,148 @@ export function writePoint(dir: string, point: string, body: unknown): string {
   const file = path.join(dir, `${point}.json`);
   writeFileSync(file, JSON.stringify(body, null, 2) + "\n");
   return file;
+}
+
+/** CPU ticks (utime + stime) of every thread of a process, by thread id, with the thread's name. */
+export function sampleThreads(pid: number): Map<number, { name: string; ticks: number }> {
+  const threads = new Map<number, { name: string; ticks: number }>();
+  for (const tid of readdirSync(`/proc/${pid}/task`)) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
+      // The name sits in parentheses and may hold spaces; the fields after the last ")" are fixed.
+      const close = stat.lastIndexOf(")");
+      const fields = stat.slice(close + 2).split(" ");
+      // Field 3 of stat is fields[0]; utime is field 14, stime field 15.
+      threads.set(Number(tid), { name: stat.slice(stat.indexOf("(") + 1, close), ticks: Number(fields[11]) + Number(fields[12]) });
+    } catch {
+      // The thread ended between the listing and the read.
+    }
+  }
+  return threads;
+}
+
+export interface ThreadGroup {
+  name: string;
+  threads: number;
+  /** CPU of the group over the window, in percent of one core. */
+  cpuPct: number;
+  /** CPU of the busiest threads of the group, largest first (at most 6): a few threads or many? */
+  top: number[];
+}
+
+/**
+ * Samples the threads of `pid` every `intervalMs` for `seconds` and returns the CPU of each thread
+ * name over the window, largest first. Threads that ended during the window count with what they used.
+ */
+export async function threadCpuWindow(pid: number, seconds: number, intervalMs: number, ticksPerSecond = 100): Promise<ThreadGroup[]> {
+  const first = sampleThreads(pid);
+  const ticks = new Map<number, number>();
+  const names = new Map<number, string>();
+  for (const [tid, t] of first) {
+    ticks.set(tid, 0);
+    names.set(tid, t.name);
+  }
+  let previous = first;
+  const start = performance.now();
+  while (performance.now() - start < seconds * 1000) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    const now = sampleThreads(pid);
+    for (const [tid, t] of now) {
+      const before = previous.get(tid)?.ticks ?? 0;
+      ticks.set(tid, (ticks.get(tid) ?? 0) + t.ticks - before);
+      names.set(tid, t.name);
+    }
+    previous = now;
+  }
+  const elapsed = (performance.now() - start) / 1000;
+  const groups = new Map<string, ThreadGroup>();
+  for (const [tid, n] of ticks) {
+    const name = names.get(tid)!;
+    const g = groups.get(name) ?? { name, threads: 0, cpuPct: 0, top: [] };
+    const pct = (n / ticksPerSecond / elapsed) * 100;
+    g.threads++;
+    g.cpuPct += pct;
+    g.top = [...g.top, pct].sort((a, b) => b - a).slice(0, 6);
+    groups.set(name, g);
+  }
+  return [...groups.values()].sort((a, b) => b.cpuPct - a.cpuPct);
+}
+
+/**
+ * How many TCP connections are established to a local port, read from /proc/net/tcp (the executor's
+ * /proc/<pid>/fd is not readable: it is not dumpable). Counts the connections of every process, so
+ * the port must be the executor's own.
+ */
+export function sampleEstablished(port: number): number {
+  let n = 0;
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    for (const line of readFileSync(file, "utf8").split("\n").slice(1)) {
+      const cols = line.trim().split(/\s+/);
+      // cols[1] is local address:port in hex, cols[3] the state; 01 is ESTABLISHED.
+      if (cols.length > 3 && cols[3] === "01" && parseInt(cols[1].split(":")[1], 16) === port) n++;
+    }
+  }
+  return n;
+}
+
+/** The wire names of the executor's event types (`Topic::as_str` in rust-executor/src/events.rs). */
+const EVENT_TYPES = [
+  "ai-session-changed", "agent-status-changed", "agent-updated", "apps-changed", "hosting-user-info-changed",
+  "perspective-added", "perspective-removed", "perspective-updated", "sync-state-change", "link-added",
+  "link-removed", "link-updated", "signal", "notification-triggered", "exception-occurred",
+  "transcription-text", "model-status", "ai-endpoint-status", "ai-local-progress", "query-subscription-update",
+  "auto-processor-event", "auto-processor-neighbourhood-state", "sfu-call-renegotiation-offer", "sfu-migrate",
+  "sfu-data", "sfu-room-roster", "sfu-session-replaced", "flow-state-changed", "identity-fork", "config-changed",
+  "link-ticket", "inbox-message", "tenant-usage-changed", "tenant-joined", "tenant-left", "host-policy-changed",
+];
+
+/**
+ * Counts the events one socket receives over `seconds` when it watches every event type: events per
+ * type, per second. The socket sees what its token may see, so the count is a lower bound of what the
+ * executor publishes.
+ */
+export async function eventCensus(port: number, token: string, seconds: number): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/ws?token=${encodeURIComponent(token)}`);
+  let watching = false;
+  ws.on("message", (data) => {
+    const frame = JSON.parse(data.toString());
+    if (typeof frame.type === "string") counts[frame.type] = (counts[frame.type] ?? 0) + 1;
+    else watching = true;
+  });
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  ws.send(JSON.stringify({ id: "census", type: "events.watch", params: Object.fromEntries(EVENT_TYPES.map((t) => [t, null])) }));
+  await pollUntil(async () => watching, { timeoutMs: 30_000, intervalMs: 50, label: "the events.watch reply" });
+  for (const k of Object.keys(counts)) delete counts[k];
+  await new Promise((r) => setTimeout(r, seconds * 1000));
+  ws.close();
+  return Object.fromEntries(Object.entries(counts).map(([k, n]) => [k, n / seconds]));
+}
+
+/**
+ * How many established TCP connections this process holds to `port` (the client side), by the
+ * socket inodes of its own /proc/self/fd. Tells which side still holds a connection after a close.
+ */
+export function sampleOwnConnections(port: number): number {
+  const own = new Set<string>();
+  for (const fd of readdirSync("/proc/self/fd")) {
+    try {
+      const m = /^socket:\[(\d+)\]$/.exec(readlinkSync(`/proc/self/fd/${fd}`));
+      if (m) own.add(m[1]);
+    } catch {
+      // the fd closed while we listed
+    }
+  }
+  let n = 0;
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    for (const line of readFileSync(file, "utf8").split("\n").slice(1)) {
+      const cols = line.trim().split(/\s+/);
+      // cols[2] is remote address:port in hex, cols[3] the state, cols[9] the socket inode.
+      if (cols.length > 9 && cols[3] === "01" && parseInt(cols[2].split(":")[1], 16) === port && own.has(cols[9])) n++;
+    }
+  }
+  return n;
 }

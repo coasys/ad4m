@@ -4,13 +4,17 @@
 #   <out>/<point>/run<k>/<point>.json   (and run.log, topology.json)
 #
 # usage: scripts/svc-sweep.sh <out-dir> <spec>...
-#   spec = name:members:perspectives:links:activeShare[:repeats[:loadSecs]]
+#   spec = name:members:perspectives:links:activeShare[:repeats[:loadSecs[:sharedSpaces]]]
+#   sharedSpaces = neighbourhoods that every member joins (the first member publishes them)
 # example: scripts/svc-sweep.sh /tmp/out base:50:5:50:0.1:3 n100:100:5:50:0.1:1
 #
 # Needs: Node 24 on PATH, a release build (EXECUTOR_PATH or target/release/ad4m-executor),
 # `pnpm run prepare-test-local` done. Env: SVC_SWEEP_MEMORY_MAX (default 16G),
 # SVC_SWEEP_MIN_AVAILABLE_GIB (default 24: a point does not start with less available memory),
-# SVC_SWEEP_RSS_STOP_MIB (default 13000), SVC_SWEEP_LINKS is set per spec.
+# SVC_SWEEP_RSS_STOP_MIB (default 13000), SVC_SWEEP_LINKS is set per spec. Diagnostics (read by the
+# test): SVC_SWEEP_THREADS=1 (CPU per thread name in each idle window), SVC_SWEEP_CLOSE_SOCKETS=1 (an
+# extra idle window with every member's connections closed), SVC_SWEEP_STOP_AFTER_IDLE=1,
+# SVC_SWEEP_EXTRA_IDLE_WINDOWS=<n>, SVC_SWEEP_IDLE_SECONDS=<n>.
 set -u
 out="${1:?usage: svc-sweep.sh <out-dir> <spec>...}"
 shift
@@ -22,9 +26,10 @@ cd "$root/tests/js" || exit 1
 unset NODE_ENV
 
 for spec in "$@"; do
-  IFS=: read -r name members persp links active repeats secs <<<"$spec"
+  IFS=: read -r name members persp links active repeats secs shared <<<"$spec"
   repeats="${repeats:-1}"
   secs="${secs:-30}"
+  shared="${shared:-0}"
   for k in $(seq 1 "$repeats"); do
     avail=$(awk '/MemAvailable/ {printf "%d", $2/1048576}' /proc/meminfo)
     if [ "$avail" -lt "$min_avail" ]; then
@@ -34,7 +39,7 @@ for spec in "$@"; do
     dir="$out/$name/run$k"
     mkdir -p "$dir"
     cat >"$dir/topology.json" <<JSON
-{"topology":"single","isolation":"shared-process","tenants":$members,"perspectivesPerTenant":$persp,"activeShare":$active,"durationSecs":$secs}
+{"topology":"single","isolation":"shared-process","tenants":$members,"perspectivesPerTenant":$persp,"activeShare":$active,"sharedSpaces":{"spaces":$shared,"membersEach":$members},"durationSecs":$secs}
 JSON
     echo "== $name run$k: members=$members perspectives=$persp links=$links active=$active  load: $(cut -d' ' -f1-3 /proc/loadavg)"
     SVC_TOPOLOGY="$dir/topology.json" SVC_SWEEP_LINKS="$links" SVC_SWEEP_POINT="$name" \
