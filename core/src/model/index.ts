@@ -13,4 +13,3 @@ export * from "./query-common";
 export * from "./json-schema";
 export * from "./hydration";
 export * from "./shacl-gen";
-
