@@ -154,6 +154,9 @@ pub struct LanguageController {
     // Profiles read from the agent language (see `agent_profile_cache`). A std mutex: never
     // held across an await.
     agent_profiles: Arc<Mutex<agent_profile_cache::AgentProfileCache>>,
+
+    // Mount reads and installs in flight, one per language (`mount_init`).
+    mount_flights: mount_init::MountFlights,
 }
 
 /// The `(did:key author, proof.anchor)` of an expression in JSON whose signature holds
@@ -202,6 +205,7 @@ impl LanguageController {
             language_names: Arc::new(TokioMutex::new(HashMap::new())),
             installs: Arc::new(TokioMutex::new(HashMap::new())),
             agent_profiles: Arc::new(Mutex::new(agent_profile_cache::AgentProfileCache::new())),
+            mount_flights: mount_init::MountFlights::default(),
         }
     }
 

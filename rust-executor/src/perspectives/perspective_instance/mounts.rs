@@ -339,15 +339,16 @@ impl PerspectiveInstance {
         let seq = next_mount_seq();
         let shapes = {
             let (l, o) = (lang_address.to_string(), owner.clone());
-            crate::languages::mount_init::read_mount(lang_address, move || {
-                let (l, o) = (l.clone(), o.clone());
-                async move {
-                    LanguageController::global_instance()
-                        .mount_shapes(&l, &o)
-                        .await
-                }
-            })
-            .await?
+            LanguageController::global_instance()
+                .read_mount(lang_address, move || {
+                    let (l, o) = (l.clone(), o.clone());
+                    async move {
+                        LanguageController::global_instance()
+                            .mount_shapes(&l, &o)
+                            .await
+                    }
+                })
+                .await?
         };
         self.note_shapes_behind(lang_address, seq, &shapes.version)
             .await;
@@ -1339,7 +1340,7 @@ impl PerspectiveInstance {
             // exception the UI turns into the install prompt. A bundle
             // left on disk by a failed load is retried; a load that is
             // still running is joined, not started again.
-            match crate::languages::mount_init::load_language_for_mount(lang_address).await {
+            match controller.load_language_for_mount(lang_address).await {
                 Ok(()) => {}
                 Err(crate::languages::mount_init::MountInstallWait::StillLoading) => {
                     return Err(waiting("the language is still loading".to_string()));
@@ -2009,23 +2010,24 @@ impl PerspectiveInstance {
 }
 
 /// Read `mountShapes()` and `mountSnapshot()` of `lang` as `owner`, bounded
-/// and single-flight per language (`mount_init::read_mount`).
+/// and single-flight per language (`LanguageController::read_mount`).
 #[cfg(not(target_arch = "wasm32"))]
 async fn read_language(
     lang_address: &str,
     owner: &AgentContext,
 ) -> Result<(MountShapes, crate::languages::mount_types::MountSnapshot), AnyError> {
     let (l, o) = (lang_address.to_string(), owner.clone());
-    crate::languages::mount_init::read_mount(lang_address, move || {
-        let (l, o) = (l.clone(), o.clone());
-        async move {
-            let controller = LanguageController::global_instance();
-            let shapes = controller.mount_shapes(&l, &o).await?;
-            let snapshot = controller.mount_snapshot(&l, &o).await?;
-            Ok((shapes, snapshot))
-        }
-    })
-    .await
+    LanguageController::global_instance()
+        .read_mount(lang_address, move || {
+            let (l, o) = (l.clone(), o.clone());
+            async move {
+                let controller = LanguageController::global_instance();
+                let shapes = controller.mount_shapes(&l, &o).await?;
+                let snapshot = controller.mount_snapshot(&l, &o).await?;
+                Ok((shapes, snapshot))
+            }
+        })
+        .await
 }
 
 /// The purpose a mount takes when the caller names none: the language's
