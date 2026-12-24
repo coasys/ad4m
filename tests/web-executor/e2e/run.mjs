@@ -1,11 +1,12 @@
 // The web executor in a real browser (phase A5): headless Chromium through playwright-core,
 // the browser build served from a local static server. One line per case; exit 0 when all
-// pass (a skipped case does not fail the run).
+// pass (a missing prerequisite fails its case — a skip would pass silently).
 //
 //   bash scripts/web-executor/e2e.sh          # builds, installs the runner's deps, runs this
 //
-// Direct run (after `build.sh web`, `cd link-server && npm ci && npm run build`, and the
-// server-link-language deps): node tests/web-executor/e2e/run.mjs
+// Direct run (after `build.sh web`, `pnpm --filter @coasys/link-server install &&
+// pnpm --filter @coasys/link-server run build`, and the server-link-language deps):
+//   node tests/web-executor/e2e/run.mjs
 //   E2E_DEPS     dir with node_modules/playwright-core (default ~/.cache/ad4m-web-e2e)
 //   CHROMIUM     the browser binary (default: playwright's own, else chromium on the PATH)
 //   E2E_ONLY     a substring: run only the cases whose name has it
@@ -50,11 +51,11 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../../..');
 const fail = (msg) => { throw new Error(msg); };
-class Skip extends Error {}
 const PASS = 'e2e-passphrase';
 
-// esbuild ships with the link-server's install (as in server-link-bundle.mjs).
-const esbuild = createRequire(path.join(root, 'link-server/package.json'))('esbuild');
+// esbuild is a workspace dependency of `connect`; the workspace root does not
+// depend on it itself, and pnpm hoists no transitive copy into link-server.
+const esbuild = createRequire(path.join(root, 'connect/package.json'))('esbuild');
 const depsDir = process.env.E2E_DEPS || path.join(homedir(), '.cache/ad4m-web-e2e');
 const { chromium } = createRequire(path.join(depsDir, 'package.json'))('playwright-core');
 
@@ -533,17 +534,17 @@ const cases = [
 
   ['neighbourhood: two contexts sync through a local link-server', async () => {
     if (!existsSync(path.join(root, 'link-server/dist/index.js'))) {
-      throw new Skip('link-server/dist missing (cd link-server && npm ci && npm run build)');
+      fail('link-server/dist missing (pnpm --filter @coasys/link-server install && pnpm --filter @coasys/link-server run build)');
     }
     let buildServerLinkBundle, spawnLinkServer;
     try {
       ({ buildServerLinkBundle } = await import('../server-link-bundle.mjs'));
       ({ spawnLinkServer } = await import('../link-server-spawn.mjs'));
     } catch (err) {
-      // Skip only on explicit prerequisite failure (missing package); a syntax/runtime error must not hide.
+      // Fail only on explicit prerequisite failure (missing package); a syntax/runtime error must not hide.
       if (err.code === 'ERR_MODULE_NOT_FOUND' || err.code === 'MODULE_NOT_FOUND' ||
           /Cannot find package/.test(err.message)) {
-        throw new Skip(`server-link-language deps missing (${err.message.split('\n')[0]})`);
+        fail(`server-link-language deps missing (${err.message.split('\n')[0]})`);
       }
       throw err;
     }
@@ -554,10 +555,10 @@ const cases = [
     try {
       const built = await buildServerLinkBundle({ serverUrl: linkServer.url, roomId: ROOM.roomId, hostKey: ROOM.language, outDir: out })
         .catch((err) => {
-          // Skip only when the known prerequisites (@noble/*, ad4m-ldk) are absent; any other build
+          // Fail only when the known prerequisites (@noble/*, ad4m-ldk) are absent; any other build
           // error is a real failure and must not be silenced.
           if (/Could not resolve "@noble\/|Could not resolve "ad4m-ldk/.test(err.message)) {
-            throw new Skip(`server-link-language does not build here (prerequisite missing): ${err.message.split('\n').slice(1, 2).join('')}`);
+            fail(`server-link-language does not build here (prerequisite missing): ${err.message.split('\n').slice(1, 2).join('')}`);
           }
           throw err;
         });
@@ -822,7 +823,7 @@ async function connectBoot(source, setup = async () => {}) {
 
 // --- run ----------------------------------------------------------------------------------
 
-let passed = 0, failed = 0, skipped = 0;
+let passed = 0, failed = 0;
 try {
   await build();
   server = await serve();
@@ -842,14 +843,9 @@ try {
       console.log(`${name} (${Date.now() - t} ms): ${detail} ok`);
       passed++;
     } catch (err) {
-      if (err instanceof Skip) {
-        console.log(`${name}: SKIP ${err.message}`);
-        skipped++;
-      } else {
-        console.log(`${name} (${Date.now() - t} ms): FAIL ${err.message}`);
-        for (const line of logs.slice(-15)) console.log(`  ${line}`);
-        failed++;
-      }
+      console.log(`${name} (${Date.now() - t} ms): FAIL ${err.message}`);
+      for (const line of logs.slice(-15)) console.log(`  ${line}`);
+      failed++;
     }
   }
 } finally {
@@ -858,5 +854,5 @@ try {
   crossServer?.close();
   for (const dir of [...userDirs, out]) await rm(dir, { recursive: true, force: true });
 }
-console.log(`${passed} passed, ${failed} failed, ${skipped} skipped`);
+console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed === 0 && passed > 0 ? 0 : 1);

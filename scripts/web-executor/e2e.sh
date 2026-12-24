@@ -7,8 +7,8 @@
 #   - `build.sh web` (web-executor/pkg/web; needs the wasm-bindgen CLI of Cargo.lock's version);
 #     E2E_REBUILD=1 rebuilds it anyway (after a Rust change);
 #   - playwright-core into $E2E_DEPS (default ~/.cache/ad4m-web-e2e), outside the repo;
-#   - web-executor/js: `npm ci` (brotli-wasm, the Worker's brotli fallback);
-#   - link-server: `npm ci && npm run build` (esbuild for the bundles, and test 4's server).
+#   - web-executor/js: `pnpm install` (brotli-wasm, the Worker's brotli fallback);
+#   - link-server: `pnpm install && pnpm run build` (esbuild for the bundles, and test 4's server).
 # The browser: $CHROMIUM, else playwright's own Chromium (`npx playwright install chromium`
 # in $E2E_DEPS), else `chromium`/`google-chrome` on the PATH.
 #
@@ -33,15 +33,15 @@ fi
 if [ ! -f "$DEPS/node_modules/playwright-core/package.json" ]; then
     mkdir -p "$DEPS"
     [ -f "$DEPS/package.json" ] || echo '{"private": true}' >"$DEPS/package.json"
-    npm install --prefix "$DEPS" --no-audit --no-fund "playwright-core@$PLAYWRIGHT_VERSION"
+    pnpm add --dir "$DEPS" "playwright-core@$PLAYWRIGHT_VERSION"
 fi
 
 if [ ! -f web-executor/js/node_modules/brotli-wasm/package.json ]; then
-    (cd web-executor/js && npm ci --no-audit --no-fund)
+    pnpm --filter @coasys/web-executor-js install
 fi
 
 if [ ! -f link-server/dist/index.js ] || [ ! -d link-server/node_modules/esbuild ]; then
-    (cd link-server && npm ci --no-audit --no-fund && npm run build)
+    pnpm --filter @coasys/link-server install && pnpm --filter @coasys/link-server run build
 fi
 
 E2E_DEPS="$DEPS" exec node tests/web-executor/e2e/run.mjs

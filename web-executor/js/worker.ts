@@ -126,10 +126,10 @@ export function serveCore(
   /** Runs after the `worker.close` ack was posted: the browser entry closes its Worker. */
   closed?: () => void,
   early?: Record<string, (args: never) => unknown>,
+  /** How long the stop's quiesce waits for the calls already running. */
+  drainMs = QUIESCE_MS,
 ): ServedCore {
-  const connections = new Map<number, CoreConnection>()
-  /** Per connection: resolves when the core ran its `on_closed` (its last reply went out). */
-  const connectionEnded = new Map<number, Promise<void>>()
+  const connections = new Map<number, { connection: CoreConnection; end: () => void; ended: Promise<void> }>()
   /** Worker ops (non-early `calls`) still running: a quiesce waits them out. */
   const inFlight = new Set<Promise<unknown>>()
   let calls: Record<string, (args: never) => Promise<unknown>> | null = null
@@ -176,19 +176,19 @@ export function serveCore(
    */
   const quiesce = async (): Promise<void> => {
     closing = true
-    const ended = [...connectionEnded.values()]
+    const ended = [...connections.values()].map((entry) => entry.ended)
     // Each close posts `closed` through the core's onClosed: the page's sockets end and redial.
-    for (const connection of [...connections.values()]) connection.close()
+    for (const entry of [...connections.values()]) entry.connection.close()
     const drained = Promise.all([...ended, ...[...inFlight].map((p) => p.catch(() => {}))])
     let timer: ReturnType<typeof setTimeout> | undefined
     const late = await Promise.race([
       drained.then(() => false),
-      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), QUIESCE_MS) }),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), drainMs) }),
     ])
     clearTimeout(timer)
     if (late) {
       fenced = true
-      console.warn(`[ad4m] stop: writers still running after ${QUIESCE_MS} ms; they report failure, the flush keeps what committed`)
+      console.warn(`[ad4m] stop: writers still running after ${drainMs} ms; they report failure, the flush keeps what committed`)
       for (const cid of [...connections.keys()]) {
         connections.delete(cid)
         port.post({ op: 'closed', cid, code: 1001, reason: 'the web executor is stopping' })
@@ -248,17 +248,20 @@ export function serveCore(
           port.post({ op: 'closed', cid, code: 1001, reason: 'the web executor is stopping' })
           return
         }
-        let ended!: () => void
-        connectionEnded.set(cid, new Promise<void>((resolve) => { ended = resolve }))
         let connection: CoreConnection
         try {
+          let end!: () => void
+          const ended = new Promise<void>((resolve) => { end = resolve })
           connection = core.connect(
             message.token ?? '',
             (text) => { if (!fenced) port.post({ op: 'frame', cid, text }) },
             (sessionEnded) => {
-              connectionEnded.delete(cid)
-              ended()
-              if (connections.delete(cid)) {
+              const entry = connections.get(cid)
+              end()
+              if (entry !== undefined && connections.delete(cid)) {
+                // The socket already ended on the core's side; free() only drops the
+                // wasm-bindgen object. The map entry is the one owner, so no path frees twice.
+                entry.connection.free?.()
                 // A token that expired or was revoked closes 1008, as native does; any other end 1000.
                 port.post(sessionEnded
                   ? { op: 'closed', cid, code: CLOSE_TOKEN_ENDED, reason: TOKEN_ENDED_REASON }
@@ -266,22 +269,25 @@ export function serveCore(
               }
             },
           )
+          connections.set(cid, { connection, end, ended })
         } catch (error) {
           // A refused token (or a connect before boot): the core throws `{code, reason}`, the
           // close native sends a refused socket. Anything else is a trap for `guarded`.
           const refused = error as { code?: unknown; reason?: unknown }
           if (typeof refused?.code !== 'number') throw error
-          connectionEnded.delete(cid)
           port.post({ op: 'closed', cid, code: refused.code, reason: closeReason(String(refused.reason ?? '')) })
           return
         }
-        connections.set(cid, connection)
       }); break
-      case 'send': guarded(() => { if (!closing) connections.get(message.cid)?.send(message.text) }); break
+      case 'send': guarded(() => { if (!closing) connections.get(message.cid)?.connection.send(message.text) }); break
       case 'close': guarded(() => {
-        const connection = connections.get(message.cid)
+        const entry = connections.get(message.cid)
         connections.delete(message.cid)
-        connection?.close()
+        // The worker no longer waits on this one; the core's own end, when it
+        // comes, finds no entry and frees nothing twice.
+        entry?.end()
+        entry?.connection.close()
+        entry?.connection.free?.()
       }); break
       // Answered only by a test build of the core; a release core ignores it.
       case 'panic-for-test': {
@@ -305,6 +311,9 @@ export function serveCore(
           port.post({ op: 'reply', id: message.id, ok: false, error: `unknown call op: ${message.call}` })
           break
         }
+        // The stop starts at the op's receipt, not when its body runs a microtask later:
+        // calls delivered right behind it in the same batch refuse instead of slipping in.
+        if (message.call === 'worker.close') closing = true
         runCall(message, op)
         break
       }
@@ -315,8 +324,9 @@ export function serveCore(
   const runCall = (message: Extract<ToWorker, { op: 'call' }>, op: (args: never) => unknown) => {
     const { id, args } = message
     const running = Promise.resolve().then(() => op(args as never))
-    // The stop's own ops wait on the quiesce: they must not wait on themselves.
-    const writer = !early?.[message.call] && !(message.call in joinsStop) && !closing
+    // The close op's own promise would wait on itself: it alone is never tracked. A call
+    // started before the stop (a files.flush still running) is drained like any writer.
+    const writer = !early?.[message.call] && message.call !== 'worker.close' && !closing
     if (writer) {
       inFlight.add(running)
       void running.catch(() => {}).finally(() => inFlight.delete(running))
