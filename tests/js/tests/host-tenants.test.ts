@@ -31,6 +31,7 @@ interface Node {
     ports: number[];
     process: ChildProcess | null;
     client: Ad4mClient;
+    adminCredential?: string;
 }
 
 /** The local test seed with the centralized agent language as the agent language. */
@@ -76,7 +77,7 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         );
         const client = new Ad4mClient(baseUrl(ports[0]), adminCredential);
         await client.agent.generate("passphrase");
-        const node = { dataPath, ports, process, client };
+        const node = { dataPath, ports, process, client, adminCredential };
         nodes.push(node);
         return node;
     }
@@ -134,7 +135,7 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
     after(async () => {
         await holder?.stop();
         for (const node of nodes) {
-            if (node.process) await quitExecutor(node.process, node.ports[0]);
+            if (node.process) await quitExecutor(node.process, node.ports[0], node.adminCredential);
             deregisterPorts(node.ports);
         }
         await store?.stop();
