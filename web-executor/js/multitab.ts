@@ -329,7 +329,7 @@ export function startTab(options: TabOptions): Tab {
   const post = (message: object) => { if (role !== 'closed') channel.postMessage(message) }
 
   let role: TabRole = 'follower'
-  const remote = new RemoteBackend(id, post)
+  let remote = new RemoteBackend(id, post)
   let backend: SocketBackend = remote
   let leader: Leader | null = null
   let server: FollowerServer | null = null
@@ -443,7 +443,25 @@ export function startTab(options: TabOptions): Tab {
     server.announce()
     leadingHooks.resolve()
     notify()
-    await held
+    // A dead Worker answers nothing ever again: stop leading so the lock goes to a
+    // tab that boots one. Without it the lock outlives the Worker and no tab leads
+    // while this page stays open (a crash of the tab itself releases it anyway).
+    const death = started.host.dead.then(async () => {
+      if (role !== 'leader' || leader !== started) return
+      server?.stop()
+      server = null
+      leader = null
+      await Promise.resolve().then(() => started.stop()).catch(() => {})
+      if (role !== 'leader') return
+      // Back to following: a fresh remote (the old one ended at the takeover)
+      // picks up the next leader's announce.
+      remote = new RemoteBackend(id, post)
+      backend = remote
+      role = 'follower'
+      notify()
+      releaseLock?.()
+    })
+    await Promise.race([held, death])
   }
 
   locks.request(lockName, { mode: 'exclusive', signal: abort.signal }, becomeLeader).catch(() => {})

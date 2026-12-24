@@ -305,6 +305,33 @@ test('a throw in onRoleChange does not release the lock around a live Worker', a
   }
 });
 
+test('a leader whose Worker dies releases the lock and follows the next leader', async () => {
+  const n = names();
+  let kill;
+  const a = startTab({ ...n, startLeader: async () => {
+    const leader = await echoLeader();
+    kill = () => leader.host.died('the core panicked');
+    return leader;
+  } });
+  await within(2000, a.leading, 'A leading');
+  const b = startTab({ ...n, startLeader: echoLeader });
+  const socket = new b.WorkerSocket('ws://x');
+  await opened(socket);
+  // The Worker's death: the lock must pass to B — it must not stay with a Worker
+  // that answers nothing — and A must follow again on a fresh remote.
+  const closed = closeOf(socket);
+  kill();
+  await within(2000, b.leading, 'B leading after A\'s Worker died');
+  if (a.role !== 'follower') fail(`A is ${a.role}`);
+  await within(2000, closed, 'B\'s socket closed at the change');
+  const again = new a.WorkerSocket('ws://x');
+  await within(2000, opened(again), 'A socket on B');
+  again.send('hi');
+  const reply = await within(2000, nextMessage(again), 'echo from B');
+  if (!/^echo:\d+:hi$/.test(reply)) fail(`reply ${reply}`);
+  b.close(); a.close();
+});
+
 // The browser entry's stop (browser.ts), on a fake `Worker` global: a planned stop flushes the
 // database and the files, waits for the Worker's closed ack, and only then terminates.
 test('browser stop: flush, closed ack, then terminate; a flush error surfaces', async () => {
