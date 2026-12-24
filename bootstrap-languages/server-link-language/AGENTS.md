@@ -338,6 +338,12 @@ wins) and `FakeLinkServer`, an in-memory server with the link server's log
 rules (dense log, OR-Set of hashes, XOR revision, `/render`, `/sync`,
 `/missing`, `/commit`); `sync.test.ts` and `store.test.ts` use them.
 `tests/integration.test.ts` runs the language against the real link server
-(`link-server/src`) in-process. `tests/encryption.test.ts` runs the
+(`link-server/src`) in-process; `tests/real-adapters.ts` holds the
+real-server adapters those suites share. `tests/startup-login.test.ts`
+drives the language's own `index.ts` the same way — `tests/ad4m-host.mjs`
+resolves `ad4m:host` to a mock via `module.registerHooks` (the trick of
+`bootstrap-languages/local/tests/ad4m-host.mjs`) and substitutes the
+template variables at import time through a `load` hook, as the publisher
+does. `tests/encryption.test.ts` runs the
 real `@noble/*` primitives end-to-end (no mocking crypto) so a broken wire
 format or swapped key genuinely fails the round trip.
