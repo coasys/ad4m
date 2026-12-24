@@ -17,7 +17,6 @@ A stub is the wasm32 stand-in for a module the [web executor](README.md) does no
 | `ai_sessions` | `types` is the native file. `session_any` reads the database. No `ai.session*` method is registered. |
 | `interpretation`, `agent_session` | Declared from `perspectives/mod.rs` by path. A run returns an error. |
 | `holochain_service` | `load_core_languages` returns `LanguageError::RuntimeError`. The message is the text of `NotAvailable("Holochain")`. |
-| `email_service` | Returns `not_available("email")`. |
 | `runtime_service` | `notification_access` is the native file. There is no bootstrap seed. `get_direct_message_language` is empty. `get_trusted_agents` is the database list plus this agent's DID. |
 | `mcp` | No MCP server. `shacl` is the native file. |
 | `sfu` | Re-exports the native event payloads and `IceServerSetting`. No call is hosted. |

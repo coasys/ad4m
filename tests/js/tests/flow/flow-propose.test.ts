@@ -16,7 +16,6 @@ import type { ConsensusRule } from "@coasys/ad4m";
 import { Ad4mModel, Model, Property } from "@coasys/ad4m";
 import { startAgent } from "../../helpers/index.js";
 import type { AgentHandle } from "../../helpers/executor.js";
-import { baseUrl } from "../../utils/utils.js";
 
 // ── Domain models ──────────────────────────────────────────────────────────
 
@@ -121,15 +120,15 @@ describe("proposeFlowTransition — manual proposals, no roles", function () {
   let aliceDid: string, bobDid: string;
 
   before(async () => {
-    agent = await startAgent("flow-propose-no-roles");
+    agent = await startAgent("flow-propose-no-roles", { tenants: true });
     admin = agent.client;
     await admin.runtime.setMultiUserEnabled(true);
 
-    await admin.agent.createUser("alice@propose.local", "pass");
-    await admin.runtime.setUserFreeAccess("alice@propose.local", true);
-    const aliceToken = await admin.agent.loginUser("alice@propose.local", "pass");
-    alice = new Ad4mClient(baseUrl(agent.apiPort), aliceToken);
-    aliceDid = (await alice.agent.me()).did;
+    const aliceTenant = await agent.mintTenant("alice");
+    await admin.runtime.setUserFreeAccess(aliceTenant.did, true);
+    alice = aliceTenant.client;
+    // A tenant signs as its identity (did:scid), which the key it joined with is listed in.
+    aliceDid = aliceTenant.didScid;
 
     // Use the admin client as the second signer: admin has ALL_CAPABILITY so it
     // can read/write to any user's perspective (no 403). Admin has its own DID

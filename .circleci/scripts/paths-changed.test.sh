@@ -216,7 +216,7 @@ done
 for f in ui/package.json ui/src-tauri/Cargo.toml ui/src-tauri/build.rs docs-src/package.json \
   ad4m-hooks/react/package.json ai-wind-tunnel/recommendations.json \
   rust-executor/src/mcp/docs/overview.md bootstrap-languages/agent-language/index.ts \
-  dapp/src/main.ts link-server/src/index.ts connect/src/core.ts; do
+  dapp/src/main.ts link-server/src/index.ts connect/src/core.ts connect-lib/src/core.ts; do
   pr run "$f"
 done
 # Unknown and new paths run.

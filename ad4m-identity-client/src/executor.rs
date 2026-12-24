@@ -87,7 +87,10 @@ pub struct IdentityStatus {
     /// Set while the executor's configured store answers the log behind its cache.
     #[serde(default)]
     pub store_behind: Option<StoreBehind>,
-    /// The identity store the executor uses (its config's, else its network seed's) and whether
+    /// Set while the store's log holds an event of a later format than this build reads.
+    #[serde(default)]
+    pub newer_format: Option<NewerFormat>,
+    /// The identity store the executor uses (its config's, else its universe seed's) and whether
     /// it trusts a key for it; `None` without a store.
     pub store: Option<StoreInfo>,
 }
@@ -116,6 +119,13 @@ pub struct StoreInfo {
 pub struct StoreBehind {
     pub since: u64,
     pub seq: Option<u64>,
+}
+
+/// The first event of a format this build cannot read (`identity.status.newerFormat`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewerFormat {
+    pub seq: u64,
+    pub format: String,
 }
 
 /// A fork the executor's cache recorded.
@@ -265,6 +275,16 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         self.call("identity.status", json!({})).await
     }
 
+    /// The base URL of the identity services of the executor's universe (`runtime.info`'s
+    /// `universe.identityServices`); `None` where the universe names none (local).
+    pub async fn identity_services(&self) -> Result<Option<String>, RpcError> {
+        let info: Value = self.call("runtime.info", json!({})).await?;
+        Ok(info
+            .pointer("/universe/identityServices")
+            .and_then(Value::as_str)
+            .map(str::to_string))
+    }
+
     /// The log of `did` through the executor's cache; `fresh` refreshes it first.
     pub async fn log(&self, did: &str, from: u64, fresh: bool) -> Result<IdentityLog, RpcError> {
         self.call(
@@ -301,11 +321,23 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
         })
     }
 
-    /// Appends signed events through the executor (no vouching token or proof of work:
-    /// the store has no brake yet and admits a new log without one).
+    /// Appends signed events through the executor.
     pub async fn publish(&self, events: &[Event]) -> Result<SignedHead, RpcError> {
-        self.call("identity.publish", json!({ "events": json_of(&events)? }))
-            .await
+        self.publish_vouched(events, None).await
+    }
+
+    /// [`ViaExecutor::publish`] of event #0 with the vouching token the store redeems to admit
+    /// the new log.
+    pub async fn publish_vouched(
+        &self,
+        events: &[Event],
+        vouch_token: Option<&str>,
+    ) -> Result<SignedHead, RpcError> {
+        let mut params = json!({ "events": json_of(&events)? });
+        if let Some(token) = vouch_token {
+            params["vouchToken"] = json!(token);
+        }
+        self.call("identity.publish", params).await
     }
 
     pub async fn open_offer(&self, offer: &SignedOffer) -> Result<OfferOpened, RpcError> {
@@ -565,6 +597,79 @@ mod ws {
             let e = rpc_error("RPC error 403: first-link: no".into());
             assert_eq!((e.code, e.message.as_str()), (403, "first-link: no"));
             assert_eq!(rpc_error("closed".into()).code, 503);
+        }
+
+        #[test]
+        fn the_ws_clients_newer_format_refusal_is_the_one_named_client_error() {
+            let e = rpc_error(
+                "RPC error 409: newer-format: event 3 of this identity uses coasys/2; install the latest Coasys on this device"
+                    .into(),
+            );
+            match crate::ClientError::from(e) {
+                crate::ClientError::NewerFormat { detail } => {
+                    assert!(detail.starts_with("event 3 of this identity uses coasys/2"));
+                }
+                other => panic!("expected NewerFormat, got {other:?}"),
+            }
+        }
+
+        /// The executor's error reply goes over a real socket and through the real client
+        /// (`WsRpcClient`, then `ExecutorRpc::call`): a `newer-format` refusal arrives as the
+        /// one named error, and a store outage on the same call does not.
+        #[tokio::test]
+        async fn a_newer_format_reply_over_a_real_socket_is_the_named_client_error() {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut write, mut read) = socket.split();
+                while let Some(Ok(Message::Text(text))) = read.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let (code, message) = match request["type"].as_str() {
+                        Some("identity.log") => (
+                            409,
+                            "newer-format: event 3 of this identity uses coasys/2; install the latest Coasys on this device",
+                        ),
+                        _ => (503, "unavailable: the store did not answer"),
+                    };
+                    let reply = json!({ "id": request["id"], "error": { "code": code, "message": message } });
+                    write.send(Message::Text(reply.to_string())).await.unwrap();
+                }
+            });
+
+            let client =
+                ad4m_client::ws_rpc::WsRpcClient::connect(&format!("http://127.0.0.1:{port}"), "")
+                    .await
+                    .unwrap();
+            let refused = ExecutorRpc::call(
+                &client,
+                "identity.log",
+                json!({ "did": "d", "fresh": true }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused.code, 409);
+            match crate::ClientError::from(refused) {
+                crate::ClientError::NewerFormat { detail } => {
+                    assert!(
+                        detail.starts_with("event 3 of this identity uses coasys/2"),
+                        "{detail}"
+                    );
+                }
+                other => panic!("expected NewerFormat, got {other:?}"),
+            }
+
+            let outage = ExecutorRpc::call(&client, "identity.unlinkSelf", json!({}))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(crate::ClientError::from(outage), crate::ClientError::Rpc(e) if e.code == 503),
+                "an outage is the executor's own refusal"
+            );
         }
     }
 }

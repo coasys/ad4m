@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 const EXECUTOR: &str = env!("CARGO_BIN_EXE_ad4m-executor");
 const CLI: &str = env!("CARGO_BIN_EXE_ad4m");
 const APP_NAME: &str = "AD4M cli";
+/// The seed hash the fixtures' token keys are written under.
+const SEED: &str = "sha256:test-seed";
 const APP_DESC: &str = "Command line administration tool for AD4M";
 /// How long an executor may take to answer `/health`.
 const READY: Duration = Duration::from_secs(120);
@@ -55,10 +57,12 @@ impl Executor {
         let seed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/js/bootstrapSeed.json");
         assert!(seed.is_file(), "missing bootstrap seed {}", seed.display());
 
+        // The test seed is a development seed. Name its universe, so a build
+        // whose default universe is another one (the `staging` branch) accepts it.
         let init = Command::new(EXECUTOR)
-            .args(["init", "--data-path"])
+            .args(["init", "--universe", "development", "--data-path"])
             .arg(&data)
-            .arg("--network-bootstrap-seed")
+            .arg("--bootstrap-seed")
             .arg(&seed)
             .output()
             .expect("ad4m-executor init runs");
@@ -78,6 +82,8 @@ impl Executor {
         command
             .args([
                 "run",
+                "--universe",
+                "development",
                 "--app-data-path",
                 data.to_str().unwrap(),
                 "--port",
@@ -373,20 +379,26 @@ fn token_for(token_dir: &Path, url: &str) -> String {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let store: Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse tokens: {e}\n{text}"));
-    let key = format!("{url}|{APP_NAME}");
     let versions = store["versions"]
         .as_object()
         .unwrap_or_else(|| panic!("no versions in {text}"));
     for session in versions.values() {
-        if let Some(token) = session["tokens"].get(&key).and_then(Value::as_str) {
-            return token.to_string();
+        let Some(tokens) = session["tokens"].as_object() else {
+            continue;
+        };
+        for (key, token) in tokens {
+            if key.starts_with(&format!("{url}|"))
+                && key.ends_with(&format!("|{APP_NAME}"))
+                && token.is_string()
+            {
+                return token.as_str().unwrap().to_string();
+            }
         }
     }
-    panic!("no token for {key} in {text}");
+    panic!("no token for {url}|{APP_NAME} in {text}");
 }
 
-/// `runtime.info` answers 404 until an agent exists. This is executor setup.
-/// It does not write a CLI token.
+/// Executor setup: an agent exists. It does not write a CLI token.
 async fn generate_agent(url: &str, credential: &str) {
     let admin = admin_ws(url, credential).await;
     admin
@@ -528,6 +540,48 @@ async fn admin_login_stores_one_token_per_executor_and_commands_use_it() {
     main_commands(token_dir.path(), &second.url);
 }
 
+/// `runtime.info` answers before any agent exists — a client keys its tokens
+/// and caches on the seed hash before `agent.generate`, so a login on a fresh
+/// executor stores its token under the seed the executor reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn login_on_a_fresh_executor_stores_the_token_by_the_live_seed() {
+    let _serial = SERIAL.lock().await;
+    let token_dir = tempfile::tempdir().unwrap();
+    let executor = Executor::start("cli-1779-fresh");
+
+    // No `agent.generate` ran: the call answers `isInitialized: false` and the
+    // universe anyway.
+    let admin = admin_ws(&executor.url, "cli-1779-fresh").await;
+    let info = admin
+        .call::<Value>("runtime.info", json!({}))
+        .await
+        .unwrap_or_else(|e| panic!("runtime.info before an agent: {e}"));
+    admin.close().await;
+    assert_eq!(info["isInitialized"], false, "runtime.info: {info}");
+    let seed = info["universe"]["seedHash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("runtime.info reports no universe: {info}"))
+        .to_string();
+    assert!(seed.starts_with("sha256:"), "runtime.info universe: {info}");
+
+    let login = run_cli(
+        token_dir.path(),
+        &[
+            "--admin-credential",
+            "cli-1779-fresh",
+            "login",
+            &executor.url,
+        ],
+    );
+    assert_ok(&login, "login on a fresh executor");
+    let store = ad4m_client::connect::TokenStore::new(token_dir.path());
+    assert_eq!(
+        store.token(&executor.url, &seed, APP_NAME).unwrap(),
+        Some("cli-1779-fresh".to_string()),
+        "the login was not stored under the seed the executor reports"
+    );
+}
+
 /// Fresh init must clear the old local per-URL login, without logging out
 /// a remote executor. Capture the old non-default port before the wipe.
 #[tokio::test(flavor = "multi_thread")]
@@ -535,6 +589,18 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     let _serial = SERIAL.lock().await;
     let token_dir = tempfile::tempdir().unwrap();
     let mut executor = Executor::start("cli-1779-admin-reset");
+    generate_agent(&executor.url, "cli-1779-admin-reset").await;
+    // The real seed this executor reports — the token the login stores is
+    // keyed under it.
+    let admin = admin_ws(&executor.url, "cli-1779-admin-reset").await;
+    let seed = admin
+        .call::<Value>("runtime.info", json!({}))
+        .await
+        .unwrap_or_else(|e| panic!("runtime.info: {e}"))["universe"]["seedHash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    admin.close().await;
     let login = run_cli(
         token_dir.path(),
         &[
@@ -546,8 +612,15 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     );
     assert_ok(&login, "login before reset");
     let store = ad4m_client::connect::TokenStore::new(token_dir.path());
+    assert!(
+        store
+            .token(&executor.url, &seed, APP_NAME)
+            .unwrap()
+            .is_some(),
+        "the login was not stored under the executor's seed"
+    );
     store
-        .set_token("https://remote.example", APP_NAME, "remote-session")
+        .set_token("https://remote.example", SEED, APP_NAME, "remote-session")
         .unwrap();
     let data = executor._root.path().join("data");
     let recorded = std::fs::read_to_string(data.join("executor-port")).unwrap_or_else(|e| {
@@ -565,9 +638,12 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
     executor.child.wait().unwrap();
     let session = executor._root.path().join("hosting-session.json");
     // The reset child must not inherit this process's home: cleanup deletes
-    // `~/.ad4m-cli/cap_token` there.
+    // `~/.ad4m-cli/cap_token` (this build's universe's folder) there.
     let home = tempfile::tempdir().unwrap();
-    let cli_dir = home.path().join(".ad4m-cli");
+    let cli_dir = home.path().join(format!(
+        ".ad4m-cli{}",
+        rust_executor::runtime_service::built_for().folder_suffix()
+    ));
     std::fs::create_dir_all(&cli_dir).unwrap();
     std::fs::write(cli_dir.join("cap_token"), "legacy").unwrap();
     let reset = Command::new(EXECUTOR)
@@ -583,10 +659,10 @@ async fn reset_removes_the_local_login_but_keeps_remote_sessions() {
         "reset failed: {}",
         String::from_utf8_lossy(&reset.stderr)
     );
-    assert_eq!(store.token(&executor.url, APP_NAME).unwrap(), None);
+    assert_eq!(store.token(&executor.url, &seed, APP_NAME).unwrap(), None);
     assert_eq!(
         store
-            .token("https://remote.example", APP_NAME)
+            .token("https://remote.example", SEED, APP_NAME)
             .unwrap()
             .as_deref(),
         Some("remote-session")
@@ -640,10 +716,11 @@ async fn capability_login_stores_a_token_and_commands_use_it() {
     admin.close().await;
 }
 
-/// Multi-user: email and a password create the account (email test mode, so
-/// no SMTP). The stored token is that user's, and the commands run with it.
+/// Multi-user: the host signs people in with a key from their key log, which
+/// the CLI does not hold. `ad4m login` fails and says so, and stores no token.
+/// `--email` is no longer an option.
 #[tokio::test(flavor = "multi_thread")]
-async fn email_login_stores_a_token_and_commands_use_it() {
+async fn login_to_a_multi_user_host_is_refused_and_stores_nothing() {
     let _serial = SERIAL.lock().await;
     let executor = Executor::start("cli-1779-admin-mail");
     let admin = admin_ws(&executor.url, "cli-1779-admin-mail").await;
@@ -655,40 +732,38 @@ async fn email_login_stores_a_token_and_commands_use_it() {
         .call::<bool>("user.setMultiUserEnabled", json!({ "enabled": true }))
         .await
         .unwrap_or_else(|e| panic!("setMultiUserEnabled: {e}"));
-    admin
-        .call::<bool>("user.emailTest", json!({ "action": "enable" }))
-        .await
-        .unwrap_or_else(|e| panic!("emailTest enable: {e}"));
 
     let token_dir = tempfile::tempdir().unwrap();
-    let mut cli = spawn_cli(
-        token_dir.path(),
-        &["login", &executor.url, "--email", "ada@example.com"],
-    );
-    // New account: one password prompt. The line is already in the pipe
-    // when the prompt reads stdin.
-    cli.write_line("correct horse");
-    let out = cli.finish(Duration::from_secs(90));
-    assert_ok(&out, "email login");
+    let out = run_cli(token_dir.path(), &["login", &executor.url]);
     assert!(
-        out.stdout.contains("Logged in"),
-        "login output:\n{}\nstderr:\n{}",
+        !out.status.success(),
+        "login to a multi-user host succeeded\nstdout:\n{}\nstderr:\n{}",
         out.stdout,
         out.stderr
     );
-    let stored = token_for(token_dir.path(), &executor.url);
-    assert!(!stored.is_empty());
-    assert_ne!(stored, "cli-1779-admin-mail");
+    assert!(
+        out.stderr.contains("key from their key log"),
+        "stderr:\n{}",
+        out.stderr
+    );
+    assert!(
+        !token_dir
+            .path()
+            .join(ad4m_client::connect::SESSIONS_FILE)
+            .exists(),
+        "a refused login stored a token"
+    );
 
-    assert_ok(
-        &run_cli(token_dir.path(), &["agent", "me"]),
-        "remembered login target",
+    let with_email = run_cli(
+        token_dir.path(),
+        &["login", &executor.url, "--email", "ada@example.com"],
     );
-    assert_ok(
-        &run_cli(token_dir.path(), &["runtime", "info"]),
-        "remembered runtime target",
+    assert!(!with_email.status.success());
+    assert!(
+        with_email.stderr.contains("--email"),
+        "clap must name the removed option\nstderr:\n{}",
+        with_email.stderr
     );
-    main_commands(token_dir.path(), &executor.url);
     admin.close().await;
 }
 
@@ -698,10 +773,10 @@ fn login_target_environment_override_and_logout_work_offline() {
     let dir = tempfile::tempdir().unwrap();
     let store = TokenStore::new(dir.path());
     store
-        .set_token("wss://STAGING.example:443/", APP_NAME, "jwt")
+        .set_token("wss://STAGING.example:443/", SEED, APP_NAME, "jwt")
         .unwrap();
     store
-        .set_last_url(APP_NAME, "https://staging.example", true)
+        .set_last_url(APP_NAME, "https://staging.example", true, None)
         .unwrap();
     let run = |args: &[&str], env: Option<&str>| {
         let mut cmd = Command::new(CLI);
@@ -727,7 +802,7 @@ fn login_target_environment_override_and_logout_work_offline() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("Logged out of https://other.example"));
     assert!(store
-        .token("https://staging.example", APP_NAME)
+        .token("https://staging.example", SEED, APP_NAME)
         .unwrap()
         .is_some());
     let out = run(
@@ -737,7 +812,9 @@ fn login_target_environment_override_and_logout_work_offline() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("Logged out of https://staging.example"));
     assert_eq!(
-        store.token("https://staging.example", APP_NAME).unwrap(),
+        store
+            .token("https://staging.example", SEED, APP_NAME)
+            .unwrap(),
         None
     );
     assert_eq!(store.last_url(APP_NAME).unwrap(), None);

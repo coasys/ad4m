@@ -34,6 +34,7 @@ fn kind_name(kind: OfferKind) -> &'static str {
         OfferKind::Device => "device",
         OfferKind::Node => "node",
         OfferKind::Bot => "bot",
+        OfferKind::SignIn => "sign-in",
     }
 }
 

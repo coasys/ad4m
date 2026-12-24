@@ -8,7 +8,7 @@
 
 use crate::agent::capabilities::types::{Capability, Resource};
 use crate::agent::capabilities::{self as caps};
-use crate::agent::{did_for_context, AgentContext, AgentService};
+use crate::agent::{did_for_context, AgentContext};
 use crate::types::{Agent, AgentStatus, Apps, ExceptionInfo, ExceptionType, HostingUserInfo};
 use serde::Serialize;
 use serde_json::Value;
@@ -49,12 +49,16 @@ pub enum Topic {
     ConfigChanged,
     LinkTicket,
     InboxMessage,
+    TenantUsageChanged,
+    TenantJoined,
+    TenantLeft,
+    HostPolicyChanged,
     BootProgress,
 }
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 33] = [
+    pub const ALL: [Topic; 37] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -87,6 +91,10 @@ impl Topic {
         Topic::ConfigChanged,
         Topic::LinkTicket,
         Topic::InboxMessage,
+        Topic::TenantUsageChanged,
+        Topic::TenantJoined,
+        Topic::TenantLeft,
+        Topic::HostPolicyChanged,
         Topic::BootProgress,
     ];
 
@@ -126,6 +134,10 @@ impl Topic {
             Topic::ConfigChanged => "config-changed",
             Topic::LinkTicket => "link-ticket",
             Topic::InboxMessage => "inbox-message",
+            Topic::TenantUsageChanged => "tenant-usage-changed",
+            Topic::TenantJoined => "tenant-joined",
+            Topic::TenantLeft => "tenant-left",
+            Topic::HostPolicyChanged => "host-policy-changed",
             Topic::BootProgress => "boot-progress",
         }
     }
@@ -156,7 +168,14 @@ impl Topic {
             | Topic::InboxMessage
             // `agent.status` reads the same boot state the progress event reports;
             // the executor emits it only for its operator anyway.
-            | Topic::BootProgress => caps::AGENT_READ_CAPABILITY.clone(),
+            | Topic::BootProgress
+            // The host's own events (AR-05 4.13.2): `host.tenants` and `host.policy` are the
+            // operator's, so the operator audience keeps them from every other session.
+            | Topic::TenantJoined
+            | Topic::TenantLeft
+            | Topic::HostPolicyChanged => caps::AGENT_READ_CAPABILITY.clone(),
+            // `host.usage`: a tenant's own, published to its agent.
+            Topic::TenantUsageChanged => caps::RUNTIME_HOSTING_READ_CAPABILITY.clone(),
             // An app approval: the sessions that approve apps for the agent (`agent.permitCapability`).
             Topic::AppsChanged => caps::AGENT_PERMIT_CAPABILITY.clone(),
             // `hosting.info`; the main agent's copy needs RUNTIME_USER_MANAGEMENT_READ instead
@@ -335,13 +354,9 @@ impl Event {
     /// account only). The main agent's copy goes to its sessions that may list the users
     /// (`user.list`, `user.wallet`: RUNTIME_USER_MANAGEMENT_READ), not to every app that
     /// reads hosting: the info names the user's email, credits and wallet. The info names its
-    /// user by email; the DID comes from this executor's users table, which a publish never
-    /// imports into.
+    /// user by DID.
     pub fn hosting_user_info(info: &HostingUserInfo) -> [Event; 2] {
-        let user = AgentService::local_did_for_email(&info.email);
-        if user.is_none() {
-            log::warn!("hosting-user-info-changed: no local user has an agent for the email");
-        }
+        let user = Some(info.did.clone());
         let main = did_for_context(&AgentContext::main_agent()).ok();
         let topic = Topic::HostingUserInfoChanged;
         [

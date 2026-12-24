@@ -92,6 +92,44 @@ test("a follower's socket reaches the leader's Worker", async () => {
   a.close(); b.close();
 });
 
+/** A fake Worker that honours tokens: `good` opens a session and greets it, others are refused (1008). */
+const connects = [];
+async function tokenLeader() {
+  let host;
+  host = new WorkerHost((message) => queueMicrotask(() => {
+    switch (message.op) {
+      case 'boot': host.receive({ op: 'ready' }); break;
+      case 'connect':
+        connects.push(message.token);
+        if (message.token === 'good') host.receive({ op: 'frame', cid: message.cid, text: `session:${message.token}` });
+        else host.receive({ op: 'closed', cid: message.cid, code: 1008, reason: 'no session for this token' });
+        break;
+    }
+  }));
+  host.boot();
+  await host.ready;
+  return { host, stop: () => host.shutDown() };
+}
+
+test("a follower's socket carries its URL token to the leader, which honours it", async () => {
+  const n = names();
+  const a = startTab({ ...n, startLeader: tokenLeader });
+  await a.leading;
+  const b = startTab({ ...n, startLeader: tokenLeader });
+  connects.length = 0;
+  const socket = new b.WorkerSocket('ws://x/graphql?token=good');
+  const greeting = nextMessage(socket);
+  await within(2000, opened(socket), 'open');
+  const text = await within(2000, greeting, 'session greeting');
+  if (text !== 'session:good') fail(`greeting ${text}`);
+  if (connects.length !== 1 || connects[0] !== 'good') fail(`leader saw tokens ${JSON.stringify(connects)}`);
+  const refused = new b.WorkerSocket('ws://x/graphql?token=bad');
+  const close = await within(2000, closeOf(refused), 'refusal');
+  if (close.code !== 1008) fail(`refused close ${close.code} ${close.reason}`);
+  if (connects[1] !== 'bad') fail(`leader saw tokens ${JSON.stringify(connects)}`);
+  a.close(); b.close();
+});
+
 test('the leader closes: the follower leads, boots, its old sockets close 1012, a new one works', async () => {
   const n = names();
   const a = startTab({ ...n, startLeader: echoLeader });

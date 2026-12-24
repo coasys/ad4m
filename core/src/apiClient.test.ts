@@ -26,6 +26,12 @@ class TestSocket {
 
     readyState = 0
     sent: AnyMsg[] = []
+    /** `runtime.info` requests the client sent on this socket. The reply is left
+     *  to the test (the housekeeping call is kept off `sent`, which the tests
+     *  read as the calls the app made); unanswered it sits pending like any
+     *  request and the probe covers it, while its `watch` flag lets the socket
+     *  close over it. */
+    infoRequests = 0
     onopen: (() => void) | null = null
     onmessage: ((ev: { data: string }) => void) | null = null
     onerror: ((ev: unknown) => void) | null = null
@@ -37,6 +43,10 @@ class TestSocket {
     }
     send(data: string) {
         const msg = JSON.parse(data)
+        if (msg.type === 'runtime.info') {
+            this.infoRequests++
+            return
+        }
         this.sent.push(msg)
         if (msg.type === 'ping' && TestSocket.answersPings) {
             queueMicrotask(() => { if (this.readyState === 1) this.reply({ type: 'pong' }) })
@@ -1229,6 +1239,29 @@ describe('ApiClient on a network change', () => {
         await expect(read).resolves.toEqual(['p'])
     })
 
+    it.each([false, true])('does not redial on "online" while a refused socket drains, so its in-flight reply still arrives (asyncClose %s)', async (asyncClose) => {
+        TestSocket.asyncClose = asyncClose
+        const authFailed = jest.fn()
+        client.onAuthFailed(authFailed)
+        open()
+        socket(0).open()
+        const info = call('agent.get', {}, { timeoutMs: 120_000 })
+        const leave = call('host.leave', {}, { timeoutMs: 120_000 })
+        const sentId = (type: string) => socket(0).sent.find((m) => m.type === type)!.id
+        socket(0).reply({ id: sentId('agent.get'), error: { code: 401, message: 'token revoked' } })
+        await expect(info).rejects.toMatchObject({ status: 401 })
+
+        expect(() => online()).not.toThrow()
+        expect(socket(0).readyState).toBe(1)
+        expect(TestSocket.instances).toHaveLength(1)
+
+        socket(0).reply({ id: sentId('host.leave'), result: 'left' })
+        await expect(leave).resolves.toBe('left')
+        socket(0).drop(1008, 'token revoked')
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
     it('checks the socket when navigator.connection changes type: one that answers stays, and the change is told once on it', () => {
         setNet({ type: 'wifi' })
         const changed = jest.fn()
@@ -1990,6 +2023,8 @@ describe('ApiClient.setToken', () => {
         // superseded socket keeps its own — it settles there, and that socket drains.
         socket(1).reply({ id: socket(1).sent.find(m => m.type === 'agent.status')!.id, error: { code: 401, message: 'token expired' } })
         await expect(refused).rejects.toMatchObject({ name: 'RpcError', status: 401 })
+        // The executor then closes the refused socket: that fails auth.
+        socket(1).drop(1008, 'token expired')
         await flush()
         expect(staleOutcome()).toBe('pending')
         expect(socket(0).readyState).toBe(1) // still open: it drains, it is not closed
@@ -2102,6 +2137,8 @@ describe('ApiClient when the executor refuses the token', () => {
         const watch = socket(0).sent.find((m) => m.type === 'events.watch')!
         socket(0).reply({ id: watch.id, error: { code: 401, message: REASON } })
         await Promise.resolve()
+        expect(authFailed).not.toHaveBeenCalled() // the refused socket closes first
+        socket(0).drop(1008, REASON)
         expect(authFailed).toHaveBeenCalledTimes(1)
     })
 
@@ -2120,22 +2157,26 @@ describe('ApiClient when the executor refuses the token', () => {
         errors.mockRestore()
     })
 
-    it('fails every pending call on a 401 reply and stops once the executor closes the socket', async () => {
+    it('rejects only the call a 401 reply answers, and fails the rest when the executor closes the socket', async () => {
         open()
         socket(0).open()
         const first = call('agent.get')
         const second = call('perspective.addLink', { uuid: 'u' })
         socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
         await expect(first).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
-        await expect(second).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
-        expect(socket(0).readyState).toBe(3)
+        const secondOutcome = outcomeOf(second)
+        await Promise.resolve()
+        expect(secondOutcome()).toBe('pending')
+        expect(socket(0).readyState).toBe(1)
+        expect(authFailed).not.toHaveBeenCalled()
         socket(0).drop(1008, REASON)
+        await expect(second).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
         jest.advanceTimersByTime(60_000)
         expect(TestSocket.instances).toHaveLength(1)
         expect(authFailed).toHaveBeenCalledTimes(1)
     })
 
-    it('a call made by a subscriber told of a 401 reply fails with 401 at once and writes no frame', async () => {
+    it('a call made by a subscriber told of the refusal fails with 401 at once and writes no frame', async () => {
         open()
         socket(0).open()
         const status = client.mirror.entry({ method: 'agent.status', load: () => call('agent.status') })
@@ -2150,12 +2191,114 @@ describe('ApiClient when the executor refuses the token', () => {
         const written = () => socket(0).sent.length
         const before = written()
         socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        socket(0).drop(1008, REASON)
         expect(reads).toHaveLength(1)
         let outcome: unknown = 'pending'
         reads[0].then(() => { outcome = 'resolved' }, (e) => { outcome = e })
         for (let i = 0; i < 5; i++) await Promise.resolve()
         expect(outcome).toMatchObject({ name: 'RpcError', status: 401, body: REASON })
         expect(written()).toBe(before)
+    })
+
+    it('lets a call that ends its own session resolve when another call got the 401 first', async () => {
+        open()
+        socket(0).open()
+        const info = call('agent.get')
+        const leave = call('host.leave')
+        const leaveOutcome = outcomeOf(leave)
+        const sentId = (type: string) => socket(0).sent.find((m) => m.type === type)!.id
+        socket(0).reply({ id: sentId('agent.get'), error: { code: 401, message: REASON } })
+        socket(0).reply({ id: sentId('host.leave'), result: 'left' })
+        socket(0).drop(1008, REASON)
+        await expect(info).rejects.toMatchObject({ status: 401, body: REASON })
+        await expect(leave).resolves.toBe('left')
+        expect(leaveOutcome()).toBe('resolved')
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        await expect(call('agent.get')).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('fails auth when the refused socket stays open past the safety timer, and rejects the calls still in flight', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        const second = call('agent.me')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        jest.advanceTimersByTime(1900)
+        expect(authFailed).not.toHaveBeenCalled()
+        jest.advanceTimersByTime(200)
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(authFailed).toHaveBeenCalledWith(REASON)
+        await expect(second).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('fails auth with the reason of the 401 reply when the refused socket closes with another code', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        const second = call('agent.me')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        socket(0).drop(1006)
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(authFailed).toHaveBeenCalledWith(REASON)
+        await expect(second).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('lets a subscriber register while the refused socket drains: on() returns its remover and throws nothing', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        let remove: (() => void) | undefined
+        expect(() => { remove = client.on('agent-updated', () => {}) }).not.toThrow()
+        expect(typeof remove).toBe('function')
+        expect(TestSocket.instances).toHaveLength(1)
+        socket(0).drop(1008, REASON)
+        expect(authFailed).toHaveBeenCalledTimes(1)
+    })
+
+    it('fails auth when the last subscriber leaves while the refused socket drains', async () => {
+        const remove = client.on('agent-updated', () => {})
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        remove()
+        expect(authFailed).toHaveBeenCalledTimes(1)
+        expect(authFailed).toHaveBeenCalledWith(REASON)
+        await expect(call('agent.me')).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('keeps the refusal through closeAll() during a drain: a later call fails with 401 and dials nothing', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        client.closeAll()
+        await expect(call('agent.me')).rejects.toMatchObject({ status: 401, body: REASON })
+        jest.advanceTimersByTime(60_000)
+        expect(TestSocket.instances).toHaveLength(1)
+    })
+
+    it('fails a call made while the refused socket drains with 401 and dials no socket', async () => {
+        open()
+        socket(0).open()
+        const first = call('agent.get')
+        socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
+        await expect(first).rejects.toMatchObject({ status: 401 })
+        await expect(call('agent.me')).rejects.toMatchObject({ status: 401, body: REASON })
+        expect(TestSocket.instances).toHaveLength(1)
     })
 
     it('still reconnects after an ordinary close, with 503 for an unsent write', async () => {
@@ -2193,6 +2336,63 @@ describe('ApiClient when the executor refuses the token', () => {
         socket(1).reply({ id: socket(1).sent.find((m) => m.type === 'agent.get')!.id, result: { did: 'd' } })
         await expect(reply).resolves.toEqual({ did: 'd' })
         fresh.closeAll()
+    })
+})
+
+describe('ApiClient onInsufficientCredits', () => {
+    const BODY = 'Insufficient compute credits'
+    let insufficient: jest.Mock
+    beforeEach(() => {
+        insufficient = jest.fn()
+        client.onInsufficientCredits(insufficient)
+    })
+
+    it.each([400, 403])('fires with the RpcError on a %i reply carrying the text, and the call still rejects', async (status) => {
+        const promise = call('perspective.addLink', { uuid: 'u' })
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: status, message: BODY } })
+        const error = await promise.catch((e) => e)
+        expect(error).toBeInstanceOf(RpcError)
+        expect(error).toMatchObject({ status, body: BODY })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+        expect(insufficient).toHaveBeenCalledWith(error)
+    })
+
+    it('fires at any status, including a message that wraps the text', async () => {
+        const promise = call('ai.prompt', { model: 'm' })
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 500, message: `billing failed: ${BODY}` } })
+        await expect(promise).rejects.toMatchObject({ status: 500 })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not fire for other errors', async () => {
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 500, message: 'boom' } })
+        await expect(promise).rejects.toMatchObject({ status: 500, body: 'boom' })
+        expect(insufficient).not.toHaveBeenCalled()
+    })
+
+    it('stops firing once unsubscribed', async () => {
+        const off = client.onInsufficientCredits(insufficient)
+        off()
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 403, message: BODY } })
+        await expect(promise).rejects.toMatchObject({ status: 403 })
+        expect(insufficient).not.toHaveBeenCalled()
+    })
+
+    it('a throwing callback does not break the reject', async () => {
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => {})
+        client.onInsufficientCredits(() => { throw new Error('callback boom') })
+        const promise = call('agent.get')
+        await flush()
+        socket(0).reply({ id: socket(0).sent[0].id, error: { code: 403, message: BODY } })
+        await expect(promise).rejects.toMatchObject({ name: 'RpcError', status: 403, body: BODY })
+        expect(insufficient).toHaveBeenCalledTimes(1)
+        errors.mockRestore()
     })
 })
 

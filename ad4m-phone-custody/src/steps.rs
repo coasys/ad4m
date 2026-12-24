@@ -705,7 +705,7 @@ pub(crate) fn finish_pending(
     if pending_did(vault, &keys.sign)?.is_some() {
         parts.keys.check_key_not_promised()?;
     }
-    match block_on(publishing.finish(exec, vault)) {
+    match block_on(publishing.finish(exec, vault, None)) {
         Ok(Some(created)) => {
             parts.keys.record_identity(
                 &created.scid,
@@ -1184,7 +1184,12 @@ fn restore(parts: &Parts, vault: &PhoneVault, exec: &Executor, talk: &Talk<'_>) 
                     })
                     .collect();
                 unrevoked = Some((pending.index, key_ids(&pending.key_ids), names));
-                "The revoke was not accepted.".to_string()
+                match *cause {
+                    ClientError::NewerFormat { .. } => {
+                        ad4m_identity_steps::NEWER_FORMAT.to_string()
+                    }
+                    _ => "The revoke was not accepted.".to_string(),
+                }
             }
             Err(e) if unrevoked.is_none() => return Err(phone_error(e)),
             // A retry that did not reach the revoke (the log could not be read): the flow still

@@ -1,0 +1,447 @@
+name: Release AD4M
+
+# One release workflow for both universes: a push to `staging` releases the staging universe (a
+# prerelease, docs on Netlify), a push to `main` releases production (a draft release, docs on
+# GitHub Pages). Every job is shared; the channel below is the only thing that differs, and only
+# the release flags, the name suffix and the docs deploy read it.
+#
+# npm trusted publishing is configured per workflow file name on npmjs.com: each published package
+# names `release.yml` as its trusted publisher.
+on:
+  push:
+    branches:
+      - staging
+      - main
+
+jobs:
+  # The universe of the pushed branch: staging for `staging`, production for `main`.
+  channel:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      channel: ${{ steps.channel.outputs.channel }}
+    steps:
+      - id: channel
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          case "$BRANCH" in
+            main) echo "channel=production" >> "$GITHUB_OUTPUT" ;;
+            staging) echo "channel=staging" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::$BRANCH is not a release branch"; exit 1 ;;
+          esac
+
+  # The binaries and packages below compile in seeds/ as committed in this push, with
+  # seeds/default-universe.txt sealed to the branch's universe. A node can install only the
+  # languages that seed pins if they are in that universe's bootstrap store, signed by one of its
+  # trustedAgents. So the release starts by building and publishing the universe's languages
+  # (bootstrap-publish.yml) and checking that this commit's seed pins exactly them. When it does,
+  # `changed` is false and the release goes ahead on this commit. When it does not, that workflow
+  # has put the new seed on the branch (a push by the GitHub App, or the PR bootstrap-seed/<branch>) and this run releases
+  # nothing: the push that brings the seed in starts this workflow again, on the commit that
+  # holds the right seed. Nothing was tagged or published, so version-check passes then.
+  seed:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/bootstrap-publish.yml
+    secrets: inherit
+
+  # A merge to a release branch publishes the version that is in package.json, and that version is
+  # set by hand. A version can be published once: npm refuses to overwrite one, and the release is
+  # tagged `v<version>`. So a merge that did not bump the version would ship binaries
+  # under a tag that already names other code, while npm kept the old packages. This job refuses
+  # that before anything is tagged or published. A re-run of the same commit passes: the tag and
+  # the packages' `gitHead` name this commit.
+  version-check:
+    needs: seed
+    if: ${{ needs.seed.outputs.changed != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Refuse a version already released from another commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          # Every published package ships at the root version (the npm-publish job tags
+          # from ui/package.json, which setVersion.js sets to it); web-executor/npm is one:
+          # connect resolves the executor tarball of its own version.
+          for dir in ui core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
+            PKG_VERSION="$(node -p "require('./$dir/package.json').version")"
+            if [ "$PKG_VERSION" != "$VERSION" ]; then
+              echo "::error::$dir/package.json is at $PKG_VERSION but package.json is at $VERSION. Set all versions with setVersion.js."
+              exit 1
+            fi
+          done
+
+          FAIL=0
+          # matching-refs answers [] for no tag, so an API failure fails the job rather than reading
+          # as "no tag". An annotated tag is followed to its commit.
+          REF="$(gh api "repos/$REPO/git/matching-refs/tags/v$VERSION" \
+            --jq "map(select(.ref == \"refs/tags/v$VERSION\")) | .[0].object | if . == null then \"\" else .type + \" \" + .sha end")"
+          if [ -n "$REF" ]; then
+            read -r TYPE TAGGED <<< "$REF"
+            if [ "$TYPE" = "tag" ]; then
+              TAGGED="$(gh api "repos/$REPO/git/tags/$TAGGED" --jq .object.sha)"
+            fi
+            if [ "$TAGGED" != "$COMMIT" ]; then
+              echo "::error::Tag v$VERSION already names commit $TAGGED, not this one ($COMMIT). Bump the version before merging to $BRANCH."
+              FAIL=1
+            fi
+          fi
+
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
+            NAME="$(node -p "require('./$dir/package.json').name")"
+            if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
+              PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"
+              if [ "$PUBLISHED_FROM" != "$COMMIT" ]; then
+                echo "::error::$NAME@$VERSION is already on npm, published from ${PUBLISHED_FROM:-an unrecorded commit}, not this one ($COMMIT). Bump the version before merging to $BRANCH."
+                FAIL=1
+              fi
+            fi
+          done
+          exit $FAIL
+
+  # A prerelease on staging; on production a draft, which a person publishes.
+  create-release:
+    needs:
+      - channel
+      - version-check
+    runs-on: ubuntu-latest
+    outputs:
+      upload_url: ${{ steps.create-release.outputs.upload_url }}
+
+    steps:
+      - uses: actions/checkout@v3
+      - name: setup node
+        uses: actions/setup-node@v3
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Install Deno
+        uses: denoland/setup-deno@v1
+        with:
+          deno-version: v1.32.4
+
+      # version-check has passed, so a tag of this version can only name this commit: this is a
+      # re-run, and the tag is recreated on the same commit.
+      - name: Delete existing tag (idempotent re-runs)
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v$VERSION"
+          echo "Deleting tag $TAG if it exists..."
+          curl -s -X DELETE \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${{ github.repository }}/git/refs/tags/$TAG" || true
+          echo "Tag cleanup done"
+
+      - name: Create Tags From
+        id: create_tag
+        uses: jaywcjlove/create-tag-action@v1.3.14
+      - name: create release
+        id: create-release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # This token is provided by Actions, you do not need to create your own token
+        with:
+          tag_name: ${{ steps.create_tag.outputs.version }}
+          release_name: ADAM ${{ steps.create_tag.outputs.version }}${{ needs.channel.outputs.channel == 'staging' && ' Prerelease' || '' }}
+          body: |
+            See the assets to download this version and install: the Coasys app for Linux (`.AppImage`), macOS (`.dmg`) and Android (`.apk`), the headless executor and the CLI client. Each file has a `.sha256` beside it.
+
+            The headless executor for servers is `ad4m-cli-executor-linux-<version>-x64` (Linux x86_64) or `ad4m-cli-executor-macos-<version>-aarch64` (macOS, Apple silicon). Each has a `.sha256` file beside it. Download both into one folder and check the binary before you run it:
+
+            ```
+            sha256sum -c ad4m-cli-executor-linux-<version>-x64.sha256          # Linux
+            shasum -a 256 -c ad4m-cli-executor-macos-<version>-aarch64.sha256  # macOS
+            ```
+
+            Both print `OK` for an intact download. See `docs-src/headless-executor.md` for running it.
+          draft: ${{ needs.channel.outputs.channel == 'production' }}
+          prerelease: ${{ needs.channel.outputs.channel == 'staging' }}
+
+  # ============================================================================
+  # The executor, the CLI client, the Coasys app (desktop, Android) and the Coasys web app, all from
+  # this commit. The jobs are shared with the PR check: .github/workflows/build-apps.yml.
+  # ============================================================================
+  build:
+    needs:
+      - channel
+      - create-release
+    uses: ./.github/workflows/build-apps.yml
+    with:
+      publish: true
+      channel: ${{ needs.channel.outputs.channel }}
+      upload_url: ${{ needs.create-release.outputs.upload_url }}
+    secrets: inherit
+
+  # ============================================================================
+  # The docs site, built from this commit and attached to the release. Staging deploys it to
+  # Netlify (docs-staging.ad4m.dev); production deploys it to GitHub Pages (docs.ad4m.dev), whose
+  # source in the repository settings has to be "GitHub Actions". A repository has one Pages
+  # site, and production has it.
+  # ============================================================================
+  docs:
+    needs:
+      - channel
+      - create-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require the Netlify secrets
+        if: ${{ needs.channel.outputs.channel == 'staging' }}
+        uses: ./.github/actions/require-secrets
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_DOCS_STAGING_SITE_ID: ${{ secrets.NETLIFY_DOCS_STAGING_SITE_ID }}
+        with:
+          names: NETLIFY_AUTH_TOKEN NETLIFY_DOCS_STAGING_SITE_ID
+
+      - uses: ./.github/actions/build-docs
+
+      - name: Pack the site
+        run: |
+          tar -czf "$RUNNER_TEMP/ad4m-docs.tar.gz" -C docs-src/out .
+          echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+
+      - name: Release the site
+        uses: ./.github/actions/upload-release-file
+        with:
+          file: ${{ runner.temp }}/ad4m-docs.tar.gz
+          name: ad4m-docs-${{ env.VERSION }}.tar.gz
+          upload_url: ${{ needs.create-release.outputs.upload_url }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Deployed from a folder of its own: inside the workspace the Netlify CLI asks which
+      # package is meant.
+      - name: Deploy to Netlify
+        if: ${{ needs.channel.outputs.channel == 'staging' }}
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_DOCS_STAGING_SITE_ID: ${{ secrets.NETLIFY_DOCS_STAGING_SITE_ID }}
+        run: |
+          deploy="$(mktemp -d)"
+          cp -R docs-src/out "$deploy/out"
+          cd "$deploy"
+          npx --yes netlify-cli@27.25.0 deploy --prod --no-build --dir=out --site "$NETLIFY_DOCS_STAGING_SITE_ID"
+
+      - name: Upload the site for GitHub Pages
+        if: ${{ needs.channel.outputs.channel == 'production' }}
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs-src/out
+
+  docs-deploy:
+    needs:
+      - channel
+      - docs
+    if: ${{ needs.channel.outputs.channel == 'production' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+  # ============================================================================
+  # NPM Publish - Plain ubuntu runner (no Docker needed, just TS build + publish)
+  # ============================================================================
+  npm-publish:
+    needs:
+      - version-check
+    runs-on: ubuntu-latest
+    # Publishing uses npm trusted publishing: `id-token: write` lets npm get an OIDC token from
+    # GitHub, and the GITHUB_TOKEN can only read.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # The job publishes to npm and only reads git locally, so the checkout keeps no credentials.
+      - uses: actions/checkout@v3
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v3
+        with:
+          node-version: 24.x
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Extract version
+        id: extract_version
+        uses: Saionaro/extract-package-version@v1.1.1
+        with:
+          path: ui
+
+      - name: Check if string contains prerelease
+        run: |
+          STRING="${{ steps.extract_version.outputs.version }}"
+          if [[ $STRING == *-* ]]; then
+            echo "NPM_TAG=next" >> $GITHUB_ENV
+          else
+            echo "NPM_TAG=latest" >> $GITHUB_ENV
+          fi
+
+      - name: Install deps
+        run: pnpm install --no-frozen-lockfile
+
+      # @coasys/ad4m-executor is the web executor's Wasm — a Rust build, so `build-npm-packages`
+      # does not make it. It is what a released connect fetches for "Run ADAM in this browser".
+      # rust-toolchain.toml brings the wasm32 target; the wasm-bindgen CLI must be the
+      # Cargo.lock version.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: web-executor-wasm32
+      - name: Build the web executor package
+        run: |
+          WASM_BINDGEN=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          if ! wasm-bindgen --version 2>/dev/null | grep -q " $WASM_BINDGEN\$"; then
+            cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+          fi
+          bash web-executor/npm/build.sh
+
+      # Connect bakes the sha512 of each executor file (webExecutorPlugin.js) and refuses a
+      # fetched file that does not match, so the executor is built first, in this job.
+      - name: Export the web executor digests
+        run: echo "AD4M_EXECUTOR_DIGESTS=$(jq -c . web-executor/npm/dist/digests.json)" >> "$GITHUB_ENV"
+
+      - name: Build modules
+        run: pnpm run build-npm-packages
+
+      # `@coasys/identity-wasm` is Rust built for wasm32, which `build-npm-packages` does not
+      # build. The wasm-bindgen CLI must be the version `Cargo.lock` pins; the build script
+      # refuses another.
+      - name: Set up Rust for the identity wasm package
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WASM_BINDGEN=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+
+      - name: Build identity-wasm
+        run: pnpm --filter @coasys/identity-wasm run build
+
+      - name: Change Package Visibility to Public
+        run: |
+          cd core
+          sed -i 's/"private": true/"private": false/' package.json
+
+      # The npm tag is chosen from the version in ui/package.json, so every package must be at that
+      # version. Trusted publishing refuses a package whose `repository.url` does not match this
+      # repository, so that is checked here too: a failure before the first publish leaves nothing
+      # half-published. `gitHead` is written because `npm publish` records the commit a version was
+      # built from and `pnpm publish` does not.
+      - name: Check versions and repository, and set gitHead
+        env:
+          VERSION: ${{ steps.extract_version.outputs.version }}
+          REPO_URL: https://github.com/${{ github.repository }}
+        run: |
+          GIT_HEAD="$(git rev-parse HEAD)"
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
+            GIT_HEAD="$GIT_HEAD" node -e "
+              const fs = require('fs');
+              const file = '$dir/package.json';
+              const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+              if (pkg.version !== process.env.VERSION) {
+                console.error(pkg.name + ' is at ' + pkg.version + ', but ui/package.json is at ' + process.env.VERSION);
+                process.exit(1);
+              }
+              const url = ((pkg.repository && pkg.repository.url) || '').replace(/^git\+/, '').replace(/\.git$/, '');
+              if (url !== process.env.REPO_URL) {
+                console.error(pkg.name + ' has repository.url ' + JSON.stringify(url) + ', but trusted publishing needs ' + process.env.REPO_URL);
+                process.exit(1);
+              }
+              pkg.gitHead = process.env.GIT_HEAD;
+              fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+            "
+          done
+
+      # `pnpm publish` replaces the `workspace:` specifiers with the exact version being published.
+      # `npm publish` copies them into the manifest, and npm cannot install a package that depends
+      # on one (#1217). `--no-git-checks` because the job publishes from a release branch, not dev, and
+      # the install and the steps above change tracked files.
+      #
+      # Dependencies before dependents. A version already on npm from this commit is skipped, so a
+      # re-run completes instead of failing. One published from another commit fails the job;
+      # version-check refuses that first, and this repeats it at the publish.
+      - name: Publish
+        env:
+          VERSION: ${{ steps.extract_version.outputs.version }}
+        run: |
+          COMMIT="$(git rev-parse HEAD)"
+          for dir in core ad4m-hooks/helpers identity-wasm connect connect-lib ad4m-hooks/react ad4m-hooks/vue web-executor/npm; do
+            NAME="$(node -p "require('./$dir/package.json').name")"
+            if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
+              PUBLISHED_FROM="$(npm view "$NAME@$VERSION" gitHead 2>/dev/null)"
+              if [ "$PUBLISHED_FROM" != "$COMMIT" ]; then
+                echo "::error::$NAME@$VERSION is already on npm, published from ${PUBLISHED_FROM:-an unrecorded commit}, not $COMMIT"
+                exit 1
+              fi
+              echo "$NAME@$VERSION is already published from this commit"
+              continue
+            fi
+            (cd "$dir" && pnpm publish --access public --tag "$NPM_TAG" --no-git-checks)
+          done
+
+
+  # ============================================================================
+  # Crates Publish - Uses Docker container
+  # ============================================================================
+  crates-publish:
+    needs:
+      - version-check
+    runs-on: ubuntu-latest
+    container:
+      image: coasys/ad4m-ci-linux:latest@sha256:16a04358abc4b12ea4cf3a231cfdfea38ac6ae0cc4f937f6c0ed5d98dfb574e7
+    steps:
+      - uses: actions/checkout@v3
+
+      # Rust toolchain configured via rust-toolchain.toml (auto-detected by rustup)
+      - name: Verify Rust toolchain
+        run: rustc --version && cargo --version
+
+      - run: pnpm install --no-frozen-lockfile
+      - run: cargo login ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Publish ad4m-literal crate (ad4m-client depends on it)
+        working-directory: ad4m-literal
+        run: |
+          set +e
+          OUTPUT=$(cargo publish --allow-dirty 2>&1)
+          EXIT=$?
+          set -e
+          echo "$OUTPUT"
+          if [ $EXIT -ne 0 ]; then
+            echo "$OUTPUT" | grep -q "already exists" && echo "Already published — OK" || exit $EXIT
+          fi
+      - name: Publish ad4m-client crate
+        working-directory: rust-client
+        run: |
+          set +e
+          OUTPUT=$(cargo publish --allow-dirty 2>&1)
+          EXIT=$?
+          set -e
+          echo "$OUTPUT"
+          if [ $EXIT -ne 0 ]; then
+            echo "$OUTPUT" | grep -q "already exists" && echo "Already published — OK" || exit $EXIT
+          fi
