@@ -48,6 +48,14 @@ fn platform_base_url(config: &Ad4mConfig) -> Result<String, AnyError> {
     }
 }
 
+/// The DID a snapshot is stored under: the main agent's, which is the DID of the wallet's main
+/// key (`AgentService::create_new_keys` takes it from there).
+fn main_did(wallet: &dyn crate::wallet::WalletBackend) -> Option<String> {
+    wallet
+        .get_did_document(crate::wallet::KEY_NAME_MAIN)
+        .map(|document| document.id)
+}
+
 fn presign_url(config: &Ad4mConfig) -> Result<String, AnyError> {
     let base = platform_base_url(config)?;
     Ok(format!("{}/internal/snapshots/presign", base))
@@ -251,7 +259,8 @@ fn missing_stores(
 /// 3. Presign a PUT URL from the platform backend.
 /// 4. Upload the archive.
 pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
-    let did = crate::agent::did();
+    let did = main_did(crate::wallet::wallet_backend().as_ref())
+        .ok_or_else(|| anyhow!("No main key in the wallet — nothing to name the snapshot by"))?;
     let persp_dir = perspectives_dir(config)?;
 
     if !persp_dir.exists() {
@@ -289,7 +298,12 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
     let data = data?;
     log::info!("Snapshot created: {} bytes", data.len());
 
-    let presign_resp = presign(config, "put", &did)?;
+    upload_snapshot(config, &did, data)
+}
+
+/// Upload an archive as the latest snapshot of `did`: presign a PUT URL, then PUT it.
+pub fn upload_snapshot(config: &Ad4mConfig, did: &str, data: Vec<u8>) -> Result<(), AnyError> {
+    let presign_resp = presign(config, "put", did)?;
     upload(&presign_resp.url, data)?;
 
     log::info!("Snapshot uploaded for DID {}", did);
@@ -300,13 +314,23 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
 ///
 /// Called before perspective initialisation in shared mode.
 /// Downloads the tar.gz and extracts to the data directory.
-/// Returns Ok(true) if data was restored, Ok(false) if no snapshot existed.
-pub fn restore_perspectives(config: &Ad4mConfig) -> Result<bool, AnyError> {
-    let did = crate::agent::did();
+/// Returns Ok(true) if data was restored, Ok(false) if no snapshot existed, or the wallet holds
+/// no main key yet (a first run: nothing was ever uploaded under its DID).
+///
+/// The snapshot is found by the DID of the wallet's main key, not the agent service's: this
+/// runs on an empty folder, before the agent service exists.
+pub fn restore_perspectives(
+    config: &Ad4mConfig,
+    wallet: &dyn crate::wallet::WalletBackend,
+) -> Result<bool, AnyError> {
     let data_path = config
         .app_data_path
         .as_ref()
         .ok_or_else(|| anyhow!("app_data_path not configured"))?;
+    let Some(did) = main_did(wallet) else {
+        log::info!("No main key in the wallet yet — starting fresh");
+        return Ok(false);
+    };
 
     let presign_resp = presign(config, "get", &did)?;
     let data = download(&presign_resp.url)?;

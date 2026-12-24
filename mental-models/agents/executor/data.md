@@ -53,7 +53,7 @@ Hosted mode (`wallet_backend = "shared"`, `db_backend = "shared"`):
 
 1. `SharedWallet` fetches key material from `wallet_backend_url` with `internal_api_token`.
 2. `SharedDb` sends only the key-value methods (`get`, `list`, `upsert`, `delete`) to the hosting service: users and perspective metadata under the fixed namespace `shared:platform`. It runs every other method on the executor's SQLite database, as `LocalDb` does. A user created on one executor is imported on first login to another (`import_user_from_shared_db`). `perspective.all` loads the perspectives that other executors created (`rehydrate_perspective_from_backend`).
-3. `perspective_snapshot` restores perspective stores at start and backs them up every `snapshot_interval_secs`.
+3. `perspective_snapshot` restores perspective stores at start and backs them up every `snapshot_interval_secs`. Both name the snapshot by the DID of the wallet's main key, so a start on an empty folder finds its snapshot before the agent service exists. The wallet and snapshot requests use blocking HTTP clients: the start-up calls run through `rt::allow_blocking`.
 4. `run()` panics if `internal_api_token` equals `admin_credential`.
 
 </details>

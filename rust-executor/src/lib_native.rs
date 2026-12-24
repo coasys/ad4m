@@ -534,74 +534,14 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // Initialise the wallet backend based on config.
     // "shared" mode connects to an external HTTP wallet service;
     // everything else (including unset) uses the in-process LocalWallet.
-    {
-        use std::sync::Arc;
-        let backend: Arc<dyn crate::wallet::WalletBackend> = match config.wallet_backend.as_deref()
-        {
-            Some("shared") => {
-                let url = config
-                    .wallet_backend_url
-                    .as_ref()
-                    .expect("WALLET_BACKEND_URL required when wallet_backend = shared");
-                let token = config
-                    .internal_api_token
-                    .as_ref()
-                    .expect("INTERNAL_API_TOKEN required for shared backends");
-                info!("Initialising shared wallet backend at {}", url);
-                // The Worker's bearer token: the shared wallet sends it on every call.
-                Arc::new(crate::wallet::SharedWallet::new(
-                    url.clone(),
-                    token.expose().to_string(),
-                ))
-            }
-            _ => {
-                info!("Initialising local wallet backend");
-                Arc::new(crate::wallet::LocalWallet::new())
-            }
-        };
-        crate::wallet::init_wallet_backend(backend);
-    }
-
-    // Initialise the database backend.
-    // "shared" mode delegates to the platform Worker's internal DB API;
-    // everything else uses the in-process Ad4mDb (LocalDb).
-    {
-        use std::sync::Arc;
-        let backend: Arc<dyn crate::db_backend::DbBackend> = match config.db_backend.as_deref() {
-            Some("shared") => {
-                let url = config
-                    .db_backend_url
-                    .as_ref()
-                    .expect("DB_BACKEND_URL required when db_backend = shared");
-                let token = config
-                    .internal_api_token
-                    .as_ref()
-                    .expect("INTERNAL_API_TOKEN required for shared backends");
-                info!("Initialising shared database backend at {}", url);
-                // The Worker's bearer token: the shared database sends it on every call.
-                Arc::new(crate::db_backend::SharedDb::new(
-                    url.clone(),
-                    token.expose().to_string(),
-                ))
-            }
-            _ => {
-                info!("Initialising local database backend");
-                Arc::new(crate::db_backend::LocalDb::new())
-            }
-        };
-        crate::db_backend::init_db_backend(backend);
-    }
+    let wallet = wallet_backend_from_config(&config);
+    crate::wallet::init_wallet_backend(wallet.clone());
+    crate::db_backend::init_db_backend(db_backend_from_config(&config));
 
     // Restore perspective data from the platform backend if running in shared mode.
     // Downloads the tar.gz snapshot and extracts to the data directory
     // before perspectives initialise (so OxiGraph opens with restored data).
-    if config.wallet_backend.as_deref() == Some("shared") {
-        match crate::perspective_snapshot::restore_perspectives(&config) {
-            Ok(true) => info!("Restored perspectives from remote snapshot"),
-            Ok(false) => info!("No remote snapshot found — starting with fresh perspectives"),
-            Err(e) => log::warn!("Perspective restore failed (continuing without): {}", e),
-        }
-    }
+    restore_hosted_perspectives(&config, &wallet);
 
     // ── Token separation assertion ──────────────────────────────────────
     // internal_api_token (executor → Worker) must differ from admin_credential
@@ -1261,8 +1201,237 @@ pub fn exit_when_api_fails(api_thread: JoinHandle<Result<(), AnyError>>) {
     });
 }
 
+/// The wallet backend the config names: "shared" connects to an external HTTP wallet service;
+/// everything else (including unset) uses the in-process `LocalWallet`.
+fn wallet_backend_from_config(
+    config: &crate::Ad4mConfig,
+) -> std::sync::Arc<dyn crate::wallet::WalletBackend> {
+    use std::sync::Arc;
+    // The shared wallet owns a blocking HTTP client: built, and one day dropped, off the async
+    // worker.
+    crate::rt::allow_blocking::<Arc<dyn crate::wallet::WalletBackend>>(|| {
+        match config.wallet_backend.as_deref() {
+            Some("shared") => {
+                let url = config
+                    .wallet_backend_url
+                    .as_ref()
+                    .expect("WALLET_BACKEND_URL required when wallet_backend = shared");
+                let token = config
+                    .internal_api_token
+                    .as_ref()
+                    .expect("INTERNAL_API_TOKEN required for shared backends");
+                info!("Initialising shared wallet backend at {}", url);
+                // The Worker's bearer token: the shared wallet sends it on every call.
+                Arc::new(crate::wallet::SharedWallet::new(
+                    url.clone(),
+                    token.expose().to_string(),
+                ))
+            }
+            _ => {
+                info!("Initialising local wallet backend");
+                Arc::new(crate::wallet::LocalWallet::new())
+            }
+        }
+    })
+}
+
+/// The database backend the config names: "shared" delegates to the platform Worker's internal
+/// DB API; everything else uses the in-process `Ad4mDb` (`LocalDb`).
+fn db_backend_from_config(
+    config: &crate::Ad4mConfig,
+) -> std::sync::Arc<dyn crate::db_backend::DbBackend> {
+    use std::sync::Arc;
+    crate::rt::allow_blocking::<Arc<dyn crate::db_backend::DbBackend>>(|| {
+        match config.db_backend.as_deref() {
+            Some("shared") => {
+                let url = config
+                    .db_backend_url
+                    .as_ref()
+                    .expect("DB_BACKEND_URL required when db_backend = shared");
+                let token = config
+                    .internal_api_token
+                    .as_ref()
+                    .expect("INTERNAL_API_TOKEN required for shared backends");
+                info!("Initialising shared database backend at {}", url);
+                // The Worker's bearer token: the shared database sends it on every call.
+                Arc::new(crate::db_backend::SharedDb::new(
+                    url.clone(),
+                    token.expose().to_string(),
+                ))
+            }
+            _ => {
+                info!("Initialising local database backend");
+                Arc::new(crate::db_backend::LocalDb::new())
+            }
+        }
+    })
+}
+
+/// In shared mode, the latest snapshot of this agent's perspectives, extracted into the data
+/// folder. Before the agent service exists: the snapshot is found by the main key's DID, which
+/// the wallet knows.
+fn restore_hosted_perspectives(
+    config: &crate::Ad4mConfig,
+    wallet: &std::sync::Arc<dyn crate::wallet::WalletBackend>,
+) {
+    if config.wallet_backend.as_deref() == Some("shared") {
+        // The snapshot requests use blocking HTTP clients.
+        match crate::rt::allow_blocking(|| {
+            crate::perspective_snapshot::restore_perspectives(config, wallet.as_ref())
+        }) {
+            Ok(true) => info!("Restored perspectives from remote snapshot"),
+            Ok(false) => info!("No remote snapshot found — starting with fresh perspectives"),
+            Err(e) => log::warn!("Perspective restore failed (continuing without): {}", e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod start_tests {
+    use super::*;
+    use base64::Engine;
+
+    /// A platform Worker's three endpoints, in process: `/internal/wallet` (one main key),
+    /// `/internal/snapshots/presign` and the object store the presigned URLs point at.
+    struct FakePlatform {
+        server: mockito::ServerGuard,
+        _routes: Vec<mockito::Mock>,
+        snapshot: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl FakePlatform {
+        async fn new() -> Self {
+            let mut server = mockito::Server::new_async().await;
+            let snapshot: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> = Default::default();
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let body = format!(
+                r#"{{"secret":"{}","public":"{}"}}"#,
+                b64.encode([1u8; 32]),
+                b64.encode([2u8; 32])
+            );
+            let key = server
+                .mock("GET", "/internal/wallet/keys/main")
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .create_async()
+                .await;
+            let object_url = format!("{}/object", server.url());
+            let presign = server
+                .mock("POST", "/internal/snapshots/presign")
+                .match_header("Authorization", "Bearer platform-token")
+                .with_header("content-type", "application/json")
+                .with_body(format!(r#"{{"url":"{object_url}","token":"t","key":"k"}}"#))
+                .expect_at_least(1)
+                .create_async()
+                .await;
+            let stored = snapshot.clone();
+            let put = server
+                .mock("PUT", "/object")
+                .with_status(200)
+                .with_body_from_request(move |request| {
+                    *stored.lock().unwrap() = Some(request.body().unwrap().clone());
+                    Vec::new()
+                })
+                .create_async()
+                .await;
+            let stored = snapshot.clone();
+            let get = server
+                .mock("GET", "/object")
+                .with_body_from_request(move |_| stored.lock().unwrap().clone().unwrap_or_default())
+                .create_async()
+                .await;
+            FakePlatform {
+                server,
+                _routes: vec![key, presign, put, get],
+                snapshot,
+            }
+        }
+
+        fn config(&self, data: &std::path::Path) -> crate::Ad4mConfig {
+            let mut config = crate::Ad4mConfig::unprepared();
+            config.app_data_path = Some(data.to_string_lossy().into_owned());
+            config.wallet_backend = Some("shared".into());
+            config.wallet_backend_url = Some(format!("{}/internal/wallet", self.server.url()));
+            config.db_backend = Some("shared".into());
+            config.db_backend_url = Some(format!("{}/internal/db", self.server.url()));
+            config.internal_api_token = Some("platform-token".into());
+            config
+        }
+    }
+
+    /// A shared-mode start on an empty folder, in the async runtime `run` is called in, builds
+    /// its wallet and reads its snapshot without the agent service: it neither panics asking
+    /// for the DID nor panics on the blocking HTTP client.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_start_on_an_empty_folder_does_not_panic() {
+        let platform = FakePlatform::new().await;
+        let data = tempfile::tempdir().unwrap();
+        let config = platform.config(data.path());
+        let wallet = wallet_backend_from_config(&config);
+        restore_hosted_perspectives(&config, &wallet);
+        assert!(!data.path().join("perspectives").exists());
+        crate::rt::allow_blocking(|| drop(wallet));
+    }
+
+    /// A fresh executor on an empty folder restores the snapshot an earlier one uploaded: the
+    /// perspective's store is back and holds its links.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_shared_start_restores_the_latest_snapshot() {
+        use crate::agent::signatures::TestSigner;
+        use crate::perspectives::sparql_store::SparqlStore;
+        use crate::types::{Link, LinkExpression, LinkStatus};
+
+        let platform = FakePlatform::new().await;
+
+        // The first executor's perspective, archived and uploaded under its main key's DID.
+        let first = tempfile::tempdir().unwrap();
+        let store_dir = first.path().join("perspectives").join("uuid-1");
+        let signer = TestSigner::generate();
+        let signed = signer.sign(
+            Link {
+                source: "ad4m://s".into(),
+                predicate: Some("ad4m://p".into()),
+                target: "ad4m://t".into(),
+            }
+            .normalize(),
+        );
+        {
+            let store = SparqlStore::new(Some(store_dir.to_str().unwrap())).unwrap();
+            store
+                .add_link(&LinkExpression {
+                    author: signed.author,
+                    timestamp: signed.timestamp,
+                    data: signed.data,
+                    proof: signed.proof,
+                    status: Some(LinkStatus::Shared),
+                })
+                .unwrap();
+        }
+        let first_config = platform.config(first.path());
+        let archive =
+            crate::perspective_snapshot::create_snapshot(&first.path().join("perspectives"))
+                .unwrap();
+        crate::rt::allow_blocking(|| {
+            crate::perspective_snapshot::upload_snapshot(&first_config, "did:key:x", archive)
+        })
+        .unwrap();
+        assert!(platform.snapshot.lock().unwrap().is_some());
+
+        // The second starts on an empty folder.
+        let second = tempfile::tempdir().unwrap();
+        let config = platform.config(second.path());
+        let wallet = wallet_backend_from_config(&config);
+        restore_hosted_perspectives(&config, &wallet);
+        let restored = second.path().join("perspectives").join("uuid-1");
+        assert!(restored.exists(), "the perspective's folder is restored");
+        let store = SparqlStore::new(Some(restored.to_str().unwrap())).unwrap();
+        let links = store
+            .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        crate::rt::allow_blocking(|| drop(wallet));
+    }
+
     // Grants that did not load used to panic inside `run`, which the launcher runs in its own
     // process. The failure now comes back through the handle `run` returns.
 
