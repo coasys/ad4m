@@ -75,6 +75,11 @@ fn rehydrate_perspective_from_backend(uuid: &str) -> Result<Option<PerspectiveIn
         Some(m) => m,
         None => return Ok(None),
     };
+    // The perspective lives on the executor the row names (a shard that moved there, or one
+    // created there): opening it here would start an empty copy beside it.
+    if crate::perspectives::shared_row_held_elsewhere(&meta, &crate::agent::did()) {
+        return Ok(None);
+    }
 
     let name = meta
         .get("name")

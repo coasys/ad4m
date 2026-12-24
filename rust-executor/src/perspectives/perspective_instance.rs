@@ -682,6 +682,8 @@ struct LoopWakes {
     link_language: Notify,
     sync: Notify,
     notification: Notify,
+    /// Wakes the auto-processor supervisor out of its tick, so it ends with the teardown.
+    teardown: Notify,
 }
 
 impl LoopWakes {
@@ -689,6 +691,9 @@ impl LoopWakes {
         self.link_language.notify_one();
         self.sync.notify_one();
         self.notification.notify_one();
+        // A permit for a waiter that is not waiting yet, and a wake for the ones that are.
+        self.teardown.notify_one();
+        self.teardown.notify_waiters();
     }
 }
 
@@ -1192,7 +1197,7 @@ impl PerspectiveInstance {
             let now_s = match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(d) => d.as_secs() as i64,
                 Err(_) => {
-                    sleep(Duration::from_millis(SUPERVISOR_TICK_MS)).await;
+                    self.supervisor_tick(SUPERVISOR_TICK_MS).await;
                     continue;
                 }
             };
@@ -1212,7 +1217,7 @@ impl PerspectiveInstance {
                         "auto_processor supervisor `{uuid}`: could not list users ({e}); \
                          retrying in {SUPERVISOR_TICK_MS}ms"
                     );
-                    sleep(Duration::from_millis(SUPERVISOR_TICK_MS)).await;
+                    self.supervisor_tick(SUPERVISOR_TICK_MS).await;
                     continue;
                 }
             };
@@ -1264,7 +1269,7 @@ impl PerspectiveInstance {
                 per_user_loops.insert(did, handle);
             }
 
-            sleep(Duration::from_millis(SUPERVISOR_TICK_MS)).await;
+            self.supervisor_tick(SUPERVISOR_TICK_MS).await;
         }
 
         // Teardown: abort every per-user loop deliberately. `is_teardown` is
@@ -1282,6 +1287,17 @@ impl PerspectiveInstance {
         self.is_teardown.store(true, Ordering::Release);
         self.wakes.all();
         self.language_broadcasts.lock().unwrap().abort();
+        // A live query of a perspective that is gone has no one to answer to. Its entry holds
+        // the last result, and a check that is running ends at the flag.
+        self.subscribed_queries.lock().await.clear();
+    }
+
+    /// Waits one tick of the auto-processor supervisor, or until the teardown.
+    async fn supervisor_tick(&self, ms: u64) {
+        tokio::select! {
+            _ = sleep(Duration::from_millis(ms)) => {}
+            _ = self.wakes.teardown.notified() => {}
+        }
     }
 
     /// Return diagnostic stats for this perspective's memory-relevant data structures.

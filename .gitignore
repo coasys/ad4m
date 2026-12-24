@@ -116,3 +116,6 @@ tests/js/helpers/sfu/multi-machine.config.json
 
 # A local WE checkout (scripts/build-we.sh clones the commit of we.ref here)
 /we/
+
+# Scratch output of the space-shard spike
+/.spike-tmp/

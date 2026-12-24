@@ -324,6 +324,16 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     tasks
 }
 
+/// Whether the shared metadata row of a perspective names an executor other than the one with
+/// the DID `own_did` as its holder. Such a perspective lives on that executor: opening it here
+/// would start an empty copy beside it. A row without a holder is no one's, and any executor
+/// may open it.
+pub(crate) fn shared_row_held_elsewhere(row: &serde_json::Value, own_did: &str) -> bool {
+    row.get("creator_did")
+        .and_then(|d| d.as_str())
+        .is_some_and(|holder| !holder.is_empty() && holder != own_did)
+}
+
 pub async fn add_perspective(
     handle: PerspectiveHandle,
     created_from_join: Option<bool>,
@@ -340,8 +350,10 @@ pub async fn add_perspective(
         .map_err(|e| e.to_string())?;
 
     // Sync perspective metadata to shared DB for cross-executor rehydration.
-    // Store the creating executor's DID so other executors can fetch links
-    // from the correct path (links are keyed by DID + perspective UUID).
+    // Store the DID of the executor that holds the perspective (it adds it by creating,
+    // joining or importing it, and a later holder overwrites the row). Another executor
+    // does not open its own copy of a perspective whose row names a different holder
+    // ([`shared_row_held_elsewhere`]).
     let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
         let backend = crate::db_backend::db_backend();
@@ -572,9 +584,16 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     }
 
     // The metadata row `add_perspective` shares for rehydration goes with the perspective.
-    // Left behind, `perspective.all` reopens the removed perspective on the next call.
+    // Left behind, `perspective.all` reopens the removed perspective on the next call. A row
+    // that names another executor as the holder (the perspective moved there first, and its
+    // import wrote the row) is that executor's now.
     if removed_instance.is_some()
         && crate::config::get_global_config().db_backend.as_deref() == Some("shared")
+        && !crate::db_backend::db_backend()
+            .get("shared:platform", "perspectives", uuid)
+            .ok()
+            .flatten()
+            .is_some_and(|row| shared_row_held_elsewhere(&row, &crate::agent::did()))
     {
         if let Err(e) =
             crate::db_backend::db_backend().delete("shared:platform", "perspectives", uuid)
@@ -987,6 +1006,23 @@ mod tests {
     use crate::db::Ad4mDb;
     use crate::types::{ExpressionProof, Link};
     use chrono::Utc;
+
+    #[test]
+    fn a_shared_row_names_the_one_executor_that_may_open_the_perspective() {
+        let row =
+            |holder: serde_json::Value| serde_json::json!({"uuid": "p", "creator_did": holder});
+        assert!(!shared_row_held_elsewhere(&row("did:a".into()), "did:a"));
+        assert!(shared_row_held_elsewhere(&row("did:b".into()), "did:a"));
+        assert!(!shared_row_held_elsewhere(&row("".into()), "did:a"));
+        assert!(!shared_row_held_elsewhere(
+            &row(serde_json::Value::Null),
+            "did:a"
+        ));
+        assert!(!shared_row_held_elsewhere(
+            &serde_json::json!({"uuid": "p"}),
+            "did:a"
+        ));
+    }
 
     fn setup() {
         crate::test_utils::setup_wallet();

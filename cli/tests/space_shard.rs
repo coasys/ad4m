@@ -85,6 +85,12 @@ fn signal(child: &Child, name: &str) {
         .status();
 }
 
+fn kill_pid(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+}
+
 fn env_count(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -357,6 +363,45 @@ impl Fleet {
         &self.nodes[usize::from(node != "n0")]
     }
 
+    /// The pid of the executor process of `instance` (the node agent's child that runs with
+    /// `--app-data-path <node root>/tenants/<instance>`), if one runs.
+    fn executor_pid(&self, instance: &str) -> Option<u32> {
+        let folders: Vec<String> = self
+            ._roots
+            .iter()
+            .map(|r| {
+                r.path()
+                    .join("tenants")
+                    .join(instance)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+            let is_executor = args.first().is_some_and(|a| a.ends_with(b"ad4m-executor"))
+                && args.get(1) == Some(&&b"run"[..]);
+            if is_executor
+                && args
+                    .iter()
+                    .any(|a| folders.iter().any(|f| f.as_bytes() == *a))
+            {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
     fn mover(&self) -> Mover {
         Mover {
             directory: DirectoryClient::new(&self.dir.url(), GATEWAY_TOKEN),
@@ -456,6 +501,9 @@ impl Client {
 
     /// The whole reply frame; `Err` when the socket ended or no reply came in time.
     async fn frame(&self, method: &str, params: Value) -> Result<Value, String> {
+        if let Some(closed) = self.closed.lock().unwrap().clone() {
+            return Err(format!("{method}: the socket ended: {closed:?}"));
+        }
         let id = format!("c{}", self.seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
@@ -921,6 +969,102 @@ async fn a_shard_moves_under_load_and_the_client_notices_nothing() {
     );
 }
 
+/// The shared metadata row of a perspective names the executor that holds it. An executor lists
+/// and opens the perspectives it holds, never a copy of one that lives on another instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executor_does_not_rehydrate_a_perspective_another_instance_holds() {
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let gateway = fleet.gateway(true).await;
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let home = Client::open(&fleet.node_of("acme").await.direct_url("acme"), None)
+        .await
+        .unwrap();
+    let other = Client::open(&fleet.node_of("acme-b").await.direct_url("acme-b"), None)
+        .await
+        .unwrap();
+    let listed = |all: Value| -> BTreeSet<String> {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["uuid"].as_str().map(str::to_string))
+            .collect()
+    };
+    let p = member.create_perspective("held-by-acme").await;
+    member.write(&p, 0).await.unwrap();
+
+    assert!(listed(home.ok("perspective.all", json!({})).await).contains(&p));
+    assert!(
+        !listed(other.ok("perspective.all", json!({})).await).contains(&p),
+        "acme-b listed, and so opened, a perspective that acme holds"
+    );
+    let frame = other
+        .frame("perspective.queryLinks", json!({"uuid": p}))
+        .await
+        .unwrap();
+    assert!(frame.get("error").is_some(), "acme-b opened it: {frame}");
+
+    fleet.mover().move_shard(&p, "acme-b").await.unwrap();
+    assert!(listed(other.ok("perspective.all", json!({})).await).contains(&p));
+    assert!(
+        !listed(home.ok("perspective.all", json!({})).await).contains(&p),
+        "acme listed a perspective it released"
+    );
+    assert_eq!(member.written(&p).await.len(), 1, "the write moved with it");
+}
+
+/// A perspective that moves away from an instance and back opens its store there again: the
+/// release must close the store, with the live query a member holds open, before it answers.
+/// `SHARD_ROUNDS` sets the number of round trips (default 50).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_moves_away_and_back_with_a_subscription_open() {
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let gateway = fleet.gateway(true).await;
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let p = member.create_perspective("round-trips").await;
+    member.write(&p, 0).await.unwrap();
+    member.subscribe(&p, "sub-round").await;
+    let mover = fleet.mover();
+    let rounds = env_count("SHARD_ROUNDS", 50);
+    let mut written = 1;
+    for round in 0..rounds {
+        for to in ["acme-b", "acme"] {
+            let began = Instant::now();
+            mover
+                .move_shard(&p, to)
+                .await
+                .unwrap_or_else(|e| panic!("round {round}, move to {to}: {e}"));
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "round {round}, move to {to} took {:?}",
+                began.elapsed()
+            );
+            member.write(&p, written).await.unwrap();
+            written += 1;
+        }
+    }
+    let present = member.written(&p).await;
+    assert_eq!(present.len(), written, "every write is on the perspective");
+    assert!(present.values().all(|c| *c == 1), "no write is doubled");
+    let placed = fleet.dir.shard(&p).await;
+    assert_eq!(placed["value"]["instance"], "acme", "{placed}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement: STRESS_SECS, STRESS_MOVERS, STRESS_PERSPECTIVES; run by name"]
 async fn shards_move_at_random_under_load() {
@@ -953,8 +1097,9 @@ async fn shards_move_at_random_under_load() {
         uuids.push(member.create_perspective(&format!("p{p}")).await);
     }
     eprintln!("stress: {count} perspectives created");
+    let mut first_results = Vec::new();
     for (n, uuid) in uuids.iter().enumerate() {
-        member.subscribe(uuid, &format!("sub-{n}")).await;
+        first_results.push(member.subscribe(uuid, &format!("sub-{n}")).await);
     }
     eprintln!("stress: subscribed");
     let writers: Vec<_> = uuids
@@ -967,6 +1112,37 @@ async fn shards_move_at_random_under_load() {
     let failures: Arc<Mutex<Vec<String>>> = Default::default();
     let totals: Arc<Mutex<Vec<(u64, u64)>>> = Default::default();
     let end = Instant::now() + Duration::from_secs(secs);
+    // STRESS_KILL=1: one instance's executor is killed (SIGKILL) halfway and the node agent
+    // starts it again.
+    let killer = (env_count("STRESS_KILL", 0) > 0).then(|| {
+        let fleet = fleet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs / 2)).await;
+            let victim = "acme-b";
+            let old = fleet
+                .executor_pid(victim)
+                .expect("the executor of acme-b runs");
+            let killed = Instant::now();
+            let cmdline = std::fs::read(format!("/proc/{old}/cmdline")).unwrap_or_default();
+            let shown = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+            println!(
+                "stress: kills {}",
+                shown
+                    .split("--app-data-path")
+                    .nth(1)
+                    .unwrap_or("?")
+                    .split(' ')
+                    .nth(1)
+                    .unwrap_or("?")
+            );
+            kill_pid(old);
+            let back = wait_for("the executor of acme-b to run again", DEADLINE, || async {
+                fleet.executor_pid(victim).filter(|pid| *pid != old)
+            })
+            .await;
+            (old, back, killed.elapsed())
+        })
+    });
     let tasks: Vec<_> = (0..movers)
         .map(|m| {
             let (fleet, uuids, busy, moves, failures, totals) = (
@@ -1028,6 +1204,10 @@ async fn shards_move_at_random_under_load() {
     for task in tasks {
         task.await.unwrap();
     }
+    if let Some(killer) = killer {
+        let (old, new, took) = killer.await.unwrap();
+        println!("stress: killed pid {old} (SIGKILL); pid {new} ran again after {took:?}");
+    }
     let mut all = Vec::new();
     for writer in writers {
         all.push(writer.finish().await);
@@ -1074,6 +1254,36 @@ async fn shards_move_at_random_under_load() {
         }
     }
     summary("stress: every write", waits);
+    // Each subscription went on through the moves: no gap in its revisions, and it told of every
+    // acknowledged write.
+    let mut uncovered = 0;
+    let mut gaps = 0;
+    for (n, (first, writes)) in first_results.iter().zip(&all).enumerate() {
+        let id = format!("sub-{n}");
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut frames = vec![first.clone()];
+            frames.extend(member.updates(&id));
+            let told = written_in(&frames);
+            if writes.acked.iter().all(|(w, _, _)| told.contains(w)) {
+                break;
+            }
+            if Instant::now() >= until {
+                uncovered += 1;
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        let mut revision = first["revision"].as_u64().unwrap_or(0);
+        for update in member.updates(&id) {
+            let r = update["revision"].as_u64().unwrap_or(0);
+            if r != revision + 1 {
+                gaps += 1;
+            }
+            revision = r;
+        }
+    }
+    println!("stress: {uncovered} subscriptions did not tell of every acknowledged write, {gaps} revision gaps");
     let totals = totals.lock().unwrap().clone();
     let held: Vec<f64> = totals.iter().map(|(_, h)| *h as f64).collect();
     let total: Vec<f64> = totals.iter().map(|(t, _)| *t as f64).collect();
@@ -1103,4 +1313,78 @@ async fn shards_move_at_random_under_load() {
     let _ = PathBuf::new();
     assert_eq!(lost, 0, "acknowledged writes are gone");
     assert_eq!(doubled, 0, "writes are on a perspective twice");
+    if env_count("STRESS_KILL", 0) == 0 {
+        assert_eq!(uncovered, 0, "a subscription missed acknowledged writes");
+        assert_eq!(gaps, 0, "a subscription has a gap in its revisions");
+    }
+}
+
+/// A large perspective moves under a write loop: the size of the archive, the move time, and
+/// the wait the client sees. `LARGE_LINKS` sets the size (default 100000).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement: LARGE_LINKS; run by name"]
+async fn a_large_shard_moves_under_load() {
+    let links = env_count("LARGE_LINKS", 100_000);
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let gateway = fleet.gateway(true).await;
+    let member = Arc::new(
+        Client::open(
+            &format!(
+                "ws://127.0.0.1:{}/api/v1/ws?token=member",
+                gateway.addr.port()
+            ),
+            Some(format!("acme.{BASE_DOMAIN}")),
+        )
+        .await
+        .unwrap(),
+    );
+    let p = member.create_perspective("large").await;
+    let loading = Instant::now();
+    let chunk = 2_000;
+    for from in (0..links).step_by(chunk) {
+        let batch: Vec<Value> = (from..(from + chunk).min(links))
+            .map(|n| {
+                json!({"source": format!("test://bulk/{n}"), "predicate": "test://has",
+                    "target": format!("test://payload/{n}-{}", "x".repeat(40))})
+            })
+            .collect();
+        member
+            .ok("perspective.addLinks", json!({"uuid": p, "links": batch}))
+            .await;
+    }
+    println!("large: {links} links loaded in {:?}", loading.elapsed());
+    let writer = Writer::start(member.clone(), p.clone());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let report = fleet.mover().move_shard(&p, "acme-b").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let writes = writer.finish().await;
+    match &report {
+        Ok(r) => println!("large: moved: {r:?}"),
+        Err(e) => println!("large: the move failed: {e}"),
+    }
+    let longest = writes
+        .acked
+        .iter()
+        .map(|(_, _, took)| took.as_secs_f64() * 1000.0)
+        .fold(0.0, f64::max);
+    let present = member.written(&p).await;
+    let lost = writes
+        .acked
+        .iter()
+        .filter(|(n, _, _)| !present.contains_key(n))
+        .count();
+    println!(
+        "large: {} writes acknowledged, {} failed, {lost} lost; the longest write took {longest:.0} ms",
+        writes.acked.len(),
+        writes.failed.len()
+    );
+    let total = member
+        .ok("perspective.queryLinks", json!({"uuid": p}))
+        .await
+        .as_array()
+        .map_or(0, Vec::len);
+    println!("large: {total} links on the perspective after the move");
+    report.expect("the move");
+    assert_eq!(lost, 0);
+    assert_eq!(total, links + present.len());
 }

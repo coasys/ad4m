@@ -132,16 +132,32 @@ pub async fn import(
 }
 
 /// Removes the exported perspective from this executor and opens its gate again: the move has
-/// finished and the other side holds it.
+/// finished and the other side holds it. The answer comes after the perspective's store is
+/// closed (its background tasks have ended and nothing holds a clone of the store), so the
+/// perspective can come back to this executor at once.
 pub async fn release(uuid: &str) -> Result<(), String> {
     if !gate::is_closed(uuid) {
         return Err(format!(
             "the gate of {uuid} is open: release only follows an export"
         ));
     }
-    perspectives::remove_perspective(uuid)
+    let instance = perspectives::remove_perspective(uuid)
         .await
         .ok_or_else(|| format!("Perspective {uuid} not found"))?;
+    let watch = instance.sparql_store.open_watch();
+    drop(instance);
+    let end = Instant::now() + CLOSE_LIMIT;
+    while watch.is_open() {
+        if Instant::now() >= end {
+            return Err(format!(
+                "the store of {uuid} is still open {CLOSE_LIMIT:?} after its removal"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     gate::reopen(uuid);
     Ok(())
 }
+
+/// How long `release` waits for the store of a removed perspective to close.
+const CLOSE_LIMIT: Duration = Duration::from_secs(30);

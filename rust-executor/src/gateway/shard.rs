@@ -40,7 +40,7 @@ use super::{Forward, GatewayError};
 use crate::api::guards::IdParam;
 use crate::directory::client::DirectoryClient;
 use crate::directory::{DirectoryReply, DirectoryRequest, ShardState, ShardView};
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
@@ -72,7 +72,9 @@ pub struct ShardStats {
     pub holds: AtomicU64,
     /// Subscriptions opened again on a new instance.
     pub resubscribes: AtomicU64,
-    /// Updates of a subscription that were dropped (not from its instance).
+    /// Updates a subscription got from an instance it has left (sent before the move, arriving
+    /// after the whole result of the new instance): the whole result covers them, so they are
+    /// dropped.
     pub dropped_updates: AtomicU64,
 }
 
@@ -196,6 +198,8 @@ struct Sess {
     watch: Mutex<Option<Value>>,
     subs: Mutex<HashMap<String, Sub>>,
     ended: CancellationToken,
+    /// Instances whose socket ended: a task of `serve` opens their live queries again.
+    lost_tx: mpsc::UnboundedSender<String>,
 }
 
 /// What came of one try of a call on one backend.
@@ -215,6 +219,7 @@ async fn serve(
 ) {
     let (mut client_tx, mut client_rx) = socket.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (lost_tx, mut lost_rx) = mpsc::unbounded_channel::<String>();
     let sess = Arc::new(Sess {
         front,
         home: home.clone(),
@@ -226,7 +231,22 @@ async fn serve(
         watch: Mutex::new(None),
         subs: Mutex::new(HashMap::new()),
         ended: CancellationToken::new(),
+        lost_tx,
     });
+    {
+        let sess = sess.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    instance = lost_rx.recv() => match instance {
+                        Some(instance) => sess.reopen_queries(&instance).await,
+                        None => break,
+                    },
+                    _ = sess.ended.cancelled() => break,
+                }
+            }
+        });
+    }
     sess.adopt(&home, upstream).await;
     let writer = {
         let ended = sess.ended.clone();
@@ -337,8 +357,8 @@ impl Sess {
         format!("g{}", self.seq.fetch_add(1, Relaxed))
     }
 
-    /// A backend socket ended: its calls in flight are lost. The home ending ends the client's
-    /// socket as the per-instance gateway does (1012: connect again).
+    /// A backend socket ended: its calls in flight are lost, and its live queries are opened
+    /// again on the instance that holds the perspective now.
     async fn lost(self: &Arc<Self>, instance: &str, backend: &Arc<Backend>) {
         {
             let mut backends = self.backends.lock().await;
@@ -354,11 +374,28 @@ impl Sess {
             .lock()
             .unwrap()
             .retain(|_, (to, _)| to != instance);
-        if instance == self.home && !self.ended.is_cancelled() {
-            let _ = self.out.send(Message::Close(Some(CloseFrame {
-                code: 1012,
-                reason: "the instance moves".into(),
-            })));
+        if self.ended.is_cancelled() {
+            return;
+        }
+        // The client's socket stays open: the next call dials the instance again.
+        let _ = self.lost_tx.send(instance.to_string());
+    }
+
+    /// Opens the live queries that were on `instance` again where their perspectives are now (an
+    /// instance that restarts answers once its node has started it).
+    async fn reopen_queries(self: &Arc<Self>, instance: &str) {
+        let mut uuids: Vec<String> = self
+            .subs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.instance == instance)
+            .map(|s| s.uuid.clone())
+            .collect();
+        uuids.sort();
+        uuids.dedup();
+        for uuid in uuids {
+            self.resubscribe(&uuid, instance).await;
         }
     }
 
