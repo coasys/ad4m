@@ -12,6 +12,12 @@ publish = false
 name = "identity-store"
 path = "src/main.rs"
 
+[features]
+default = []
+# A clock the tests move forward while the binary runs: `serve --clock-offset <seconds>` and
+# `GET`/`POST /v1/test/clock`. Tests only; never in a release image.
+test-clock = []
+
 [dependencies]
 ad4m-hash-chain = { path = "../ad4m-hash-chain", features = ["sqlite"] }
 ad4m-identity-core = { path = "../ad4m-identity-core", features = ["build", "stored-fold"] }

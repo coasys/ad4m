@@ -35,6 +35,8 @@ pub mod private;
 pub mod request;
 pub mod request_box;
 pub mod routes;
+#[cfg(feature = "test-clock")]
+pub mod test_clock;
 pub mod transfer;
 pub mod vouch;
 

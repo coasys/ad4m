@@ -26,6 +26,9 @@
 //! | `VOUCH_KEYS` | none | comma-separated vouching multikeys; empty: the key at `{IDENTITY_SERVICES}/api/vouch/key` |
 //! | `VOUCH_REQUIRED` | `false` | `true`: a new log needs a vouching token (`403 vouch-required`); needs `IDENTITY_SERVICES` |
 //!
+//! `serve` takes no option. A build with the `test-clock` feature (tests only) takes
+//! `serve --clock-offset <seconds>` and serves `/v1/test/clock` (see `test_clock.rs`).
+//!
 //! `serve` sweeps expired inbox messages and requests every minute.
 //! On start, `serve` prints `identity-store listening on http://<addr> store-key <multikey>`.
 
@@ -33,7 +36,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use identity_store::{
-    db::Db, router, system_clock, transfer, Settings, Store, StoreKey, SWEEP_EVERY_S,
+    db::Db, router, system_clock, transfer, Clock, Settings, Store, StoreKey, SWEEP_EVERY_S,
 };
 
 fn env_or(name: &str, default: &str) -> String {
@@ -108,12 +111,32 @@ fn settings() -> Result<Settings, String> {
     Ok(settings)
 }
 
-async fn serve() -> Result<(), String> {
+/// The clock `serve` runs on, and the routes that move it (none in a default build, which
+/// takes no option).
+#[cfg(not(feature = "test-clock"))]
+fn serve_clock(args: &[String]) -> Result<(Clock, Option<axum::Router>), String> {
+    if args.is_empty() {
+        Ok((system_clock(), None))
+    } else {
+        Err("serve takes no option".into())
+    }
+}
+
+/// With the `test-clock` feature: `--clock-offset <seconds>` and the routes of `test_clock`.
+#[cfg(feature = "test-clock")]
+fn serve_clock(args: &[String]) -> Result<(Clock, Option<axum::Router>), String> {
+    let clock =
+        identity_store::test_clock::TestClock::new(identity_store::test_clock::offset_of(args)?);
+    Ok((clock.clock(), Some(clock.router())))
+}
+
+async fn serve(args: &[String]) -> Result<(), String> {
+    let (clock, clock_routes) = serve_clock(args)?;
     let key_path = PathBuf::from(env_or("IDENTITY_STORE_KEY", "store-key"));
     let key = StoreKey::load_or_create(&key_path).map_err(|e| e.to_string())?;
     let db = Db::open(env_or("IDENTITY_STORE_DB", "identity-store.sqlite"))
         .map_err(|e| format!("{:?}", e.body))?;
-    let store = Store::new(db, key, system_clock(), settings()?);
+    let store = Store::new(db, key, clock, settings()?);
     let listen = env_or("IDENTITY_STORE_LISTEN", "0.0.0.0:8080");
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -134,7 +157,11 @@ async fn serve() -> Result<(), String> {
             }
         }
     });
-    axum::serve(listener, router(store))
+    let app = match clock_routes {
+        Some(routes) => router(store).merge(routes),
+        None => router(store),
+    };
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|e| e.to_string())
@@ -228,7 +255,7 @@ async fn main() -> ExitCode {
     let command = args.first().map_or("serve", String::as_str);
     let rest = args.get(1..).unwrap_or_default();
     let result = match command {
-        "serve" => serve().await.map(|()| ExitCode::SUCCESS),
+        "serve" => serve(rest).await.map(|()| ExitCode::SUCCESS),
         "keygen" => keygen().map(|()| ExitCode::SUCCESS),
         "export" => export(rest),
         "import" => import(rest),
