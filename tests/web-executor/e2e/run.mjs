@@ -1068,6 +1068,7 @@ const cases = [
       await waitFor('client promise', () => c(() => globalThis.connectE2E.ready()));
 
       await page.locator('[aria-label="Open settings"]').click();
+      await page.locator('[data-testid=tab-ai]').click();
       await page.locator('[data-testid=ai-section]').waitFor({ timeout: 10000 });
       await page.locator('[data-testid=ai-scan]').click();
       // The detect probes run from the Worker against this machine's loopback ports.
