@@ -7,7 +7,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use ad4m_hash_chain::{encode_ed25519_multikey, encode_proof_value};
-use ad4m_identity_core::{signing_bytes, Event, HeadStatement, LINK_DOMAIN};
+use ad4m_identity_core::build::{cosign, incept_human, revoke};
+use ad4m_identity_core::{
+    commitment, derive_scid, did_of, event_hash, fold, signing_bytes,
+    x25519_multikey_of, x25519_secret_of_ed25519, DeviceKey, Event, HeadStatement, KeyLife,
+    LINK_DOMAIN,
+};
 use ed25519_dalek::SigningKey;
 use rust_executor::identity::types::SignedHead;
 use rust_executor::types::Link;
@@ -132,6 +137,45 @@ pub fn foreign_link(key: &SigningKey, target: &str, anchor: Option<u64>) -> Valu
         "data": serde_json::to_value(&data).expect("link to JSON"),
         "proof": proof,
     })
+}
+
+/// A real KEL: `m0`'s human incept listing device `d1`, then — when `revoked`
+/// — the master's `revoke` of `d1` at seq 1. The events are the ones
+/// `identityLog` answers; `fold` re-verifies them in the cache.
+pub fn kel(store: &SigningKey, master_seed: u8, device_seed: u8, revoked: bool) -> Log {
+    let master = key(master_seed);
+    let next_master = key(master_seed + 1);
+    let device_key = key(device_seed);
+    let device = DeviceKey {
+        id: "d1".into(),
+        sign: multikey(&device_key),
+        enc: x25519_multikey_of(&x25519_secret_of_ed25519(&device_key)),
+        life: KeyLife::Standing,
+    };
+    let next = commitment(
+        &multikey(&next_master),
+        "a-next-salt-0123", // 16 bytes, as spec rule K13 wants
+    );
+    let mut e0 = incept_human(&master, next, vec![device]).expect("incept");
+    cosign(&mut e0, "d1", &device_key).expect("cosign");
+    let scid = derive_scid(&e0).expect("scid");
+    if revoked {
+        let chain = fold(std::slice::from_ref(&e0)).expect("the incept folds");
+        let e1 = revoke(&chain, &master, &["d1".to_string()], None).expect("revoke");
+        let hash = event_hash(&e1).expect("event hash");
+        Log {
+            did: did_of(&scid),
+            events: vec![e0, e1],
+            head: store_head(store, &scid, 1, &hash),
+        }
+    } else {
+        let hash = event_hash(&e0).expect("event hash");
+        Log {
+            did: did_of(&scid),
+            events: vec![e0],
+            head: store_head(store, &scid, 0, &hash),
+        }
+    }
 }
 
 /// A `SignedHead` of `scid` at `seq`/`hash` signed by the store key the seed

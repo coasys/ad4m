@@ -30,6 +30,10 @@
 //   Calls in flight on the old leader fail with the close, as on any dropped socket. Live
 //   query subscriptions are per connection in the core: whoever holds one must subscribe
 //   again on `onReconnect` (the same rule as a native socket drop).
+// - Crashes: each tab also holds a lifetime lock (`lockName:f:<tab>`). The leader keeps a
+//   pending request on it per follower that connects; the grant is the drop signal a
+//   crashed tab cannot send (`gone` covers a clean close). A leader whose own Worker
+//   died releases the lead lock and follows again — the lock must not outlive the Worker.
 //
 // Limits:
 // - A leader kept in the bfcache (`pagehide` with `persisted`) or frozen keeps the lock and the
@@ -416,14 +420,24 @@ class FollowerServer {
   #id: string
   #host: WorkerHost
   #post: (message: object) => void
-  #conns = new Map<string, number>()
+  #locks: LocksLike | null
+  #lockName: string
+  #conns = new Map<string, { local: number; end: SocketEnd }>()
+  // A crashed follower sends no `gone` (that needs a clean close): each tab holds a
+  // lifetime lock `lockName:f:<tab>` and the leader keeps a pending request on it.
+  // The browser grants that request exactly when the tab's lock goes — crash or
+  // close — which is the drop signal. A `gone` only beats it to it.
+  #watched = new Map<string, AbortController>()
   /** This Worker's `executor.status`, announced so a follower can compare builds. */
   build: { version: string | null; commit: string | null } | null = null
 
-  constructor(id: string, host: WorkerHost, post: (message: object) => void) {
+  constructor(id: string, host: WorkerHost, post: (message: object) => void,
+    locks: LocksLike | null, lockName: string) {
     this.#id = id
     this.#host = host
     this.#post = post
+    this.#locks = locks
+    this.#lockName = lockName
   }
 
   get served(): number { return this.#conns.size }
@@ -435,8 +449,33 @@ class FollowerServer {
     })
   }
 
+  #watch(tab: string): void {
+    if (!this.#locks || this.#watched.has(tab)) return
+    const control = new AbortController()
+    this.#watched.set(tab, control)
+    // Requested after the follower's own request (it went out before its `connect`),
+    // so this grant can only mean the follower's lock was released, not that it was
+    // never taken.
+    this.#locks.request(`${this.#lockName}:f:${tab}`, { signal: control.signal }, async () => {
+      this.#watched.delete(tab)
+      this.dropTab(tab)
+    }).catch(() => {})
+  }
+
+  /** Every connection `tab` opened ends: it closed (`gone`) or its lock went (crash). */
+  dropTab(tab: string): void {
+    const prefix = `${tab}\u0000`
+    for (const [k, conn] of [...this.#conns]) {
+      if (!k.startsWith(prefix)) continue
+      // `end.ended` is also what posts the follower's `closed`; `_close` then
+      // detaches the Worker connection (the Worker's own `closed` finds it gone).
+      conn.end.ended(CLOSE_LEADER_CHANGED, 'the follower tab is gone', true)
+      this.#host._close(conn.local, true)
+    }
+  }
+
   receive(m: any): void {
-    const key = `${m.tab} ${m.cid}`
+    const key = `${m.tab}\u0000${m.cid}`
     switch (m.t) {
       case 'hello': this.announce(); break
       case 'connect': {
@@ -449,40 +488,39 @@ class FollowerServer {
           this.#post({ t: 'closed', from: this.#id, to, cid, code: 1008, reason: 'the connect carried no token' })
           break
         }
-        const local = this.#host._register({
+        const end: SocketEnd = {
           deliver: (text) => this.#post({ t: 'frame', from: this.#id, to, cid, text }),
           ended: (code, reason) => {
             this.#conns.delete(key)
             this.#post({ t: 'closed', from: this.#id, to, cid, code, reason })
           },
-        })
+        }
+        const local = this.#host._register(end)
         if (local === null) {
           this.#post({ t: 'closed', from: this.#id, to, cid, code: this.#host.deadCode, reason: this.#host.deadReason ?? 'the web executor is dead' })
         } else {
-          this.#conns.set(key, local)
+          this.#conns.set(key, { local, end })
           this.#host._connect(local, m.token)
+          this.#watch(to)
         }
         break
       }
       case 'send': {
-        const local = this.#conns.get(key)
-        if (local !== undefined) this.#host._send(local, m.text)
+        const conn = this.#conns.get(key)
+        if (conn !== undefined) this.#host._send(conn.local, m.text)
         break
       }
       case 'close': {
-        const local = this.#conns.get(key)
-        if (local === undefined) break
+        const conn = this.#conns.get(key)
+        if (conn === undefined) break
         this.#conns.delete(key)
-        this.#host._close(local, true)
+        this.#host._close(conn.local, true)
         break
       }
       case 'gone': {
-        const prefix = `${m.tab} `
-        for (const [k, local] of [...this.#conns]) {
-          if (!k.startsWith(prefix)) continue
-          this.#conns.delete(k)
-          this.#host._close(local, true)
-        }
+        this.#watched.get(m.tab)?.abort()
+        this.#watched.delete(m.tab)
+        this.dropTab(m.tab)
         break
       }
       case 'call': {
@@ -499,7 +537,9 @@ class FollowerServer {
   /** The leader stops: followers learn it, then the Worker connections close. */
   stop(): void {
     this.#post({ t: 'bye', from: this.#id })
-    for (const local of this.#conns.values()) this.#host._close(local, true)
+    for (const control of this.#watched.values()) control.abort()
+    this.#watched.clear()
+    for (const conn of this.#conns.values()) this.#host._close(conn.local, true)
     this.#conns.clear()
   }
 }
@@ -517,7 +557,7 @@ export function startTab(options: TabOptions): Tab {
   const post = (message: object) => { if (role !== 'closed') channel.postMessage(message) }
 
   let role: TabRole = 'follower'
-  const remote = new RemoteBackend(id, post)
+  let remote = new RemoteBackend(id, post)
   let backend: SocketBackend = remote
   let leader: Leader | null = null
   /** The host `startLeader` is booting, from its creation until this tab leads. */
@@ -547,6 +587,10 @@ export function startTab(options: TabOptions): Tab {
   let stealCancelled = false
   let lockAbort = new AbortController()
   let unresponsive = false
+  let releaseLifeLock: (() => void) | null = null
+  /** The lifetime lock's own controller: `lockAbort` is aborted and remade on every lock
+   *  transition, this one only when the tab closes — the lock outlives every leadership change. */
+  const lifeAbort = new AbortController()
   let leadingHooks!: { resolve: () => void; reject: (e: Error) => void }
   const leading = new Promise<void>((resolve, reject) => { leadingHooks = { resolve, reject } })
   leading.catch(() => {})
@@ -682,6 +726,8 @@ export function startTab(options: TabOptions): Tab {
       channel.close()
       clearInterval(liveness)
       lockAbort.abort()
+      lifeAbort.abort()
+      releaseLifeLock?.()
       leadingHooks.reject(new Error('this tab closed before it led'))
       // The lock goes only after the Worker stopped: the next leader must not open the store
       // (OPFS SAHPool: one owner) while this Worker still holds it.
@@ -966,7 +1012,7 @@ export function startTab(options: TabOptions): Tab {
     remote.end(CLOSE_LEADER_CHANGED, 'this tab now leads the web executor', started.host)
     if (booting !== started.host) attach(started.host)
     booting = null
-    server = new FollowerServer(id, started.host, post)
+    server = new FollowerServer(id, started.host, post, locks ?? null, lockName)
     server.build = build
     role = 'leader'
     stealing = false
@@ -974,7 +1020,14 @@ export function startTab(options: TabOptions): Tab {
     leadingHooks.resolve()
     notify()
     leaderChanged()
-    await held
+    // A dead Worker answers nothing ever again: stop leading so the lock goes to a
+    // tab that boots one. Without it the lock outlives the Worker and no tab leads
+    // while this page stays open (a crash of the tab itself releases it anyway).
+    const death = started.host.dead.then(() => {
+      if (role !== 'leader' || leader !== started) return
+      demote('the Worker died')
+    })
+    await Promise.race([held, death])
     holdingLock = false
   }
 
@@ -1010,6 +1063,11 @@ export function startTab(options: TabOptions): Tab {
     else remote.receive(m)
   }
 
+  // Held for this tab's life: the leader's pending request on it grants when the tab
+  // is gone — the crash signal `gone` cannot send. Requested before `hello` so it is
+  // first in the queue and can only ever be granted to this tab before the watch.
+  locks?.request(`${lockName}:f:${id}`, { signal: lifeAbort.signal },
+    () => new Promise<void>((resolve) => { releaseLifeLock = resolve })).catch(() => {})
   requestLock(false)
   post({ t: 'hello', tab: id })
   return tab
