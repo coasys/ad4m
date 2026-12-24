@@ -316,6 +316,22 @@ describe("Multi-User Simple integration tests", () => {
 
             console.log("✅ Last seen timestamp is recent:", diffSeconds, "seconds ago");
         });
+
+        it("leaves no client of the stopped person executor redialling after a mint", async () => {
+            // `mint` stops the person's executor before it returns. A client it left open on
+            // that executor redials the dead port (first retry after 500 ms) and logs a
+            // "WebSocket error" each time; the 2 s window holds the first two retries.
+            const errors = sinon.spy(console, "error");
+            try {
+                await createTestUser("no-redial@example.com");
+                const afterMint = errors.callCount;
+                await sleep(2000);
+                const redials = errors.getCalls().slice(afterMint).filter((c) => c.args[0] === "WebSocket error:");
+                expect(redials.length, "WebSocket errors after mint returned").to.equal(0);
+            } finally {
+                errors.restore();
+            }
+        });
     });
 
 
