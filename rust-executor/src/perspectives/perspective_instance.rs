@@ -4200,7 +4200,7 @@ impl PerspectiveInstance {
             } else {
                 desired
             };
-            strategy
+            let mut add = strategy
                 .diff(
                     &current_entries,
                     current_members,
@@ -4209,7 +4209,33 @@ impl PerspectiveInstance {
                     &agent_did,
                     now_ms,
                 )
-                .add
+                .add;
+            // A Shared save reorders what peers see (the Shared entries above). It
+            // must also reorder what this agent sees, which includes its Local
+            // entries: one of them can be newer than the Shared entry that is
+            // still right, and read with the new Shared entries it closes a cycle.
+            // Write a Shared entry for every member whose predecessor is wrong in
+            // either view. A Shared reorder replaces an earlier private reorder.
+            if !appended && status == LinkStatus::Shared {
+                let written: std::collections::HashSet<String> =
+                    add.iter().map(|entry| entry.item.clone()).collect();
+                let all_view = strategy
+                    .diff(
+                        &stamp_entries,
+                        current_members,
+                        desired,
+                        predicate,
+                        &agent_did,
+                        now_ms,
+                    )
+                    .add;
+                add.extend(
+                    all_view
+                        .into_iter()
+                        .filter(|entry| !written.contains(&entry.item)),
+                );
+            }
+            add
         };
 
         if entries.is_empty() {

@@ -22,6 +22,10 @@ impl PerspectiveInstance {
     /// entries, so it does not follow a position peers never store. A Local
     /// append still uses every member and every entry.
     ///
+    /// A new member is a leaf, so an append cannot close a cycle. After a private
+    /// (Local) reorder it lands behind the last member of the Shared order, which
+    /// can differ from the last member this agent sees.
+    ///
     /// Every member with no entry gets one, then `item`. A pointer whose
     /// `after` is a raw member is not reachable from the head, so an append
     /// that only names that member hangs off an address the head cannot
@@ -1610,6 +1614,210 @@ mod tests {
             "A follows Z, so a timestamp fallback cannot pass: {a_entry:?}"
         );
         assert_eq!(a_status, Some(LinkStatus::Shared));
+    }
+
+    async fn save_children(
+        perspective: &mut PerspectiveInstance,
+        parent: &str,
+        children: &[&str],
+        local: bool,
+    ) {
+        perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: Some(local),
+                    action: Action::CollectionSetter,
+                }],
+                parent.to_string(),
+                children
+                    .iter()
+                    .map(|child| Parameter {
+                        name: "value".to_string(),
+                        value: serde_json::Value::String(child.to_string()),
+                    })
+                    .collect(),
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("save {children:?} (local {local}) on {parent}: {e}"));
+    }
+
+    /// Both views of a collection after a Shared save: what peers walk (the Shared
+    /// links only) and what this agent reads (every status). Both must be the
+    /// saved order.
+    async fn assert_both_views(perspective: &PerspectiveInstance, parent: &str, saved: &[&str]) {
+        let saved: Vec<String> = saved.iter().map(|child| child.to_string()).collect();
+        assert_eq!(
+            chain_of_status(perspective, parent, &LinkStatus::Shared).await,
+            Ok(saved.clone()),
+            "peers walk the saved order from the Shared links"
+        );
+        assert_eq!(
+            read_ordered_children(perspective, parent).await,
+            saved,
+            "this agent reads the saved order over all statuses"
+        );
+    }
+
+    async fn ordered_parent_with(
+        perspective: &mut PerspectiveInstance,
+        parent: &str,
+        children: &[&str],
+    ) {
+        create_ordered_parent(perspective, parent).await;
+        for child in children {
+            // The setup creates `a`, `b` and `c`; a read hydrates only members
+            // that exist as `Child` records.
+            if !["we://a", "we://b", "we://c"].contains(child) {
+                create_ordered_child(perspective, child).await;
+            }
+            add_ordered_member(perspective, parent, child).await;
+        }
+    }
+
+    /// A Local reorder, then a Shared reorder. The Shared diff reads only Shared
+    /// entries, so it did not rewrite a member whose Shared position was already
+    /// right, and a newer Local entry for that member stayed. For `[A, B, C, D]`,
+    /// Local `[B, A, C, D]` (A after B) and Shared `[A, C, B, D]` (B after C, C
+    /// after A) read A after B after C after A: a cycle.
+    #[tokio::test]
+    async fn a_shared_reorder_after_a_local_reorder_leaves_no_cycle() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/local-then-shared-reorder";
+        ordered_parent_with(
+            &mut perspective,
+            parent,
+            &["we://a", "we://b", "we://c", "we://d"],
+        )
+        .await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://b", "we://a", "we://c", "we://d"],
+            true,
+        )
+        .await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://a", "we://c", "we://b", "we://d"],
+            false,
+        )
+        .await;
+        assert_both_views(
+            &perspective,
+            parent,
+            &["we://a", "we://c", "we://b", "we://d"],
+        )
+        .await;
+    }
+
+    /// A private reorder to `[C, B, A]`, then a Shared save of `[B, A, C]`: every
+    /// member's predecessor changes in the Shared view, and both views read the
+    /// saved order.
+    #[tokio::test]
+    async fn a_shared_save_replaces_an_earlier_private_reorder() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shared-replaces-private";
+        ordered_parent_with(&mut perspective, parent, &["we://a", "we://b", "we://c"]).await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://c", "we://b", "we://a"],
+            true,
+        )
+        .await;
+        assert_eq!(
+            read_ordered_children(&perspective, parent).await,
+            ["we://c", "we://b", "we://a"],
+            "the private reorder shows to this agent"
+        );
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://b", "we://a", "we://c"],
+            false,
+        )
+        .await;
+        assert_both_views(&perspective, parent, &["we://b", "we://a", "we://c"]).await;
+    }
+
+    /// A Shared save that equals the Shared view and differs only from the Local
+    /// one still writes entries: after a private reorder, saving `[A, B, C]`
+    /// again makes both views `[A, B, C]`.
+    #[tokio::test]
+    async fn a_shared_save_equal_to_the_shared_view_undoes_a_private_reorder() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shared-equals-shared-view";
+        ordered_parent_with(&mut perspective, parent, &["we://a", "we://b", "we://c"]).await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://c", "we://b", "we://a"],
+            true,
+        )
+        .await;
+        let before = ordering_links_with_status(&perspective, parent).await.len();
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://a", "we://b", "we://c"],
+            false,
+        )
+        .await;
+        assert!(
+            ordering_links_with_status(&perspective, parent).await.len() > before,
+            "the save writes Shared entries although the Shared view already matched"
+        );
+        assert_both_views(&perspective, parent, &["we://a", "we://b", "we://c"]).await;
+    }
+
+    /// Random Local and Shared saves of 4 to 6 members: after every Shared save,
+    /// both views equal the saved order, and after every save this agent's read
+    /// equals it. The random numbers come from a fixed seed, so a failure repeats.
+    #[tokio::test]
+    async fn random_local_and_shared_saves_keep_both_views_equal_to_the_saved_order() {
+        let mut state: u64 = 0x2355_c0ff_ee12_3457;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..6 {
+            let count = 4 + (next() % 3) as usize;
+            let members: Vec<String> = (0..count).map(|i| format!("we://m{round}-{i}")).collect();
+            let refs: Vec<&str> = members.iter().map(String::as_str).collect();
+            let mut perspective = ordered_collection_perspective().await;
+            let parent = format!("we://parent/random-saves-{round}");
+            ordered_parent_with(&mut perspective, &parent, &refs).await;
+            for step in 0..8 {
+                // A Fisher-Yates shuffle of the members.
+                let mut order = members.clone();
+                for i in (1..order.len()).rev() {
+                    order.swap(i, (next() % (i as u64 + 1)) as usize);
+                }
+                let local = next() % 2 == 0;
+                let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
+                save_children(&mut perspective, &parent, &order_refs, local).await;
+                assert_eq!(
+                    read_ordered_children(&perspective, &parent).await,
+                    order,
+                    "round {round} step {step}: this agent reads the saved order (local {local})"
+                );
+                if !local {
+                    assert_eq!(
+                        chain_of_status(&perspective, &parent, &LinkStatus::Shared).await,
+                        Ok(order),
+                        "round {round} step {step}: peers walk the saved order"
+                    );
+                }
+            }
+        }
     }
 
     fn store_uncounted_shared_link(
