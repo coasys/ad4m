@@ -1466,19 +1466,9 @@ pub async fn run_interpretation_with_harness_and_model(
         Some(shown.counts(dedup_on_drain)),
     );
 
-    // Build per-class propose shapes from the perspective's SHACL classes,
-    // filtered to the class-name set the caller passed as `shapes`. Any
-    // class in `shapes` that isn't a registered SHACL subject class is
-    // skipped — the propose-write surface only makes sense for classes
-    // with constructors + setters.
-    let all_shacl_classes = crate::mcp::shacl::load_classes(perspective).await;
-    let requested_class_names: HashMap<String, ()> = shapes
+    let offered_classes = offered_shacl_classes(perspective, shapes).await;
+    let propose_shapes: Vec<_> = offered_classes
         .iter()
-        .map(|s| (class_label(&s.target_class, shapes), ()))
-        .collect();
-    let propose_shapes: Vec<_> = all_shacl_classes
-        .iter()
-        .filter(|c| requested_class_names.contains_key(&c.name))
         .map(class_propose_shape_from_shacl)
         .collect();
 
@@ -1517,11 +1507,6 @@ pub async fn run_interpretation_with_harness_and_model(
     // overlay) and never touched `extintention_propose_create`. Filtering
     // down to the ~2 classes × ~3 read verbs the pass actually needs
     // forces the LLM through the propose-write wrappers below.
-    let offered_classes: Vec<_> = all_shacl_classes
-        .iter()
-        .filter(|c| requested_class_names.contains_key(&c.name))
-        .cloned()
-        .collect();
     let ad4m_filtered: Arc<dyn ToolProvider> = Arc::new(FilteredProvider::new(
         ad4m_bound,
         offered_class_tools(&offered_classes),
@@ -1666,6 +1651,33 @@ pub async fn run_interpretation_with_harness_and_model(
 /// Which AD4M tools a pass sees: the read tools generated for `offered` classes, by exact
 /// name. Not a name prefix: offered classes come from graph state neighbourhood peers write,
 /// and a class named `List` would otherwise admit the static `list_perspectives`.
+/// The SHACL classes a harness pass offers for `shapes`: each loaded by its
+/// own target class IRI and named by its pass label. A bare name reads the
+/// class with the least IRI, which can be a namesake the adoption rules
+/// removed. A class whose label is its IRI (two offered classes share the
+/// name) is not offered, since an IRI is no tool name. A class in `shapes`
+/// with no stored SHACL shape is skipped.
+async fn offered_shacl_classes(
+    perspective: &PerspectiveInstance,
+    shapes: &[ModelShape],
+) -> Vec<crate::mcp::shacl::ShaclClass> {
+    let mut offered = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let label = class_label(&shape.target_class, shapes);
+        if label != super::graph::class_local_name(&shape.target_class) {
+            continue;
+        }
+        if let Some(mut class) =
+            crate::mcp::shacl::load_class(perspective, &shape.target_class).await
+        {
+            class.name_lower = label.to_lowercase();
+            class.name = label;
+            offered.push(class);
+        }
+    }
+    offered
+}
+
 fn offered_class_tools(
     offered: &[crate::mcp::shacl::ShaclClass],
 ) -> impl Fn(&ToolSchema) -> bool + Send + Sync + 'static {
@@ -2175,6 +2187,49 @@ mod tests {
     use crate::perspectives::interpretation::*;
     use crate::perspectives::interpretation_test_support::*;
     use crate::types::{AITask, Link};
+
+    /// With `a://Task` removed by its `never` rule and `b://Task` offered, the
+    /// harness offers `b://Task`'s schema under the label `Task`, not the
+    /// namesake's that the bare name reads.
+    #[tokio::test]
+    async fn the_harness_offers_the_kept_class_not_its_namesake() {
+        let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+        let task = |ns: &str, extra: &[&str]| -> crate::perspectives::shacl_parser::SHACLShape {
+            let mut properties = vec![serde_json::json!(
+                {"path": format!("{ns}title"), "name": "title", "max_count": 1}
+            )];
+            for name in extra {
+                properties.push(serde_json::json!(
+                    {"path": format!("{ns}{name}"), "name": name, "max_count": 1}
+                ));
+            }
+            serde_json::from_value(serde_json::json!({
+                "target_class": format!("{ns}Task"),
+                "constructor_actions": [
+                    {"action": "addLink", "source": "this", "predicate": format!("{ns}kind"),
+                     "target": format!("{ns}task")}
+                ],
+                "properties": properties,
+            }))
+            .unwrap()
+        };
+        perspective
+            .register_shapes(vec![task("a://", &[]), task("b://", &["done"])], &ctx)
+            .await
+            .unwrap();
+        let kept = (*perspective.get_shape("b://Task").unwrap()).clone();
+
+        let offered = offered_shacl_classes(&perspective, &[kept]).await;
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "Task");
+        let mut names: Vec<_> = offered[0]
+            .properties
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["done", "title"]);
+    }
 
     #[tokio::test]
     async fn strip_noop_updates_drops_same_value_upsert_keeps_real_change() {

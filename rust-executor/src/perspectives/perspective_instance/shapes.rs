@@ -71,6 +71,35 @@ fn is_adoption(predicate: &Option<String>) -> bool {
     predicate.as_deref() == Some(ADOPTION_PREDICATE)
 }
 
+/// The node `links` name as `target_class`'s current shape, as the parser
+/// and the pass choose it (a class points at two nodes while a move syncs).
+fn current_node<'a>(
+    target_class: &str,
+    links: impl IntoIterator<Item = &'a Link>,
+) -> Option<&'a str> {
+    current_shape_uri(
+        links
+            .into_iter()
+            .filter(|l| l.source == target_class && l.predicate.as_deref() == Some(SHAPE_PREDICATE))
+            .map(|l| l.target.as_str()),
+    )
+}
+
+/// The rule in force for `target_class` among its stored own links: the
+/// newest adoption link that counts on its current shape node.
+fn ruling_adoption(
+    target_class: &str,
+    stored: &[DecoratedLinkExpression],
+) -> Option<DecoratedLinkExpression> {
+    let node = current_node(target_class, stored.iter().map(|l| &l.data))?;
+    let on_node: Vec<DecoratedLinkExpression> = stored
+        .iter()
+        .filter(|l| l.data.source == node)
+        .cloned()
+        .collect();
+    newest_counting_adoption(&on_node).cloned()
+}
+
 fn triple(link: &Link) -> Triple {
     (
         link.source.clone(),
@@ -168,22 +197,8 @@ impl PerspectiveInstance {
             );
             // The shape reads the rule the pass reads: the newest adoption
             // link that counts on the current shape node, whatever others the
-            // store holds (a class points at two nodes while a move syncs).
-            let current = current_shape_uri(
-                stored
-                    .iter()
-                    .filter(|l| {
-                        l.data.source == target_class
-                            && l.data.predicate.as_deref() == Some(SHAPE_PREDICATE)
-                    })
-                    .map(|l| l.data.target.as_str()),
-            );
-            let on_current: Vec<DecoratedLinkExpression> = stored
-                .iter()
-                .filter(|l| Some(l.data.source.as_str()) == current)
-                .cloned()
-                .collect();
-            let ruling = newest_counting_adoption(&on_current).cloned();
+            // store holds.
+            let ruling = ruling_adoption(&target_class, &stored);
             let links: Vec<Link> = stored
                 .into_iter()
                 .filter(|l| !is_adoption(&l.data.predicate) || ruling.as_ref() == Some(l))
@@ -392,12 +407,29 @@ impl PerspectiveInstance {
         let mut written = Vec::new();
         let mut mutations = LinkMutations::default();
         for (target_class, links) in expected {
-            let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
             let keeps = keeps_rule.contains(&target_class);
-            let stored: Vec<DecoratedLinkExpression> = self
-                .own_shape_links(&target_class)?
+            let own = self.own_shape_links(&target_class)?;
+            // A shape that names no rule keeps the stored one. Moved to a new
+            // node, it takes the rule along: both readers read the new node.
+            let mut carried = None;
+            if keeps {
+                let node = current_node(&target_class, &links);
+                let ruling = ruling_adoption(&target_class, &own);
+                if let (Some(node), Some(ruling)) = (node, ruling) {
+                    if ruling.data.source != node {
+                        carried = Some(Link {
+                            source: node.to_string(),
+                            predicate: Some(ADOPTION_PREDICATE.to_string()),
+                            target: ruling.data.target,
+                        });
+                    }
+                }
+            }
+            let links: Vec<Link> = links.into_iter().chain(carried.clone()).collect();
+            let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
+            let stored: Vec<DecoratedLinkExpression> = own
                 .into_iter()
-                .filter(|l| !(keeps && is_adoption(&l.data.predicate)))
+                .filter(|l| !(keeps && carried.is_none() && is_adoption(&l.data.predicate)))
                 .collect();
             let held: BTreeSet<Triple> = stored.iter().map(|l| triple(&l.data)).collect();
             if wanted == held {

@@ -2005,6 +2005,47 @@ async fn the_registry_reads_the_newest_adoption_link() {
     assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
 }
 
+/// A shape moved to a new node URI with no `adoption` takes the stored rule
+/// along: the rule stands on the new node, and the old node keeps no link.
+#[tokio::test]
+async fn a_moved_shape_without_adoption_keeps_the_rule() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note_with_adoption(Some("never"))], &ctx)
+        .await
+        .unwrap();
+    let mut moved = note_with_adoption(None);
+    moved.node_shape_uri = Some("ns://v2/NoteShape".into());
+    perspective
+        .register_shapes(vec![moved], &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(stored_adoption(&perspective).as_deref(), Some("never"));
+    let on = |node: &str| -> Vec<String> {
+        perspective
+            .sparql_store
+            .query_links(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                Some(node),
+                Some(crate::perspectives::shacl_parser::ADOPTION_PREDICATE),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|l| l.data.target)
+            .collect()
+    };
+    assert_eq!(on("ns://v2/NoteShape"), ["literal:string:never"]);
+    assert!(
+        on("ns://NoteShape").is_empty(),
+        "the old node keeps no rule"
+    );
+}
+
 /// While a class points at two shape nodes (a move that has not synced), the
 /// registry reads the rule of the current node, as the pass does: a newer
 /// adoption link on the other node does not hide it.
