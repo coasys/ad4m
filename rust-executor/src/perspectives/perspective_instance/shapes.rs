@@ -427,40 +427,17 @@ impl PerspectiveInstance {
         for links in expected.values() {
             retained_triples.extend(links.iter().map(triple));
         }
-        let handled: BTreeSet<&str> = expected
-            .keys()
-            .map(String::as_str)
-            .chain(drop_classes.iter().map(String::as_str))
-            .collect();
-        for class in self.registered_classes()? {
-            if handled.contains(class.as_str()) {
-                continue;
-            }
-            let own: Vec<Link> = self
-                .own_shape_links(&class)?
-                .into_iter()
-                .map(|l| l.data)
-                .collect();
-            match shape_from_links(&class, &own) {
-                Some(shape) => retained_triples.extend(
-                    shape_links(shape, &class_name_of(&class))?
-                        .iter()
-                        .map(triple),
-                ),
-                // A class whose stored links do not parse keeps the whole
-                // of them: nothing else can say which are its shape's.
-                None => retained_triples.extend(own.iter().map(triple)),
-            }
-        }
+        let handled: BTreeSet<String> = expected.keys().chain(drop_classes).cloned().collect();
+        // What the dropped and rewritten classes hold and no class in this call stores.
+        let mut doomed: Vec<DecoratedLinkExpression> = Vec::new();
         for target_class in drop_classes {
             if expected.contains_key(target_class) {
                 continue;
             }
-            mutations.removals.extend(
+            doomed.extend(
                 self.own_shape_links(target_class)?
                     .into_iter()
-                    .filter(|l| !retained_triples.contains(&triple(&l.data)))
-                    .map(Into::into),
+                    .filter(|l| !retained_triples.contains(&triple(&l.data))),
             );
         }
         for (target_class, links) in expected {
@@ -481,13 +458,42 @@ impl PerspectiveInstance {
                     })
                     .map(Into::into),
             );
-            mutations.removals.extend(
+            doomed.extend(
                 stored
+                    .into_iter()
+                    .filter(|l| !retained_triples.contains(&triple(&l.data))),
+            );
+            written.push(target_class);
+        }
+        // Reading every other class costs a store read per node, so only a call that
+        // would remove something pays for it: registering a new class does not.
+        if !doomed.is_empty() {
+            for class in self.registered_classes()? {
+                if handled.contains(&class) {
+                    continue;
+                }
+                let own: Vec<Link> = self
+                    .own_shape_links(&class)?
+                    .into_iter()
+                    .map(|l| l.data)
+                    .collect();
+                match shape_from_links(&class, &own) {
+                    Some(shape) => retained_triples.extend(
+                        shape_links(shape, &class_name_of(&class))?
+                            .iter()
+                            .map(triple),
+                    ),
+                    // A class whose stored links do not parse keeps the whole
+                    // of them: nothing else can say which are its shape's.
+                    None => retained_triples.extend(own.iter().map(triple)),
+                }
+            }
+            mutations.removals.extend(
+                doomed
                     .into_iter()
                     .filter(|l| !retained_triples.contains(&triple(&l.data)))
                     .map(Into::into),
             );
-            written.push(target_class);
         }
 
         if !written.is_empty() || !mutations.additions.is_empty() || !mutations.removals.is_empty()
