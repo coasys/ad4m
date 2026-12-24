@@ -2,7 +2,7 @@
 //! against a real executor through `ad4m-client`'s WebSocket client, with master keys in a
 //! `MemoryVault`. One JSON command per stdin line, one JSON answer per stdout line
 //! (`{"error": "…"}` on failure). The social recovery commands (`guardians-set`, `recover-ask`,
-//! `guardian-approve`, `recover`, `cancel`, `pending`) are listed at `recovery_command`;
+//! `guardians-accept`, `guardian-approve`, `recover-record`, `recover`, `cancel`, `pending`) are listed at `recovery_command`;
 //! `restore` takes a `did` for a recovery's new words.
 //!
 //! ```text
@@ -65,11 +65,12 @@ use ad4m_client::ws_rpc::WsRpcClient;
 use ad4m_identity_client::executor::ApprovalRequest;
 use ad4m_identity_client::executor::{ExecutorRpc, KeyCalls, RpcError};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
-use ad4m_identity_client::flows::guardians::GuardiansFlow;
+use ad4m_identity_client::flows::guardians::{accept_share, GuardiansFlow};
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
     refresh_master, remove_master, send_master, take_master, Refreshed,
 };
+use ad4m_identity_client::flows::recover::{recover_record, ShareKey};
 use ad4m_identity_client::flows::requests::{answer, Answered};
 use ad4m_identity_client::flows::restore::RestoreFlow;
 use ad4m_identity_client::flows::revoke::revoke;
@@ -80,6 +81,7 @@ use ad4m_identity_client::{
     ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, Vault, ViaExecutor,
     WithEncKey,
 };
+use ad4m_identity_core::guardian_shares::SealedShare;
 use ad4m_identity_core::link::{DeviceString, OfferKind};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster};
 use ad4m_identity_core::{words, X25519Secret};
@@ -166,6 +168,9 @@ fn done(step: &Result<(), ClientError>) -> Value {
 
 /// The words of each identity this holder made, for `rotate` and `sendMaster`.
 type Phrases = HashMap<String, String>;
+/// The share key each `recover-ask` made, by the identity it asked for: kept in memory like the
+/// new words, until `recover-record` has opened the shares sealed to it.
+type ShareKeys = HashMap<String, ShareKey>;
 
 /// The words this holder made `did` with.
 fn words_of(phrases: &Phrases, did: &str) -> Result<words::Words, String> {
@@ -258,10 +263,17 @@ async fn create(
 ///
 /// ```text
 /// {"cmd":"guardians-set","did":"...","guardians":["did:scid:..."],"threshold":3,"delayS":600}
-///        -> {"policy","pending"}     (words: the ones this holder made `did` with)
+///        -> {"policy","pending","shares"}  (words: the ones this holder made `did` with;
+///           `shares`: guardian DID -> the sealed shares of its devices, for the owner to hand out)
+/// {"cmd":"guardians-accept","owner":"did:scid:...","share":{...}}  -> {"accepted":true}
+///        (a guardian keeps one sealed share in its own private record)
 /// {"cmd":"guardians-get","did":"..."}   -> {"policy"}  (from the private record; null when none)
-/// {"cmd":"recover-ask","did":"..."}     -> {"words","request"}  (new words for the new master)
-/// {"cmd":"guardian-approve","request":{...}}  -> {"approval"}
+/// {"cmd":"recover-ask","did":"..."}     -> {"words","request","shareKey"}  (new words for the
+///        new master; `shareKey` is the public half of the key the guardians seal shares to)
+/// {"cmd":"guardian-approve","request":{...},"shareKey":"z6LS..."}  -> {"approval","share"}
+///        (`share` is null when the guardian holds none for the owner's current policy)
+/// {"cmd":"recover-record","did":"...","shares":[{...}],"policy":{...}}  -> {"version"}
+///        (after the recovery has landed: opens the old record through the guardians' shares)
 /// {"cmd":"recover","did":"...","approvals":[...],"policy":{...}}  -> {"pending"}
 /// {"cmd":"cancel","did":"...","id":"..."}   -> {"pending"}   (words: as `guardians-set`)
 /// {"cmd":"pending"}                     -> {"pending":[PendingChange]}
@@ -277,6 +289,7 @@ async fn recovery_command(
     executor: &ViaExecutor<Rpc>,
     vault: &MemoryVault,
     phrases: &mut Phrases,
+    share_keys: &mut ShareKeys,
 ) -> Result<Value, String> {
     let ctx = FlowCtx {
         executor,
@@ -301,11 +314,18 @@ async fn recovery_command(
             let draft = GuardiansFlow::start(&ctx, did, &words, &guardians, threshold, delay_s)
                 .await
                 .map_err(fail)?;
-            let policy = draft.policy.clone();
-            let pending = GuardiansFlow::finish(&ctx, did, draft)
+            let pending = GuardiansFlow::finish(&ctx, did, &words, &draft)
                 .await
                 .map_err(fail)?;
-            Ok(json!({ "policy": policy, "pending": pending }))
+            Ok(json!({ "policy": draft.policy, "pending": pending, "shares": draft.shares }))
+        }
+        "guardians-accept" => {
+            let share: SealedShare = serde_json::from_value(command["share"].clone())
+                .map_err(|e| format!("share: {e}"))?;
+            accept_share(&ctx, field(command, "owner")?, &share)
+                .await
+                .map_err(fail)?;
+            Ok(json!({ "accepted": true }))
         }
         "guardians-get" => {
             let policy = GuardiansFlow::policy_of(&ctx, field(command, "did")?)
@@ -319,13 +339,40 @@ async fn recovery_command(
             let request = recover::ask_of(&ctx, did, &fresh).await.map_err(fail)?;
             let phrase = fresh.phrase().to_string();
             phrases.insert(did.to_string(), phrase.clone());
-            Ok(json!({ "words": phrase, "request": request }))
+            let share_key = ShareKey::new(&RANDOM);
+            let public = share_key.public().clone();
+            share_keys.insert(did.to_string(), share_key);
+            Ok(json!({ "words": phrase, "request": request, "shareKey": public }))
         }
         "guardian-approve" => {
             let request: ApprovalRequest = serde_json::from_value(command["request"].clone())
                 .map_err(|e| format!("request: {e}"))?;
-            let approval = approve::approve(&ctx, &request).await.map_err(fail)?;
-            Ok(json!({ "approval": approval }))
+            let share_key: Option<ad4m_identity_core::Multikey> = match command.get("shareKey") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    Some(serde_json::from_value(v.clone()).map_err(|e| format!("shareKey: {e}"))?)
+                }
+            };
+            let approved = approve::approve(&ctx, &request, share_key.as_ref())
+                .await
+                .map_err(fail)?;
+            Ok(json!({ "approval": approved.approval, "share": approved.share }))
+        }
+        "recover-record" => {
+            let did = field(command, "did")?;
+            let shares: Vec<SealedShare> = serde_json::from_value(command["shares"].clone())
+                .map_err(|e| format!("shares: {e}"))?;
+            let policy: ad4m_identity_core::GuardianPolicy =
+                serde_json::from_value(command["policy"].clone())
+                    .map_err(|e| format!("policy: {e}"))?;
+            let words = words_of(phrases, did)?;
+            let share_key = share_keys
+                .get(did)
+                .ok_or("no share key: `recover-ask` first, in this holder")?;
+            let version = recover_record(&ctx, did, &words, share_key, &shares, &policy)
+                .await
+                .map_err(fail)?;
+            Ok(json!({ "version": version }))
         }
         "recover" => {
             let did = field(command, "did")?;
@@ -408,6 +455,7 @@ async fn main() {
     let mut link: Option<(LinkFlow<'_, Rpc>, DeviceKind)> = None;
     let mut claimed: Option<Claimed> = None;
     let mut phrases = Phrases::new();
+    let mut share_keys = ShareKeys::new();
 
     for line in lines {
         let Ok(line) = line else { return };
@@ -768,9 +816,19 @@ async fn main() {
                 .await
             }
             Some(
-                name @ ("guardians-set" | "guardians-get" | "recover-ask" | "guardian-approve"
-                | "recover" | "cancel" | "pending"),
-            ) => recovery_command(name, &command, &executor, &vault, &mut phrases).await,
+                name @ ("guardians-set" | "guardians-get" | "guardians-accept" | "recover-ask"
+                | "guardian-approve" | "recover-record" | "recover" | "cancel" | "pending"),
+            ) => {
+                recovery_command(
+                    name,
+                    &command,
+                    &executor,
+                    &vault,
+                    &mut phrases,
+                    &mut share_keys,
+                )
+                .await
+            }
             other => Err(format!("unknown command {other:?}")),
         };
         match answer {

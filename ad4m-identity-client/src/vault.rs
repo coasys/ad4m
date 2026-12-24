@@ -1515,6 +1515,7 @@ mod memory {
                 seq,
                 attestations: [("m0".to_string(), n)].into(),
                 holder_facts: [("d1".to_string(), n)].into(),
+                guardian_attestations: Default::default(),
             };
             assert_eq!(vault.record_seen("Qm").unwrap(), Seen::default());
             vault.mark_record_seen("Qm", &marks(3, 1, 2)).unwrap();

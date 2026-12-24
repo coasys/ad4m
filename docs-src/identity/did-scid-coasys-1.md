@@ -890,7 +890,8 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:inbox`, `coasys:inbox-read`,
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
 `coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:recover-approval` (format 2,
-section 5: the approval of a guardian). These labels enter a hash or a key
+section 5: the approval of a guardian), `coasys:guardians-key` (format 2: the attestation of
+the record's guardians key). These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
@@ -987,7 +988,8 @@ addresses. An identity holds at most 5 open offers, so it holds at most 10 pre-j
 bound to its key.
 
 **The private details record.** `SealedRecord { version, wrapped, keyHash, recoveryKey?,
-recoveryAttestation?, nonce, ciphertext, signer, sig }`. The record (`PrivateRecord { devices, wordsCheckedAt, pendingRevocations,
+recoveryAttestation?, guardiansKey?, guardiansAttestation?, nonce, ciphertext, signer, sig }`
+(`guardiansKey` and `guardiansAttestation`: format 2, below). The record (`PrivateRecord { devices, wordsCheckedAt, pendingRevocations,
 safeguards }`, no other field: person settings stay per device) is encrypted with
 XChaCha20-Poly1305 under a fresh 32-byte record key for every version, nonce 24 bytes
 (base58btc), `aad = JCS({"scid": scid, "version": version, "recoveryKey": recoveryKey or
@@ -1064,8 +1066,8 @@ outlives the kept slot it was taken from, so a mark written from it could re-adv
 a removal on the shared vault already took. The record
 key is sealed (above) with `info = "coasys:record" ‖ 0x00 ‖ scid` to the `enc` key of every
 device key valid at the head without the bot mark, a linked browser's among them: it reads the
-record and never writes it (`wrapped[keyId]`), and to `recoveryKey` when
-set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log. A later version is not
+record and never writes it (`wrapped[keyId]`), to `recoveryKey` when
+set (`wrapped["recovery"]`) and to `guardiansKey` when set (`wrapped["guardians"]`). A writer reads the `enc` keys from the log. A later version is not
 sealed to a device key the log has revoked. It is still sealed to the recovery key when one
 counts. `version` rises by one with each write (a host refuses any
 other than the stored version plus one; with no record stored the version is 0, so the first write
@@ -1105,6 +1107,41 @@ device. A device key that has no id in the log gets no entry. When the refused v
 recovery pair is also stale after a rotation, only the distrusted writer vouches for its key: no
 writer attests it, and the writer follows that version only with a master-signed write that
 brings the recovery key from the words.
+
+**The guardians key (format 2).** A person with guardians (section 5) can have the whole record
+back after a social recovery, not only the log. For this the owner makes a fresh X25519 key pair
+when it sets the guardians. The public half is the record's `guardiansKey`, and the record key is
+also sealed to it (`wrapped["guardians"]`). The secret half is never stored whole: it is split
+with Shamir's secret sharing over GF(2^8) into one share for each guardian, of which the
+policy's `threshold` rebuild it. A share is 33 bytes (the share's index, then 32 value bytes). The
+owner seals each share to the `enc` keys of the guardian's device keys: a random 32-byte key
+sealed as an HPKE record key (label: the guardian's scid), and the share under that key with
+XChaCha20-Poly1305, with the header `{owner, guardian, label, policyHash, threshold}` as
+associated data. The header binds the share to the policy hash the log commits to: a share for
+another policy is refused. The guardian keeps its share in its own private record
+(`guardianShares`). A policy that changes makes a new key and new shares.
+
+`guardiansAttestation` has the form of `recoveryAttestation` with the signing domain
+`coasys:guardians-key` over `{scid, guardiansKey, keyId, n}`, and a counter of its own, so an
+attestation of one key never counts for the other. All the rules of the recovery key apply to
+the guardians key: it counts only with the current master's attestation (`400 attestation`); a
+device-signed write copies the stored pair unchanged (`400 guardians-key`); only a master-signed
+write installs, replaces or drops it; after a rotation the old attestation no longer counts, and
+the next master-signed write attests the key again. A host checks that `wrapped` holds `"guardians"`
+exactly when `guardiansKey` is set. A record with no guardians key has the same bytes (and the
+same associated data and signing bytes) as in format 1: the two members are present only when
+set.
+
+After a `recover` has landed, the new device asks the guardians that approved for their shares
+(each guardian seals its share to a fresh share key that the new device made for the recovery
+and keeps in memory), rebuilds the guardians key from the threshold of them and opens the old
+record through it. The old attestation of the guardians key is stale by then, which the opening
+does not need. The new device then writes the record again, signed by the new master: sealed
+to the log's readers and to the recovery key of the new 12 words, with no guardians key. The
+`recover` has revealed the policy and cleared the log's `guard`, so the old key and its shares
+serve no later recovery; the owner sets guardians again for a new key. This write comes before
+any restore or enrolment write, which would replace the stored record. Guardians of a threshold
+who complete a `recover` can read the record: this is the cost of recovering the record.
 
 A device entry's `holdsMaster` is `false`, `"offered"` or `true`; with `true` it carries
 `masterIndex`, the index *n* of the master key the device's

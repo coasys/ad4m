@@ -109,6 +109,15 @@ request box), is informative.
   still opens such a record, and refuses an attestation no master of the log signed. The store
   lets only a master-signed write change the recovery key. So after a rotation the master's
   holder attests the recovery key with the new master and rewrites the record promptly.
+- **The guardians key is the recovery key's twin** (format 2): `SealedRecord.guardians_key` and
+  `guardians_attestation`, `"guardians"` in `wrapped`, the same `RecoveryAttestation` type under
+  the domain `coasys:guardians-key` (so the two never cross), a counter of its own in
+  `Seen.guardian_attestations`, `attest_guardians_key`, `guardians_key_of`. `seal_record` takes
+  `impl Into<Specials>`: `None`, a `Recovery`, or `Specials {recovery, guardians}`. Both members are
+  left out of the JSON and the AAD while unset, so a record without them keeps its bytes. Its
+  secret exists only as Shamir shares (`guardian_shares`: `split_secret`, `combine_secret`,
+  `SealedShare`, `HeldShare`; crate `vsss-rs` 5.2.0, GF(2^8), constant time). A guardian keeps
+  its shares in `PrivateRecord.guardian_shares`.
 - **A device's custody is its own word** (`record::HolderFact` in `DeviceEntry::holder_fact`,
   `coasys:holder-fact` over `{scid, keyId, holdsMaster, masterIndex, vault, n}`). Any writer can rewrite
   every entry, so `holdsMaster` alone proves nothing: `own_fact` answers only a fact the entry's

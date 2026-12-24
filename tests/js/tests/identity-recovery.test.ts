@@ -86,16 +86,46 @@ describe("Social recovery: three of five guardians give a new master key to the 
         throw new Error("the call was not refused");
     }
 
-    /** One attempt to recover: new words, approvals of the first three guardians, the post. */
+    /**
+     * One attempt to recover: new words, approvals of the first three guardians (each with its
+     * share of the guardians key, sealed to the share key of the ask), the post.
+     */
     async function attempt() {
         const asked = await recoverer.send({ cmd: "recover-ask", did });
         const approvals = [];
+        const shares = [];
         for (const name of GUARDIANS.slice(0, 3)) {
-            const answered = await cast.holder(name).send({ cmd: "guardian-approve", request: asked.request });
+            const answered = await cast.holder(name).send({
+                cmd: "guardian-approve",
+                request: asked.request,
+                shareKey: asked.shareKey,
+            });
             approvals.push(answered.approval);
+            if (answered.share) shares.push(answered.share);
         }
         const posted = await recoverer.send({ cmd: "recover", did, approvals, policy });
-        return { words: asked.words as string, pending: posted.pending };
+        return { words: asked.words as string, pending: posted.pending, shares };
+    }
+
+    /** Hands each guardian the share of the owner's guardians key sealed to its device keys. */
+    async function handOver(sealed: Record<string, any[]>) {
+        for (const name of GUARDIANS) {
+            const mine: any[] = sealed[dids.get(name)!];
+            expect(mine, `${name} has a sealed share`).to.be.an("array").that.is.not.empty;
+            // One sealed copy per device key the guardian's log lists; the device that holds the
+            // matching key opens its own.
+            let accepted = false;
+            for (const share of mine) {
+                try {
+                    await cast.holder(name).send({ cmd: "guardians-accept", owner: did, share });
+                    accepted = true;
+                    break;
+                } catch {
+                    // another device's copy
+                }
+            }
+            expect(accepted, `${name} opened one of its shares`).to.equal(true);
+        }
     }
 
     before(async () => {
@@ -186,6 +216,9 @@ describe("Social recovery: three of five guardians give a new master key to the 
         const set = await owner.send({ cmd: "guardians-set", did, guardians, threshold: 3, delayS: RECOVER_DELAY_S });
         expect(set.pending).to.include({ kind: "guard", state: "pending" });
         expect(set.policy).to.include({ threshold: 3, delayS: RECOVER_DELAY_S });
+        // The guardians key is split: each guardian has a sealed share of its own.
+        expect(Object.keys(set.shares).sort()).to.deep.equal(guardians.sort());
+        await handOver(set.shares);
         // Before the delay, the log has not changed.
         expect((await events(cast.node("owner"))).length).to.equal(before);
 
@@ -262,6 +295,13 @@ describe("Social recovery: three of five guardians give a new master key to the 
         expect((await events(cast.node("owner"))).length).to.equal(log.length);
         expect((await cast.node("reader").client.identity.status()).newerFormat ?? null).to.be.null;
 
+        // Three guardians' shares rebuild the guardians key: the new device opens the old
+        // record through it and writes it again for the new words. This runs before the restore,
+        // which would write over the stored record.
+        expect(tried.shares).to.have.length(3);
+        const recovered = await recoverer.send({ cmd: "recover-record", did, shares: tried.shares, policy });
+        expect(recovered.version).to.be.greaterThan(0);
+
         // The new device restores the identity with the new 12 words (named `did`: they are
         // not master #0 of it). The recover unlinked every old device key: nothing to lock out.
         const restorer = new Holder();
@@ -275,11 +315,18 @@ describe("Social recovery: three of five guardians give a new master key to the 
             lockOut: [],
         });
         expect(restored.did).to.equal(did);
-        expect(restored.devices).to.deep.equal([]);
         expect(restored.enrolled, `the restore enrolled the new device: ${JSON.stringify(restored)}`).to.equal(undefined);
         const status = await newNode.client.identity.status();
         expect(status.did, JSON.stringify(status)).to.equal(did);
         expect(status.keyId).to.be.a("string");
+
+        // The record the owner wrote before the loss is the one the new device reads now: the
+        // guardian policy that the owner put into it (the recover unlinked every old device
+        // key, so the device entries of the old record are gone by design). Before the
+        // guardians' shares, no key of the new device opened that record.
+        const read = await restorer.send({ cmd: "guardians-get", did });
+        expect(read.policy, "the new device reads the old record's policy").to.deep.equal(policy);
+        await restorer.stop();
     });
 
     it("ends the old device's key session and its device key", async () => {

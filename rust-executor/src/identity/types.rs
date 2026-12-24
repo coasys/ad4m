@@ -717,7 +717,7 @@ pub struct InboxAckParams {
 pub struct SealedRecord {
     #[ts(type = "number")]
     pub version: u64,
-    /// Key id or `"recovery"` → the record key sealed to that reader.
+    /// Key id, `"recovery"` or `"guardians"` → the record key sealed to that reader.
     pub wrapped: std::collections::BTreeMap<String, String>,
     /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
     /// another key.
@@ -729,6 +729,14 @@ pub struct SealedRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recovery_attestation: Option<RecoveryAttestation>,
+    /// The public half of the guardians key (`"guardians"` entry of `wrapped`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub guardians_key: Option<String>,
+    /// The current master's attestation of `guardians_key`; present exactly when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub guardians_attestation: Option<RecoveryAttestation>,
     pub nonce: String,
     pub ciphertext: String,
     /// The writer's key id: a device key (`"d3"`) or the current master (`"m0"`).
