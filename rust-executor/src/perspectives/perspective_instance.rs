@@ -73,6 +73,14 @@ use uuid::Uuid;
 mod abstract_classes;
 #[cfg(test)]
 thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+// When set, `get_shape` fails for this class name. Classification loads shapes
+// through the resolver, so this is the failure the ordering lookup sees after
+// the class is already known.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SHAPE_NAME: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
 // `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
 pub(crate) use abstract_classes::Staged;
@@ -1048,6 +1056,15 @@ impl PerspectiveInstance {
     /// hold a stale or another class's shape. Returns an `Arc<ModelShape>`
     /// shared across query and subscription re-evaluation.
     pub fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
+        // A test fails one class here, after classification has loaded that
+        // class through the resolver. The ordering lookup is what must
+        // surface the error instead of treating the predicate as unordered.
+        #[cfg(test)]
+        if FAIL_SHAPE_NAME.with(|cell| cell.get()) == Some(class_name) {
+            return Err(anyhow!(
+                "ordering: shape for '{class_name}' could not be loaded"
+            ));
+        }
         self.shape_resolver().get_shape(class_name)
     }
 
@@ -3844,14 +3861,16 @@ impl PerspectiveInstance {
     /// and populated in one save — which is the ordinary create path, and would
     /// leave it with no ordering entries at all.
     ///
-    /// Answering `None` — because the source is not a subject instance, or no
-    /// conforming class declares anything — is the ordinary case.
+    /// `Ok(None)` — the source is not a subject instance, or no conforming
+    /// class declares an ordering for this predicate — is the ordinary case.
+    /// A shape that will not load is an error, so the write does not report
+    /// success and then store the member with no position.
     async fn ordering_strategy_for(
         &self,
         source: &str,
         predicate: &str,
         batch_id: Option<&str>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, AnyError> {
         // Most links are not ordered. Classifying the source and loading its
         // shapes to discover that is the expensive part, and it used to run
         // on every `addLink`. A predicate no installed class orders can be
@@ -3860,7 +3879,7 @@ impl PerspectiveInstance {
         // not. A set that could not be built is not treated as "nothing is
         // ordered" — that would skip a write.
         match self.ordered_predicate_set() {
-            Ok(Some(set)) if !set.contains(predicate) => return None,
+            Ok(Some(set)) if !set.contains(predicate) => return Ok(None),
             Ok(Some(_)) => {}
             Ok(None) => {
                 log::warn!("ordering: ordered-predicate set was not kept; classifying anyway");
@@ -3877,22 +3896,33 @@ impl PerspectiveInstance {
             &resolver,
             &[source.to_string()],
             &pending,
-        )
-        .ok()?;
-        for class_name in classes.get(source)? {
-            let Ok(shape) = self.get_shape(class_name) else {
-                continue;
-            };
-            let declared = shape
-                .properties
-                .iter()
-                .find(|p| p.predicate == predicate && p.ordering.is_some())
-                .and_then(|p| p.ordering.clone());
-            if declared.is_some() {
-                return declared;
+        )?;
+        if let Some(class_names) = classes.get(source) {
+            for class_name in class_names {
+                let shape = self.get_shape(class_name)?;
+                let declared = shape
+                    .properties
+                    .iter()
+                    .find(|p| p.predicate == predicate && p.ordering.is_some())
+                    .and_then(|p| p.ordering.clone());
+                if declared.is_some() {
+                    return Ok(declared);
+                }
             }
+            // This source's shapes loaded, and none of them orders the predicate.
+            return Ok(None);
         }
-        None
+        // Not classified. An index class whose shape will not load is not
+        // "unordered": the class may have been skipped because its shape
+        // failed, and the type index can still name it.
+        for class in crate::perspectives::sparql_store::type_index::concrete_types_of(
+            &self.sparql_store,
+            crate::perspectives::sparql_store::type_index::ALL_GRAPH,
+            source,
+        ) {
+            self.get_shape(&class)?;
+        }
+        Ok(None)
     }
 
     /// The `(source, predicate, target)` triples an open batch has staged for
@@ -4026,7 +4056,7 @@ impl PerspectiveInstance {
     ) -> Result<(), AnyError> {
         let strategy_name = match self
             .ordering_strategy_for(source, predicate, batch_id.as_deref())
-            .await
+            .await?
         {
             Some(s) => s,
             None => return Ok(()),

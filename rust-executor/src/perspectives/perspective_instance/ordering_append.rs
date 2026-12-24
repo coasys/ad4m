@@ -38,7 +38,7 @@ impl PerspectiveInstance {
     ) -> Result<Vec<Link>, AnyError> {
         let strategy_name = match self
             .ordering_strategy_for(source, predicate, batch_id)
-            .await
+            .await?
         {
             Some(s) => s,
             None => return Ok(Vec::new()),
@@ -854,6 +854,67 @@ mod tests {
                 .await
                 .is_empty(),
             "a shape that starts ordering a predicate still gets an entry"
+        );
+    }
+
+    /// Clears the shape-load fault even when the test panics, so a later
+    /// test on this thread does not inherit it.
+    struct ClearShapeFault;
+
+    impl Drop for ClearShapeFault {
+        fn drop(&mut self) {
+            super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(None));
+        }
+    }
+
+    /// A class whose shape will not load is not "unordered". The append
+    /// returns that error and stores no member. A predicate no class orders
+    /// still succeeds, and that answer does not load the shape.
+    #[tokio::test]
+    async fn a_shape_that_will_not_load_is_not_treated_as_unordered() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shape-will-not-load";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member(&mut perspective, parent, "we://a").await;
+
+        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some("Parent")));
+        let _clear = ClearShapeFault;
+
+        add_link_on(&mut perspective, parent, "we://scratch", "we://note").await;
+
+        let err = perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: None,
+                    action: Action::AddLink,
+                }],
+                parent.to_string(),
+                vec![Parameter {
+                    name: "value".to_string(),
+                    value: serde_json::Value::String("we://b".to_string()),
+                }],
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect_err("a shape that will not load is not an unordered predicate");
+        assert!(
+            err.to_string().contains("could not be loaded"),
+            "the error names the failed load, got {err}"
+        );
+        assert!(
+            member_link_status(&perspective, parent, "we://b")
+                .await
+                .is_none(),
+            "the member is not stored when its position cannot be recorded"
+        );
+        let links = ordering_links_with_status(&perspective, parent).await;
+        assert!(
+            links.iter().all(|(entry, _)| entry.item != "we://b"),
+            "no ordering entry is written for B: {links:?}"
         );
     }
 
