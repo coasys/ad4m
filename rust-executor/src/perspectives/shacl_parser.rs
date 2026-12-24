@@ -61,7 +61,17 @@ pub struct SHACLShape {
     )]
     #[ts(as = "Option<bool>")]
     pub is_abstract: bool,
+    /// What an interpretation pass does with items it finds of this class:
+    /// `auto` or `never`; absent or any other value is `ask`. Emitted as one
+    /// [`ADOPTION_PREDICATE`] link on the shape node. See
+    /// `perspectives::interpretation::adoption`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption: Option<String>,
 }
+
+/// The adoption rule of a node shape (`literal:string:auto` or
+/// `literal:string:never`).
+pub const ADOPTION_PREDICATE: &str = "ad4m://adoption";
 
 /// Marks a node shape as an abstract class (#1435).
 pub const ABSTRACT_PREDICATE: &str = "ad4m://abstract";
@@ -1839,6 +1849,14 @@ pub fn shape_links(mut shape: SHACLShape, class_name: &str) -> Result<Vec<Link>,
         });
     }
 
+    if let Some(adoption) = &shape.adoption {
+        links.push(Link {
+            source: shape_uri.clone(),
+            predicate: Some(ADOPTION_PREDICATE.to_string()),
+            target: format!("literal:string:{}", urlencoding::encode(adoption)),
+        });
+    }
+
     // Constructor and destructor actions (JSON in a literal). Written even
     // when empty: `create_subject` needs the constructor link to know the
     // class exists, and an empty list is a valid no-op.
@@ -2278,12 +2296,13 @@ pub enum ShapeNode {
     Property,
 }
 
-const SHAPE_NODE_PREDICATES: [&str; 7] = [
+const SHAPE_NODE_PREDICATES: [&str; 8] = [
     "http://www.w3.org/ns/shacl#targetClass",
     "http://www.w3.org/ns/shacl#node",
     "http://www.w3.org/ns/shacl#property",
     "ad4m://interpretation_hint",
     ABSTRACT_PREDICATE,
+    ADOPTION_PREDICATE,
     "ad4m://constructor",
     "ad4m://destructor",
 ];
@@ -2346,7 +2365,7 @@ pub fn is_own_link(node: ShapeNode, predicate: &str, target: &str) -> bool {
 /// percent-decoded, `literal:number:`/`literal:boolean:` and bare
 /// `literal:` bodies as written, an `^^xsd:` suffix dropped. Any other
 /// target (a URI) is its own value.
-fn literal_value(target: &str) -> String {
+pub(crate) fn literal_value(target: &str) -> String {
     let Some(body) = target.strip_prefix("literal:") else {
         return target.to_string();
     };
@@ -2505,6 +2524,7 @@ pub fn shape_from_links(target_class: &str, links: &[Link]) -> Option<SHACLShape
         destructor_actions: json(text(&shape_uri, "ad4m://destructor")).unwrap_or_default(),
         parent_shapes: all(&shape_uri, "http://www.w3.org/ns/shacl#node"),
         is_abstract: flag(&shape_uri, ABSTRACT_PREDICATE).unwrap_or(false),
+        adoption: text(&shape_uri, ADOPTION_PREDICATE),
         node_shape_uri: Some(shape_uri),
     })
 }

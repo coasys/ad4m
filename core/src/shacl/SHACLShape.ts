@@ -349,6 +349,12 @@ export class SHACLShape {
    *  `ad4m://abstract` link on the shape node. */
   isAbstract?: boolean;
 
+  /** AD4M-specific: what an interpretation pass does with items it finds of
+   *  this class. `auto` keeps them at once, `never` does not offer the kind;
+   *  absent (or any other value) stages them for the user (`ask`). Emitted as
+   *  one `ad4m://adoption` link (`literal:string:auto`) on the shape node. */
+  adoption?: string;
+
   /**
    * Create a new SHACL Shape
    * @param targetClassOrShapeUri - If one argument: the target class (shape URI auto-derived as {class}Shape)
@@ -514,6 +520,14 @@ export class SHACLShape {
         source: this.nodeShapeUri,
         predicate: "ad4m://abstract",
         target: "literal:true"
+      });
+    }
+
+    if (this.adoption) {
+      links.push({
+        source: this.nodeShapeUri,
+        predicate: "ad4m://adoption",
+        target: `literal:string:${encodeURIComponent(this.adoption)}`
       });
     }
 
@@ -827,6 +841,8 @@ export class SHACLShape {
     shape.destructor_actions = json(shapeUri, "ad4m://destructor");
     shape.interpretationHint = str(shapeUri, "ad4m://interpretation_hint");
     if (bool(shapeUri, "ad4m://abstract")) shape.isAbstract = true;
+    const adoption = str(shapeUri, "ad4m://adoption");
+    if (adoption) shape.adoption = decodeURIComponent(adoption);
 
     for (const propLink of links.filter(l => l.source === shapeUri && l.predicate === "http://www.w3.org/ns/shacl#property")) {
       const id = propLink.target;
@@ -897,6 +913,7 @@ export class SHACLShape {
       parent_shapes: this.parentShapes.length > 0 ? this.parentShapes : undefined,
       interpretation_hint: this.interpretationHint,
       abstract: this.isAbstract || undefined,
+      adoption: this.adoption,
       properties: this.properties.map(p => ({
         path: p.path,
         name: p.name,
@@ -1008,6 +1025,9 @@ export class SHACLShape {
     }
     if (json.abstract) {
       shape.isAbstract = true;
+    }
+    if (json.adoption) {
+      shape.adoption = json.adoption;
     }
 
     return shape;

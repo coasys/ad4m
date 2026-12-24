@@ -1,30 +1,30 @@
 //! The per-kind adoption rule: what a pass does with the items it finds of one
 //! class.
 //!
-//! The class's node shape carries one `https://we.example/ns/records#annotations`
-//! link whose target is a JSON literal (`literal:json:…`). Its `adoption` key
-//! says what a pass does with an item of the kind:
+//! The class's node shape carries one `ad4m://adoption` link
+//! ([`ADOPTION_PREDICATE`], the `adoption` field of the shape) whose target is
+//! `literal:string:auto` or `literal:string:never`. It says what a pass does
+//! with an item of the kind:
 //!
-//! * `ask` (key absent, or any value the executor does not know): the item is
+//! * `ask` (no link, or any value the executor does not know): the item is
 //!   written and staged as an overlay the user keeps or skips, as it always was.
 //! * `auto`: the item is written as a real record at once, as if the user had
 //!   accepted its overlay ([`adopt_interpretation`]).
 //! * `never`: the kind is not offered to the model, and an item of it the model
 //!   returns anyway is dropped.
 //!
-//! This is not the DNA's `ad4m://auto_accept`, which nothing reads.
+//! Whoever may edit the perspective's social DNA sets it. Nothing reads the
+//! `ad4m://auto_accept` links some spaces' DNA carries, nor the `adoption` key
+//! of an annotations literal an app puts on the shape.
 //!
 //! [`adopt_interpretation`]: super::overlay::adopt_interpretation
 
 use super::{class_label, InterpretationOp};
 use crate::perspectives::model_query::types::ModelShape;
-use crate::perspectives::model_query::utils::parse_literal_value;
 use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::perspectives::shacl_parser::{literal_value, ADOPTION_PREDICATE};
 use crate::types::LinkQuery;
 use std::collections::HashSet;
-
-/// The predicate of the shape's annotations literal.
-pub(crate) const ANNOTATIONS_PREDICATE: &str = "https://we.example/ns/records#annotations";
 
 /// What a pass does with an item of one kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,27 +39,16 @@ pub(crate) enum Adoption {
 }
 
 impl Adoption {
-    /// The rule an annotations link's target holds. A target that is not a
-    /// JSON object literal, a missing `adoption` key and any value but `auto`
-    /// or `never` are `Ask`.
-    pub(crate) fn from_annotations_target(target: &str) -> Self {
-        // The SDK's `Literal.toUrl()` writes `literal:json:`; accept the
-        // `literal://` spelling of the same URL as well.
-        let url = match target.strip_prefix("literal://") {
-            Some(rest) => format!("literal:{rest}"),
-            None => target.to_string(),
-        };
-        // Only a `literal:json:` target holds an object: any other literal
-        // decodes to a scalar, which has no `adoption` key.
-        if !url.starts_with("literal:json:") {
+    /// The rule an adoption link's target holds. Only a `literal:string:`
+    /// target counts, as for the shape's other string predicates; any value
+    /// but `auto` or `never` is `Ask`.
+    pub(crate) fn from_target(target: &str) -> Self {
+        if !target.starts_with("literal:string:") {
             return Self::Ask;
         }
-        match parse_literal_value(&url)
-            .get("adoption")
-            .and_then(|v| v.as_str())
-        {
-            Some("auto") => Self::Auto,
-            Some("never") => Self::Never,
+        match literal_value(target).as_str() {
+            "auto" => Self::Auto,
+            "never" => Self::Never,
             _ => Self::Ask,
         }
     }
@@ -71,7 +60,7 @@ pub(crate) async fn adoption_of(perspective: &PerspectiveInstance, shape: &Model
     let links = perspective
         .get_links(&LinkQuery {
             source: Some(shape.shape_uri.clone()),
-            predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
+            predicate: Some(ADOPTION_PREDICATE.to_string()),
             ..Default::default()
         })
         .await;
@@ -82,7 +71,7 @@ pub(crate) async fn adoption_of(perspective: &PerspectiveInstance, shape: &Model
         Ok(links) => links
             .iter()
             .rfind(|l| l.counts())
-            .map(|l| Adoption::from_annotations_target(&l.data.target))
+            .map(|l| Adoption::from_target(&l.data.target))
             .unwrap_or_default(),
         Err(e) => {
             log::warn!(
@@ -189,58 +178,59 @@ mod tests {
         Literal::from_json(value).to_url().unwrap()
     }
 
-    #[test]
-    fn absent_key_is_ask() {
-        let target = literal_of(json!({"extractable": true, "icon": "x"}));
-        assert_eq!(Adoption::from_annotations_target(&target), Adoption::Ask);
-    }
+    /// WE's annotations literal, which no longer carries the rule.
+    const WE_ANNOTATIONS: &str = "https://we.example/ns/records#annotations";
 
     #[test]
     fn auto_and_never_are_read() {
-        let auto = literal_of(json!({"adoption": "auto", "extractable": true}));
-        let never = literal_of(json!({"adoption": "never"}));
-        assert_eq!(Adoption::from_annotations_target(&auto), Adoption::Auto);
-        assert_eq!(Adoption::from_annotations_target(&never), Adoption::Never);
-    }
-
-    #[test]
-    fn the_double_slash_spelling_is_read() {
-        let url = literal_of(json!({"adoption": "never"})).replacen("literal:", "literal://", 1);
-        assert_eq!(Adoption::from_annotations_target(&url), Adoption::Never);
+        assert_eq!(Adoption::from_target("literal:string:auto"), Adoption::Auto);
+        assert_eq!(
+            Adoption::from_target("literal:string:never"),
+            Adoption::Never
+        );
     }
 
     #[test]
     fn unknown_values_are_ask() {
-        for value in [
-            json!("ask"),
-            json!("Auto"),
-            json!("sometimes"),
-            json!(1),
-            json!(null),
-        ] {
-            let target = literal_of(json!({ "adoption": value }));
-            assert_eq!(Adoption::from_annotations_target(&target), Adoption::Ask);
-        }
-    }
-
-    #[test]
-    fn malformed_literals_are_ask() {
         for target in [
-            "",
-            "not a literal",
-            "literal:json:%7Bnot-json",
-            "literal:json:%5B%22auto%22%5D",
-            "literal:string:auto",
+            "literal:string:ask",
+            "literal:string:Auto",
+            "literal:string:sometimes",
+            "literal:string:",
             "literal:number:1",
+            "literal:json:%7B%22adoption%22%3A%22auto%22%7D",
+            "literal://string:auto",
+            "auto",
+            "",
             "literal:",
             "https://example.org/adoption/never",
         ] {
-            assert_eq!(
-                Adoption::from_annotations_target(target),
-                Adoption::Ask,
-                "{target}"
-            );
+            assert_eq!(Adoption::from_target(target), Adoption::Ask, "{target}");
         }
+    }
+
+    /// What the shape writer emits for `adoption` is what the reader takes,
+    /// and the shape read back from its links holds the value.
+    #[test]
+    fn the_shape_writer_and_the_reader_agree() {
+        use crate::perspectives::shacl_parser::{parse_shacl_to_links, shape_from_links};
+        let json = r#"{"target_class":"task://Task","properties":[],"adoption":"never"}"#;
+        let links = parse_shacl_to_links(json, "Task").expect("links");
+        let written: Vec<&Link> = links
+            .iter()
+            .filter(|l| l.predicate.as_deref() == Some(ADOPTION_PREDICATE))
+            .collect();
+        assert_eq!(written.len(), 1, "one adoption link on the shape node");
+        assert_eq!(written[0].source, "task://TaskShape");
+        assert_eq!(Adoption::from_target(&written[0].target), Adoption::Never);
+        let back = shape_from_links("task://Task", &links).expect("the shape");
+        assert_eq!(back.adoption.as_deref(), Some("never"));
+
+        let none = r#"{"target_class":"task://Task","properties":[]}"#;
+        let links = parse_shacl_to_links(none, "Task").expect("links");
+        assert!(links
+            .iter()
+            .all(|l| l.predicate.as_deref() != Some(ADOPTION_PREDICATE)));
     }
 
     fn three_shapes() -> Vec<ModelShape> {
@@ -348,24 +338,20 @@ mod tests {
             ("Vision", VISION_SDNA),
         ])
         .await;
-        for (shape, annotations) in shapes.iter().zip([
-            json!({"extractable": true}),
-            json!({"adoption": "never", "extractable": true}),
-            json!({"adoption": "auto", "extractable": true}),
-        ]) {
+        for (shape, rule) in shapes.iter().zip(["ask", "never", "auto"]) {
             perspective
                 .add_link(
                     Link {
                         source: shape.shape_uri.clone(),
-                        predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
-                        target: literal_of(annotations),
+                        predicate: Some(ADOPTION_PREDICATE.to_string()),
+                        target: format!("literal:string:{rule}"),
                     },
                     LinkStatus::Local,
                     None,
                     &ctx,
                 )
                 .await
-                .expect("write the annotations");
+                .expect("write the adoption rule");
         }
 
         let mut upstream = mockito::Server::new_async().await;
@@ -471,11 +457,11 @@ mod tests {
         assert!(ask_adopted.is_empty(), "the `ask` record is not adopted");
     }
 
-    /// A newer annotations link that says `auto` but whose signature does not
-    /// verify does not count: the older link that counts (no `adoption` key)
-    /// still rules, so the kind stays `Ask`.
+    /// A newer adoption link that says `auto` but whose signature does not
+    /// verify does not count: the older link that counts (`never`) still
+    /// rules.
     #[tokio::test]
-    async fn an_annotations_link_that_does_not_count_cannot_switch_a_kind_to_auto() {
+    async fn an_adoption_link_that_does_not_count_cannot_switch_a_kind_to_auto() {
         use crate::agent::signatures::TestSigner;
         use crate::types::LinkExpression;
 
@@ -485,42 +471,65 @@ mod tests {
             .add_link(
                 Link {
                     source: shape.shape_uri.clone(),
-                    predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
-                    target: literal_of(json!({"extractable": true})),
+                    predicate: Some(ADOPTION_PREDICATE.to_string()),
+                    target: "literal:string:never".to_string(),
                 },
                 LinkStatus::Local,
                 None,
                 &ctx,
             )
             .await
-            .expect("write the annotations");
-        assert_eq!(adoption_of(&perspective, shape).await, Adoption::Ask);
+            .expect("write the adoption rule");
+        assert_eq!(adoption_of(&perspective, shape).await, Adoption::Never);
 
         // The signature covers another target: a peer without the key can gossip this.
         let signer = TestSigner::generate();
         let mut forged = LinkExpression::from(signer.sign_at(
             Link {
                 source: shape.shape_uri.clone(),
-                predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
-                target: literal_of(json!({"extractable": true})),
+                predicate: Some(ADOPTION_PREDICATE.to_string()),
+                target: "literal:string:never".to_string(),
             },
             chrono::Utc::now() + chrono::Duration::seconds(60),
         ));
         forged.status = Some(LinkStatus::Shared);
-        forged.data.target = literal_of(json!({"adoption": "auto"}));
+        forged.data.target = "literal:string:auto".to_string();
         assert!(!forged.compute_proof_valid(), "the fixture must not verify");
         perspective.sparql_store.add_link(&forged).unwrap();
 
         let all = perspective
             .get_links(&LinkQuery {
                 source: Some(shape.shape_uri.clone()),
-                predicate: Some(ANNOTATIONS_PREDICATE.to_string()),
+                predicate: Some(ADOPTION_PREDICATE.to_string()),
                 ..Default::default()
             })
             .await
             .unwrap();
         assert_eq!(all.len(), 2, "the forged link is the newest read: {all:?}");
         assert!(!all.last().unwrap().counts());
+        assert_eq!(adoption_of(&perspective, shape).await, Adoption::Never);
+    }
+
+    /// The `adoption` key of WE's annotations literal no longer sets the rule.
+    #[tokio::test]
+    async fn the_we_annotations_adoption_key_is_not_honoured() {
+        let (mut perspective, shapes, ctx) = setup_perspective_no_llm(&[("Task", TASK_SDNA)]).await;
+        let shape = &shapes[0];
+        for adoption in ["auto", "never"] {
+            perspective
+                .add_link(
+                    Link {
+                        source: shape.shape_uri.clone(),
+                        predicate: Some(WE_ANNOTATIONS.to_string()),
+                        target: literal_of(json!({"adoption": adoption, "extractable": true})),
+                    },
+                    LinkStatus::Local,
+                    None,
+                    &ctx,
+                )
+                .await
+                .expect("write the annotations");
+        }
         assert_eq!(adoption_of(&perspective, shape).await, Adoption::Ask);
     }
 }

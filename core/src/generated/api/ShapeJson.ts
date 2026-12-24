@@ -37,4 +37,11 @@ parent_shapes?: Array<string>,
  * record is classified. Emitted as one [`ABSTRACT_PREDICATE`] link on
  * the shape node. See `model_query::abstract_classes`.
  */
-abstract?: boolean, };
+abstract?: boolean, 
+/**
+ * What an interpretation pass does with items it finds of this class:
+ * `auto` or `never`; absent or any other value is `ask`. Emitted as one
+ * [`ADOPTION_PREDICATE`] link on the shape node. See
+ * `perspectives::interpretation::adoption`.
+ */
+adoption?: string, };

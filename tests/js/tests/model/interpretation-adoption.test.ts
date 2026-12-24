@@ -1,8 +1,8 @@
 /**
  * The per-kind adoption rule of `perspective.runInterpretation`, end to end.
  *
- * The rule is the `adoption` key of the JSON literal on the
- * `https://we.example/ns/records#annotations` link of a class's node shape:
+ * The rule is the `ad4m://adoption` link (`literal:string:auto` or
+ * `literal:string:never`) on a class's node shape:
  *   `ask` (default): the record is written and staged as an overlay,
  *   `auto`: the record is kept at once (no overlay) and names its run in an
  *           `ad4m://interp/adopted` link,
@@ -21,12 +21,12 @@
 import http from "http";
 import { AddressInfo } from "net";
 import { expect } from "chai";
-import { Ad4mClient, Link, LinkQuery, Literal, PerspectiveProxy } from "@coasys/ad4m";
+import { Ad4mClient, Link, LinkQuery, PerspectiveProxy } from "@coasys/ad4m";
 import { getSharedAgent } from "./hooks.js";
 import { startAgent } from "../../helpers/index.js";
 import { ExtBelief, ExtQuestion, ExtTask } from "./interpretation-models.js";
 
-const ANNOTATIONS = "https://we.example/ns/records#annotations";
+const ADOPTION = "ad4m://adoption";
 const ADOPTED = "ad4m://interp/adopted";
 const MODEL = "scripted-interpreter";
 
@@ -121,16 +121,16 @@ describe("perspective.runInterpretation adoption rule", function () {
 
     p = await ad4m.perspective.add("interpretation-adoption");
     for (const model of [ExtTask, ExtQuestion, ExtBelief]) await model.register(p);
-    const rule = (model: { generateSHACL(): { shape: any } }, annotations: object) =>
+    const rule = (model: { generateSHACL(): { shape: any } }, adoption: string) =>
       new Link({
         source: model.generateSHACL().shape.nodeShapeUri,
-        predicate: ANNOTATIONS,
-        target: Literal.from(annotations).toUrl(),
+        predicate: ADOPTION,
+        target: `literal:string:${adoption}`,
       });
     await p.addLinks([
-      rule(ExtTask, { extractable: true }),
-      rule(ExtQuestion, { adoption: "never", extractable: true }),
-      rule(ExtBelief, { adoption: "auto", extractable: true }),
+      rule(ExtTask, "ask"),
+      rule(ExtQuestion, "never"),
+      rule(ExtBelief, "auto"),
     ]);
   });
 
