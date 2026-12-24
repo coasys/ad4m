@@ -39,12 +39,15 @@ Rules:
     `literal::literal_create_signed_expression` and `literal_decode` with native
     rather than copying or refusing them. `get_expression` also re-verifies the
     decoded envelope on every read, as native `verify_expression_proof` does,
-    through `agent::signatures::verify` — `check_signed`, the non-own check:
-    the envelope came from the caller, not from this read, so a local key
-    earns no own-write exception — and overwrites `proof.valid` /
-    `proof.invalid`, so a marker the URL carried never survives. With no key
-    log here a good signature from any author is `cantCheck`, so the flags
-    admit `Valid` verdicts only. Every other language address is refused.
+    through `check_signed` — the non-own check: the envelope came from the
+    caller, not from this read, so a local key earns no own-write exception —
+    and overwrites `proof.valid` / `proof.invalid`, so a marker the URL
+    carried never survives. With no key log here a good signature from any
+    author is `cantCheck`, so the flags admit `Valid` verdicts only. A
+    registered language's `get_expression` goes through the host channel, and
+    its answer's flags are recomputed the same way — with `signature_holds`,
+    the strongest check left without a key map (a revoked signer's real
+    signature still reads valid); an unregistered one is refused.
 
 ## Link verdicts on wasm32 (`identity.rs`)
 

@@ -51,12 +51,12 @@ const cases = [
     ]);
     const gone = await ad4m.perspective.addLink(uuid, { source: 'test://a3/s', predicate: 'test://a3/p', target: 'test://a3/gone' });
     await ad4m.perspective.removeLink(uuid, gone);
-    // Lal P1 (#2092): the same expression handed in again, then with a bad signature. The
+    // The same expression handed in again, then with a bad signature. The
     // store keeps the agent's proof and verdict; so must the row.
     const resubmitted = await ad4m.perspective.addLink(uuid, { source: 'test://a3/s', predicate: 'test://a3/p', target: 'test://a3/four' });
     await ad4m.perspective.addLinkExpression(uuid, resubmitted);
     await ad4m.perspective.addLinkExpression(uuid, { ...resubmitted, proof: { ...resubmitted.proof, signature: '00' } });
-    // Lal P2 (#2092): a link signed with a non-canonical target, removed by the spelling the
+    // A link signed with a non-canonical target, removed by the spelling the
     // store reads it back with.
     const spaced = await ad4m.perspective.addLink(uuid, { source: 'test://a3/s', predicate: 'test://a3/p', target: 'literal:string:a b' });
     await ad4m.perspective.removeLink(uuid, { ...spaced, data: { ...spaced.data, target: 'literal:string:a%20b' } });
