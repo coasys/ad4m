@@ -103,9 +103,8 @@ async fn claim_neighbourhood(
 ) -> Result<(), AnyError> {
     let perspective = get_perspective(uuid).ok_or(anyhow!("Perspective not found"))?;
     let _membership = perspective.mount_membership_lock().await;
-    let creator = crate::perspectives::perspective_instance::owner_context_of(Some(
-        creator_did.to_string(),
-    ));
+    let creator =
+        crate::perspectives::perspective_instance::owner_context_of(Some(creator_did.to_string()));
     if !perspective.is_owned_as(&creator).await
         && (perspective.has_local_mount_presence().await?
             || !perspective.mounts().await?.is_empty())
@@ -564,9 +563,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let error = claim_neighbourhood(&p.uuid, "neighbourhood://mounted-pub", neighbourhood(), &bob)
-            .await
-            .expect_err("a second agent's publish claimed a mounted perspective");
+        let error = claim_neighbourhood(
+            &p.uuid,
+            "neighbourhood://mounted-pub",
+            neighbourhood(),
+            &bob,
+        )
+        .await
+        .expect_err("a second agent's publish claimed a mounted perspective");
         assert!(error.to_string().contains("single owner"), "{error}");
         assert!(
             get_perspective(&p.uuid)
@@ -579,9 +583,14 @@ mod tests {
             "bob must not have become an owner"
         );
 
-        claim_neighbourhood(&p.uuid, "neighbourhood://mounted-pub", neighbourhood(), &alice)
-            .await
-            .expect("the owner publishes her mounted perspective");
+        claim_neighbourhood(
+            &p.uuid,
+            "neighbourhood://mounted-pub",
+            neighbourhood(),
+            &alice,
+        )
+        .await
+        .expect("the owner publishes her mounted perspective");
         let stored = get_perspective(&p.uuid).unwrap().persisted.snapshot();
         assert_eq!(
             stored.shared_url.as_deref(),
