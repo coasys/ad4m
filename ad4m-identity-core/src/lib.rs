@@ -20,6 +20,7 @@ mod seal;
 mod state;
 
 pub mod device;
+pub mod discovery;
 pub mod document;
 pub mod domain;
 pub mod inbox;

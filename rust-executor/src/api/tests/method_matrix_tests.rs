@@ -720,6 +720,15 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.vrcReceive", || json!({ "sealed": "s" })),
     (
+        "identity.discoveryAsk",
+        || json!({ "context": "friend", "hops": 1 }),
+    ),
+    ("identity.discoveryReceive", || json!({ "sealed": "s" })),
+    (
+        "identity.discoverySetConsent",
+        || json!({ "context": "friend", "relay": false, "introduce": false }),
+    ),
+    (
         "identity.vrcCheck",
         || json!({ "vrc": { "id": "Qm", "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B", "context": "friend", "issuedMs": 1, "nonce": "n", "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" }, "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" } } }),
     ),

@@ -28,6 +28,10 @@ import type { RequestPosted } from "../generated/api/RequestPosted";
 import type { SealedInboxMessage } from "../generated/api/SealedInboxMessage";
 import type { SealedRecord } from "../generated/api/SealedRecord";
 import type { StoredRecord } from "../generated/api/StoredRecord";
+import type { DiscoveryAsked } from "../generated/api/DiscoveryAsked";
+import type { DiscoveryConsent } from "../generated/api/DiscoveryConsent";
+import type { DiscoveryOpenAsk } from "../generated/api/DiscoveryOpenAsk";
+import type { DiscoveryReceived } from "../generated/api/DiscoveryReceived";
 import type { Vrc } from "../generated/api/Vrc";
 import type { VrcOffer } from "../generated/api/VrcOffer";
 import type { VrcReceived } from "../generated/api/VrcReceived";
@@ -248,6 +252,46 @@ export class IdentityClient {
      */
     async vrcCheck(vrc: Vrc): Promise<VrcVerdict> {
         return this.#apiClient.call("identity.vrcCheck", { vrc });
+    }
+
+    /**
+     * What this person lets contacts' discovery asks do, for each context that has a setting.
+     * Both are off until set.
+     */
+    async discoveryConsent(): Promise<DiscoveryConsent[]> {
+        return this.#apiClient.call("identity.discoveryConsent", {});
+    }
+
+    /**
+     * Sets, for one context, whether this person's executor passes contacts' asks on to their
+     * other contacts (`relay`) and whether it offers a relationship to the far end of an ask
+     * (`introduce`). A flag set to `false` is off again.
+     */
+    async discoverySetConsent(consent: DiscoveryConsent): Promise<DiscoveryConsent> {
+        return this.#apiClient.call("identity.discoverySetConsent", consent);
+    }
+
+    /**
+     * Asks each contact in `context` who they know: `hops` is 1 for the contacts' contacts, at
+     * most 3. The result holds a sealed message for each contact; the app delivers `sealed` to
+     * the contact's executor (`discoveryReceive`), and every `out` that comes back likewise.
+     */
+    async discoveryAsk(context: string, hops: number): Promise<DiscoveryAsked> {
+        return this.#apiClient.call("identity.discoveryAsk", { context, hops });
+    }
+
+    /**
+     * Opens a sealed discovery message. `out` holds what to deliver next; `intros` holds the
+     * offers of people who agreed to be introduced, for the asker to pass to `vrcPropose`.
+     * A contact that refuses, or holds no credential with the sender, answers with neither.
+     */
+    async discoveryReceive(sealed: string): Promise<DiscoveryReceived> {
+        return this.#apiClient.call("identity.discoveryReceive", { sealed });
+    }
+
+    /** The asks of this agent that still wait for answers (an hour at most). */
+    async discoveryAsks(): Promise<DiscoveryOpenAsk[]> {
+        return this.#apiClient.call("identity.discoveryAsks", {});
     }
 
     /**

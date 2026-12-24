@@ -14,6 +14,7 @@ pub mod claim;
 pub mod connect;
 pub mod custody;
 pub mod device;
+pub mod discovery;
 pub mod head;
 pub mod inbox;
 pub mod key_login;

@@ -15,7 +15,8 @@ A **VRC** (relationship credential) is a statement that two people signed togeth
 5. A check (`identity.vrcCheck`, or `check_vrc` in a client library) reads both logs and refuses, with the end `a` or `b` named, when: the DIDs are not in order or the `id` is not the hash of the terms; a log is not at hand or does not hold the anchor head; the key is not listed at the anchor, or is unlinked or revoked there; the key is revoked later without a `since` time, or with one that is not after the time of the credential; a signature is bad; or the time is more than 5 minutes ahead. A revoke whose `since` is after the time of the credential does not end it.
 6. The time is set by the signers. A thief of a revoked key can date a credential before the revoke's `since`, but needs an anchor from before the revoke.
 7. The executor stores a credential in the local perspective `vrc-relationships` as links of the subject `vrc://<id>`: `vrc://a`, `vrc://b`, `vrc://context` and `vrc://body` (the whole credential as JSON). The perspective has no neighbourhood, so no link reaches another agent. An app reads them with the model `VerifiableRelationship`.
-8. An executor in custody mode does not hold the `enc` key of its device key; its `identity.vrcOffer` answers `409 no-enc-key`.
+8. A person finds people to make a credential with by [discovery by trust](discovery-by-trust.md): the offer a far end consented to comes back to `identity.vrcPropose`.
+9. An executor in custody mode does not hold the `enc` key of its device key; its `identity.vrcOffer` answers `409 no-enc-key`.
 
 </details>
 

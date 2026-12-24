@@ -168,7 +168,11 @@ impl Drop for Opened {
             InboxBody::Master { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
             // Signed terms and a credential: nothing secret.
-            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {}
+            InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {}
         }
     }
 }
@@ -710,10 +714,14 @@ impl IdentityService {
         };
         let scid = match &opened.0.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
-            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => {
+            InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {
                 drop(opened);
                 log::error!(
-                    "identity: a relationship message arrived in the pre-join inbox ({}); \
+                    "identity: a relationship or discovery message arrived in the pre-join inbox ({}); \
                      it is dropped",
                     message.id
                 );
