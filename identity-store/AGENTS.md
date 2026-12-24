@@ -39,7 +39,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `tests/common/mod.rs` | `TestStore`: a real store on a temp file with an injected clock, called through the router |
 | `tests/notes.rs`, `tests/common/vouch.rs` | admission by a vouching token against a local fake vouching service (`common::vouch::VouchServer`: redeem and key routes, spent, failing and corrupt-note switches): a note with event #0, the required and the optional policy, the replayed, spent and unknown token, a service that fails or signs wrongly, the fetched and the configured key, `POST /notes/{scid}` and its signers, `vouched` after a restart, no note on a settled page |
 | `tests/logs.rs`, `tests/offers.rs`, `tests/devices.rs` | the store's acceptance tests: logs, heads, the key index, signed requests, limits and agent records; offers, claims, the state poll and the claim check; the inbox, the record, the request box, the purges, the sweeper and the identity bucket |
-| `tests/pending.rs` | with `format-2`: a guard held for the change delay and appended by the sweep (not before), a guard without the master proof, `guard` and `recover` refused on `/events`, the store with `accept_format_2` off, a recover's delay cut to the store range, cancel by the master and not by a device, a rotate or any append failing the waiting event, the notices (every listed device, no ended key), a restart, `max_pending_per_identity` and the pending bucket, a frozen identity, a guardian log the store lacks, the thief's old guardian head, a guardian that revokes the key before the due time. `src/race_tests.rs` has the race of the sweep's append |
+| `tests/pending.rs` | with `format-2`: a guard held for the change delay and appended by the sweep (not before), a guard without the master proof, `guard` and `recover` refused on `/events`, a recover's delay cut to both ends of the store range, a recover approved by a guardian that is not a person (`GuardianNotAPerson` at accept), cancel by the master and not by a device, a rotate or any append failing the waiting event, the notices (every listed device, no ended key), a restart, `max_pending_per_identity` and the pending bucket, a frozen identity, a guardian log the store lacks, the thief's old guardian head, a guardian that revokes the key before the due time. `src/race_tests.rs` has the race of the sweep's append |
 | `tests/unlink.rs` | `unlink` signed by the key itself or the master, a third device's unlink refused (and a device-signed rival no fork), an unlinked key's requests refused and a revoke after it, the `since` bounds against the store's append time |
 | `tests/held.rs` | the held folds: no replay per request (the inbox, record and request-box writes included), a forged request reads no log, an append's head in force at once (a revoke refuses the key's next write), the bound, rival events (one that does not replay refused on the held fold with no replay), `state_before` against a fold at every seq |
 | `tests/append_copies.rs` | an append copies the held fold once, taken or refused at its last event (a counting allocator) |
@@ -80,7 +80,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | `POST /requests/{scid}` `{body, expires}` signed by a device key | `201 {id}` · `400 malformed`/`expires`/`canonical` (the body not sent as its JCS) · `403 signer` · `429 identity` (16 open, 4 per posting key, or the bucket) |
 | `GET /requests/{scid}?since=` signed (device key or master) | `200 [DeviceRequest]` oldest first |
 | `DELETE /requests/{scid}/{id}` by the poster or the master | `204` · `403 signer` · `404` |
-| `POST /logs/{scid}/pending` an `Event` (feature `format-2`, `accept_format_2`) | `202 PendingEvent` (a repeat of a waiting event answers it again) · `400` (`coasys/2` while the store does not accept it: the `Version` refusal of a store that does not know the format; `not-pending` for an event that is no `guard` or `recover`; `wrong-chain`; a `ChainError` or `FoldError` name, e.g. a guard without the master proof, or `GuardianLogUnavailable` and `GuardianKeyRevoked` for a recover's approvals) · `404` · `409 {head}` (the event does not extend the head) · `409 forked` (a frozen identity) · `409 key-taken` · `429 identity` (`max_pending_per_identity` waiting, or the pending bucket) |
+| `POST /logs/{scid}/pending` an `Event` (feature `format-2`) | `202 PendingEvent` (a repeat of a waiting event answers it again) · `400` (`not-pending` for an event that is no `guard` or `recover`; `wrong-chain`; a `ChainError` or `FoldError` name, e.g. a guard without the master proof, or `GuardianLogUnavailable`, `GuardianKeyRevoked` and `GuardianNotAPerson` for a recover's approvals) · `404` · `409 {head}` (the event does not extend the head) · `409 forked` (a frozen identity) · `409 key-taken` · `429 identity` (`max_pending_per_identity` waiting, or the pending bucket) |
 | `GET /logs/{scid}/pending` signed (any key of the identity) | `200 [PendingEvent]` (the waiting ones and those that ended in the last 30 days), not public: a waiting `recover` shows the guardians |
 | `POST /logs/{scid}/pending/{id}/cancel` signed by the current master key | `200 PendingEvent` (`cancelled`) · `403 signer` (a device key) · `404` · `409 not-pending {state}` |
 | `GET /feed?after=` `Authorization: Bearer <FEED_TOKEN>` | `200 {items, next}` · `401` |
@@ -540,15 +540,17 @@ tests name them by these names.
 | `HELD_LOG_BYTES` | `268435456` (256 MiB) | the most heap the logs held folded in memory take together (`held::held_bytes_of`); at least twice `LOG_FOLD_BYTES`, else `serve` refuses to start |
 | `LOG_FOLD_BYTES` | `16777216` (16 MiB) | the per-log budget: the most heap one log's fold may take without the records of revoked keys, and half the most its whole fold may take; an append past either is `400 log-too-large`, unless all its events are `rotate`s |
 
-With the feature `format-2` the store reads five more. The first and the last three are open decisions (spike): each default stands until it is decided.
+With the feature `format-2` the store reads four more. The delay range is settled: 24 hours to 30 days, the owner picks the delay in it, 7 days by default. The cap per identity is a store default.
 
 | Variable | Default | |
 |---|---|---|
 | `CHANGE_DELAY_S` | `604800` (7 days) | how long the store holds a `guard` (settled) |
-| `MIN_RECOVER_DELAY_S` | `86400` (24 h) | the least a `recover` is held: a policy delay below it is raised to it. **Default pending a decision** |
-| `MAX_RECOVER_DELAY_S` | `2592000` (30 days) | the most a `recover` is held: a policy delay above it is cut to it. **Default pending a decision**. `serve` refuses to start when the minimum is above the maximum |
-| `MAX_PENDING_PER_IDENTITY` | `8` | the most pending events an identity has waiting at once (`429 identity`). **Default pending a decision** |
-| `ACCEPT_FORMAT_2` | `false` | whether the store takes format 2 at all. Off: it refuses `coasys/2` events and `/pending` posts with the `Version` refusal, as a store that does not know the format (`Store::accepts_format_2` is the one place that reads it). **Open decision; the setting is meant to go once it is decided.** Turning it off after a log took format 2 stops that log from appending: the format number never goes down |
+| `MIN_RECOVER_DELAY_S` | `86400` (24 h) | the least a `recover` is held: a policy delay below it is raised to it (settled) |
+| `MAX_RECOVER_DELAY_S` | `2592000` (30 days) | the most a `recover` is held: a policy delay above it is cut to it (settled). `serve` refuses to start when the minimum is above the maximum |
+| `MAX_PENDING_PER_IDENTITY` | `8` | the most pending events an identity has waiting at once (`429 identity`); a store default, not a policy of the owner |
+
+There is no setting for format 2 itself: the build decides. A store built with `format-2` always
+accepts format 2, and the default build refuses it.
 
 `serve` prints `identity-store listening on http://<addr> store-key <multikey>` once it listens.
 
@@ -561,7 +563,7 @@ build turned the core's feature on: `src/lib.rs` then fails to compile (`KNOWS_F
 rotation of the master (`next_commitment_of`, `indexed_signer`, the supersede rule).
 `POST /logs/{scid}/events` refuses a `guard` and a `recover` (`400 pending-only`): they wait in
 the store first. A `rotate` of format 2 (with `recovery`) appends there at once. `transfer.rs`
-`import` refuses format 2 while `accept_format_2` is off, and else calls `verify_recover` on
+`import` calls `verify_recover` on
 each imported log with the guardians' logs of the same import and of the store (a guardian
 line after the owner's line is fine: the owner's line is retried after the whole input; a
 guardian log that is missing gives `GuardianLogUnavailable`). Export and import carry the
@@ -588,7 +590,7 @@ in unix ms, `state`, `reason`, `ended_at`). It survives a restart with its times
 - **The guardian's head.** `verify_recover` accepts a key that the guardian revoked after the
   head the approval names. A thief with a guardian's key could name a head from before the
   guardian revoked it. The store therefore also asks the guardian's log at the head it holds
-  now (`CurrentGuardians`): the key must be valid at the named head and at the current head. A
+  now (`CurrentGuardians`): the key must be valid at the named head and at the current head. Only a person may guard: a guardian whose log is not of kind person refuses the approval (`GuardianNotAPerson`; the policy is a hash until a `recover`, so `guard` cannot check it). A
   guardian whose log moved on with the key still valid keeps the approval. The sweep asks again
   at the due time, so a revoke between accept and due fails the append.
 - **Cancel.** `POST …/pending/{id}/cancel` is a signed store request (`X-Coasys-Request`) by

@@ -7,7 +7,7 @@ mod common;
 use ad4m_identity_core::build;
 use ad4m_identity_core::inbox::{check_notice, InboxBody};
 use ad4m_identity_core::link::OfferKind;
-use ad4m_identity_core::{event_hash, Event, FormatError, GuardianPolicy};
+use ad4m_identity_core::{event_hash, Event, GuardianPolicy};
 use axum::http::StatusCode;
 use identity_store::Settings;
 use serde_json::json;
@@ -22,7 +22,6 @@ fn settings() -> Settings {
         pow_bits: 8,
         feed_token: Some("mirror-token".into()),
         identity_burst: 100,
-        accept_format_2: true,
         ..Settings::default()
     }
 }
@@ -234,31 +233,6 @@ async fn a_guard_or_recover_never_appends_through_the_events_route() {
     let reply = post_pending(&t, &alice.scid(), &alice.revoke(&["d1"])).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
     assert_eq!(reply.body["error"], "not-pending");
-}
-
-#[tokio::test]
-async fn a_store_that_does_not_accept_format_2_refuses_a_guard_as_it_refuses_the_format() {
-    let t = TestStore::with_settings(Settings {
-        accept_format_2: false,
-        ..settings()
-    });
-    let alice = Person::new("alice");
-    let gina = Person::new("gina");
-    t.publish(&alice).await;
-    let guard = alice.guard_event(&Person::policy(&[&gina], 1, DAY));
-    let refusal = FormatError::Version {
-        format: guard.format.clone(),
-        seq: Some(guard.seq),
-    };
-    for reply in [
-        post_pending(&t, &alice.scid(), &guard).await,
-        t.append(&alice.scid(), &[&guard]).await,
-    ] {
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
-        assert_eq!(reply.body["error"], refusal.name(), "{}", reply.body);
-    }
-    assert_eq!(t.count("pending"), 0);
-    assert_eq!(head_seq(&t, &alice), 0);
 }
 
 // ----- the delay of a recover -----
@@ -852,23 +826,6 @@ async fn recovered_export() -> (Person, Vec<u8>) {
     alice.push(recover);
     alice.recovered_to(new);
     (alice, exported(&t))
-}
-
-#[tokio::test]
-async fn an_import_refuses_format_2_while_the_store_does_not_accept_it() {
-    let (alice, file) = recovered_export().await;
-    let off = TestStore::with_settings(Settings {
-        accept_format_2: false,
-        ..settings()
-    });
-    let (summary, errors) = imported(&off, &file);
-    assert_eq!(
-        summary.identities, 1,
-        "gina has no format-2 event: {errors}"
-    );
-    assert_eq!(summary.failed, 1, "{errors}");
-    assert!(errors.contains(&alice.scid()), "{errors}");
-    assert!(off.store.head(&alice.scid()).unwrap().is_none());
 }
 
 #[tokio::test]

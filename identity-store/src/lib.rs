@@ -116,19 +116,15 @@ pub struct Settings {
     /// 604 800, 7 days; settled). Format 2 only (`pending.rs`).
     pub change_delay_s: u64,
     /// `MIN_RECOVER_DELAY_S`: the least time the store holds a `recover`, whatever delay its
-    /// guardian policy names (default 86 400, 24 hours; open decision, default pending a
-    /// decision). A policy that names less is held this long.
+    /// guardian policy names (default 86 400, 24 hours; settled). A policy that names less is held this long.
     pub min_recover_delay_s: u64,
     /// `MAX_RECOVER_DELAY_S`: the most time the store holds a `recover` (default 2 592 000,
-    /// 30 days; open decision, default pending a decision). A policy that names more is held
+    /// 30 days; settled). A policy that names more is held
     /// this long.
     pub max_recover_delay_s: u64,
     /// `MAX_PENDING_PER_IDENTITY`: how many pending events one identity may have in the store at
     /// once (default 8).
     pub max_pending_per_identity: u32,
-    /// `ACCEPT_FORMAT_2`: the store takes key log format 2 (default off; open decision). Read
-    /// in one place, `Store::accepts_format_2`.
-    pub accept_format_2: bool,
 }
 
 impl Default for Settings {
@@ -149,7 +145,6 @@ impl Default for Settings {
             min_recover_delay_s: DEFAULT_MIN_RECOVER_DELAY_S,
             max_recover_delay_s: DEFAULT_MAX_RECOVER_DELAY_S,
             max_pending_per_identity: DEFAULT_MAX_PENDING_PER_IDENTITY,
-            accept_format_2: false,
         }
     }
 }
@@ -417,6 +412,9 @@ extern crate self as identity_store;
 
 #[cfg(test)]
 mod race_tests;
+
+#[cfg(all(test, feature = "format-2"))]
+mod guardian_tests;
 
 #[cfg(test)]
 mod tests {

@@ -809,3 +809,67 @@ fn verify_recovers_from_leaves_the_earlier_recovers_alone() {
     verify_recovers_from(&chain, at + 1, &Down).unwrap();
     verify_recovers_from(&chain, at, &ChainLookup::new(&world.logs())).unwrap();
 }
+
+#[test]
+fn a_guardian_that_is_not_a_person_is_refused() {
+    use ad4m_identity_core::Kind;
+    /// The lookup of the honest logs, except that the log of `not_a_person` answers with the
+    /// kind `Group`: no log has that kind yet (`incept` refuses it), so the kind is injected.
+    struct Kinds<'a> {
+        inner: ChainLookup<'a>,
+        not_a_person: String,
+    }
+    impl LogLookup for Kinds<'_> {
+        fn key_listed(
+            &self,
+            did: &str,
+            key_id: &str,
+            at_head: &GuardianHead,
+        ) -> Result<KeyListing, LookupError> {
+            Ok(match self.inner.key_listed(did, key_id, at_head)? {
+                KeyListing::Valid { sign, .. } if did == self.not_a_person => KeyListing::Valid {
+                    sign,
+                    kind: Kind::Group,
+                },
+                other => other,
+            })
+        }
+    }
+    let world = World::new();
+    let honest = world.recover_by(&[0, 2]);
+    let g = world.refs();
+    let logs = world.logs();
+    let chain = structure(&world.owner, &honest).unwrap();
+    // The chain lookup reads the kind of the guardian's incept: a person.
+    let head = g[0].guardian_head();
+    assert!(matches!(
+        ChainLookup::new(&logs)
+            .key_listed(&g[0].did(), "d1", &head)
+            .unwrap(),
+        KeyListing::Valid {
+            kind: Kind::Human,
+            ..
+        }
+    ));
+    // Persons only: the recover counts.
+    verify_recover(&chain, &ChainLookup::new(&logs)).unwrap();
+    // One guardian of the two that approved is not a person: the whole recover is refused, and
+    // the error names that guardian, whichever one it is.
+    for bad in [0, 2] {
+        let lookup = Kinds {
+            inner: ChainLookup::new(&logs),
+            not_a_person: g[bad].did(),
+        };
+        assert_eq!(
+            verify_recover(&chain, &lookup).unwrap_err(),
+            FoldError::GuardianNotAPerson(g[bad].did()),
+            "guardian {bad}"
+        );
+    }
+    // A guardian that did not approve does not matter.
+    let lookup = Kinds {
+        inner: ChainLookup::new(&logs),
+        not_a_person: g[1].did(),
+    };
+    verify_recover(&chain, &lookup).unwrap();
+}
