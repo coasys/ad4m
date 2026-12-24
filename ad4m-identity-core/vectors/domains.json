@@ -205,6 +205,23 @@
       }
     },
     {
+      "domain": "coasys:guardians-key",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "0896aad7290c3d634052b28d73789c2c375237d6920228688500302eb92f0876042b65023e5b8a04ba481224718e179d21b0a6f5c7f038d9424bcd81151bda0e",
+      "signingBytes": "{\"domain\":\"coasys:guardians-key\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:guardians-key\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:guardians-key"
+      }
+    },
+    {
       "domain": "coasys:record-receipt",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "0c387fc85ee519a843e5074f6c23b8ba380b7dbd87c67bacf8bdd1f9412bc679a39e9f61ee641f1edd22cc2456f8f9a6c1c2cf749009b32bed44de5e7d03b608",
@@ -354,6 +371,11 @@
     },
     {
       "name": "coasys:recovery-key",
+      "owner": "device linking",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:guardians-key",
       "owner": "device linking",
       "scheme": "domain-field"
     },

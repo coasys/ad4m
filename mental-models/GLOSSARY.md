@@ -278,7 +278,7 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Social DNA (SDNA)** (`register_shapes`, `shape_links`): The subject class and flow definitions that a perspective stores as shared links. Example: "`register_shapes` stores a subject class in the perspective." [Social DNA](perspectives/social-dna/README.md)
 
-**Social recovery** (`recover`, `guard`, `GuardiansFlow`, `identity.approveRecovery`): The way a person who lost the master key and the 12 words gets the same identity back with a new master key: a threshold of guardians approve, and the store appends the `recover` after the delay. Example: "A social recovery keeps the person's `did:scid`." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
+**Social recovery** (`recover`, `guard`, `GuardiansFlow`, `identity.approveRecovery`): The way a person who lost the master key and the 12 words gets the same identity back with a new master key: a threshold of guardians approve, and the store appends the `recover` after the delay. The guardians also hold shares of a **guardians key** that opens the private record, so the new device reads the old record again. Example: "A social recovery keeps the person's `did:scid`." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
 
 **Staged key** (`Vault::stage_master`): A master key that the vault holds for a rotation before the key log names it. It signs nothing from the vault until the vault promotes it. Example: "The flow stores the staged key before it publishes the rotation." [Master key](agents/identity/person-identity/master-key/README.md)
 

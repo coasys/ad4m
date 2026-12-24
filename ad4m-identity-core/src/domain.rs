@@ -114,6 +114,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:guardians-key",
+        signs: "the private record's guardians key, by the current master",
+        owner: "device linking",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:record-receipt",
         signs: "the store's receipt for a private record write it accepted, by its head key",
         owner: "device linking",

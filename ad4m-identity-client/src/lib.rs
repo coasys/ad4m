@@ -144,6 +144,8 @@ pub enum ClientError {
     Inbox(#[from] ad4m_identity_core::inbox::InboxError),
     #[error("private record: {0}")]
     Record(#[from] ad4m_identity_core::record::RecordError),
+    #[error("guardian share: {0}")]
+    Share(#[from] ad4m_identity_core::guardian_shares::ShareError),
     #[error("the log does not fold: {0}")]
     Fold(String),
     /// The executor's device key speaks for an identity already.
@@ -216,6 +218,10 @@ pub enum ClientError {
     /// words' recovery key (a restore, a rotation) passes.
     #[error("the record waits for the master to re-attest the recovery key")]
     RecoveryNeedsReattest,
+    /// The record's guardians key waits for the master to attest it again, as the recovery
+    /// key does: a device write would seal the record without it.
+    #[error("the record waits for the master to re-attest the guardians key")]
+    GuardiansNeedReattest,
     /// The executor served a log whose head is `served`, under the head `used` this vault used
     /// the master key at, or under the seq of an event the master key signed that no log showed
     /// yet: an older log, refused before the master key signs or seals anything.
