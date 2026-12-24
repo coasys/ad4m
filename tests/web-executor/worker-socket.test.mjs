@@ -18,7 +18,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const json = (value) => JSON.stringify(value);
 
 /** A `serveCore` against a recording core: `deliver` posts it a message, `posted` is what it answered. */
-function serveHarness() {
+function serveHarness(drainMs) {
   const posted = [];
   const connections = [];
   const flushes = [];
@@ -42,7 +42,7 @@ function serveHarness() {
     },
   };
   let handler;
-  serveCore(core, { post: (m) => posted.push(m), listen: (h) => { handler = h } });
+  serveCore(core, { post: (m) => posted.push(m), listen: (h) => { handler = h } }, undefined, undefined, drainMs);
   return { posted, connections, flushes, core, deliver: (m) => handler(m) };
 }
 
@@ -215,6 +215,23 @@ const cases = [
     if (json(replies) !== json([3, 1, 2])) fail(`replies ${json(replies)}`);
     if (flushes.length !== 2) fail(`flushes ${flushes.length}`);
     return 'refused new work, drained call + connection, then flushed and acked';
+  }],
+  ['worker.close still flushes and acks when a call never settles', async () => {
+    const { posted, flushes, core, deliver } = serveHarness(20);
+    let first = true;
+    core.flush_database = () => {
+      flushes.push('flush');
+      return first ? (first = false, new Promise(() => {})) : Promise.resolve();
+    };
+    deliver({ op: 'boot', config: '{}' });
+    deliver({ op: 'connect', cid: 9, token: '' });
+    deliver({ op: 'call', id: 1, call: 'files.flush' });
+    deliver({ op: 'call', id: 2, call: 'worker.close' });
+    const acked = () => posted.find((m) => m.op === 'reply' && m.id === 2);
+    for (let i = 0; i < 200 && !acked(); i++) await new Promise((r) => setTimeout(r, 10));
+    if (!acked()?.ok) fail('a stuck call kept the stop from finishing');
+    if (flushes.length !== 2) fail(`flushes ${flushes.length}`);
+    return 'gave up on the stuck call, flushed and acked';
   }],
 ];
 

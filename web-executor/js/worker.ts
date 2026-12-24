@@ -80,6 +80,8 @@ export function serveCore(
   files?: () => Promise<FileStore | null>,
   /** Runs after the `worker.close` ack was posted: the browser entry closes its Worker. */
   closed?: () => void,
+  /** How long `worker.close` waits for the calls already running. */
+  drainMs = 5_000,
 ): ServedCore {
   const connections = new Map<number, { connection: CoreConnection; end: () => void; ended: Promise<void> }>()
   const pendingCalls = new Set<Promise<unknown>>()
@@ -274,9 +276,17 @@ export function serveCore(
           // took finish and its reply leave before the session ends (session.rs).
           // A connection's `ended` is that end; a call op's promise is its settle.
           for (const entry of connections.values()) entry.connection.close()
-          await Promise.all([...connections.values()].map((entry) => entry.ended))
-          const running = [...pendingCalls]
-          if (running.length) await Promise.allSettled(running)
+          // Bounded: one call that never settles (a stuck language or AI request) must not
+          // keep the Worker, and with it the lead lock every other tab waits for.
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const drained = await Promise.race([
+            Promise.all([...connections.values()].map((entry) => entry.ended))
+              .then(() => Promise.allSettled([...pendingCalls]))
+              .then(() => true),
+            new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), drainMs) }),
+          ])
+          clearTimeout(timer)
+          if (!drained) console.warn(`web executor: stopped with calls still running after ${drainMs} ms`)
           await core.flush_database()
           if (closed) setTimeout(closed, 0)
           return { closed: true }
