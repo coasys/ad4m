@@ -90,12 +90,31 @@ pub async fn neighbourhood_publish_from_perspective_with_context(
 /// checks `shared_url` again: a publish that raced another one past the first
 /// check fails here and changes nothing, so the perspective keeps the
 /// neighbourhood whose link language attaches.
+///
+/// A creator who is not already an owner joins the owners here — the same
+/// mutation a join makes, under the same `mount_membership_lock` and the same
+/// refusal: mount storage is shared by the perspective, so beside a mount's
+/// single owner nobody else may become an owner.
 async fn claim_neighbourhood(
     uuid: &str,
     url: &str,
     neighbourhood: DecoratedNeighbourhoodExpression,
     creator_did: &str,
 ) -> Result<(), AnyError> {
+    let perspective = get_perspective(uuid).ok_or(anyhow!("Perspective not found"))?;
+    let _membership = perspective.mount_membership_lock().await;
+    let creator = crate::perspectives::perspective_instance::owner_context_of(Some(
+        creator_did.to_string(),
+    ));
+    if !perspective.is_owned_as(&creator).await
+        && (perspective.has_local_mount_presence().await?
+            || !perspective.mounts().await?.is_empty())
+    {
+        return Err(anyhow!(
+            "perspective {uuid} has a mount binding, local mount work, or mirror data for its owner on this executor; \
+             another local agent cannot publish it because a mount requires a single owner"
+        ));
+    }
     let mut shared_as = None;
     update_perspective_with(uuid, |h| {
         if h.shared_url.is_some() {
@@ -517,5 +536,58 @@ mod tests {
             );
         }
         crate::perspectives::remove_perspective(&handle.uuid).await;
+    }
+
+    /// A mount's storage belongs to the perspective's one owner, so the claim
+    /// a publish makes refuses to add a second owner beside it — the same rule
+    /// a join checks. The owner herself still publishes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn publishing_a_mounted_perspective_under_another_agent_is_refused() {
+        crate::test_utils::setup_wallet();
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+        AgentService::init_global_test_instance();
+        let lang = crate::languages::mount_tests::load_mount_test_language().await;
+        let (mut p, _shapes, _ctx) =
+            crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+        let alice = crate::test_utils::create_test_user("mounted-owner@publish.test");
+        p.persisted.update(|h| h.add_owner(&alice)).await;
+        p.mount_purpose_by(&lang, Some("things"), &AgentContext::managed(alice.clone()))
+            .await
+            .unwrap();
+        crate::perspectives::register_perspective(p.uuid.clone(), p.clone());
+
+        let bob = crate::test_utils::create_test_user("other-publisher@publish.test");
+        let neighbourhood = || DecoratedNeighbourhoodExpression {
+            data: crate::types::domain::Neighbourhood {
+                link_language: lang.clone(),
+                meta: crate::types::domain::Perspective::default(),
+            },
+            ..Default::default()
+        };
+        let error = claim_neighbourhood(&p.uuid, "neighbourhood://mounted-pub", neighbourhood(), &bob)
+            .await
+            .expect_err("a second agent's publish claimed a mounted perspective");
+        assert!(error.to_string().contains("single owner"), "{error}");
+        assert!(
+            get_perspective(&p.uuid)
+                .unwrap()
+                .persisted
+                .snapshot()
+                .owners
+                .unwrap()
+                == vec![alice.clone()],
+            "bob must not have become an owner"
+        );
+
+        claim_neighbourhood(&p.uuid, "neighbourhood://mounted-pub", neighbourhood(), &alice)
+            .await
+            .expect("the owner publishes her mounted perspective");
+        let stored = get_perspective(&p.uuid).unwrap().persisted.snapshot();
+        assert_eq!(
+            stored.shared_url.as_deref(),
+            Some("neighbourhood://mounted-pub")
+        );
+        crate::perspectives::remove_perspective(&p.uuid).await;
+        crate::perspectives::unregister_mount(&lang, &p.uuid);
     }
 }
