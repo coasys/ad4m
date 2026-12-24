@@ -189,9 +189,17 @@ async fn an_import_writes_a_local_link_to_the_owners_private_store() {
     let mut build = ExportBuild::new(u64::MAX);
     build.perspective("p1", Some("notes".into()), None).unwrap();
     build
-        .link(&DecoratedLinkExpression::from((link.clone(), LinkStatus::Local)))
+        .link(&DecoratedLinkExpression::from((
+            link.clone(),
+            LinkStatus::Local,
+        )))
         .unwrap();
-    let file = build.finish("did:key:zE", None, "did:key:zD", "2026-01-02T00:00:00Z".into());
+    let file = build.finish(
+        "did:key:zE",
+        None,
+        "did:key:zD",
+        "2026-01-02T00:00:00Z".into(),
+    );
 
     let mut sink = LivePerspectives {
         owner: Some(owner.to_string()),

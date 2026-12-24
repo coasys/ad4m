@@ -247,9 +247,9 @@ pub async fn import_into(
 /// The agent whose links an export reads and an import writes: `owner`, or the main agent
 /// for the perspectives that have no owner (`None` before a main agent exists).
 fn acting_agent(owner: Option<&str>) -> Option<String> {
-    owner.map(str::to_string).or_else(|| {
-        crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).ok()
-    })
+    owner
+        .map(str::to_string)
+        .or_else(|| crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()).ok())
 }
 
 /// The executor's real sink: perspectives owned by `owner` (`None`: the main agent, whose
