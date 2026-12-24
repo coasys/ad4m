@@ -572,7 +572,7 @@ impl PerspectiveInstance {
         }
         // Refuse before any link value resolves: a custom resolver creates
         // expressions it cannot undo (M1d), and so does an unheld call
-        // source refused only later (Lal, #1914 12-04).
+        // source refused only later.
         let interactions: Vec<LanguageInteractionRun> = interaction_groups
             .into_values()
             .map(LanguageInteractionGroup::into_run)

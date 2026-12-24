@@ -394,6 +394,12 @@ impl PerspectiveInstance {
         let _guard = if sdna_held {
             None
         } else {
+            #[cfg(test)]
+            let hook = self.sdna_lock_hook.lock().unwrap().take();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook().await;
+            }
             Some(mutex.lock().await)
         };
 

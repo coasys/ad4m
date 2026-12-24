@@ -1110,7 +1110,7 @@ async fn mount_handler(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
         .get("purpose")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    // Runs as the caller, who must be the perspective's single owner (#1775).
+    // Runs as the caller, who must be the perspective's single owner.
     perspective
         .mount_purpose_by(&language_address, purpose.as_deref(), &ctx.acts_as())
         .await

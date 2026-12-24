@@ -651,7 +651,7 @@ pub async fn handle_mount_delta_from_language_impl(
 /// as it arrives. A perspective that fails logs one warning; the others
 /// still get the delta.
 ///
-/// Only the perspectives `agent` owns (#1775): the language pushed the delta
+/// Only the perspectives `agent` owns: the language pushed the delta
 /// while running for `agent` (its own cell's signal, its own write), and
 /// another owner's mount reads the language through its own cell.
 async fn apply_pushed_mount_delta(

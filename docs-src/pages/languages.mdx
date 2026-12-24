@@ -502,7 +502,9 @@ the neighbourhood's link Language. Records arrive through the mounted Language.
 Every mirror link carries the record's author and timestamp. An absent or empty
 author falls back to the Language address; an absent timestamp gets a stable
 local observation time. An author- or time-only update rewrites the record's links.
-Ordinary model queries show marked mirror records, but flow `requires` evidence
+Mirror records are stored unverified: a model query, link query or SPARQL
+read shows them only with `includeUnverified: true` or when the
+perspective's `includeUnverifiedByDefault` is on. Flow `requires` evidence
 uses signed links only.
 
 The executor marks each link that a mount writes. A sync or an unmount

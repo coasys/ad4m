@@ -805,7 +805,7 @@ async fn a_dropped_mount_can_be_retried() {
     assert_eq!(things(&p).await.len(), 1);
 }
 
-// --- A mount runs as its perspective's owner (#1775) -----------------------
+// --- A mount runs as its perspective's owner -------------------------------
 
 /// A delta the language pushes while it runs for one agent lands only in the
 /// perspectives that agent owns: another owner's mount reads the language

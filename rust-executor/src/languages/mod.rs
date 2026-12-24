@@ -3332,7 +3332,7 @@ impl LanguageController {
 
     /// The SHACL shapes a mountable language wants installed into the
     /// perspective (`mountShapes()`), with the language's format version.
-    /// Runs as `agent`: a mount reads the language as its perspective's owner (#1775).
+    /// Runs as `agent`: a mount reads the language as its perspective's owner.
     pub async fn mount_shapes(
         &self,
         lang_address: &str,
@@ -3348,7 +3348,7 @@ impl LanguageController {
 
     /// Every record a mountable language wants shown in the perspective
     /// (`mountSnapshot()`): class name, address and data per record.
-    /// Runs as `agent`: a mount reads the language as its perspective's owner (#1775), so
+    /// Runs as `agent`: a mount reads the language as its perspective's owner, so
     /// each owner mirrors the records its own cell sees.
     pub async fn mount_snapshot(
         &self,

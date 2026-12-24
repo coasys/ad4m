@@ -19,7 +19,7 @@ async fn class_index(p: &PerspectiveInstance, class: &str) -> Vec<DecoratedLinkE
     .unwrap()
 }
 
-// --- Step 1: shapes through register_shapes (#1981) ------------------------
+// --- Step 1: shapes through register_shapes --------------------------------
 
 /// The mount's shapes are registered classes, as `register_shapes` writes
 /// them: the class reads back by its IRI and its name, and the old
@@ -48,7 +48,7 @@ async fn mount_shapes_are_registered_classes() {
     assert_eq!(things(&p).await.len(), 1);
 }
 
-/// #1981: a mount shape's name must be the last segment of its target
+/// A mount shape's name must be the last segment of its target
 /// class. A shape that breaks the rule refuses the mount, names the class
 /// and both values, and writes nothing.
 #[tokio::test]

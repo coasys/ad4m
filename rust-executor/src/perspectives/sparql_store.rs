@@ -3724,7 +3724,7 @@ impl SparqlStore {
     }
 
     /// A link language's addition: insert `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was inserted.
+    /// as `Local`. Returns whether it was inserted.
     pub(crate) fn add_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         refuse_link_metadata(link)?;
         if explicit_status(link)? != &LinkStatus::Shared {
@@ -3769,7 +3769,7 @@ impl SparqlStore {
     }
 
     /// A link language's removal: remove `link` unless this store holds it
-    /// as `Local` (#1146). Returns whether it was applied.
+    /// as `Local`. Returns whether it was applied.
     pub(crate) fn remove_remote_link(&self, link: &LinkExpression) -> Result<RemoteWrite, Error> {
         refuse_link_metadata(link)?;
         if !holds_reifier(&self.store, link)? {

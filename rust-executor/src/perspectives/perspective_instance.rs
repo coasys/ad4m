@@ -951,6 +951,11 @@ pub struct PerspectiveInstance {
     /// recorded does not.
     #[cfg(test)]
     pub(crate) read_gap_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
+    /// Test-only hook run once by `register_shapes_inner` just before it waits
+    /// on `sdna_change_mutex`, so a test can observe a registration parked
+    /// behind a mount holding the lock.
+    #[cfg(test)]
+    pub(crate) sdna_lock_hook: Arc<std::sync::Mutex<Option<MutateGapHook>>>,
     /// Test-only: makes the next [`Self::commit_batch`] fail, dropping the
     /// batch as a real failure does. Compiled out in non-test builds — see
     /// [`Self::fail_next_commit_batch`].
@@ -1120,6 +1125,8 @@ impl PerspectiveInstance {
             mutate_gap_hook: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             read_gap_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            sdna_lock_hook: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             fail_next_commit: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]

@@ -605,7 +605,7 @@ impl PerspectiveInstance {
         let mut answers = Vec::with_capacity(interactions.len());
         for (i, run) in interactions.iter().enumerate() {
             // A purpose can be unmounted while an earlier call runs: check
-            // again before each later call goes out (Lal, #1914 12-04).
+            // again before each later call goes out.
             if i > 0 {
                 self.authorise_language_interaction_sources(std::slice::from_ref(run))
                     .await?;

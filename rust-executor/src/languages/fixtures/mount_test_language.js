@@ -127,7 +127,7 @@ export function interactions(address) {
       // malformed mountDelta shapes through this).
       { label: "Emit raw", name: "emitRaw", parameters: [],
         execute: async (params) => { emitSignal(params); return true; } },
-      // emitSignal with the async context cleared: no call token (#1775).
+      // emitSignal with the async context cleared: no call token.
       { label: "Emit with no call token", name: "emitCleared", parameters: [],
         execute: async (params) => {
           const core = Deno[Deno.internal].core;

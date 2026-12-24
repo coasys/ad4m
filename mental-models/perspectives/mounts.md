@@ -1,12 +1,12 @@
 # Mounts
 
-Mounted records are unsigned, unverified local cache data in the mounting agent’s private store (`ad4m://graph/unadmitted`). Read them with `includeUnverified: true` or enable `includeUnverifiedByDefault` on the perspective; the same option on `perspective.mutate` lets its ops reach unadmitted records, with `includeUnverifiedByDefault` the fallback for both. Neither setting grants another agent access or makes records evidence for flows or governance. Language provenance via entanglement proofs is future work.
+Mounted records are unsigned, unverified local cache data in the mounting agent’s private store (`ad4m://graph/unadmitted`). Read them with `includeUnverified: true` or enable `includeUnverifiedByDefault` on the perspective; the same option on `perspective.mutate` lets its ops reach unadmitted records, with `includeUnverifiedByDefault` the fallback for both. Neither setting grants another agent access or makes records evidence for flows or governance.
 
 A **mount entry** is a signed Shared link that binds a **purpose** to a language and its subject classes. Each executor reads the language's records into a local **mirror**. The web executor has no language runtime and no mount engine: its `perspective.mount`, `perspective.unmount` and `perspective.syncMount` answer 501, while `perspective.mounts` answers what the store holds.
 
 **Why:** The neighbourhood shares the language choice and shapes through its link language. The mounted language carries its own records, so the mirror does not duplicate that sync path.
 
-**Interim:** the local mirror is an interim design ([#2208](https://github.com/coasys/ad4m/issues/2208)). A perspective is meant to be fully synced, but the mirror gives each member its own view, and members whose executor cannot run the language see none of it. Revisit with the semantic-trees redesign; do not build on the local mirror as the final model.
+Each member mirrors into its own private store; a member whose executor cannot run the language holds none of its records.
 
 **Parent:** [Perspectives](README.md)
 

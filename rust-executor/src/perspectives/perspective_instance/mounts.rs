@@ -1585,7 +1585,7 @@ impl PerspectiveInstance {
     pub(super) async fn mount_resync_loop(&self) {}
 
     /// Write `shapes` and the entry that mounts `lang_address` in `purpose`
-    /// in one diff (design §2.4, #1981): each class is named after the last
+    /// in one diff (design §2.4): each class is named after the last
     /// segment of its target class, the links are Shared and signed by
     /// `context`, the agent that mounts. Classes the purpose's previous entry
     /// listed and this one does not lose their shapes in the same diff.

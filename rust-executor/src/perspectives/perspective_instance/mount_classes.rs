@@ -4,7 +4,7 @@
 //! entry without them, or an unmount).
 //!
 //! A class is its target class IRI, and a mounted class is named after the
-//! IRI's last segment (#1981), so the IRI is the only key checked. Before a
+//! IRI's last segment, so the IRI is the only key checked. Before a
 //! mount writes its entry, `check_class_ownership` refuses a shape set that
 //! takes a class IRI held by another purpose, or a class with shape links
 //! that no purpose holds (registered by hand). Peers do not check anything:
@@ -81,7 +81,7 @@ impl ClaimedClasses {
 
 /// Parse a `mountShapes()` set into the shapes `register_shapes` writes,
 /// refusing a shape whose name is not the last segment of its target class
-/// (#1981) and a set that names one class twice.
+/// and a set that names one class twice.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn parse_mount_shapes(
     lang_address: &str,

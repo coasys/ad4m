@@ -323,10 +323,21 @@ async fn register_shapes_waits_for_a_mount_between_check_and_install() {
         "properties": [{"path": "app://title", "name": "title", "datatype": "xsd:string", "max_count": 1}]
     }))
     .unwrap();
+    // Signals when the spawned register_shapes is parked on the SDNA lock the
+    // mount still holds, in place of a fixed sleep.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *p.sdna_lock_hook.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = tx.send(());
+        })
+    }));
     let mut registering = p.clone();
     let register =
         tokio::spawn(async move { registering.register_shapes(vec![thing], &ctx).await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("register_shapes never waited on the mount's lock")
+        .unwrap();
     let landed_between = register.is_finished();
     gate.release();
 

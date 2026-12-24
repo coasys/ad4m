@@ -1051,7 +1051,7 @@ async fn a_call_for_a_class_its_purpose_does_not_claim_is_refused() {
     );
 }
 
-/// Lal (#1914, 12-04): one language may be held by two purposes. A call
+/// One language may be held by two purposes. A call
 /// is allowed when any purpose holding its language claims the class, not
 /// only the first one found.
 #[tokio::test]
@@ -1089,7 +1089,7 @@ async fn a_call_is_allowed_when_any_purpose_holding_its_language_claims_the_clas
     );
 }
 
-/// Lal (#1914, 12-04): an abstract write is refused for an unheld call
+/// An abstract write is refused for an unheld call
 /// source before any link value resolves, so no expression is created.
 #[tokio::test]
 async fn an_abstract_write_refuses_an_unheld_call_before_resolving_link_values() {

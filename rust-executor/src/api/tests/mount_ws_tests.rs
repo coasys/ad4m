@@ -1,5 +1,5 @@
 //! `perspective.mount` and `perspective.syncMount` over RPC. A mount reads
-//! the language as the perspective's owner (#1775), so a managed user mounts
+//! the language as the perspective's owner, so a managed user mounts
 //! and syncs its own perspectives as itself.
 
 use std::sync::Arc;
@@ -107,7 +107,7 @@ fn a_mount_and_a_sync_get_the_long_timeout() {
     }
 }
 
-/// `perspective.mount` runs as its caller, who must be the perspective's single owner (#1775):
+/// `perspective.mount` runs as its caller, who must be the perspective's single owner:
 /// a perspective owned by main + Alice or Bob + Alice mounts nothing, whoever asks, and
 /// another agent cannot mount Alice's perspective as her.
 #[tokio::test]
