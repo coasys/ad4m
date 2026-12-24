@@ -1,4 +1,4 @@
-//! Lal round 2 (#2092): a failed snapshot put does not drop a latched row-write error. The
+//! A failed snapshot put does not drop a latched row-write error. The
 //! first `flush` reports the put; the next one, whose snapshot succeeds, still reports the
 //! row that SQLite did not take.
 //!

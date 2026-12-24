@@ -103,7 +103,7 @@ async fn links_written_through_the_mirror_come_back_in_a_new_store() {
     assert_eq!(link_rows::restore(uuid, &empty).expect("restore"), 0);
 }
 
-/// Lal P1 (#2092): the row holds the proof the store kept and never loses `own`.
+/// The row holds the proof the store kept and never loses `own`.
 #[wasm_bindgen_test]
 async fn a_row_holds_the_proof_the_store_kept_and_keeps_own() {
     booted().await;
@@ -140,7 +140,7 @@ async fn a_row_holds_the_proof_the_store_kept_and_keeps_own() {
     assert!(stored[0].1, "a resync keeps own");
 }
 
-/// Lal P2 (#2092): rows are keyed on the target as the store normalises it.
+/// Rows are keyed on the target as the store normalises it.
 #[wasm_bindgen_test]
 async fn a_removal_by_the_canonical_spelling_removes_the_row() {
     booted().await;
