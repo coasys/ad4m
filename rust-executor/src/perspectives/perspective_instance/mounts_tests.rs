@@ -172,6 +172,60 @@ async fn mounted_links_are_local_and_never_committed() {
     );
 }
 
+/// A mirror link is published through `pubsub_publish_diff` like any write, so
+/// it reaches the flow bookkeeping seeder — which must not take it for a mint.
+/// A language that reports `flow/flow_uri` with this executor's DID as the
+/// record's author writes a link that counts for nothing: no signature, so the
+/// row is never seeded. A `flow/flow_uri` link the agent itself signed — the
+/// mint — seeds as ever.
+#[tokio::test]
+async fn a_mounted_flow_uri_link_seeds_no_flow_bookkeeping() {
+    use crate::perspectives::flow_classes::FLOW_URI_PREDICATE;
+    use crate::perspectives::flow_instance::replica_state::FlowReplicaState;
+
+    let lang = load_mount_test_language().await;
+    let (mut p, _shapes, ctx) =
+        crate::perspectives::interpretation_test_support::setup_perspective_no_llm(&[]).await;
+    let did = crate::agent::did_for_context(&ctx).expect("main did");
+    let mounted_instance = format!("{lang}://flow-instance");
+    p.add_mount_links_by(
+        &lang,
+        vec![Link {
+            source: mounted_instance.clone(),
+            predicate: Some(FLOW_URI_PREDICATE.to_string()),
+            target: "mounttest://AFlow".to_string(),
+        }],
+        Some(&did),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !FlowReplicaState::has_derived(&p.uuid, &did, &mounted_instance).expect("has_derived"),
+        "an unsigned mirror link seeded this agent's flow bookkeeping"
+    );
+
+    // The control: the same predicate the agent itself signs — what a
+    // client's `FlowInstance.start` writes through `perspective.mutate`.
+    let minted = "ad4m://flow/instance/signed-mint";
+    p.add_link(
+        Link {
+            source: minted.to_string(),
+            predicate: Some(FLOW_URI_PREDICATE.to_string()),
+            target: "mounttest://AFlow".to_string(),
+        },
+        LinkStatus::Shared,
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        FlowReplicaState::has_derived(&p.uuid, &did, minted).expect("has_derived"),
+        "a mint the agent signed did not seed its row"
+    );
+}
+
 #[tokio::test]
 async fn a_shared_mount_link_mounts_nothing() {
     let lang = load_mount_test_language().await;
