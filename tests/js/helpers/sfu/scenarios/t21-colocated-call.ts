@@ -48,7 +48,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ad4mClient, Perspective, type MeshParticipant, type Session } from "@coasys/ad4m";
 import { t21ExecutorLogPath } from "../executor-log.js";
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { specPeerConnection, syntheticAudio } from "./t20-mesh-manager-lossy.js";
 import {
   baseUrl, executorBinary, gracefulShutdown, pollUntil, runHcLocalServices, sleep, startExecutor,
@@ -117,6 +117,8 @@ export const t21ColocatedCall: Scenario = {
       throw new Error(`T21: executor binary not found at ${executor}. Build it or set EXECUTOR_PATH.`);
     }
 
+    // The child's own clock starts after the users exist; the parent makes them, so only the metric needs it.
+    const clock = scenarioClock();
     const env = await startEnvironment(diffSyncHash, ctx.tmpDirBase);
     try {
       // The media runs in a child, as in T20: `@roamhq/wrtc` occasionally
@@ -135,6 +137,7 @@ export const t21ColocatedCall: Scenario = {
         });
         if (outcome.result) {
           outcome.result.metrics["executor"] = executor;
+          outcome.result.metrics["userSetupMs"] = clock.setupMs();
           if (crashes.length) outcome.result.metrics["binding_crashes"] = crashes;
           console.log(`[t21] ${outcome.result.summary}`);
           return outcome.result;

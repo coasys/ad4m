@@ -1998,7 +1998,11 @@ jobs:
             # SFU_KEEP_LOGS keeps every scenario's run directory when it passes
             # (the harness removes it otherwise), so the step below can store T21's.
             (cd ./tests/js && SFU_KEEP_LOGS=1 pnpm run test-sfu) || status=$?
-            jq -n --argjson ms "$(( $(date +%s%3N) - start ))" \
+            # The suite's time leaves out what its scenarios spent making users (each writes
+            # `userSetupMs`), as each scenario's own time does.
+            setup=$(jq -s '[.[].metrics[]? | select(.metric | endswith(".userSetupMs")) | .value] | add // 0 | floor' \
+              "$PERF_RESULTS_DIR"/sfu-*.json 2>/dev/null || true)
+            jq -n --argjson ms "$(( $(date +%s%3N) - start - ${setup:-0} ))" \
               '{metrics: [{metric: "sfu.suite.duration_ms", value: $ms, unit: "ms", better: "lower"}]}' \
               > "$PERF_RESULTS_DIR/sfu-suite.json"
             exit "$status"

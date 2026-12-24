@@ -10,7 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { classify, perfMetrics, words, writePerfResults } from "../helpers/sfu/perf.js";
-import type { ScenarioResult } from "../helpers/sfu/scenario.js";
+import { scenarioClock, type ScenarioResult } from "../helpers/sfu/scenario.js";
+import { countAsUserSetup } from "../helpers/tenants.js";
 
 function result(metrics: Record<string, any>, samples: ScenarioResult["samples"] = []): ScenarioResult {
   return { scenario: "x", branch: "test", startTime: 1, endTime: 2, durationMs: 1234, passed: true, metrics, samples, summary: "" };
@@ -118,5 +119,35 @@ describe("SFU perf metrics", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("scenario clock: the time spent making users", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("counts overlapping and nested setup once, and leaves it out of elapsedMs", async () => {
+    const clock = scenarioClock();
+    await Promise.all([countAsUserSetup(() => sleep(80)), countAsUserSetup(() => countAsUserSetup(() => sleep(80)))]);
+    const setup = clock.setupMs();
+    // Two overlapping 80 ms setups are about 80 ms, not 160.
+    expect(setup).to.be.within(70, 140);
+    await sleep(50);
+    expect(clock.setupMs()).to.equal(setup);
+    // The elapsed time is what is left: the 50 ms after the setup, plus a few ms of overhead.
+    expect(clock.elapsedMs()).to.be.within(40, 120);
+  });
+
+  it("starts at zero for a later clock, so one scenario's users are not another's", async () => {
+    await countAsUserSetup(() => sleep(30));
+    const later = scenarioClock();
+    expect(later.setupMs()).to.equal(0);
+    await countAsUserSetup(() => sleep(30));
+    expect(later.setupMs()).to.be.within(25, 90);
+  });
+
+  it("records userSetupMs as a time metric", () => {
+    expect(classify("userSetupMs")).to.deep.equal({ unit: "ms", better: "lower" });
+    const m = byName(perfMetrics("s3-sfu", result({ userSetupMs: 18000 })));
+    expect(m["sfu.s3-sfu.userSetupMs"].value).to.equal(18000);
   });
 });

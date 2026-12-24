@@ -6,7 +6,8 @@
  * scenario that ran to `${PERF_RESULTS_DIR}/sfu-<id>.json` in the results
  * format `{"metrics": [{metric, value, unit, better}]}`:
  *
- *   sfu.<id>.duration_ms             the scenario's own run time (ScenarioResult.durationMs)
+ *   sfu.<id>.duration_ms             the scenario's own run time (ScenarioResult.durationMs), without the time it
+ *                                    spent making users (`userSetupMs`, see `scenarioClock`)
  *   sfu.<id>.<path>                  each performance number in ScenarioResult.metrics
  *   sfu.<id>.sample.<name>           each timed sample without an error
  *

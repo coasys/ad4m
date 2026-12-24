@@ -22,7 +22,7 @@
  * is removed in `finally`, and on process exit or SIGINT/SIGTERM.
  */
 
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster, CascadeNode } from "../cascade.js";
 import {
@@ -48,7 +48,8 @@ export const f4NetworkPartition: Scenario = {
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
     const { branch } = ctx;
-    const startTime = Date.now();
+    const clock = scenarioClock();
+    const startTime = clock.startTime;
     const samples: ScenarioResult["samples"] = [];
     const metrics: Record<string, unknown> = {};
 
@@ -245,9 +246,9 @@ export const f4NetworkPartition: Scenario = {
       branch,
       startTime,
       endTime,
-      durationMs: endTime - startTime,
+      durationMs: endTime - startTime - clock.setupMs(),
       passed: true,
-      metrics,
+      metrics: { ...metrics, userSetupMs: clock.setupMs() },
       samples,
       summary:
         `F4: partition — pre A/B=${metrics["preParitionNodeA"]}/${metrics["preParitionNodeB"]}, ` +
