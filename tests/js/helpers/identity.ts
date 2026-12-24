@@ -62,7 +62,21 @@ export async function startIdentityNode(
     name: string,
     seedPath: string,
     env: Record<string, string>,
-    { initArgs = [], ports, testDir = TEST_DIR }: { initArgs?: string[]; ports?: number[]; testDir?: string } = {},
+    {
+        initArgs = [],
+        ports,
+        testDir = TEST_DIR,
+        executable,
+        custodyCredential,
+        credential,
+    }: {
+        credential?: string;
+        initArgs?: string[];
+        ports?: number[];
+        testDir?: string;
+        executable?: string;
+        custodyCredential?: string;
+    } = {},
 ): Promise<IdentityNode> {
     ports ??= await getFreePorts(3);
     registerPorts(ports);
@@ -70,13 +84,16 @@ export async function startIdentityNode(
     mkdirSync(path.dirname(dataPath), { recursive: true });
     const process = await startExecutor(
         dataPath, seedPath, ports[0], ports[1], ports[2],
-        false, undefined, undefined, undefined, undefined, false, undefined, undefined,
+        false, credential, undefined, undefined, undefined, false, undefined, undefined,
         false,          // runHolochain
         true,           // sharedStores
         env,
         initArgs,
+        custodyCredential,  // stdinFirstLine
+        undefined,      // logPath
+        executable,
     );
-    const client = new Ad4mClient(baseUrl(ports[0]));
+    const client = new Ad4mClient(baseUrl(ports[0]), credential);
     await client.agent.generate("passphrase");
     return { name, dataPath, ports, process, client };
 }
@@ -94,17 +111,23 @@ const holderBinary = () => path.join(targetDir(), "release", "examples", "holder
  * Release builds of `identity-store` and the test holder. CI's `build` job builds and stashes
  * them (the integration runners compile no Rust); locally this builds them when missing.
  */
-export function buildIdentityTools({ testClock = false }: { testClock?: boolean } = {}) {
+export function buildIdentityTools({
+    testClock = false,
+    format2 = false,
+}: { testClock?: boolean; format2?: boolean } = {}) {
     // Always ask cargo: it rebuilds only what changed. A binary that merely exists can be one an
     // older checkout built into the same target, and its holder lacks this branch's commands.
     const opts = { cwd: REPO_ROOT, stdio: "inherit" as const };
     // `testClock` builds the store with the `test-clock` feature, which `fastForward` needs.
     const features = ["ad4m-identity-client/ws", "ad4m-identity-client/test-vault"];
     if (testClock) features.push("identity-store/test-clock");
+    // `format2` turns key log format 2 (guardians and recovery) on in the executor, the store and
+    // the holder; the store still takes it only with `ACCEPT_FORMAT_2` set.
+    if (format2) features.push("identity-store/format-2", "ad4m/format-2", "ad4m-identity-client/format-2");
     // One invocation with `ad4m`, as CI builds them: only `ad4m`'s graph vendors OpenSSL.
     execSync(
         "cargo build --release -p ad4m -p identity-store -p ad4m-identity-client " +
-            `--bin identity-store --example holder --features ${features.join(",")}`,
+            `--bin ad4m-executor --bin identity-store --example holder --features ${features.join(",")}`,
         opts,
     );
 }
@@ -118,16 +141,17 @@ export class IdentityStore {
      *  A restart passes it again, so the clock does not fall back. */
     private clockOffsetS = 0;
 
-    constructor(readonly dir: string, readonly port: number) {}
+    constructor(readonly dir: string, readonly port: number, private readonly settings: Record<string, string> = {}) {}
 
     get dbPath(): string {
         return path.join(this.dir, "store.sqlite");
     }
 
-    static async start(dir: string, port: number): Promise<IdentityStore> {
+    /** `settings` are added to the store's environment (`CHANGE_DELAY_S`, `ACCEPT_FORMAT_2`, ...). */
+    static async start(dir: string, port: number, settings: Record<string, string> = {}): Promise<IdentityStore> {
         rmSync(dir, { recursive: true, force: true });
         mkdirSync(dir, { recursive: true });
-        const store = new IdentityStore(dir, port);
+        const store = new IdentityStore(dir, port, settings);
         await store.run();
         return store;
     }
@@ -146,6 +170,7 @@ export class IdentityStore {
                 // A suite makes an identity's writes (offers, inbox puts, record writes, posts)
                 // within seconds; the store's per-identity bucket is not under test here.
                 IDENTITY_BURST: "100",
+                ...this.settings,
             },
         });
         child.stderr!.on("data", (d) => console.log(`[identity-store] ${d}`));
@@ -270,8 +295,24 @@ export class Holder {
         });
     }
 
-    /** Sends one command; resolves with its answer, rejects with its `error`. */
+    /**
+     * Sends one command; resolves with its answer, rejects with its `error`. A holder's socket to
+     * its executor can be closed while the holder waits for a command; the client reconnects by
+     * itself, and the call that met the closed socket is sent again after the reconnect.
+     */
     async send(command: Record<string, unknown>): Promise<any> {
+        for (let attempt = 1; ; attempt++) {
+            try {
+                return await this.sendOnce(command);
+            } catch (e) {
+                const closed = e instanceof Error && e.message.endsWith("WebSocket connection closed");
+                if (!closed || attempt >= 5) throw e;
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+            }
+        }
+    }
+
+    private async sendOnce(command: Record<string, unknown>): Promise<any> {
         this.child.stdin!.write(JSON.stringify(command) + "\n");
         const line = this.answers.length
             ? this.answers.shift()!
@@ -337,15 +378,19 @@ export class Cast {
      * first (the seed holds the centralized agent language). `dir` is the cast's data folder; it
      * is emptied at start.
      */
-    static async start(names: string[], dir = path.join(TEST_DIR, "cast")): Promise<Cast> {
+    static async start(
+        names: string[],
+        dir = path.join(TEST_DIR, "cast"),
+        { storeSettings = {} }: { storeSettings?: Record<string, string> } = {},
+    ): Promise<Cast> {
         if (new Set(names).size !== names.length) throw new Error(`cast names repeat: ${names.join(", ")}`);
-        buildIdentityTools({ testClock: true });
+        buildIdentityTools({ testClock: true, format2: true });
         const { seedPath } = writeIdentitySeed();
         rmSync(dir, { recursive: true, force: true });
         mkdirSync(dir, { recursive: true });
         const [storePort, ...nodePorts] = await getFreePorts(1 + 3 * names.length);
         registerPorts([storePort]);
-        const cast = new Cast(await IdentityStore.start(path.join(dir, "store"), storePort), dir);
+        const cast = new Cast(await IdentityStore.start(path.join(dir, "store"), storePort, storeSettings), dir);
         try {
             // The ports are drawn together: nodes drawing their own, at the same time, could meet.
             await Promise.all(
@@ -387,14 +432,29 @@ export class Cast {
 
     /**
      * Starts one more executor named `name`, with no holder, for a device that joins later (give
-     * it `--operator <did>` in `initArgs`). `Cast.stop` stops it too.
+     * it `--operator <did>` in `initArgs`). `executable` runs another build of `ad4m-executor`
+     * (an older one, in a test of it); `env` and `custodyCredential` (`--custody-channel`'s
+     * credential, the first line of stdin) are for a device whose custody service restores the
+     * master key. `Cast.stop` stops it too.
      */
-    async addExecutor(name: string, initArgs: string[] = []): Promise<IdentityNode> {
+    async addExecutor(
+        name: string,
+        initArgs: string[] = [],
+        {
+            executable,
+            env = {},
+            custodyCredential,
+            credential,
+        }: { executable?: string; env?: Record<string, string>; custodyCredential?: string; credential?: string } = {},
+    ): Promise<IdentityNode> {
         if (this.nodes.has(name)) throw new Error(`an executor named ${name} exists`);
         const { seedPath } = writeIdentitySeed();
-        const node = await startIdentityNode(name, seedPath, this.store.executorEnv(), {
+        const node = await startIdentityNode(name, seedPath, { ...this.store.executorEnv(), ...env }, {
             initArgs,
             testDir: this.dir,
+            executable,
+            custodyCredential,
+            credential,
         });
         this.nodes.set(name, node);
         return node;

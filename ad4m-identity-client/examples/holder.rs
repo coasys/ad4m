@@ -1,7 +1,9 @@
 //! A test holder over JSON lines, for the `tests/js` identity suite: it runs this crate's flows
 //! against a real executor through `ad4m-client`'s WebSocket client, with master keys in a
 //! `MemoryVault`. One JSON command per stdin line, one JSON answer per stdout line
-//! (`{"error": "…"}` on failure).
+//! (`{"error": "…"}` on failure). The social recovery commands (`guardians-set`, `recover-ask`,
+//! `guardian-approve`, `recover`, `cancel`, `pending`) are listed at `recovery_command`;
+//! `restore` takes a `did` for a recovery's new words.
 //!
 //! ```text
 //! {"cmd":"connect","url":"http://127.0.0.1:12000","token":""}  -> {"ok":true}
@@ -60,8 +62,10 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 use ad4m_client::ws_rpc::WsRpcClient;
+use ad4m_identity_client::executor::ApprovalRequest;
 use ad4m_identity_client::executor::{ExecutorRpc, KeyCalls, RpcError};
 use ad4m_identity_client::flows::create::{CreateFlow, CreateScreen};
+use ad4m_identity_client::flows::guardians::GuardiansFlow;
 use ad4m_identity_client::flows::link::{Claimed, LinkFlow};
 use ad4m_identity_client::flows::master::{
     refresh_master, remove_master, send_master, take_master, Refreshed,
@@ -70,6 +74,7 @@ use ad4m_identity_client::flows::requests::{answer, Answered};
 use ad4m_identity_client::flows::restore::RestoreFlow;
 use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::flows::rotate::rotate;
+use ad4m_identity_client::flows::{approve, cancel, recover, FlowCtx};
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
     ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, Vault, ViaExecutor,
@@ -249,6 +254,109 @@ async fn create(
     }))
 }
 
+/// The social recovery commands (key log format 2; build with the `format-2` feature):
+///
+/// ```text
+/// {"cmd":"guardians-set","did":"...","guardians":["did:scid:..."],"threshold":3,"delayS":600}
+///        -> {"policy","pending"}     (words: the ones this holder made `did` with)
+/// {"cmd":"guardians-get","did":"..."}   -> {"policy"}  (from the private record; null when none)
+/// {"cmd":"recover-ask","did":"..."}     -> {"words","request"}  (new words for the new master)
+/// {"cmd":"guardian-approve","request":{...}}  -> {"approval"}
+/// {"cmd":"recover","did":"...","approvals":[...],"policy":{...}}  -> {"pending"}
+/// {"cmd":"cancel","did":"...","id":"..."}   -> {"pending"}   (words: as `guardians-set`)
+/// {"cmd":"pending"}                     -> {"pending":[PendingChange]}
+/// ```
+///
+/// `recover-ask` makes new 12 words for `did` (kept as this holder's words for it, and answered
+/// as `words`, so `restore` can enrol this device once the recovery has landed) and answers
+/// what each guardian approves. `recover` needs the policy that `guardians-get` of a surviving
+/// device answered.
+async fn recovery_command(
+    name: &str,
+    command: &Value,
+    executor: &ViaExecutor<Rpc>,
+    vault: &MemoryVault,
+    phrases: &mut Phrases,
+) -> Result<Value, String> {
+    let ctx = FlowCtx {
+        executor,
+        vault,
+        clock: &CLOCK,
+        random: &RANDOM,
+    };
+    let fail = |e: ClientError| e.to_string();
+    match name {
+        "guardians-set" => {
+            let did = field(command, "did")?;
+            let guardians: Vec<String> = serde_json::from_value(command["guardians"].clone())
+                .map_err(|e| format!("guardians: {e}"))?;
+            let threshold = command["threshold"]
+                .as_u64()
+                .and_then(|t| u32::try_from(t).ok())
+                .ok_or("the command needs a number `threshold`")?;
+            let delay_s = command["delayS"]
+                .as_u64()
+                .ok_or("the command needs a number `delayS`")?;
+            let words = words_of(phrases, did)?;
+            let draft = GuardiansFlow::start(&ctx, did, &words, &guardians, threshold, delay_s)
+                .await
+                .map_err(fail)?;
+            let policy = draft.policy.clone();
+            let pending = GuardiansFlow::finish(&ctx, did, draft)
+                .await
+                .map_err(fail)?;
+            Ok(json!({ "policy": policy, "pending": pending }))
+        }
+        "guardians-get" => {
+            let policy = GuardiansFlow::policy_of(&ctx, field(command, "did")?)
+                .await
+                .map_err(fail)?;
+            Ok(json!({ "policy": policy }))
+        }
+        "recover-ask" => {
+            let did = field(command, "did")?;
+            let fresh = words::generate();
+            let request = recover::ask_of(&ctx, did, &fresh).await.map_err(fail)?;
+            let phrase = fresh.phrase().to_string();
+            phrases.insert(did.to_string(), phrase.clone());
+            Ok(json!({ "words": phrase, "request": request }))
+        }
+        "guardian-approve" => {
+            let request: ApprovalRequest = serde_json::from_value(command["request"].clone())
+                .map_err(|e| format!("request: {e}"))?;
+            let approval = approve::approve(&ctx, &request).await.map_err(fail)?;
+            Ok(json!({ "approval": approval }))
+        }
+        "recover" => {
+            let did = field(command, "did")?;
+            let approvals: Vec<ad4m_identity_core::Approval> =
+                serde_json::from_value(command["approvals"].clone())
+                    .map_err(|e| format!("approvals: {e}"))?;
+            let policy: ad4m_identity_core::GuardianPolicy =
+                serde_json::from_value(command["policy"].clone())
+                    .map_err(|e| format!("policy: {e}"))?;
+            let words = words_of(phrases, did)?;
+            let pending = recover::recover(&ctx, did, approvals, &policy, &words)
+                .await
+                .map_err(fail)?;
+            Ok(json!({ "pending": pending }))
+        }
+        "cancel" => {
+            let did = field(command, "did")?;
+            let words = words_of(phrases, did)?;
+            let pending = cancel::cancel(&ctx, did, &words, field(command, "id")?)
+                .await
+                .map_err(fail)?;
+            Ok(json!({ "pending": pending }))
+        }
+        "pending" => {
+            let pending = executor.pending().await.map_err(|e| e.to_string())?;
+            Ok(json!({ "pending": pending }))
+        }
+        other => Err(format!("unknown command {other:?}")),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let vault = MemoryVault::new();
@@ -385,9 +493,15 @@ async fn main() {
                 async {
                     let typed = field(&command, "words")?;
                     let this = device_entry(&command, Some("restored"), DeviceKind::DesktopApp)?;
-                    let mut flow = RestoreFlow::start(&executor, &vault, typed, &CLOCK, &RANDOM)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    // `did`: the words are a recovery's new ones, not master #0 of the identity.
+                    let mut flow = match command.get("did").and_then(Value::as_str) {
+                        Some(did) => {
+                            RestoreFlow::start_of(&executor, &vault, did, typed, &CLOCK, &RANDOM)
+                                .await
+                        }
+                        None => RestoreFlow::start(&executor, &vault, typed, &CLOCK, &RANDOM).await,
+                    }
+                    .map_err(|e| e.to_string())?;
                     let did = flow.did().to_string();
                     let devices: Vec<Value> = flow
                         .devices()
@@ -653,6 +767,10 @@ async fn main() {
                 }
                 .await
             }
+            Some(
+                name @ ("guardians-set" | "guardians-get" | "recover-ask" | "guardian-approve"
+                | "recover" | "cancel" | "pending"),
+            ) => recovery_command(name, &command, &executor, &vault, &mut phrases).await,
             other => Err(format!("unknown command {other:?}")),
         };
         match answer {

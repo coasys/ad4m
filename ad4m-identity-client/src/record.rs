@@ -75,7 +75,7 @@ use ad4m_identity_core::record::{
     HoldsMaster, PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery,
     SealedRecord, Seen, VaultId, RECOVERY_ENTRY,
 };
-use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
+use ad4m_identity_core::{GuardianPolicy, KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
 
 use crate::executor::{ExecutorRpc, RecordStored, RpcError, ViaExecutor};
@@ -123,6 +123,17 @@ impl<'a> Reader<'a> {
             Reader::Recovery { master, clock, .. } => Some((Sealer::Words(master), clock)),
         }
     }
+}
+
+/// The member of the record's `safeguards` that holds the guardian policy.
+pub const GUARDIANS_MEMBER: &str = "guardians";
+
+/// The guardian policy `record` holds, if any.
+pub fn guardians_of(record: &PrivateRecord) -> Option<GuardianPolicy> {
+    record
+        .safeguards
+        .get(GUARDIANS_MEMBER)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
 /// Writes tried before [`ClientError::RecordBusy`].
@@ -189,6 +200,10 @@ pub enum Change {
     HolderFact { kept: Option<u32> },
     /// A revocation no reachable master key could sign yet; one per key.
     PendingRevocation(PendingRevocation),
+    /// The guardian policy the identity's `guard` commits to, kept so the owner can reveal it
+    /// in a `recover`. It lives in the record's `safeguards` under [`GUARDIANS_MEMBER`]; the log
+    /// holds only its hash.
+    Guardians(GuardianPolicy),
 }
 
 /// The record as this app opened it.
@@ -348,6 +363,13 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
             }
             // Put in by the write, on what this builds ([`sign_facts`]).
             Change::HolderFact { .. } => {}
+            Change::Guardians(policy) => {
+                if let Ok(value) = serde_json::to_value(policy) {
+                    record
+                        .safeguards
+                        .insert(GUARDIANS_MEMBER.to_string(), value);
+                }
+            }
             Change::PendingRevocation(pending) => {
                 if !record
                     .pending_revocations

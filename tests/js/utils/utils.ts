@@ -277,6 +277,8 @@ export async function startExecutor(dataPath: string,
     // Stdout and stderr from the first byte. T21 points this at a file in the
     // scenario run directory, which is the only path the nightly job copies.
     logPath?: string,
+    // The binary to run in place of `executorBinary()` (an older build, in a test of it).
+    executable?: string,
 ): Promise<ChildProcess> {
     if (runHolochain && (!proxyUrl || !bootstrapUrl)) {
         const services = await ensureSharedLocalServices();
@@ -286,7 +288,7 @@ export async function startExecutor(dataPath: string,
             relayUrl = services.relayUrl;
         }
     }
-    const command = executorBinary();
+    const command = executable ?? executorBinary();
 
     const effectiveDataPath = executorDataPath(dataPath);
 
@@ -355,7 +357,7 @@ export async function startExecutor(dataPath: string,
     if (adminCredential) { args.push('--admin-credential', adminCredential); }
     else { args.push('--insecure-no-admin-credential'); }
 
-    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine, logPath });
+    return spawnExecutor(args, apiPort, { enableMcp, env, stdinFirstLine, logPath, executable });
 }
 
 /** The `ad4m-executor` binary the suites run: `EXECUTOR_PATH` if set (as in
@@ -386,16 +388,18 @@ export async function spawnExecutor(
         stdinFirstLine?: string;
         /** Stdout and stderr, from the first byte. */
         logPath?: string;
+        /** The binary to run in place of `executorBinary()` (an older build, in a test of it). */
+        executable?: string;
     } = {},
 ): Promise<ChildProcess> {
-    const { enableMcp = false, env = {}, onOutput, stdinFirstLine, logPath } = opts;
+    const { enableMcp = false, env = {}, onOutput, stdinFirstLine, logPath, executable } = opts;
     // Open before spawn. mkdir or open throwing must not leave an executor
     // running: the caller has not recorded this child, and the readiness
     // handlers below are not installed yet.
     const logFd = logPath === undefined ? undefined : openExecutorLog(logPath);
     let executorProcess: ChildProcess;
     try {
-        executorProcess = spawn(executorBinary(), args, {
+        executorProcess = spawn(executable ?? executorBinary(), args, {
             stdio: [stdinFirstLine === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
             // AD4M_EXIT_WITH_PARENT: the executor ends with this process, however it ends. A
             // SIGKILLed or cancelled job, or mocha --exit past a test that never stopped its

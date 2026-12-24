@@ -108,6 +108,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Grant** (`LiveGrant` in `agent/grants.rs`, table `grants`): The executor's record behind an issued token: the agent it acts as, its capabilities or the operator role, the app that holds it and, from a key login, the bound device key. A token works only while its grant is active and not expired. Example: "The operator revokes the grant, and the token stops working." [App grants](agents/access/app-grants.md)
 
+**Guardian** (`GuardianPolicy::guardians`, `Approval`): A person identity that the owner names in a guardian policy. When the owner has lost the master key and the 12 words, a guardian's device key signs an approval of the owner's `recover`. Example: "Three of the five guardians approved the recovery." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
+
 **Hard-wired class** (`hardwired_class.rs`, `hardwired_sdna/`): A subject class that the executor registers itself from bundled JSON, such as `FlowInstance`, `InterpretationRun` or `AutoProcessor`. Example: "`InterpretationRun` is a hard-wired class." [Social DNA](perspectives/social-dna/README.md)
 
 **Harness** (`ai_service/harness/`, `run_with_tools`): The tool-calling LLM loop that runs agent sessions and AI sessions. Interpretation can use it in place of one prompt. Example: "The harness lets the LLM call MCP tools in a loop." [Interpretation](perspectives/social-dna/interpretation/README.md)
@@ -220,6 +222,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
+**Pending event** (`PendingChange`, `identity.pending`): A `guard` or `recover` that the identity store holds for a delay before it appends the event to the key log. The owner's current master key can cancel it before then. Example: "The recover is a pending event until the delay ends." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
+
 **Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop's agent and the phone speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Person profile** (`IdentityService::publish_person_profile` in `identity/person.rs`): The agent record published under a person's `did:scid`, signed by one of its device keys. A device agent's profile publish writes it too. Example: "The phone's new name shows on the person profile." [Person identity](agents/identity/person-identity/README.md)
@@ -273,6 +277,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Signal** (`PerspectiveInstance::send_signal`, `neighbourhood.sendSignal`): A signed payload that the link language sends to one agent of a neighbourhood and does not store. A Holochain signal is a different thing ([Holochain service](agents/executor/services/holochain.md)). Example: "Alice sends Bob a signal with an offer for the call." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
 **Social DNA (SDNA)** (`register_shapes`, `shape_links`): The subject class and flow definitions that a perspective stores as shared links. Example: "`register_shapes` stores a subject class in the perspective." [Social DNA](perspectives/social-dna/README.md)
+
+**Social recovery** (`recover`, `guard`, `GuardiansFlow`, `identity.approveRecovery`): The way a person who lost the master key and the 12 words gets the same identity back with a new master key: a threshold of guardians approve, and the store appends the `recover` after the delay. Example: "A social recovery keeps the person's `did:scid`." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
 
 **Staged key** (`Vault::stage_master`): A master key that the vault holds for a rotation before the key log names it. It signs nothing from the vault until the vault promotes it. Example: "The flow stores the staged key before it publishes the rotation." [Master key](agents/identity/person-identity/master-key/README.md)
 

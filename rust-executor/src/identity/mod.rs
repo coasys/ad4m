@@ -18,6 +18,7 @@ pub mod head;
 pub mod inbox;
 pub mod key_login;
 pub mod operator;
+pub mod pending;
 pub mod person;
 pub mod record;
 pub mod rekey;

@@ -1,0 +1,37 @@
+# Social recovery
+
+A **social recovery** gets a person identity back with a new master key when the master key and the 12 words are lost. The person names **guardians** (other person identities) and a threshold; a threshold of them approve one `recover` event; the store holds it for a delay; then it joins the key log and the same `did:scid` has a new master key.
+
+**Why:** A person who lost the words has no other way to sign. The delay and the cancel give the owner (or a thief's victim) time to answer: the current master key cancels a pending event, and any other event that joins the log first ends it. The log holds only the hash of the guardian policy, so the guardians stay private until a recovery reveals them.
+
+**Parent:** [Master key](README.md)
+
+<details><summary>How it works</summary>
+
+```
+owner:     guardians-set ──► guard (pending) ──► log after CHANGE delay
+new device: recover-ask ──► new master from new 12 words
+guardians: approve (each guardian's executor, device key) ──► Approval × threshold
+new device: recover ──► store: pending ──► log after the policy's delay
+owner:     cancel (current master key) ends it; any other appended event fails it
+```
+
+1. `GuardiansFlow` writes the policy to the [Private record](../store-data/private-record.md) (`safeguards`) and posts a `guard` event with its hash. The store holds a `guard` for its change delay.
+2. `recover::ask_of` derives the new master key from new words, at the index after the log's current master, and names the owner's head. Each guardian calls `identity.approveRecovery` on its own executor: the executor reads the owner's log, refuses when the head differs (409 `log-moved`), and signs the approval with the agent's device key. Only the operator on that machine may call it.
+3. `recover::recover` builds the event (the policy, the approvals, signed by the new master key) and posts it with `identity.postPending`, which needs no signature: the store checks the event. The executor reads and checks a log that holds a `recover` against the guardians' logs (`KelCache`); a guardian log that it cannot read fails the check.
+4. `identity.pending` and `identity.status.pending` list the identity's pending events (`PendingChange`: id, kind, due time, state). `cancel::cancel` signs the cancel request with the current master key; `identity.cancelPending` sends it.
+5. After the `recover` joined the log, every device key is unlinked. The new device enrols with `RestoreFlow::start_of`, which takes the identity's DID because the new words are not master #0.
+6. An executor built without the `format-2` feature reports `newerFormat` in `identity.status` for such a log and does not accept it.
+
+</details>
+
+<details><summary>Where in the code</summary>
+
+- [flows/](../../../../../ad4m-identity-client/src/flows/): `guardians.rs`, `approve.rs`, `recover.rs`, `cancel.rs`; the pending calls are on `ExecutorRpc` in [executor.rs](../../../../../ad4m-identity-client/src/executor.rs).
+- [pending.rs](../../../../../rust-executor/src/identity/pending.rs): `identity.pending`, `postPending`, `cancelPending`, `approveRecovery` on `IdentityService`; the registrations are in [identity_ws.rs](../../../../../rust-executor/src/api/identity_ws.rs).
+- [cache.rs](../../../../../rust-executor/src/identity/cache.rs): `KelCache::load_guardians`, `fold_log_with`.
+- [pending.rs of the store](../../../../../identity-store/src/pending.rs): accept, cancel and sweep of pending events.
+- [recovery.rs](../../../../../ad4m-identity-core/src/recovery.rs): the approval statement and its check.
+- [identity-recovery.test.ts](../../../../../tests/js/tests/identity-recovery.test.ts): the whole flow on real executors.
+
+</details>

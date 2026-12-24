@@ -21,6 +21,34 @@ pub(crate) fn b58_random(random: &dyn Random, len: usize) -> String {
     bs58::encode(bytes).into_string()
 }
 
+/// [`fold`] for a log that may hold a `recover`: the approvals of each `recover` are checked
+/// against the guardians' logs, which the executor serves (`identity.log`). A guardian whose
+/// log does not fold, or holds a `recover` itself, refuses the log (the core fails closed).
+pub(crate) async fn fold_checked<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    events: &[Event],
+) -> Result<KelChain, ClientError> {
+    let guardians: std::collections::BTreeSet<&str> = events
+        .iter()
+        .filter_map(|event| match &event.op {
+            Op::Recover { approvals, .. } => Some(approvals.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(|approval| approval.guardian.as_str())
+        .collect();
+    if guardians.is_empty() {
+        return fold(events);
+    }
+    let mut logs = std::collections::BTreeMap::new();
+    for guardian in guardians {
+        let chain = fold(&executor.events(guardian).await?)?;
+        logs.insert(guardian.to_string(), chain);
+    }
+    ad4m_identity_core::fold_with(events, &ad4m_identity_core::ChainLookup::new(&logs))
+        .map_err(|e| ClientError::Fold(ad4m_identity_core::error_code(&e).to_string()))
+}
+
 /// The identity's log through the executor, refreshed and folded here.
 pub(crate) async fn chain_of<R: ExecutorRpc>(
     executor: &ViaExecutor<R>,
@@ -36,7 +64,7 @@ pub(crate) async fn log_of<R: ExecutorRpc>(
     did: &str,
 ) -> Result<(Vec<Event>, KelChain), ClientError> {
     let events = executor.events(did).await?;
-    let chain = fold(&events)?;
+    let chain = fold_checked(executor, &events).await?;
     if chain.state().did != did {
         return Err(ClientError::Protocol(format!(
             "the executor served the log of {} for {did}",

@@ -685,6 +685,16 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("identity.cosignIncept", || json!({ "event": {} })),
     ("identity.publish", || json!({ "events": [] })),
     ("identity.unlinkSelf", || json!({})),
+    ("identity.pending", || json!({})),
+    ("identity.postPending", || json!({ "event": {} })),
+    (
+        "identity.cancelPending",
+        || json!({ "id": "e", "request": signed_request() }),
+    ),
+    (
+        "identity.approveRecovery",
+        || json!({ "owner": "did:scid:coasys:1:Qm", "prev": "h", "newMaster": "k", "next": "n" }),
+    ),
     (
         "identity.openOffer",
         || json!({ "signedOffer": signed_offer() }),
@@ -1245,6 +1255,7 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "agent.signSessionStatement",
             "agent.unlock",
             "identity.acceptJoin",
+            "identity.approveRecovery",
             "identity.cancelJoin",
             "identity.custodyStatus",
             "identity.endPrepared",
@@ -1532,6 +1543,7 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "host.setPolicy",
             "host.tenants",
             "identity.acceptJoin",
+            "identity.approveRecovery",
             "identity.cancelJoin",
             "identity.custodyStatus",
             "identity.endPrepared",

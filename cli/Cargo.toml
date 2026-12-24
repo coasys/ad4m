@@ -23,6 +23,8 @@ path = "src/ad4m_executor.rs"
 
 [features]
 default = []
+# Key log format `coasys/2` in the executor (social recovery; spike).
+format-2 = ["ad4m-executor/format-2"]
 
 [dependencies]
 sha2 = "0.10.8"

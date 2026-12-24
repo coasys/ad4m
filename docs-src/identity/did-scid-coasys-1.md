@@ -324,6 +324,17 @@ is built with the cargo feature `format-2`; every other build refuses a format-2
   gives the truth. The store's import and export carry the waiting events with their times, and
   an import of format 2 is refused while the store does not accept it. The fold reads no clock: the delay is the store's rule
   (`identity-store/AGENTS.md`, "Pending events").
+- **The executor and the client.** An executor built with the feature `format-2` folds a log
+  that holds a `recover` with the logs of the approving guardians, read from the store; a
+  guardian log that it cannot read, or that holds a `recover` itself, makes the fold fail.
+  The policy is not in the log, only its hash: the owner keeps it in the private record
+  (`safeguards.guardians`) and passes it to the `recover`. The client's flows are
+  `GuardiansFlow` (a `guard`), `approve` (a guardian's device key, through the executor call
+  `identity.approveRecovery`, which signs only a `recover` that extends the head the executor
+  reads), `recover` (signed by the new master key from new 12 words; the store holds it) and
+  `cancel` (the current master key). `identity.pending` and `identity.status` list the waiting
+  events (`PendingChange`: `id`, `kind`, `dueAtMs`, `state`). After the `recover` every device
+  key is unlinked, and a new device enrols with `RestoreFlow::start_of`.
 
 ## 6. Key validity
 

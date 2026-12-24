@@ -16,15 +16,16 @@ use crate::agent::capabilities::{
 };
 use crate::agent::AgentContext;
 use crate::identity::types::{
-    AcceptJoinParams, CancelJoinParams, ClaimOfferParams, ClaimOfferResult, CosignInceptParams,
-    DeleteRequestParams, DeviceKeys, DeviceRequest, DeviceView, DidResolutionResult,
-    EndPreparedParams, HolderFact, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry,
-    InboxPutParams, InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams,
-    KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
-    PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
-    RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
-    ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
-    StoredRecord, UnwrapRecordKeyParams,
+    AcceptJoinParams, ApprovalRequest, CancelJoinParams, CancelPendingParams, ClaimOfferParams,
+    ClaimOfferResult, CosignInceptParams, DeleteRequestParams, DeviceKeys, DeviceRequest,
+    DeviceView, DidResolutionResult, EndPreparedParams, HolderFact, IdentityLog, IdentityStatus,
+    InboxAckParams, InboxEntry, InboxPutParams, InboxStored, JoinAccepted, JoinCancelled,
+    JoinStatus, JoinStatusParams, KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened,
+    OffersParams, OpenOfferParams, PendingChange, PostPendingParams, PostRequestParams,
+    PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams, RecordKey, RecordParams,
+    RecordPutParams, RecordStored, RecoveryApproval, RequestPosted, RequestsParams, ResetLogParams,
+    ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead, StoredRecord,
+    UnwrapRecordKeyParams,
 };
 use crate::types::RequestContext;
 
@@ -386,6 +387,38 @@ async fn custody_status(_params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     answer(crate::identity::custody::main_device_keys()?)
 }
 
+/// `identity.pending`: this agent's identity's events that wait in the store.
+async fn pending(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(crate::identity::service()?.pending(&ctx.acts_as()).await?)
+}
+
+/// `identity.postPending`: the store gets a `guard` or `recover` to hold.
+async fn post_pending(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: PostPendingParams = parse(params)?;
+    answer(crate::identity::service()?.post_pending(p.event).await?)
+}
+
+/// `identity.cancelPending`: the store gets the master key's cancel request as signed.
+async fn cancel_pending(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: CancelPendingParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .cancel_pending(&p.id, &p.request)
+            .await?,
+    )
+}
+
+/// `identity.approveRecovery`: the main agent's device key approves another identity's
+/// `recover`. The person at this computer decides, so only the operator on this machine.
+async fn approve_recovery(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: ApprovalRequest = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .approve_recovery(&AgentContext::main_agent(), &p)
+            .await?,
+    )
+}
+
 /// The `identity.*` methods and their guards.
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // This agent's identity: a key log is public, the agent's own status is its session's.
@@ -506,6 +539,20 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<DeleteRequestParams, bool>("identity.deleteRequest", delete_request)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // The events that wait in the store (format 2): a read for the agent's own session; a post
+    // and a cancel carry their own authority (the store checks the event, the master key signs
+    // the cancel), as `identity.inboxPut` does.
+    map.method::<NoParams, Vec<PendingChange>>("identity.pending", pending)
+        .read()
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
+    map.method::<PostPendingParams, PendingChange>("identity.postPending", post_pending)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<CancelPendingParams, PendingChange>("identity.cancelPending", cancel_pending)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // A guardian's approval of someone's recovery: the operator on this machine only.
+    map.method::<ApprovalRequest, RecoveryApproval>("identity.approveRecovery", approve_recovery)
+        .local_only()
+        .guard(Guard::Operator);
     // A new main key for this executor: only on this machine, never from a network session.
     map.method::<NoParams, DeviceKeys>("identity.rekey", rekey)
         .local_only()
@@ -602,7 +649,12 @@ mod tests {
         let user_or_operator = |c: &Capability| format!("{:?}", Guard::UserOrOperator(c.clone()));
         let expected = [
             ("identity.acceptJoin", format!("{:?}", Guard::Operator)),
+            ("identity.approveRecovery", format!("{:?}", Guard::Operator)),
             ("identity.cancelJoin", format!("{:?}", Guard::Operator)),
+            (
+                "identity.cancelPending",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             (
                 "identity.claimOffer",
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
@@ -627,6 +679,11 @@ mod tests {
             ("identity.log", cap(&AGENT_READ_CAPABILITY)),
             ("identity.offers", cap(&AGENT_READ_CAPABILITY)),
             ("identity.openOffer", cap(&AGENT_UPDATE_CAPABILITY)),
+            ("identity.pending", user_or_operator(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.postPending",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             (
                 "identity.postRequest",
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
@@ -742,6 +799,7 @@ mod tests {
                 "identity.keyOwner",
                 "identity.log",
                 "identity.offers",
+                "identity.pending",
                 "identity.record",
                 "identity.requests",
                 "identity.resolve",
@@ -790,6 +848,10 @@ mod tests {
             ),
             ("identity.acceptJoin", serde_json::json!({ "offerId": "o" })),
             ("identity.cancelJoin", serde_json::json!({ "offerId": "o" })),
+            (
+                "identity.approveRecovery",
+                serde_json::json!({ "owner": "o", "prev": "p", "newMaster": "m", "next": "n" }),
+            ),
         ] {
             for caller in [network(), key_login()] {
                 let refused = map

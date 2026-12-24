@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-272 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+276 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 53, Owns 66, UserLoginOrOperator 1, UserOrOperator 11. Local only (the operator on this machine): 23.
 
 | Method | Guard |
 |---|---|
@@ -307,7 +307,9 @@ the guard checked:
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
+| `identity.approveRecovery` | `Operator`, local only |
 | `identity.cancelJoin` | `Operator`, local only |
+| `identity.cancelPending` | `UserOrOperator(agent:UPDATE)` |
 | `identity.claimOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
 | `identity.custodyStatus` | `Operator`, local only |
@@ -323,6 +325,8 @@ the guard checked:
 | `identity.log` | `Cap(agent:READ)` |
 | `identity.offers` | `Cap(agent:READ)` |
 | `identity.openOffer` | `Cap(agent:UPDATE)` |
+| `identity.pending` | `UserOrOperator(agent:READ)` |
+| `identity.postPending` | `UserOrOperator(agent:UPDATE)` |
 | `identity.postRequest` | `UserOrOperator(agent:UPDATE)` |
 | `identity.prepareDevice` | `Operator`, local only |
 | `identity.publish` | `UserOrOperator(agent:UPDATE)` |
