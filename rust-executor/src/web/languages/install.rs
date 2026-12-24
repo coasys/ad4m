@@ -533,12 +533,32 @@ async fn run_trusted(
     }
 
     let source_expression = fetch_meta_expression(language_language, &template_source).await?;
+    // The template's own meta is the approval: its proof must verify, its
+    // author must be trusted, and its signed data must name `template_source`
+    // — else a store can claim any DID published this template, or that a
+    // meta signed for another language did.
+    if !proof_valid(&source_expression) {
+        return Err(
+            "The meta of the language's template source does not have valid proof".to_string(),
+        );
+    }
     if !trusted.contains(&source_expression.author) {
         return Err(
             "Agent which created source language for language trying to be installed \
              is not a trustedAgent... aborting language install"
                 .to_string(),
         );
+    }
+    let source_meta_data = meta_data(&source_expression);
+    let source_meta_address = source_meta_data
+        .get("address")
+        .and_then(|a| a.as_str())
+        .unwrap_or("");
+    if source_meta_address != template_source {
+        return Err(format!(
+            "Language meta for the template source carries address {source_meta_address}: \
+             a meta that names another language does not approve this template"
+        ));
     }
 
     let template_params: serde_json::Map<String, JsonValue> = serde_json::from_str(&applied)
@@ -667,6 +687,10 @@ async fn apply_template_on_source(
 ) -> Result<LanguageLanguageInput, String> {
     let expression = fetch_meta_expression(language_language, template_address).await?;
     let source = fetch_source(language_language, template_address).await?;
+    // The template's address is a content address like the language's own:
+    // what the store serves under it must hash to it, or "templating T"
+    // could run the substitution on bytes T never named.
+    require_requested_hash(template_address, &source)?;
     let mut source_lines: Vec<String> = source.split('\n').map(String::from).collect();
 
     // `orderObject`: the substitution must be deterministic, so the hash is.
