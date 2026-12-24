@@ -72,9 +72,11 @@
 //   new normal (a record with no branch counts as dev): it resets the baseline, so later runs
 //   compare only with RUN_ID and the passing runs after it (report-only until there are 3).
 //   A run of another branch is refused: only a dev run can become the baseline. A marker already
-//   written for one does not move the cutoff. A lasting step change needs one accept.
+//   written for one does not move the cutoff. A run recorded with status failed is refused too
+//   (the job failed; its numbers are not a baseline). A lasting step change is a run check found
+//   regressed: that run has status passed, and one accept takes it.
 //   Exit: 0 no serious regression, 1 a serious regression, 2 usage or input error
-//   (including --accept of a run whose branch is not dev).
+//   (including --accept of a run whose branch is not dev, or whose status is failed).
 //
 // ---- report ----------------------------------------------------------------------------------
 //
@@ -233,9 +235,12 @@ function checkWith(store, job, a, env) {
   if (accept !== undefined) {
     const own = history.filter((r) => r.run_id === accept);
     if (own.length === 0) throw new UsageError(`no records of run '${accept}' in the ${job} history`);
-    // Same eligibility as passingRuns: a set branch other than dev is not a baseline.
+    // Same eligibility as passingRuns: a set branch other than dev is not a baseline, and a
+    // failed run is dropped from every baseline, so accepting it would only move the cutoff.
     const off = own.find((r) => r.branch && r.branch !== BASELINE_BRANCH);
     if (off) throw new UsageError(`run '${accept}' is on branch '${off.branch}'; only a dev run can become the baseline`);
+    const failed = own.find((r) => r.status === "failed");
+    if (failed) throw new UsageError(`run '${accept}' has status '${failed.status}'; a failed run cannot become the baseline`);
     const w = verdict(accept, "accepted", []);
     if (!w.ok) throw new UsageError(`verdict not written: ${w.reason}`);
     console.log(`perf check ${job}: run ${accept} accepted; later baselines start at it`);

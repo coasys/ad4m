@@ -471,6 +471,50 @@ describe("check", () => {
     assert.deepEqual(h.checks().filter((c) => c.verdict === "accepted").map((c) => c.run_id), ["dev-3", "legacy-6"]);
   });
 
+  test("--accept of a dev run whose status is failed is refused, and the dev baseline stays", () => {
+    const h = history();
+    // 90, 100, 110: median 100 while all three stay in the baseline.
+    recordValue(h, "dev-1", 1, 90, { branch: "dev" });
+    recordValue(h, "dev-2", 2, 100, { branch: "dev" });
+    recordValue(h, "dev-3", 3, 110, { branch: "dev" });
+    recordValue(h, "bad-4", 4, 1, { branch: "dev", status: "failed" });
+    assert.equal(h.records().find((row) => row.run_id === "bad-4").status, "failed");
+    const refused = check(h, null, ["--accept", "bad-4"]);
+    // 400 is 4x that median. An accepted failed run sets the cutoff at bad-4 and is then
+    // dropped itself (status failed), so dev-5 would be report-only with median null.
+    recordValue(h, "dev-5", 5, 400, { branch: "dev" });
+    const judged = evaluateRun(h.records(), h.checks(), "dev-5", []).results[0];
+    assert.equal(judged.median, 100);
+    assert.equal(judged.reportOnly, false);
+    assert.equal(refused.code, 2);
+    assert.match(refused.err, /run 'bad-4' has status 'failed'; a failed run cannot become the baseline/);
+    assert.equal(h.checks().some((c) => c.verdict === "accepted"), false, "a refused accept writes no marker");
+    const stayed = check(h, "dev-5");
+    assert.equal(stayed.code, 1, stayed.out + stayed.err);
+    assert.match(stayed.out, /median 100 ms of 3 runs/);
+  });
+
+  test("--accept of a regressed run whose job passed still resets the baseline", () => {
+    const h = history();
+    recordValue(h, "dev-1", 1, 100, { branch: "dev" });
+    recordValue(h, "dev-2", 2, 100, { branch: "dev" });
+    recordValue(h, "dev-3", 3, 100, { branch: "dev" });
+    // The nightly record writes status before check. A step change the check calls regressed
+    // still has status passed: that is the run --accept is for.
+    recordValue(h, "step-4", 4, 400, { branch: "dev" });
+    assert.equal(h.records().find((row) => row.run_id === "step-4").status, "passed");
+    const judged = check(h, "step-4");
+    assert.equal(judged.code, 1, judged.out + judged.err);
+    assert.equal(h.checks().find((c) => c.run_id === "step-4").verdict, "regressed");
+    const accepted = check(h, null, ["--accept", "step-4"]);
+    assert.equal(accepted.code, 0, accepted.err);
+    assert.equal(h.checks().at(-1).verdict, "accepted");
+    recordValue(h, "dev-5", 5, 420, { branch: "dev" });
+    const next = evaluateRun(h.records(), h.checks(), "dev-5", []).results[0];
+    assert.equal(next.median, 400);
+    assert.equal(next.reportOnly, true);
+  });
+
   test("a stale accepted marker of a non-dev run does not clear the dev baseline", () => {
     const rec = (id, day, value, branch) => ({
       job: "j", metric: "m.latency_ms", value, unit: "ms", better: "lower", params: {},
