@@ -24,7 +24,6 @@ use serde_json::{json, Value};
 use verdict_support::*;
 use wasm_bindgen_test::wasm_bindgen_test;
 
-
 /// Adds `link` as a link expression (judged as a peer's, `own == false`) and
 /// returns its stored verdict and person.
 async fn add_expression(uuid: &str, link: Value) -> (Value, Value) {
