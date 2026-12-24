@@ -213,6 +213,43 @@ mod tests {
     use super::*;
     use crate::perspectives::flow_evaluator::evidence_hash;
     use std::collections::BTreeSet;
+
+    /// A fresh, one-device receipt of `two_state_flow`'s `open → done` over
+    /// `OUTPUT`: the device's terminal proposal co-signed by the same device.
+    fn fresh_one_device_receipt(
+        device: &ed25519_dalek::SigningKey,
+    ) -> (
+        SHACLFlow,
+        FlowReceipt,
+        crate::types::DecoratedLinkExpression,
+    ) {
+        let (uri, mut links) = device_terminal_proposal(
+            "p-1",
+            device,
+            0,
+            "open",
+            "done",
+            &delivered().seal,
+            &[OUTPUT],
+            &hash_of(&[OUTPUT]),
+            T1,
+        );
+        let vote = device_vote(&uri, device, 0, T2);
+        links.push(vote.clone());
+        let flow = two_state_flow();
+        let receipt = FlowReceipt::mint(
+            &flow,
+            read_set(
+                "open",
+                vec![crate::perspectives::flow_instance::ProposalLinks { uri, links }],
+            ),
+            outs(&[OUTPUT]),
+            vec![delivered()],
+        )
+        .expect("the run mints while the confirmation is fresh");
+        (flow, receipt, vote)
+    }
+
     /// The happy path — and the only test that can catch `mint` *asserting* a
     /// state instead of folding for one, since every other mint test asserts a
     /// refusal. "Derived, never asserted" is this module's whole claim.
@@ -909,7 +946,6 @@ mod tests {
         use crate::identity::resolver::ADMIT_FRESHNESS;
         use crate::identity::verdict::LinkVerdict;
         use crate::perspectives::flow_instance::verify::verify_receipt;
-        use crate::perspectives::flow_instance::ProposalLinks;
 
         let mut log = TestLog::new(133);
         let map = global_key_map();
@@ -923,27 +959,7 @@ mod tests {
         );
         map.note_confirmed(&log.scid(), now);
 
-        let (uri, mut links) = device_terminal_proposal(
-            "p-1",
-            &log.device,
-            0,
-            "open",
-            "done",
-            &delivered().seal,
-            &[OUTPUT],
-            &hash_of(&[OUTPUT]),
-            T1,
-        );
-        let vote = device_vote(&uri, &log.device, 0, T2);
-        links.push(vote.clone());
-        let flow = two_state_flow();
-        let receipt = FlowReceipt::mint(
-            &flow,
-            read_set("open", vec![ProposalLinks { uri, links }]),
-            outs(&[OUTPUT]),
-            vec![delivered()],
-        )
-        .expect("the run mints while the confirmation is fresh");
+        let (flow, receipt, vote) = fresh_one_device_receipt(&log.device);
 
         // The store revokes d1; this replica's head does not have it and
         // ages past the window.
@@ -982,7 +998,6 @@ mod tests {
         use crate::identity::resolver::{Resolver, ADMIT_FRESHNESS};
         use crate::identity::signers_to_prepare;
         use crate::perspectives::flow_instance::verify::verify_receipt;
-        use crate::perspectives::flow_instance::ProposalLinks;
         use std::sync::atomic::Ordering;
         use std::sync::Arc;
 
@@ -1003,26 +1018,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp() as u64;
         map.note_confirmed(&log.scid(), now);
 
-        let (uri, mut links) = device_terminal_proposal(
-            "p-1",
-            &log.device,
-            0,
-            "open",
-            "done",
-            &delivered().seal,
-            &[OUTPUT],
-            &hash_of(&[OUTPUT]),
-            T1,
-        );
-        links.push(device_vote(&uri, &log.device, 0, T2));
-        let flow = two_state_flow();
-        let receipt = FlowReceipt::mint(
-            &flow,
-            read_set("open", vec![ProposalLinks { uri, links }]),
-            outs(&[OUTPUT]),
-            vec![delivered()],
-        )
-        .expect("the run mints while the confirmation is fresh");
+        let (flow, receipt, _) = fresh_one_device_receipt(&log.device);
         let signers = signers_to_prepare(&receipt.read_set.carried_links());
 
         // Long after: the confirmed head the mint ran against is stale. The
@@ -1062,7 +1058,6 @@ mod tests {
         use crate::identity::cache::tests::TestLog;
         use crate::identity::cache::{global_key_map, TrustedLog};
         use crate::perspectives::flow_instance::verify::memo::VerdictMemo;
-        use crate::perspectives::flow_instance::ProposalLinks;
 
         let log = TestLog::new(131);
         let map = global_key_map();
@@ -1079,26 +1074,7 @@ mod tests {
         };
         publish(&map, &log);
 
-        let (uri, mut links) = device_terminal_proposal(
-            "p-1",
-            &log.device,
-            0,
-            "open",
-            "done",
-            &delivered().seal,
-            &[OUTPUT],
-            &hash_of(&[OUTPUT]),
-            T1,
-        );
-        links.push(device_vote(&uri, &log.device, 0, T2));
-        let flow = two_state_flow();
-        let receipt = FlowReceipt::mint(
-            &flow,
-            read_set("open", vec![ProposalLinks { uri, links }]),
-            outs(&[OUTPUT]),
-            vec![delivered()],
-        )
-        .expect("the run mints");
+        let (flow, receipt, _) = fresh_one_device_receipt(&log.device);
         let catalogue: std::collections::HashMap<String, SHACLFlow> =
             std::iter::once((flow.flow_uri(), flow)).collect();
         let memo = VerdictMemo::default();
