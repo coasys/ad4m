@@ -31,7 +31,7 @@ const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
 const SEED_PATH = path.join(TEST_DIR, "spaceAdmissionBootstrapSeed.json");
 const POLL = { timeoutMs: 90_000, intervalMs: 100 };
 
-type Vrc = Awaited<ReturnType<Ad4mClient["identity"]["vrcs"]>>[number];
+type Vrc = Parameters<Ad4mClient["identity"]["vrcCheck"]>[0];
 
 /** The local test seed with the centralized agent language as the agent language. */
 function writeIdentitySeed(): void {
@@ -56,6 +56,8 @@ interface Person {
     ports: number[];
     process: ChildProcess;
     client: Ad4mClient;
+    /** Writes the credentials to, and reads them from, the person's private record. */
+    holder: Holder;
     did: string;
     /** The uuid of the person's copy of the neighbourhood. */
     uuid: string;
@@ -92,17 +94,17 @@ describe("Space admission by vouches", function () {
         holders.push(holder);
         await holder.send({ cmd: "connect", url: baseUrl(ports[0]), token: "" });
         const created = await holder.send({ cmd: "create" });
-        const person = { name, ports, process, client, did: created.did as string, uuid: "" };
+        const person = { name, ports, process, client, holder, did: created.did as string, uuid: "" };
         people.push(person);
         return person;
     }
 
-    /** `offerer` shows the offer, `proposer` proposes, both keep the credential. */
+    /** `offerer` shows the offer, `proposer` proposes, both write the credential to their record. */
     async function vouch(offerer: Person, proposer: Person, context: string): Promise<Vrc> {
         const offer = await offerer.client.identity.vrcOffer();
         const { sealed } = await proposer.client.identity.vrcPropose(offer, context);
-        const atOfferer = await offerer.client.identity.vrcReceive(sealed);
-        const atProposer = await proposer.client.identity.vrcReceive(atOfferer.reply!);
+        const atOfferer = await offerer.holder.send({ cmd: "vrcReceive", did: offerer.did, sealed });
+        const atProposer = await proposer.holder.send({ cmd: "vrcReceive", did: proposer.did, sealed: atOfferer.reply });
         expect(atProposer.vrc).to.deep.equal(atOfferer.vrc);
         return atOfferer.vrc;
     }
@@ -116,13 +118,18 @@ describe("Space admission by vouches", function () {
         }, { ...POLL, label: `link language attached for ${person.name}` });
     }
 
-    /** The newcomer asks as soon as a member's link, the rule, has reached it. */
+    /** The credentials in the person's private record, as the holder reads them. */
+    async function credentials(person: Person): Promise<Vrc[]> {
+        return person.holder.send({ cmd: "vrcs", did: person.did });
+    }
+
+    /** The newcomer asks, with the credentials of its record, as soon as a member's link, the rule, has reached it. */
     async function ask(person: Person) {
         await pollUntil(
             async () => (await person.client.neighbourhood.admissionRule(person.uuid)) !== null,
             { ...POLL, label: `the rule reached ${person.name}` },
         );
-        return person.client.neighbourhood.requestAdmission(person.uuid);
+        return person.client.neighbourhood.requestAdmission(person.uuid, await credentials(person));
     }
 
     async function links(person: Person, source: string) {
@@ -258,14 +265,14 @@ describe("Space admission by vouches", function () {
         await waitForLink(e, "admission-test://sentinel", "E reads the members' links");
     });
 
-    it("no vrc:// link reaches any neighbourhood, and the credentials stay in the holders' own perspectives", async () => {
+    it("no vrc:// link reaches any neighbourhood, and the credentials stay in the identity's private record", async () => {
         for (const person of [a, b, c, d, e]) {
             const all = await person.client.perspective.queryLinks(person.uuid, new LinkQuery({ includeUnverified: true }));
             expect(all.length, `${person.name}'s neighbourhood has links`).to.be.greaterThan(0);
             const leaked = all.filter((l) => JSON.stringify(l.data).includes("vrc://") || JSON.stringify(l.data).includes("sigA"));
             expect(leaked, `${person.name}'s neighbourhood links`).to.deep.equal([]);
         }
-        const held = await d.client.identity.vrcs();
+        const held = await credentials(d);
         expect(held.filter((v) => v.context === vouchContext)).to.have.length(3);
     });
 });

@@ -149,6 +149,7 @@ import type { ModelStatus } from "./ModelStatus";
 import type { NeighbourhoodAdmissionRuleParams } from "./NeighbourhoodAdmissionRuleParams";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
 import type { NeighbourhoodOnlineStatusParams } from "./NeighbourhoodOnlineStatusParams";
+import type { NeighbourhoodRequestAdmissionParams } from "./NeighbourhoodRequestAdmissionParams";
 import type { NeighbourhoodSignalParams } from "./NeighbourhoodSignalParams";
 import type { NeighbourhoodUuidParams } from "./NeighbourhoodUuidParams";
 import type { Notification } from "./Notification";
@@ -303,7 +304,6 @@ import type { UsersRevokeAllSessionsParams } from "./UsersRevokeAllSessionsParam
 import type { UsersSetCreditsParams } from "./UsersSetCreditsParams";
 import type { ValidOutput } from "./ValidOutput";
 import type { VerifySignatureRequest } from "./VerifySignatureRequest";
-import type { Vrc } from "./Vrc";
 import type { VrcCheckParams } from "./VrcCheckParams";
 import type { VrcOffer } from "./VrcOffer";
 import type { VrcProposeParams } from "./VrcProposeParams";
@@ -440,7 +440,6 @@ export interface RpcMethods {
   "identity.vrcOffer": { params: Record<string, never>; result: VrcOffer };
   "identity.vrcPropose": { params: VrcProposeParams; result: VrcSealed };
   "identity.vrcReceive": { params: VrcReceiveParams; result: VrcReceived };
-  "identity.vrcs": { params: Record<string, never>; result: Array<Vrc> };
   "language.all": { params: LanguageListParams; result: Array<LanguageHandle> };
   "language.applyTemplate": { params: ApplyTemplateRequest; result: LanguageRef };
   "language.applyTemplateLocal": { params: ApplyTemplateRequest; result: LanguageRef };
@@ -457,7 +456,7 @@ export interface RpcMethods {
   "neighbourhood.otherAgents": { params: NeighbourhoodUuidParams; result: Array<string> };
   "neighbourhood.ownOnlineStatus": { params: NeighbourhoodUuidParams; result: PerspectiveExpression | null };
   "neighbourhood.publish": { params: PublishNeighbourhoodRequest; result: string };
-  "neighbourhood.requestAdmission": { params: NeighbourhoodUuidParams; result: AdmissionOutcome };
+  "neighbourhood.requestAdmission": { params: NeighbourhoodRequestAdmissionParams; result: AdmissionOutcome };
   "neighbourhood.sendBroadcast": { params: NeighbourhoodBroadcastParams; result: boolean };
   "neighbourhood.sendSignal": { params: NeighbourhoodSignalParams; result: boolean };
   "neighbourhood.setAdmissionRule": { params: NeighbourhoodAdmissionRuleParams; result: boolean };
@@ -648,7 +647,6 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "identity.resolve",
   "identity.status",
   "identity.vrcCheck",
-  "identity.vrcs",
   "language.all",
   "language.get",
   "language.meta",

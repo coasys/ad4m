@@ -392,10 +392,13 @@ impl PerspectiveInstance {
     }
 
     /// `neighbourhood.requestAdmission`: asks one member after another, the ones online first,
-    /// until one answers.
+    /// until one answers. `credentials` are the newcomer's, as the app read them from the
+    /// identity's private record; the executor keeps none. It sends those of the rule's context
+    /// and each member checks every one of them itself.
     pub async fn request_admission(
         &self,
         context: &AgentContext,
+        credentials: Vec<Vrc>,
     ) -> Result<AdmissionOutcome, WsRpcError> {
         let handle = self.persisted.snapshot();
         let url = handle
@@ -425,9 +428,7 @@ impl PerspectiveInstance {
             AdmissionRule::Open => Vec::new(),
             AdmissionRule::Vouches {
                 context: wanted, ..
-            } => crate::identity::service()?
-                .vrcs(context)
-                .await?
+            } => credentials
                 .into_iter()
                 .filter(|v| &v.context == wanted)
                 .collect(),

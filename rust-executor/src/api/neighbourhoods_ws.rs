@@ -218,11 +218,14 @@ async fn admission_rule(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(standing.rule)?)
 }
 
-/// `neighbourhood.requestAdmission`: asks the members to count the caller in.
+/// `neighbourhood.requestAdmission`: asks the members to count the caller in, with the
+/// credentials the app passes.
 async fn request_admission(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: NeighbourhoodRequestAdmissionParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     let perspective_instance = guarded_perspective(&params).await?;
     let outcome = perspective_instance
-        .request_admission(&ctx.acts_as())
+        .request_admission(&ctx.acts_as(), body.vrcs)
         .await?;
     Ok(serde_json::to_value(outcome)?)
 }
@@ -328,7 +331,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .read()
     .guard(Guard::perspective(neighbourhood_read));
-    map.method::<NeighbourhoodUuidParams, AdmissionOutcome>(
+    map.method::<NeighbourhoodRequestAdmissionParams, AdmissionOutcome>(
         "neighbourhood.requestAdmission",
         request_admission,
     )
@@ -386,6 +389,16 @@ pub struct NeighbourhoodSignedPerspective {
 pub struct NeighbourhoodAdmissionRuleParams {
     pub uuid: String,
     pub rule: AdmissionRule,
+}
+
+/// `neighbourhood.requestAdmission`: `vrcs` are the caller's relationship credentials, as the
+/// client's `vouch::credentials` reads them from the private record. An open rule needs none.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NeighbourhoodRequestAdmissionParams {
+    pub uuid: String,
+    pub vrcs: Vec<crate::identity::types::Vrc>,
 }
 
 #[derive(Deserialize, TS)]

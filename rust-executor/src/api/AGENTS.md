@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-280 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 69, UserLoginOrOperator 1, UserOrOperator 12. Local only (the operator on this machine): 22.
+279 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 69, UserLoginOrOperator 1, UserOrOperator 11. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -340,7 +340,6 @@ the guard checked:
 | `identity.vrcOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.vrcPropose` | `UserOrOperator(agent:UPDATE)` |
 | `identity.vrcReceive` | `UserOrOperator(agent:UPDATE)` |
-| `identity.vrcs` | `UserOrOperator(agent:READ)` |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
 | `language.applyTemplateLocal` | `Cap(language:CREATE)` |

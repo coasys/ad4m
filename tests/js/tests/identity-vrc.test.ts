@@ -4,10 +4,12 @@
  * every executor's agent language.
  *
  * Person A and person B make a credential by the exchange of `identity.vrcOffer`,
- * `identity.vrcPropose` and `identity.vrcReceive` (the sealed texts pass between them as a QR
- * code or NFC would carry them). Person C holds none of it and checks it against both key logs.
- * A neighbourhood of A and B shows that no credential link reaches a link store. B then loses
- * its device key from a time before a second credential, and C refuses that one only.
+ * `identity.vrcPropose` and the holders' `vrcReceive` (which runs `identity.vrcReceive` and
+ * writes the credential to the identity's private record; the sealed texts pass between them as
+ * a QR code or NFC would carry them). Person C holds none of it and checks it against both key
+ * logs. A neighbourhood of A and B shows that no credential reaches a perspective or a link
+ * store. B then loses its device key from a time before a second credential, and C refuses
+ * that one only.
  *
  * Needs `pnpm run prepare-test-local` first (it publishes the centralized agent language and
  * the server link language).
@@ -28,7 +30,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
 const SEED_PATH = path.join(TEST_DIR, "identityVrcBootstrapSeed.json");
 
-type Vrc = Awaited<ReturnType<Ad4mClient["identity"]["vrcs"]>>[number];
+type Vrc = Parameters<Ad4mClient["identity"]["vrcCheck"]>[0];
 
 /** The local test seed with the centralized agent language as the agent language. */
 function writeIdentitySeed(): void {
@@ -63,6 +65,7 @@ describe("Relationship credentials (VRC)", function () {
     const nodes: Node[] = [];
     const holders: Holder[] = [];
     let a: Node, b: Node, c: Node;
+    let holderA: Holder;
     let holderB: Holder;
     let didA = "";
     let didB = "";
@@ -101,9 +104,9 @@ describe("Relationship credentials (VRC)", function () {
     async function exchange(context: string): Promise<Vrc> {
         const offer = await a.client.identity.vrcOffer();
         const { sealed } = await b.client.identity.vrcPropose(offer, context);
-        const atA = await a.client.identity.vrcReceive(sealed);
+        const atA = await holderA.send({ cmd: "vrcReceive", did: didA, sealed });
         expect(atA.reply, "the accept for the proposer").to.be.a("string");
-        const atB = await b.client.identity.vrcReceive(atA.reply!);
+        const atB = await holderB.send({ cmd: "vrcReceive", did: didB, sealed: atA.reply });
         expect(atB.reply ?? null).to.equal(null);
         expect(atB.vrc).to.deep.equal(atA.vrc);
         return atA.vrc;
@@ -119,7 +122,9 @@ describe("Relationship credentials (VRC)", function () {
         a = await startNode("a");
         b = await startNode("b");
         c = await startNode("c");
-        didA = (await createIdentity(a)).did;
+        const madeA = await createIdentity(a);
+        didA = madeA.did;
+        holderA = madeA.holder;
         const made = await createIdentity(b);
         didB = made.did;
         holderB = made.holder;
@@ -139,16 +144,19 @@ describe("Relationship credentials (VRC)", function () {
         await linkServer?.kill();
     });
 
-    it("A and B make one credential, and both keep it", async () => {
+    /** The credentials in the private record of `did`, read by its holder. */
+    async function stored(holder: Holder, did: string): Promise<Vrc[]> {
+        return holder.send({ cmd: "vrcs", did });
+    }
+
+    it("A and B make one credential, and both keep it in their private record", async () => {
         first = await exchange("neighbours");
         const [lower, higher] = [didA, didB].sort();
         expect(first.a).to.equal(lower);
         expect(first.b).to.equal(higher);
         expect(first.context).to.equal("neighbours");
-        expect(await a.client.identity.vrcs()).to.deep.equal([first]);
-        expect(await b.client.identity.vrcs()).to.deep.equal([first]);
-        // C took no part in the exchange and keeps nothing.
-        expect(await c.client.identity.vrcs()).to.deep.equal([]);
+        expect(await stored(holderA, didA)).to.deep.equal([first]);
+        expect(await stored(holderB, didB)).to.deep.equal([first]);
     });
 
     it("C, who took no part, accepts the credential against both key logs", async () => {
@@ -166,13 +174,13 @@ describe("Relationship credentials (VRC)", function () {
     it("a proposal opens once", async () => {
         const offer = await a.client.identity.vrcOffer();
         const { sealed } = await b.client.identity.vrcPropose(offer, "once");
-        await a.client.identity.vrcReceive(sealed);
-        const again = await a.client.identity.vrcReceive(sealed).then(() => null, (e) => e);
+        await holderA.send({ cmd: "vrcReceive", did: didA, sealed });
+        const again = await holderA.send({ cmd: "vrcReceive", did: didA, sealed }).then(() => null, (e) => e);
         expect(String(again?.message ?? again)).to.contain("vrc-no-offer");
-        expect((await a.client.identity.vrcs()).map((v) => v.context)).to.have.members(["neighbours", "once"]);
+        expect((await stored(holderA, didA)).map((v) => v.context)).to.have.members(["neighbours", "once"]);
     });
 
-    it("keeps the credentials in a perspective of its own: no neighbourhood link store holds a vrc:// link", async () => {
+    it("keeps no credential in any perspective: no perspective and no neighbourhood link store holds a vrc:// link", async () => {
         linkServer = await startLinkServer();
         const linkLanguage = serverLinkLang(serverLinkLanguageHash(), linkServer.url);
         const onA = await a.client.perspective.add("vrc-shared");
@@ -201,18 +209,15 @@ describe("Relationship credentials (VRC)", function () {
             expect(all.length, `${who}'s neighbourhood has links`).to.be.greaterThan(0);
             const leaked = all.filter((l) => JSON.stringify(l.data).includes("vrc://"));
             expect(leaked, `${who}'s neighbourhood links`).to.deep.equal([]);
-            // The perspective of the credentials is not a neighbourhood.
-            const holding = (await client.perspective.all()).filter((p) => p.name === "vrc-relationships");
-            expect(holding).to.have.length(1);
-            expect(holding[0].sharedUrl ?? null).to.equal(null);
-            expect(holding[0].uuid).to.not.equal(uuid);
+            // No perspective of this executor holds a credential link.
+            for (const perspective of await client.perspective.all()) {
+                const links = await client.perspective.queryLinks(perspective.uuid, new LinkQuery({ includeUnverified: true }));
+                const held = links.filter((l) => JSON.stringify(l.data).includes("vrc://"));
+                expect(held, `${who}'s perspective ${perspective.name}`).to.deep.equal([]);
+            }
         }
-        // The local perspective holds the four links of a credential.
-        const mine = (await a.client.perspective.all()).find((p) => p.name === "vrc-relationships")!;
-        const stored = await a.client.perspective.queryLinks(mine.uuid, new LinkQuery({ source: `vrc://${first.id}` }));
-        expect(stored.map((l) => l.data.predicate).sort()).to.deep.equal(
-            ["vrc://a", "vrc://b", "vrc://body", "vrc://context"],
-        );
+        // The record still holds the credentials made before and during the neighbourhood.
+        expect((await stored(holderA, didA)).map((v) => v.context)).to.include.members(["neighbours", "shared neighbourhood"]);
     });
 
     it("C refuses a credential that B's key signed after the key's revoke time, and keeps the one signed before", async () => {

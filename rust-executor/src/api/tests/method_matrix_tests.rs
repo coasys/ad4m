@@ -461,7 +461,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "uuid": "p", "status": { "links": [] } }),
     ),
     ("neighbourhood.admissionRule", || json!({ "uuid": "p" })),
-    ("neighbourhood.requestAdmission", || json!({ "uuid": "p" })),
+    (
+        "neighbourhood.requestAdmission",
+        || json!({ "uuid": "p", "vrcs": [] }),
+    ),
     (
         "neighbourhood.setAdmissionRule",
         || json!({ "uuid": "p", "rule": { "kind": "open" } }),

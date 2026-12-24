@@ -2,7 +2,8 @@
 import type { Vrc } from "./Vrc";
 
 /**
- * `identity.vrcReceive`: the credential this executor stored, and, for a proposal, the sealed
- * `VrcAccept` that the proposer opens with `identity.vrcReceive` to store the same credential.
+ * `identity.vrcReceive`: the credential the message makes, and, for a proposal, the sealed
+ * `VrcAccept` that the proposer opens with `identity.vrcReceive` to get the same credential.
+ * The executor keeps none: the app writes it to the private record.
  */
 export type VrcReceived = { vrc: Vrc, reply: string | null, };

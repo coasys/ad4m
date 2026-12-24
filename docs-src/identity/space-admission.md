@@ -55,8 +55,10 @@ creator are kept. With an `open` rule or no rule nothing is filtered.
 
 ## How a newcomer is admitted
 
-1. The newcomer calls `neighbourhood.requestAdmission`. The executor picks its own VRCs whose
-   context equals the rule's, and the members it can reach (online members first).
+1. The newcomer's app reads its VRCs from the identity's private record (`vouch::credentials` of
+   the identity client) and calls `neighbourhood.requestAdmission` with them as `vrcs`. The
+   executor keeps no VRC. It picks those whose context equals the rule's, and the members it can
+   reach (online members first). An `open` rule needs no VRC: the app passes an empty list.
 2. For each candidate member it sends a **signal** through the link language. The signal holds one
    link, `admission://signal -[admission://request]-> literal:json:<sealed box>`. The box is sealed
    to the member's `did:key` and holds `{v, nonce, url, vrcs}`.
@@ -88,7 +90,7 @@ Admission links name only the admitted person, not the vouchers.
 - A link from a member that arrives before the admission link of that member is dropped for good. A
   version for production needs links that are held and judged again when the member list changes.
 - Members trust the admission link of the admitter. They cannot check the VRCs, which they never
-  saw. A zero-knowledge proof placed in the admission link would let each member check it.
+  saw. The admitter checks every VRC itself: it does not trust the app that passed them. A zero-knowledge proof placed in the admission link would let each member check it.
 - The open-rule period must make admission links first: the members that join under an open rule
   call `requestAdmission` so that a member list exists before the rule changes to `vouches`.
 - A member that is not an identity (no person) is dropped in a `vouches` space.

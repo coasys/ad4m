@@ -1105,6 +1105,20 @@ describe('NeighbourhoodClient', () => {
         expect(await ad4m.neighbourhood.setAdmissionRule('uuid-1', rule)).toBe(true);
         expect(await ad4m.neighbourhood.admissionRule('uuid-1')).toEqual(rule);
         expect(await ad4m.neighbourhood.requestAdmission('uuid-1')).toEqual({ admitted: true, reason: 'vouched' });
+        expect(lastRpcCall!.params).toEqual({ uuid: 'uuid-1', vrcs: [] });
+    });
+
+    test('requestAdmission passes the credentials the app gives', async () => {
+        const vrc = {
+            id: 'v1', a: 'did:scid:coasys:1:a', b: 'did:scid:coasys:1:b', context: 'space:one:member',
+            issuedMs: 1, nonce: '00',
+            sigA: { keyId: 'd1', kelHash: '00', sig: '00' }, sigB: { keyId: 'd1', kelHash: '00', sig: '00' },
+        };
+        await ad4m.neighbourhood.requestAdmission('uuid-1', [vrc]);
+        expect(lastRpcCall).toEqual({
+            type: 'neighbourhood.requestAdmission',
+            params: { uuid: 'uuid-1', vrcs: [vrc] },
+        });
     });
 
     test('onlineAgents() returns online agents', async () => {
