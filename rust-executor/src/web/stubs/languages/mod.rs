@@ -257,7 +257,52 @@ impl LanguageController {
                 address: lang_address.to_string(),
             });
         }
-        crate::language_host::language::expression_get(lang_address, expression_address).await
+        let mut expression =
+            crate::language_host::language::expression_get(lang_address, expression_address)
+                .await?;
+        // The stored flags the language kept are not the executor's verdict:
+        // native recomputes them on every read (`verify_expression_proof`),
+        // so does this — through the real resolver: the signer's log is
+        // prepared into the key map, then `check_signed` judges it.
+        if let Some(expr_json) = &mut expression {
+            Self::verify_stored_proof(expr_json).await;
+        }
+        Ok(expression)
+    }
+
+    /// `verify_expression_proof` for a language's stored expression: the signer's log is
+    /// prepared into the key map first (native's `resolver.prepare`), then the proof is
+    /// judged through the resolver (`signatures::verify` → `check_signed`): a revoked
+    /// signer's real signature reads invalid. A `did:scid` author reads invalid too — the
+    /// `proof.record` path native runs for it needs the identity service, which is
+    /// native-only — as does a malformed or unparseable envelope. The flags are written
+    /// only onto an object that carries `proof`, as on native.
+    async fn verify_stored_proof(expr_json: &mut JsonValue) {
+        // The log is prepared before the check, as a link's signers are before a write:
+        // a revocation that reached the store since it was last read is judged now. The
+        // hold keeps a signer the prepare got no answer for pending until it is judged.
+        let _hold = match did_key_signer(expr_json) {
+            Some(signer) => Some(crate::identity::prepare_signers(&[signer]).await),
+            None => None,
+        };
+        let valid = match serde_json::from_value::<crate::types::Expression<JsonValue>>(
+            expr_json.clone(),
+        ) {
+            Ok(mut expr) => {
+                // Native signs over alphabetically sorted keys.
+                expr.data = sort_json_value(&expr.data);
+                if expr.author.starts_with(ad4m_identity_core::DID_PREFIX) {
+                    false
+                } else {
+                    crate::agent::signatures::verify(&expr).unwrap_or(false)
+                }
+            }
+            Err(_) => false,
+        };
+        if let Some(proof) = expr_json.get_mut("proof").and_then(|p| p.as_object_mut()) {
+            proof.insert("valid".to_string(), JsonValue::Bool(valid));
+            proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
+        }
     }
 
     /// `expression_interactions` on native. The web host's export table has no
@@ -461,4 +506,23 @@ fn sort_json_value(value: &JsonValue) -> JsonValue {
         JsonValue::Array(arr) => JsonValue::Array(arr.iter().map(sort_json_value).collect()),
         _ => value.clone(),
     }
+}
+
+/// The `(author, anchor)` a `did:key` author of `expr_json` is worth a key-index call for —
+/// [`LanguageController::verify_stored_proof`]'s prepare, copied from native
+/// `languages::did_key_signer`. `None`: not a `did:key`, or a signature that does not hold
+/// (already `invalid`, whatever a log says — no lookup owed it).
+fn did_key_signer(expr_json: &JsonValue) -> Option<(String, Option<u64>)> {
+    let author = expr_json.get("author")?.as_str()?;
+    if !author.starts_with("did:key:") {
+        return None;
+    }
+    let mut expr: crate::types::Expression<JsonValue> =
+        serde_json::from_value(expr_json.clone()).ok()?;
+    // The same bytes the check verifies: the data in its canonical key order.
+    expr.data = sort_json_value(&expr.data);
+    if !crate::agent::signatures::signature_holds(&expr) {
+        return None;
+    }
+    Some((expr.author, expr.proof.anchor))
 }

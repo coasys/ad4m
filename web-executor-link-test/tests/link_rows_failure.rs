@@ -1,4 +1,4 @@
-//! Lal P1 (#2092): a link row that SQLite did not take is not only logged. `mirror` fails,
+//! A link row that SQLite did not take is not only logged. `mirror` fails,
 //! and the failure is latched so the next `db::flush` (the host's `files.flush`, run by
 //! `terminate`) reports it once.
 //!
@@ -88,7 +88,7 @@ fn targets(store: &SparqlStore) -> Vec<String> {
     t
 }
 
-/// Lal round 2 (#2092): a row write that fails leaves the live store as the rows are, so a
+/// A row write that fails leaves the live store as the rows are, so a
 /// failed addition is not served until the next restart drops it.
 #[wasm_bindgen_test]
 async fn a_failed_addition_is_rolled_back_in_the_live_store() {
