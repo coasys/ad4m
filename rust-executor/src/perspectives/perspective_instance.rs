@@ -2102,7 +2102,7 @@ impl PerspectiveInstance {
         // `persist_remote_diff` counts the links the write changed.
         self.record_inbound_diff();
         let this = self.clone();
-        let (applied, effects) = tokio::task::spawn_blocking(move || {
+        let (applied, effects) = crate::rt::spawn_blocking(move || {
             let persisted = this.persist_remote_diff(store_diff);
             drop(signers);
             persisted

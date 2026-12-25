@@ -15,6 +15,7 @@ pub mod billing;
 pub mod call_diag;
 pub mod config;
 pub mod config_file;
+pub mod content_hash;
 pub mod db;
 pub mod db_backend;
 // Event constructors and the audience routing that only native services use.
@@ -26,6 +27,7 @@ pub mod log_files;
 pub mod log_filter;
 pub mod logging;
 pub mod metrics;
+pub mod neighbourhoods;
 // The flow engine and the instance machinery it reaches run on native services
 // that are stubbed here, so they compile but nothing calls in.
 #[allow(dead_code)]
@@ -63,6 +65,10 @@ pub mod hosting;
 pub mod identity;
 #[path = "web/stubs/languages/mod.rs"]
 pub mod languages;
+// The language host channel (S13): typed language/export/args calls the page's
+// language host answers. `crate::languages` dispatches through it.
+#[path = "web/languages/mod.rs"]
+pub mod language_host;
 #[path = "web/stubs/mcp.rs"]
 pub mod mcp;
 #[path = "web/stubs/runtime_service.rs"]
