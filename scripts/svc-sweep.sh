@@ -37,6 +37,10 @@
 #                                language (bootstrap-languages/p-diff-sync/build/bundle.js must be built).
 #                                The restart stage is skipped. SVC_SWEEP_SMAPS then copies only `status`:
 #                                the host refuses its smaps files (EACCES).
+#   SVC_SWEEP_SLICE_SECS=<n>     also record the executor's CPU in consecutive n-second slices of the load
+#                                window (`loadSlicesCpuPct`).
+# tests/js/tests/svc-sweep-remote.test.ts is the variant with a second executor that joins one shared
+# space over Holochain (its own knobs are in its header).
 # The point file records the values under `profile` and the executor's open connections at the load start.
 set -u
 out="${1:?usage: svc-sweep.sh <out-dir> <spec>...}"

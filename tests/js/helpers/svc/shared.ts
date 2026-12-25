@@ -20,6 +20,8 @@ export interface SharedSetup {
   publishMs: number[];
   joinMs: number[];
   syncedMs: number;
+  /** The neighbourhood URL of each shared space, in the order the first driver published them. */
+  urls: string[];
 }
 
 /** States in which the link language of a joined neighbourhood is installed. */
@@ -77,5 +79,5 @@ export async function setupSharedSpaces(drivers: TenantDriver[], spaces: number,
     }
     return true;
   }, { timeoutMs: 600_000, intervalMs: 100, label: "the link language installed for every member of every shared space" });
-  return { spaces, members: drivers.length, distinctUuids: uuids.size, publishMs, joinMs, syncedMs: performance.now() - t1 };
+  return { spaces, members: drivers.length, distinctUuids: uuids.size, publishMs, joinMs, syncedMs: performance.now() - t1, urls };
 }

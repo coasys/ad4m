@@ -42,6 +42,8 @@ export interface SweepHost {
   pid(): number;
   /** The link language template the shared spaces use: the Holochain one when `HOLOCHAIN`, else null (the local one). */
   linkLanguage: string | null;
+  /** The environment that points another executor at the host's identity store (the host members' key logs). */
+  identityEnv: Record<string, string>;
   /** Milliseconds from the start of `startSweepHost` until every tenant answered a call. */
   readyMs: number;
   /** Stops the host, starts it again over the same data folder; returns the timings. */
@@ -224,6 +226,7 @@ export async function startSweepHost(topology: Topology, name: string, mintConcu
     dataPath,
     pid: () => host!.pid!,
     linkLanguage,
+    identityEnv: factory.executorEnv(),
     readyMs,
     restart,
     stop,

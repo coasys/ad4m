@@ -266,7 +266,21 @@ describe("Svc sweep: one point", function () {
       await passive?.mark();
       // SVC_SWEEP_THREADS=1: the CPU of each executor thread over the load window too.
       const loadThreads = THREAD_SAMPLES ? threadCpuWindow(hostPid, topology.durationSecs, 2000) : null;
+      // SVC_SWEEP_SLICE_SECS=<n>: the executor's CPU (% of one core) in consecutive slices of n seconds of the load window.
+      const sliceSecs = Number(process.env.SVC_SWEEP_SLICE_SECS ?? 0);
+      const slices: number[] = [];
+      let sliceTimer: NodeJS.Timeout | null = null;
+      if (sliceSecs > 0) {
+        let from = { ticks: loadTicksBefore, at: performance.now() };
+        sliceTimer = setInterval(() => {
+          const now = { ticks: sampleProcs([hostPid]).cpuTicks, at: performance.now() };
+          slices.push(cpuPercent(from.ticks, now.ticks, (now.at - from.at) / 1000, CLOCK_TICKS_PER_SECOND));
+          from = now;
+        }, sliceSecs * 1000);
+      }
       const rounds = await guarded(runLoad(active, topology.durationSecs, calls, THINK));
+      if (sliceTimer) clearInterval(sliceTimer);
+      body.loadSlicesCpuPct = slices;
       if (loadThreads) body.loadThreads = await guarded(loadThreads);
       loopDelay.disable();
       const elu = perfHooks.eventLoopUtilization(eluBefore);
