@@ -25,6 +25,7 @@ mod endpoints;
 pub(crate) mod grants;
 mod hosting;
 mod identity;
+mod link_rows;
 mod model_migration;
 mod payment_intents;
 mod rekey;
@@ -39,6 +40,7 @@ pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
 pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
+pub use link_rows::{LinkRow, LinkRowKey};
 pub use unyt_settlements::UnytSettlement;
 
 #[derive(Serialize, Deserialize)]
@@ -319,7 +321,26 @@ impl Ad4mDb {
     }
 
     pub(crate) fn new(db_path: &str) -> Ad4mDbResult<Self> {
-        let conn = Connection::open(db_path)?;
+        Self::with_connection(Connection::open(db_path)?)
+    }
+
+    /// The web executor's database: the global instance on a connection `web::db` opened
+    /// (an in-memory one restored from a snapshot, phase A2).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn init_global_instance_with(conn: Connection) -> Ad4mDbResult<()> {
+        let db = Ad4mDb::with_connection(conn)?;
+        *AD4M_DB_INSTANCE.lock().unwrap() = Some(db);
+        Ok(())
+    }
+
+    /// The connection, for the web executor's snapshot (`web::db`) and its tests.
+    #[cfg(target_arch = "wasm32")]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Creates or migrates the schema on `conn`.
+    fn with_connection(conn: Connection) -> Ad4mDbResult<Self> {
         Self::refuse_data_from_before_did_keys(&conn)?;
 
         // Create tables if they don't exist
@@ -543,6 +564,24 @@ impl Ad4mDb {
         // column (a v0.12.0 data folder). Appended last so its `SELECT *` position matches a
         // fresh table.
         alter_add_column("ALTER TABLE tasks ADD COLUMN agent_did TEXT")?;
+
+        // The web executor's link rows (phase A3): Oxigraph is in memory on wasm32, so each
+        // link write is also a row here and a booting executor rebuilds the store from them.
+        // The signed anchor and whether the write signed it (`own`) are what the store needs
+        // to give a link back the verdict it had. Native builds never write these.
+        alter_add_column("ALTER TABLE link ADD COLUMN anchor INTEGER")?;
+        alter_add_column("ALTER TABLE link ADD COLUMN own INTEGER NOT NULL DEFAULT 0")?;
+        // The target as Oxigraph normalises it (`literal:` targets re-encoded): the row's key,
+        // while `target` keeps the signed bytes. NULL on rows from before, which key on `target`.
+        alter_add_column("ALTER TABLE link ADD COLUMN target_key TEXT")?;
+        // The rows' identity as the canonical lookups (`LINK_ROW_OWN_SQL`,
+        // `LINK_ROW_DELETE_SQL`) spell it, so a write finds its row by index instead of
+        // scanning its source/predicate group (`link_unique_idx` keys the raw target).
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS link_key_idx
+             ON link (perspective, source, predicate, author, timestamp, COALESCE(target_key, target))",
+            [],
+        )?;
 
         // A `users` table from before accounts were keyed by DID has `username` as its key.
         // Its hosting columns are added first so the rebuild reads them from every version.
@@ -1793,8 +1832,12 @@ impl Ad4mDb {
         links: Vec<LinkExpression>,
         status: &LinkStatus,
     ) -> Ad4mDbResult<()> {
+        // One transaction: one commit for the batch. On OPFS (the web executor) each commit
+        // is a synchronous write, ~2 ms; per-link autocommits would cost that per link.
+        let tx = begin_write(&self.conn)?;
+        let status = serde_json::to_string(&status)?;
         for link in links.iter() {
-            self.conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
@@ -1806,10 +1849,11 @@ impl Ad4mDb {
                     link.timestamp,
                     link.proof.signature,
                     link.proof.key,
-                    serde_json::to_string(&status)?,
+                    status,
                 ],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 

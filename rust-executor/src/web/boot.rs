@@ -2,10 +2,13 @@
 //! events per connection) are `web::session`, the only way in for calls.
 //!
 //! `boot` does, in memory, the part of native `run()` (`lib_native.rs`) that ring 2 needs:
-//! the config, the database, the wallet, the agent service and the handler map. Nothing is
-//! written to a disk and nothing survives a reload: SQLite is `:memory:`, every perspective's
-//! store is an in-memory Oxigraph (no `app_data_path`), and the agent file and profiles are in
-//! `rt::fs`'s map. There is no HTTP server, no language runtime and no Holochain.
+//! the config, the database, the wallet, the agent service and the handler map. SQLite is on
+//! the backend `web::db::open_storage` chose before boot (OPFS, IndexedDB, a snapshot in the
+//! file store, else `:memory:`; phase A2), so settings and API keys survive a reload where
+//! it persists. Every perspective's link store is an in-memory Oxigraph (no
+//! `app_data_path`); it is rebuilt from SQLite link rows at boot. The agent file and profiles are in `rt::fs`'s map, which survives a
+//! reload when the page restored it from a file store before `boot` (`rt::fs::restore`, phase
+//! A1); `boot` then reads the agent file in, locked. There is no HTTP server, no language runtime and no Holochain.
 //!
 //! A connection without a token is the operator: the context is native's own for an empty
 //! token on a loopback listener of an executor without an admin credential
@@ -126,12 +129,28 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     config.run_dapp_server = Some(false);
     crate::config::set_global_config(config);
 
-    crate::db::Ad4mDb::init_global_instance(":memory:").map_err(|e| format!("database: {e}"))?;
+    // On the backend `web::db::open_storage` chose before boot (phase A2); `:memory:` when
+    // the page did not ask for one.
+    crate::web::db::open_database().map_err(|e| format!("database: {e}"))?;
     // The database backend is the default one (`LocalDb` over `Ad4mDb`), as native without
     // `db_backend = "shared"`.
     let wallet: Arc<dyn crate::wallet::WalletBackend> = Arc::new(crate::wallet::LocalWallet::new());
     crate::wallet::try_init_wallet_backend(wallet);
     crate::agent::AgentService::init_global_instance(VIRTUAL_APP_PATH.to_string());
+    // An agent file `rt::fs::restore` brought back from the page's store (phase A1): read it
+    // in, as native `run()` does. It stays locked: its keystore opens only with
+    // `agent.unlock(passphrase)`.
+    crate::agent::AgentService::with_mutable_global_instance(|agent| {
+        if agent.is_initialized() {
+            agent.load();
+            log::info!("agent file restored from the file store; locked until agent.unlock");
+        }
+    });
+
+    // The perspectives the database kept (phase A2), as native `run()` opens them. Their
+    // links come from the database's `link` rows where any are left (the SPARQL migration);
+    // the Oxigraph stores themselves are in memory and are rebuilt from SQLite link rows at boot.
+    crate::perspectives::open_at_start();
 
     let operator = RequestContext::open("", &None, ListenerReach::Loopback)
         .map_err(|e| format!("operator session: {e}"))?;

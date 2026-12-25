@@ -104,8 +104,10 @@ fn read_back(name: &str, sdna: &str) -> ModelShape {
     // — a link whose signature does not hold never counts. These are the
     // executor's own bundled definitions with no agent to sign as, so they
     // carry a throwaway `did:key` signature: verified at insert, judged
-    // `valid`, never trusted elsewhere.
-    let signer = ScratchSigner::new();
+    // `valid`, never trusted elsewhere. Natively an unanchored `did:key` with
+    // no log counts; the web executor counts one only from its own signer, so
+    // it asks [`is_bundled_signer`] too.
+    let signer = scratch_signer();
     for link in parse_shacl_to_links(sdna, name)
         .unwrap_or_else(|e| panic!("built-in class {name}: invalid SHACL: {e}"))
     {
@@ -117,7 +119,22 @@ fn read_back(name: &str, sdna: &str) -> ModelShape {
         .unwrap_or_else(|e| panic!("built-in class {name}: shape did not load: {e}"))
 }
 
-/// A one-shot `did:key` signer for the scratch-store SHACL of the built-in
+/// The one scratch signer of this process: generated on first use, its key
+/// never leaves memory, and it signs only the scratch stores of [`read_back`].
+fn scratch_signer() -> &'static ScratchSigner {
+    static SIGNER: OnceLock<ScratchSigner> = OnceLock::new();
+    SIGNER.get_or_init(ScratchSigner::new)
+}
+
+/// Whether `did` is the scratch signer of the built-in classes: an
+/// executor-own signer, for the write call of [`read_back`] only. No other
+/// store can hold a link it signed, since its key never leaves this process.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn is_bundled_signer(did: &str) -> bool {
+    scratch_signer().did == did
+}
+
+/// A `did:key` signer for the scratch-store SHACL of the built-in
 /// classes — the same wire shape `TestSigner` produces for tests, in
 /// production code where `TestSigner` does not exist.
 struct ScratchSigner {
@@ -217,6 +234,14 @@ mod tests {
             .expect("Container reads its own rows");
         assert!(member.properties.iter().all(|p| p.is_required));
         assert!(builtin(TEXT_CONTENT_URI).unwrap().member.is_none());
+    }
+
+    #[test]
+    fn only_the_scratch_signer_is_bundled() {
+        let _ = builtin(TEXT_CONTENT_URI);
+        assert!(is_bundled_signer(&scratch_signer().did));
+        assert!(!is_bundled_signer(&ScratchSigner::new().did));
+        assert!(!is_bundled_signer(""));
     }
 
     #[test]

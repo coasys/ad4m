@@ -18,14 +18,16 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const json = (value) => JSON.stringify(value);
 
 /** A `serveCore` against a recording core: `deliver` posts it a message, `posted` is what it answered. */
-function serveHarness() {
+function serveHarness(drainMs) {
   const posted = [];
   const connections = [];
+  const flushes = [];
   const core = {
     boot() {},
     on_panic() {},
     register_language_host() {},
     register_language_loader() {},
+    flush_database() { flushes.push('flush'); return Promise.resolve(); },
     connect(token, onFrame, onClosed) {
       const connection = {
         closed: false,
@@ -40,8 +42,8 @@ function serveHarness() {
     },
   };
   let handler;
-  serveCore(core, { post: (m) => posted.push(m), listen: (h) => { handler = h } });
-  return { posted, connections, deliver: (m) => handler(m) };
+  serveCore(core, { post: (m) => posted.push(m), listen: (h) => { handler = h } }, undefined, undefined, drainMs);
+  return { posted, connections, flushes, core, deliver: (m) => handler(m) };
 }
 
 /** A host whose Worker records what it is sent; `events` logs what the socket emits. */
@@ -178,6 +180,58 @@ const cases = [
     if (conn.freed !== 1) fail(`freed ${conn.freed}`);
     if (posted.at(-1)?.code !== 1008) fail(json(posted.at(-1)));
     return 'freed 1, closed 1008';
+  }],
+  ['worker.close drains running work before it flushes and acks', async () => {
+    const { posted, connections, flushes, core, deliver } = serveHarness();
+    // A flush the test releases by hand: the in-flight call it serves stands in
+    // for an RPC that commits a write while the snapshot put is pending.
+    const release = [];
+    let gate = true;
+    core.flush_database = () => {
+      flushes.push('flush');
+      return gate ? (gate = false, new Promise((r) => release.push(r))) : Promise.resolve();
+    };
+    deliver({ op: 'boot', config: '{}' });
+    deliver({ op: 'connect', cid: 9, token: '' });
+    const conn = connections[0];
+    // The in-flight call, then the stop, then one more call that must be refused.
+    deliver({ op: 'call', id: 1, call: 'files.flush' });
+    deliver({ op: 'call', id: 2, call: 'worker.close' });
+    deliver({ op: 'call', id: 3, call: 'files.flush' });
+    await tick();
+    const refused = posted.find((m) => m.op === 'reply' && m.id === 3);
+    if (!refused || refused.ok !== false || !/stopping/.test(refused.error)) fail(`call during stop: ${json(refused)}`);
+    // The stop closed the socket's input but must not have flushed nor answered
+    // while the call and the connection end are outstanding.
+    if (!conn.closed) fail('stop did not close the connection');
+    if (flushes.length !== 1) fail(`flushes before the drains: ${flushes.length}`);
+    conn.onClosed(false);
+    await tick();
+    if (posted.some((m) => m.op === 'reply' && m.id === 2)) fail('answered before the in-flight call settled');
+    release.forEach((r) => r());
+    await tick();
+    await tick();
+    const replies = posted.filter((m) => m.op === 'reply').map((m) => m.id);
+    if (json(replies) !== json([3, 1, 2])) fail(`replies ${json(replies)}`);
+    if (flushes.length !== 2) fail(`flushes ${flushes.length}`);
+    return 'refused new work, drained call + connection, then flushed and acked';
+  }],
+  ['worker.close still flushes and acks when a call never settles', async () => {
+    const { posted, flushes, core, deliver } = serveHarness(20);
+    let first = true;
+    core.flush_database = () => {
+      flushes.push('flush');
+      return first ? (first = false, new Promise(() => {})) : Promise.resolve();
+    };
+    deliver({ op: 'boot', config: '{}' });
+    deliver({ op: 'connect', cid: 9, token: '' });
+    deliver({ op: 'call', id: 1, call: 'files.flush' });
+    deliver({ op: 'call', id: 2, call: 'worker.close' });
+    const acked = () => posted.find((m) => m.op === 'reply' && m.id === 2);
+    for (let i = 0; i < 200 && !acked(); i++) await new Promise((r) => setTimeout(r, 10));
+    if (!acked()?.ok) fail('a stuck call kept the stop from finishing');
+    if (flushes.length !== 2) fail(`flushes ${flushes.length}`);
+    return 'gave up on the stuck call, flushed and acked';
   }],
 ];
 

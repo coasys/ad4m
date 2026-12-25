@@ -43,12 +43,17 @@ pub mod time {
 /// Files the executor keeps by path: the agent file and the agent profiles (`agent/mod.rs`).
 ///
 /// Native: `std::fs`'s own functions, re-exported as they are. wasm32 (the web executor):
-/// an in-memory map from path to bytes in `crate::web::fs`, with the same signatures. It
-/// lives as long as the Worker: a reload starts with no files.
+/// an in-memory map from path to bytes in `crate::web::fs`, with the same signatures, written
+/// through to the page's file store once `restore` attached one (IndexedDB in a browser);
+/// without a store it lives as long as the Worker. wasm32 also has `restore`, `flush`,
+/// `is_persistent` and `unsettled_puts`.
 pub mod fs {
     #[cfg(not(target_arch = "wasm32"))]
     pub use std::fs::{create_dir_all, exists, read_to_string, write};
 
     #[cfg(target_arch = "wasm32")]
-    pub use crate::web::fs::{create_dir_all, exists, read_to_string, write};
+    pub use crate::web::fs::{
+        create_dir_all, exists, flush, is_persistent, read_to_string, restore, unsettled_puts,
+        write,
+    };
 }

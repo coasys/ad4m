@@ -94,12 +94,14 @@ impl PerspectiveInstance {
         // A tombstone ends only a Shared link (`monotonic::ends`), so its
         // removals need no Local check; `fold_into` publishes them.
         let mut retracted = 0;
+        let mut retracted_removed = Vec::with_capacity(effects.retracted.len());
         for link in &effects.retracted {
-            match self
-                .sparql_store
-                .remove_link(&LinkExpression::from(link.clone()))
-            {
-                Ok(held) => retracted += usize::from(held),
+            let link = LinkExpression::from(link.clone());
+            match self.sparql_store.remove_link(&link) {
+                Ok(held) => {
+                    retracted += usize::from(held);
+                    retracted_removed.push(link);
+                }
                 Err(e) => log::warn!("Failed to remove retracted link from SPARQL store: {:?}", e),
             }
         }
@@ -122,6 +124,21 @@ impl PerspectiveInstance {
             additions,
             removals,
         };
+        // The durable copy on wasm32 (no-op on native): what the store took, and the links
+        // a tombstone retracted that the store did remove. A row write that failed rolls the
+        // store back to its rows and is latched for `web::db::flush` (and logged); the diff
+        // is then not applied, so it is not published either (error below).
+        let removed: Vec<LinkExpression> = retracted_removed
+            .into_iter()
+            .chain(applied.removals.iter().cloned())
+            .collect();
+        let mirrored = super::link_rows::mirror(
+            &self.persisted.load().uuid,
+            &self.sparql_store,
+            &removed,
+            &applied.additions,
+            false,
+        );
         // The same rule as `write_link_diff`: a write that touches a shape
         // own link drops the cached shapes before it returns, so a peer that
         // never registered a class still reads it the moment its SHACL
@@ -136,6 +153,7 @@ impl PerspectiveInstance {
         ) {
             self.clear_shape_cache();
         }
+        mirrored?;
         Ok((applied, effects))
     }
 }

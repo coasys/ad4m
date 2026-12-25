@@ -9,29 +9,78 @@
 // import.meta.url)` is the pattern Vite, webpack and esbuild follow).
 
 import { WorkerHost } from './WorkerSocket.ts'
+import { requestPersistentStorage } from './file-store.ts'
+import { startTab, type Tab } from './multitab.ts'
+import { plannedStop } from './stop.ts'
+import { executorNames, resolveExecutorName } from './identity.ts'
 
 export interface WebExecutorOptions {
   config?: object
   logLevel?: string
+  /**
+   * The executor's one name on this origin (default `ad4m-web`, `identity.ts`): its Web Lock,
+   * its IndexedDB file store and its OPFS database are all derived from it. Two names, two
+   * separate executors; the same name, the same storage.
+   */
+  name?: string
+  /**
+   * `null` keeps the core's files and database in memory, so a reload starts with no agent.
+   * A string is the older spelling of `name` (it must equal `name` when both are given).
+   */
+  files?: string | null
   /** Where the Worker script is, if not next to this file. */
   workerUrl?: string | URL
+}
+
+export interface StorageStatus {
+  backend: 'opfs' | 'file-store' | 'memory'
+  persistent: boolean
+  skipped: { backend: string; reason: string }[]
 }
 
 export interface WebExecutor {
   WorkerSocket: WorkerHost['WorkerSocket']
   dead: Promise<string>
-  terminate(): void
+  /**
+   * Whether the browser keeps this origin's storage under pressure (`navigator.storage.persist`).
+   * `false`: incognito, a refusal, or `files: null`; the agent may not survive.
+   */
+  persistent: boolean
+  /**
+   * Where the database (settings, API keys, perspectives' records) lives (phase A2):
+   * `opfs`, `file-store` (a snapshot in the IndexedDB file store; a tab killed before
+   * `flush` can lose up to a second of writes), or `memory` (`files: null`, the OPFS
+   * database is held by another tab, or the recorded backend is missing). The backend an
+   * earlier boot chose is reused. Unencrypted at rest, API keys included. `skipped` says why each
+   * earlier choice was passed over.
+   */
+  storage: StorageStatus
+  /** Waits for the core's file and database writes to reach their store. */
+  flush(): Promise<void>
+  /**
+   * A planned stop: flushes the database and the files, waits for the Worker's closed ack,
+   * then terminates it. Rejects, after stopping it, when a write failed (that write is lost).
+   * `pagehide` runs it best effort: the page may be gone before the flush lands.
+   */
+  terminate(): Promise<void>
   worker: Worker
+  /** The Worker's host: the backend a multi-tab leader serves followers from (`multitab.ts`). */
+  host: WorkerHost
 }
 
 export async function startWebExecutor(options: WebExecutorOptions = {}): Promise<WebExecutor> {
+  const { name, persist } = resolveExecutorName(options)
+  // The inline `new Worker(new URL(...), { type: 'module' })` is the shape bundlers recognise as a
+  // Worker entry; Vite also needs the options constant. So name and persist go in the first message.
   const worker = options.workerUrl != null
-    ? new Worker(options.workerUrl, { type: 'module' })
+    ? new Worker(options.workerUrl, { type: 'module', name: JSON.stringify({ name, persist }) })
     : new Worker(new URL('./browser-worker.ts', import.meta.url), { type: 'module' })
+  const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
   worker.addEventListener('message', (event) => host.receive(event.data))
   worker.addEventListener('error', (event) => host.died(`web executor Worker failed: ${event.message}`))
   try {
+    worker.postMessage({ op: 'identity', name, persist })
     host.boot(options.config ?? {}, options.logLevel)
     await host.ready
   } catch (error) {
@@ -42,10 +91,46 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   return {
     WorkerSocket: host.WorkerSocket,
     dead: host.dead,
-    terminate: () => {
-      host.shutDown()
-      worker.terminate()
-    },
+    persistent: await persistent,
+    storage: await host.call('storage.status') as StorageStatus,
+    flush: async () => { await host.call('files.flush') },
+    terminate: () => plannedStop(host, () => worker.terminate()),
     worker,
+    host,
   }
+}
+
+/** `name` also names the Web Lock and BroadcastChannel: one leader per name. */
+export type TabExecutorOptions = WebExecutorOptions
+
+/**
+ * The web executor shared by every tab of this origin (phase A4): the tab that holds the Web
+ * Lock runs the Worker, the others reach it over a BroadcastChannel. Only the leader opens
+ * storage. On a leader change, follower sockets close with 1012 and `Ad4mClient` redials:
+ *
+ *   const tab = startTabExecutor()
+ *   const ad4m = new Ad4mClient(location.origin, '', { webSocketImpl: tab.WorkerSocket })
+ *
+ * `options` (config, files, workerUrl) apply to whichever tab boots the Worker: give every tab
+ * the same ones.
+ */
+export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
+  const { name } = resolveExecutorName(options)
+  const names = executorNames(name)
+  const tab = startTab({
+    lockName: names.lock,
+    channelName: names.channel,
+    startLeader: async () => {
+      const executor = await startWebExecutor({ ...options, name })
+      return { host: executor.host, stop: () => executor.terminate() }
+    },
+  })
+  // A tab that goes away stops its Worker (flush, closed ack), then lets go of the lock;
+  // `pagehide` also tells the followers (a crash does not: they learn it from the next
+  // leader's announcement). At `pagehide` this is best effort: the browser may end the page
+  // before the flush lands. A tab kept in the bfcache (`persisted`) keeps the role and the lock.
+  globalThis.addEventListener?.('pagehide', (event: Event) => {
+    if (!(event as PageTransitionEvent).persisted) tab.close()
+  })
+  return tab
 }

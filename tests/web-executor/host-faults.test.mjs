@@ -62,6 +62,7 @@ const cases = [
     let terminated = 0;
     globalThis.Worker = class {
       addEventListener() {}
+      postMessage() {}
       terminate() { terminated++; }
     };
     try {

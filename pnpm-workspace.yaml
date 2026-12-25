@@ -9,6 +9,7 @@ packages:
   - 'bootstrap-languages/*'
   - 'ad4m-ldk/js'
   - 'link-server'
+  - 'web-executor/js'
   - 'tests/js'
   - 'rust-executor'
   - 'cli'
