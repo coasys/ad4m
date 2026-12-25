@@ -49,7 +49,7 @@ async fn the_database_snapshot_round_trips_through_the_file_store() {
     seed(db::SNAPSHOT_PATH, &previous_run());
     fs::restore(fake_store()).await.unwrap();
 
-    let opened = db::open_storage(true).await;
+    let opened = db::open_storage(true).await.expect("open_storage");
     assert_eq!(
         opened.backend,
         db::Backend::FileStore,

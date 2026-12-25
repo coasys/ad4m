@@ -20,6 +20,14 @@ const { core, client } = getAd4mConnect({
 let ready = false
 client.then(() => { ready = true })
 
+// The boot timeline as an app sees it: the page's own phases (download → verify → worker),
+// then the Worker's (wasm → files → storage → boot → ready, then the language installs).
+const bootProgress: { t: number; phase: string; status?: string }[] = []
+core.addEventListener('browserprogress', (e: Event) => {
+  const { phase, status } = (e as CustomEvent).detail
+  bootProgress.push({ t: Math.round(performance.now()), phase, status })
+})
+
 ;(globalThis as any).connectE2E = {
   authState: () => core.authState,
   mode: () => core.mode,
@@ -28,5 +36,7 @@ client.then(() => { ready = true })
   /** The DID through the client Connect handed to the app. */
   did: async () => (await (await client).agent.status()).did,
   storage: () => core.browserStorage(),
+  /** The `browserprogress` timeline of this load: ms since page start, phase, status. */
+  bootProgress: () => bootProgress,
 }
 document.title = 'connect e2e: ready'

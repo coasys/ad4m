@@ -41,7 +41,10 @@ extern "C" {
 #[wasm_bindgen_test]
 async fn a_failed_snapshot_is_written_again() {
     fs::restore(fake_store()).await.unwrap();
-    assert_eq!(db::open_storage(true).await.backend, db::Backend::FileStore);
+    assert_eq!(
+        db::open_storage(true).await.expect("open_storage").backend,
+        db::Backend::FileStore
+    );
     boot::boot("{}").expect("boot");
     db::flush().await.unwrap();
     fs::flush().await.unwrap();

@@ -23,14 +23,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::agent::capabilities::ListenerReach;
 use crate::api::ws_handler::{build_handler_map, HandlerMap};
 use crate::types::RequestContext;
 
 /// The app data path the agent service is given. Only a key prefix in `rt::fs`'s map: the
-/// global config keeps `app_data_path` empty, so perspectives open in-memory stores.
-const VIRTUAL_APP_PATH: &str = "/ad4m-web";
+/// global config keeps `app_data_path` empty, so perspectives open in-memory stores. The
+/// files under it are `ad4m/agent.json`, `ad4m/agentProfile.json`, `ad4m/users`, and the
+/// file-store cached language bundles (`languages/install::bundle_path`).
+pub(crate) const VIRTUAL_APP_PATH: &str = "/ad4m-web";
 
 /// What `boot` was given: a JSON object, every key optional. Unknown keys are refused.
 #[derive(Debug, Default, Deserialize)]
@@ -142,6 +145,7 @@ pub(crate) fn language_settings(address: &str) -> Option<serde_json::Value> {
 
 struct Core {
     handlers: Arc<HandlerMap>,
+    operator: Arc<RequestContext>,
 }
 
 thread_local! {
@@ -198,6 +202,7 @@ pub fn boot(config_json: &str) -> Result<(), String> {
     debug_assert!(operator.is_operator());
     let core = Core {
         handlers: Arc::new(build_handler_map()),
+        operator: Arc::new(operator),
     };
     CORE.with(|slot| *slot.borrow_mut() = Some(Rc::new(core)));
     SEED.with(|slot| *slot.borrow_mut() = boot_config.seed);
@@ -214,6 +219,38 @@ pub fn boot(config_json: &str) -> Result<(), String> {
 /// The handler map, once booted: every connection dispatches through it.
 pub(crate) fn handlers() -> Option<Arc<HandlerMap>> {
     CORE.with(|core| core.borrow().as_ref().map(|core| core.handlers.clone()))
+}
+
+/// One request frame (`{"id", "type", "params"}`) dispatched on the operator context,
+/// its reply frame (`{"id", "result"}` or `{"id", "error"}`) back as a JSON string.
+/// The web-executor crate's `dispatch` export is the one-shot way in, beside the
+/// per-connection `web::session::connect` loop.
+pub async fn dispatch(frame_json: String) -> String {
+    let frame: Value = match serde_json::from_str(&frame_json) {
+        Ok(frame) => frame,
+        Err(_) => return error_frame(&Value::Null, 400, "Invalid JSON"),
+    };
+    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = frame.get("type").and_then(Value::as_str) else {
+        return error_frame(&id, 400, "Missing 'type' field");
+    };
+    let Some(core) = CORE.with(|core| core.borrow().clone()) else {
+        return error_frame(&id, 503, "the web executor is not booted");
+    };
+    let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
+    let reply = match core
+        .handlers
+        .dispatch(method, params, core.operator.clone())
+        .await
+    {
+        Ok(result) => json!({ "id": id, "result": result }),
+        Err(e) => json!({ "id": id, "error": e.to_wire() }),
+    };
+    reply.to_string()
+}
+
+fn error_frame(id: &Value, code: u16, message: &str) -> String {
+    json!({ "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
 // ── Attaching a link language ──

@@ -140,6 +140,10 @@ There is no `executor/` package any more: ignore references to it in older docs.
   holds, in a PR of its own when the split is large.
 - **Commit only the change.** No review-reply notes, scratch files, logs or
   local planning files. Design docs go to `planning/` (rule above).
+- `connect/` tests (vitest + happy-dom) fail under Node 26; use Node 24. On a Node that
+  ships the built-in `localStorage` global (22.14+, on by default in 24), it shadows
+  happy-dom's and every test fails on `localStorage.clear()`:
+  `NODE_OPTIONS=--no-experimental-webstorage`.
 - `connect-lib/` tests (vitest + happy-dom) fail under Node 26 (`localStorage.clear`
   undefined); run them under Node 24.
 - Run `scripts/fmt.sh` (and push) from the worktree's own top level, and

@@ -10,11 +10,12 @@
 //! answer for the rest). Install-by-address and the system-language load live
 //! in `crate::language_host::install` — `language_by_ref`, `install_language`
 //! and `load_core_system_languages` delegate to it, and `get_agent_language`
-//! answers the seed's `agentLanguage` pin. Still absent: the icon
+//! answers the seed's `agentLanguage` pin. `literal` is a URL codec shared with
+//! native: `expression_create` signs and encodes, `get_expression` decodes and
+//! re-verifies the proof, as native does on every read. Still absent: the icon
 //! eval (`get_language_icons` answers `None`s), the settings writes and
-//! `expression_interact` (the host channel has no interact call).
-//! `literal` is a URL codec shared with native: `expression_create` signs and encodes,
-//! `get_expression` decodes and re-verifies the proof, as native does on every read.
+//! expression interactions (`expression_interact*` answer not-available — the
+//! host's export table has no interaction dispatch).
 
 #[path = "../../../languages/byte_array.rs"]
 pub mod byte_array;
@@ -170,17 +171,6 @@ impl LanguageController {
         Err(unavailable(&address).into())
     }
 
-    /// The host channel has no interact call, so no expression answers an
-    /// interaction (`interaction_commands.rs` names this on wasm32).
-    pub async fn expression_interact(
-        &self,
-        url: &str,
-        _interaction: &crate::types::InteractionCall,
-        _agent: &AgentContext,
-    ) -> Result<Option<String>, LanguageError> {
-        Err(unavailable(url))
-    }
-
     /// The parser of native `LanguageController::parse_expr_url`
     /// (src/languages/mod.rs), unchanged: it is pure.
     pub fn parse_expr_url(url: &str) -> Result<(String, String), LanguageError> {
@@ -280,6 +270,35 @@ impl LanguageController {
             proof.insert("valid".to_string(), JsonValue::Bool(valid));
             proof.insert("invalid".to_string(), JsonValue::Bool(!valid));
         }
+    }
+
+    /// `expression_interactions` on native. The web host's export table has no
+    /// `interactions`/`expressionInteract` dispatch, so a language loaded here
+    /// cannot answer them: an error, not an empty list — an empty list would
+    /// tell a caller the language holds no interaction where native would
+    /// have asked it.
+    pub async fn expression_interactions(
+        &self,
+        url: &str,
+    ) -> Result<Vec<crate::types::InteractionMeta>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
+    }
+
+    /// `expression_interact` on native: unsupported for the same reason as
+    /// `expression_interactions`.
+    pub async fn expression_interact(
+        &self,
+        url: &str,
+        _call: &crate::types::InteractionCall,
+        _agent: &AgentContext,
+    ) -> Result<Option<String>, LanguageError> {
+        Err(LanguageError::RuntimeError {
+            address: url.to_string(),
+            message: crate::web::stubs::NotAvailable("expression interactions").to_string(),
+        })
     }
 
     /// Sets `proof.valid` / `proof.invalid` of a decoded literal from a real check, as native

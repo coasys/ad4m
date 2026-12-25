@@ -39,7 +39,10 @@ extern "C" {
 #[wasm_bindgen_test]
 async fn a_failed_snapshot_keeps_the_row_error_for_the_next_flush() {
     fs::restore(fake_store()).await.unwrap();
-    assert_eq!(db::open_storage(true).await.backend, db::Backend::FileStore);
+    assert_eq!(
+        db::open_storage(true).await.expect("open_storage").backend,
+        db::Backend::FileStore
+    );
     boot::boot("{}").expect("boot");
     db::flush().await.unwrap();
 

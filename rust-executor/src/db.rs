@@ -567,13 +567,19 @@ impl Ad4mDb {
 
         // The web executor's link rows (phase A3): Oxigraph is in memory on wasm32, so each
         // link write is also a row here and a booting executor rebuilds the store from them.
-        // The signed anchor and whether the write signed it (`own`) are what the store needs
-        // to give a link back the verdict it had. Native builds never write these.
+        // The signed anchor, whether the write signed it (`own`) and the verdict the store
+        // kept (`verdict`, `<stored>@<verifier version>`) are what the reload needs to give
+        // a link back the verdict it had without judging the proof again. Native builds
+        // never write these.
         alter_add_column("ALTER TABLE link ADD COLUMN anchor INTEGER")?;
         alter_add_column("ALTER TABLE link ADD COLUMN own INTEGER NOT NULL DEFAULT 0")?;
         // The target as Oxigraph normalises it (`literal:` targets re-encoded): the row's key,
         // while `target` keeps the signed bytes. NULL on rows from before, which key on `target`.
         alter_add_column("ALTER TABLE link ADD COLUMN target_key TEXT")?;
+        // The verdict the store kept for the row's proof, versioned with the judge that
+        // wrote it (`identity::verdict::VERIFIER_VERSION`). NULL on rows from before; a
+        // reload re-judges them once and writes the verdict back.
+        alter_add_column("ALTER TABLE link ADD COLUMN verdict TEXT")?;
         // The rows' identity as the canonical lookups (`LINK_ROW_OWN_SQL`,
         // `LINK_ROW_DELETE_SQL`) spell it, so a write finds its row by index instead of
         // scanning its source/predicate group (`link_unique_idx` keys the raw target).

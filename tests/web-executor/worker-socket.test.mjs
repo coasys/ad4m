@@ -43,7 +43,7 @@ function serveHarness(drainMs) {
     },
   };
   let handler;
-  serveCore(core, { post: (m) => posted.push(m), listen: (h) => { handler = h } }, undefined, undefined, drainMs);
+  serveCore(core, { post: (m) => posted.push(m), listen: (h) => { handler = h } }, undefined, undefined, undefined, drainMs);
   return { posted, connections, flushes, core, deliver: (m) => handler(m) };
 }
 
@@ -195,10 +195,11 @@ const cases = [
     deliver({ op: 'boot', config: '{}' });
     deliver({ op: 'connect', cid: 9, token: '' });
     const conn = connections[0];
-    // The in-flight call, then the stop, then one more call that must be refused.
+    // The in-flight call, then the stop, then one more call that must be refused
+    // (a plain op: files.flush and worker.close join the stop instead).
     deliver({ op: 'call', id: 1, call: 'files.flush' });
     deliver({ op: 'call', id: 2, call: 'worker.close' });
-    deliver({ op: 'call', id: 3, call: 'files.flush' });
+    deliver({ op: 'call', id: 3, call: 'storage.status' });
     await tick();
     const refused = posted.find((m) => m.op === 'reply' && m.id === 3);
     if (!refused || refused.ok !== false || !/stopping/.test(refused.error)) fail(`call during stop: ${json(refused)}`);

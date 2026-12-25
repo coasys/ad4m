@@ -11,17 +11,23 @@ use wasm_bindgen_test::wasm_bindgen_test;
 #[wasm_bindgen_test]
 async fn without_opfs_or_a_file_store_the_database_is_in_memory() {
     assert_eq!(db::backend(), None, "no choice before open_storage");
-    let opened = db::open_storage(true).await;
+    let opened = db::open_storage(true).await.expect("open_storage");
     assert_eq!(opened.backend, db::Backend::Memory);
     assert!(!opened.backend.persistent());
     // Every rung that was tried says why it was passed over, in order.
     let tried: Vec<&str> = opened.skipped.iter().map(|(b, _)| b.name()).collect();
     assert_eq!(tried, ["opfs", "file-store"], "{:?}", opened.skipped);
     // A second call keeps the first choice.
-    assert_eq!(db::open_storage(true).await.backend, db::Backend::Memory);
+    assert_eq!(
+        db::open_storage(true).await.expect("open_storage").backend,
+        db::Backend::Memory
+    );
     assert_eq!(db::backend(), Some(db::Backend::Memory));
     // Even a later `persist: false` does not change it.
-    assert_eq!(db::open_storage(false).await.backend, db::Backend::Memory);
+    assert_eq!(
+        db::open_storage(false).await.expect("open_storage").backend,
+        db::Backend::Memory
+    );
 
     boot::boot("{}").expect("boot on the in-memory database");
     // Snapshots are a file-store matter: flush has nothing to do here.

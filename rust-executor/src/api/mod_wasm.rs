@@ -29,6 +29,14 @@ pub mod neighbourhoods_ws;
 // with their metas, what a client reads before it shares a space.
 #[path = "runtime_ws_wasm.rs"]
 pub mod runtime_ws;
+// `expression.*` is the native file: every method the SDK calls is the
+// channel-backed `LanguageController`, which the web host serves.
+pub mod expressions_ws;
+
+/// The methods the SDK may send that the web executor does not serve, each
+/// registered to answer a clear 501 instead of 404.
+#[path = "unsupported_wasm.rs"]
+pub mod unsupported_wasm;
 
 /// Handler modules outside ring 2: each registers no method on wasm32.
 macro_rules! no_handlers {
@@ -47,7 +55,6 @@ no_handlers!(
     ai_ws,
     config_ws,
     data_ws,
-    expressions_ws,
     host_ws,
     hosting_ws,
     key_login_ws,

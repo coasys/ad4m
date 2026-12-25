@@ -19,12 +19,15 @@ pub struct LinkRowKey {
 }
 
 /// A link row (phase A3): the link as the store kept it (its proof, the signed target bytes
-/// and its status), keyed on `target_key`, and whether the write that stored it signed it.
+/// and its status), keyed on `target_key`, whether the write that stored it signed it, and
+/// the verdict the store last kept for it (`<stored>@<verifier version>`, `None` on a row
+/// written before verdicts were persisted — a reload judges those again).
 #[derive(Clone, Debug)]
 pub struct LinkRow {
     pub link: LinkExpression,
     pub target_key: String,
     pub own: bool,
+    pub verdict: Option<String>,
 }
 
 impl LinkRow {
@@ -146,8 +149,8 @@ impl Ad4mDb {
         let link = &row.link;
         let status = serde_json::to_string(link.status.as_ref().unwrap_or(&LinkStatus::Shared))?;
         tx.execute(
-            "INSERT OR REPLACE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status, anchor, own, target_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT OR REPLACE INTO link (perspective, source, predicate, target, author, timestamp, signature, key, status, anchor, own, target_key, verdict)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 perspective_uuid,
                 link.data.source,
@@ -161,19 +164,18 @@ impl Ad4mDb {
                 link.proof.anchor.map(|a| a as i64),
                 own,
                 row.target_key,
+                row.verdict,
             ],
         )?;
         Ok(())
     }
 
     /// The link rows of a perspective as [`Self::apply_link_rows`] wrote them: each link with
-    /// its status and anchor, and whether its write signed it.
-    pub fn get_link_rows(
-        &self,
-        perspective_uuid: &str,
-    ) -> Ad4mDbResult<Vec<(LinkExpression, bool)>> {
+    /// its status and anchor, its `target_key`, whether its write signed it, and the verdict
+    /// the store kept for it (`None` on a row from before verdicts were persisted).
+    pub fn get_link_rows(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT source, predicate, target, author, timestamp, signature, key, status, anchor, own FROM link WHERE perspective = ?1 ORDER BY id",
+            "SELECT source, predicate, target, author, timestamp, signature, key, status, anchor, own, COALESCE(target_key, target), verdict FROM link WHERE perspective = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![perspective_uuid], |row| {
             let status: LinkStatus =
@@ -184,8 +186,8 @@ impl Ad4mDb {
                         Box::new(e),
                     )
                 })?;
-            Ok((
-                LinkExpression {
+            Ok(LinkRow {
+                link: LinkExpression {
                     data: Link {
                         source: row.get(0)?,
                         predicate: Self::normalize_predicate(row.get(1)?),
@@ -200,8 +202,10 @@ impl Ad4mDb {
                     timestamp: row.get(4)?,
                     status: Some(status),
                 },
-                row.get::<_, bool>(9)?,
-            ))
+                own: row.get(9)?,
+                target_key: row.get(10)?,
+                verdict: row.get(11)?,
+            })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -210,6 +214,34 @@ impl Ad4mDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::tests::construct_dummy_link_expression;
+
+    /// A link row keeps the verdict it was written with — `<stored>@<verifier version>` —
+    /// so the web executor's rebuild can tell a verdict this judge wrote from a missing or
+    /// stale one and judge only those again.
+    ///
+    /// Turns red on: `insert_link_row` not writing `verdict` (reads back `None`) or
+    /// `get_link_rows` not selecting it.
+    #[test]
+    fn a_link_row_reads_back_the_verdict_it_was_written_with() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let link = construct_dummy_link_expression(LinkStatus::Shared);
+        let write = |verdict: Option<&str>| LinkRow {
+            link: link.clone(),
+            target_key: link.data.target.clone(),
+            own: true,
+            verdict: verdict.map(str::to_string),
+        };
+        db.apply_link_rows("p1", &[], &[write(Some("valid@1"))])
+            .unwrap();
+        assert_eq!(
+            db.get_link_rows("p1").unwrap()[0].verdict.as_deref(),
+            Some("valid@1")
+        );
+        // A row rewritten without a verdict keeps none (not the stale one).
+        db.apply_link_rows("p1", &[], &[write(None)]).unwrap();
+        assert_eq!(db.get_link_rows("p1").unwrap()[0].verdict, None);
+    }
 
     /// The canonical row lookups use the `link_key_idx` index, not a scan of the
     /// source/predicate group.
