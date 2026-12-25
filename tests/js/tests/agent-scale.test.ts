@@ -28,6 +28,7 @@ import { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { PerformanceObserver, performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import * as chai from "chai";
 import { Ad4mClient, Link, Perspective, PerspectiveProxy } from "@coasys/ad4m";
@@ -146,6 +147,35 @@ interface User {
   token: string;
   client: Ad4mClient;
   perspective?: PerspectiveProxy;
+}
+
+// TRACE (ad4m#2397, not for merge): what the test process does while a join waits.
+{
+  const clock = () => new Date().toISOString();
+  const mark = (line: string) => console.log(`[agent-scale] TRACE ${line}`);
+  let last = performance.now();
+  setInterval(() => {
+    const now = performance.now();
+    const late = now - last - 10;
+    if (late > 50) mark(`node event loop gap ${late.toFixed(0)} ms at ${clock()}`);
+    last = now;
+  }, 10).unref();
+  const gcKinds: Record<number, string> = { 1: "minor", 2: "major", 4: "incremental", 8: "weakcb", 16: "all" };
+  new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+      if (e.duration < 5) continue;
+      const kind = (e as unknown as { detail?: { kind?: number } }).detail?.kind;
+      mark(`gc ${gcKinds[kind ?? 0] ?? kind} ${e.duration.toFixed(1)} ms, ended at ${new Date(performance.timeOrigin + e.startTime + e.duration).toISOString()}`);
+    }
+  }).observe({ entryTypes: ["gc"] });
+  const ws = (globalThis as unknown as { WebSocket: { prototype: { send: (data: unknown) => void; bufferedAmount: number } } }).WebSocket;
+  const realSend = ws.prototype.send;
+  ws.prototype.send = function (this: { bufferedAmount: number }, data: unknown) {
+    const join = typeof data === "string" && data.includes("neighbourhood.join");
+    const before = join ? clock() : "";
+    realSend.call(this, data);
+    if (join) mark(`join frame: send() called at ${before}, returned at ${clock()}, bufferedAmount after ${this.bufferedAmount}`);
+  };
 }
 
 describe("Agent scale: one executor, many agents", function () {

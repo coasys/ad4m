@@ -1155,6 +1155,14 @@ where
             }
         };
         let Some(text) = text else { break };
+        if text.contains("neighbourhood.join") {
+            // TRACE (ad4m#2397, not for merge): when the frame left the socket stream
+            log::warn!(
+                "TRACE frame: neighbourhood.join read from the socket at {} ({} bytes)",
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                text.len()
+            );
+        }
         conn.handle_text(&text).await;
     }
 
