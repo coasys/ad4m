@@ -5,7 +5,7 @@ The **wallet** stores every Ed25519 key of the executor by name: `main` for the 
 - `LocalWallet` holds the keys in memory and writes them as an encrypted **keystore** into `agent.json`. It is **locked** until the operator gives the passphrase. A locked wallet cannot sign or check a token.
 - `SharedWallet` fetches keys over HTTP from a **hosting service**. It is never locked.
 
-**Why:** All keys of one executor sit in one keystore under one passphrase, so one unlock makes every managed agent usable. A managed agent is an account on the executor: in a local wallet the operator's passphrase encrypts its key, and the code has no key export. A managed agent's key is named by its DID, so no lookup goes through an email. A shared wallet cannot rename keys, so there a managed agent's key keeps the user's email as its name.
+**Why:** All keys of one executor sit in one keystore under one passphrase, so one unlock makes every managed agent usable. A managed agent is an account on the executor: in a local wallet the operator's passphrase encrypts its key, and the code has no key export. A managed agent's key is named by its DID, so no lookup goes through an email. A shared wallet cannot rename keys, so there a managed agent's key keeps the user's email as its name, and a hosted tenant's key (the tenant has no email) keeps the tenant's id, which the tenant record names.
 
 **Parent:** [Identity](README.md)
 
@@ -15,7 +15,7 @@ The **wallet** stores every Ed25519 key of the executor by name: `main` for the 
 |---|---|---|
 | `main` (`KEY_NAME_MAIN`) | main agent | `AgentService::create_new_keys` on `agent.generate` |
 | the managed agent's DID | managed agent | `AgentService::create_managed_agent_key` on `host.join` |
-| the user's email (shared wallet only) | managed agent | same, through `get_or_create_keypair` |
+| the user's email, or the tenant's id (shared wallet only) | managed agent | same, through `get_or_create_keypair`; a tenant's key is found through its tenant record (`device_key_name`) |
 | `retired-main:<did>` | an earlier main key, kept for history (local wallet only) | `rekey_main_key` on `identity.rekey`, which then makes a new `main` |
 | `retired-agent:<did>` | a managed agent's ended device key (local wallet only) | `retire_managed_key` |
 | `platform` (`KEY_NAME_PLATFORM`) or `wallet_signing_key_name` | JWT signing (hosted mode) | `create_new_keys`, or `unlock` if missing |

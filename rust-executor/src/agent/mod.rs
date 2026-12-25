@@ -107,9 +107,10 @@ pub(crate) fn is_executor_key_name(name: &str) -> bool {
 }
 
 /// The name of the key of the managed agent `did` in `wallet`: the DID itself (D16). A shared
-/// wallet cannot name keys, so there the key sits under the user's email, never under one of
-/// the executor's own key names, and is used only if it derives `did`. Fails if no key
-/// derives `did`: the agent has no identity on this executor.
+/// wallet cannot name keys, so there the key sits under the user's email or, for a hosted tenant
+/// (no email), under the `device_key_name` of its tenant record. It is never one of the
+/// executor's own key names, and is used only if it derives `did`. Fails if no key derives
+/// `did`: the agent has no identity on this executor.
 fn managed_key_name(
     wallet: &dyn crate::wallet::WalletBackend,
     did: &str,
@@ -117,19 +118,51 @@ fn managed_key_name(
     let name = if wallet.can_rename_keys() {
         did.to_string()
     } else {
-        let email = AgentService::email_for_did(did)?;
-        if is_executor_key_name(&email) {
+        let db = crate::db_backend::db_backend();
+        let name = match db.get_email_by_did(did)? {
+            Some(email) => email,
+            None => db
+                .live_tenant_of_device(did)?
+                .and_then(|tenant| tenant.device_key_name)
+                .ok_or_else(|| anyhow!("No email is known for the agent {}", did))?,
+        };
+        if is_executor_key_name(&name) {
             return Err(anyhow!(
-                "The user {} is named like one of the executor's own keys",
-                email
+                "The key name {} is one of the executor's own keys",
+                name
             ));
         }
-        email
+        name
     };
     if derived_did(wallet, &name).as_deref() != Some(did) {
         return Err(anyhow!("No key in the wallet derives the agent {}", did));
     }
     Ok(name)
+}
+
+/// [`AgentService::create_managed_agent_key`] on `backend`.
+fn create_managed_agent_key_in(
+    backend: &dyn crate::wallet::WalletBackend,
+    user_email: Option<&str>,
+) -> Result<(String, String), AnyError> {
+    // A shared wallet's `get_or_create_keypair` would hand out the executor's own key.
+    if let Some(user_email) = user_email.filter(|email| is_executor_key_name(email)) {
+        return Err(anyhow!(
+            "{} is the name of one of the executor's own keys",
+            user_email
+        ));
+    }
+    if backend.can_rename_keys() {
+        let did = backend.generate_keypair_named_by_did()?;
+        return Ok((did.clone(), did));
+    }
+    let name = user_email.ok_or_else(|| {
+        anyhow!("This executor's wallet names keys by email: an account needs an email here")
+    })?;
+    backend.get_or_create_keypair(name)?;
+    let did = derived_did(backend, name)
+        .ok_or_else(|| anyhow!("The wallet did not create a key for {}", name))?;
+    Ok((name.to_string(), did))
 }
 
 /// Logs the users whose agent has no key in the wallet. Their logins still mint tokens, but
@@ -740,29 +773,16 @@ impl AgentService {
 
     // User management functions
 
-    /// Creates the key of a new managed agent and returns its DID. A wallet that can name keys
-    /// freely names it by the DID. A shared wallet's service creates a key under the name it
-    /// is given and cannot rename it, so there it is named by the user's email, where
-    /// [`AgentService::wallet_key_for_did`] finds it: a shared wallet cannot make a key for
-    /// an account without an email.
-    pub fn create_managed_agent_key(user_email: Option<&str>) -> Result<String, AnyError> {
-        // A shared wallet's `get_or_create_keypair` would hand out the executor's own key.
-        if let Some(user_email) = user_email.filter(|email| is_executor_key_name(email)) {
-            return Err(anyhow!(
-                "{} is the name of one of the executor's own keys",
-                user_email
-            ));
-        }
-        let backend = wallet_backend();
-        if backend.can_rename_keys() {
-            return backend.generate_keypair_named_by_did();
-        }
-        let user_email = user_email.ok_or_else(|| {
-            anyhow!("This executor's wallet names keys by email: an account needs an email here")
-        })?;
-        backend.get_or_create_keypair(user_email)?;
-        derived_did(backend.as_ref(), user_email)
-            .ok_or_else(|| anyhow!("The wallet did not create a key for {}", user_email))
+    /// Creates the key of a new managed agent and returns its wallet name and its DID. A wallet
+    /// that can name keys freely names it by the DID. A shared wallet's service creates a key
+    /// under the name it is given and cannot rename it, so there the key is named by `user_email`:
+    /// the user's email, or the id of a hosted tenant, who has no email. For an account, the
+    /// email is where [`AgentService::wallet_key_for_did`] finds the key; for a tenant, the
+    /// tenant record (`device_key_name`) is.
+    pub fn create_managed_agent_key(
+        user_email: Option<&str>,
+    ) -> Result<(String, String), AnyError> {
+        create_managed_agent_key_in(wallet_backend().as_ref(), user_email)
     }
 
     /// The DID of the managed agent of the user `user_email`, from the `users` table. On an
@@ -1946,7 +1966,7 @@ mod tests {
         ensure_setup();
         let email = "test.keygeneration@example.com";
 
-        let did = AgentService::create_managed_agent_key(Some(email)).expect("key created");
+        let (_, did) = AgentService::create_managed_agent_key(Some(email)).expect("key created");
         let backend = wallet_backend();
         assert_eq!(
             backend.get_did_document(&did).map(|doc| doc.id),
@@ -1959,7 +1979,7 @@ mod tests {
         );
 
         // Each call makes a new agent: `create_user` refuses a taken email before it.
-        let other = AgentService::create_managed_agent_key(Some(email)).expect("second key");
+        let (_, other) = AgentService::create_managed_agent_key(Some(email)).expect("second key");
         assert_ne!(other, did);
     }
 
@@ -2305,6 +2325,72 @@ mod tests {
             "shared.user@example.org"
         );
         assert!(managed_key_name(&wallet, &did_of(crate::wallet::KEY_NAME_MAIN)).is_err());
+    }
+
+    /// A hosted tenant has no email: on a wallet that cannot name keys its key sits under the
+    /// tenant's id, which the tenant record keeps with the device DID. `make_device` takes the
+    /// name from the creation, because the record is not written yet, and every later lookup
+    /// finds the key through the record.
+    #[test]
+    fn on_a_shared_wallet_a_tenants_key_is_found_by_its_tenant_record() {
+        ensure_setup();
+        let _db = crate::test_utils::MultiUserMode::on();
+        let wallet = EmailNamedWallet(crate::wallet::LocalWallet::new());
+
+        let (name, did) =
+            create_managed_agent_key_in(&wallet, Some("tenant-shared-wallet")).unwrap();
+        assert_eq!(name, "tenant-shared-wallet");
+        assert_eq!(derived_did(&wallet, &name).as_deref(), Some(did.as_str()));
+
+        // Before the record exists, nothing says which key is the tenant's.
+        assert!(managed_key_name(&wallet, &did).is_err());
+
+        let row = crate::db::TenantRow {
+            id: "tenant-shared-wallet".into(),
+            did_scid: did.clone(),
+            device_key_name: Some(name.clone()),
+            device_did: Some(did.clone()),
+            state: "active".into(),
+            joined_via: "{}".into(),
+            created_at: 0,
+            activated_at: Some(0),
+            detached_at: None,
+            pending_expires_at: None,
+            moving_to: None,
+        };
+        crate::db_backend::db_backend().insert_tenant(&row).unwrap();
+        // The tenant's account has no email.
+        crate::db_backend::db_backend()
+            .add_user(&did, None, None)
+            .unwrap();
+        assert_eq!(managed_key_name(&wallet, &did).unwrap(), name);
+    }
+
+    /// A tenant record never makes a key that does not derive the agent the name of its key.
+    #[test]
+    fn a_tenant_record_naming_the_wrong_key_gives_no_key() {
+        use crate::wallet::WalletBackend;
+        ensure_setup();
+        let _db = crate::test_utils::MultiUserMode::on();
+        let wallet = EmailNamedWallet(crate::wallet::LocalWallet::new());
+        wallet.generate_keypair("tenant-wrong-a").unwrap();
+        wallet.generate_keypair("tenant-wrong-b").unwrap();
+        let did_a = wallet.get_did_document("tenant-wrong-a").unwrap().id;
+        let row = crate::db::TenantRow {
+            id: "tenant-wrong".into(),
+            did_scid: did_a.clone(),
+            device_key_name: Some("tenant-wrong-b".into()),
+            device_did: Some(did_a.clone()),
+            state: "pending".into(),
+            joined_via: "{}".into(),
+            created_at: 0,
+            activated_at: None,
+            detached_at: None,
+            pending_expires_at: None,
+            moving_to: None,
+        };
+        crate::db_backend::db_backend().insert_tenant(&row).unwrap();
+        assert!(managed_key_name(&wallet, &did_a).is_err());
     }
 
     /// An agent file that an older executor wrote holds a legacy keystore. The first
