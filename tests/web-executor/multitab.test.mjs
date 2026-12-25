@@ -153,6 +153,32 @@ test("a follower's socket carries its URL token to the leader, which honours it"
   a.close(); b.close();
 });
 
+test('a tab whose Worker died leads again: alone, and after another tab lost its Worker too', async () => {
+  const n = names();
+  const hosts = {};
+  const leader = (name) => async (attach) => {
+    const started = await echoLeader();
+    hosts[name] = started.host;
+    attach?.(started.host);
+    return started;
+  };
+  const a = startTab({ ...n, startLeader: leader('a') });
+  await within(2000, a.leading, 'A leading');
+  const first = hosts.a;
+  first.died('the test killed it');
+  await untilTrue(() => a.role === 'leader' && hosts.a !== first, 5000, 'second lead of A');
+  await within(2000, a.call('storage.status'), 'a call on the new Worker of A');
+  const b = startTab({ ...n, startLeader: leader('b') });
+  await within(2000, b.call('storage.status'), 'B follows');
+  hosts.a.died('the test killed it');
+  await untilTrue(() => b.role === 'leader', 5000, 'lead of B');
+  await untilTrue(() => a.role === 'follower', 5000, 'A following');
+  hosts.b.died('the test killed it');
+  await untilTrue(() => a.role === 'leader', 5000, 'third lead of A');
+  await within(2000, a.call('storage.status'), 'a call after both lost a Worker');
+  a.close(); b.close();
+});
+
 test('a socket that moves to this tab\'s own Worker before it connected keeps its own token', async () => {
   let attach;
   const tab = startTab({ ...names(), startLeader: (hook) => { attach = hook; return new Promise(() => {}); } });
