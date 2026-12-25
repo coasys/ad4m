@@ -4,10 +4,12 @@
 // as its host key (`tests/web-executor/server-link-bundle.mjs`); a bundle
 // fetched for install-by-address keeps `ad4m:host` as a bare specifier,
 // which the install loader rewrites to this file's URL with the language's
-// address in `?key=` — the query makes every address's shim its own module
-// (`local-language.ts` registers the host under the key before the bundle
-// imports). A bundle never sees another language's host. Imported with
-// neither a define nor a key it throws.
+// address and the attempt in `?key=` — the query makes every attempt's
+// shim its own module (`local-language.ts` registers the host under the
+// key before the bundle imports, and drops it when an attempt fails, so
+// work a failed init left running resolves no host — a retry's host has
+// a different key). A bundle never sees another language's host. Imported
+// with neither a define nor a key it throws.
 //
 // What delegates to the Wasm core's exports (`web-executor/src/lib.rs`,
 // `rust_executor::web::languages`) is the part of `ad4m:host` the bundle's

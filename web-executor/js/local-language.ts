@@ -331,6 +331,11 @@ export async function loadLocalLanguage(
             await module.init?.()
         } catch (error) {
             languageHost.unregister(spec.address)
+            // A failed init's teardown cleans up what it already started;
+            // the spent key keeps any of it from ever reaching a host.
+            try {
+                await module.teardown?.()
+            } catch {}
             throw error
         }
         const unload = async () => {
@@ -353,11 +358,18 @@ export async function loadLocalLanguage(
 const HOST_SPECIFIER = /(['"`])ad4m:host\1/g
 
 // The fetched path's per-address attempt count. Every install attempt
-// gets its own `data:` specifier below, so a retry after a failed init
-// imports a fresh module — native's retry is a fresh isolate — rather
-// than re-entering the failed attempt's cached one: a module once
-// imported can never be un-imported.
+// gets its own `data:` specifier and its own host key below, so a retry
+// after a failed init imports a fresh module — native's retry is a fresh
+// isolate — rather than re-entering the failed attempt's cached one: a
+// module once imported can never be un-imported.
 const fetchedAttempts = new Map<string, number>()
+
+// The host key a live fetched language imported under, by address: set
+// when an attempt starts, deleted when it fails (a completed one is in
+// `spentKeys` anyway). An attempt's key dies with it, so work a failed
+// init left running — a timer, a socket — resolves no host and never
+// reaches the host a retry makes under the same address.
+const liveFetchedHosts = new Map<string, string>()
 
 /**
  * Loads a bundle the install path fetched and verified. The core calls this
@@ -365,9 +377,9 @@ const fetchedAttempts = new Map<string, number>()
  * a user-named address, the meta's proof and author — checked, so what runs
  * here is already trusted to be the language `address` names. The bundle
  * imports `ad4m:host` as a bare specifier; the rewrite points it at
- * `ad4m-host-shim.mjs?key=<address>` — the query keys the host lookup and
- * makes each address's shim its own cached module. `settingsJson` is the
- * install meta's settings, `"{}"` when it names none.
+ * `ad4m-host-shim.mjs?key=<address>#<attempt>` — the query keys the host
+ * lookup and makes each attempt's shim its own cached module. `settingsJson`
+ * is the install meta's settings, `"{}"` when it names none.
  */
 export async function loadFetchedLanguage(
     core: WebExecutorCore,
@@ -376,26 +388,29 @@ export async function loadFetchedLanguage(
     source: string,
     settingsJson: string,
 ): Promise<void> {
-    if (hosts().has(address)) {
-        throw new Error(`a language is already loaded under "${address}"`)
-    }
     if (spentKeys.has(address)) {
         throw new Error(
             `a language under "${address}" was loaded once in this Worker; ` +
                 `a reload would reuse its cached module — reload the Worker instead`,
         )
     }
-    const shimUrl = new URL('./ad4m-host-shim.mjs', import.meta.url)
-    shimUrl.searchParams.set('key', address)
+    if (liveFetchedHosts.has(address) || hosts().has(address)) {
+        // A fetched install in flight, or a local language under that address.
+        throw new Error(`a language is already loaded under "${address}"`)
+    }
     const attempt = (fetchedAttempts.get(address) ?? 0) + 1
     fetchedAttempts.set(address, attempt)
+    const hostKey = `${address}#${attempt}`
+    const shimUrl = new URL('./ad4m-host-shim.mjs', import.meta.url)
+    shimUrl.searchParams.set('key', hostKey)
     // The attempt marker makes every install's specifier distinct: the
     // ESM cache keys on it, so the retry a failed install gets from the
     // Rust side runs a fresh module instead of the cached failed one.
     const rewritten =
         source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl.href)) +
         `\n// ad4m install attempt ${attempt}`
-    hosts().set(address, makeHost(core, address, settingsJson))
+    liveFetchedHosts.set(address, hostKey)
+    hosts().set(hostKey, makeHost(core, address, settingsJson))
     try {
         const module = (await import(
             `data:text/javascript;charset=utf-8,${encodeURIComponent(rewritten)}`
@@ -407,6 +422,12 @@ export async function loadFetchedLanguage(
             await module.init?.()
         } catch (error) {
             languageHost.unregister(address)
+            // The failed attempt's teardown runs before its host goes:
+            // whatever it leaves running anyway is fenced by the deleted
+            // host key — its shim can only resolve that key.
+            try {
+                await module.teardown?.()
+            } catch {}
             throw error
         }
         // Only a load that completed spends the key: a failed attempt's
@@ -414,7 +435,8 @@ export async function loadFetchedLanguage(
         // re-runs the pipeline under the next attempt's specifier.
         spentKeys.add(address)
     } catch (error) {
-        hosts().delete(address)
+        hosts().delete(hostKey)
+        liveFetchedHosts.delete(address)
         throw error
     }
 }
