@@ -5,7 +5,7 @@
 //! shard only one begins.
 
 use super::server::Directory;
-use super::{DirectoryReply, DirectoryRequest};
+use super::{DirectoryReply, DirectoryRequest, ShardView, TenantPlacement};
 use crate::node::valid_tenant_name;
 
 /// A perspective uuid as the executor writes it: letters, digits and dashes.
@@ -58,6 +58,23 @@ impl Directory {
             }
             _ => Self::refused("not a shard request"),
         }
+    }
+
+    /// The instances that run on a node, and every shard the directory records (the balancer's
+    /// view of the fleet). A shard is listed under its member's home, which is always a known
+    /// instance ([`Self::place_shard`]).
+    pub fn fleet(&self) -> Result<(Vec<String>, Vec<ShardView>), String> {
+        let tenants = self.store.tenants()?;
+        let mut shards = Vec::new();
+        for tenant in &tenants {
+            shards.extend(self.store.shards_of(&tenant.tenant)?);
+        }
+        let running = tenants
+            .into_iter()
+            .filter(|t| t.state == TenantPlacement::Running && t.node.is_some())
+            .map(|t| t.tenant)
+            .collect();
+        Ok((running, shards))
     }
 
     fn known_instance(&self, instance: &str) -> Result<(), DirectoryReply> {

@@ -19,6 +19,7 @@
 //! time (the node agent asks the directory, `crate::node::supervisor`).
 
 use super::rpc::ShardRpc;
+use crate::api::shard_ws::ShardStat;
 use crate::directory::client::DirectoryClient;
 use crate::directory::{DirectoryReply, DirectoryRequest, ShardState, ShardView};
 use serde::Serialize;
@@ -126,6 +127,15 @@ impl Mover {
         let reply = socket.call(method, params, limit).await;
         socket.close().await;
         reply
+    }
+
+    /// The size and write count of every perspective `instance` holds (`shard.stats`).
+    pub async fn stats_of(&self, instance: &str) -> Result<Vec<ShardStat>, String> {
+        let reply = self
+            .call_on(instance, "shard.stats", json!({}), CALL_LIMIT)
+            .await?;
+        serde_json::from_value(reply)
+            .map_err(|e| format!("instance {instance}: shard.stats answered {e}"))
     }
 
     /// Opens the gate of `perspective` on `instance` again, and removes its staging file.

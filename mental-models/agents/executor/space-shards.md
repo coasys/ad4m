@@ -6,6 +6,9 @@ A **space shard** is one local perspective that a hosted fleet places, routes to
 
 **Parent:** [Tenant directory](directory.md)
 
+## Parts
+- [Balancer](balancer.md): moves a shard off a hot instance by itself.
+
 <details><summary>How it works</summary>
 
 **What a shard is.** The perspective's RocksDB store folder, plus the rows an executor needs to open it: the handle row (`PerspectiveHandle`: uuid, name, state, shared URL), the `perspective_owners` row, and the shapes (they live in the store, so they travel with the folder). A neighbourhood perspective also needs its link language and its sync state; only local perspectives move (`shard.export` refuses the rest).
@@ -36,10 +39,11 @@ A **space shard** is one local perspective that a hosted fleet places, routes to
 - [shard/delta.rs](../../../rust-executor/src/shard/delta.rs), [shard/reconcile.rs](../../../rust-executor/src/shard/reconcile.rs): the files of the second checkpoint, and the copies a restarted executor drops.
 - [agent/mod.rs](../../../rust-executor/src/agent/mod.rs): `with_write_time`, the time a call's links are signed at.
 - [shard/transfer.rs](../../../rust-executor/src/shard/transfer.rs): `prepare`, `stage`, `export`, `import`, `abandon`, `release`, on `checkpoint_stores`, `create_snapshot` and `restore_snapshot` of [perspective_snapshot.rs](../../../rust-executor/src/perspective_snapshot.rs).
-- [api/shard_ws.rs](../../../rust-executor/src/api/shard_ws.rs): `shard.prepare`, `shard.stage`, `shard.export`, `shard.chunk`, `shard.import`, `shard.abandon`, `shard.release`, `shard.reopen` (operator only).
+- [api/shard_ws.rs](../../../rust-executor/src/api/shard_ws.rs): `shard.prepare`, `shard.stage`, `shard.export`, `shard.chunk`, `shard.import`, `shard.abandon`, `shard.release`, `shard.reopen`, `shard.stats` (operator only).
 - [shard/mover.rs](../../../rust-executor/src/shard/mover.rs), [shard/rpc.rs](../../../rust-executor/src/shard/rpc.rs): `Mover::move_shard` and the socket it calls the executors on.
 - [directory/shards.rs](../../../rust-executor/src/directory/shards.rs), [db/directory.rs](../../../rust-executor/src/db/directory.rs): the shard requests and the `directory_shards` table.
 - [gateway/shard.rs](../../../rust-executor/src/gateway/shard.rs): the per-call router (`Front`, `Sess`).
-- [cli/tests/space_shard.rs](../../../cli/tests/space_shard.rs): the move under load, with real executors.
+- [shard/balancer.rs](../../../rust-executor/src/shard/balancer.rs): the [balancer](balancer.md).
+- [cli/tests/space_shard.rs](../../../cli/tests/space_shard.rs): the move under load, and the balancer, with real executors.
 
 </details>

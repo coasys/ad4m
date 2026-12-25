@@ -24,6 +24,19 @@ struct Gate {
 
 static GATES: Mutex<Option<HashMap<String, Gate>>> = Mutex::new(None);
 
+/// The writes admitted for each perspective since this executor started: the heat the
+/// balancer reads ([`crate::shard::stats`]). A refused write (the gate was closed) is not counted.
+static ADMITTED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+/// How many writes of each perspective were admitted since this executor started.
+pub fn admitted_writes() -> HashMap<String, u64> {
+    ADMITTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
 fn with_gates<T>(f: impl FnOnce(&mut HashMap<String, Gate>) -> T) -> T {
     let mut guard = GATES.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(HashMap::new))
@@ -53,6 +66,12 @@ pub fn admit_write(uuid: &str) -> Option<ShardWrite> {
             return None;
         }
         gate.writes += 1;
+        *ADMITTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .entry(uuid.to_string())
+            .or_default() += 1;
         Some(ShardWrite(uuid.to_string()))
     })
 }
@@ -100,6 +119,17 @@ pub fn reopen(uuid: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admitted_writes_are_counted_and_refused_ones_are_not() {
+        let before = admitted_writes().get("gate-count").copied().unwrap_or(0);
+        drop(admit_write("gate-count").unwrap());
+        drop(admit_write("gate-count").unwrap());
+        close("gate-count", Duration::from_secs(5)).await.unwrap();
+        assert!(admit_write("gate-count").is_none());
+        reopen("gate-count");
+        assert_eq!(admitted_writes()["gate-count"], before + 2);
+    }
 
     #[tokio::test]
     async fn a_closed_gate_refuses_its_perspective_only_and_waits_for_writes_in_flight() {

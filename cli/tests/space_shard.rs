@@ -203,11 +203,14 @@ struct Dir {
     child: Child,
     port: u16,
     http: reqwest::Client,
+    /// The lines the directory printed, when it was started with a balancer.
+    lines: Arc<Mutex<Vec<String>>>,
     _work: tempfile::TempDir,
 }
 
 impl Dir {
-    fn start() -> Dir {
+    /// A directory with `extra` arguments (the balancer's). Its output is kept in `lines`.
+    fn start_with(extra: &[&str]) -> Dir {
         let work = tempfile::tempdir().unwrap();
         let ports = work.path().join("ports.json");
         let mut child = Command::new(EXECUTOR)
@@ -217,14 +220,30 @@ impl Dir {
             .args(["--lease-ms", "3000"])
             .arg("--ports-file")
             .arg(&ports)
+            .args(extra)
             .env("AD4M_DIRECTORY_NODE_TOKEN", NODE_TOKEN)
             .env("AD4M_DIRECTORY_GATEWAY_TOKEN", GATEWAY_TOKEN)
             .env("AD4M_NODE_CONTROL_TOKEN", CONTROL_TOKEN)
+            .env("AD4M_NODE_SECRET", NODE_SECRET)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if extra.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stderr(Stdio::inherit())
             .spawn()
             .expect("start the directory");
+        let lines: Arc<Mutex<Vec<String>>> = Default::default();
+        if let Some(out) = child.stdout.take() {
+            let sink = lines.clone();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                    sink.lock().unwrap().push(line);
+                }
+            });
+        }
         let port = wait_for_file(&ports, "the directory", &mut child)["directory"]
             .as_u64()
             .unwrap() as u16;
@@ -232,8 +251,20 @@ impl Dir {
             child,
             port,
             http: reqwest::Client::new(),
+            lines,
             _work: work,
         }
+    }
+
+    /// The balancer's decisions so far, oldest first.
+    fn decisions(&self) -> Vec<Value> {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|line| line.strip_prefix("balancer "))
+            .filter_map(|json| serde_json::from_str(json).ok())
+            .collect()
     }
 
     fn url(&self) -> String {
@@ -366,8 +397,13 @@ struct Fleet {
 
 impl Fleet {
     async fn start(instances: &[&str]) -> Fleet {
+        Fleet::start_with(instances, &[]).await
+    }
+
+    /// As [`Fleet::start`], with `directory_args` for the directory.
+    async fn start_with(instances: &[&str], directory_args: &[&str]) -> Fleet {
         let backend = Backend::start();
-        let dir = Dir::start();
+        let dir = Dir::start_with(directory_args);
         let roots: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let nodes: Vec<_> = roots
             .iter()
@@ -693,6 +729,11 @@ impl Writer {
     /// Writes link after link to `uuid` through `client`, one at a time. A write that failed is
     /// recorded and not tried again.
     fn start(client: Arc<Client>, uuid: String) -> Writer {
+        Writer::start_paced(client, uuid, PACE)
+    }
+
+    /// As [`Writer::start`], with `pace` between two writes.
+    fn start_paced(client: Arc<Client>, uuid: String, pace: Duration) -> Writer {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let task = tokio::spawn(async move {
@@ -708,7 +749,7 @@ impl Writer {
                     Err(e) => writes.failed.push((n, e)),
                 }
                 n += 1;
-                tokio::time::sleep(PACE).await;
+                tokio::time::sleep(pace).await;
             }
             writes
         });
@@ -1110,6 +1151,152 @@ async fn an_executor_does_not_rehydrate_a_perspective_another_instance_holds() {
 /// A perspective that moves away from an instance and back opens its store there again: the
 /// release must close the store, with the live query a member holds open, before it answers.
 /// `SHARD_ROUNDS` sets the number of round trips (default 50).
+/// The balancer, on: two instances, two perspectives on the home instance, each written to
+/// about 25 times a second through the gateway. One perspective is 25 writes a second, under
+/// the high mark (33 of a capacity of 100) and under the low mark (30); two are over the high
+/// mark. The balancer moves one to the other instance by itself; the client keeps working, a
+/// live query keeps its updates, and in the looks that follow nothing moves back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_balancer_moves_a_shard_off_a_hot_instance_and_does_not_move_it_back() {
+    // The cooldown is one millisecond: only the marks keep the shard where it went.
+    let fleet = Fleet::start_with(
+        &["acme", "acme-b"],
+        &[
+            "--balancer-interval-ms",
+            "1000",
+            "--balancer-capacity",
+            "100",
+            "--balancer-high",
+            "0.33",
+            "--balancer-low",
+            "0.30",
+            "--balancer-cooldown-ms",
+            "1",
+        ],
+    )
+    .await;
+    let gateway = fleet.gateway(true).await;
+    let member = Arc::new(
+        Client::open(
+            &format!(
+                "ws://127.0.0.1:{}/api/v1/ws?token=member",
+                gateway.addr.port()
+            ),
+            Some(format!("acme.{BASE_DOMAIN}")),
+        )
+        .await
+        .unwrap(),
+    );
+    // The gateway tells a client of a move only when the client watches these events.
+    member
+        .ok(
+            "events.watch",
+            json!({"perspective-added": null, "perspective-removed": null}),
+        )
+        .await;
+    let p1 = member.create_perspective("hot-1").await;
+    let p2 = member.create_perspective("hot-2").await;
+    for p in [&p1, &p2] {
+        let placed = fleet.dir.shard(p).await;
+        assert_eq!(placed["value"]["instance"], "acme", "{placed}");
+    }
+    member.write(&p1, 1_000_000).await.unwrap();
+    member.write(&p2, 1_000_000).await.unwrap();
+    member.subscribe(&p1, "sub-1").await;
+    member.subscribe(&p2, "sub-2").await;
+
+    let pace = Duration::from_millis(40);
+    let writers = [
+        (
+            p1.clone(),
+            Writer::start_paced(member.clone(), p1.clone(), pace),
+        ),
+        (
+            p2.clone(),
+            Writer::start_paced(member.clone(), p2.clone(), pace),
+        ),
+    ];
+
+    // The balancer moves one of them, and says so.
+    let moved = wait_for("the balancer to move a shard", DEADLINE, || async {
+        fleet
+            .dir
+            .decisions()
+            .into_iter()
+            .find(|d| d["result"] == "moved")
+    })
+    .await;
+    println!("balancer decision: {moved}");
+    let chosen = moved["chosen"].clone();
+    let (moved_p, kept_p) = if chosen["perspective"] == p1.as_str() {
+        (&p1, &p2)
+    } else {
+        assert_eq!(chosen["perspective"], p2.as_str(), "{moved}");
+        (&p2, &p1)
+    };
+    assert_eq!(
+        (chosen["from"].as_str(), chosen["to"].as_str()),
+        (Some("acme"), Some("acme-b"))
+    );
+    let placed = fleet.dir.shard(moved_p).await;
+    assert_eq!(placed["value"]["instance"], "acme-b", "{placed}");
+    assert_eq!(placed["value"]["state"], "placed", "{placed}");
+
+    // Looks that come after the move, with the writes going on: none moves anything.
+    let moved_at = moved["atMs"].as_u64().unwrap();
+    let later = wait_for("four looks after the move", DEADLINE, || async {
+        let later: Vec<Value> = fleet
+            .dir
+            .decisions()
+            .into_iter()
+            .filter(|d| d["atMs"].as_u64().unwrap() > moved_at)
+            .collect();
+        (later.len() >= 4).then_some(later)
+    })
+    .await;
+    for decision in &later {
+        assert_eq!(decision["result"], "none", "{decision}");
+    }
+    for (p, instance) in [(moved_p, "acme-b"), (kept_p, "acme")] {
+        let placed = fleet.dir.shard(p).await;
+        assert_eq!(placed["value"]["instance"], instance, "{placed}");
+    }
+
+    // The client saw nothing: no write failed, every acknowledged write is there once, and a
+    // live query on the moved perspective still gets updates.
+    let mut acked = Vec::new();
+    for (p, writer) in writers {
+        let writes = writer.finish().await;
+        assert!(writes.failed.is_empty(), "{p}: {:?}", writes.failed);
+        acked.push((p, writes.acked.len()));
+    }
+    for (p, count) in acked {
+        let present = member.written(&p).await;
+        let numbered: Vec<_> = present.keys().filter(|n| **n < 1_000_000).collect();
+        assert_eq!(
+            numbered.len(),
+            count,
+            "{p}: every acknowledged write is there"
+        );
+        assert!(
+            present.values().all(|c| *c == 1),
+            "{p}: no write is doubled"
+        );
+    }
+    let sub = if moved_p == &p1 { "sub-1" } else { "sub-2" };
+    member.write(moved_p, 2_000_000).await.unwrap();
+    wait_for(
+        "an update of the moved perspective's live query",
+        DEADLINE,
+        || async {
+            written_in(&member.updates(sub))
+                .contains(&2_000_000)
+                .then_some(())
+        },
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shard_moves_away_and_back_with_a_subscription_open() {
     let fleet = Fleet::start(&["acme", "acme-b"]).await;

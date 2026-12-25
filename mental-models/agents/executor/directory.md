@@ -9,6 +9,7 @@ The **tenant directory** (`ad4m-executor directory`) is the one place that says 
 ## Parts
 - [Tenant move](tenant-move.md): `MoveTenant` and failover from the last periodic snapshot.
 - [Space shards](space-shards.md): `perspective → instance` placement, and moving one perspective between instances.
+- [Shard balancer](balancer.md): a timer in this process that moves a shard off a hot instance (off by default).
 
 <details><summary>How it works</summary>
 

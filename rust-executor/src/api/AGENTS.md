@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-280 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 60, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+281 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 61, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -482,6 +482,7 @@ the guard checked:
 | `shard.release` | `Operator` |
 | `shard.reopen` | `Operator` |
 | `shard.stage` | `Operator` |
+| `shard.stats` | `Operator` |
 | `user.credits` | `Operator` |
 | `user.currentSession` | `Open` |
 | `user.endAllSessions` | `Open` |

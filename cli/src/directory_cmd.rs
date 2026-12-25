@@ -3,8 +3,12 @@
 //! heartbeat with it), `AD4M_DIRECTORY_GATEWAY_TOKEN` (the gateway places and moves with it) and
 //! `AD4M_NODE_CONTROL_TOKEN` (the directory calls the nodes with it).
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
+use rust_executor::directory::client::DirectoryClient;
 use rust_executor::directory::server::{DirectoryConfig, DirectoryServer};
+use rust_executor::node::supervisor::tenant_admin_credential;
+use rust_executor::shard::balancer::{Balancer, BalancerConfig, Decision, Marks};
+use rust_executor::shard::mover::Mover;
 use rust_executor::svc_kit::CallerProof;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -36,6 +40,49 @@ pub struct DirectoryArgs {
     /// Write the bound address here as JSON once the directory listens.
     #[arg(long)]
     pub ports_file: Option<PathBuf>,
+    /// Turn the shard balancer on: look at the fleet this often (milliseconds) and move one
+    /// perspective off an instance that is too hot. Absent: off. Needs `--balancer-capacity` and
+    /// `AD4M_NODE_SECRET` (the balancer calls the instances as their operator).
+    #[arg(long, requires = "balancer_capacity")]
+    pub balancer_interval_ms: Option<u64>,
+    /// The writes per second one instance takes at a load of 1.0.
+    #[arg(long)]
+    pub balancer_capacity: Option<f64>,
+    /// An instance at this share of its capacity is too hot.
+    #[arg(long, default_value_t = 0.8)]
+    pub balancer_high: f64,
+    /// An instance takes a perspective only if it stays under this share of its capacity.
+    #[arg(long, default_value_t = 0.5)]
+    pub balancer_low: f64,
+    /// Milliseconds a moved perspective stays where it is.
+    #[arg(long, default_value_t = 600_000)]
+    pub balancer_cooldown_ms: u64,
+}
+
+/// The balancer's config, or `None` when the balancer is off.
+fn balancer_config(args: &DirectoryArgs) -> Result<Option<BalancerConfig>> {
+    let Some(interval) = args.balancer_interval_ms else {
+        return Ok(None);
+    };
+    let capacity = args
+        .balancer_capacity
+        .filter(|c| *c > 0.0)
+        .ok_or_else(|| anyhow!("--balancer-capacity must be above 0"))?;
+    if interval == 0 {
+        bail!("--balancer-interval-ms must be above 0");
+    }
+    if !(args.balancer_low > 0.0 && args.balancer_low < args.balancer_high) {
+        bail!("--balancer-low must be above 0 and below --balancer-high");
+    }
+    Ok(Some(BalancerConfig {
+        interval: Duration::from_millis(interval),
+        capacity,
+        marks: Marks {
+            high: args.balancer_high,
+            low: args.balancer_low,
+        },
+        cooldown: Duration::from_millis(args.balancer_cooldown_ms),
+    }))
 }
 
 fn secret(name: &str) -> Result<String> {
@@ -46,6 +93,7 @@ fn secret(name: &str) -> Result<String> {
 }
 
 pub async fn run(args: DirectoryArgs) -> Result<()> {
+    let balancer = balancer_config(&args)?;
     let proof = CallerProof::new(
         secret("AD4M_DIRECTORY_NODE_TOKEN")?,
         secret("AD4M_DIRECTORY_GATEWAY_TOKEN")?,
@@ -75,6 +123,23 @@ pub async fn run(args: DirectoryArgs) -> Result<()> {
         .await
         .map_err(|e| anyhow!("{e}"))?;
     println!("directory listening: {}", server.addr);
+    if let Some(config) = balancer {
+        let node_secret = secret("AD4M_NODE_SECRET")?;
+        let mover = Mover {
+            directory: DirectoryClient::new(
+                &format!("http://127.0.0.1:{}", server.addr.port()),
+                &secret("AD4M_DIRECTORY_GATEWAY_TOKEN")?,
+            ),
+            credentials: Arc::new(move |instance| tenant_admin_credential(&node_secret, instance)),
+        };
+        // One JSON line per look, for the tests and for whoever reads the log.
+        let on_decision = Arc::new(|decision: &Decision| {
+            if let Ok(line) = serde_json::to_string(decision) {
+                println!("balancer {line}");
+            }
+        });
+        tokio::spawn(Balancer::new(server.directory.clone(), mover, config, on_decision).run());
+    }
     if let Some(path) = args.ports_file {
         std::fs::write(
             path,

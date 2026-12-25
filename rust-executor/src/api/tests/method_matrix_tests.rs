@@ -751,6 +751,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("shard.reopen", || json!({ "uuid": "p" })),
     ("shard.abandon", || json!({ "uuid": "p" })),
     ("shard.prepare", || json!({ "uuid": "p" })),
+    ("shard.stats", || json!({})),
     (
         "shard.stage",
         || json!({ "uuid": "p", "source": "ws://127.0.0.1:1/", "token": "t", "bytes": 0, "sha256": "" }),
@@ -1593,6 +1594,7 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "shard.release",
             "shard.reopen",
             "shard.stage",
+            "shard.stats",
             "user.credits",
             "user.freeAccess",
             "user.setMultiUserEnabled",

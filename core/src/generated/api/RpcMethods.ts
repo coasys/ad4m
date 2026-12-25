@@ -285,6 +285,7 @@ import type { ShardExportParams } from "./ShardExportParams";
 import type { ShardImportParams } from "./ShardImportParams";
 import type { ShardPrepared } from "./ShardPrepared";
 import type { ShardStageParams } from "./ShardStageParams";
+import type { ShardStat } from "./ShardStat";
 import type { ShardUuidParams } from "./ShardUuidParams";
 import type { SignHolderFactParams } from "./SignHolderFactParams";
 import type { SignMessageRequest } from "./SignMessageRequest";
@@ -579,6 +580,7 @@ export interface RpcMethods {
   "shard.release": { params: ShardUuidParams; result: boolean };
   "shard.reopen": { params: ShardUuidParams; result: boolean };
   "shard.stage": { params: ShardStageParams; result: boolean };
+  "shard.stats": { params: Record<string, never>; result: Array<ShardStat> };
   "user.credits": { params: UsersSetCreditsParams; result: boolean };
   "user.currentSession": { params: Record<string, never>; result: SessionInfo };
   "user.endAllSessions": { params: EndAllSessionsParams; result: EndedSessions };
@@ -701,6 +703,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "sfu.sfuPeerForNeighbourhood",
   "sfu.sfuPeersForNeighbourhood",
   "sfu.status",
+  "shard.stats",
   "user.currentSession",
   "user.list",
   "user.multiUserEnabled",

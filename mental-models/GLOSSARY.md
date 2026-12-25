@@ -42,6 +42,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Auto-processor** (`AutoProcessorConfig`, `auto_processor_supervisor`): An instance in a perspective that makes the executor run interpretation on new messages in a scope, with no caller. Example: "The auto-processor runs interpretation on each new message in the channel." [Auto-processor](perspectives/social-dna/interpretation/auto-processor.md)
 
+**Balancer** (`shard/balancer.rs`, `choose_move`, `--balancer-interval-ms`): The timer in the directory process that moves one space shard off an instance whose load is over the high mark, to one that stays under the low mark. Heat is its signal: the writes per second one perspective takes. Example: "The balancer moved `p1` from `acme` to `acme-b` because `acme` took 90 writes per second." [Shard balancer](agents/executor/balancer.md)
+
 **Base** (`FlowInstance.subject`, `expression_address` in `create_subject_raw`): The URI that an instance, an interpretation overlay or a flow instance is about. Write "base", or "base URI" where a type name needs it. Example: "A flow instance binds one flow to one base." [Flows](perspectives/social-dna/flows/README.md) — not: base expression
 
 **Batch** (`create_batch`, `commit_batch`, `batch_store`): A set of link changes in memory that the executor stores and commits as one perspective diff. Example: "The batch commits 40 link additions as one perspective diff." [Link write path](perspectives/links/write-path.md)

@@ -21,9 +21,11 @@
 //!   still runs, waits for it, and removes what it left. Also repeatable.
 //! - `shard.reopen { uuid }` opens the gate again and removes the staging file: the move was
 //!   abandoned.
+//! - `shard.stats` answers, for each perspective this executor holds, the size of its store and
+//!   the writes it took since the executor started: the balancer's signal ([`crate::shard::stats`]).
 
 use super::guards::Guard;
-use super::ws_handler::{HandlerMap, WsRpcError};
+use super::ws_handler::{HandlerMap, NoParams, WsRpcError};
 use crate::shard::transfer::{self, Source};
 use crate::types::{PerspectiveHandle, RequestContext};
 use base64::Engine;
@@ -35,6 +37,22 @@ use ts_rs::TS;
 
 /// How long the export waits for writes in flight before it gives up.
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// One perspective of an executor, as the balancer sees it.
+#[derive(Serialize, Deserialize, TS, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ShardStat {
+    pub uuid: String,
+    /// The size of the perspective's store folder on disk.
+    #[ts(type = "number")]
+    pub bytes: u64,
+    /// The writes that named the perspective since the executor started.
+    #[ts(type = "number")]
+    pub writes: u64,
+    /// `false` for a neighbourhood: it cannot move.
+    pub movable: bool,
+}
 
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -232,7 +250,14 @@ async fn reopen(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpc
     Ok(Value::Bool(true))
 }
 
+async fn stats(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    Ok(serde_json::to_value(crate::shard::stats::collect().await)?)
+}
+
 pub fn register_ws_handlers(map: &mut HandlerMap) {
+    map.method::<NoParams, Vec<ShardStat>>("shard.stats", stats)
+        .read()
+        .guard(Guard::Operator);
     map.method::<ShardUuidParams, ShardPrepared>("shard.prepare", prepare)
         .guard(Guard::Operator);
     map.method::<ShardStageParams, bool>("shard.stage", stage)
