@@ -2,7 +2,7 @@ use lazy_static::lazy_static;
 
 lazy_static! {
     /// The current version of AD4M
-    pub static ref AD4M_VERSION: String = String::from("0.13.1-staging.28");
+    pub static ref AD4M_VERSION: String = String::from("0.13.1-staging.31");
     /// The commit this executor was built from, embedded by `build.rs`. None when the build had no
     /// git checkout to read it from, such as a source tarball.
     pub static ref AD4M_COMMIT: Option<String> =
@@ -25,6 +25,22 @@ lazy_static! {
     };
 }
 
-/// Raw JSON data for the mainnet seed, included at buildtime from the mainnet_seed.json file
+/// Compatibility name for tests of the build-default embedded seed.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub const MAINNET_JSON: &str = match include_str!("../../seeds/default-universe.txt").as_bytes()[0]
+{
+    b'd' => include_str!("../../seeds/development.json"),
+    b's' => include_str!("../../seeds/staging.json"),
+    b'p' => include_str!("../../seeds/production.json"),
+    _ => panic!("invalid default universe marker"),
+};
+
+/// Kept in the binary for the release's post-build seal check. Every seed is embedded, so the
+/// presence of a seed cannot identify which one is the default.
 #[cfg(not(target_arch = "wasm32"))]
-pub const MAINNET_JSON: &str = include_str!("mainnet_seed.json");
+#[used]
+pub static DEFAULT_UNIVERSE_MARKER: &str = concat!(
+    "ad4m-default-universe:",
+    include_str!("../../seeds/default-universe.txt"),
+    "\0"
+);

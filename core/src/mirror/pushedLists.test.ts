@@ -54,7 +54,7 @@ beforeEach(() => {
         if (msg.type === 'perspective.update') return handle(msg.params.uuid, msg.params.name)
         if (msg.type === 'perspective.remove') return true
         if (msg.type === 'neighbourhood.join') return { ...handle('n'), sharedUrl: 'neighbourhood://n', state: 'SYNCED' }
-        if (msg.type === 'hosting.info') return { userInfo: { email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false } }
+        if (msg.type === 'hosting.info') return { userInfo: { did: 'did:test:me', email: 'me@test.com', credits: 5, hotWalletAddress: null, freeAccess: false } }
         if (msg.type === 'hosting.setHotWallet') return true
         return {}
     }
@@ -378,7 +378,7 @@ describe('hosting.info, a pushed entry', () => {
         expect((await ad4m.agent.hostingUserInfo()).remainingCredits).toBe('5')
         const seen: string[] = []
         ad4m.agent.hostingUserInfo().subscribe((s) => seen.push(s.value?.remainingCredits ?? ''))
-        emit({ type: 'hosting-user-info-changed', email: 'me@test.com', remainingCredits: '3', hotWalletAddress: '0x1', freeAccess: false })
+        emit({ type: 'hosting-user-info-changed', did: 'did:test:me', email: 'me@test.com', remainingCredits: '3', hotWalletAddress: '0x1', freeAccess: false })
         const info = await ad4m.agent.hostingUserInfo()
         expect(info).toMatchObject({ email: 'me@test.com', remainingCredits: '3', hotWalletAddress: '0x1' })
         expect(seen.at(-1)).toBe('3')
@@ -387,7 +387,7 @@ describe('hosting.info, a pushed entry', () => {
 
     it('an event for another user (an operator hears every user) makes it stale, not replaced', async () => {
         await ad4m.agent.hostingUserInfo()
-        emit({ type: 'hosting-user-info-changed', email: 'other@test.com', remainingCredits: '99', hotWalletAddress: null, freeAccess: false })
+        emit({ type: 'hosting-user-info-changed', did: 'did:test:other', email: 'other@test.com', remainingCredits: '99', hotWalletAddress: null, freeAccess: false })
         expect((await ad4m.agent.hostingUserInfo()).email).toBe('me@test.com')
         expect(asks('hosting.info')).toBe(2)
     })

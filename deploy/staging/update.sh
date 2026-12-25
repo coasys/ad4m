@@ -15,7 +15,9 @@
 #                                 restore fails --> nothing runs, no current)
 #
 # A deploy killed after the swap leaves `current` != deployed_sha; the next
-# run rolls that build back first, as if it had failed the gate. One killed
+# run rolls that build back first, as if it had failed the gate. A rollback
+# killed while it copies the snapshot back is finished the same way: the data
+# aside in $DATA.failed stays, the partial copy goes, the copy runs again. One killed
 # while the deployed build was stopped (before the swap, or after a
 # rollback pointed `current` back) leaves in_flight: deploy with `current`
 # = deployed_sha; the next run starts the deployed build again. An
@@ -37,12 +39,14 @@
 #   AD4M_STAGING_DATA           executor data dir [~/.ad4m-staging]
 #   AD4M_STAGING_PUBLIC_STATUS  public copy of status.json [/var/www/ad4m-staging/status.json]
 #   AD4M_STAGING_BRANCH         branch to track [staging]
+#   AD4M_STAGING_UNIVERSE       universe the seed is sealed and checked as [staging]
+#                                 development, staging or production; anything
+#                                 else is refused before the build
 #   AD4M_STAGING_UNIT           executor unit [ad4m-staging.service]
 #   AD4M_STAGING_URL            executor URL [http://127.0.0.1:12400]
 #   AD4M_STAGING_BUILD_TIMEOUT  build time limit, timeout(1) syntax [3h]
 #   AD4M_LINK_SERVER_DEPLOY     link-server deploy script [~/bin/deploy-link-server.sh]
-#   AD4M_LINK_SERVER_INSTANCE   link-server instance to move with this branch [staging]
-#                                 also deploys link.ad4m.dev (prod) when that instance exists
+#   AD4M_LINK_SERVER_INSTANCE   link-server instance to move with this branch [unset: no link-server deploy]
 #   AD4M_STAGING_GATE_SECONDS   time the new build has to become healthy [180]
 #   AD4M_STAGING_RETRY=1        build the last failed SHA again
 #   AD4M_STAGING_KEEP_DATA=1    rollback: go back without a snapshot, on the current data
@@ -65,6 +69,7 @@ CONFIG=${AD4M_STAGING_CONFIG:-$HOME/.config/ad4m-staging}
 DATA=${AD4M_STAGING_DATA:-$HOME/.ad4m-staging}
 PUBLIC_STATUS=${AD4M_STAGING_PUBLIC_STATUS:-/var/www/ad4m-staging/status.json}
 BRANCH=${AD4M_STAGING_BRANCH:-staging}
+UNIVERSE=${AD4M_STAGING_UNIVERSE:-staging}
 UNIT=${AD4M_STAGING_UNIT:-ad4m-staging.service}
 URL=${AD4M_STAGING_URL:-http://127.0.0.1:12400}
 BUILD_TIMEOUT=${AD4M_STAGING_BUILD_TIMEOUT:-3h}
@@ -82,15 +87,15 @@ REF=refs/ad4m-staging/$BRANCH
 
 log() { echo "update: $*"; }
 
-# The link-server has no timer of its own. This is the one caller: when this
-# branch's executor is the deployed build, the link-server of the same
-# instance moves to that commit. A failure here does not roll the executor
-# back; the next check retries. A matching deploy is a no-op.
+# Only a host that sets AD4M_LINK_SERVER_INSTANCE (the dev entry point) deploys
+# a link server here. The Services workflow deploys the staging and production
+# link servers as containers, so the staging unit leaves it unset. When it is
+# set and this branch's executor is the deployed build, that instance moves to
+# the same commit. A failure here does not roll the executor back; the next
+# check retries. A matching deploy is a no-op.
 sync_link_server() {
-  local sha=$1 script instance status current link
+  local sha=$1 script instance=${AD4M_LINK_SERVER_INSTANCE:?sync_link_server needs AD4M_LINK_SERVER_INSTANCE} status current link
   script=${AD4M_LINK_SERVER_DEPLOY:-$HOME/bin/deploy-link-server.sh}
-  # $2 overrides the env instance. link.ad4m.dev (prod) tracks staging.
-  instance=${2:-${AD4M_LINK_SERVER_INSTANCE:-staging}}
   status=$HOME/link-server/$instance/status.json
   link=$HOME/link-server/$instance/current
   current=$(jq -r '.deployed_sha // empty' "$status" 2>/dev/null || true)
@@ -108,18 +113,6 @@ sync_link_server() {
   fi
   log "link-server deploy of $sha failed; the executor is left as it is; the next check retries"
   return 1
-}
-
-# Staging executor deploys move every link-server that serves that branch.
-# prod is link.ad4m.dev (Nico 2026-10-26): the hardcoded SERVER_URL, used by
-# staging executors. A missing instance.env is not a failure.
-sync_link_servers() {
-  local sha=$1 rc=0
-  sync_link_server "$sha" "${AD4M_LINK_SERVER_INSTANCE:-staging}" || rc=1
-  if [[ -f $HOME/link-server/prod/instance.env ]]; then
-    sync_link_server "$sha" prod || rc=1
-  fi
-  return $rc
 }
 
 # A CI runner's checkout pins its branch when a worktree hangs off it.
@@ -204,7 +197,7 @@ prune_snapshots() {
   rm -f "$STATE/snapshots.list"
 }
 
-# `init` writes the network seed of this build and clears state the build
+# `init` writes the universe seed of this build and clears state the build
 # can no longer read, as the launcher does on every start.
 init_data() { "$STATE/current/ad4m-executor" init --data-path "$DATA"; }
 
@@ -244,34 +237,56 @@ start_and_gate() {
 # gone, so neither a restart nor the next deploy runs on a torn data dir.
 # failed_data names the build whose data is in $DATA.failed; it is null
 # until the move is done, so an operator can tell a rollback killed before
-# it from one killed after it.
+# it from one killed after it. It stays set after the rollback, so
+# `restoring` marks the unfinished one: set with the move, cleared when the
+# restore failed or `current` no longer names the failed build. A run that
+# finds it set for the build `current` names keeps $DATA.failed (the only
+# copy of the failed build's data) and restores again.
 # Callers run it as a condition, which turns errexit off inside it: every
 # step checks its own result. A failed status write does not stop the
 # restore: the old build and its data matter more, and without the record
 # the next run only tries the failed build again.
 roll_back() {
-  local ran
+  local ran resume=0
   ran=$(readlink "$STATE/current") || ran=
   systemctl --user stop "$UNIT" || true
-  set_status last_failed_sha "$1" failed_data null || log "could not record $1 as failed; the next run tries it again"
-  if [[ -n $2 && -d $DATA ]]; then
+  # `restoring` is set from the move of $DATA until `current` names the
+  # restored build. If it is still set and failed_data is the build that
+  # `current` still names, a rollback of that build was killed in between:
+  # $DATA.failed holds its data and $DATA is a partial copy. Keep the first,
+  # drop the second, and restore again. A marker of another build is stale.
+  if [[ -n $2 && -n $ran && -n $(field restoring) && $(field failed_data) == "${ran#releases/}" && -d $DATA.failed ]]; then
+    resume=1
+    log "an earlier rollback was killed while it restored the data; restoring again, keeping the data of $(field failed_data) in $DATA.failed"
+    set_status last_failed_sha "$1" || log "could not record $1 as failed; the next run tries it again"
+    if ! rm -rf "${DATA:?}"; then
+      rm -f "$STATE/current"
+      return 2
+    fi
+  else
+    set_status last_failed_sha "$1" failed_data null restoring null || log "could not record $1 as failed; the next run tries it again"
+  fi
+  if ((resume == 0)) && [[ -n $2 && -d $DATA ]]; then
     # Keep what the failed build left, for debugging, until the next rollback.
     if ! { rm -rf "${DATA:?}.failed" && mv "$DATA" "$DATA.failed"; }; then
       rm -f "$STATE/current"
       return 2
     fi
-    set_status failed_data "${ran#releases/}" || true
+    set_status failed_data "${ran#releases/}" restoring 1 || true
   fi
   if [[ -n $2 && $2 != none ]] && ! cp -a --reflink=auto "$2" "$DATA"; then
     rm -rf "${DATA:?}"
+    set_status restoring null || true
     rm -f "$STATE/current"
     return 2
   fi
   if [[ -z $3 ]]; then
     rm -f "$STATE/current"
+    set_status restoring null || true
     return 0
   fi
   link current "$3" || return 1
+  set_status restoring null || true
   start_and_gate
 }
 restore_failed() { fail "error: could not restore the data of $1; staging is stopped" "${@:2}"; }
@@ -396,9 +411,12 @@ if [[ $sha == "$(field deployed_sha)" ]]; then
   log "$BRANCH is $sha, already deployed"
   set_status staging_sha "$sha"
   # Retry only a link-server deploy this script started and did not finish.
-  # A historical mismatch is not a reason to move link-staging on a quiet check.
-  if [[ $(field link_server_pending) == "$sha" ]]; then
-    sync_link_servers "$sha" || exit 1
+  # A historical mismatch is not a reason to move the link server on a quiet check.
+  # With no instance set, any marker left from an older setup is cleared unsynced.
+  if [[ -z ${AD4M_LINK_SERVER_INSTANCE:-} ]]; then
+    set_status link_server_pending null
+  elif [[ $(field link_server_pending) == "$sha" ]]; then
+    sync_link_server "$sha" || exit 1
     set_status link_server_pending null
   fi
   exit 0
@@ -418,14 +436,18 @@ if ! git -C "$SRC" grep -q AD4M_UNLOCK_PASSPHRASE_FILE "$sha" -- cli/src; then
 fi
 
 # --- Build
+case $UNIVERSE in
+  development | staging | production) ;;
+  *) fail "error: AD4M_STAGING_UNIVERSE must be development, staging or production, not $UNIVERSE" ;;
+esac
 log "building $sha: $subject"
 set_status staging_sha "$sha" last_result "building $sha"
 build_log=$STATE/logs/build-$sha.log
 # The same steps as the CircleCI build job, in the source worktree ($1) at $2.
 # The executor runs no models in-process: its AI goes to the model servers that
-# the config's ai_endpoints name.
+# the config's ai_endpoints name. UNIVERSE is the seed universe (staging when unset).
 # shellcheck disable=SC2016 # expanded by the inner bash
-if ! timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
+if ! UNIVERSE="$UNIVERSE" timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   cd "$1"
   git checkout --quiet --force --detach "$2"
   [[ $(git rev-parse HEAD) == "$2" ]]
@@ -435,7 +457,11 @@ if ! timeout "$BUILD_TIMEOUT" bash -euo pipefail -c '
   (cd core && pnpm install --no-frozen-lockfile)
   # The checkout persists between deploys: make the snapshot from source, never from a stamp.
   FORCE_DENO_SNAPSHOT=1 pnpm run build-deno-snapshot
+  # The committed seed is a development seed: seal it as UNIVERSE, or the executor refuses
+  # the data folder of another universe. The forced checkout above restores both seed files on the next build.
+  node scripts/universe-seed.cjs "$UNIVERSE"
   (cd cli && cargo build --release)
+  node scripts/universe-seed.cjs check target/release/ad4m-executor "$UNIVERSE"
 ' build "$SRC" "$sha" >"$build_log" 2>&1; then
   set_status last_failed_sha "$sha"
   fail "build failed for $sha (logs/build-$sha.log in the state directory)"
@@ -497,20 +523,28 @@ if start_and_gate; then
   [[ $agent_state == no-agent ]] && note=" (no agent yet)"
   log "deployed $sha$note"
   if [[ -n $deployed ]]; then link previous "$deployed"; fi
-  # Write the pending marker in this same update. A kill during the cleanup
-  # below must still retry; a later quiet check syncs only when the marker
-  # matches. Clear it only after both requested link-servers succeed.
+  # Write the pending marker and the agent record in this same update. A kill
+  # during the cleanup below must still retry; a later quiet check syncs only
+  # when the marker matches. Clear it only after the link-server deploy
+  # succeeds. Without AD4M_LINK_SERVER_INSTANCE the marker is null.
+  # A gate that saw the agent unlocked records it here too: a kill
+  # after a separate write would accept this build but lose the record, and a
+  # later build with no agent would then pass its gate.
+  agent_record=()
+  [[ $agent_state == unlocked ]] && agent_record=(agent unlocked)
+  link_pending=(link_server_pending null)
+  [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]] && link_pending=(link_server_pending "$sha")
   set_status deployed_sha "$sha" subject "$subject" deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     previous_sha "${deployed:-null}" in_flight null last_result "deployed$note" \
-    link_server_pending "$sha"
-  if [[ $agent_state == unlocked ]]; then set_status agent unlocked; fi
+    "${link_pending[@]}" "${agent_record[@]}"
   # Keep what a rollback by hand to $deployed needs: its build and its data.
   prune_snapshots "${deployed:-none}"
   find "$STATE/releases" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' |
     while read -r old; do
       [[ $old == "$sha" || $old == "$deployed" ]] || rm -rf "${STATE:?}/releases/$old"
     done
-  if sync_link_servers "$sha"; then
+  [[ -n ${AD4M_LINK_SERVER_INSTANCE:-} ]] || exit 0
+  if sync_link_server "$sha"; then
     set_status link_server_pending null
     exit 0
   fi

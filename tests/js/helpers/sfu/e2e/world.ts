@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { Ad4mClient, Perspective, type SfuMode } from "@coasys/ad4m";
 import { baseUrl, gracefulShutdown, pollUntil, spawnExecutor, startExecutor } from "../../../utils/utils.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../../ports.js";
+import { TenantFactory } from "../../tenants.js";
 
 const TESTS_JS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const REPO_ROOT = path.resolve(TESTS_JS, "..", "..");
@@ -108,12 +109,15 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
   const [port, hcAdmin, hcApp] = ports;
   const clients: Ad4mClient[] = [];
   let executor: ChildProcess | null = null;
+  // The users of the executor join it by a key of their own: it has no email sign-up.
+  const tenants = spec.users.some((u) => !u.main) ? await TenantFactory.start(spec.id) : null;
   const stop = async () => {
     phase("the scenario");
     for (const client of clients) client.close();
     await gracefulShutdown(executor, `${spec.id} executor`);
     phase("stop the executor");
     deregisterPorts(ports);
+    await tenants?.stop();
   };
 
   try {
@@ -123,7 +127,7 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
       false, `${spec.id}-admin`, undefined, undefined, undefined, false, undefined, undefined,
       false, // runHolochain
       true, // sharedStores
-      spec.executorEnv,
+      { ...spec.executorEnv, ...tenants?.executorEnv() },
     );
     phase("start the executor");
     const admin = new Ad4mClient(baseUrl(port), `${spec.id}-admin`);
@@ -138,14 +142,10 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
         users[name] = { name, port, token: `${spec.id}-admin`, did: (await admin.agent.status()).did!, client: admin };
         continue;
       }
-      const email = `${spec.id}-${name}@example.com`;
-      const created = await admin.agent.createUser(email, "password");
-      if (!created.success) throw new Error(`creating ${name} failed: ${created.error}`);
-      await admin.runtime.setUserFreeAccess(email, true);
-      const token = await admin.agent.loginUser(email, "password");
-      const client = new Ad4mClient(baseUrl(port), token);
-      clients.push(client);
-      users[name] = { name, port, token, did: (await client.agent.status()).did!, client };
+      const tenant = await tenants!.mint({ admin, port }, name);
+      await admin.runtime.setUserFreeAccess(tenant.did, true);
+      clients.push(tenant.client);
+      users[name] = { name, port, token: tenant.token, did: tenant.did, client: tenant.client };
     }
     phase(`create ${spec.users.length} users`);
 

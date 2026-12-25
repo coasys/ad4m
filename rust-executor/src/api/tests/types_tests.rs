@@ -311,13 +311,6 @@ fn parse_link_language_templates_request() {
 // ── Users ──
 
 #[test]
-fn parse_create_user_request() {
-    let json = json!({"email": "user@example.com", "password": "pass123"});
-    let req: CreateUserRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.email, "user@example.com");
-}
-
-#[test]
 fn parse_set_multi_user_request() {
     let json = json!({"enabled": true});
     let req: SetMultiUserRequest = serde_json::from_value(json).unwrap();
@@ -326,9 +319,9 @@ fn parse_set_multi_user_request() {
 
 #[test]
 fn parse_set_user_free_access_request() {
-    let json = json!({"email": "user@example.com", "enabled": true});
+    let json = json!({"did": "did:key:user", "enabled": true});
     let req: SetUserFreeAccessRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(req.email, "user@example.com");
+    assert_eq!(req.did, "did:key:user");
     assert!(req.enabled);
 }
 

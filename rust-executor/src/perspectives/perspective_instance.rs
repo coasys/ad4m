@@ -172,6 +172,7 @@ mod import;
 mod language_broadcasts;
 // Committing one queued pending-diff row, a batch at a time.
 mod commit_pending_row;
+use commit_pending_row::is_transport_failure;
 // `perspective.status`: the records the loops keep, and the status read.
 mod status;
 pub use status::PerspectiveStatus;
@@ -1709,7 +1710,9 @@ impl PerspectiveInstance {
                 // then takes the next row, it is parked before the next row's
                 // checkpoint, so a failed park leaves the next row queued, to go again
                 // after it; if it takes neither, it is down. A failed database write
-                // is not a refusal: it returns.
+                // is not a refusal: it returns. Nor is a second failure without an
+                // answer (`is_transport_failure`): the row stays first, and the next
+                // row is not tried.
                 if let [id] = pending_ids[..] {
                     match self
                         .send_pending_row(&mut link_language, id, &pending_diffs)
@@ -1726,6 +1729,10 @@ impl PerspectiveInstance {
                                 .await
                             {
                                 Ok(rest) => Self::checkpoint_pending_row(&uuid, id, rest)?,
+                                // No answer is not a refusal: the row stays first.
+                                Err(failure) if is_transport_failure(&failure) => {
+                                    return Err(failure);
+                                }
                                 Err(refusal) => {
                                     let next_diff = crate::db_backend::db_backend()
                                         .get_pending_diffs_among(&uuid, &[next])?;
@@ -1773,8 +1780,9 @@ impl PerspectiveInstance {
                     // of the queue. A failure alone does not prove a permanent
                     // refusal, so it is not deleted; it is not sent again
                     // either, since that would reorder it behind newer diffs.
-                    // If it takes neither, it is down: keep the batch and back
-                    // off.
+                    // If it takes neither, or the oldest alone gets no answer
+                    // (`is_transport_failure`), it is down: keep the batch and
+                    // back off.
                     Err(e) => {
                         let (oldest, oldest_ids) =
                             crate::db_backend::db_backend().get_pending_diffs(&uuid, Some(1))?;
@@ -1783,6 +1791,13 @@ impl PerspectiveInstance {
                             .await
                         {
                             Ok(_) => oldest_ids,
+                            // No answer is not a refusal: the batch stays queued.
+                            Err(failure) if is_transport_failure(&failure) => {
+                                return Err(failure.context(format!(
+                                    "the oldest of a batch of {} diffs",
+                                    pending_ids.len()
+                                )));
+                            }
                             Err(refusal) => {
                                 // The batch's other rows, merged on their own: the
                                 // batch's merge may have cancelled the oldest's links
@@ -2177,12 +2192,15 @@ impl PerspectiveInstance {
         Ok(())
     }
 
+    /// Publishes `signal` to the recipients of this perspective. The caller judged it
+    /// (`verify_signatures`): the telepresence queue after the signers' key logs were read; a
+    /// signal this executor's own agent signed (`sendSignal`, `sendBroadcast`) on that agent's own
+    /// key (`verify_own_signatures`).
     pub async fn telepresence_signal_from_link_language(
         &self,
-        mut signal: PerspectiveExpression,
+        signal: PerspectiveExpression,
         recipient_did: Option<String>,
     ) {
-        signal.verify_signatures();
         let handle = self.persisted.snapshot();
 
         log::debug!("telepresence_signal_from_link_language: perspective={}, recipient_did={:?}, signal_author={}",
@@ -3108,10 +3126,11 @@ impl PerspectiveInstance {
         let mut reverse = false;
         let mut query = q.clone();
         // A query names links by the same short forms as a write.
-        for term in [&mut query.source, &mut query.predicate, &mut query.target] {
-            if let Some(term) = term {
-                *term = prefixes::expand(term).into_owned();
-            }
+        for term in [&mut query.source, &mut query.predicate, &mut query.target]
+            .into_iter()
+            .flatten()
+        {
+            *term = prefixes::expand(term).into_owned();
         }
 
         if let Some(until_date) = query.until_date.as_ref() {
@@ -5433,7 +5452,7 @@ impl PerspectiveInstance {
                 handle.shared_url
             );
             let mut signal = payload;
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             super::publish_telepresence_signal(handle, signal, Some(remote_agent_did));
             return Ok(());
         }
@@ -5469,7 +5488,8 @@ impl PerspectiveInstance {
 
         if loopback {
             // send back to all clients through neighbourhood signal subscription
-            let payload_clone = payload.clone();
+            let mut payload_clone = payload.clone();
+            payload_clone.verify_own_signatures();
             let self_clone = self.clone();
             crate::rt::spawn(async move {
                 self_clone
@@ -5484,7 +5504,7 @@ impl PerspectiveInstance {
         // it, and a client drops its own messages. With `loopback` every owner gets it twice.
         if current_perspective_handle.shared_url.is_some() {
             let mut signal = payload.clone();
-            signal.verify_signatures();
+            signal.verify_own_signatures();
             for recipient in super::event_recipients(&current_perspective_handle) {
                 super::publish_telepresence_signal(
                     current_perspective_handle.clone(),
@@ -6910,6 +6930,7 @@ impl PerspectiveInstance {
     }
 
     /// Re-run the subscriptions that `changed_predicates` (links of the shared store) touch.
+    #[cfg(test)]
     async fn check_subscribed_queries(&self, changed_predicates: ChangedPredicates) {
         self.check_subscribed_queries_with(changed_predicates, HashMap::new())
             .await;
@@ -7937,7 +7958,7 @@ mod tests {
             .iter()
             .map(|(email, did, last_seen)| {
                 serde_json::json!({
-                    "username": email, "did": did, "password_hash": "x", "last_seen": last_seen,
+                    "email": email, "did": did, "password_hash": "x", "last_seen": last_seen,
                 })
             })
             .collect();
@@ -7947,7 +7968,7 @@ mod tests {
         Ad4mDb::with_global_instance(|db| {
             rows.extend(db.list_users().unwrap().iter().map(|u| {
                 serde_json::json!({
-                    "username": u.username, "did": u.did,
+                    "email": u.email, "did": u.did,
                     "last_seen": u.last_seen,
                 })
             }));
@@ -9761,8 +9782,10 @@ mod tests {
             }
         };
         // The key is a managed user's agent on this executor.
-        Ad4mDb::with_global_instance(|db| db.add_user("own@test", &format!("did:key:{key}"), "pw"))
-            .unwrap();
+        Ad4mDb::with_global_instance(|db| {
+            db.add_user(&format!("did:key:{key}"), Some("own@test"), Some("pw"))
+        })
+        .unwrap();
         let mine = signed("mine");
         let theirs = signed("theirs");
         perspective.sparql_store.add_link(&mine).unwrap();
@@ -9846,7 +9869,11 @@ mod tests {
         stale(&foreign);
         stale(&own);
         Ad4mDb::with_global_instance(|db| {
-            db.add_user("own96@test", &format!("did:key:{}", own.device.key()), "pw")
+            db.add_user(
+                &format!("did:key:{}", own.device.key()),
+                Some("own96@test"),
+                Some("pw"),
+            )
         })
         .unwrap();
 
@@ -9937,8 +9964,10 @@ mod tests {
         let main = crate::agent::did_for_context(&AgentContext::main_agent()).unwrap();
         let user = crate::agent::signatures::TestSigner::generate();
         let stranger = crate::agent::signatures::TestSigner::generate();
-        Ad4mDb::with_global_instance(|db| db.add_user("local-owner@test", &user.did, "pw"))
-            .unwrap();
+        Ad4mDb::with_global_instance(|db| {
+            db.add_user(&user.did, Some("local-owner@test"), Some("pw"))
+        })
+        .unwrap();
         let store = perspective.sparql_store.shared_only();
         for (signer, target) in [
             (&user, "literal://string:users"),

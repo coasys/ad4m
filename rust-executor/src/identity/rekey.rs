@@ -15,6 +15,7 @@
 //! | perspective owners | each retired main DID is replaced by the new one (`update_perspective_with`); again at start-up |
 //! | notification owners | from each retired main DID (`DbBackend::move_notification_owner`); again at start-up |
 //! | flow bookkeeping (`flow_replica_state`, `flow_fired_mark`) | from each retired main DID (`DbBackend::move_flow_rows`); again at start-up |
+//! | tasks, AI sessions, compute log, payment requests (owned by DID; the main agent's `NULL` owner stays) | from each retired main DID (`DbBackend::move_agent_owned_rows`); again at start-up |
 //! | the claims the old key made (`identity.joinStatus`) | forgotten (`DbBackend::clear_joins`) |
 //! | the published agent profile | published again under the new DID |
 //!
@@ -166,13 +167,29 @@ async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
     super::custody::main_device_keys()
 }
 
-/// Moves the perspective owners, the notification owners and the flow bookkeeping of every DID
-/// in `retired` to `new`. Returns the places that did not move; the others still move.
-async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
+/// Moves the perspective owners, the notification owners, the flow bookkeeping, and the tasks,
+/// AI sessions, compute log and payment requests of every DID in `retired` to `new`. Returns the places that did not move; the others still move.
+pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     let mut failed: Vec<String> = Vec::new();
+    // A turn still running for `did` could not settle its rows once the session is `new`'s:
+    // each is ended (and its destructors have run) before anything of `did` moves, and no send
+    // for `did` is admitted until the move is done. A DID whose turns cannot be ended moves
+    // nothing at all and is reported undone, so the start-up pass (or the rejoin's retry) runs
+    // it again from the same place.
+    let mut movable: Vec<&String> = Vec::new();
+    let mut guards = Vec::new();
+    for did in retired {
+        match crate::ai_sessions::service::cancel_turns_of(did).await {
+            Ok(guard) => {
+                movable.push(did);
+                guards.push(guard);
+            }
+            Err(e) => failed.push(format!("the AI turns of {did} did not end: {e:#}")),
+        }
+    }
     for instance in crate::perspectives::all_perspectives() {
         let handle = instance.persisted.snapshot();
-        if !retired.iter().any(|did| handle.is_owned_by(did)) {
+        if !movable.iter().any(|did| handle.is_owned_by(did)) {
             continue;
         }
         if let Err(e) = retired
@@ -187,7 +204,7 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
             if let Some(owners) = h.owners.as_mut() {
                 let mut moved: Vec<String> = Vec::with_capacity(owners.len());
                 for owner in owners.drain(..) {
-                    let owner = if retired.contains(&owner) {
+                    let owner = if movable.contains(&&owner) {
                         new.to_string()
                     } else {
                         owner
@@ -206,14 +223,20 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     }
 
     let db = db_backend();
-    for did in retired {
+    for did in movable {
         if let Err(e) = db.move_notification_owner(did, new) {
             failed.push(format!("the notifications of {did}: {e}"));
         }
         if let Err(e) = db.move_flow_rows(did, new) {
             failed.push(format!("the flow bookkeeping of {did}: {e}"));
         }
+        if let Err(e) = db.move_agent_owned_rows(did, new) {
+            failed.push(format!(
+                "the tasks, AI sessions and billing rows of {did}: {e}"
+            ));
+        }
     }
+    drop(guards);
     failed
 }
 

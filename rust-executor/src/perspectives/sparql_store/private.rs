@@ -279,7 +279,12 @@ impl<'scope, 'env> PrivateLoads<'scope, 'env> {
                             }
                             LoadStep::Commit => {
                                 store.invalidate_types();
-                                return Ok(loader.commit()?);
+                                store
+                                    .rebuild_after_import
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                loader.commit()?;
+                                store.widen_table_cache();
+                                return Ok(());
                             }
                         }
                     }
@@ -353,7 +358,11 @@ impl SparqlStore {
                 std::fs::create_dir(&dir)?;
                 let copy = (|| -> Result<_, Error> {
                     source.backup(&dir.join("sparql_store"))?;
-                    let opened = Self::open(Some(&dir.to_string_lossy()), Some(self.as_peer()))?;
+                    let opened = Self::open(
+                        Some(&dir.to_string_lossy()),
+                        Some(self.as_peer()),
+                        super::MAX_TOTAL_WAL_BYTES,
+                    )?;
                     *opened.type_rules.write().unwrap_or_else(|e| e.into_inner()) =
                         self.type_rules();
                     write_agent_file(&dir, new)?;

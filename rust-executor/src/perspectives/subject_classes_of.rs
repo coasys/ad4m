@@ -220,7 +220,7 @@ pub(crate) fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option
     triples
         .iter()
         .all(|(predicate, value)| {
-            looks_like_absolute_iri(predicate) && value.as_ref().map_or(true, |v| !v.is_empty())
+            looks_like_absolute_iri(predicate) && value.as_ref().is_none_or(|v| !v.is_empty())
         })
         .then_some(triples)
 }
