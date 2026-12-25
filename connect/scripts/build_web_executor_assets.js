@@ -5,7 +5,7 @@
 // commit or version (web-executor/npm's build runs this script); an app that serves a copy of
 // the directory itself points `webExecutor.assetBaseUrl` at it. Needs, from the repo root:
 //   bash scripts/web-executor/build.sh web        (web-executor/pkg/web)
-//   (cd web-executor/js && npm ci)                (brotli-wasm)
+//   pnpm --filter @coasys/web-executor-js install  (brotli-wasm)
 // Usage: node scripts/build_web_executor_assets.js [outDir]
 const crypto = require("crypto");
 const esbuild = require("esbuild");
@@ -20,7 +20,7 @@ const mainnetSeed = path.join(root, "rust-executor/src/mainnet_seed.json");
 
 for (const [file, hint] of [
   [path.join(glue, "web_executor_bg.wasm"), "bash scripts/web-executor/build.sh web"],
-  [brotli, "(cd web-executor/js && npm ci)"],
+  [brotli, "pnpm --filter @coasys/web-executor-js install"],
 ]) {
   if (!fs.existsSync(file)) {
     console.error(`missing ${path.relative(root, file)}: run ${hint} from the repo root`);
