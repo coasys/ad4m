@@ -6,6 +6,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 bash scripts/web-executor/build.sh web
-(cd web-executor/js && npm ci --no-audit --no-fund)
+pnpm --filter @coasys/web-executor-js install --frozen-lockfile
 rm -rf web-executor/npm/dist
 NODE_ENV=production node connect/scripts/build_web_executor_assets.js web-executor/npm/dist
