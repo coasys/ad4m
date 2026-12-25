@@ -105,6 +105,9 @@ rust-executor/CUSTOM_DENO_SNAPSHOT.residual_esm.rs
 rust-executor/CUSTOM_DENO_SNAPSHOT.residual_js.rs
 # Hash of the snapshot's inputs (rust-executor/scripts/build-deno-snapshot.sh).
 rust-executor/CUSTOM_DENO_SNAPSHOT.inputs
+# The default universe's seed as Connect and the web-executor tests read it
+# (written by scripts/web-executor/build.sh from seeds/<default-universe>.json).
+rust-executor/src/mainnet_seed.json
 
 # Overnight watchdog scratch — logs and repro scripts, not source
 .overnight-status/
