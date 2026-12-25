@@ -32,7 +32,7 @@ import { fileURLToPath } from "node:url";
 import * as chai from "chai";
 import { Ad4mClient, Link, Perspective, PerspectiveProxy } from "@coasys/ad4m";
 import {
-  baseUrl, executorDataPath, gracefulShutdown, pollUntil, sleep, spawnExecutor, startExecutor,
+  baseUrl, executorDataPath, executorLogPath, gracefulShutdown, pollUntil, sleep, spawnExecutor, startExecutor,
 } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 import { preparedLinkLanguage } from "../helpers/sfu/e2e/world.js";
@@ -48,12 +48,6 @@ const BOOTSTRAP_SEED = path.join(__dirname, "..", "bootstrapSeed.json");
 const ADMIN_CREDENTIAL = "agent-scale-admin";
 /** How many people's executors start at once while the tenants join. */
 const MINT_CONCURRENCY = 4;
-/**
- * The executors write their output here, not to this process's console: a console.log to a pipe
- * blocks the event loop until the reader takes the bytes, and the timed calls of every client wait
- * with it (ad4m#2397). CI keeps TEST_ARTIFACTS.
- */
-const LOG_DIR = process.env.TEST_ARTIFACTS ?? path.join(__dirname, "..", "tst-tmp", "agent-scale-logs");
 
 const COUNTS = parseCounts(process.env.AGENT_SCALE_COUNTS);
 const LINKS = Number(process.env.AGENT_SCALE_LINKS ?? 200);
@@ -193,7 +187,7 @@ describe("Agent scale: one executor, many agents", function () {
         return client;
       };
       let executor: ChildProcess | null = null;
-      const tenants = await TenantFactory.start(`agent-scale-${agents}`, path.join(LOG_DIR, `agent-scale-${agents}-people`));
+      const tenants = await TenantFactory.start(`agent-scale-${agents}`);
 
       try {
         executor = await startExecutor(
@@ -204,7 +198,7 @@ describe("Agent scale: one executor, many agents", function () {
           tenants.executorEnv(),
           [], // initArgs
           undefined, // stdinFirstLine
-          path.join(LOG_DIR, `agent-scale-${agents}-executor.log`),
+          executorLogPath(`agent-scale-${agents}-executor.log`),
         );
         sampler.follow(executor.pid!);
         sampler.start();
@@ -347,7 +341,7 @@ describe("Agent scale: one executor, many agents", function () {
         // The same arguments, without the init that would wipe the data.
         executor = await spawnExecutor(executor.spawnargs.slice(1), port, {
           env: tenants.executorEnv(),
-          logPath: path.join(LOG_DIR, `agent-scale-${agents}-executor-restart.log`),
+          logPath: executorLogPath(`agent-scale-${agents}-executor-restart.log`),
         });
         sampler.follow(executor.pid!);
         const adminAfter = newClient(ADMIN_CREDENTIAL);

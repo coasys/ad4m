@@ -13,7 +13,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { ChildProcess } from "child_process";
 import { Ad4mClient } from "@coasys/ad4m";
-import { baseUrl, pollUntil, quitExecutor, startExecutor } from "../utils/utils";
+import { baseUrl, executorLogPath, pollUntil, quitExecutor, startExecutor } from "../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "./ports.js";
 import { buildIdentityTools, Holder, IdentityStore } from "./identity";
 
@@ -63,22 +63,19 @@ export class TenantFactory {
         readonly store: IdentityStore,
         readonly seedPath: string,
         private readonly ownsStore = true,
-        /** Where each person's executor writes its output (`<label>.log`); none: the console. */
-        private readonly logDir?: string,
     ) {}
 
     /**
      * Builds the identity tools and starts an identity-store. `name` keeps this suite's files
-     * apart from another suite's under `tst-tmp`. With `logDir`, the people's executors write
-     * their output there, not to this process's console.
+     * apart from another suite's under `tst-tmp`.
      */
-    static async start(name: string, logDir?: string): Promise<TenantFactory> {
+    static async start(name: string): Promise<TenantFactory> {
         const seedPath = TenantFactory.writeSeed(name);
         buildIdentityTools();
         const [port] = await getFreePorts(1);
         registerPorts([port]);
         const store = await IdentityStore.start(path.join(TEST_DIR, `identity-store-${name}`), port);
-        return new TenantFactory(name, store, seedPath, true, logDir);
+        return new TenantFactory(name, store, seedPath, true);
     }
 
     /** A factory over the identity-store `store` of the suite, which the suite stops itself. */
@@ -151,7 +148,7 @@ export class TenantFactory {
                 this.executorEnv(),
                 [], // initArgs
                 undefined, // stdinFirstLine
-                this.logDir && path.join(this.logDir, `${label}.log`),
+                executorLogPath(`tenants-${this.name}`, `${index}-${label}.log`),
             );
             const person = new Ad4mClient(baseUrl(ports[0]));
             await person.agent.generate(PASSPHRASE);

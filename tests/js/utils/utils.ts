@@ -368,6 +368,17 @@ export function executorBinary(): string {
 }
 
 /**
+ * A file for an executor's output, for `logPath`: `$TEST_ARTIFACTS/<parts>` (CI keeps that
+ * directory as the job's artifacts), else `tst-tmp/executor-logs/<parts>`. A suite logs to a file,
+ * not to this process's console: a console.log to a pipe blocks the event loop until the reader
+ * takes the bytes, and every timed call waits with it (ad4m#2397).
+ */
+export function executorLogPath(...parts: string[]): string {
+    const dir = process.env.TEST_ARTIFACTS ?? path.resolve(__dirname, '..', 'tst-tmp', 'executor-logs');
+    return path.join(dir, ...parts);
+}
+
+/**
  * Spawns `ad4m-executor <args>` and resolves once the RPC port (and MCP, if
  * `enableMcp`) logs that it is listening; rejects if the process exits
  * first. `env` is added to this process's environment.
