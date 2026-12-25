@@ -7,7 +7,7 @@
 //! and the two must agree again.
 
 use super::sparql_builder::ids_query;
-use super::test_helpers::{flag, prop, shape, signed_link, StaticShapeResolver};
+use super::test_helpers::{flag, prop, shape, signed_link, signed_link_by, StaticShapeResolver};
 use super::types::{ModelQueryInput, ModelShape};
 use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
@@ -141,16 +141,22 @@ fn oracle(
     members(shapes.iter().find(|s| s.target_class == class_iri).unwrap())
 }
 
-/// The ids the builder's id query returns for `shape` under `status`.
+/// The ids the builder's id query returns for `shape` under `status`: read as the author of the
+/// links, or, for `Shared`, from the shared store alone.
 fn read(store: &SparqlStore, shape: &ModelShape, status: Option<LinkStatus>) -> BTreeSet<String> {
     let query: ModelQueryInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    let view = if status == Some(LinkStatus::Shared) {
+        store.shared_only()
+    } else {
+        store.as_sole_private_owner()
+    };
     let query = ModelQueryInput {
         link_status: status,
         ..query
     };
     let sparql = ids_query(shape, &query, None).expect("a class selects by membership");
     let rows: Vec<serde_json::Value> =
-        serde_json::from_str(&store.query(&EvalStop::none(), &sparql).unwrap()).unwrap();
+        serde_json::from_str(&view.query(&EvalStop::none(), &sparql).unwrap()).unwrap();
     rows.iter()
         .filter_map(|r| r["source"].as_str().map(str::to_string))
         .collect()
@@ -180,6 +186,13 @@ fn check(store: &SparqlStore, facts: &[Fact], registered: &[ModelShape], round: 
     }
 }
 
+/// The one agent that writes every link: its `Local` links are in its private store.
+fn author() -> &'static crate::agent::signatures::TestSigner {
+    static AUTHOR: std::sync::OnceLock<crate::agent::signatures::TestSigner> =
+        std::sync::OnceLock::new();
+    AUTHOR.get_or_init(crate::agent::signatures::TestSigner::generate)
+}
+
 fn write(store: &SparqlStore, facts: &mut Vec<Fact>, rng: &mut Rng, tick: &mut u64, count: usize) {
     for _ in 0..count {
         let subject = format!("ns://s/{}", rng.below(40));
@@ -198,7 +211,8 @@ fn write(store: &SparqlStore, facts: &mut Vec<Fact>, rng: &mut Rng, tick: &mut u
         let shared = rng.below(2) == 0;
         let valid = rng.below(5) != 0;
         *tick += 1;
-        let mut link: LinkExpression = signed_link(&subject, predicate, &target, &tick.to_string());
+        let mut link: LinkExpression =
+            signed_link_by(author(), &subject, predicate, &target, &tick.to_string());
         link.status = Some(if shared {
             LinkStatus::Shared
         } else {

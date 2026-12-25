@@ -13,7 +13,8 @@ export type RunInterpretationRequest = { uuid: string, transcript: Array<Transcr
 basePrefix: string, 
 /**
  * Local names of the subject classes to extract into (e.g. `["Task","Belief"]`).
- * `None`/empty selects all subject classes registered in the perspective.
+ * `None`/empty selects all subject classes registered in the perspective
+ * except those with a `Local` property; naming such a class is an error.
  */
 classes?: Array<string>, 
 /**

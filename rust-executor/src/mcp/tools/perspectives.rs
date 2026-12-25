@@ -44,6 +44,7 @@ pub struct AddLinkParams {
 /// Parameters for querying links in a perspective
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct QueryLinksParams {
+    pub include_unverified: Option<bool>,
     /// Perspective UUID
     pub perspective_id: String,
     /// Optional source URI filter
@@ -283,6 +284,7 @@ impl Ad4mMcpHandler {
         for (source, predicate, target) in filters {
             let params = json!({
                 "uuid": p.perspective_id,
+                "includeUnverified":p.include_unverified,
                 "source": source,
                 "predicate": predicate,
                 "target": target,
@@ -318,6 +320,8 @@ impl Ad4mMcpHandler {
                     "target": l.data.target,
                     "timestamp": l.timestamp,
                     "author": l.author,
+                    "proof": {"valid": l.proof.valid},
+                    "verdict": l.verdict,
                 }));
             }
         }

@@ -182,6 +182,7 @@ fn tools() -> Vec<Tool> {
             |h, uuid| {
                 Box::pin(async move {
                     h.query_links(Parameters(perspectives::QueryLinksParams {
+                        include_unverified: None,
                         perspective_id: uuid,
                         source: Some("matrix://s".into()),
                         predicate: None,
@@ -801,6 +802,7 @@ fn perspective_tools() -> Vec<PerspectiveTool> {
         tool("instance_query", Read, |h, uuid| {
             Box::pin(async move {
                 h.instance_query(Parameters(instances::InstanceQueryParams {
+                    include_unverified: None,
                     perspective_id: uuid,
                     class_name: CLASS.into(),
                     filter: None,
@@ -814,6 +816,7 @@ fn perspective_tools() -> Vec<PerspectiveTool> {
         tool("instance_get", Read, |h, uuid| {
             Box::pin(async move {
                 h.instance_get(Parameters(instances::InstanceGetParams {
+                    include_unverified: None,
                     perspective_id: uuid,
                     class_name: CLASS.into(),
                     base_uri: "matrix://e".into(),

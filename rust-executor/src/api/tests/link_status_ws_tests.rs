@@ -58,9 +58,11 @@ async fn call(method: &str, params: Value) -> Result<Value, (u16, String)> {
         .map_err(|e| (e.code, e.message))
 }
 
-/// The status of every stored link whose source is `source`.
+/// The status of every stored link whose source is `source`, as the caller of [`call`] sees it.
 async fn stored_statuses(uuid: &str, source: &str) -> Vec<Option<LinkStatus>> {
-    let perspective = crate::perspectives::get_perspective(uuid).expect("registered perspective");
+    let perspective = crate::perspectives::get_perspective(uuid)
+        .expect("registered perspective")
+        .for_caller(&admin_ctx().acts_as());
     perspective
         .get_links(&LinkQuery {
             source: Some(source.to_string()),

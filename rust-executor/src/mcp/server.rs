@@ -54,6 +54,9 @@ pub struct McpContext {
     /// interpretation pass runs on one perspective, so its tool list names no class of any
     /// other. `None` lists the classes of every perspective the caller may read.
     pub perspective_scope: Option<String>,
+    /// The tools read shared links only, not the caller's `Local` ones: set for an
+    /// interpretation pass, whose tool answers go to the model.
+    pub shared_links_only: bool,
 }
 
 impl McpContext {
@@ -69,6 +72,7 @@ impl McpContext {
             caller: Caller::default(),
             dynamic_class_tools,
             perspective_scope: None,
+            shared_links_only: false,
         }
     }
 
@@ -86,6 +90,12 @@ impl McpContext {
     /// [`Session::in_process`]: crate::agent::session::Session::in_process
     pub fn with_session(mut self, session: Arc<crate::agent::session::Session>) -> Self {
         self.caller = Caller::holding(Ok(session));
+        self
+    }
+
+    /// The same context with tools that read shared links only.
+    pub fn reading_shared_links_only(mut self) -> Self {
+        self.shared_links_only = true;
         self
     }
 

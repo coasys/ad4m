@@ -97,9 +97,9 @@ impl PerspectiveInstance {
         for link in &effects.retracted {
             match self
                 .sparql_store
-                .remove_link(&LinkExpression::from(link.clone()))
+                .remove_remote_link(&LinkExpression::from(link.clone()))
             {
-                Ok(held) => retracted += usize::from(held),
+                Ok(held) => retracted += usize::from(held == RemoteWrite::Changed),
                 Err(e) => log::warn!("Failed to remove retracted link from SPARQL store: {:?}", e),
             }
         }

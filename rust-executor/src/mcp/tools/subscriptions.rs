@@ -346,7 +346,7 @@ pub fn build_mention_query(names: &[String], did: &str) -> serde_json::Value {
 ///
 /// `author: { not: did }` is a per-link author, as in the text query: a link
 /// the agent wrote itself is not a mention of it (#1459). The model query
-/// reads only `valid` links (`includeUnverified` is off), so
+/// reads only `valid` links, so
 /// a forged mention link, which may claim any author, matches nothing.
 ///
 /// `links: ["mentions"]` returns each row's mention links with their author,

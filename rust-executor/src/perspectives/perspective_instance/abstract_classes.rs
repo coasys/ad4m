@@ -111,7 +111,7 @@ impl PerspectiveInstance {
         let mut rules = TypeRules {
             classes: class_rules(
                 &resolver,
-                concrete_subject_classes(&EvalStop::none(), &self.sparql_store)?,
+                concrete_subject_classes(&EvalStop::none(), &self.sparql_store.admitted_shared())?,
             ),
             ..TypeRules::default()
         };
@@ -121,12 +121,7 @@ impl PerspectiveInstance {
             .abstract_class_iris()
             .map(str::to_string)
             .collect();
-        // The web executor cannot load the built-in classes: it has no key log, so it
-        // judges the scratch signature of their definitions `cantCheck`, and a shape
-        // read counts `valid` definitions only.
-        if cfg!(not(target_arch = "wasm32")) {
-            abstract_classes.extend([TEXT_CONTENT_URI.to_string(), MENTIONING_URI.to_string()]);
-        }
+        abstract_classes.extend([TEXT_CONTENT_URI.to_string(), MENTIONING_URI.to_string()]);
         for abstract_class in abstract_classes {
             let resolution = self.resolve_abstract(&abstract_class)?;
             rules
@@ -167,7 +162,7 @@ impl PerspectiveInstance {
             }
             cache.generation
         };
-        let index = Arc::new(AbstractIndex::load(&self.sparql_store)?);
+        let index = Arc::new(AbstractIndex::load(&self.sparql_store.admitted_shared())?);
         let mut cache = self.abstract_cache.write().unwrap();
         // Computed against shapes that changed meanwhile: answer, don't keep.
         if cache.generation == generation {
@@ -207,7 +202,7 @@ impl PerspectiveInstance {
         let index = self.abstract_index()?;
         let (alias_key, shape) = self.abstract_shape(abstract_class)?;
         let mut resolution = abstract_classes::resolve(
-            &self.sparql_store,
+            &self.sparql_store.admitted_shared(),
             &self.shape_resolver(),
             &index,
             &alias_key,

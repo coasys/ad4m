@@ -12,15 +12,16 @@
 //! Every fixture signs with real [`TestSigner`] keys. A forged link claims a
 //! signer as its author and carries that signer's signature over a different
 //! target, which is what a peer without the key can gossip. Each test also runs
-//! the query with `includeUnverified` (or without `linkStatus`) and asserts the
-//! old answer, so none of them can pass because the withheld link never
+//! the query on the handle that reads the unadmitted links
+//! ([`SparqlStore::with_unadmitted`]), or without `linkStatus`, and asserts the
+//! other answer, so none of them can pass because the withheld link never
 //! mattered.
 //!
 //! | File | Covers |
 //! |---|---|
 //! | `where_and_count.rs` | `where` (per-link and side-by-side `author`, membership, quantifiers, `NOT`), conformance, `count` / `totalCount`, the page, scopes, a projection's `where`, a typed relation's target flags, deduplication |
 //! | `link_status.rs` | the same under `linkStatus`, and one reifier for status and verdict |
-//! | `walks.rs` | transitive projections and scopes, walked one guarded step at a time; the guard's cost |
+//! | `walks.rs` | transitive projections and scopes over the dataset; the cost of selection |
 
 mod link_status;
 mod plan_cost;
@@ -32,7 +33,7 @@ use super::types::{ModelQueryInput, ModelQueryResult};
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::types::{Link, LinkExpression, LinkStatus};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub(super) const SG_SHAPE_JSON: &str = r#"{
     "className": "Grant",
@@ -135,10 +136,4 @@ pub(super) fn ids(result: &ModelQueryResult) -> Vec<String> {
         .iter()
         .map(|i| i["id"].as_str().unwrap().to_string())
         .collect()
-}
-
-/// `query` with `includeUnverified: true` added.
-pub(super) fn opted_in(mut query: Value) -> Value {
-    query["includeUnverified"] = json!(true);
-    query
 }

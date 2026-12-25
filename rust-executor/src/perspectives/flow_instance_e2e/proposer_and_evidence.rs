@@ -128,7 +128,7 @@ async fn accept_refuses_a_stale_seal_and_writes_no_vote() {
         TASK,
         "ns://title",
         &literal("Onboard someone else"),
-        LinkStatus::Local,
+        LinkStatus::Shared,
     )
     .await;
 
@@ -165,7 +165,7 @@ async fn editing_evidence_after_settle_does_not_roll_back() {
         TASK,
         "ns://title",
         &literal("Onboard someone else"),
-        LinkStatus::Local,
+        LinkStatus::Shared,
     )
     .await;
 

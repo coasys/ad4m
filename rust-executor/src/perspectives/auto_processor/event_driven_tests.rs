@@ -474,7 +474,7 @@ async fn unrelated_writes_do_not_make_an_idle_loop_read_more_often_than_the_back
                 predicate: Some("ns://reaction".into()),
                 target: format!("literal:string:r{i}"),
             },
-            LinkStatus::Local,
+            LinkStatus::Shared,
             None,
             &ctx,
         )
@@ -797,7 +797,7 @@ fn body_link(
         timestamp: signed.timestamp,
         data: signed.data,
         proof: signed.proof,
-        status: Some(crate::types::LinkStatus::Local),
+        status: Some(crate::types::LinkStatus::Shared),
     }
 }
 
@@ -885,7 +885,7 @@ async fn a_write_after_the_first_read_reads_only_the_new_turns() {
             predicate: Some("ns://reaction".into()),
             target: "literal:string:r".into(),
         },
-        crate::types::LinkStatus::Local,
+        crate::types::LinkStatus::Shared,
         None,
         &ctx,
     )
@@ -981,7 +981,7 @@ ORDER BY ?timestamp"#;
         links.push(link(m, "ns://body", &format!("literal:string:{m}")));
     }
     for l in links {
-        p.add_link(l, crate::types::LinkStatus::Local, None, &ctx)
+        p.add_link(l, crate::types::LinkStatus::Shared, None, &ctx)
             .await
             .expect("link");
     }
@@ -999,7 +999,7 @@ ORDER BY ?timestamp"#;
 
     p.add_link(
         link("line://1", "ns://thread", "msg://2"),
-        crate::types::LinkStatus::Local,
+        crate::types::LinkStatus::Shared,
         None,
         &ctx,
     )

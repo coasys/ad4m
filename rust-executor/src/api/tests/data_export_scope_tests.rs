@@ -97,8 +97,14 @@ async fn an_export_stops_reading_links_once_it_is_over_the_size_limit() {
     use crate::hosting::export::{export_owned, ExportError};
     use crate::types::{ExpressionProof, Link, LinkExpression, LinkStatus};
 
-    let p = RegisteredPerspective::private(None);
-    let instance = crate::perspectives::get_perspective(&p.uuid).expect("registered");
+    // A named owner: an export reads the owner's view, and a `Local` link is in the private
+    // store of the agent that wrote it.
+    let owner = "did:key:zExportSizeOwner";
+    let p = RegisteredPerspective::private(Some(vec![owner.to_string()]));
+    let store = crate::perspectives::get_perspective(&p.uuid)
+        .expect("registered")
+        .sparql_store
+        .view_for(owner);
     let mut one = 0u64;
     for n in 0..10 {
         let link = LinkExpression {
@@ -120,12 +126,12 @@ async fn an_export_stops_reading_links_once_it_is_over_the_size_limit() {
         one = serde_json::to_vec(&link).unwrap().len() as u64
             + 1
             + 3 * std::mem::size_of::<LinkExpression>() as u64;
-        instance.sparql_store.add_link(&link).expect("stored");
+        store.add_link(&link).expect("stored");
     }
     let only = vec![p.uuid.clone()];
     let export = |max| {
         export_owned(
-            None,
+            Some(owner),
             Some(&only),
             None,
             "did:key:zE",
@@ -152,4 +158,84 @@ async fn an_export_stops_reading_links_once_it_is_over_the_size_limit() {
         }
         other => panic!("expected TooLarge, got {other:?}"),
     }
+}
+
+/// An import writes a `Local` link as the owner it imports for: the owner reads it from its
+/// private store, and another agent does not.
+#[tokio::test]
+async fn an_import_writes_a_local_link_to_the_owners_private_store() {
+    use crate::hosting::export::{import_into, ExportBuild, LivePerspectives};
+    use crate::types::{
+        DecoratedLinkExpression, ExpressionProof, Link, LinkExpression, LinkStatus,
+    };
+
+    let _executor = Executor::start().await;
+    let owner = "did:key:zImportOwner";
+    let link = LinkExpression {
+        author: "did:key:zAuthor".into(),
+        timestamp: "2026-01-02T03:04:05.000Z".into(),
+        data: Link {
+            source: "ad4m://self".into(),
+            predicate: Some("sioc://likes".into()),
+            target: "literal://string:imported".into(),
+        },
+        proof: ExpressionProof {
+            key: "did:key:zAuthor#key".into(),
+            signature: "sig".into(),
+            anchor: None,
+        },
+        status: Some(LinkStatus::Local),
+    };
+    let mut build = ExportBuild::new(u64::MAX);
+    build.perspective("p1", Some("notes".into()), None).unwrap();
+    build
+        .link(&DecoratedLinkExpression::from((
+            link.clone(),
+            LinkStatus::Local,
+        )))
+        .unwrap();
+    let file = build.finish(
+        "did:key:zE",
+        None,
+        "did:key:zD",
+        "2026-01-02T00:00:00Z".into(),
+    );
+
+    let mut sink = LivePerspectives {
+        owner: Some(owner.to_string()),
+    };
+    let report = import_into(&mut sink, &file).await.expect("imported");
+    let (_, uuid) = &report.perspectives[0];
+    let store = crate::perspectives::get_perspective(uuid)
+        .expect("made")
+        .sparql_store
+        .clone();
+    let targets = |view: crate::perspectives::sparql_store::SparqlStore| {
+        let mut found = Vec::new();
+        view.with_unadmitted()
+            .for_each_matched_link(
+                &crate::perspectives::sparql_store::EvalStop::none(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                |l| {
+                    found.push(l.data.target.clone());
+                    std::ops::ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        found
+    };
+    let (owners, others, shared) = (
+        targets(store.view_for(owner)),
+        targets(store.view_for("did:key:zSomeoneElse")),
+        targets(store.shared_only()),
+    );
+    // Before the checks: the perspective list is global to the test process.
+    crate::perspectives::remove_perspective(uuid).await;
+    assert_eq!(owners, vec![link.data.target.clone()]);
+    assert!(others.is_empty());
+    assert!(shared.is_empty());
 }
