@@ -7,6 +7,7 @@ use super::{ClaimFacts, HostEnv, HostEvent, HostRefusal, KeyStanding, LeaveResul
 use crate::agent::{AgentContext, AgentService};
 use crate::identity::cache::{scid_from, CacheError};
 use crate::identity::types::OfferKind;
+use crate::perspectives::leave_owner;
 
 /// The executor's real [`HostEnv`].
 pub struct LiveEnv;
@@ -106,35 +107,6 @@ async fn remove_gone(db: &dyn crate::db_backend::DbBackend, uuid: &str) -> Resul
         return Err(format!("perspective {uuid} was not deleted"));
     }
     Ok(())
-}
-
-/// Takes `did` out of the owners of perspective `uuid` in one step, deciding on the owners as they
-/// are where the write happens: `Left` when others remain, `Last` when `did` is the only owner
-/// (nothing is written, the caller deletes the perspective), `NotOwner` when it is not an owner.
-/// A loaded perspective is changed under its instance lock; one with no instance, in one DB
-/// transaction.
-async fn leave_owner(uuid: &str, did: &str) -> Result<crate::db::OwnerLeave, String> {
-    use crate::db::OwnerLeave;
-    if crate::perspectives::get_perspective(uuid).is_none() {
-        return crate::db_backend::db_backend()
-            .leave_perspective_owner(uuid, did)
-            .map_err(db_error);
-    }
-    let mut verdict = OwnerLeave::NotOwner;
-    crate::perspectives::update_perspective_with(uuid, |h| {
-        let owners = h.owners.get_or_insert_with(Vec::new);
-        if !owners.iter().any(|o| o == did) {
-            return;
-        }
-        if owners.iter().all(|o| o == did) {
-            verdict = OwnerLeave::Last;
-        } else {
-            owners.retain(|o| o != did);
-            verdict = OwnerLeave::Left;
-        }
-    })
-    .await?;
-    Ok(verdict)
 }
 
 fn db_error(e: impl std::fmt::Display) -> String {

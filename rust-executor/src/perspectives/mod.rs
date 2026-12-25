@@ -549,6 +549,57 @@ pub async fn update_perspective_with(
     Ok(handle)
 }
 
+/// Takes `did` out of the owners of perspective `uuid` in one step, deciding on the owners as they
+/// are where the write happens: `Left` when others remain, `Last` when `did` is the only owner
+/// (nothing is written, the caller deletes the perspective), `NotOwner` when it is not an owner.
+/// A loaded perspective is changed under its instance lock; one with no instance, in one DB
+/// transaction.
+pub async fn leave_owner(uuid: &str, did: &str) -> Result<crate::db::OwnerLeave, String> {
+    use crate::db::OwnerLeave;
+    if get_perspective(uuid).is_none() {
+        return crate::db_backend::db_backend()
+            .leave_perspective_owner(uuid, did)
+            .map_err(|e| e.to_string());
+    }
+    let mut verdict = OwnerLeave::NotOwner;
+    update_perspective_with(uuid, |h| {
+        let owners = h.owners.get_or_insert_with(Vec::new);
+        if !owners.iter().any(|o| o == did) {
+            return;
+        }
+        if owners.iter().all(|o| o == did) {
+            verdict = OwnerLeave::Last;
+        } else {
+            owners.retain(|o| o != did);
+            verdict = OwnerLeave::Left;
+        }
+    })
+    .await?;
+    Ok(verdict)
+}
+
+/// `perspective.remove` for a user: drops `did` as an owner of `uuid`, and deletes the
+/// perspective only when `did` is its last owner. The caller who left hears `perspective-removed`;
+/// the remaining owners hear nothing.
+pub async fn remove_perspective_for_owner(uuid: &str, did: &str) -> Result<(), String> {
+    use crate::db::OwnerLeave;
+    match leave_owner(uuid, did).await? {
+        OwnerLeave::NotOwner => {}
+        OwnerLeave::Left => publish_to_owners(
+            Topic::PerspectiveRemoved,
+            vec![did.to_string()],
+            PerspectiveRemovedEvent {
+                perspective_uuid: uuid.to_string(),
+                uuid: uuid.to_string(),
+            },
+        ),
+        OwnerLeave::Last => {
+            remove_perspective(uuid).await;
+        }
+    }
+    Ok(())
+}
+
 pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     let removed_instance = {
         let mut perspectives = PERSPECTIVES.write().unwrap();
