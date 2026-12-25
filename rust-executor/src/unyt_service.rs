@@ -2474,6 +2474,28 @@ impl Drop for SettlementClaim {
     }
 }
 
+/// Every note the transaction carries (`SimpleNote` payloads of its details and of its
+/// history), joined: what a claim's code is looked for in.
+fn incoming_notes(tx: &JsonValue) -> String {
+    fn collect(value: &JsonValue, notes: &mut Vec<String>) {
+        match value {
+            JsonValue::Object(map) => {
+                for (key, inner) in map {
+                    match (key.as_str(), inner.as_str()) {
+                        ("SimpleNote", Some(note)) => notes.push(note.to_string()),
+                        _ => collect(inner, notes),
+                    }
+                }
+            }
+            JsonValue::Array(items) => items.iter().for_each(|item| collect(item, notes)),
+            _ => {}
+        }
+    }
+    let mut notes = Vec::new();
+    collect(tx, &mut notes);
+    notes.join("\n")
+}
+
 fn incoming_proposal_hash(tx: &JsonValue) -> Option<&str> {
     tx.get("proposal")
         .and_then(|v| v.as_str())
@@ -2547,22 +2569,42 @@ async fn process_incoming_payment(
         }
     };
 
-    // Look up user by their HoloFuel wallet address (= agent pubkey).
-    let agent_did =
-        match crate::db_backend::db_backend().get_agent_by_hot_wallet_address(counterparty) {
-            Ok(Some(user)) => user,
-            Ok(None) => {
-                info!(
-                    "Unyt signal: received payment from unknown wallet {}",
-                    counterparty
-                );
-                return IncomingPaymentOutcome::Ignored;
-            }
+    // A payment whose note carries the code of an open claim of its sender proves that the
+    // claimant holds the address: the address is bound before the lookup below, so this
+    // payment is the claimant's first credit.
+    let notes = incoming_notes(tx);
+    if !notes.is_empty() {
+        match crate::db_backend::db_backend().prove_hot_wallet(counterparty, &notes) {
+            Ok(Some(did)) => info!("Unyt signal: wallet {} proven by {}", counterparty, did),
+            Ok(None) => {}
             Err(e) => {
-                error!("Failed to look up user by wallet address: {}", e);
+                error!(
+                    "Failed to check the wallet proof of {}: {}",
+                    counterparty, e
+                );
                 return IncomingPaymentOutcome::Retry;
             }
-        };
+        }
+    }
+
+    // Look up user by their proven HoloFuel wallet address (= agent pubkey). A payment from
+    // an address no account has proven is credited to no one.
+    let agent_did = match crate::db_backend::db_backend()
+        .get_agent_by_hot_wallet_address(counterparty)
+    {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            info!(
+                    "Unyt signal: received payment from wallet {}, which no account has proven; not credited",
+                    counterparty
+                );
+            return IncomingPaymentOutcome::Ignored;
+        }
+        Err(e) => {
+            error!("Failed to look up user by wallet address: {}", e);
+            return IncomingPaymentOutcome::Retry;
+        }
+    };
 
     let amount_f64 = match hot_amount.parse::<f64>() {
         Ok(amount) => amount,
@@ -4263,6 +4305,75 @@ mod tests {
                 .get_agent_credits(&did)
                 .unwrap(),
             0.0
+        );
+    }
+
+    /// The payment that carries a claim's code proves the address and is credited to the
+    /// claimant; a payment from the address with another account's code credits no one else.
+    #[tokio::test]
+    async fn a_payment_carrying_the_claim_code_proves_the_address_and_is_credited() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let db = crate::db_backend::db_backend();
+        let (claimant, other) = (
+            format!("did:key:unyt-claimant-{tag}"),
+            format!("did:key:unyt-other-{tag}"),
+        );
+        db.add_user_prehashed(&claimant, None, None).unwrap();
+        db.add_user_prehashed(&other, None, None).unwrap();
+        let wallet = holochain::prelude::AgentPubKey::from_raw_32(vec![34; 32]).to_string();
+        let claim = db.start_hot_wallet_claim(&claimant, &wallet).unwrap();
+        let other_claim = db.start_hot_wallet_claim(&other, &wallet).unwrap();
+
+        let network = set_installed_network(&format!("uhC0kUnytProof{tag}"));
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        serve_hf_units(receiver);
+
+        // A payment without a code credits no one.
+        let plain = json!({
+            "id": format!("tx-plain-{tag}"), "proposal": format!("proposal-plain-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "1" }, "counterparty": [wallet],
+            "history": [{"details": {"Proposal": {"payload": {"SimpleNote": "hello"}}}}]
+        });
+        handle_signal(&installed_network_dna_hash().unwrap(), &plain).await;
+        assert_eq!(db.get_agent_credits(&claimant).unwrap(), 0.0);
+        assert_eq!(db.get_agent_by_hot_wallet_address(&wallet).unwrap(), None);
+
+        // The payment with the claimant's code binds the address and credits the claimant.
+        let proof = json!({
+            "id": format!("tx-proof-{tag}"), "proposal": format!("proposal-proof-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "4" }, "counterparty": [wallet],
+            "history": [{"details": {"Proposal": {"payload": {"SimpleNote": format!("wallet proof {}", claim.code)}}}}]
+        });
+        handle_signal(&installed_network_dna_hash().unwrap(), &proof).await;
+        wait_for_credits(&claimant, 4.0).await;
+        assert_eq!(
+            db.get_agent_by_hot_wallet_address(&wallet).unwrap(),
+            Some(claimant.clone())
+        );
+
+        // The other account's code arrives too late: the address stays with its holder.
+        let late = json!({
+            "id": format!("tx-late-{tag}"), "proposal": format!("proposal-late-{tag}"),
+            "tx_type": "Accept", "amount": { "2": "2" }, "counterparty": [wallet],
+            "history": [{"details": {"Proposal": {"payload": {"SimpleNote": other_claim.code}}}}]
+        });
+        handle_signal(&installed_network_dna_hash().unwrap(), &late).await;
+        wait_for_credits(&claimant, 6.0).await;
+        restore_conductor(running, was_installed).await;
+
+        let _ = network;
+        assert_eq!(db.get_agent_credits(&other).unwrap(), 0.0);
+        assert_eq!(
+            db.get_agent_by_hot_wallet_address(&wallet).unwrap(),
+            Some(claimant)
         );
     }
 

@@ -38,11 +38,20 @@ async fn get_hosting_info(_params: Value, ctx: Arc<RequestContext>) -> Result<Va
                 .get_agent_free_access(&did)
                 .unwrap_or(false)
         };
+        let pending_hot_wallet = crate::db_backend::db_backend()
+            .get_hot_wallet_claim(&did)
+            .ok()
+            .flatten()
+            .map(|claim| PendingHotWallet {
+                address: claim.address,
+                code: claim.code,
+            });
         Some(HostingInfoUser {
             did,
             email: account.email,
             credits,
             hot_wallet_address,
+            pending_hot_wallet,
             free_access,
         })
     } else {
@@ -288,23 +297,45 @@ fn check_wallet_address(address: &str) -> Result<(), WsRpcError> {
         .map_err(|_| WsRpcError::bad_request("That is not a HoloFuel wallet address."))
 }
 
-pub(crate) async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// Asks to bind a wallet address to the caller. The address becomes the caller's wallet only
+/// when a payment from it carries the claim's code in its note (see
+/// `Ad4mDb::prove_hot_wallet`); until then the request is an open claim that no payment is
+/// credited by, and `hosting.info` lists it as `pendingHotWallet`. The caller's own bound
+/// address asks nothing more, and a blank address clears the wallet and any open claim.
+pub(crate) async fn set_hot_wallet(
+    params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
     let body: SetHotWalletAddressRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let did = ctx
         .user_did()
         .ok_or_else(|| WsRpcError::forbidden("A hosted account is required"))?;
+    let address = body.address.trim();
+    let db = crate::db_backend::db_backend();
+    let internal = |e: deno_core::anyhow::Error| WsRpcError::internal(e.to_string());
 
-    // A blank address clears the wallet; anything else must be an agent key.
-    if !body.address.trim().is_empty() {
-        check_wallet_address(body.address.trim())?;
+    if address.is_empty() {
+        db.clear_hot_wallet_claim(did).map_err(internal)?;
+        db.set_agent_hot_wallet(did, "").map_err(internal)?;
+        return Ok(Value::Bool(true));
     }
+    check_wallet_address(address)?;
 
-    crate::db_backend::db_backend()
-        .set_agent_hot_wallet(did, body.address.trim())
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
+    let bound = db.get_agent_hot_wallet(did).map_err(internal)?;
+    if bound.as_deref().map(str::trim) == Some(address) {
+        db.clear_hot_wallet_claim(did).map_err(internal)?;
+        db.set_agent_hot_wallet(did, address).map_err(internal)?;
+        return Ok(Value::Bool(true));
+    }
+    db.start_hot_wallet_claim(did, address).map_err(|e| {
+        if e.to_string().contains("already associated") {
+            WsRpcError::conflict(e.to_string())
+        } else {
+            internal(e)
+        }
+    })?;
     Ok(Value::Bool(true))
 }
 
@@ -358,8 +389,21 @@ pub struct HostingInfoUser {
     pub email: Option<String>,
     /// `null` when the credits cannot be read.
     pub credits: Option<f64>,
+    /// The wallet address the account proved: payments from it are credited to the account.
     pub hot_wallet_address: Option<String>,
+    /// An address the account asked to bind and has not proved yet; nothing is credited by it.
+    pub pending_hot_wallet: Option<PendingHotWallet>,
     pub free_access: bool,
+}
+
+/// An open request to bind a wallet address. The address is bound once a payment from it
+/// carries `code` in its note.
+#[derive(Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PendingHotWallet {
+    pub address: String,
+    pub code: String,
 }
 
 #[derive(Serialize, Deserialize, TS)]
@@ -1157,6 +1201,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wallet_is_bound_once_its_holder_proves_the_address() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (ctx_a, _paid) = payment_context();
+        let (ctx_b, did_b) = second_tenant();
+        let db = crate::db_backend::db_backend();
+        let address = holochain::prelude::AgentPubKey::from_raw_32(vec![22; 32]).to_string();
+        db.set_agent_hot_wallet(did_b, "").unwrap();
+        db.clear_hot_wallet_claim(did_b).unwrap();
+
+        set_hot_wallet(json!({ "address": format!(" {address} ") }), ctx_b.clone())
+            .await
+            .unwrap();
+        // The request is listed with its code and binds nothing.
+        let info = get_hosting_info(Value::Null, ctx_b.clone()).await.unwrap();
+        let pending = &info["userInfo"]["pendingHotWallet"];
+        assert_eq!(pending["address"], address.as_str());
+        let code = pending["code"].as_str().unwrap().to_string();
+        assert!(info["userInfo"]["hotWalletAddress"]
+            .as_str()
+            .is_none_or(|a| a.trim().is_empty()));
+        assert_eq!(db.get_agent_by_hot_wallet_address(&address).unwrap(), None);
+
+        // A payment from the address that carries the code proves it.
+        assert_eq!(
+            db.prove_hot_wallet(&address, &format!("proof {code}"))
+                .unwrap()
+                .as_deref(),
+            Some(did_b)
+        );
+        let info = get_hosting_info(Value::Null, ctx_b.clone()).await.unwrap();
+        assert_eq!(info["userInfo"]["hotWalletAddress"], address.as_str());
+        assert!(info["userInfo"]["pendingHotWallet"].is_null());
+
+        // Another account cannot take it after the proof; the holder's own rebind is fine.
+        let err = set_hot_wallet(json!({ "address": address }), ctx_a)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 409, "{}", err.message);
+        assert_eq!(
+            set_hot_wallet(json!({ "address": address }), ctx_b)
+                .await
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            db.get_agent_by_hot_wallet_address(&address)
+                .unwrap()
+                .as_deref(),
+            Some(did_b)
+        );
+    }
+
+    #[tokio::test]
     async fn a_wallet_address_that_is_not_an_agent_key_is_refused_everywhere() {
         let _serial = PAYMENT_TEST_LOCK.lock().await;
         let (ctx, _paid) = payment_context();
@@ -1183,10 +1280,19 @@ mod tests {
                 .unwrap(),
             Value::Bool(true)
         );
+        // A valid address is only an open claim until its holder proves it.
         assert_eq!(
             db.get_agent_hot_wallet("did:key:hosting-payment-test")
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .trim(),
+            payer_key()
+        );
+        assert_eq!(
+            db.get_hot_wallet_claim("did:key:hosting-payment-test")
+                .unwrap()
+                .unwrap()
+                .address,
             other
         );
 

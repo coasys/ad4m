@@ -30,6 +30,7 @@ mod payment_intents;
 mod rekey;
 mod tasks;
 mod unyt_settlements;
+mod wallet_proofs;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
@@ -40,6 +41,7 @@ pub(crate) use identity::set_operator_record_if_empty_in;
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
 pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
 pub use unyt_settlements::UnytSettlement;
+pub use wallet_proofs::HotWalletClaim;
 
 #[derive(Serialize, Deserialize)]
 struct LinkSchema {
@@ -615,6 +617,10 @@ impl Ad4mDb {
         // settles, pending until credited — the durable queue and dedup guard for the
         // one-shot Accept/Receipt signals.
         unyt_settlements::create_table(&conn)?;
+
+        // Open requests to bind a wallet address (db/wallet_proofs.rs): an address becomes an
+        // account's wallet only when a payment from it carries the request's code.
+        wallet_proofs::create_table(&conn)?;
 
         // Compute activity log — one row per billing event
         conn.execute_batch(

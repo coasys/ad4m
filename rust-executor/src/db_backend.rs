@@ -37,9 +37,10 @@ use tokio::sync::OnceCell;
 
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
-    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, InviteRow, JoinAccept,
-    JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy, OwnerLeave, PaymentRequest,
-    PendingDiffCounts, Promotion, TenantInsert, TenantRow, UnytSettlement,
+    Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, HotWalletClaim,
+    InviteRow, JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy,
+    OwnerLeave, PaymentRequest, PendingDiffCounts, Promotion, TenantInsert, TenantRow,
+    UnytSettlement,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -113,6 +114,14 @@ macro_rules! ad4m_db_methods {
                 &self,
                 address: &str
             ) -> Ad4mDbResult<Option<String>>;
+            fn start_hot_wallet_claim(
+                &self,
+                agent_did: &str,
+                address: &str
+            ) -> Ad4mDbResult<HotWalletClaim>;
+            fn get_hot_wallet_claim(&self, agent_did: &str) -> Ad4mDbResult<Option<HotWalletClaim>>;
+            fn clear_hot_wallet_claim(&self, agent_did: &str) -> Ad4mDbResult<()>;
+            fn prove_hot_wallet(&self, address: &str, note: &str) -> Ad4mDbResult<Option<String>>;
 
             // Compute log
             fn insert_compute_log(
