@@ -1,9 +1,16 @@
 //! The type index: `rdf:type` as a derived, materialised view of structural membership.
 //!
 //! Membership stays what it is in `subject_classes_of`: a subject is an instance of a class
-//! when it carries the class's flags and its required predicates. Several classes per subject
-//! are allowed. This module only keeps the answer in the store, so a reader asks one triple
-//! `?s rdf:type <Class>` and not a join over the shape.
+//! when it carries the class's fixed-value constraints and its required predicates. Several
+//! classes per subject are allowed. This module only keeps the answer in the store, so a reader
+//! asks one triple `?s rdf:type <Class>` and not a join over the shape.
+//!
+//! **Since.** Beside `rdf:type` each member gets `?s <ad4m://derived/since/Class> ?time`
+//! ([`since_predicate`]): the latest, over the class's constraints (each fixed-value constraint
+//! and each required predicate), of that constraint's earliest counting link. It is the one
+//! definition of when a subject became a member. The scope index (its time key) and the SPARQL
+//! time probe both read it, so both orders agree. A class with no constraint has no members here
+//! and no `since`.
 //!
 //! **Never written by apps.** The triples live in named graphs: [`ALL_GRAPH`] (the admitted
 //! view) and the wide one. No link read, no export, no gossip and no link query reads a named
@@ -15,9 +22,10 @@
 //! the links it holds:
 //! - The shared store holds `Shared` links only, so its graph is the classes of the shared
 //!   evidence. Every reader sees it.
-//! - A private store holds the `Local` links of one agent. For a subject it holds a flag or
-//!   required-property link of, its graph is worked out from its links *and the shared ones*
-//!   (`peer` below): a class whose properties are some `Shared` and some `Local` still classifies. Only that agent's reads
+//! - A private store holds the `Local` links of one agent. For a subject it holds a
+//!   fixed-value or required-property link of, its graph is worked out from its links *and the
+//!   shared ones* (`peer` below): a class whose properties are some `Shared` and some `Local`
+//!   still classifies. Only that agent's reads
 //!   include the private store, so the facts that rest on a `Local` link stay with its author.
 //!   A write of the shared store works the subjects it touched out again in every private store.
 //!
@@ -47,15 +55,22 @@
 //!   one transaction, the write batch would slow every read of the rebuild and its commit,
 //!   both growing faster than the number of subjects. A private store rebuilds this way
 //!   after its own import.
-//! - The executor starts: the store holds no rules, so the perspective gives them when it
-//!   opens a stored store (`initialize_from_db`), after the start-up sweep and migrations,
-//!   which do not refresh the index themselves.
+//! - The executor starts: the store holds no rules in memory, so the perspective gives them
+//!   when it opens a stored store (`initialize_from_db`), after the start-up sweep and
+//!   migrations, which do not refresh the index themselves.
+//!
+//! **What it was built from.** [`rebuild`] records [`TypeRules::fingerprint`] in its own
+//! transaction, and a store given rules with the recorded fingerprint is not rebuilt: writes
+//! have kept the index up to date since. A write that does not (one before the store has rules,
+//! a clear, a bulk load) removes the record, so the next install rebuilds.
 
 use super::current::{self, SingleProperty};
 use super::{
-    annotation_values, status_str, target_to_storage_term, QuadSource, ONT_STATUS, ONT_TIMESTAMP,
-    RDF_REIFIES,
+    annotation_values, status_str, target_to_storage_term, timestamp_literal, QuadSource,
+    ONT_AUTHOR, ONT_STATUS, ONT_TIMESTAMP, RDF_REIFIES,
 };
+use crate::perspectives::scope_index::writer::{time_of, Record, Upkeep};
+use crate::perspectives::scope_index::{BUILT_FROM_KEY, LAYOUT_VERSION};
 use crate::types::LinkStatus;
 use anyhow::Error;
 use oxigraph::model::*;
@@ -67,16 +82,38 @@ pub const ALL_GRAPH: &str = "ad4m://derived/all";
 pub const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 pub const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 
+/// The version of what [`rebuild`] writes. Raise it when a rebuild of the same links with the
+/// same rules would write something else (another membership or current-value rule, another
+/// derived triple or index key), so that every stored perspective is rebuilt once.
+const DERIVATION: u32 = 2;
+
+/// The predicate of the derived triple that dates a member of `class`: `<subject> <predicate>
+/// "instant"^^xsd:dateTime`, written beside `rdf:type` in the graph of the type index.
+pub fn since_predicate(class: &str) -> String {
+    format!("{SINCE_PREFIX}{class}")
+}
+
+/// What every [`since_predicate`] starts with.
+pub const SINCE_PREFIX: &str = "ad4m://derived/since/";
+
 /// What a subject must carry to be an instance of `class`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassRule {
     pub class: String,
-    /// `(predicate, target)` pairs: a flag matches one fixed pair.
+    /// `(predicate, target)` pairs: each is a fixed-value constraint, met by one fixed pair.
     pub flags: Vec<(String, String)>,
     /// Predicates that must be present, with any target.
     pub required: Vec<String>,
     /// The single-valued properties: a member gets a current value for each.
     pub single: Vec<SingleProperty>,
+}
+
+impl ClassRule {
+    /// Whether the rule constrains anything: a rule with no fixed-value constraint and no
+    /// required predicate has no members in the type index.
+    pub fn constrains(&self) -> bool {
+        !self.flags.is_empty() || !self.required.is_empty()
+    }
 }
 
 /// The rules of one perspective: its concrete classes, and which concrete classes make a
@@ -93,6 +130,35 @@ pub struct TypeRules {
 }
 
 impl TypeRules {
+    /// What a store records as the rules its derived state was built from: a hash of a canonical
+    /// serialisation. The classes, their fixed-value and required constraints, their single-valued
+    /// predicates and the abstract classes are sorted, so the order a caller lists them in changes
+    /// nothing. [`DERIVATION`] and the key layout of the scope index are part of it.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let classes: BTreeSet<_> = self
+            .classes
+            .iter()
+            .map(|rule| {
+                let flags: BTreeSet<&(String, String)> = rule.flags.iter().collect();
+                let required: BTreeSet<&String> = rule.required.iter().collect();
+                let single: BTreeSet<(&String, bool)> = rule
+                    .single
+                    .iter()
+                    .map(|s| (&s.predicate, s.local))
+                    .collect();
+                (&rule.class, flags, required, single)
+            })
+            .collect();
+        let abstracts: BTreeSet<_> = self
+            .abstracts
+            .iter()
+            .map(|(class, concrete)| (class, concrete.iter().collect::<BTreeSet<&String>>()))
+            .collect();
+        let canonical = serde_json::to_vec(&(DERIVATION, LAYOUT_VERSION, classes, abstracts))
+            .expect("strings, numbers and booleans serialise");
+        *blake3::hash(&canonical).as_bytes()
+    }
+
     /// Every predicate a rule reads.
     fn predicates(&self) -> BTreeSet<&str> {
         let mut out = BTreeSet::new();
@@ -133,7 +199,7 @@ impl TypeRules {
     fn classify(&self, facts: &HashMap<String, Vec<Term>>) -> BTreeSet<String> {
         let mut types = BTreeSet::new();
         for rule in &self.classes {
-            if rule.flags.is_empty() && rule.required.is_empty() {
+            if !rule.constrains() {
                 continue;
             }
             let flags = rule.flags.iter().all(|(p, v)| {
@@ -163,6 +229,7 @@ pub(super) struct Evidence {
     pub(super) timestamp: String,
     /// The link is `Local`: it sits in a private store.
     pub(super) local: bool,
+    pub(super) author: String,
     /// The link is admitted. The wide view counts the links that are not admitted too.
     pub(super) admitted: bool,
 }
@@ -230,6 +297,10 @@ fn evidence_in<Q: QuadSource + ?Sized>(
                         .max()
                         .unwrap_or_default(),
                     local: status.iter().any(|v| v == status_str(&LinkStatus::Local)),
+                    author: annotation_values(src, &reifier, ONT_AUTHOR)?
+                        .into_iter()
+                        .min()
+                        .unwrap_or_default(),
                     admitted: index == 0,
                 });
             }
@@ -278,6 +349,65 @@ fn graph(name: &str) -> GraphNameRef<'_> {
     GraphNameRef::NamedNode(NamedNodeRef::new_unchecked(name))
 }
 
+/// When a member first conformed to the class of `rule`, and by whom: the time and author of the
+/// latest, over the constraints of the rule, of the constraint's earliest counting evidence in
+/// `held` (the admitted evidence, or with `wide` all of it). A fixed-value constraint has the
+/// links of its predicate with its value as evidence, a required predicate the links of the
+/// predicate. A time that is no instant is later than any instant. The author is the smallest of
+/// those of the links at that time. `None` when a constraint has no evidence (the subject is no
+/// member).
+fn since_of(held: &EvidenceOf, wide: bool, rule: &ClassRule) -> Option<Since> {
+    let fixed = rule
+        .flags
+        .iter()
+        .map(|(p, v)| (p.as_str(), Some(target_to_storage_term(v))));
+    let required = rule.required.iter().map(|p| (p.as_str(), None));
+    let mut latest: Option<Since> = None;
+    for (predicate, want) in fixed.chain(required) {
+        let mut earliest: Option<Since> = None;
+        let links = held.get(predicate).into_iter().flatten();
+        for link in links.filter(|link| wide || link.admitted) {
+            if want.as_ref().is_some_and(|want| &link.target != want) {
+                continue;
+            }
+            let found = Since {
+                timestamp: link.timestamp.clone(),
+                author: link.author.clone(),
+            };
+            if earliest
+                .as_ref()
+                .is_none_or(|have| found.key() < have.key())
+            {
+                earliest = Some(found);
+            }
+        }
+        let earliest = earliest?;
+        let later = latest.as_ref().is_none_or(|have| {
+            let (a, b) = (earliest.key(), have.key());
+            (a.0, a.1) > (b.0, b.1) || (a.0, a.1) == (b.0, b.1) && a.2 < b.2
+        });
+        if later {
+            latest = Some(earliest);
+        }
+    }
+    latest
+}
+
+/// The time and author of a member's `since` of a class.
+struct Since {
+    timestamp: String,
+    author: String,
+}
+
+impl Since {
+    /// The order of evidence: a time that is no instant after every instant, then the instant,
+    /// then the author.
+    fn key(&self) -> (bool, u64, &str) {
+        let (time_ns, exact) = time_of(&self.timestamp);
+        (!exact, time_ns, &self.author)
+    }
+}
+
 /// What a private store holds of `subject` in a view: whether it holds a link with a predicate
 /// the rules read, and whether such a link is a flag or a required property of a class.
 fn held_by<R: QuadSource + ?Sized>(
@@ -303,19 +433,24 @@ fn held_by<R: QuadSource + ?Sized>(
     Ok((read, false))
 }
 
+/// The classes the admitted view holds a subject in, each with the subject's `since` of it: what
+/// the scope index lists.
+type Members = Vec<(String, Since)>;
+
 /// The quads `subject` derives to in the four derived graphs, from what `reader` holds (and
-/// `peer`, the shared store, when `reader` is a private store). It reads the links only: the
-/// derived graphs are not an input. A private store keeps current values only for a subject it
-/// holds a link of with a predicate the rules read, and classes only when such a link is a flag
-/// or a required property: a `linkStatus: local` read selects a subject through such a link
-/// alone.
+/// `peer`, the shared store, when `reader` is a private store), pushed on `out`: the classes and
+/// the `since` of each, and the current values. Returns the members of the admitted view. It
+/// reads the links only: the derived graphs are not an input. A private store keeps current
+/// values only for a subject it holds a link of with a predicate the rules read, and classes only
+/// when such a link is a flag or a required property: a `linkStatus: local` read selects a
+/// subject through such a link alone.
 fn derive<R: QuadSource + ?Sized>(
     reader: &R,
     peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
     out: &mut Vec<Quad>,
-) -> Result<(), Error> {
+) -> Result<Members, Error> {
     // The views that hold something of the subject, and whether each keeps its classes.
     let mut views = Vec::with_capacity(2);
     for wide in [false, true] {
@@ -327,12 +462,13 @@ fn derive<R: QuadSource + ?Sized>(
             views.push((wide, keeps_classes));
         }
     }
+    let mut members = Members::new();
     if views.is_empty() {
-        return Ok(());
+        return Ok(members);
     }
     let mut held = evidence_of(reader, peer, rules, subject)?;
     for (wide, keeps_classes) in views {
-        let (members, values) = outputs(wide);
+        let (graph_of_types, values) = outputs(wide);
         let types = rules.classify(&facts(&held, wide));
         if keeps_classes {
             for class in &types {
@@ -340,8 +476,26 @@ fn derive<R: QuadSource + ?Sized>(
                     subject.clone(),
                     NamedNode::new_unchecked(RDF_TYPE),
                     NamedNode::new_unchecked(class),
-                    NamedNode::new_unchecked(members),
+                    NamedNode::new_unchecked(graph_of_types),
                 ));
+            }
+            // The `since` of each member class that has constraints (none for one that no
+            // evidence supports: no member).
+            for rule in rules.classes.iter().filter(|r| r.constrains()) {
+                if !types.contains(&rule.class) {
+                    continue;
+                }
+                if let Some(found) = since_of(&held, wide, rule) {
+                    out.push(Quad::new(
+                        subject.clone(),
+                        NamedNode::new_unchecked(since_predicate(&rule.class)),
+                        timestamp_literal(&found.timestamp),
+                        NamedNode::new_unchecked(graph_of_types),
+                    ));
+                    if !wide {
+                        members.push((rule.class.clone(), found));
+                    }
+                }
             }
         }
         for property in rules.singles(&types) {
@@ -356,50 +510,89 @@ fn derive<R: QuadSource + ?Sized>(
             out.extend(current::value(values, subject, &property, links));
         }
     }
+    Ok(members)
+}
+
+/// Make the scope index's entries of `subject` agree with `members`, the classes the admitted
+/// view holds it in now. `before` are the classes it held it in before: a class in it and not in
+/// `members` loses the entries. The index lists the members of the admitted graph, no others.
+fn index_members(
+    tx: &mut Transaction<'_>,
+    up: &mut Upkeep,
+    rules: &TypeRules,
+    subject: &NamedNode,
+    members: &Members,
+    before: &BTreeSet<String>,
+) -> Result<(), Error> {
+    for rule in rules.classes.iter().filter(|r| r.constrains()) {
+        let record = members
+            .iter()
+            .find(|(class, _)| *class == rule.class)
+            .map(|(_, since)| Record::of(&since.timestamp, &since.author));
+        if record.is_none() && !before.contains(&rule.class) {
+            continue;
+        }
+        up.set_member(tx, subject, &rule.class, record)?;
+    }
     Ok(())
 }
 
 /// Compute the classes and the current values of `subject` again and write them in the
-/// derived graphs, reading its own transaction (and `peer`, the shared store, for a private
-/// store).
+/// derived graphs, and move its entries in the scope index to match, reading its own transaction
+/// (and `peer`, the shared store, for a private store). A private store keeps current values
+/// only for a subject it holds a link of with a predicate the rules read, and classes (with
+/// their index entries) only when such a link is a constraint of a class.
 fn refresh_one(
     tx: &mut Transaction<'_>,
+    up: &mut Upkeep,
     peer: Option<&Store>,
     rules: &TypeRules,
     subject: &NamedNode,
 ) -> Result<(), Error> {
     let mut derived = Vec::new();
-    derive(&*tx, peer, rules, subject, &mut derived)?;
+    let members = derive(&*tx, peer, rules, subject, &mut derived)?;
     let rdf_type = NamedNodeRef::new_unchecked(RDF_TYPE);
-    for (name, predicate) in [
-        (ALL_GRAPH, Some(rdf_type)),
-        (WIDE_TYPES, Some(rdf_type)),
-        (current::ALL_GRAPH, None),
-        (WIDE_CURRENT, None),
+    // The classes the admitted graph held: the scope index follows that graph only.
+    let mut before: BTreeSet<String> = BTreeSet::new();
+    for (name, is_types) in [
+        (ALL_GRAPH, true),
+        (WIDE_TYPES, true),
+        (current::ALL_GRAPH, false),
+        (WIDE_CURRENT, false),
     ] {
         let stale: Vec<Quad> = tx
-            .quads_for_pattern(
-                Some(subject.as_ref().into()),
-                predicate,
-                None,
-                Some(graph(name)),
-            )
+            .quads_for_pattern(Some(subject.as_ref().into()), None, None, Some(graph(name)))
             .collect::<Result<_, _>>()?;
         for quad in &stale {
+            // A types graph holds the classes and the `since` of each; a current graph the
+            // current values.
+            if is_types
+                && quad.predicate.as_ref() != rdf_type
+                && !quad.predicate.as_str().starts_with(SINCE_PREFIX)
+            {
+                continue;
+            }
+            if name == ALL_GRAPH && quad.predicate.as_ref() == rdf_type {
+                if let Term::NamedNode(class) = &quad.object {
+                    before.insert(class.as_str().to_string());
+                }
+            }
             tx.remove(quad);
         }
     }
     for quad in &derived {
         tx.insert(quad);
     }
-    Ok(())
+    index_members(tx, up, rules, subject, &members, &before)
 }
 
 /// Recompute the classes of the sources of the changed links. Call it before the commit of the
-/// transaction that wrote or removed them. `changed` gives `(source, predicate)`. `peer` is the
-/// shared store when `tx` is a transaction of a private store.
+/// transaction that wrote or removed them, and after [`Upkeep::apply_links`] for the same
+/// links. `changed` gives `(source, predicate)`. `peer` is the shared store when `tx` is a
+/// transaction of a private store.
 pub fn refresh<'a>(
     tx: &mut Transaction<'_>,
+    up: &mut Upkeep,
     peer: Option<&Store>,
     rules: &TypeRules,
     changed: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -412,7 +605,7 @@ pub fn refresh<'a>(
     // `new_unchecked` as the store writes links: a legacy-spelled id (`literal://string:x`)
     // does not parse as an IRI and is a subject all the same.
     for source in subjects {
-        refresh_one(tx, peer, rules, &NamedNode::new_unchecked(source))?;
+        refresh_one(tx, up, peer, rules, &NamedNode::new_unchecked(source))?;
     }
     Ok(())
 }
@@ -464,25 +657,39 @@ fn candidates<R: QuadSource + ?Sized>(
     Ok(subjects.into_iter().collect())
 }
 
-/// The quads of `subjects`, and how many of them are `rdf:type` triples of the admitted graph.
+/// What a chunk of subjects derives to.
+#[derive(Default)]
+struct Derived {
+    quads: Vec<Quad>,
+    /// How many of the quads are `rdf:type` triples of the admitted graph.
+    held: usize,
+    /// The members of the admitted view of each subject, for the scope index.
+    members: Vec<(NamedNode, Members)>,
+}
+
+/// What `subjects` derive to.
 fn derive_chunk<R: QuadSource + ?Sized>(
     reader: &R,
     peer: Option<&Store>,
     rules: &TypeRules,
     subjects: &[NamedNode],
-) -> Result<(Vec<Quad>, usize), Error> {
-    let mut quads = Vec::new();
+) -> Result<Derived, Error> {
+    let mut out = Derived::default();
     for subject in subjects {
-        derive(reader, peer, rules, subject, &mut quads)?;
+        let members = derive(reader, peer, rules, subject, &mut out.quads)?;
+        if !members.is_empty() {
+            out.members.push((subject.clone(), members));
+        }
     }
-    let held = quads
+    out.held = out
+        .quads
         .iter()
         .filter(|q| {
             q.predicate.as_str() == RDF_TYPE
                 && q.graph_name == GraphName::NamedNode(NamedNode::new_unchecked(ALL_GRAPH))
         })
         .count();
-    Ok((quads, held))
+    Ok(out)
 }
 
 /// The `rdfs:subClassOf` statements of the abstract classes, in both type graphs. The shared
@@ -510,15 +717,21 @@ fn abstract_quads(rules: &TypeRules) -> Vec<Quad> {
     out
 }
 
-/// Throw the derived graphs away and compute every subject again with `rules`, reading and
-/// writing `tx`, so readers see the old graphs until it commits. The `rdfs:subClassOf`
-/// statements of the abstract classes are written by the shared store only (`peer` is `None`).
-/// Returns how many `rdf:type` triples the admitted graph holds.
+/// Throw the derived graphs and the scope index away and compute every subject again with
+/// `rules`, and record their fingerprint in `tx`, so the record commits with what it describes.
+/// `store` is the store `tx` belongs to, and `tx` has written no index entry yet: it may have
+/// written links ([`SparqlStore::reload`]), which the rebuild reads. The `rdfs:subClassOf`
+/// statements of the abstract classes are written by the shared store only (`peer` is `None`):
+/// an overlay gives them to every caller. Readers see the old graphs until `tx` commits.
+/// Returns how many `rdf:type` triples the admitted graph holds, and what the scope index did.
 pub fn rebuild(
     tx: &mut Transaction<'_>,
+    store: &Store,
     peer: Option<&Store>,
     rules: &TypeRules,
-) -> Result<usize, Error> {
+) -> Result<(usize, Upkeep), Error> {
+    let mut up = Upkeep::default();
+    crate::perspectives::scope_index::writer::wipe(store, tx)?;
     for name in DERIVED_GRAPHS {
         let old: Vec<Quad> = tx
             .quads_for_pattern(None, None, None, Some(graph(name)))
@@ -528,11 +741,15 @@ pub fn rebuild(
         }
     }
     let mut held = 0;
+    let no_classes = BTreeSet::new();
     for chunk in candidates(&*tx, peer.is_some(), rules)?.chunks(REBUILD_CHUNK) {
-        let (quads, count) = derive_chunk(&*tx, peer, rules, chunk)?;
-        held += count;
-        for quad in &quads {
+        let derived = derive_chunk(&*tx, peer, rules, chunk)?;
+        held += derived.held;
+        for quad in &derived.quads {
             tx.insert(quad);
+        }
+        for (subject, members) in &derived.members {
+            index_members(tx, &mut up, rules, subject, members, &no_classes)?;
         }
     }
     if peer.is_none() {
@@ -540,44 +757,60 @@ pub fn rebuild(
             tx.insert(quad);
         }
     }
-    Ok(held)
+    up.fill_links(store, tx)?;
+    tx.aux_put(&BUILT_FROM_KEY, &rules.fingerprint());
+    Ok((held, up))
 }
 
 /// [`rebuild`] for links the store already committed, the case after a bulk import. The links
-/// are read from the store, so no read merges with a write batch. The derived quads go in one
-/// small transaction per chunk of subjects, so no transaction and no commit grows with the
-/// number of subjects. Each chunk is derived on one thread per core. The graphs are cleared
-/// first, so **readers see no full index until the last chunk commits**: the caller holds the
-/// writer lock and has the store `types_dirty` (after a bulk import), which sends readers to
-/// the structural membership meanwhile.
-/// `store` is the shared store, or a private store with the shared store as `peer`.
+/// are read from the store, so no read merges with a write batch. The derived quads and the scope
+/// index entries go in one small transaction per chunk of subjects (and per chunk of links), so
+/// no transaction and no commit grows with the number of subjects. Each chunk is derived on one
+/// thread per core. The record of what the state was built from goes first and comes back with
+/// the last transaction, so a stop in between leaves the store marked to rebuild. The graphs are
+/// cleared first, so **readers see no full index until the last chunk commits**: the caller holds
+/// the writer lock and has the store `types_dirty` and its scope index not ready (after a bulk
+/// import), which sends readers to the structural membership and to SPARQL meanwhile.
+/// `store` is the shared store, or a private store with the shared store as `peer`. Returns how
+/// many `rdf:type` triples the admitted graph holds.
 pub fn rebuild_committed(
     store: &Store,
     peer: Option<&Store>,
     rules: &TypeRules,
 ) -> Result<usize, Error> {
+    let mut forget = store.start_transaction()?;
+    forget.aux_delete(&BUILT_FROM_KEY);
+    forget.commit()?;
+    crate::perspectives::scope_index::writer::wipe_committed(store, REBUILD_CHUNK)?;
     for name in DERIVED_GRAPHS {
         store.clear_graph(graph(name))?;
     }
+    let mut up = Upkeep::default();
     let mut held = 0;
+    let no_classes = BTreeSet::new();
     let cands = candidates(store, peer.is_some(), rules)?;
     for chunk in cands.chunks(REBUILD_CHUNK) {
-        let (quads, count) = derive_parallel(store, peer, rules, chunk)?;
-        held += count;
+        let derived = derive_parallel(store, peer, rules, chunk)?;
+        held += derived.held;
         // One transaction for the chunk: its size is bounded by the chunk, not by the store.
         let mut tx = store.start_transaction()?;
-        for quad in &quads {
+        for quad in &derived.quads {
             tx.insert(quad);
+        }
+        for (subject, members) in &derived.members {
+            index_members(&mut tx, &mut up, rules, subject, members, &no_classes)?;
         }
         tx.commit()?;
     }
+    up.fill_links_committed(store, REBUILD_CHUNK)?;
+    let mut tx = store.start_transaction()?;
     if peer.is_none() {
-        let mut tx = store.start_transaction()?;
         for quad in &abstract_quads(rules) {
             tx.insert(quad);
         }
-        tx.commit()?;
     }
+    tx.aux_put(&BUILT_FROM_KEY, &rules.fingerprint());
+    tx.commit()?;
     Ok(held)
 }
 
@@ -588,12 +821,12 @@ fn derive_parallel(
     peer: Option<&Store>,
     rules: &TypeRules,
     subjects: &[NamedNode],
-) -> Result<(Vec<Quad>, usize), Error> {
+) -> Result<Derived, Error> {
     // The wasm32 build has no threads.
     #[cfg(target_arch = "wasm32")]
     let parts = vec![derive_chunk(store, peer, rules, subjects)];
     #[cfg(not(target_arch = "wasm32"))]
-    let parts: Vec<Result<(Vec<Quad>, usize), Error>> = {
+    let parts: Vec<Result<Derived, Error>> = {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let share = subjects.len().div_ceil(threads).max(1);
         std::thread::scope(|scope| {
@@ -611,14 +844,14 @@ fn derive_parallel(
                 .collect()
         })
     };
-    let mut quads = Vec::new();
-    let mut held = 0;
+    let mut out = Derived::default();
     for part in parts {
-        let (mut part_quads, count) = part?;
-        held += count;
-        quads.append(&mut part_quads);
+        let mut part = part?;
+        out.held += part.held;
+        out.quads.append(&mut part.quads);
+        out.members.append(&mut part.members);
     }
-    Ok((quads, held))
+    Ok(out)
 }
 
 /// The classes of `subject` in the derived graph `graph_name`, as the viewer of `store` reads
@@ -666,6 +899,7 @@ pub(crate) fn concrete_types_of(
 mod tests {
     use super::*;
     use crate::agent::signatures::TestSigner;
+    use crate::perspectives::scope_index::Scope;
     use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
     use crate::types::{Link, LinkExpression};
 
@@ -885,7 +1119,7 @@ mod tests {
             ))
             .unwrap();
         assert!(all(&store, s).is_empty(), "no rule yet");
-        assert_eq!(store.set_type_rules(rules()).unwrap(), 2);
+        store.set_type_rules(rules()).unwrap();
         assert_eq!(all(&store, s), vec![TEXT_CONTENT, POST]);
         let mut changed = rules();
         changed.classes[1].required.push(HAS_IMAGE.into());
@@ -893,7 +1127,115 @@ mod tests {
         assert!(all(&store, s).is_empty());
     }
 
+    /// A private store that holds only a `Local` value of a single-valued property of a shared
+    /// member lists no member: it classes none, so nothing would remove the entry when the shared
+    /// links stop making one. Its caller's list is the shared one, on a write and on a rebuild.
+    #[test]
+    fn a_local_value_alone_puts_no_member_in_the_private_index() {
+        const TITLE: &str = "t://title";
+        let mut with_title = rules();
+        with_title.classes[0].single = vec![SingleProperty {
+            predicate: TITLE.into(),
+            local: false,
+        }];
+        let store = SparqlStore::new(None).unwrap();
+        store.set_type_rules(with_title.clone()).unwrap();
+        let signer = TestSigner::generate();
+        let s = "t://t";
+        let flag = link(&signer, s, FLAG, "t://text_block", LinkStatus::Shared);
+        let text = link(&signer, s, HAS_TEXT, "literal:string:x", LinkStatus::Shared);
+        let title = link(&signer, s, TITLE, "literal:string:mine", LinkStatus::Local);
+        for l in [&flag, &text, &title] {
+            store.view_for(&signer.did).add_link(l).unwrap();
+        }
+        let class = Scope::Class {
+            class: TEXT_BLOCK.into(),
+        };
+        let private = store.private.get(&title.author).expect("a private store");
+        let listed = |store: &SparqlStore| store.scope_reader().count(&class).unwrap();
+        assert_eq!((listed(&store), listed(&private)), (1, 0));
+
+        with_title.classes[1].required.push(HAS_IMAGE.into());
+        store.set_type_rules(with_title).unwrap();
+        assert_eq!(
+            (listed(&store), listed(&private)),
+            (1, 0),
+            "after a rebuild"
+        );
+
+        store.remove_link(&flag).unwrap();
+        assert_eq!((listed(&store), listed(&private)), (0, 0));
+    }
+
+    /// Installing the rules the store already has does not rebuild its indexes (a shape change
+    /// that leaves the rules as they are would otherwise rewrite every fact of the perspective);
+    /// other rules do.
+    #[test]
+    fn the_rules_a_store_already_has_are_not_installed_again() {
+        let (store, _) = store_with_rules();
+        let before = store.rebuilds();
+        store.set_type_rules(rules()).unwrap();
+        assert_eq!(store.rebuilds(), before, "the same rules: no rebuild");
+        assert!(store.scope_index.is_ready());
+        let mut changed = rules();
+        changed.classes[1].required.push(HAS_IMAGE.into());
+        store.set_type_rules(changed.clone()).unwrap();
+        assert_eq!(store.rebuilds(), before + 1, "other rules rebuild");
+        store.set_type_rules(changed).unwrap();
+        assert_eq!(store.rebuilds(), before + 1);
+    }
+
+    /// The fingerprint is of the rules, not of the order they are listed in; every part that
+    /// changes what a rebuild writes changes it. The fixed-value constraints are a set: the
+    /// `since` takes the latest of them whatever the order.
+    #[test]
+    fn the_fingerprint_is_of_the_rules_not_of_their_order() {
+        let mut rules = rules();
+        rules.classes[0]
+            .flags
+            .push((HAS_IMAGE.into(), "t://image".into()));
+        rules
+            .abstracts
+            .push(("t://Other".into(), vec![POST.into()]));
+        let of = rules.fingerprint();
+
+        let mut reordered = rules.clone();
+        reordered.classes.reverse();
+        reordered.abstracts.reverse();
+        for class in &mut reordered.classes {
+            class.required.reverse();
+            class.flags.reverse();
+        }
+        for (_, concrete) in &mut reordered.abstracts {
+            concrete.reverse();
+        }
+        assert_eq!(reordered.fingerprint(), of);
+
+        let changes: [fn(&mut TypeRules); 5] = [
+            |r| r.classes[0].flags[0].1 = "t://else".into(),
+            |r| r.classes[1].required.push(HAS_IMAGE.into()),
+            |r| {
+                r.classes[1].single.push(SingleProperty {
+                    predicate: HAS_TEXT.into(),
+                    local: false,
+                })
+            },
+            |r| r.abstracts[0].1.truncate(1),
+            |r| {
+                r.classes.pop();
+            },
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = rules.clone();
+            change(&mut other);
+            assert_ne!(other.fingerprint(), of, "change {i}");
+        }
+    }
+
+    /// What a rebuild writes of `store`: the derived quads, and the entries, records and
+    /// counters of its scope index.
     fn derived_quads(store: &SparqlStore) -> Vec<String> {
+        use crate::perspectives::scope_index::{COUNT, ENTRY, RECORD};
         let mut out: Vec<String> = DERIVED_GRAPHS
             .iter()
             .flat_map(|name| {
@@ -904,6 +1246,12 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
+        for item in store.store.aux_scan(&[], &[], false) {
+            let (key, value) = item.unwrap();
+            if matches!(key.first(), Some(&ENTRY) | Some(&RECORD) | Some(&COUNT)) {
+                out.push(format!("index {key:?} {value:?}"));
+            }
+        }
         out.sort();
         out
     }
@@ -939,7 +1287,7 @@ mod tests {
         let incremental = derived_quads(&store);
         assert!(incremental.len() > 40, "{}", incremental.len());
         let mut tx = store.store.start_transaction().unwrap();
-        let held_tx = rebuild(&mut tx, None, &rules()).unwrap();
+        let (held_tx, _) = rebuild(&mut tx, &store.store, None, &rules()).unwrap();
         tx.commit().unwrap();
         assert_eq!(derived_quads(&store), incremental);
         let held = rebuild_committed(&store.store, None, &rules()).unwrap();
@@ -1019,7 +1367,8 @@ mod tests {
         );
         let peer: &Store = &store.store;
         let mut tx = private.store.start_transaction().unwrap();
-        let held_tx = rebuild(&mut tx, Some(peer), &rules_with_title()).unwrap();
+        let (held_tx, _) =
+            rebuild(&mut tx, &private.store, Some(peer), &rules_with_title()).unwrap();
         tx.commit().unwrap();
         assert_eq!(derived_quads(&private), incremental);
         let held = rebuild_committed(&private.store, Some(peer), &rules_with_title()).unwrap();
@@ -1066,7 +1415,7 @@ mod tests {
         );
         assert!(quads_in(&store.store, current::ALL_GRAPH).is_empty());
         let mut tx = store.store.start_transaction().unwrap();
-        rebuild(&mut tx, None, &rules_with_title()).unwrap();
+        rebuild(&mut tx, &store.store, None, &rules_with_title()).unwrap();
         tx.commit().unwrap();
         assert_eq!(derived_quads(&store), incremental);
         rebuild_committed(&store.store, None, &rules_with_title()).unwrap();

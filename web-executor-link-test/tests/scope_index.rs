@@ -1,6 +1,7 @@
-//! The scope index is off in the web executor: its builds and compactions run on threads,
-//! which a browser does not have. `SparqlStore` opens it through `ScopeIndex::open`, and an
-//! index that is off registers no class, so it starts no build.
+//! The scope index is on in the web executor: the type index writes it in the store's own
+//! transaction, so no write of it needs a thread, and a compaction that cannot start a thread
+//! is skipped. `SparqlStore` opens it through `ScopeIndex::open`, which writes the layout
+//! version of the index into a new store.
 #![cfg(target_arch = "wasm32")]
 
 use oxigraph::store::Store;
@@ -8,16 +9,11 @@ use rust_executor::perspectives::scope_index::ScopeIndex;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 #[wasm_bindgen_test]
-fn the_scope_index_opens_off_and_writes_nothing() {
+fn the_scope_index_opens_without_a_thread() {
     let store = Store::new().expect("an in-memory store");
-    let index = ScopeIndex::open(&store).expect("open the index");
-    assert!(!index.enabled(), "no threads to build or compact with");
+    ScopeIndex::open(&store).expect("open the index");
     assert!(
-        index.unfinished(&store).expect("read the marks").is_empty(),
-        "no build to resume"
-    );
-    assert!(
-        store.aux_scan(&[], &[], false).next().is_none(),
-        "an index that is off leaves the store as it was"
+        store.aux_scan(&[], &[], false).next().is_some(),
+        "the index wrote its layout version"
     );
 }

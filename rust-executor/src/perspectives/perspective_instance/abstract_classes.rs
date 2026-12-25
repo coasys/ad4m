@@ -90,8 +90,9 @@ impl PerspectiveInstance {
         self.refresh_type_index();
     }
 
-    /// Give the store's type index the rules of the installed shapes, so it classifies every
-    /// subject again. On failure readers keep using structural membership.
+    /// Give the store's type index the rules of the installed shapes. It classifies every subject
+    /// again unless it was built from these rules (`SparqlStore::set_type_rules`). On failure
+    /// the store keeps its old rules, stays marked dirty, and readers use structural membership.
     pub(in crate::perspectives) fn refresh_type_index(&self) {
         let generation = self.sparql_store.invalidate_types();
         if let Err(e) = self

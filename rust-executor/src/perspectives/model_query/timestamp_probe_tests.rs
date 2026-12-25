@@ -34,28 +34,41 @@ fn position(probe: &str, needle: &str) -> usize {
         .unwrap_or_else(|| panic!("`{needle}` is not in the probe: {probe}"))
 }
 
+/// A class the type index serves is dated by its derived `since`: one plain triple, no reifier.
 #[test]
-fn the_flag_probe_binds_the_plain_triple_before_the_reifier() {
-    let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    {
-        let probe = build_timestamp_probe(&s);
-        let plain = position(&probe, "?source <pt://type> <pt://Task> .");
-        let reifier = position(&probe, RDF_REIFIES);
-        assert!(plain < reifier, "the plain triple must come first: {probe}");
-        assert!(
-            probe.contains("<<( ?source <pt://type> <pt://Task> )>>"),
-            "the reifier still decides the timestamp: {probe}"
-        );
-    }
+fn the_indexed_probe_reads_the_derived_since() {
+    let s = shape("pt://Task", vec![flag("type", "pt://type", "pt://Task")]);
+    let probe = build_timestamp_probe(&s, true);
+    assert_eq!(
+        probe,
+        "GRAPH <ad4m://derived/all> { ?source <ad4m://derived/since/pt://Task> ?_first_ts_v }"
+    );
+    // A class of required properties only is dated the same way.
+    let mut title = prop("title", "pt://title");
+    title.is_required = true;
+    let s = shape("pt://Note", vec![title]);
+    assert_eq!(
+        build_timestamp_probe(&s, true),
+        "GRAPH <ad4m://derived/all> { ?source <ad4m://derived/since/pt://Note> ?_first_ts_v }"
+    );
+    // A class with no constraint has no `since`: the any-link probe.
+    let s = shape("pt://Free", vec![prop("free", "pt://free")]);
+    let probe = build_timestamp_probe(&s, true);
+    assert!(
+        probe.contains("?_anyP") && !probe.contains("derived/since"),
+        "{probe}"
+    );
 }
 
+/// Without the type index (no rule for the class) the first required property dates the
+/// instance: its plain triple comes before the reifier.
 #[test]
 fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
     let mut title = prop("title", "pt://title");
     title.is_required = true;
     let s = shape("Note", vec![title]);
     {
-        let probe = build_timestamp_probe(&s);
+        let probe = build_timestamp_probe(&s, false);
         let plain = position(&probe, "?source <pt://title> ?_cf_title .");
         let reifier = position(&probe, RDF_REIFIES);
         assert!(plain < reifier, "the plain triple must come first: {probe}");
@@ -71,9 +84,11 @@ fn the_required_probe_binds_the_plain_triple_before_the_reifier() {
 #[test]
 fn the_probe_reifier_carries_no_verdict_or_status_condition() {
     let s = shape("Task", vec![flag("type", "pt://type", "pt://Task")]);
-    let probe = build_timestamp_probe(&s);
-    for name in ["proofValid", "linkVerdict", "status"] {
-        assert!(!probe.contains(name), "`{name}` in the probe: {probe}");
+    for indexed in [false, true] {
+        let probe = build_timestamp_probe(&s, indexed);
+        for name in ["proofValid", "linkVerdict", "status"] {
+            assert!(!probe.contains(name), "`{name}` in the probe: {probe}");
+        }
     }
 }
 
@@ -84,7 +99,6 @@ fn id_phase(s: &super::types::ModelShape, q: &ModelQueryInput) -> String {
         direction: OrderDirection::ASC,
         offset: None,
         limit: Some(1),
-        keyset: None,
     };
     match build_instance_sparql(s, q, Some(&pg), None) {
         InstanceQueryPlan::TwoPhase {
@@ -104,16 +118,18 @@ fn id_phase(s: &super::types::ModelShape, q: &ModelQueryInput) -> String {
 fn the_paged_id_phase_starts_with_the_probe_plain_triple() {
     let mut name = prop("name", "pt://name");
     name.is_required = true;
-    let s = shape("Space", vec![name, flag("type", "pt://type", "pt://Space")]);
+    let s = shape(
+        "pt://Space",
+        vec![name, flag("type", "pt://type", "pt://Space")],
+    );
     let sub = id_phase(&s, &ModelQueryInput::default());
     let body = sub[position(&sub, " WHERE {") + " WHERE {".len()..].trim_start();
     assert!(
-        body.starts_with("?source <pt://type> <pt://Space> ."),
+        body.starts_with("GRAPH <ad4m://derived/all> { ?source <ad4m://derived/since/pt://Space>"),
         "the probe's plain triple must open the WHERE: {sub}"
     );
     assert!(
-        position(&sub, "<<( ?source <pt://type> <pt://Space> )>>")
-            < position(&sub, "GRAPH <ad4m://derived/all>"),
+        position(&sub, "derived/since/pt://Space") < position(&sub, "?source a <pt://Space>"),
         "the probe must come before the membership triple: {sub}"
     );
 }

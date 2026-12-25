@@ -414,6 +414,95 @@ async fn deleting_a_record_outside_the_page_reruns() {
     assert_eq!(last_result(&p, &id).await["totalCount"], json!(1));
 }
 
+/// SDNA of `Memo`, a class with no flag: its instances are the nodes with both the required
+/// properties `ns://memo` and `ns://tag`.
+fn memo_sdna() -> String {
+    let required = |predicate: &str, name: &str| {
+        json!({
+            "path": predicate, "name": name, "datatype": "xsd:string",
+            "min_count": 1, "max_count": 1, "writable": true,
+            "setter": [{"action": "setSingleTarget", "source": "this", "predicate": predicate, "target": "value"}]
+        })
+    };
+    json!({
+        "target_class": "ns://Memo",
+        "constructor_actions": [],
+        "properties": [required("ns://memo", "memo"), required("ns://tag", "tag")],
+    })
+    .to_string()
+}
+
+async fn memos() -> PerspectiveInstance {
+    let (p, _, _) = setup_perspective_no_llm(&[("Memo", &memo_sdna())]).await;
+    p
+}
+
+/// A node of a class with no flag becomes an instance when its last required property lands:
+/// the type index lists it, and that write re-runs the subscription. A write of one of the
+/// properties alone, on a node that lacks the other, is no member and re-runs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_member_of_a_flagless_class_enters() {
+    let mut p = memos().await;
+    let (id, first) = subscribe(&p, "Memo", json!({})).await;
+    assert!(ids(&first).is_empty(), "{first}");
+
+    add(&mut p, "ns://m1", "ns://memo", "literal:string:a").await;
+    check(&p).await;
+    assert_eq!(reruns::count(&id), 0, "m1 lacks `tag`: no member");
+
+    add(&mut p, "ns://m1", "ns://tag", "literal:string:b").await;
+    check(&p).await;
+    assert_eq!(reruns::count(&id), 1, "m1 became a member");
+    assert_eq!(ids(&last_result(&p, &id).await), vec!["ns://m1"]);
+}
+
+/// A member of a flagless class outside the page leaves when one of its required properties
+/// goes: the count changes, and no flag says the node was a member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flagless_member_outside_the_page_leaving_reruns() {
+    let mut p = memos().await;
+    let mut tags = Vec::new();
+    for id in ["ns://m1", "ns://m2"] {
+        add(&mut p, id, "ns://memo", "literal:string:a").await;
+        tags.push(add(&mut p, id, "ns://tag", "literal:string:b").await);
+    }
+    check(&p).await;
+
+    let (id, first) = subscribe(&p, "Memo", json!({ "limit": 1, "count": true })).await;
+    assert_eq!(first["totalCount"], json!(2), "{first}");
+    let shown = ids(&first);
+    assert_eq!(shown.len(), 1, "{first}");
+    let hidden = tags
+        .into_iter()
+        .find(|t| t.data.source != shown[0])
+        .expect("the hidden member's link");
+
+    p.remove_link(hidden.into(), None)
+        .await
+        .expect("remove_link");
+    check(&p).await;
+
+    assert_eq!(reruns::count(&id), 1);
+    assert_eq!(last_result(&p, &id).await["totalCount"], json!(1));
+}
+
+/// A node of another class, or with a required property alone, wakes a flagless class's
+/// subscription no more than a create of another class wakes a flagged one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_is_no_member_does_not_rerun_a_flagless_class() {
+    let mut p = memos().await;
+    add(&mut p, "ns://m1", "ns://memo", "literal:string:a").await;
+    add(&mut p, "ns://m1", "ns://tag", "literal:string:b").await;
+    check(&p).await;
+    let (id, _) = subscribe(&p, "Memo", json!({})).await;
+
+    add(&mut p, "ns://z1", "ns://tag", "literal:string:b").await;
+    add(&mut p, "ns://z2", "ns://unrelated", "literal:string:b").await;
+    check(&p).await;
+
+    assert_eq!(reruns::count(&id), 0, "neither node is a Memo");
+}
+
 /// An edit to a record in the last result re-runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_to_a_record_in_the_result_reruns() {
@@ -804,7 +893,7 @@ async fn a_literal_target_is_not_read_around() {
     assert!(!trigger.matches(&writes, &mut lookups), "x9 is not a Post");
 
     let read: Vec<&String> = lookups
-        .flags
+        .instances
         .keys()
         .map(|(node, _)| node)
         .chain(lookups.neighbours.keys().map(|(node, _)| node))

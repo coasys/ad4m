@@ -157,8 +157,9 @@ libc = "0.2"
 anyhow = "1.0.95"
 thiserror = "2.0.12"
 # The SPARQL algebra oxigraph parses with, for rewriting a query: from the
-# workspace's oxigraph fork, so its terms are oxigraph's own `oxrdf` types.
-spargebra = { workspace = true, features = ["sparql-12"] }
+# workspace's oxigraph fork, so its terms are oxigraph's own `oxrdf` types. `sep-0006` is
+# `LATERAL`: a query asks for the newest N of each of several parents in one read.
+spargebra = { workspace = true, features = ["sparql-12", "sep-0006"] }
 # Already in the lockfile as a transitive dependency: 128-bit scope and member
 # hashes of the scope index.
 blake3 = "1.8"
@@ -286,14 +287,14 @@ deno_error = "0.7"
 oxigraph = { workspace = true, features = ["rocksdb", "rdf-12", "aux-kv"] }
 # The evaluator's dataset trait: the overlay of a perspective's shared store and a caller's
 # private store (`perspectives/sparql_store/overlay.rs`) implements it.
-spareval = { workspace = true, features = ["sparql-12"] }
+spareval = { workspace = true, features = ["sparql-12", "sep-0006"] }
 
 # The web executor (wasm32). Same versions as the native table; features without
 # sockets, threads, RocksDB or native TLS.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1.25.0", features = ["sync", "macros", "rt", "time", "io-util"] }
 oxigraph = { workspace = true, features = ["rdf-12", "js", "aux-kv"] }
-spareval = { workspace = true, features = ["sparql-12"] }
+spareval = { workspace = true, features = ["sparql-12", "sep-0006"] }
 reqwest = { version = "0.11.20", features = ["json", "multipart"] }
 uuid = { version = "1.3.0", features = ["v4", "js"] }
 # Randomness from the JS host, one key per getrandom major in the tree.
