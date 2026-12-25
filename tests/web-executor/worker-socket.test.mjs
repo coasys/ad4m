@@ -24,6 +24,8 @@ function serveHarness() {
   const core = {
     boot() {},
     on_panic() {},
+    register_language_host() {},
+    register_language_loader() {},
     connect(token, onFrame, onClosed) {
       const connection = {
         closed: false,
