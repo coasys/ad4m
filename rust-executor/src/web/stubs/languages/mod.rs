@@ -284,12 +284,15 @@ impl LanguageController {
     /// A malformed or unparseable envelope reads invalid. The flags are written only onto
     /// an object that carries `proof`, as on native.
     async fn verify_stored_proof(lang_address: &str, expr_json: &mut JsonValue) {
-        let service = crate::identity::service().ok();
+        // The identity module's running state is `STARTED` on this target —
+        // `identity::service()` is native-only, so the resolver and cache come from the
+        // `started_*` shares `identity.status` also reads.
+        let resolver = crate::identity::started_resolver();
         // A `did:key` signer a log lists is checked from the key map, which admits it only
         // on a recently confirmed head: refresh it first, as a link's signers are before a
         // write. The hold keeps the signer pending until the check below has judged it.
-        let _signer = match (&service, did_key_signer(expr_json)) {
-            (Some(service), Some(signer)) => Some(service.resolver.prepare(&[signer]).await),
+        let _signer = match (&resolver, did_key_signer(expr_json)) {
+            (Some(resolver), Some(signer)) => Some(resolver.prepare(&[signer]).await),
             _ => None,
         };
         // `honours_record`: a record counts on the agent language's answers alone — the
@@ -312,11 +315,11 @@ impl LanguageController {
                         .get("proof")
                         .and_then(|proof| proof.get("record"))
                         .filter(|record| record_admitted && !record.is_null());
-                    match (service.as_ref(), record) {
-                        (Some(service), Some(record)) => {
+                    match (crate::identity::started_cache(), record) {
+                        (Some(cache), Some(record)) => {
                             crate::identity::verify_expression(
-                                service.cache.as_ref(),
-                                Some(service.backend.as_ref()),
+                                cache.as_ref(),
+                                resolver.as_deref().map(|r| r.backend()),
                                 &expr,
                                 record,
                             )
