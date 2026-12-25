@@ -395,3 +395,19 @@ export function sampleOwnConnections(port: number): number {
   }
   return n;
 }
+
+/**
+ * Copies the memory files of process `pid` into `dir` as `<label>.rollup`, `<label>.status`,
+ * `<label>.smaps` and `<label>.threads` (thread count by name). Memory diagnostic of the sweep.
+ */
+export function snapMemory(pid: number, dir: string, label: string): void {
+  for (const [file, ext] of [["smaps_rollup", "rollup"], ["status", "status"], ["smaps", "smaps"]] as const) {
+    writeFileSync(path.join(dir, `${label}.${ext}`), readFileSync(`/proc/${pid}/${file}`));
+  }
+  const counts: Record<string, number> = {};
+  for (const tid of readdirSync(`/proc/${pid}/task`)) {
+    const comm = readFileSync(`/proc/${pid}/task/${tid}/comm`, "utf8").trim().replace(/\d+$/, "");
+    counts[comm] = (counts[comm] ?? 0) + 1;
+  }
+  writeFileSync(path.join(dir, `${label}.threads`), JSON.stringify(counts));
+}

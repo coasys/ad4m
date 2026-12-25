@@ -28,7 +28,7 @@ import { ADMIN_CREDENTIAL, activeCount, parseTopology, readTopology, sampleProcs
 import { THINK_MS, TenantDriver, newCallLog, runLoad } from "../helpers/svc/tenants";
 import { setupSharedSpaces } from "../helpers/svc/shared";
 import { startPassiveProcs, type PassiveProcs } from "../helpers/svc/passive";
-import { RunSampler, eventCensus, folderSize, sampleEstablished, sampleOwnConnections, startSweepHost, threadCpuWindow, writePoint, type SweepHost, type RestartTiming, type ThreadGroup } from "../helpers/svc/sweep";
+import { RunSampler, snapMemory, eventCensus, folderSize, sampleEstablished, sampleOwnConnections, startSweepHost, threadCpuWindow, writePoint, type SweepHost, type RestartTiming, type ThreadGroup } from "../helpers/svc/sweep";
 
 const expect = chai.expect;
 const LINKS = Number(process.env.SVC_SWEEP_LINKS ?? 50);
@@ -83,7 +83,11 @@ describe("Svc sweep: one point", function () {
   it(`point ${POINT}: ${topology.tenants} members, ${topology.perspectivesPerTenant} perspectives, ${LINKS} links, ${topology.activeShare} active`, async function () {
     this.timeout(4 * 60 * 60_000);
     if (topology.isolation !== "shared-process") throw new Error("svc-sweep measures one multi-user executor: isolation must be shared-process");
-    if (topology.perspectivesPerTenant < 1) throw new Error("svc-sweep needs at least one perspective per member");
+    if (topology.perspectivesPerTenant < 0) throw new Error("svc-sweep: perspectivesPerTenant must not be negative");
+    // SVC_SWEEP_SMAPS=1: copy the executor's memory files at the end of each stage (memory diagnostic).
+    const snap = (label: string) => {
+      if (process.env.SVC_SWEEP_SMAPS === "1") snapMemory(hostPid, process.env.PERF_RESULTS_DIR!, label);
+    };
     const name = `svc-sweep-${POINT}-${process.pid}`;
     const body: Record<string, unknown> = {
       point: POINT,
@@ -129,6 +133,7 @@ describe("Svc sweep: one point", function () {
       sampler.start();
       body.readyMs = host.readyMs;
       body.booted = sampleProcs([hostPid]);
+      snap("1-booted");
 
       stage = "seed";
       const seedStart = performance.now();
@@ -156,6 +161,7 @@ describe("Svc sweep: one point", function () {
         return ti;
       })));
       body.seedMs = performance.now() - seedStart;
+      snap("2-seeded");
 
       const shared = topology.sharedSpaces.spaces;
       if (shared > 0) {
@@ -163,6 +169,7 @@ describe("Svc sweep: one point", function () {
         const sharedStart = performance.now();
         body.shared = await guarded(setupSharedSpaces(drivers, shared, LINKS, JOIN_CONCURRENCY));
         body.sharedMs = performance.now() - sharedStart;
+        snap("3-shared");
         body.openPerspectives = topology.tenants * topology.perspectivesPerTenant + shared;
         body.totalLinks = topology.tenants * topology.perspectivesPerTenant * LINKS + shared * LINKS;
       }
@@ -213,6 +220,7 @@ describe("Svc sweep: one point", function () {
       await idleWindow("connected-1");
       const settled = sampleProcs([hostPid]);
       body.settled = settled;
+      snap("4-idle");
       body.idleCpuPct = cpuPercent(ticksBefore, settled.cpuTicks, (performance.now() - idleStart) / 1000, CLOCK_TICKS_PER_SECOND);
       // More idle windows, one after the other: does the idle CPU fall once the seed's work is done?
       const later: number[] = [];
