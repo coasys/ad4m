@@ -59,6 +59,7 @@ jobs:
       - name: Test executor download and persistent runner contracts
         run: |
           python3 scripts/fetch-ci-executor.test.py
+          bash scripts/executor-verify.test.sh
           bash scripts/setup-we-runner.test.sh
           node --test scripts/we-runner-routing.test.cjs
       - id: executor

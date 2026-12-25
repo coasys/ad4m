@@ -164,10 +164,15 @@ cmd_preflight() {
 # Copies the program published for AD4M_SHA as `$1` to `$2`; `$3` is its manifest. Returns 1, with
 # the reason, when there is none or it does not match its manifest.
 fetch_published() {
-    local name="$1" out="$2" dir="$PUBLISH_DIR/$AD4M_SHA" manifest file sum size commit tmp
+    local name="$1" out="$2" dir="$PUBLISH_DIR/$AD4M_SHA" manifest file sum size commit tmp why
     manifest="$dir/$3"
     if [ ! -r "$manifest" ]; then
         log "no published $name at $manifest"
+        return 1
+    fi
+    # The manifest is signed; nothing it names is used before the pinned key has verified it.
+    if ! why="$(bash "$REPO/scripts/executor-verify.sh" --signature-only "$dir" "$3" 2>&1)"; then
+        log "$why"
         return 1
     fi
     commit="$(jq -r '.commit // ""' "$manifest")"
