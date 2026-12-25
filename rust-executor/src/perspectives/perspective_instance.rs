@@ -862,6 +862,31 @@ async fn read_back_logs(stored: &[DecoratedLinkExpression]) -> Result<(), String
     crate::identity::read_logs_of(&people).await
 }
 
+/// Signs each link's expression off the async workers: every
+/// [`create_signed_expression_anchored`] takes the process-wide wallet lock
+/// several times, and concurrent calls convoy on it — run on a worker, the
+/// waits park it and stall every other task on the runtime for the burst.
+async fn sign_link_batch(
+    links: Vec<Link>,
+    context: &AgentContext,
+    anchor: Option<u64>,
+) -> Result<Vec<LinkExpression>, AnyError> {
+    let context = context.clone();
+    let sign_at = Instant::now();
+    let signed = crate::rt::spawn_blocking(move || {
+        links
+            .into_iter()
+            .map(|l| {
+                create_signed_expression_anchored(l.normalize(), &context, anchor)
+                    .map(LinkExpression::from)
+            })
+            .collect()
+    })
+    .await?;
+    crate::call_diag::phase("sign_batch", sign_at.elapsed());
+    signed
+}
+
 /// The diff a re-check's rewrites (`(old, new)`) make: each old link removed, each new one
 /// added, as [`PerspectiveInstance::update_link`] passes an update on.
 fn rewrite_diff(
@@ -2440,14 +2465,7 @@ impl PerspectiveInstance {
         }
         check_consensus_rule_links(&links)?;
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        let link_expressions: Result<Vec<_>, _> = links
-            .into_iter()
-            .map(|l| {
-                create_signed_expression_anchored(l.normalize(), context, anchor)
-                    .map(LinkExpression::from)
-            })
-            .collect();
-        let link_expressions = link_expressions?;
+        let link_expressions = sign_link_batch(links, context, anchor).await?;
 
         if let Some(batch_id) = batch_id {
             let mut batches = self.batch_store.write().await;
@@ -2544,11 +2562,7 @@ impl PerspectiveInstance {
         }
         check_consensus_rule_links(&addition_links)?;
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        let additions = addition_links
-            .into_iter()
-            .map(|l| create_signed_expression_anchored(l.normalize(), context, anchor))
-            .map(|r| r.map(LinkExpression::from))
-            .collect::<Result<Vec<LinkExpression>, AnyError>>()?;
+        let additions = sign_link_batch(addition_links, context, anchor).await?;
         // `status` applies to the additions. A removal keeps the status of the
         // link as stored, so removing a Local link never reaches the link
         // language, and it commits the stored expression, as `remove_link`
@@ -8109,6 +8123,33 @@ mod tests {
             target: format!("https://{}.org", Faker.fake::<String>()),
             predicate: Some(format!("https://{}.net", Faker.fake::<String>())),
         }
+    }
+
+    /// A batch of link signatures runs off the tokio worker: every
+    /// `create_signed_expression_anchored` takes the process-wide wallet lock
+    /// several times, and a convoy of calls parking on it stalled every other
+    /// task on the runtime for the burst's duration. On a single-thread
+    /// runtime the beacon is polled only if the call yields the thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sign_link_batch_runs_off_the_runtime_worker() {
+        setup_wallet();
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = polled.clone();
+        crate::rt::spawn(async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        // No key derives this DID, so signing fails on the first link —
+        // either way the call's yield point is what the beacon observes.
+        let _ = sign_link_batch(
+            vec![create_link()],
+            &AgentContext::managed("did:test:no-such-key".to_string()),
+            None,
+        )
+        .await;
+        assert!(
+            polled.load(std::sync::atomic::Ordering::SeqCst),
+            "sign_link_batch never yielded: the beacon task stayed unpolled while it ran"
+        );
     }
 
     /// A removal through `link_mutations` keeps the stored link's status, whatever
