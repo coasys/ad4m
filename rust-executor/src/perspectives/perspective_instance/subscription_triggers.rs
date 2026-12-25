@@ -7,8 +7,8 @@
 //!   edit to a record the query reaches through `include` (a comment's text
 //!   under `include: { comments: true }`) re-ran nothing and the update was
 //!   lost.
-//! - **Too wide.** Classes share predicates. Every class with a flag on one
-//!   shared flag predicate re-ran on every create, whatever class was created.
+//! - **Too wide.** Classes share predicates. Every class that shares one
+//!   predicate of its membership rule re-ran on every create, whatever class was created.
 //!
 //! [`TriggerRules`] widens what is watched (the classes reached through
 //! `include`, projections, dotted `order` keys, `where` quantifiers and the
@@ -18,34 +18,37 @@
 //!
 //! 1. **`any`**: the predicate alone decides, as before. Used where the
 //!    query's reads cannot be told apart by node: `links`, `producedByFlow`,
-//!    property getters, transitive reads, classes with no flag, and, when the
-//!    query has a window, the property a dotted `order` key sorts by (the
-//!    sort reads it on every linked target, flagged or not).
-//! 2. **`joins`**: a flag predicate written (or removed) with one of the
-//!    flag values of a class the subscription scans. This is how a new
-//!    record enters, and how a deleted one leaves the count.
-//! 3. **`near`**: a predicate read on records in the result, written on a
+//!    property getters, transitive reads, classes whose membership rule has
+//!    no constraint, and, when the query has a window, the property a dotted
+//!    `order` key sorts by (the sort reads it on every linked target, member
+//!    of its class or not).
+//! 2. **`near`**: a predicate read on records in the result, written on a
 //!    node that is in the last result or is a parent-scope anchor. For a node
-//!    in the last result this is a fast path: `scan` (a top-level record
-//!    carries its flag) or `via` (an included record is linked to its parent
-//!    in the result) matches the same write, after a store read.
-//! 4. **`holders`**: under a containment step in (`parent: { ids,
+//!    in the last result this is a fast path: `scan` (a top-level record is
+//!    an instance of its class) or `via` (an included record is linked to its
+//!    parent in the result) matches the same write, after a store read.
+//! 3. **`holders`**: under a containment step in (`parent: { ids,
 //!    direction: "in" }` without a predicate), a predicate a holder class is
 //!    recognised by, written on a node that links an anchor through that
 //!    class's edge. This is how a node becomes a holder of an anchor when the
 //!    subscribed class does not read the holder's flag (#1461 review).
-//! 5. **`scan`**: a predicate of a scanned class (the subscribed class and
-//!    any class a `where` quantifier reads), written on a node that is an
-//!    instance of that class: it has one of the class's flag links. This is
-//!    how a record that is not in the result yet moves into a filter or a page.
-//! 6. **`via`**: a `near` predicate written on a node linked, through a
+//! 4. **`scan`**: a predicate of a scanned class (the subscribed class and
+//!    any class a `where` quantifier reads), written on a node that the type
+//!    index lists as an instance of that class. This is how a record that is
+//!    not in the result yet moves into a filter or a page. A write of a
+//!    constraint of the class's membership rule (a fixed-value or a required
+//!    predicate) also re-runs when every other constraint holds for its
+//!    source, in the store or by a write of the same batch: the write makes
+//!    the node an instance (a new record enters) or stops making it one (a
+//!    deleted one leaves the count), which the index no longer shows.
+//! 5. **`via`**: a `near` predicate written on a node linked, through a
 //!    relation the query includes, projects or orders by (`comments.text`),
 //!    to a node in the last result.
 //!    This is how an included record that was filtered out, or did not conform
 //!    yet, enters the include. It is also what lets a polymorphic include be
 //!    watched without knowing its members' classes. A typed relation counts
 //!    as included even without `include`: its conformance getter decides its
-//!    ids on every query, from the target's flag and required properties.
+//!    ids on every query, from the target's membership rule.
 //!
 //! Wherever the query reads something these rules cannot describe, the rules
 //! fall back to `every_write` or to `any` for the predicates involved. Missing
@@ -63,7 +66,10 @@ use crate::perspectives::model_query::{
     conformance_predicates, IncludeValue, ModelQueryInput, ModelShape, Scope, ShapeResolver,
     WhereCondition,
 };
-use crate::perspectives::sparql_store::{canonical_target, stored_as_literal, SparqlStore};
+use crate::perspectives::sparql_store::{
+    canonical_target, stored_as_literal, type_index, SparqlStore,
+};
+use crate::perspectives::subject_classes_of::membership_triples;
 use crate::types::DecoratedLinkExpression;
 
 /// Past this many distinct links in one batch, a batch keeps only its
@@ -209,11 +215,13 @@ impl Predicates {
     }
 }
 
-/// One flag link that marks a node as an instance of a class.
+/// A class a subscription scans, and what makes a node an instance of it: the membership rule
+/// of its shape (`subject_classes_of::membership_triples`), `(predicate, Some(value))` for a
+/// fixed-value constraint, `(predicate, None)` for a required predicate.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Flag {
-    predicate: String,
-    value: String,
+struct Scanned {
+    class: String,
+    constraints: Vec<(String, Option<String>)>,
 }
 
 /// What a model subscription watches, built once from its class and query
@@ -222,13 +230,10 @@ struct Flag {
 pub(super) struct TriggerRules {
     every_write: bool,
     any: HashSet<String>,
-    /// Flag predicate → the values (and their canonical spellings) that
-    /// re-run on their own.
-    joins: HashMap<String, HashSet<String>>,
     near: Predicates,
-    /// Predicate → the flags of the scanned classes that declare it. A
-    /// write re-runs when either end carries one of these flags.
-    scan: HashMap<String, Vec<Flag>>,
+    /// Predicate → the scanned classes that declare it. A write re-runs when either end is an
+    /// instance of one of them, or the write makes (or stops making) its source one.
+    scan: HashMap<String, Vec<Scanned>>,
     via: Predicates,
     /// Parent-scope anchors. They count as result nodes for `near`.
     anchors: HashSet<String>,
@@ -261,7 +266,6 @@ impl TriggerRules {
             return None;
         }
         let mut out: HashSet<&str> = self.any.iter().map(String::as_str).collect();
-        out.extend(self.joins.keys().map(String::as_str));
         out.extend(self.scan.keys().map(String::as_str));
         out.extend(self.holders.keys().map(String::as_str));
         for set in [&self.near, &self.via] {
@@ -278,16 +282,13 @@ impl TriggerRules {
     fn merge(&mut self, other: TriggerRules) {
         self.every_write |= other.every_write;
         self.any.extend(other.any);
-        for (predicate, values) in other.joins {
-            self.joins.entry(predicate).or_default().extend(values);
-        }
         self.near.extend(other.near);
         self.via.extend(other.via);
-        for (predicate, flags) in other.scan {
+        for (predicate, classes) in other.scan {
             let entry = self.scan.entry(predicate).or_default();
-            for flag in flags {
-                if !entry.contains(&flag) {
-                    entry.push(flag);
+            for class in classes {
+                if !entry.contains(&class) {
+                    entry.push(class);
                 }
             }
         }
@@ -499,33 +500,23 @@ impl Walk<'_> {
         where_clause: Option<&std::collections::BTreeMap<String, WhereCondition>>,
     ) {
         self.watch_class(shape);
-        let flags: Vec<Flag> = shape
-            .properties
-            .iter()
-            .filter(|p| p.is_flag && !p.predicate.is_empty())
-            .filter_map(|p| {
-                Some(Flag {
-                    predicate: p.predicate.clone(),
-                    value: p.initial_value.clone()?,
-                })
-            })
+        let constraints: Vec<_> = membership_triples(shape)
+            .into_iter()
+            .filter(|(predicate, _)| !predicate.is_empty())
             .collect();
-        if flags.is_empty() {
-            // No flag, so instance-ness is not a one-triple lookup: any write
-            // to the class's predicates re-runs, as before #1237.
+        if constraints.is_empty() || shape.target_class.is_empty() {
+            // No constraint, so the type index has no members of the class:
+            // any write to the class's predicates re-runs.
             self.rules.any.extend(shape.predicates());
         } else {
-            for flag in &flags {
-                let values = self.rules.joins.entry(flag.predicate.clone()).or_default();
-                values.insert(flag.value.clone());
-                values.insert(canonical_target(&flag.value));
-            }
+            let scanned = Scanned {
+                class: shape.target_class.clone(),
+                constraints,
+            };
             for predicate in shape.predicates() {
                 let entry = self.rules.scan.entry(predicate).or_default();
-                for flag in &flags {
-                    if !entry.contains(flag) {
-                        entry.push(flag.clone());
-                    }
+                if !entry.contains(&scanned) {
+                    entry.push(scanned.clone());
                 }
             }
         }
@@ -557,7 +548,7 @@ impl Walk<'_> {
                         .and_then(|r| self.resolver.get_shape(r.target()).ok());
                     let Some(target) = target else {
                         // The quantified records' class is unknown, so there is
-                        // no flag to recognise one by.
+                        // no membership rule to recognise one by.
                         self.rules.every_write = true;
                         return;
                     };
@@ -584,8 +575,8 @@ impl Walk<'_> {
         // page, so a target linked to a record off the page is near nothing
         // in it, and `near` / `via` miss the edit that moves that record onto
         // the page. Re-run on any write of the sorted property then: the sort
-        // reads it on every linked target, whether or not the target carries
-        // its class's flag, so `scan` would miss a target without one.
+        // reads it on every linked target, whether or not the target is an
+        // instance of its class, so `scan` would miss a target that is not one.
         // Without a window every match is in the result already.
         let windowed = query.limit.is_some() || query.offset.is_some();
         for key in query.order.iter().flatten().map(|(key, _)| key.as_str()) {
@@ -850,10 +841,17 @@ impl ModelTrigger {
                     .any(|p| watched.contains(p.as_str())),
             };
         };
-        links.iter().any(|link| self.matches_link(link, store))
+        links
+            .iter()
+            .any(|link| self.matches_link(link, links, store))
     }
 
-    fn matches_link(&self, link: &Written, store: &mut StoreLookups) -> bool {
+    fn matches_link(
+        &self,
+        link: &Written,
+        batch: &HashSet<Written>,
+        store: &mut StoreLookups,
+    ) -> bool {
         let rules = &self.rules;
         let Written {
             source,
@@ -868,13 +866,6 @@ impl ModelTrigger {
         // A `literal:` target can be spelled more than one way (see
         // `canonical_target`); compare both spellings.
         let spellings = [source, target, canonical];
-        if rules
-            .joins
-            .get(predicate)
-            .is_some_and(|values| values.contains(target) || values.contains(canonical))
-        {
-            return true;
-        }
         if rules.anchors_any_predicate && spellings.iter().any(|e| rules.anchors.contains(*e)) {
             return true;
         }
@@ -895,16 +886,16 @@ impl ModelTrigger {
             }
         }
         // The ends a write can change a record at. A target stored as an RDF
-        // literal is a value on the source: no record carries a flag on it,
+        // literal is a value on the source: no record is made one by it,
         // and no relation reaches it. Shared values (`true`, a status, an
         // emoji) are hubs, so reading around one would cost the most.
         let both = [source, target];
         let ends = if *literal { &both[..1] } else { &both[..] };
-        if let Some(flags) = rules.scan.get(predicate) {
-            if ends
-                .iter()
-                .any(|e| flags.iter().any(|f| store.has_flag(e, f)))
-            {
+        if let Some(classes) = rules.scan.get(predicate) {
+            if classes.iter().any(|class| {
+                ends.iter().any(|e| store.is_instance(e, &class.class))
+                    || class.flipped_by(link, batch, store)
+            }) {
                 return true;
             }
         }
@@ -914,6 +905,37 @@ impl ModelTrigger {
                 .any(|e| store.linked_through(e, &rules.via, &self.nodes));
         }
         false
+    }
+}
+
+impl Scanned {
+    /// Whether `link` makes its source an instance of the class, or stops making it one: the
+    /// link is one of the constraints, and the source meets every other constraint, in the store
+    /// or by a write of the same batch. A node that is an instance already is the caller's test.
+    fn flipped_by(
+        &self,
+        link: &Written,
+        batch: &HashSet<Written>,
+        store: &mut StoreLookups,
+    ) -> bool {
+        let is_written = |w: &Written, (predicate, value): &(String, Option<String>)| {
+            w.predicate == *predicate
+                && value
+                    .as_ref()
+                    .is_none_or(|v| *v == w.target || canonical_target(v) == w.canonical)
+        };
+        if !self.constraints.iter().any(|c| is_written(link, c)) {
+            return false;
+        }
+        self.constraints
+            .iter()
+            .filter(|c| !is_written(link, c))
+            .all(|c| {
+                batch
+                    .iter()
+                    .any(|w| w.source == link.source && is_written(w, c))
+                    || store.holds(&link.source, &c.0, c.1.as_deref())
+            })
     }
 }
 
@@ -945,11 +967,14 @@ fn result_nodes(result: &str) -> HashSet<String> {
 }
 
 /// Store reads for one subscription check, memoised across subscriptions:
-/// forty subscriptions asking whether the same node carries the same flag
+/// forty subscriptions asking whether the same node is an instance of the same class
 /// read it once.
 pub(super) struct StoreLookups<'a> {
     store: &'a SparqlStore,
-    flags: HashMap<(String, Flag), bool>,
+    /// `(node, class)` → whether the type index lists the node as an instance.
+    instances: HashMap<(String, String), bool>,
+    /// `(node, predicate, value)` → whether the node has such a link.
+    held: HashMap<(String, String, Option<String>), bool>,
     /// `(node, predicate)` → `(predicate, other end)` of each link touching
     /// the node, with that predicate (`None`: with any), or `None` past
     /// [`MAX_NEIGHBOURS`].
@@ -964,22 +989,45 @@ impl<'a> StoreLookups<'a> {
     pub(super) fn new(store: &'a SparqlStore) -> Self {
         StoreLookups {
             store,
-            flags: HashMap::new(),
+            instances: HashMap::new(),
+            held: HashMap::new(),
             neighbours: HashMap::new(),
         }
     }
 
-    fn has_flag(&mut self, node: &str, flag: &Flag) -> bool {
-        let key = (node.to_string(), flag.clone());
-        if let Some(hit) = self.flags.get(&key) {
+    /// Whether the type index lists `node` as an instance of `class`. A rule change not yet
+    /// published leaves the index stale: every node counts as an instance then (re-run rather
+    /// than miss).
+    fn is_instance(&mut self, node: &str, class: &str) -> bool {
+        let key = (node.to_string(), class.to_string());
+        if let Some(hit) = self.instances.get(&key) {
             return *hit;
         }
-        // A failed read counts as an instance: re-run rather than miss.
-        let hit = self
-            .store
-            .has_triple(node, &flag.predicate, &flag.value)
-            .unwrap_or(true);
-        self.flags.insert(key, hit);
+        let hit = self.store.types_dirty()
+            || type_index::types_of(self.store, type_index::ALL_GRAPH, node)
+                .iter()
+                .any(|c| c == class);
+        self.instances.insert(key, hit);
+        hit
+    }
+
+    /// Whether `node` has a link with `predicate` and, when given, `value`. A failed read counts
+    /// as a yes.
+    fn holds(&mut self, node: &str, predicate: &str, value: Option<&str>) -> bool {
+        let key = (
+            node.to_string(),
+            predicate.to_string(),
+            value.map(str::to_string),
+        );
+        if let Some(hit) = self.held.get(&key) {
+            return *hit;
+        }
+        let hit = match value {
+            Some(value) => self.store.has_triple(node, predicate, value),
+            None => self.store.has_source_link(node, predicate),
+        }
+        .unwrap_or(true);
+        self.held.insert(key, hit);
         hit
     }
 

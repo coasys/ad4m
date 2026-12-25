@@ -13,7 +13,7 @@
 //!   changed since the copy (a raw add, a raw update, another call's merge): the copy's result
 //!   may no longer follow from it, so nothing is merged (`BatchConflict`, retryable).
 //! - An update op writes its `set` properties, then its `remove` items, then its `add` items.
-
+//!
 //! Shape language interactions execute as the writer after each op stages, except
 //! constructors whose ids are needed to stage. They execute outside link staging. Their
 //! language effects cannot be rolled back on a later failure. Caller-owned batches refuse

@@ -20,6 +20,8 @@ mod links;
 mod page;
 
 use filter::{filter_fields, is_universal, only_ids};
+#[cfg(test)]
+pub(crate) use links::since_pattern;
 
 use super::getter_query::{
     conformance_predicates, getter_pattern, is_generated_relation_getter, is_readable_getter,

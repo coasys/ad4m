@@ -288,11 +288,15 @@ impl Compiler<'_> {
         creation: bool,
         author: Option<&str>,
     ) -> Result<String, Error> {
+        if let (true, Some(since)) = (creation, since_pattern(shape, s, t)) {
+            return Ok(since);
+        }
         let reifier = self.fresh("r");
         let mut object = self.fresh("o");
         let predicate;
         let mut choose = String::new();
-        // The marker link dates an instance where a page orders by the time of creation.
+        // A class the type index serves is dated by its `since`, as the scope index orders it;
+        // any other by its marker link.
         if let (true, Some((p, v))) = (creation, shape.flag.as_ref()) {
             predicate = iri(p)?;
             if let Some(v) = v {
@@ -470,4 +474,16 @@ impl Compiler<'_> {
             _ => refuse("this condition on the timestamp of a link"),
         }
     }
+}
+
+/// The pattern that binds `t` to the `since` of the class of `shape` for `s`: the time the type
+/// index gives a member, which is also the time the scope index orders by. `None` for a class
+/// the type index does not serve, or whose `since` predicate cannot be written as an IRI.
+pub(crate) fn since_pattern(shape: &ReadShape, s: &str, t: &str) -> Option<String> {
+    if shape.member != Membership::Type {
+        return None;
+    }
+    let predicate =
+        crate::perspectives::sparql_store::type_index::since_predicate(&shape.class_iri);
+    is_iri_text(&predicate).then(|| format!("GRAPH derived:all {{ {s} <{predicate}> {t} }}"))
 }

@@ -7,6 +7,7 @@ tokio::task_local! {
     static FIELDS: Mutex<Fields>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn collect<F: std::future::Future>(f: F) -> (F::Output, Fields) {
     FIELDS
         .scope(Mutex::new(Vec::new()), async move {

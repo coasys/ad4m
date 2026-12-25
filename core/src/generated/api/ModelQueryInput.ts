@@ -12,7 +12,12 @@ import type { WhereCondition } from "./WhereCondition";
  * projections, and property selection. A key it does not declare is an error,
  * here and in every type inside it.
  */
-export type ModelQueryInput = { parent?: Scope, properties?: Array<string>, include?: { [key in string]: IncludeValue }, 
+export type ModelQueryInput = { 
+/**
+ * Whether this read admits links whose signature did not verify; `None` follows the
+ * perspective's default.
+ */
+includeUnverified?: boolean, parent?: Scope, properties?: Array<string>, include?: { [key in string]: IncludeValue }, 
 /**
  * Projection keys (begin with `$`): lightweight aggregations/lists that
  * are computed Rust-side with a single grouped SPARQL per key.

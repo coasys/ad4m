@@ -84,6 +84,7 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
+            None,
         )
         .await
         .expect("first model subscribe");
@@ -94,6 +95,7 @@ async fn a_model_subscriber_keeps_its_updates_when_another_disposes() {
             wire(query_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
+            None,
             None,
         )
         .await
@@ -153,6 +155,7 @@ async fn a_query_subscriber_keeps_its_updates_when_another_connection_disposes()
             uuid::Uuid::new_v4().to_string(),
             "a".into(),
             None,
+            None,
         )
         .await
         .expect("first subscribe");
@@ -162,6 +165,7 @@ async fn a_query_subscriber_keeps_its_updates_when_another_connection_disposes()
             query.clone(),
             uuid::Uuid::new_v4().to_string(),
             "b".into(),
+            None,
             None,
         )
         .await
@@ -229,6 +233,7 @@ async fn a_rerun_update_reaches_only_its_subscriber() {
             uuid::Uuid::new_v4().to_string(),
             "u-connection".into(),
             Some(u.clone()),
+            None,
         )
         .await
         .expect("U subscribes");
@@ -239,6 +244,7 @@ async fn a_rerun_update_reaches_only_its_subscriber() {
             uuid::Uuid::new_v4().to_string(),
             "v-connection".into(),
             Some(v.clone()),
+            None,
         )
         .await
         .expect("V subscribes");
@@ -369,6 +375,7 @@ async fn a_live_query_reads_its_subscribers_local_links_and_no_ones_else() {
                 uuid::Uuid::new_v4().to_string(),
                 format!("{did}-connection"),
                 Some(did.clone()),
+                None,
             )
             .await
             .expect("model subscribe");
@@ -469,6 +476,7 @@ async fn union_model_subscription_reruns_on_an_edit_to_either_class() {
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
+            None,
         )
         .await
         .expect("union model subscribe");
@@ -541,6 +549,7 @@ async fn union_model_subscription_ignores_a_write_outside_its_classes() {
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
+            None,
         )
         .await
         .expect("union model subscribe");
@@ -600,6 +609,7 @@ async fn union_model_subscriptions_answer_the_same_regardless_of_class_order() {
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
             None,
+            None,
         )
         .await
         .expect("first union subscribe");
@@ -610,6 +620,7 @@ async fn union_model_subscriptions_answer_the_same_regardless_of_class_order() {
             wire(query_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
+            None,
             None,
         )
         .await
@@ -639,6 +650,7 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
                 uuid::Uuid::new_v4().to_string(),
                 connection.into(),
                 None,
+                None,
             )
             .await
             .expect("model subscribe");
@@ -651,6 +663,7 @@ async fn identical_subscriptions_share_one_evaluation_per_pass() {
             wire(other_json),
             uuid::Uuid::new_v4().to_string(),
             "c".into(),
+            None,
             None,
         )
         .await

@@ -74,12 +74,25 @@ The integration tests use the `ad4m-executor` CLI binary. Depending on what code
 
 **Deno Snapshot**: Anything that changes the content of the Deno JS engine at startup (language bootstrap, `ad4m:host`, or `#[op2]` extension `.js` files) requires rebuilding the snapshot. `pnpm build` in `rust-executor/` does that; `cargo build --release` in `cli/` does not.
 
+## Tenants in tests
+
+A multi-user executor has no email and password sign-up. A test that needs a tenant mints one
+with `TenantFactory` (`tests/js/helpers/tenants.ts`): it starts an identity store, and `mint`
+starts a person's executor with its own device key, joins the host with `host.join`, waits
+until the join is `active` and signs in with that key (`agent.loginWithKey`); it returns the
+tenant's DID and a client holding its token. The host and the person's executor both start
+with `factory.executorEnv()`, `sharedStores` and a seed whose agent language is the centralized
+one; `startAgent({ tenants: true })` (`helpers/executor.ts`) does that and gives
+`mintTenant(label)`. A host lets one address join ten times an hour; `executorEnv()` sets
+`AD4M_JOINS_PER_HOUR` so a suite can mint more tenants than that. `helpers/rawRpc.ts` sends one raw RPC, for a method the SDK has no call
+for. `tests/host-tenants.test.ts` shows the same route step by step.
+
 ## Agent-scale wind tunnel
 
 How the work of ONE executor grows with the number of agents it holds. One executor in
 multi-user mode, no Holochain, at 10, 20, 50 and 100 agents; each count gets a fresh
 executor and data dir. `tests/js/tests/agent-scale.test.ts` runs, per count: onboarding
-(`createUser` + `loginUser`, one after the other), a sign-in of all agents at once, writes
+(each agent joins the host with its own device key and signs in with it, `helpers/tenants.ts`, a few at a time), a concurrent `agent.status` of all agents, writes
 (each user a perspective and `AGENT_SCALE_LINKS` links, default 200, in batches of 20, all
 users at once), reads (a SPARQL count, all users at once, 5 rounds), events (each user's own
 `link-added`, and none of another user's), one shared neighbourhood on the local link

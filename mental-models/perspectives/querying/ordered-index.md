@@ -10,7 +10,7 @@ The **ordered index** answers a SPARQL query that asks for a page or a count in 
 
 1. `SparqlStore::query` offers every `SELECT` without a `FROM` clause to `ordered::answer` before it evaluates it. A query that is not one of the shapes below runs as written. A compiled model query holds its page as a sub-select beside the branches that read its fields; `answer` finds it there (`sites_of`), and finds the counts too.
 2. **Shapes** are recognised in the algebra of the parsed query, not in its text:
-   - the newest or oldest N of a class (`ORDER BY` the `MIN` of the class's probe-flag timestamp, `LIMIT`, `OFFSET`), alone or under one parent (`<parent> <relation> ?member`, or a `UNION` of parents);
+   - the newest or oldest N of a class (`ORDER BY` the `MIN` of the class's [`since`](type-index.md), `LIMIT`, `OFFSET`), alone or under one parent (`<parent> <relation> ?member`, or a `UNION` of parents);
    - the links of one source and predicate by timestamp (`?r rdf:reifies <<( <source> <predicate> ?o )>>`, `?r ad4m:timestamp ?t`);
    - `COUNT(DISTINCT ?member)` of a class, alone or under a parent, and `COUNT` of the links of a source and predicate.
 3. **Exactness.** The index gives a window: the first `offset + limit` entries and every entry of the boundary time. The window is bound into the query with `VALUES`, and the query itself (its `ORDER BY`, any further pattern or filter) then runs over the window, so ties at equal times, and a `where` filter give the rows plain SPARQL gives. When the filter leaves fewer rows than the page, the window grows (four times each round, up to `MAX_SCAN`) and past that the query runs as written. A count is the scope's counter, put in place of the aggregate; a `where` filter sends the count to plain SPARQL.

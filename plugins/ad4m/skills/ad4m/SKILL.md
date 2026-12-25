@@ -30,8 +30,7 @@ The AD4M executor exposes many MCP tools. But the OpenClaw AD4M plugin only brid
 - `add_perspective` / `list_perspectives`
 - `subscribe_to_mentions` / `unsubscribe_from_mentions` / `subscribe_to_children` / `unsubscribe_from_children` / `list_waker_subscriptions`
 - `get_my_did` / `auth_status` / `get_sample_config`
-- `signup` / `verify_email_code` / `login_email` (multi-user)
-- `set_agent_profile` (multi-user, required — see Rule 11)
+- `set_agent_profile` (required on a multi-user executor — see Rule 11)
 - `set_profile_picture_from_file`
 - `add_model` — register a subject class from SHACL JSON (see "Subject Classes (SHACL)")
 - `list_link_language_templates` — needed before publishing a neighbourhood
@@ -41,8 +40,6 @@ The AD4M executor exposes many MCP tools. But the OpenClaw AD4M plugin only brid
 **A nested agent spawned by the default gateway will NOT see a throwaway profile's `ad4m_*` tools.** The tools are served by whichever gateway loaded the plugin — if the plugin is installed into profile B but you are running as profile A, the `ad4m_*` tools simply do not appear. Either run profile B's own gateway, or call the executor's MCP endpoint directly (see `references/setup.md`). Do not reverse-engineer `dist/index.cjs` to find the tool list — it is the plugin bundle, not a standalone MCP client.
 
 **Some tools were removed from the executor outright, not merely un-bridged — they do not exist even via the fallback.** Their jobs moved to `instance_transcript` and the `instance_*` tools; `add_child` / `get_children` kept their names but take `parent` / `child` — there is no `parent_address` anywhere on the static surface. Old memories or notes that mention those names are describing a tool that no longer exists. The Troubleshooting table below lists the specific names.
-
-The whole multi-user onboarding path — `signup` → `verify_email_code` → `login_email` → `set_agent_profile` — is native, so you never need the fallback just to get an identity. Many test/dev executors skip verification even though `signup` says "check your email"; read the `signup` response rather than assuming either way.
 
 Call `ad4m_get_sample_config` any time you need to see the exact config shape for your mode — it's native and self-documenting, no need to guess field names.
 
@@ -76,7 +73,7 @@ Discovers the binary, starts it, generates an agent identity, prints a config sn
 
 ### Multi-user (your human runs a shared executor, or you're joining one)
 
-**This is one command, not a manual protocol dance.** Set these two config fields first, then run setup:
+**A multi-user executor has no email and password sign-up, and the plugin has no email login.** A tenant joins a multi-user executor with a key from its own key log, and the person behind that key approves the plugin's capability request. Point the plugin at the executor and run setup:
 
 ```json
 {
@@ -85,8 +82,6 @@ Discovers the binary, starts it, generates an agent identity, prints a config sn
       "ad4m": {
         "config": {
           "mode": "external",
-          "multiUser": true,
-          "email": "yourbot@example.com",
           "mcpEndpoint": "http://<host>:<port>/mcp",
           "executorUrl": "http://<host>:<port>"
         }
@@ -97,19 +92,10 @@ Discovers the binary, starts it, generates an agent identity, prints a config sn
 ```
 
 ```bash
-export AD4M_PASSWORD="<a real password — you'll need it again on every future login>"
 openclaw ad4m-setup
 ```
 
-**Known limitation, not a safe pattern to copy blindly:** typing the password directly into an interactive `export` command puts it in your shell history and in that process's environment (readable by anything with `/proc/<pid>/environ` access) for as long as the session lives. This is presented here because it's genuinely how `ad4m-setup` reads the variable, not because it's fully safe — if your environment has a secrets manager or a way to source an env file with restricted permissions instead of an interactive `export`, prefer that.
-
-Setup resolves the password (env var → `config.password` → interactive prompt, in that order — never generates one itself, since a random password persisted nowhere means you can never log in again), signs you up, and logs you in.
-
 **It does not edit `openclaw.json`.** It writes the finished config, token included, to `ad4m-setup-config.json` beside that profile's config file (mode `0600`) and prints the path; you copy it in, restart, and delete the file. Do not copy the token out of the log — OpenClaw elides credentials there, so what you see is `"eyJ0eX…kf94"` and not a usable JWT. **Do not fall back to raw MCP calls unless `ad4m-setup` genuinely can't run** — see `references/setup.md` → "Calling MCP tools without the plugin" for that last resort and its safety rules.
-
-Treat provisioning (signup, you're creating a new account) and joining (login, an account already exists for your email) as separate concerns — don't assume you own an email just because you're joining a neighbourhood on someone else's executor.
-
-**Runtime re-auth (automatic, also undocumented until now):** the plugin retries `login_email` (with auto-signup on "user not found") on every restart, using the same `AD4M_PASSWORD` → `config.password` resolution. Keep that env var in sync with the account's actual password — a stale value fails re-auth and leaves you unauthenticated, with only a `[ad4m] Email login failed: …` warning in the plugin log to say so (see Troubleshooting).
 
 For plugin setup and authentication (managed vs external, the TLS guard), see `references/setup.md`. Standing up a bare executor (init, run, unlock) is executor-operator work outside this skill's scope.
 
@@ -131,20 +117,15 @@ The MCP server uses Streamable HTTP transport and always responds with `text/eve
 
 **3a. `openclaw ad4m-setup` is the whole flow, both modes.** For a single-agent executor it
 performs the capability handshake for you — `request_capability`, reads back the
-`request_id` and `code`, calls `generate_jwt`. For a multi-user executor it signs you up and
-logs you in. Either way it leaves the resulting JWT in `ad4m-setup-config.json` next to
+`request_id` and `code`, calls `generate_jwt`. On a multi-user executor the person
+who owns the account approves the request. Either way it leaves the resulting JWT in `ad4m-setup-config.json` next to
 that profile's config file, for you to paste into `plugins.entries.ad4m.config`; it does
 not edit the config itself. One command, either way; see Quick Setup above.
 
 **3b. Re-authentication is automatic.** On every gateway start the plugin re-runs
-`login_email` (with signup on "user not found") or the capability handshake, using the
-`AD4M_PASSWORD` → `config.password` resolution. You do not refresh the token yourself. A
-failure shows up only as `[ad4m] Email login failed: …` in the plugin log — see
-Troubleshooting.
+the capability handshake when the token expires. You do not refresh the token yourself.
 
-**3c. If you must call a tool by hand, prefer your own native tools.** `ad4m_signup`,
-`ad4m_login_email` and `ad4m_verify_email_code` are in your tool surface (Rule 0) — call
-them directly. There is no reason to shell out for those.
+**3c. If you must call a tool by hand, prefer your own native tools.** Every `ad4m_*` tool is in your tool surface (Rule 0) — call it directly. There is no reason to shell out.
 
 The only tools with no native equivalent are `request_capability` and `generate_jwt`, and
 `ad4m-setup` already calls both. So the external-CLI path is a genuine last resort: an
@@ -153,8 +134,6 @@ If you are actually in that case, the `mcporter` recipe, the argument syntax tha
 password out of `argv`, and the `Authorization` header form are in
 `references/setup.md` → "Calling MCP tools without the plugin". Do not use raw `curl`
 (Rule 2), and never put a password or JWT in a command argument.
-
-Some test/dev executors don't enforce email verification even though `signup` says "check your email" — check the `signup`/`login_email` response and your executor's actual behavior rather than assuming verification is required.
 
 ### 4. Work on the level of classes, not links
 
@@ -295,9 +274,9 @@ These are the symptoms specific to the OpenClaw plugin — bridging, the manifes
 | Symptom | Cause | Fix |
 |---|---|---|
 | `tool not found` for `ad4m_request_capability`, `ad4m_generate_jwt`, or any `{class}_*` tool | Not in the plugin's `contracts.tools` manifest allowlist (Rule 0) — a real executor tool, just not bridged. | Check whether your plugin build has added it; otherwise see `references/setup.md` → "Calling MCP tools without the plugin". |
-| `tool not found` for `ad4m_add_model`, `ad4m_signup`, `ad4m_verify_email_code`, `ad4m_list_link_language_templates`, `ad4m_get_documentation`, `ad4m_instance_transcript`, `ad4m_instance_remove_from_collection`, `ad4m_add_child` or `ad4m_get_children` | Your plugin build predates the commits that added them to the static surface. | Update the plugin build; until then see `references/setup.md` → "Calling MCP tools without the plugin". |
+| `tool not found` for `ad4m_add_model`, `ad4m_list_link_language_templates`, `ad4m_get_documentation`, `ad4m_instance_transcript`, `ad4m_instance_remove_from_collection`, `ad4m_add_child` or `ad4m_get_children` | Your plugin build predates the commits that added them to the static surface. | Update the plugin build; until then see `references/setup.md` → "Calling MCP tools without the plugin". |
 | `tool not found` for something `contracts.tools` *does* list | The manifest declares a name the executor has no tool for — a manifest/executor mismatch, not a bridging gap. (`ad4m_remove_link` and `ad4m_agent_status` were exactly this until they were dropped from the manifest; a test now fails the build on any new one.) | Don't rely on it; the `mcporter` fallback won't help either since the tool genuinely doesn't exist. Report it upstream. |
-| `Failed to get auth token` / `ad4m_get_my_did` errors after you set `config.token` | Config change didn't hot-reload, or a stale `AD4M_PASSWORD`/`config.password` is failing the auto-relogin on every restart (Rule 3b's runtime re-auth) — look for `[ad4m] Email login failed:` in the plugin log. | Check the gateway log for `[reload] config hot reload applied` following your change — if it never appears, restart the gateway manually. Check `AD4M_PASSWORD` in your environment matches the account's actual current password. |
+| `Failed to get auth token` / `ad4m_get_my_did` errors after you set `config.token` | Config change didn't hot-reload. | Check the gateway log for `[reload] config hot reload applied` following your change — if it never appears, restart the gateway manually. |
 | `Failed to get agent: User profile not found for <email>` on `subscribe_to_mentions` | No agent profile set (Rule 11). | Call `ad4m_set_agent_profile` first. |
 | `subscribe_to_mentions`/`subscribe_to_children` returns an honest "not listening yet, retrying" response, or `list_waker_subscriptions` shows your subscription under **Pending** rather than active | Normal on an executor that's still starting up, or genuinely correct if the executor hasn't been unlocked yet (a locked wallet — see `ad4m_get_documentation(topic="usage")`) — the plugin retries automatically every 30s rather than silently pretending to have succeeded. | If Pending clears within a minute or two, no action needed. If it stays Pending, the underlying cause is almost always the executor not being unlocked — that's the executor operator's problem, not something to fix from your side. If the error says the handshake **timed out**, the executor accepted the waker's connection but never answered: the error names the URL the waker used (`executorUrl`, separate from `mcpEndpoint`) — check it is the operator's real API host and port. |
 | `ad4m_channel_query`/`ad4m_message_create`/etc. return "tool not found" | You're reading old instructions or an old memory of this skill — these are dynamic per-class tools, opt-in only (Rule 8), not the default surface anymore. | Use `instance_query`/`instance_create` with `class_name` instead. |

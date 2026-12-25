@@ -302,3 +302,55 @@ fn a_refused_import_leaves_the_private_store_unchanged() {
 
     assert!(targets(&alices).is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rekey_preserves_a_write_from_a_previously_acquired_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SparqlStore::new(dir.path().to_str()).unwrap();
+    let signer = TestSigner::generate();
+    let local = link(&signer, "pending", LinkStatus::Local);
+    let stale = store.view_for("old");
+    let pending = store.private_for_write("old").unwrap();
+    std::thread::scope(|scope| {
+        let (resume, wait) = std::sync::mpsc::channel();
+        let writer = scope.spawn(move || {
+            wait.recv().unwrap();
+            pending.add_link(&local).unwrap();
+        });
+        // The writer has a handle but has not taken its writer lock yet.
+        let result = store.move_private("old", "new");
+        resume.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(result.unwrap_err().to_string().contains("busy"));
+    });
+    let incoming = store.view_for("new");
+    let late = link(&signer, "incoming", LinkStatus::Local);
+    assert!(incoming.add_link(&late).is_err());
+    assert!(store.private.get("new").is_none());
+    store.move_private("old", "new").unwrap();
+    assert!(stale
+        .add_link(&link(&signer, "late", LinkStatus::Local))
+        .is_err());
+    incoming.add_link(&late).unwrap();
+    drop(incoming);
+    drop(stale);
+    drop(store);
+    let reopened = SparqlStore::new(dir.path().to_str()).unwrap();
+    assert!(reopened.private.get("old").is_none());
+    assert_eq!(
+        targets(&reopened.view_for("new")),
+        vec!["incoming", "pending"]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn new_main_cannot_open_a_private_store_ahead_of_the_move() {
+    let store = SparqlStore::new(None).unwrap();
+    let reservation = crate::identity::rekey::reserve_for_test("new-main");
+    assert!(store.private_for_write("new-main").is_err());
+    store.private_for_write("other").unwrap();
+    drop(reservation);
+    store.private_for_write("new-main").unwrap();
+}

@@ -5,8 +5,8 @@
 //! and neighbourhoods using the Model Context Protocol.
 //!
 //! Authentication: each MCP session opens one `Session` ([`super::caller`]) from the
-//! `Authorization` header or from the token a login tool (`login_email`,
-//! `verify_email_code`, `generate_jwt`) sets, the same way RPC does. Each MCP session has
+//! `Authorization` header or from the token a login tool (`generate_jwt`)
+//! sets, the same way RPC does. Each MCP session has
 //! its own [`Caller`], so no token crosses from one MCP session to another.
 //!
 //! What the server binds follows from that: on an executor with no admin credential a
@@ -620,9 +620,8 @@ pub(crate) mod tests {
         };
 
         let result = start_tls_listener(&Some("cred".into()), false, plain_port, tls).await;
-        assert_eq!(
-            result.unwrap(),
-            false,
+        assert!(
+            !result.unwrap(),
             "a held port must degrade to Ok(false); Ok(true) means the bind \
              is still inside the spawned task (pre-fix), Err means cert I/O \
              happened before the bind (wrong ordering)"

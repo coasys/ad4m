@@ -9,7 +9,7 @@
 use super::test_helpers::{
     flag, prop, read_fixture, shape, signed_link, signed_link_by, StaticShapeResolver,
 };
-use super::types::{ModelQueryInput, ModelShape};
+use super::types::{ModelQueryInput, ModelShape, OrderDirection};
 use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
 use crate::perspectives::sparql_store::SparqlStore;
 use crate::perspectives::subject_classes_of::{class_rules, required_triples};
@@ -154,8 +154,11 @@ async fn read(
     } else {
         store.as_sole_private_owner()
     };
+    // Ordered by a value, not by creation time: an abstract class has members on the index but
+    // no `since`, which only a class with a rule of its own has.
     let query = ModelQueryInput {
         link_status: status,
+        order: Some(vec![("id".to_string(), OrderDirection::ASC)]),
         ..Default::default()
     };
     read_fixture(&view, shape, &query, &StaticShapeResolver::new())

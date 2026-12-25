@@ -569,9 +569,12 @@ mod tests {
 
     #[test]
     fn test_platform_base_url_derivation() {
-        let mut config = Ad4mConfig::default();
-        config.wallet_backend_url =
-            Some("http://host.docker.internal:8787/internal/wallet".to_string());
+        let config = Ad4mConfig {
+            wallet_backend_url: Some(
+                "http://host.docker.internal:8787/internal/wallet".to_string(),
+            ),
+            ..Default::default()
+        };
 
         let base = platform_base_url(&config).unwrap();
         assert_eq!(base, "http://host.docker.internal:8787");
@@ -585,8 +588,10 @@ mod tests {
 
     #[test]
     fn test_platform_base_url_no_internal_path() {
-        let mut config = Ad4mConfig::default();
-        config.wallet_backend_url = Some("http://localhost:8787".to_string());
+        let config = Ad4mConfig {
+            wallet_backend_url: Some("http://localhost:8787".to_string()),
+            ..Default::default()
+        };
 
         let base = platform_base_url(&config).unwrap();
         assert_eq!(base, "http://localhost:8787");
@@ -594,9 +599,11 @@ mod tests {
 
     #[test]
     fn test_platform_base_url_missing() {
-        let mut config = Ad4mConfig::default();
-        config.wallet_backend_url = None;
-        config.db_backend_url = None;
+        let config = Ad4mConfig {
+            wallet_backend_url: None,
+            db_backend_url: None,
+            ..Default::default()
+        };
 
         let result = platform_base_url(&config);
         assert!(result.is_err());

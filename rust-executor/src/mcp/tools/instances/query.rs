@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 /// Parameters for querying instances of a class
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceQueryParams {
+    pub include_unverified: Option<bool>,
     /// Perspective UUID
     pub perspective_id: String,
     /// Subject class name as listed by describe_perspective
@@ -51,6 +52,7 @@ fn typed_filter(
 /// Parameters for reading one instance
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceGetParams {
+    pub include_unverified: Option<bool>,
     /// Perspective UUID
     pub perspective_id: String,
     /// Subject class name as listed by describe_perspective
@@ -70,6 +72,7 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let perspective = perspective.admitting(p.include_unverified);
         let (class_name, shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,
             Err(e) => return e,
@@ -121,6 +124,7 @@ impl Ad4mMcpHandler {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let perspective = perspective.admitting(p.include_unverified);
         let (class_name, _shape) = match resolve_class(&perspective, &p.class_name).await {
             Ok(v) => v,
             Err(e) => return e,

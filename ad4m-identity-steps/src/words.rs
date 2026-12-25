@@ -8,7 +8,7 @@ pub const NOT_THESE_WORDS: &str = "This recovery phrase doesn't match your ident
      spelling and order of each word. Nothing changed.";
 
 /// The two words typed back at a make are not the words at the places asked.
-pub const WRONG_CONFIRM: &str = "Those are not the words at those places. Check your paper.";
+pub const WRONG_CONFIRM: &str = "These words don't match your recovery phrase.";
 
 /// Why the 12 words typed were refused, and the word it names (from 1).
 pub fn words_refused(e: &WordsError) -> (String, Option<usize>) {

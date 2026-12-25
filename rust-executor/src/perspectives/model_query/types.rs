@@ -103,7 +103,7 @@ pub enum WhereCondition {
     /// `"OR"` → any branch must pass; `"AND"` → all branches must pass.
     SubClauses(Vec<BTreeMap<String, WhereCondition>>),
     /// Operator-based condition (`gt`, `lt`, `contains`, `not`, etc.).
-    Ops(WhereOps),
+    Ops(Box<WhereOps>),
     /// Single nested where clause used for the NOT combinator.
     SubClause(BTreeMap<String, WhereCondition>),
 }
@@ -155,7 +155,7 @@ impl WhereCondition {
             // clause, and lowering refuses a clause where an operator object
             // belongs, naming what is wrong with it.
             Value::Object(map) => match WhereOps::deserialize(Value::Object(map.clone())) {
-                Ok(ops) => Self::Ops(ops),
+                Ok(ops) => Self::Ops(Box::new(ops)),
                 Err(_) => Self::SubClause(clause_of(map)?),
             },
             Value::Null => return Err("`where` has no `null` condition".to_string()),
@@ -555,6 +555,11 @@ pub struct ProjectionInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct ModelQueryInput {
+    /// Whether this read admits links whose signature did not verify; `None` follows the
+    /// perspective's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub include_unverified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub parent: Option<Scope>,
@@ -946,13 +951,13 @@ pub struct ShapeProperty {
     /// Language address used to resolve property values, and the sole
     /// selector of storage mode:
     ///   - `None`              → deterministic typed literal (POS-index
-    ///                           fast path — the default for a plain
-    ///                           `@Property()`).
+    ///     fast path — the default for a plain
+    ///     `@Property()`).
     ///   - `Some("literal")`   → signed-envelope on the built-in literal
-    ///                           language (`expression_create` produces a
-    ///                           `{author, timestamp, data, proof}` URI).
+    ///     language (`expression_create` produces a
+    ///     `{author, timestamp, data, proof}` URI).
     ///   - `Some(<addr>)`      → `expression_create` on that custom
-    ///                           language.
+    ///     language.
     pub(crate) resolve_language: Option<String>,
     pub(crate) datatype: Option<String>,
     pub(crate) direction: Option<String>, // "forward" or "reverse" for relation properties
@@ -1007,7 +1012,7 @@ impl ShapeProperty {
     ///   - `None`             → deterministic (default fast path)
     ///   - `Some("literal")`  → envelope (per-value provenance)
     ///   - `Some(<other>)`    → custom-language expression (never
-    ///                          deterministic)
+    ///     deterministic)
     pub(crate) fn is_deterministic_literal(&self) -> bool {
         self.resolve_language.is_none()
     }

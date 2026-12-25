@@ -15,7 +15,7 @@ use holochain::conductor::{ConductorBuilder, ConductorHandle};
 use holochain::prelude::hash_type::Agent;
 use holochain::prelude::{
     AppManifest, ExternIO, HoloHash, InstallAppPayload, Kitsune2NetworkMetricsRequest, Signal,
-    Signature, Timestamp, ZomeCallParams, ZomeCallResponse,
+    Timestamp, ZomeCallParams, ZomeCallResponse,
 };
 use holochain::test_utils::itertools::Either;
 
@@ -286,13 +286,14 @@ impl HolochainService {
         config.data_root_path = Some(data_root_path);
         config.admin_interfaces = None;
 
-        let mut network_config = NetworkConfig::default();
-
-        if local_config.use_bootstrap {
-            network_config.bootstrap_url = Url2::parse(local_config.bootstrap_url.as_str());
-        } else {
-            network_config.bootstrap_url = Url2::parse("http://bootstrap.ad4m.dev:4433");
-        }
+        let mut network_config = NetworkConfig {
+            bootstrap_url: Url2::parse(crate::runtime_service::effective_bootstrap_url(
+                local_config.use_bootstrap,
+                Some(local_config.bootstrap_url.as_str()),
+                &crate::runtime_service::active_seed(),
+            )),
+            ..NetworkConfig::default()
+        };
 
         // HC 0.7.0 dropped NetworkConfig.signal_url — the signal-server
         // concept was folded into bootstrap+relay. Old AD4M code set
@@ -697,7 +698,7 @@ impl HolochainService {
         let conductor_api_result = self.conductor.call_zome(zome_call_params).await;
         match conductor_api_result {
             Ok(result) => match result {
-                Ok(result) => Ok(result.into()),
+                Ok(result) => Ok(result),
                 Err(err) => {
                     let formatted_err = Self::format_error_with_stacktrace(&err);
                     error!("Error calling zome function:\n{}", formatted_err);
@@ -906,26 +907,6 @@ impl HolochainService {
         Ok(())
     }
 
-    /// Signs with `list_public_keys().first()` — a well-defined "the node's key" only back
-    /// when lair held one Holochain agent key for the whole node. Since #1099 gave every
-    /// language its own key, this is just whichever key lair created earliest, naming no
-    /// particular language. See `HolochainServiceInterface::sign`: no in-tree caller, not
-    /// exposed to language JS.
-    pub async fn sign(&self, data: String) -> Result<Signature, AnyError> {
-        let keystore = self.conductor.keystore();
-        let pub_keys = keystore.list_public_keys().await?;
-        if pub_keys.is_empty() {
-            return Err(anyhow!("No public keys found"));
-        }
-        let agent = pub_keys.first().unwrap();
-
-        let vec_u8 = data.into_bytes();
-        let data = Arc::from(vec_u8.into_boxed_slice());
-
-        let signature = keystore.sign(agent.clone(), data).await?;
-        Ok(signature)
-    }
-
     pub async fn shutdown(&self) -> Result<(), AnyError> {
         self.conductor.clone().shutdown().await??;
         Ok(())
@@ -1071,13 +1052,13 @@ impl HolochainService {
 /// (History: PR #907 appended `/relay`; this reverses that for iroh 1.5.)
 ///
 /// CodeRabbit review PR #907 finding #4.
-fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
+pub(crate) fn resolve_relay_url(local_config: &LocalConductorConfig) -> String {
     let url = if local_config.use_proxy && !local_config.proxy_url.is_empty() {
         local_config.proxy_url.clone()
     } else if let Some(ref relay_url) = local_config.relay_url {
         relay_url.clone()
     } else {
-        "http://bootstrap.ad4m.dev:4433/".to_string()
+        crate::runtime_service::active_seed().holochain_relay
     };
     let url = normalize_relay_scheme(&url);
     relay_base_url(&url)
@@ -1251,11 +1232,10 @@ mod tests {
         let bare = &without_auth.network.space_overrides["uhC0kUnytDna"];
         assert!(bare.base64_auth_material.is_none());
         assert!(bare.base64_relay_auth_material.is_none());
-        assert!(without_auth
+        assert!(!without_auth
             .network
             .space_overrides
-            .get("uhC0kOtherDna")
-            .is_none());
+            .contains_key("uhC0kOtherDna"));
     }
 
     /// iroh >= 1.5 joins `relay` (dial) and `ping` (net_report probe) onto

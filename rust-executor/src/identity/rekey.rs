@@ -15,6 +15,7 @@
 //! | perspective owners | each retired main DID is replaced by the new one (`update_perspective_with`); again at start-up |
 //! | notification owners | from each retired main DID (`DbBackend::move_notification_owner`); again at start-up |
 //! | flow bookkeeping (`flow_replica_state`, `flow_fired_mark`) | from each retired main DID (`DbBackend::move_flow_rows`); again at start-up |
+//! | tasks, AI sessions, compute log, payment requests (owned by DID; the main agent's `NULL` owner stays) | from each retired main DID (`DbBackend::move_agent_owned_rows`); again at start-up |
 //! | the claims the old key made (`identity.joinStatus`) | forgotten (`DbBackend::clear_joins`) |
 //! | the published agent profile | published again under the new DID |
 //!
@@ -45,6 +46,35 @@ use super::types::DeviceKeys;
 
 /// Held across a whole re-key: the key change and every move that follows it.
 static REKEY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// A request authorized before re-key can resolve the main DID after the switch.
+// REKEY serializes publishers. Reserve the destination before releasing AgentService;
+// no registry lock is taken while holding the agent lock.
+static MOVING_TO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+struct Destination;
+
+impl Destination {
+    fn reserve(did: &str) -> Self {
+        *MOVING_TO.lock().unwrap() = Some(did.to_owned());
+        Self
+    }
+}
+
+impl Drop for Destination {
+    fn drop(&mut self) {
+        *MOVING_TO.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reserve_for_test(did: &str) -> impl Drop {
+    Destination::reserve(did)
+}
+
+pub(crate) fn destination_reserved(did: &str) -> bool {
+    MOVING_TO.lock().unwrap().as_deref() == Some(did)
+}
 
 /// Re-keys the main agent and moves every place that holds its DID (the table above). Waits
 /// for a re-key already running. The work runs in a spawned task, so it completes even when
@@ -81,8 +111,13 @@ fn retired_main_dids_in(backend: &dyn WalletBackend) -> Vec<String> {
 /// The key changes first; a place that then fails to move is logged and named in a 500, the
 /// others still move.
 async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
-    let rekeyed = AgentService::with_mutable_global_instance(|svc| svc.rekey_main_key())
-        .map_err(|e| WsRpcError::conflict(format!("cannot re-key: {e}")))?;
+    let (rekeyed, destination) = AgentService::with_mutable_global_instance(|svc| {
+        svc.rekey_main_key().map(|keys| {
+            let reservation = Destination::reserve(&keys.new_did);
+            (keys, reservation)
+        })
+    })
+    .map_err(|e| WsRpcError::conflict(format!("cannot re-key: {e}")))?;
     let (old, new) = (rekeyed.old_did.as_str(), rekeyed.new_did.as_str());
     log::warn!("identity.rekey: the main agent's key is now {new}; {old} is kept for history");
     let retired = retired_main_dids();
@@ -100,6 +135,7 @@ async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
     }
 
     failed.extend(move_from_retired(&retired, new).await);
+    drop(destination);
 
     let db = db_backend();
     if let Err(e) = db.clear_joins() {
@@ -131,13 +167,29 @@ async fn rekey_and_move() -> Result<DeviceKeys, WsRpcError> {
     super::custody::main_device_keys()
 }
 
-/// Moves the perspective owners, the notification owners and the flow bookkeeping of every DID
-/// in `retired` to `new`. Returns the places that did not move; the others still move.
-async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
+/// Moves the perspective owners, the notification owners, the flow bookkeeping, and the tasks,
+/// AI sessions, compute log and payment requests of every DID in `retired` to `new`. Returns the places that did not move; the others still move.
+pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     let mut failed: Vec<String> = Vec::new();
+    // A turn still running for `did` could not settle its rows once the session is `new`'s:
+    // each is ended (and its destructors have run) before anything of `did` moves, and no send
+    // for `did` is admitted until the move is done. A DID whose turns cannot be ended moves
+    // nothing at all and is reported undone, so the start-up pass (or the rejoin's retry) runs
+    // it again from the same place.
+    let mut movable: Vec<&String> = Vec::new();
+    let mut guards = Vec::new();
+    for did in retired {
+        match crate::ai_sessions::service::cancel_turns_of(did).await {
+            Ok(guard) => {
+                movable.push(did);
+                guards.push(guard);
+            }
+            Err(e) => failed.push(format!("the AI turns of {did} did not end: {e:#}")),
+        }
+    }
     for instance in crate::perspectives::all_perspectives() {
         let handle = instance.persisted.snapshot();
-        if !retired.iter().any(|did| handle.is_owned_by(did)) {
+        if !movable.iter().any(|did| handle.is_owned_by(did)) {
             continue;
         }
         if let Err(e) = retired
@@ -152,7 +204,7 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
             if let Some(owners) = h.owners.as_mut() {
                 let mut moved: Vec<String> = Vec::with_capacity(owners.len());
                 for owner in owners.drain(..) {
-                    let owner = if retired.contains(&owner) {
+                    let owner = if movable.contains(&&owner) {
                         new.to_string()
                     } else {
                         owner
@@ -171,14 +223,20 @@ async fn move_from_retired(retired: &[String], new: &str) -> Vec<String> {
     }
 
     let db = db_backend();
-    for did in retired {
+    for did in movable {
         if let Err(e) = db.move_notification_owner(did, new) {
             failed.push(format!("the notifications of {did}: {e}"));
         }
         if let Err(e) = db.move_flow_rows(did, new) {
             failed.push(format!("the flow bookkeeping of {did}: {e}"));
         }
+        if let Err(e) = db.move_agent_owned_rows(did, new) {
+            failed.push(format!(
+                "the tasks, AI sessions and billing rows of {did}: {e}"
+            ));
+        }
     }
+    drop(guards);
     failed
 }
 
@@ -193,6 +251,7 @@ pub async fn finish_moves() -> Vec<String> {
     }
     let _one_at_a_time = REKEY.lock().await;
     let new = crate::agent::did();
+    let _reservation = Destination::reserve(&new);
     move_from_retired(&retired_main_dids(), &new).await
 }
 
@@ -418,8 +477,8 @@ mod tests {
 
     async fn owners_of(uuid: &str) -> Option<Vec<String>> {
         let instance = crate::perspectives::get_perspective(uuid).unwrap();
-        let owners = instance.persisted.load().owners.clone();
-        owners
+
+        instance.persisted.load().owners.clone()
     }
 
     /// A second re-key waits until the first has moved every place, so the owners end on the

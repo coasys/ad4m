@@ -41,7 +41,7 @@ pub(super) fn fact_text(term: &Term) -> Option<String> {
 
 /// The time `timestamp` as a literal: the instant in UTC as an `xsd:dateTime`, or a string
 /// literal when the text is no RFC 3339 time.
-fn timestamp_literal(timestamp: &str) -> Literal {
+pub(crate) fn timestamp_literal(timestamp: &str) -> Literal {
     match DateTime::parse_from_rfc3339(timestamp) {
         Ok(time) => Literal::new_typed_literal(utc_text(time), xsd::DATE_TIME),
         Err(_) => Literal::new_simple_literal(timestamp),
@@ -51,7 +51,7 @@ fn timestamp_literal(timestamp: &str) -> Literal {
 /// An instant as links write a time: UTC, `Z`, milliseconds (more digits when the instant has
 /// them).
 fn utc_text(time: DateTime<FixedOffset>) -> String {
-    let precision = if time.nanosecond() % 1_000_000 == 0 {
+    let precision = if time.nanosecond().is_multiple_of(1_000_000) {
         SecondsFormat::Millis
     } else {
         SecondsFormat::AutoSi

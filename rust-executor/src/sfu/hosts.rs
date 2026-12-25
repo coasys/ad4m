@@ -504,8 +504,7 @@ mod tests {
             lan_from(lan),
         )
         .await
-        .err()
-        .expect("the port is taken on the LAN address");
+        .expect_err("the port is taken on the LAN address");
         let message = err.to_string();
         assert!(
             message.contains(&format!("SFU UDP port {port}")),
