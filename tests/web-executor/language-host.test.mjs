@@ -119,6 +119,75 @@ const cases = [
     }
     return 'the second load refused with a clear error';
   }],
+  ["a failed install's leftover work reaches no host the retry makes", async () => {
+    // An init that throws after starting background work must not leak it
+    // into the retry: the failed attempt's shim key dies with it, so work it
+    // left running — a timer here — resolves no host and can neither emit
+    // nor write through the host the next attempt got under the address.
+    const { loadFetchedLanguage } = await import(path.join(root, 'web-executor/js/local-language.ts'));
+    const emitted = [];
+    const core = {
+      ...fakeCore(),
+      language_emit_perspective_diff: (address, diff) => emitted.push([address, diff]),
+    };
+    const languageHost = {
+      registered: {},
+      register(address, module) { this.registered[address] = module; },
+      unregister(address) { delete this.registered[address]; },
+    };
+    const g = (globalThis.__leaky = { ticks: 0 });
+    const until = async (cond, ms = 2000) => {
+      const end = Date.now() + ms;
+      while (!cond()) {
+        if (Date.now() > end) throw new Error('condition not met in time');
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    try {
+      const failed = await loadFetchedLanguage(core, languageHost, 'QmLeaky',
+        `import { emitPerspectiveDiff, storagePut } from "ad4m:host";
+export async function init() {
+  globalThis.__leaky.timer = setInterval(() => {
+    globalThis.__leaky.ticks++;
+    try { emitPerspectiveDiff({ from: 'failed-attempt' }); } catch (e) { globalThis.__leaky.emit = 'fenced:' + e.message; }
+    try { storagePut('stale-key', 'stale-value'); } catch (e) { globalThis.__leaky.write = 'fenced:' + e.message; }
+  }, 10);
+  throw new Error('init failed');
+}
+export async function teardown() { globalThis.__leaky.torn = (globalThis.__leaky.torn || 0) + 1; }`,
+        '{}').then(() => 'loaded', (e) => `error: ${e.message}`);
+      if (failed !== 'error: init failed') throw new Error(`the failed attempt answered ${failed}`);
+      if (g.torn !== 1) throw new Error(`the failed attempt's teardown did not run (${g.torn})`);
+      if (languageHost.registered.QmLeaky) throw new Error('the failed attempt stayed registered');
+
+      // The retry runs a fresh module under the same address.
+      await loadFetchedLanguage(core, languageHost, 'QmLeaky', `import { storageGet } from "ad4m:host";
+export async function init() {}
+export const leak = () => storageGet('stale-key');`, '{}');
+      if (typeof languageHost.registered.QmLeaky?.leak !== 'function') {
+        throw new Error('the retry did not register its module');
+      }
+      // Its timer is still firing, so the wait proves the work ran on — and
+      // the fence, not its death, is what keeps it from the retry's host.
+      await until(() => g.ticks >= 3);
+      if (emitted.length !== 0) {
+        throw new Error(`a dead attempt's emit reached the retry: ${JSON.stringify(emitted)}`);
+      }
+      if (!/no host is registered/.test(g.emit ?? '')) {
+        throw new Error(`the dead attempt's emit was not fenced: ${g.emit}`);
+      }
+      if (!/no host is registered/.test(g.write ?? '')) {
+        throw new Error(`the dead attempt's write was not fenced: ${g.write}`);
+      }
+      if (languageHost.registered.QmLeaky.leak() !== null) {
+        throw new Error("the failed attempt's write landed in the retry's storage");
+      }
+      return 'the failed attempt kept running but reached no host';
+    } finally {
+      clearInterval(g.timer);
+      delete globalThis.__leaky;
+    }
+  }],
   ["storage file IO is scoped to the language's own directory", async () => {
     // A fetched bundle must not reach host files outside its own storage
     // directory — the `storagePath` its settings name. Native scopes it

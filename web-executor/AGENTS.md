@@ -29,15 +29,18 @@ JS calls and sends the core's `log` records to the console.
   `local-language.ts` (the `ad4m:host` implementation every loaded bundle calls, plus
   `loadLocalLanguage`/`loadFetchedLanguage` — the loader `register_language_loader` points
   at), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
-  rewritten to; `?key=<address>` keys the host lookup and gives each address its own cached
-  shim). `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
+  rewritten to; `?key=<address>#<attempt>` keys the host lookup and gives each attempt its
+  own cached shim, so work a failed init leaves running resolves no host). `new
+  Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
 - The boot seed (`config.seed`, `BootSeed` in `rust-executor/src/web/boot.rs`): the same
   keys as the native `BootstrapSeed` plus `languageSettings` (per-language settings by
   address, what the `languageSettings()` host call answers — `{"storagePath": "<dir>"}`
   gives a store language its shared dir). `languageLanguageBundle` is the trust root,
   evaluated directly at the system-language load and never fetched; the seed's system
   addresses (`agentLanguage`, `neighbourhoodLanguage`, `perspectiveLanguage`) and
-  `knownLinkLanguages` install by address through it at boot. `agent.generate` waits out
+  `knownLinkLanguages` install by address through it — not at boot but once the agent
+  exists (`agent.generate`/`agent.unlock` reach `wait_system_languages`, which starts them
+  in the background; their `init` can read the agent DID). `agent.generate` waits out
   the system load; `languageLanguageOnly` scopes it to the language language alone. A boot
   with no seed: no system languages, and install-by-address errors when asked.
 - The web RPC surface (`rust-executor/src/api/mod_wasm.rs`): `agent.*`, `perspective.*`,
@@ -81,7 +84,8 @@ JS calls and sends the core's `log` records to the console.
   (needs `build.sh node test`), `worker-socket.test.mjs` (the WebSocket surface
   `ApiClient` uses, no Wasm: `7 passed`),
   `language-host.test.mjs` (the host contract: registration, the export table, the
-  storage-path scoping), and — it also needs `cd link-server && npm run build` —
+  storage-path scoping), and — it also needs `pnpm --filter @coasys/link-server install &&
+  pnpm --filter @coasys/link-server build` —
   `language-install.test.mjs` (install by address, the trust refusals, pending-init and
   failed-init semantics, neighbourhood publish/join and link sync over the repo's
   link-server).
