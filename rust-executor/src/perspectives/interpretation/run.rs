@@ -43,6 +43,11 @@ const ZERO_BASE_NUDGE: &str = "The transcript contains items to classify.";
 /// async closure so callers can inject anything (real `AIService`, a canned
 /// script, a mock) without a live LLM.
 ///
+/// `prompt_fn` gets the attempt number and, after a parse failure, the reason
+/// the last answer was rejected ([`with_parse_feedback`] adds it to the
+/// prompt). A model that left out a required field answers the same way to an
+/// unchanged prompt, so a bare resend does not recover it.
+///
 /// This is deliberately a thin generic wrapper: it never mutates state, and it
 /// is the only place we tolerate LLM flake. Any bug in prompt assembly should
 /// fail deterministically in [`build_interpretation_input`], not here.
@@ -50,12 +55,14 @@ pub async fn retry_interpretation_parse<F, Fut>(
     mut prompt_fn: F,
 ) -> anyhow::Result<InterpretationOutput>
 where
-    F: FnMut(u8) -> Fut,
+    F: FnMut(u8, Option<String>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<String>>,
 {
     let mut last_err: Option<anyhow::Error> = None;
+    // The parse error of the previous attempt, `None` after a failed call.
+    let mut feedback: Option<String> = None;
     for attempt in 1..=INTERPRETATION_MAX_ATTEMPTS {
-        let raw = match prompt_fn(attempt).await {
+        let raw = match prompt_fn(attempt, feedback.take()).await {
             Ok(r) => r,
             Err(e) => {
                 // A prompt that does not fit the window will not fit on a
@@ -81,6 +88,9 @@ where
                     raw.len(),
                     raw.chars().take(RAW_LOG_CHARS).collect::<String>()
                 );
+                // The parse error carries serde's message and the payload
+                // length, never the payload (see `parse_error_does_not_leak_llm_payload`).
+                feedback = Some(format!("{e:#}"));
                 last_err = Some(e);
             }
         }
@@ -90,6 +100,19 @@ where
             "interpretation: failed after {INTERPRETATION_MAX_ATTEMPTS} attempts with no captured error"
         )
     }))
+}
+
+/// The prompt for one parse attempt: `prompt` itself on the first, and on a
+/// retry `prompt` plus the reason the last answer was rejected, so the model
+/// can correct that instead of repeating it.
+pub(crate) fn with_parse_feedback(prompt: &str, feedback: Option<&str>) -> String {
+    match feedback {
+        None => prompt.to_string(),
+        Some(why) => format!(
+            "{prompt}\nYour previous answer was rejected: {why}. Answer again with the JSON \
+             only, in the shape the instructions describe; every element carries `class`."
+        ),
+    }
 }
 
 /// One interpretation prompt: the request and response events, then the model
@@ -879,10 +902,10 @@ pub(super) async fn run_interpretation_once(
         // falls back, later parse retries stay there. A parsed empty answer
         // after that fallback is asked once more here, with thinking left off.
         let stick_no_thinking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut parsed = retry_interpretation_parse(|_attempt| {
+        let mut parsed = retry_interpretation_parse(|_attempt, feedback| {
             let service = service.clone();
             let task_id = task.task_id.clone();
-            let prompt = prompt.clone();
+            let prompt = with_parse_feedback(&prompt, feedback.as_deref());
             let capture = debug_response_capture.clone();
             let emit_ctx_cloned = emit_ctx.cloned();
             let stick_no_thinking = stick_no_thinking.clone();
