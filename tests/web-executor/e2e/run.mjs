@@ -102,7 +102,11 @@ async function build() {
       ...common,
       entryPoints: [path.join(here, 'connect-page.ts')],
       outfile: path.join(out, 'connect.js'),
-      tsconfig: path.join(root, 'connect/tsconfig.json'),
+      // ./tsconfig.json: connect's own + `useDefineForClassFields: false` —
+      // define semantics (esbuild's default at target es2022) shadows the
+      // accessor lit's legacy decorators register: `loading`/`port` writes
+      // would never re-render and `run-in-browser` never appears.
+      tsconfig: path.join(here, 'tsconfig.json'),
       plugins: [{
         name: 'ad4m-executor-browser',
         setup(b) {
@@ -120,7 +124,7 @@ async function build() {
       ...common,
       entryPoints: [path.join(here, 'connect-page.ts')],
       outfile: path.join(out, 'connect-pinned.js'),
-      tsconfig: path.join(root, 'connect/tsconfig.json'),
+      tsconfig: path.join(here, 'tsconfig.json'),
       define: { AD4M_EXECUTOR_DIGESTS: JSON.stringify(digests) },
       plugins: [{
         name: 'ad4m-executor-browser',
