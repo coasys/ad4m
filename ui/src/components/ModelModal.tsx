@@ -98,7 +98,7 @@ export default function ModelModal(props: { close: () => void; oldModel?: AIMode
     setAdding(true);
     setError("");
     try {
-      setDetected(await client!.ai.detectEndpoints());
+      setDetected((await client!.ai.detectEndpoints()).endpoints);
     } catch (e) {
       setError(`${e}`);
     }

@@ -400,16 +400,8 @@ pub fn check_universe_stamp(universe: Universe, source: &str) -> Result<(), Stri
     ))
 }
 
-/// A seed's `identityStore`: the store's base URL and the keys (bare Ed25519 multikeys, `z6Mk…`)
-/// its signed heads must carry. A list, so the store's key can rotate. Both are required; a
-/// field this build does not know (one a newer seed adds) is ignored, so a newer seed stays
-/// readable to an older executor.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdentityStoreSeed {
-    pub url: String,
-    pub keys: Vec<String>,
-}
+mod seed;
+pub use seed::IdentityStoreSeed;
 
 /// The store a build of `universe` uses: production's is the compiled-in one, never the loaded
 /// seed's (a seed labelled production may still name another store); development and staging

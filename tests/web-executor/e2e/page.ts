@@ -7,6 +7,8 @@ import { startWebExecutor, startTabExecutor, type WebExecutor, type TabExecutorO
 import type { Tab } from '../../../web-executor/js/multitab.ts'
 import { executorNames } from '../../../web-executor/js/identity.ts'
 import { indexedDbFileStore } from '../../../web-executor/js/file-store.ts'
+import { Ad4mClient } from '../../../core/src/index.ts'
+import type { Session } from '../../../core/src/index.ts'
 
 const WORKER_URL = new URL('./worker.js', location.href)
 // A cross-origin-isolated document (`?coi=1`) only runs a Worker whose script response
@@ -24,6 +26,7 @@ let nextId = 0
 let releaseStorage: (() => void) | null = null
 let opfsHolder: Worker | null = null
 const pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+const pushedEvents: { type: string; [k: string]: unknown }[] = []
 
 function open(): Promise<WebSocket> {
   if (socket && socket.readyState === 1) return Promise.resolve(socket)
@@ -35,7 +38,11 @@ function open(): Promise<WebSocket> {
     ws.onmessage = (event: MessageEvent) => {
       const msg = JSON.parse(event.data)
       const waiter = msg.id !== undefined ? pending.get(msg.id) : undefined
-      if (!waiter) return
+      if (!waiter) {
+        // A pushed event carries `type` and no `id` (`transcription-text`, ...).
+        if (msg.type !== undefined) pushedEvents.push(msg)
+        return
+      }
       pending.delete(msg.id)
       if (msg.error) waiter.reject(new Error(`${msg.error.code} ${msg.error.message}`))
       else waiter.resolve(msg.result)
@@ -82,10 +89,48 @@ const RELEASE_CHANNEL = 'ad4m-e2e-release'
 let releaseFlag: Int32Array | null = null
 let releaseWorker: Worker | null = null
 
+// ── Call sessions (the mesh-over-TURN case) ───────────────────────────────
+//
+// The same surface WE drives: `Ad4mClient` → `NeighbourhoodProxy.sfuConfig` +
+// `createSession` → `Session` → `MeshManager`. Everything runs in this page,
+// on this page's RTCPeerConnection — `forceIcePolicy` below wraps it, which is
+// the lever "media must go over the relay" needs.
+
+let ad4m: Ad4mClient | null = null
+let callSession: Session | null = null
+let callSelf = ''
+const callTiles = new Map<string, HTMLVideoElement>()
+
+function callClient(): Ad4mClient {
+  if (ad4m) return ad4m
+  if (!Socket) throw new Error('no executor started')
+  ad4m = new Ad4mClient('ws://web-executor.invalid', '', { webSocketImpl: Socket as any })
+  return ad4m
+}
+
+/** A video element per participant, so a page screenshot shows whose frames arrived. */
+function attachTile(participant: { participantId: string; stream: MediaStream }) {
+  if (callTiles.has(participant.participantId)) return
+  const video = document.createElement('video')
+  video.muted = true
+  video.autoplay = true
+  ;(video as any).playsInline = true
+  video.srcObject = participant.stream
+  video.dataset.peer = participant.participantId
+  video.style.cssText = 'width:320px;height:240px;background:#111;display:block'
+  const label = document.createElement('div')
+  label.textContent = participant.participantId.slice(-12)
+  label.style.cssText = 'color:#9f9;font:12px monospace'
+  const tile = document.createElement('div')
+  tile.append(video, label)
+  document.body.append(tile)
+  callTiles.set(participant.participantId, video)
+}
+
 const e2e = {
-  /** One executor in this tab (`startWebExecutor`). */
-  async single(files: string | null = 'ad4m-e2e') {
-    executor = await startWebExecutor({ files, workerUrl: WORKER_URL, logLevel: LOG_LEVEL })
+  /** One executor in this tab (`startWebExecutor`). `config` is the boot config (`iceServers`, ...). */
+  async single(files: string | null = 'ad4m-e2e', config?: object) {
+    executor = await startWebExecutor({ files, workerUrl: WORKER_URL, logLevel: LOG_LEVEL, config })
     Socket = executor.WorkerSocket as any
     return { storage: executor.storage, persistent: executor.persistent }
   },
@@ -144,6 +189,16 @@ const e2e = {
   releaseBlock: () => new BroadcastChannel(RELEASE_CHANNEL).postMessage('go'),
   /** A worker op (`storage.status`, `files.flush`, `localLanguage.load`, ...). */
   call: (name: string, args?: unknown) => (tab ? tab.call(name, args) : executor!.host.call(name, args)),
+  /** The binary utterance feed: Float32 samples to the `ai.transcriptionFeed` op — the
+   * worker-op half of `POST /api/v1/ai/transcription/feed` (connect's `makeBrowserFetch`
+   * routes to the same op). */
+  feed: (streamIds: string[], samples: number[]) => {
+    const audio = new Uint8Array(new Float32Array(samples).buffer)
+    return tab ? tab.call('ai.transcriptionFeed', { streamIds, audio })
+               : executor!.host.call('ai.transcriptionFeed', { streamIds, audio })
+  },
+  /** The pushed event frames the socket got ({type, ...payload}), in order. */
+  events: () => pushedEvents.slice(),
   rpc,
   opfsEntries,
   /**
@@ -204,6 +259,89 @@ const e2e = {
   async putStoredFile(path: string, text: string, name = 'ad4m-e2e') {
     const store = await indexedDbFileStore(executorNames(name).files)
     await store.put(path, new TextEncoder().encode(text))
+  },
+  /**
+   * Wrap `RTCPeerConnection` so every connection the SDK builds gets the given
+   * `iceTransportPolicy` — 'relay' makes only relayed candidates usable, which
+   * is what proves media can only be flowing over TURN.
+   */
+  forceIcePolicy(policy: string) {
+    const Native = globalThis.RTCPeerConnection as any
+    globalThis.RTCPeerConnection = class extends Native {
+      constructor(config: RTCConfiguration) {
+        super({ ...config, iceTransportPolicy: policy })
+      }
+    }
+    return true
+  },
+  /**
+   * Join a mesh call session on this page's executor — the path WE's call
+   * store takes (`nhProxy.sfuConfig` + `nhProxy.createSession` + `join`), on a
+   * canvas's video stream. Remote participants become <video> tiles in the
+   * page, so a screenshot shows whose media arrived.
+   */
+  async callJoin(opts: { perspectiveUuid: string; callId: string; neighbourhoodUrl: string }) {
+    const client = callClient()
+    const perspective = await client.perspective.byUUID(opts.perspectiveUuid)
+    if (!perspective) throw new Error(`no perspective ${opts.perspectiveUuid}`)
+    const nhProxy = perspective.getNeighbourhoodProxy()
+    // Exactly what WE's callPort does: read the config, hand the session all of it.
+    let sfuConfig
+    try { sfuConfig = await nhProxy.sfuConfig(opts.neighbourhoodUrl) } catch { sfuConfig = undefined }
+    callSession = await nhProxy.createSession(opts.callId, {
+      neighbourhoodUrl: opts.neighbourhoodUrl,
+      topology: 'mesh',
+      sfuConfig,
+    })
+    callSession.on('participant-joined', (p: { participantId: string; stream: MediaStream }) => attachTile(p))
+    callSession.on('participant-left', (p: { participantId: string }) => {
+      callTiles.get(p.participantId)?.closest('div')?.remove()
+      callTiles.delete(p.participantId)
+    })
+    // A canvas stream is a real video source: moving pixels at ~5 fps, labelled
+    // with the caller's DID tail so a remote tile proves whose frames they are.
+    const canvas = document.createElement('canvas')
+    canvas.width = 320; canvas.height = 240
+    const ctx = canvas.getContext('2d')!
+    const status = await client.agent.status()
+    callSelf = status?.did ?? ''
+    const draw = () => {
+      ctx.fillStyle = `hsl(${(Date.now() / 30) % 360} 70% 45%)`
+      ctx.fillRect(0, 0, 320, 240)
+      ctx.fillStyle = '#fff'
+      ctx.font = '20px monospace'
+      ctx.fillText(`me:${callSelf.slice(-8)}`, 8, 28)
+    }
+    draw()
+    const timer = setInterval(draw, 200)
+    const stream = canvas.captureStream(5)
+    stream.getTracks().forEach((t) => t.addEventListener('ended', () => clearInterval(timer)))
+    await callSession.join(stream)
+    return { did: callSelf, sfuIceServers: sfuConfig?.iceServers?.length ?? 0 }
+  },
+  /** The call's roster, per-peer connection state, transport (host/srflx/relay) and tile readiness. */
+  async callStatus() {
+    if (!callSession) return { participants: [] }
+    const participants = await Promise.all(callSession.participants.map(async (p) => ({
+      id: p.participantId,
+      agent: p.agentDid,
+      transport: await callSession!.transportOf(p.participantId),
+      video: (() => {
+        const v = callTiles.get(p.participantId)
+        return v ? { width: v.videoWidth, readyState: v.readyState } : null
+      })(),
+    })))
+    return {
+      state: callSession.getState(),
+      states: Object.fromEntries(callSession.peerStates()),
+      participants,
+    }
+  },
+  async callLeave() {
+    await callSession?.leave()
+    for (const video of callTiles.values()) video.closest('div')?.remove()
+    callTiles.clear()
+    callSession = null
   },
   persisted: () => navigator.storage.persisted(),
 }

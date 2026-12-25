@@ -18,6 +18,21 @@ pub enum ApiError {
     Unavailable(String),
 }
 
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (ApiError::BadRequest(m)
+        | ApiError::Unauthorized(m)
+        | ApiError::Forbidden(m)
+        | ApiError::NotFound(m)
+        | ApiError::NotImplemented(m)
+        | ApiError::Internal(m)
+        | ApiError::Unavailable(m)) = self;
+        f.write_str(m)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 #[derive(Serialize)]
 struct ErrorResponse {
     error: String,

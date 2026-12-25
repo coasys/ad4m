@@ -6,7 +6,6 @@
 //! forwards what its client uploaded.
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -14,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
 
-use super::http::{credentialed_http, is_transport_safe, read_capped, versioned_endpoint};
+use super::http::{credentialed_client, is_transport_safe, read_capped, versioned_endpoint};
 use super::http::{UpstreamStatus, CLEARTEXT_KEY_REFUSAL, MAX_BODY_BYTES};
 use crate::ai_service::endpoints::{request_slot, request_timeout};
 use crate::types::{AiCapability, Endpoint, ModelApiType};
@@ -37,7 +36,8 @@ pub struct TranscribeReply {
     pub content_type: String,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait RemoteTranscribe: Send + Sync {
     /// Transcribe one file with the upstream model `model`. `fields` are further form fields,
     /// sent as given (`language`, `prompt`, `response_format`, `temperature`, ...).
@@ -88,7 +88,7 @@ pub fn require_transcription(endpoint: &Endpoint) -> Result<()> {
 }
 
 pub struct OpenAiTranscribe {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     api_key: String,
     /// Fully resolved, e.g. `http://127.0.0.1:8000/v1/audio/transcriptions`.
     endpoint: String,
@@ -121,10 +121,10 @@ impl OpenAiTranscribe {
         limits: Option<Endpoint>,
     ) -> Self {
         Self {
-            // `expect`: the default client follows redirects, and would take the key along.
-            http: credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            // Kept as a `Result`, never `unwrap_or_default` (the default client follows
+            // redirects and would take the key along) and never `expect` (a panic traps
+            // the Worker): a failed build is returned by every call.
+            http: credentialed_client(timeout),
             api_key: api_key.to_string(),
             endpoint: versioned_endpoint(base_url, "audio/transcriptions"),
             streaming: AtomicU8::new(streaming::UNKNOWN),
@@ -168,7 +168,7 @@ impl OpenAiTranscribe {
             };
             call.await
         };
-        tokio::time::timeout(self.timeout, run)
+        crate::rt::time::timeout(self.timeout, run)
             .await
             .map_err(|elapsed| {
                 anyhow::Error::new(elapsed)
@@ -247,7 +247,9 @@ impl OpenAiTranscribe {
             |form, (name, value)| form.text(name, value),
         );
 
-        let mut request = self.http.post(&self.endpoint).multipart(form);
+        let mut request = super::http::usable(&self.http)?
+            .post(&self.endpoint)
+            .multipart(form);
         // A local server takes no key, and some refuse an empty `Bearer `.
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
@@ -338,7 +340,8 @@ impl OpenAiTranscribe {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteTranscribe for OpenAiTranscribe {
     async fn transcribe(
         &self,
@@ -582,7 +585,7 @@ impl TranscribeFailure {
         };
         let elapsed = error
             .chain()
-            .any(|cause| cause.is::<tokio::time::error::Elapsed>());
+            .any(|cause| cause.is::<crate::rt::time::Elapsed>());
         if elapsed || http().any(reqwest::Error::is_timeout) {
             Self::Timeout
         } else if http().next().is_none() || http().any(|e| e.is_body() || e.is_decode()) {
@@ -1059,7 +1062,7 @@ mod tests {
 
         let held = crate::ai_service::endpoints::request_slot(&capped).await;
         assert!(held.is_some());
-        let waiting = tokio::time::timeout(
+        let waiting = crate::rt::time::timeout(
             Duration::from_millis(300),
             client.transcribe("m", wav(), vec![]),
         )
@@ -1076,7 +1079,7 @@ mod tests {
         // Takes the connection and never answers.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", silent.local_addr().unwrap());
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             let mut held = Vec::new();
             while let Ok((socket, _)) = silent.accept().await {
                 held.push(socket);
@@ -1087,7 +1090,7 @@ mod tests {
         let client = OpenAiTranscribe::for_endpoint(&quick).unwrap();
         let (pieces, _) = mpsc::unbounded_channel();
 
-        let outcome = tokio::time::timeout(
+        let outcome = crate::rt::time::timeout(
             Duration::from_secs(10),
             client.transcribe_pieces("m", wav(), &pieces),
         )

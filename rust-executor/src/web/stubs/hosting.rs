@@ -23,3 +23,9 @@ pub mod tenants {
         Ok(())
     }
 }
+
+pub mod meter {
+    /// Native counts AI runs per tenant per day for `host.usage`; the web executor has no
+    /// tenants, so there is nothing to count.
+    pub fn count_ai_run(_agent_did: Option<&str>) {}
+}

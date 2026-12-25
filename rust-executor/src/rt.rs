@@ -32,11 +32,14 @@ pub mod time {
     #[cfg(not(target_arch = "wasm32"))]
     pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
     #[cfg(not(target_arch = "wasm32"))]
-    pub use tokio::time::{interval, sleep, sleep_until, timeout, Instant as TimerInstant};
+    pub use tokio::time::{
+        error::Elapsed, interval, sleep, sleep_until, timeout, timeout_at, Instant as TimerInstant,
+    };
 
     #[cfg(target_arch = "wasm32")]
     pub use crate::web::time::{
-        interval, sleep, sleep_until, timeout, Instant, SystemTime, TimerInstant, UNIX_EPOCH,
+        error::Elapsed, interval, sleep, sleep_until, timeout, timeout_at, Instant, SystemTime,
+        TimerInstant, UNIX_EPOCH,
     };
 }
 

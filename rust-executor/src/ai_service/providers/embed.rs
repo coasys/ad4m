@@ -5,11 +5,10 @@
 //! the input token count. Anthropic serves no embeddings.
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use super::http::{credentialed_http, fetch_json, is_transport_safe, versioned_endpoint};
+use super::http::{credentialed_client, fetch_json, is_transport_safe, versioned_endpoint};
 use super::ollama::ollama_root;
 use crate::types::{Endpoint, EndpointKind};
 
@@ -24,7 +23,8 @@ pub struct EmbedReply {
     pub prompt_tokens: Option<u32>,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait RemoteEmbed: Send + Sync {
     /// One request for the whole batch. Order kept.
     async fn embed(&self, model: &str, inputs: &[String]) -> Result<EmbedReply>;
@@ -41,9 +41,7 @@ pub fn embed_client(endpoint: &Endpoint) -> Result<Box<dyn RemoteEmbed>> {
         ));
     }
     let timeout = crate::ai_service::endpoints::request_timeout(endpoint, EMBED_TIMEOUT);
-    let http = credentialed_http(timeout)
-        .build()
-        .expect("the HTTP client builds");
+    let http = credentialed_client(timeout).map_err(|e| anyhow!("{e}"))?;
     let api_key = endpoint.api_key.expose().to_string();
     match endpoint.kind {
         EndpointKind::Anthropic => Err(anyhow!(
@@ -52,10 +50,12 @@ pub fn embed_client(endpoint: &Endpoint) -> Result<Box<dyn RemoteEmbed>> {
         )),
         EndpointKind::Ollama => Ok(Box::new(OllamaEmbed {
             http,
+            timeout,
             url: format!("{}/api/embed", ollama_root(&endpoint.base_url)),
         })),
         _ => Ok(Box::new(OpenAiEmbed {
             http,
+            timeout,
             api_key,
             url: versioned_endpoint(endpoint.base_url.clone(), "embeddings"),
         })),
@@ -88,11 +88,14 @@ fn check_count(vectors: &[Vec<f32>], inputs: &[String], url: &str) -> Result<()>
 
 pub struct OpenAiEmbed {
     http: reqwest::Client,
+    /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
+    timeout: std::time::Duration,
     api_key: String,
     url: String,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteEmbed for OpenAiEmbed {
     async fn embed(&self, model: &str, inputs: &[String]) -> Result<EmbedReply> {
         let mut request = self.http.post(&self.url).json(&json!({
@@ -103,7 +106,7 @@ impl RemoteEmbed for OpenAiEmbed {
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
-        let answer = fetch_json(request, &self.url, &self.api_key).await?;
+        let answer = fetch_json(request, &self.url, &self.api_key, self.timeout).await?;
         let mut items: Vec<(u64, Vec<f32>)> = answer
             .get("data")
             .and_then(Value::as_array)
@@ -137,17 +140,20 @@ impl RemoteEmbed for OpenAiEmbed {
 /// Ollama runs without credentials, so this client sends none.
 pub struct OllamaEmbed {
     http: reqwest::Client,
+    /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
+    timeout: std::time::Duration,
     url: String,
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteEmbed for OllamaEmbed {
     async fn embed(&self, model: &str, inputs: &[String]) -> Result<EmbedReply> {
         let request = self
             .http
             .post(&self.url)
             .json(&json!({ "model": model, "input": inputs }));
-        let answer = fetch_json(request, &self.url, "").await?;
+        let answer = fetch_json(request, &self.url, "", self.timeout).await?;
         let vectors: Vec<Vec<f32>> = answer
             .get("embeddings")
             .and_then(Value::as_array)

@@ -6,8 +6,8 @@ import type {
     AiDiscoverModelsParams,
     AiEndpoint,
     AiEndpointInput,
-    DetectedEndpoint,
     DiscoveredModel,
+    EndpointScan,
     LocalAiHardware,
     LocalAiInstallParams,
     LocalAiPlan,
@@ -94,8 +94,12 @@ export class AIClient {
         return this.#apiClient.call('ai.removeEndpoint', { id, cascade });
     }
 
-    /** Model servers running on the executor's machine (loopback ports). Nothing is saved. */
-    async detectEndpoints(): Promise<DetectedEndpoint[]> {
+    /**
+     * Model servers running on the executor's machine (loopback ports), with what every
+     * probe saw per `host:port` — a server the page may not read (CORS) reports `BLOCKED`.
+     * Nothing is saved.
+     */
+    async detectEndpoints(): Promise<EndpointScan> {
         return this.#apiClient.call('ai.detectEndpoints', {});
     }
 

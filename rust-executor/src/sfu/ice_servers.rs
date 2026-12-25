@@ -15,12 +15,13 @@
 //! ```
 
 use super::types::IceServer;
+use crate::rt::time::{SystemTime, UNIX_EPOCH};
 use crate::secret::Secret;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize, Serializer};
 use sha1::Sha1;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How long a minted TURN credential stays valid: one day, the value
 /// `draft-uberti-behave-turn-rest-00` recommends.

@@ -13,6 +13,9 @@ export type { EndpointKind } from "../generated/api/EndpointKind";
 export type { EndpointHealth } from "../generated/api/EndpointHealth";
 export type { EndpointState } from "../generated/api/EndpointState";
 export type { DetectedEndpoint } from "../generated/api/DetectedEndpoint";
+export type { EndpointScan } from "../generated/api/EndpointScan";
+export type { EndpointProbe } from "../generated/api/EndpointProbe";
+export type { EndpointProbeState } from "../generated/api/EndpointProbeState";
 export type { DiscoveredModel } from "../generated/api/DiscoveredModel";
 export type { AiDiscoverModelsParams } from "../generated/api/AiDiscoverModelsParams";
 // Local AI (`ai.local*`): the executor's own llama.cpp and nemo-speech runtimes.

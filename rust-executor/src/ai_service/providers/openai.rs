@@ -14,7 +14,6 @@
 //! the provider's token counts.
 
 use anyhow::{anyhow, Result};
-use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -29,7 +28,7 @@ use crate::types::{DiscoveredModel, EndpointKind};
 const REQUEST_TIMEOUT: Duration = super::http::CHAT_REQUEST_TIMEOUT;
 
 pub struct OpenAiChat {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     /// The bound given to `http`. reqwest does not return it. Tests read this
     /// so a factory change is visible without waiting out the timer.
     timeout: Duration,
@@ -61,11 +60,10 @@ impl OpenAiChat {
         timeout: Duration,
     ) -> Self {
         Self {
-            // `expect`: the default client follows redirects, so a fallback to it would
-            // drop the policy that keeps the key on the host it was set for.
-            http: super::http::credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            // Kept as a `Result`, never `unwrap_or_default` (the default client follows
+            // redirects and would drop the policy that keeps the key on its host) and never
+            // `expect` (a panic traps the Worker): a failed build is returned by every call.
+            http: super::http::credentialed_client(timeout),
             timeout,
             api_key: api_key.to_string(),
             endpoint: super::http::versioned_endpoint(base_url, "chat/completions"),
@@ -86,14 +84,15 @@ impl OpenAiChat {
     }
 
     async fn send(&self, body: &Value) -> Result<reqwest::Response> {
-        let mut request = self.http.post(&self.endpoint).json(body);
+        let mut request = super::http::usable(&self.http)?
+            .post(&self.endpoint)
+            .json(body);
         // A local server takes no key, and some refuse an empty `Bearer `.
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
-        let response = request.send().await.map_err(|e| {
-            super::http::UpstreamUnreachable::new(&self.endpoint, &e, &self.api_key)
-        })?;
+        let response =
+            super::http::send_within(request, &self.endpoint, &self.api_key, self.timeout).await?;
         if !response.status().is_success() {
             let error: anyhow::Error =
                 super::http::UpstreamStatus::read(response, &self.endpoint, &self.api_key)
@@ -392,7 +391,8 @@ impl StreamState {
     }
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl RemoteChat for OpenAiChat {
     fn supports_native_tools(&self) -> bool {
         true
@@ -468,7 +468,9 @@ impl RemoteChat for OpenAiChat {
 /// Model listing for every OpenAI-shaped kind — `GET {base}/v1/models`.
 pub struct OpenAiDiscover {
     kind: EndpointKind,
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
+    /// The client's bound, kept for `fetch_json`'s send wrap on wasm32.
+    timeout: Duration,
     api_key: String,
     base_url: Url,
 }
@@ -477,9 +479,8 @@ impl OpenAiDiscover {
     pub fn new(kind: EndpointKind, api_key: &str, base_url: Url, timeout: Duration) -> Self {
         Self {
             kind,
-            http: super::http::credentialed_http(timeout)
-                .build()
-                .expect("the HTTP client builds"),
+            http: super::http::credentialed_client(timeout),
+            timeout,
             api_key: api_key.to_string(),
             base_url,
         }
@@ -496,15 +497,16 @@ fn context_length(entry: &Value) -> Option<u32> {
         .map(|n| n.min(u64::from(u32::MAX)) as u32)
 }
 
-#[async_trait]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl Discover for OpenAiDiscover {
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>> {
         let url = super::http::versioned_endpoint(self.base_url.clone(), "models");
-        let mut request = self.http.get(&url);
+        let mut request = super::http::usable(&self.http)?.get(&url);
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
-        let json = super::http::fetch_json(request, &url, &self.api_key).await?;
+        let json = super::http::fetch_json(request, &url, &self.api_key, self.timeout).await?;
         // A 200 without the list (a gateway's error object) is no listing: the endpoint
         // would count as reachable.
         let entries = json
