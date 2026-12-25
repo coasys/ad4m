@@ -35,8 +35,8 @@ JS calls and sends the core's `log` records to the console.
   `Buffer`, and the `HTMLElement`/`document`/`customElements`/`window` stubs native's
   `language_bootstrap.js` gives each language isolate — imported for effect by
   `local-language.ts`), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
-  rewritten to; `?key=<address>` keys the host lookup and gives each address its own cached
-  shim), `worker-assets.ts` (the real URL of each file the Worker resolves beside its script,
+  rewritten to; `?key=<address>#<attempt>` keys the host lookup and gives each attempt its own
+  cached shim, so work a failed init leaves running resolves no host), `worker-assets.ts` (the real URL of each file the Worker resolves beside its script,
   for when the script is a blob: URL — how Connect loads a package or cross-origin worker.js, passed explicitly since a blob: URL is no base; the names
   come in `browser.ts`'s `assets` Worker option; `tests/web-executor/worker-assets.test.mjs`).
   `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
@@ -46,8 +46,9 @@ JS calls and sends the core's `log` records to the console.
   gives a store language its shared dir). `languageLanguageBundle` is the trust root,
   evaluated directly at the system-language load and never fetched; the seed's system
   addresses (`agentLanguage`, `neighbourhoodLanguage`, `perspectiveLanguage`) and
-  `knownLinkLanguages` install by address through it at boot, in the background, each on
-  its own install record — `agent.generate`/`unlock` do not wait on the load; a call that
+  `knownLinkLanguages` install by address through it in the background, each on its own
+  install record. The known link languages start only once the agent exists (their `init` can
+  read the agent DID). `agent.generate`/`unlock` do not wait on the load; a call that
   needs one language waits on that language's record (`wait_language_ready`, timed).
   `languageLanguageOnly` scopes it to the language language alone. A boot
   with no seed: no system languages, and install-by-address errors when asked.
@@ -99,7 +100,8 @@ JS calls and sends the core's `log` records to the console.
   (needs `build.sh node test`), `worker-socket.test.mjs` (the WebSocket surface
   `ApiClient` uses, no Wasm: `7 passed`),
   `language-host.test.mjs` (the host contract: registration, the export table, the
-  storage-path scoping), and — it also needs `cd link-server && npm run build` —
+  storage-path scoping), and — it also needs `pnpm --filter @coasys/link-server install &&
+  pnpm --filter @coasys/link-server build` —
   `language-install.test.mjs` (install by address, the trust refusals, pending-init and
   failed-init semantics, neighbourhood publish/join and link sync over the repo's
   link-server).
