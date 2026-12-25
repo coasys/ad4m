@@ -2047,11 +2047,29 @@ impl PerspectiveInstance {
             }
         }
 
-        let mut seen_rem: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut unique_removals: Vec<LinkExpression> = Vec::new();
         // A peer's removal never ends a monotonic link (#1176); dropped here
         // rather than in `persist_link_diff`, whose local callers get an error.
-        for link in drop_monotonic_removals(diff.removals).iter() {
+        let mut removals = drop_monotonic_removals(diff.removals);
+
+        // The verdicts below come from the key map without I/O: fill it for the
+        // signers first, before `persist_remote_diff` takes `persist_lock`.
+        // Held until the store has judged them (`persist_remote_diff`).
+        let signers = crate::identity::prepare_link_signers(
+            &unique_additions
+                .iter()
+                .chain(removals.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+        .await;
+        super::ingest::retain_ingestible(&mut unique_additions);
+        // Before the de-duplication: its key leaves out the proof, so an
+        // unproven removal must not shadow a proven one of the same link.
+        super::ingest::retain_ingestible(&mut removals);
+
+        let mut seen_rem: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut unique_removals: Vec<LinkExpression> = Vec::new();
+        for link in removals.iter() {
             let key_tuple = (
                 &link.author,
                 &link.timestamp,
@@ -2067,12 +2085,6 @@ impl PerspectiveInstance {
                 unique_removals.push(link.clone());
             }
         }
-
-        // The verdicts below come from the key map without I/O: fill it for the
-        // signers first, before `persist_remote_diff` takes `persist_lock`.
-        // Held until the store has judged them (`persist_remote_diff`).
-        let signers = crate::identity::prepare_link_signers(&unique_additions).await;
-        super::ingest::retain_ingestible(&mut unique_additions);
 
         #[cfg(test)]
         if let Some(hook) = self.ingest_gap_hook.lock().unwrap().take() {
