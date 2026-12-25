@@ -148,7 +148,7 @@ export async function startAgent(
     } catch {}
     await factory?.stop();
 
-    // Prefer the REST `/runtime/quit` endpoint over a raw SIGTERM here.
+    // Prefer the `runtime.quit` WS-RPC method over a raw SIGTERM here.
     // `quitExecutor` matches the shutdown pattern that the other passing
     // suites (prolog-and-literals, app, etc.) already use and falls back
     // to SIGTERM → SIGKILL on its own.

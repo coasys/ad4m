@@ -12,6 +12,7 @@
  */
 import WS from "ws";
 import { expect } from "chai";
+import sinon from "sinon";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -31,6 +32,7 @@ interface Node {
     ports: number[];
     process: ChildProcess | null;
     client: Ad4mClient;
+    adminCredential?: string;
 }
 
 /** The local test seed with the centralized agent language as the agent language. */
@@ -76,7 +78,7 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         );
         const client = new Ad4mClient(baseUrl(ports[0]), adminCredential);
         await client.agent.generate("passphrase");
-        const node = { dataPath, ports, process, client };
+        const node = { dataPath, ports, process, client, adminCredential };
         nodes.push(node);
         return node;
     }
@@ -134,7 +136,7 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
     after(async () => {
         await holder?.stop();
         for (const node of nodes) {
-            if (node.process) await quitExecutor(node.process, node.ports[0]);
+            if (node.process) await quitExecutor(node.process, node.ports[0], node.adminCredential);
             deregisterPorts(node.ports);
         }
         await store?.stop();
@@ -276,5 +278,21 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
         expect(joined.rejoin).to.equal(false);
         const fresh = await tenantSession(a);
         expect((await fresh.perspective.all()).map((p) => p.uuid)).to.not.include(perspectiveUuid);
+    });
+
+    it("quits an executor with `runtime.quit`, with and without an admin credential, and never falls back to SIGTERM", async () => {
+        const withCredential = await startNode("quit-admin", "host-tenants-quit-admin");
+        const withoutCredential = await startNode("quit-plain");
+        const warn = sinon.spy(console, "warn");
+        try {
+            for (const node of [withCredential, withoutCredential]) {
+                await quitExecutor(node.process!, node.ports[0], node.adminCredential);
+                expect(node.process!.exitCode, "the executor exited").to.not.equal(null);
+                node.process = null;
+            }
+            expect(warn.getCalls().map((c) => String(c.args[0])), "quitExecutor warnings").to.deep.equal([]);
+        } finally {
+            warn.restore();
+        }
     });
 });
