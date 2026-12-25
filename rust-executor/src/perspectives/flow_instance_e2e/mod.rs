@@ -368,10 +368,16 @@ fn walked(derived: &DerivedState) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Link timestamps are millisecond RFC3339 and the as-of gate compares them,
-/// so steps whose order matters must not land in the same millisecond.
+/// Link timestamps are millisecond RFC3339 — the signing path stamps
+/// `Utc::now()` at `SecondsFormat::Millis` — and the as-of gate compares
+/// them, so steps whose order matters must not land in the same
+/// millisecond. Wait on that clock until it reads past the millisecond the
+/// tick was entered in: the largest stamp any earlier link can carry.
 async fn tick() {
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let entered = chrono::Utc::now().timestamp_millis();
+    while chrono::Utc::now().timestamp_millis() <= entered {
+        tokio::task::yield_now().await;
+    }
 }
 
 const OWNER_RULE: &str = r#"{"n":1,"fromRole":{"className":"ns://Task","didProperty":"owner"}}"#;
