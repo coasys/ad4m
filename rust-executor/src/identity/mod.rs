@@ -74,7 +74,7 @@ static SERVICE: OnceLock<Arc<IdentityService>> = OnceLock::new();
 
 /// The resolver [`init`] started, when the module is up: the share of the service the link
 /// path needs, whichever target built it.
-fn started_resolver() -> Option<Arc<Resolver>> {
+pub(crate) fn started_resolver() -> Option<Arc<Resolver>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         SERVICE.get().map(|service| service.resolver.clone())
@@ -86,7 +86,7 @@ fn started_resolver() -> Option<Arc<Resolver>> {
 }
 
 /// The key-log cache [`init`] started, when the module is up.
-fn started_cache() -> Option<Arc<KelCache>> {
+pub(crate) fn started_cache() -> Option<Arc<KelCache>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         SERVICE.get().map(|service| service.cache.clone())
