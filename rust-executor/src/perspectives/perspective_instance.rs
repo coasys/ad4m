@@ -923,8 +923,8 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
                 .any(|r| r.class == class)
     }
 
-    fn member_count(&self, class: &str) -> Option<usize> {
-        self.store.scope_member_count(class)
+    fn member_count(&self, shape: &ModelShape) -> Option<usize> {
+        self.store.scope_member_count(shape)
     }
 
     fn edge_count(&self, parent: &str, predicate: Option<&str>, cap: usize) -> Option<usize> {
@@ -7769,16 +7769,16 @@ mod tests {
             store: &store,
             stop: EvalStop::none(),
         };
+        let shape = Arc::new(message_shape());
         assert_eq!(
-            resolver.member_count("Message"),
+            resolver.member_count(&shape),
             None,
             "a class with no rule has no count to give"
         );
 
-        let shape = Arc::new(message_shape());
         let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
         assert_eq!(
-            resolver.member_count("Message"),
+            resolver.member_count(&shape),
             None,
             "a class still building has no count to give"
         );
@@ -7790,7 +7790,70 @@ mod tests {
         store.apply_diff(&[], &links, false).unwrap();
         store.scope_index_build_now(&rule).unwrap();
         assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
-        assert_eq!(resolver.member_count("Message"), Some(5));
+        assert_eq!(resolver.member_count(&shape), Some(5));
+    }
+
+    /// A ready index reports a count only for a shape it serves: once the
+    /// class's shape leaves the retained rule behind — a required property
+    /// beside the flag, or another flag — the rule the index still counts
+    /// under is not the shape's membership, and `member_count` is `None`
+    /// rather than the old membership's number.
+    #[test]
+    fn member_count_is_none_for_a_shape_the_index_no_longer_serves() {
+        use crate::perspectives::scope_index::test_support::{flag_link, message_shape, T0};
+        use crate::perspectives::scope_index::Readiness;
+        use crate::perspectives::sparql_store::SparqlStore;
+
+        let store = SparqlStore::new(None).unwrap();
+        let cache = std::sync::RwLock::new(std::collections::HashMap::new());
+        let resolver = PerspectiveShapeResolver {
+            cache: &cache,
+            store: &store,
+            stop: EvalStop::none(),
+        };
+        let signer = TestSigner::generate();
+        let links: Vec<_> = (0..5u64)
+            .map(|i| flag_link(&signer, &format!("si://msg/{i}"), T0 + i))
+            .collect();
+        store.apply_diff(&[], &links, false).unwrap();
+        let shape = message_shape();
+        let (rule, _) = store.scope_index_register(&shape).unwrap().unwrap();
+        store.scope_index_build_now(&rule).unwrap();
+        assert_eq!(store.scope_index_readiness(&rule), Readiness::Ready);
+        assert_eq!(resolver.member_count(&shape), Some(5));
+
+        // The class's shape gained a required property: its membership is
+        // no longer the flag alone, so `scope_index_ensure` refuses it —
+        // while the retained rule, still ready, counts a membership that
+        // is not the shape's.
+        let mut tightened = message_shape();
+        tightened
+            .properties
+            .iter_mut()
+            .find(|p| p.name == "body")
+            .expect("the test shape has a body")
+            .is_required = true;
+        assert_eq!(resolver.member_count(&tightened), None);
+
+        // Another flag value is another rule: not the one the index holds.
+        let mut reflagged = message_shape();
+        reflagged
+            .properties
+            .iter_mut()
+            .find(|p| p.is_flag)
+            .expect("the test shape has a flag")
+            .initial_value = Some("si://Notice".to_string());
+        assert_eq!(resolver.member_count(&reflagged), None);
+
+        // And a shape with no flag has no rule to count under at all.
+        let mut flagless = message_shape();
+        flagless
+            .properties
+            .iter_mut()
+            .find(|p| p.is_flag)
+            .expect("the test shape has a flag")
+            .is_flag = false;
+        assert_eq!(resolver.member_count(&flagless), None);
     }
 
     /// `online_agents` reports co-located managed users with the same

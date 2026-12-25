@@ -323,7 +323,7 @@ async fn parent_scope_plan_times() {
         edges: usize,
     }
     impl ShapeResolver for Counted {
-        fn member_count(&self, _: &str) -> Option<usize> {
+        fn member_count(&self, _: &ModelShape) -> Option<usize> {
             Some(self.members)
         }
         fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {
@@ -435,7 +435,7 @@ async fn refused_parent_scope_plan_times() {
         fn has_type_rule(&self, _: &str) -> bool {
             false
         }
-        fn member_count(&self, _: &str) -> Option<usize> {
+        fn member_count(&self, _: &ModelShape) -> Option<usize> {
             Some(self.0)
         }
         fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {

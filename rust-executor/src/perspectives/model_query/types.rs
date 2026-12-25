@@ -1083,11 +1083,13 @@ pub trait ShapeResolver: Send + Sync {
         true
     }
 
-    /// How many members `class` has, when the store answers exactly and
-    /// cheaply (a ready scope index's count). `None` when unknown — the
-    /// class has no ready index — so a plan choice that needs the member
-    /// side's size must not guess.
-    fn member_count(&self, _class: &str) -> Option<usize> {
+    /// How many members `shape`'s class has, when the store answers exactly
+    /// and cheaply: a ready scope index's count of *this shape's* members —
+    /// not a rule a changed class left behind, whose count is of another
+    /// membership. `None` when unknown — the class has no ready index the
+    /// shape can use — so a plan choice that needs the member side's size
+    /// must not guess.
+    fn member_count(&self, _shape: &ModelShape) -> Option<usize> {
         None
     }
 

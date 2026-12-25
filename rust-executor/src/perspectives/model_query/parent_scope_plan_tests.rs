@@ -49,7 +49,7 @@ struct Counted {
     edges: usize,
 }
 impl ShapeResolver for Counted {
-    fn member_count(&self, _: &str) -> Option<usize> {
+    fn member_count(&self, _: &ModelShape) -> Option<usize> {
         Some(self.members)
     }
     fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {
@@ -83,7 +83,7 @@ struct EdgeCounted {
     calls: std::sync::atomic::AtomicUsize,
 }
 impl ShapeResolver for EdgeCounted {
-    fn member_count(&self, _: &str) -> Option<usize> {
+    fn member_count(&self, _: &ModelShape) -> Option<usize> {
         Some(0)
     }
     fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {

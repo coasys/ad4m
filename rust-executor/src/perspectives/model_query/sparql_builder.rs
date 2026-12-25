@@ -1256,7 +1256,7 @@ pub(super) fn build_query_patterns(
     let member_binds_source = !member.text.trim().is_empty();
     let probe = member_binds_source
         && !parent_edges.is_empty()
-        && match resolver.and_then(|r| r.member_count(&shape.target_class)) {
+        && match resolver.and_then(|r| r.member_count(shape)) {
             Some(members) => {
                 // The cost rule: the probe is ~40 µs a member row, the join
                 // ~4 µs a parent edge — probe while the member side is
@@ -3954,7 +3954,7 @@ mod parent_scope_tests {
         edges: usize,
     }
     impl ShapeResolver for Counted {
-        fn member_count(&self, _: &str) -> Option<usize> {
+        fn member_count(&self, _: &ModelShape) -> Option<usize> {
             Some(self.members)
         }
         fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {
@@ -3976,7 +3976,7 @@ mod parent_scope_tests {
         fn has_type_rule(&self, _: &str) -> bool {
             false
         }
-        fn member_count(&self, _: &str) -> Option<usize> {
+        fn member_count(&self, _: &ModelShape) -> Option<usize> {
             Some(self.members)
         }
         fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {

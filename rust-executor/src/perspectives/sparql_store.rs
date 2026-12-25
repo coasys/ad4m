@@ -439,7 +439,7 @@ use super::scope_index::build::{self, BuildMark, BuildProgress, BuildState};
 use super::scope_index::import::{index_import, link_candidates, Candidates};
 use super::scope_index::writer::{ClassRule, QuadReader, ScopeDelta, VerifiedDiff};
 use super::scope_index::ClassId;
-use super::scope_index::{Readiness, Scope, ScopeIndex, ScopeReader};
+use super::scope_index::{Readiness, ScopeIndex, ScopeReader};
 
 /// Scope membership and link changes from a single committed diff.
 pub struct DiffResult {
@@ -3201,18 +3201,25 @@ impl SparqlStore {
             .cloned()
     }
 
-    /// The number of `class`'s members in the scope index, when the index
-    /// knows them (a ready rule for the class): `None` when there is no
-    /// ready index to ask — no rule, or the build is still running.
-    pub(crate) fn scope_member_count(&self, class: &str) -> Option<usize> {
-        let rule = self.scope_index_rule(class)?;
-        if self.scope_index_readiness(&rule) != Readiness::Ready {
+    /// The number of `shape`'s members in the scope index, when the index
+    /// knows them: the shape's own membership rule (see
+    /// [`ClassRule::from_shape`]) is still the class's installed rule, the
+    /// index still serves the shape's queries (see
+    /// [`index_serves`](super::model_query::index_path::index_serves)) — the
+    /// same bar `scope_index_ensure` sets — and its build is done. `None`
+    /// when no index answers for the shape: without the rule check, a class
+    /// that kept a rule the shape moved off would answer that other
+    /// membership's count, and the plan would pick the probe it sizes.
+    pub(crate) fn scope_member_count(&self, shape: &ModelShape) -> Option<usize> {
+        let rule = ClassRule::from_shape(shape)?;
+        if self.scope_index_rule(&rule.class).as_ref() != Some(&rule)
+            || self.scope_index_readiness(&rule) != Readiness::Ready
+            || !super::model_query::index_path::index_serves(shape, &rule)
+        {
             return None;
         }
         self.scope_reader()
-            .count(&Scope::Class {
-                class: class.to_string(),
-            })
+            .count(&rule.class_scope())
             .ok()
             .map(|n| n.max(0) as usize)
     }
