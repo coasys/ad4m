@@ -31,7 +31,9 @@ impl PerspectiveInstance {
         if told == Some(agents.as_slice()) {
             return Some(agents);
         }
-        log::info!("Setting local agents for link language: {:?}", agents);
+        // The list grows with the members and goes out on every join: only its size at info.
+        log::info!("Setting {} local agents for link language", agents.len());
+        log::debug!("Local agents for link language: {:?}", agents);
         match language.set_local_agents(agents.clone()).await {
             Ok(_) => Some(agents),
             Err(e) => {
