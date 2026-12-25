@@ -14,7 +14,7 @@ use crate::perspectives::scope_index::test_support::{
 };
 use crate::perspectives::scope_index::Readiness;
 use crate::perspectives::sparql_store::type_index::TypeRules;
-use crate::perspectives::sparql_store::{EvalStop, SparqlStore, EDGE_COUNT_CANCEL};
+use crate::perspectives::sparql_store::{EvalStop, SparqlStore, EDGE_COUNT_CANCEL_AT};
 use crate::perspectives::subject_classes_of::class_rules;
 use serde_json::Value;
 use std::sync::Arc;
@@ -484,11 +484,42 @@ fn a_stopped_eval_ends_the_parent_edge_count_early() {
     );
 
     let stop = EvalStop::none();
-    EDGE_COUNT_CANCEL.with(|c| c.set(true));
+    EDGE_COUNT_CANCEL_AT.with(|c| c.set(Some(150)));
     assert_eq!(
         store.parent_edge_count(&stop, PARENT, Some(HOLDS), 1000),
         None,
         "a stopped eval's count answers as uncountable"
+    );
+    assert!(stop.is_stopped(), "the armed stop did not fire mid-scan");
+}
+
+/// The count also misses a stop it never meets a chunk check for: an empty
+/// scan never enters the loop, and a stop that fires after the last check
+/// a short scan reaches leaves the loop answering `Some` under a fired
+/// stop. `parent_edge_count` reads the stop once more before it answers.
+#[test]
+fn a_stopped_eval_ends_a_short_parent_edge_count_too() {
+    let store = SparqlStore::new(None).unwrap();
+    let me = TestSigner::generate();
+    let links: Vec<_> = (0..300u64)
+        .map(|i| signed(&me, PARENT, HOLDS, &format!("{ITEM}{i}"), T0 + i))
+        .collect();
+    store.apply_diff(&[], &links, false).unwrap();
+
+    // Fired before the count: an empty scan never enters the loop.
+    assert_eq!(
+        store.parent_edge_count(&EvalStop::cancelled(), "m://empty", Some(HOLDS), 10),
+        None,
+        "a fired stop ends even a count whose scan sees no rows"
+    );
+
+    // Fired past the last chunk check the 300-row scan reaches (256).
+    let stop = EvalStop::none();
+    EDGE_COUNT_CANCEL_AT.with(|c| c.set(Some(280)));
+    assert_eq!(
+        store.parent_edge_count(&stop, PARENT, Some(HOLDS), 1000),
+        None,
+        "a stop past the scan's last chunk check still ends the count"
     );
     assert!(stop.is_stopped(), "the armed stop did not fire mid-scan");
 }

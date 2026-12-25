@@ -2807,10 +2807,11 @@ fn consume_segment(
 #[cfg(test)]
 thread_local! {
     /// Arms the next [`SparqlStore::parent_edge_count`] on this thread to fire
-    /// the stop it counts under once the scan is past its first check, so a
-    /// test ends the count mid-scan rather than at entry.
-    pub(crate) static EDGE_COUNT_CANCEL: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// the stop it counts under once its scan has counted past the armed row
+    /// — `Some(0)` at the first row — so a test ends the count mid-scan or
+    /// past its last chunk check rather than at entry.
+    pub(crate) static EDGE_COUNT_CANCEL_AT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl SparqlStore {
@@ -3246,22 +3247,27 @@ impl SparqlStore {
             None,
             Some(GraphNameRef::DefaultGraph),
         ) {
-            if count.is_multiple_of(128) {
-                #[cfg(test)]
-                if count > 0 && EDGE_COUNT_CANCEL.with(|c| c.replace(false)) {
-                    stop.cancel();
-                }
-                if stop.is_stopped() {
-                    return None;
-                }
+            if count.is_multiple_of(128) && stop.is_stopped() {
+                return None;
             }
             if quad.is_err() {
                 return None;
             }
             count += 1;
+            #[cfg(test)]
+            if EDGE_COUNT_CANCEL_AT
+                .with(|c| c.get())
+                .is_some_and(|armed| count > armed)
+            {
+                EDGE_COUNT_CANCEL_AT.with(|c| c.set(None));
+                stop.cancel();
+            }
             if count >= cap {
                 break;
             }
+        }
+        if stop.is_stopped() {
+            return None;
         }
         Some(count)
     }
