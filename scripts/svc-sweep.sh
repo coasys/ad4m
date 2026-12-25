@@ -22,6 +22,18 @@
 # load result then has a `passive` block: per child CPU, loop figures, events got against the
 # expected count (every link the active members wrote into the shared spaces). Not with
 # SVC_SWEEP_LISTEN_ACTIVE_ONLY=1.
+# Client profile (read by the test; default is the worst case: every member online, watching
+# `link-added` on every perspective, active members writing every 200 ms):
+#   SVC_SWEEP_WATCH_OPEN=<k>     each member watches `link-added` only on k shared spaces (member i: spaces
+#                                i, i+1, ... mod the number of spaces, so members spread evenly) and on its
+#                                private perspectives, with the per-perspective watch of the SDK
+#                                (`on(..., { perspective })`). Active members then write only into the
+#                                perspectives they watch (a round waits for its own event). Works with
+#                                SVC_SWEEP_PASSIVE_PROCS; the expected event count is then per member.
+#   SVC_SWEEP_ONLINE_SHARE=<f>   only this share of the members keeps a client open in the load (the active
+#                                members always do); the others close their clients and watch nothing.
+#   SVC_SWEEP_THINK_MS=<ms>      pause between the rounds of an active member (default 200).
+# The point file records the values under `profile` and the executor's open connections at the load start.
 set -u
 out="${1:?usage: svc-sweep.sh <out-dir> <spec>...}"
 shift

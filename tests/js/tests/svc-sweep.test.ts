@@ -21,11 +21,11 @@
 import * as chai from "chai";
 import os from "node:os";
 import { monitorEventLoopDelay, performance as perfHooks } from "node:perf_hooks";
-import { Link } from "@coasys/ad4m";
+import { Link, type PerspectiveProxy } from "@coasys/ad4m";
 import { sleep } from "../utils/utils";
 import { cpuPercent, percentile } from "../helpers/agent-scale.js";
 import { ADMIN_CREDENTIAL, activeCount, parseTopology, readTopology, sampleProcs, type Topology } from "../helpers/svc/topology";
-import { TenantDriver, newCallLog, runLoad } from "../helpers/svc/tenants";
+import { THINK_MS, TenantDriver, newCallLog, runLoad } from "../helpers/svc/tenants";
 import { setupSharedSpaces } from "../helpers/svc/shared";
 import { startPassiveProcs, type PassiveProcs } from "../helpers/svc/passive";
 import { RunSampler, eventCensus, folderSize, sampleEstablished, sampleOwnConnections, startSweepHost, threadCpuWindow, writePoint, type SweepHost, type RestartTiming, type ThreadGroup } from "../helpers/svc/sweep";
@@ -51,6 +51,12 @@ const EVENT_CENSUS = process.env.SVC_SWEEP_EVENT_CENSUS === "1";
 const LISTEN_ACTIVE_ONLY = process.env.SVC_SWEEP_LISTEN_ACTIVE_ONLY === "1";
 /** SVC_SWEEP_PASSIVE_PROCS=<n>: the passive members' clients (they watch `link-added` and count) run in n child processes. */
 const PASSIVE_PROCS = Number(process.env.SVC_SWEEP_PASSIVE_PROCS ?? 0);
+/** SVC_SWEEP_WATCH_OPEN=<k>: an online member watches `link-added` only on k shared spaces (its open ones) and its private perspectives; unset: on every perspective. */
+const WATCH_OPEN = process.env.SVC_SWEEP_WATCH_OPEN === undefined ? null : Number(process.env.SVC_SWEEP_WATCH_OPEN);
+/** SVC_SWEEP_ONLINE_SHARE=<f>: only this share of the members keeps a client open in the load; the others are offline (their clients are closed). The active members are always online. */
+const ONLINE_SHARE = Number(process.env.SVC_SWEEP_ONLINE_SHARE ?? 1);
+/** SVC_SWEEP_THINK_MS=<ms>: the pause between the rounds of an active member. */
+const THINK = Number(process.env.SVC_SWEEP_THINK_MS ?? THINK_MS);
 const CLOCK_TICKS_PER_SECOND = 100;
 
 const topology: Topology = process.env.SVC_TOPOLOGY ? readTopology(process.env.SVC_TOPOLOGY) : parseTopology('{"isolation":"shared-process"}');
@@ -128,7 +134,12 @@ describe("Svc sweep: one point", function () {
       const seedStart = performance.now();
       if (PASSIVE_PROCS > 0 && LISTEN_ACTIVE_ONLY) throw new Error("SVC_SWEEP_PASSIVE_PROCS needs passive members that watch: unset SVC_SWEEP_LISTEN_ACTIVE_ONLY");
       // With child processes the passive drivers do not watch here: their children do.
-      drivers = host.tenants.map((t, i) => new TenantDriver({ label: t.label, client: t.client }, i, i < activeCount(topology) || (!LISTEN_ACTIVE_ONLY && PASSIVE_PROCS === 0)));
+      const activeN = activeCount(topology);
+      // Members with an index below onlineN are online; the active ones come first and are always online.
+      const onlineN = Math.min(topology.tenants, Math.max(activeN, Math.ceil(ONLINE_SHARE * topology.tenants)));
+      if (WATCH_OPEN !== null && (!Number.isInteger(WATCH_OPEN) || WATCH_OPEN < 0 || WATCH_OPEN > topology.sharedSpaces.spaces)) throw new Error(`SVC_SWEEP_WATCH_OPEN=${WATCH_OPEN} must be 0..${topology.sharedSpaces.spaces} (the shared spaces)`);
+      // With WATCH_OPEN the watches go out after the shared spaces exist (`watchOpen`), not here.
+      drivers = host.tenants.map((t, i) => new TenantDriver({ label: t.label, client: t.client }, i, WATCH_OPEN === null && i < onlineN && (i < activeN || (!LISTEN_ACTIVE_ONLY && PASSIVE_PROCS === 0))));
       await guarded(Promise.all(drivers.map(async (d, ti) => {
         for (let p = 0; p < topology.perspectivesPerTenant; p++) {
           const perspective = await d.handle.client.perspective.add(`svc-sweep ${d.handle.label} #${p}`);
@@ -156,9 +167,25 @@ describe("Svc sweep: one point", function () {
         body.totalLinks = topology.tenants * topology.perspectivesPerTenant * LINKS + shared * LINKS;
       }
 
+      // Member i's open shared spaces: k spaces from i on, so the members spread evenly over the spaces.
+      const privateN = topology.perspectivesPerTenant;
+      const openShared = (i: number): PerspectiveProxy[] => Array.from({ length: WATCH_OPEN ?? shared }, (_, j) => drivers[i].perspectives[privateN + ((i + j) % shared)]);
+      if (WATCH_OPEN !== null) {
+        for (let i = 0; i < onlineN; i++) {
+          if (i < activeN || (!LISTEN_ACTIVE_ONLY && PASSIVE_PROCS === 0)) drivers[i].watchOpen([...drivers[i].perspectives.slice(0, privateN), ...openShared(i)]);
+        }
+      }
+      // The offline members close their clients: no socket of theirs stays open in the load.
+      for (let i = onlineN; i < drivers.length; i++) drivers[i].handle.client.close();
+      body.profile = { watchOpen: WATCH_OPEN, onlineShare: ONLINE_SHARE, thinkMs: THINK, members: topology.tenants, online: onlineN, active: activeN, sharedSpaces: shared };
+
       if (PASSIVE_PROCS > 0) {
         stage = "passive";
-        const passiveMembers = host.tenants.slice(activeCount(topology)).map((t) => ({ label: t.label, token: t.token }));
+        const passiveMembers = host.tenants.slice(activeN, onlineN).map((t, k) => ({
+          label: t.label,
+          token: t.token,
+          watch: WATCH_OPEN === null ? undefined : [...drivers[activeN + k].perspectives.slice(0, privateN), ...openShared(activeN + k)].map((p) => p.uuid),
+        }));
         passive = await guarded(startPassiveProcs(host.port, passiveMembers, PASSIVE_PROCS));
         body.passivePids = passive.pids;
       }
@@ -219,6 +246,8 @@ describe("Svc sweep: one point", function () {
       }
 
       stage = "load";
+      // Sockets the executor holds open as the load starts (every member's connections, both directions of one link count once).
+      (body.profile as Record<string, unknown>).connectionsAtLoad = sampleEstablished(host.port);
       const active = drivers.slice(0, activeCount(topology));
       const loadTicksBefore = sampleProcs([hostPid]).cpuTicks;
       const loadStart = performance.now();
@@ -229,7 +258,7 @@ describe("Svc sweep: one point", function () {
       await passive?.mark();
       // SVC_SWEEP_THREADS=1: the CPU of each executor thread over the load window too.
       const loadThreads = THREAD_SAMPLES ? threadCpuWindow(hostPid, topology.durationSecs, 2000) : null;
-      const rounds = await guarded(runLoad(active, topology.durationSecs, calls));
+      const rounds = await guarded(runLoad(active, topology.durationSecs, calls, THINK));
       if (loadThreads) body.loadThreads = await guarded(loadThreads);
       loopDelay.disable();
       const elu = perfHooks.eventLoopUtilization(eluBefore);
@@ -250,9 +279,13 @@ describe("Svc sweep: one point", function () {
         cpuPct: cpuPercent(loadTicksBefore, sampleProcs([hostPid]).cpuTicks, loadSecs, CLOCK_TICKS_PER_SECOND),
       };
       if (passive) {
-        // Every passive member owns every shared space: it hears each link the active members wrote into them.
-        const sharedUuids = new Set(shared > 0 ? drivers[0].perspectives.slice(-shared).map((p) => p.uuid) : []);
-        const expected = active.reduce((n, d) => n + [...d.written].filter(([uuid]) => sharedUuids.has(uuid)).reduce((m, [, k]) => m + k, 0), 0);
+        // A passive member hears each link the active members wrote into the shared spaces it watches (all of them without WATCH_OPEN); its own private perspectives get no writes.
+        const writtenIn = new Map<string, number>();
+        for (const d of active) for (const [uuid, n] of d.written) writtenIn.set(uuid, (writtenIn.get(uuid) ?? 0) + n);
+        const expected = Array.from({ length: onlineN - activeN }, (_, k) => {
+          const spaces = shared > 0 ? openShared(activeN + k) : [];
+          return spaces.reduce((n, p) => n + (writtenIn.get(p.uuid) ?? 0), 0);
+        });
         body.passive = await guarded(passive.report(expected, 20_000));
       }
       body.calls = { read: stats(calls.ms.read), write: stats(calls.ms.write), subscribe: stats(calls.ms.subscribe), failures: calls.failures };

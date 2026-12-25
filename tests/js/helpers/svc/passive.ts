@@ -25,8 +25,8 @@ export interface ChildSnap {
 export interface PassiveReport {
   procs: number;
   members: number;
-  /** Events one passive member should get in the window: the links written into the shared spaces. */
-  expectedPerMember: number;
+  /** Events the passive members should get in the window: per member the links written into the spaces it watches. Least and most of one member, and the sum. */
+  expected: { min: number; max: number; total: number };
   /** Per child: members, CPU of the window (% of one core), loop figures, events got in total and the least/most of one member. */
   children: { pid: number; members: number; cpuPct: number; loopUtilisation: number; loopDelayMs: ChildSnap["loopDelayMs"]; rssMib: number; events: number; minPerMember: number; maxPerMember: number }[];
   /** Members that got fewer or more events than expected, after waiting for the last ones. */
@@ -40,7 +40,7 @@ export interface PassiveProcs {
   /** Starts the window of the counts and the CPU. */
   mark(): Promise<void>;
   /** The report at the end of the window; waits (up to `waitMs`) for events still on the way. */
-  report(expectedPerMember: number, waitMs: number): Promise<PassiveReport>;
+  report(expected: number[], waitMs: number): Promise<PassiveReport>;
   stop(): Promise<void>;
 }
 
@@ -58,7 +58,7 @@ class Child {
 }
 
 /** Splits `members` over `procs` children, starts them and returns when every client watches. */
-export async function startPassiveProcs(port: number, members: { label: string; token: string }[], procs: number): Promise<PassiveProcs> {
+export async function startPassiveProcs(port: number, members: { label: string; token: string; watch?: string[] }[], procs: number): Promise<PassiveProcs> {
   const children: Child[] = [];
   const share = Math.ceil(members.length / procs);
   for (let c = 0; c < procs; c++) {
@@ -83,11 +83,13 @@ export async function startPassiveProcs(port: number, members: { label: string; 
     mark: async () => {
       await Promise.all(children.map((c) => c.ask({ cmd: "mark" }, "marked")));
     },
-    report: async (expectedPerMember, waitMs) => {
+    report: async (expected, waitMs) => {
+      // The children hold consecutive slices of the members, so the snaps in child order line up with `expected`.
+      const wrong = (s: ChildSnap[]) => s.flatMap((x) => x.counts).filter((n, i) => n !== expected[i]).length;
       const first = await Promise.all(children.map((c) => c.ask<ChildSnap & { type: string }>({ cmd: "snap" }, "snap")));
       let snaps = first;
       const t0 = performance.now();
-      const complete = (s: ChildSnap[]) => s.every((x) => x.counts.every((n) => n === expectedPerMember));
+      const complete = (s: ChildSnap[]) => wrong(s) === 0;
       while (!complete(snaps) && performance.now() - t0 < waitMs) {
         await new Promise((r) => setTimeout(r, 100));
         snaps = await Promise.all(children.map((c) => c.ask<ChildSnap & { type: string }>({ cmd: "snap" }, "snap")));
@@ -96,7 +98,7 @@ export async function startPassiveProcs(port: number, members: { label: string; 
       return {
         procs: children.length,
         members: children.reduce((n, c) => n + c.members, 0),
-        expectedPerMember,
+        expected: { min: Math.min(...expected), max: Math.max(...expected), total: expected.reduce((a, b) => a + b, 0) },
         // CPU, loop and rss are from the first snapshot, taken at the end of the load.
         children: children.map((c, i) => ({
           pid: c.proc.pid!,
@@ -109,7 +111,7 @@ export async function startPassiveProcs(port: number, members: { label: string; 
           minPerMember: Math.min(...snaps[i].counts),
           maxPerMember: Math.max(...snaps[i].counts),
         })),
-        membersWrong: snaps.flatMap((s) => s.counts).filter((n) => n !== expectedPerMember).length,
+        membersWrong: wrong(snaps),
         settleMs,
       };
     },

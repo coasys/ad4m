@@ -3,7 +3,7 @@
  * clients of some passive members: each client connects with its member's token, watches
  * `link-added` and counts the events it gets. It does nothing else. The parent drives it over IPC:
  *
- *   {cmd:"init", port, members:[{label, token}]}  -> {type:"ready"} when every watch is applied
+ *   {cmd:"init", port, members:[{label, token, watch?}]}  -> {type:"ready"} when every watch is applied
  *   {cmd:"mark"}                                  starts the window (counts and CPU are taken from here)
  *   {cmd:"snap"}                                  -> {type:"snap", counts, cpuUserMs, cpuSystemMs, ...}
  *   {cmd:"exit"}                                  closes the clients and exits
@@ -30,9 +30,12 @@ async function init({ port, members }) {
       if (i >= members.length) return;
       const client = new Ad4mClient(`http://127.0.0.1:${port}`, members[i].token);
       clients.push(client);
-      client.on("link-added", () => {
+      // `watch`: the uuids of the perspectives this member watches (as a perspective proxy does); without it, every perspective.
+      const count = () => {
         counts[i]++;
-      });
+      };
+      if (members[i].watch) for (const perspective of members[i].watch) client.on("link-added", count, { perspective });
+      else client.on("link-added", count);
       // The watch goes out ahead of this call, so its reply means the executor applied the watch.
       await client.agent.status();
     }

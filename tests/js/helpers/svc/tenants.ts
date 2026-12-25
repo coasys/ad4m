@@ -52,13 +52,30 @@ export class TenantDriver {
   /** Links this tenant wrote, by perspective uuid, in the rounds that completed (what its co-owners' `link-added` watchers should hear). */
   readonly written = new Map<string, number>();
 
+  /**
+   * The perspectives the rounds rotate over. Null: all of `perspectives`. `watchOpen` sets it to the
+   * perspectives the tenant watches, because a round waits for its own event.
+   */
+  private rotation: PerspectiveProxy[] | null = null;
+
   /** `listen` false: the tenant never asks for `link-added`, so the executor sends it none. */
   constructor(readonly handle: TenantHandle, readonly index: number, listen = true) {
-    if (!listen) return;
-    handle.client.on("link-added", (event) => {
-      const done = this.waiting.get(String(event.link.data.target));
-      if (done) done();
-    });
+    if (listen) handle.client.on("link-added", this.onAdded);
+  }
+
+  private onAdded = (event: { link: { data: { target: unknown } } }): void => {
+    const done = this.waiting.get(String(event.link.data.target));
+    if (done) done();
+  };
+
+  /**
+   * Watches `link-added` on the given perspectives only, the way a perspective proxy of the SDK
+   * does (`on(..., { perspective })`): the executor sends this tenant the events of those
+   * perspectives and no others. The rounds then rotate over the same perspectives.
+   */
+  watchOpen(open: readonly PerspectiveProxy[]): void {
+    for (const perspective of open) this.handle.client.on("link-added", this.onAdded, { perspective: perspective.uuid });
+    this.rotation = [...open];
   }
 
   /** Opens `count` perspectives and writes `links` links into each, in batches. */
@@ -82,7 +99,8 @@ export class TenantDriver {
   /** One round on a perspective: a write, a read and an event, each timed into `log`. */
   async round(log: CallLog, round: number): Promise<void> {
     if (this.perspectives.length === 0) throw new Error(`${this.handle.label} has no perspective to drive: perspectivesPerTenant is 0`);
-    const perspective = this.perspectives[round % this.perspectives.length];
+    const rotation = this.rotation ?? this.perspectives;
+    const perspective = rotation[round % rotation.length];
     await timedInto(log, "write", async () => {
       await perspective.addLinks(this.batch(LINK_BATCH));
       this.written.set(perspective.uuid, (this.written.get(perspective.uuid) ?? 0) + LINK_BATCH);
@@ -128,14 +146,14 @@ async function timedInto(log: CallLog, cls: CallClass, call: () => Promise<unkno
  * Runs rounds of every driver in `active` for `seconds`, each driver on its own loop with
  * `THINK_MS` between its rounds. The deadline is a duration of the load, not a wait for a state.
  */
-export async function runLoad(active: readonly TenantDriver[], seconds: number, log: CallLog): Promise<number> {
+export async function runLoad(active: readonly TenantDriver[], seconds: number, log: CallLog, thinkMs = THINK_MS): Promise<number> {
   const end = performance.now() + seconds * 1000;
   let rounds = 0;
   await Promise.all(active.map(async (driver) => {
     for (let r = 0; performance.now() < end; r++) {
       await driver.round(log, r);
       rounds++;
-      await sleep(THINK_MS);
+      await sleep(thinkMs);
     }
   }));
   return rounds;
