@@ -1269,6 +1269,13 @@ impl Resolver {
         }
     }
 
+    /// The backend this resolver refreshes key logs through — the agent-language
+    /// backend on every target: stored-proof verification hands it to
+    /// `verify_expression` so a stale cached log can be refreshed once.
+    pub fn backend(&self) -> &dyn IdentityBackend {
+        self.backend.as_ref()
+    }
+
     /// Fills the key map for the signers of links about to be checked: each `(did:key,
     /// anchor)` once. A listed signer's log is refreshed from the store when it last was more
     /// than [`ADMIT_FRESHNESS`] ago, whatever the link's anchor: a cached head admits a key
@@ -1284,13 +1291,6 @@ impl Resolver {
     /// The returned hold keeps every signer of the batch pending in the key map
     /// ([`KeyMap::hold`]) until it drops: keep it until the batch's links are judged, so a key
     /// the batch got no answer for is `CantCheck` however long the prepare took.
-    /// The backend this resolver refreshes key logs through — the agent-language
-    /// backend on every target: stored-proof verification hands it to
-    /// `verify_expression` so a stale cached log can be refreshed once.
-    pub fn backend(&self) -> &dyn IdentityBackend {
-        self.backend.as_ref()
-    }
-
     pub async fn prepare(&self, signers: &[(String, Option<u64>)]) -> PendingHold {
         self.prepare_at(signers, super::now()).await
     }
