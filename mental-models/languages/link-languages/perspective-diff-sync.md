@@ -17,7 +17,7 @@
    - for each peer revision that differs, zome `pull({hash, is_scribe})`. A fast-forward applies at once; a merge only on the scribe;
    - report `Synced` or `LinkLanguageInstalledButNotSynced` (more distinct peer revisions differ from its own than match it).
 4. Pulled diffs go to the executor through `linkSyncAddCallback`.
-5. Telepresence (`set_online_status`, `get_active_agents` then `get_agents_status`, `send_signal`, `send_broadcast`) uses Holochain remote signals; `recv_remote_signal` in the zome forwards them to the language.
+5. Telepresence (`set_online_status`, `get_active_agents` then `get_agents_status`, `send_signal`, `send_broadcast`) uses Holochain remote signals; `recv_remote_signal` in the zome forwards them to the language. The cell holds one status for the node. `get_online_status` names the author of the newest status as its DID, because every member of the node shares the cell and the first DID linked to the agent key can be any member. It uses that first DID only when the node has no status yet.
 
 </details>
 
