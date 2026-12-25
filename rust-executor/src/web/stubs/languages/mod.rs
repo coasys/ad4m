@@ -111,7 +111,13 @@ impl LanguageController {
             // that needs one language waits on that language's own record
             // (`wait_language_ready`), never on the whole load. The load's
             // per-language failures surface as `boot-progress` events and at
-            // the calls that need the failed language.
+            // the calls that need the failed language. The seed's known link
+            // languages start once the agent this call just made exists:
+            // `wait_system_languages` waits the load's record, then installs
+            // them (`start_known_link_languages`).
+            crate::rt::spawn(async {
+                let _ = crate::language_host::install::wait_system_languages().await;
+            });
             Ok(())
         }
     }
