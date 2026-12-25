@@ -134,22 +134,7 @@ impl PerspectiveInstance {
             }
             cache.generation
         };
-        let classes: BTreeSet<String> = self
-            .sparql_store
-            .admitted_shared()
-            .query_links(
-                &EvalStop::none(),
-                None,
-                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
-                Some(SUBJECT_CLASS),
-                None,
-                None,
-                None,
-            )?
-            .into_iter()
-            .filter(|l| l.counts())
-            .map(|l| l.data.source)
-            .collect();
+        let classes = self.registered_classes()?;
         let mut registry = Vec::new();
         let mut own_links = BTreeMap::new();
         for target_class in classes {
@@ -183,6 +168,28 @@ impl PerspectiveInstance {
             cache.registry = Some(registry.clone());
         }
         Ok(registry)
+    }
+
+    /// Every class IRI the store holds a counting index link for: the
+    /// classes a write's drop or rewrite must not strip shared links from.
+    /// Parsed or not — an unparseable class still owns the links it has.
+    fn registered_classes(&self) -> Result<BTreeSet<String>, AnyError> {
+        Ok(self
+            .sparql_store
+            .admitted_shared()
+            .query_links(
+                &EvalStop::none(),
+                None,
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+                Some(SUBJECT_CLASS),
+                None,
+                None,
+                None,
+            )?
+            .into_iter()
+            .filter(|l| l.counts())
+            .map(|l| l.data.source)
+            .collect())
     }
 
     /// The own-link triple sets cached beside the registry, keyed by target
@@ -298,6 +305,49 @@ impl PerspectiveInstance {
         shapes: Vec<SHACLShape>,
         context: &AgentContext,
     ) -> Result<RegisterResult, AnyError> {
+        self.register_shapes_with(shapes, LinkMutations::default(), &[], context)
+            .await
+    }
+
+    /// [`Self::register_shapes`], with `extra` mutations and the removal of
+    /// the own shape links of the classes in `drop_classes` committed in the
+    /// same diff (one `link_mutations` call, one link-language commit). A
+    /// mount writes its shapes and its entry this way (mount design §2.4).
+    pub(crate) async fn register_shapes_with(
+        &mut self,
+        shapes: Vec<SHACLShape>,
+        extra: LinkMutations,
+        drop_classes: &[String],
+        context: &AgentContext,
+    ) -> Result<RegisterResult, AnyError> {
+        self.register_shapes_inner(shapes, extra, drop_classes, context, false)
+            .await
+    }
+
+    /// [`Self::register_shapes_with`] for a caller that already holds
+    /// `sdna_change_mutex` (a mount checks its classes and writes them under
+    /// one hold, so no other registration lands in between).
+    pub(crate) async fn register_shapes_holding_sdna_lock(
+        &mut self,
+        shapes: Vec<SHACLShape>,
+        extra: LinkMutations,
+        drop_classes: &[String],
+        context: &AgentContext,
+    ) -> Result<RegisterResult, AnyError> {
+        self.register_shapes_inner(shapes, extra, drop_classes, context, true)
+            .await
+    }
+
+    async fn register_shapes_inner(
+        &mut self,
+        shapes: Vec<SHACLShape>,
+        extra: LinkMutations,
+        drop_classes: &[String],
+        context: &AgentContext,
+        sdna_held: bool,
+    ) -> Result<RegisterResult, AnyError> {
+        let has_extra =
+            !extra.additions.is_empty() || !extra.removals.is_empty() || !drop_classes.is_empty();
         let mut expected: BTreeMap<String, Vec<Link>> = BTreeMap::new();
         for shape in shapes {
             let target_class = shape.target_class.clone();
@@ -332,7 +382,7 @@ impl PerspectiveInstance {
         // committed after it — the answer describes the state just before
         // its commit, what this call would see had it taken the mutex
         // first.
-        if let Some((own_links, generation)) = self.shape_own_links()? {
+        if let Some((own_links, generation)) = self.shape_own_links()?.filter(|_| !has_extra) {
             let all_unchanged = expected.iter().all(|(target_class, links)| {
                 let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
                 own_links.get(target_class) == Some(&wanted)
@@ -348,13 +398,48 @@ impl PerspectiveInstance {
         }
 
         let mutex = self.sdna_change_mutex.clone();
-        let _guard = mutex.lock().await;
+        let _guard = if sdna_held {
+            None
+        } else {
+            #[cfg(test)]
+            let hook = self.sdna_lock_hook.lock().unwrap().take();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            Some(mutex.lock().await)
+        };
 
         self.refuse_held_shape_uris(&shape_uris)?;
 
         let mut unchanged = Vec::new();
         let mut written = Vec::new();
-        let mut mutations = LinkMutations::default();
+        let mut mutations = extra;
+        // A property node is `{namespace}{Class}.{property}`. `a://Thing`
+        // property `x.y` and `a://Thing.x` property `y` are the same node,
+        // so a link on it can be the own link of more than one class — and
+        // the node's own links do not say which class's shape wrote one.
+        // The links a drop or a rewrite must not remove are therefore the
+        // ones each surviving class's stored shape still produces: the
+        // links the classes being written are about to store, plus what
+        // every other registered class's shape resolves to now.
+        let mut retained_triples = BTreeSet::new();
+        for links in expected.values() {
+            retained_triples.extend(links.iter().map(triple));
+        }
+        let handled: BTreeSet<String> = expected.keys().chain(drop_classes).cloned().collect();
+        // What the dropped and rewritten classes hold and no class in this call stores.
+        let mut doomed: Vec<DecoratedLinkExpression> = Vec::new();
+        for target_class in drop_classes {
+            if expected.contains_key(target_class) {
+                continue;
+            }
+            doomed.extend(
+                self.own_shape_links(target_class)?
+                    .into_iter()
+                    .filter(|l| !retained_triples.contains(&triple(&l.data))),
+            );
+        }
         for (target_class, links) in expected {
             let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
             let stored = self.own_shape_links(&target_class)?;
@@ -373,16 +458,55 @@ impl PerspectiveInstance {
                     })
                     .map(Into::into),
             );
-            mutations.removals.extend(
+            doomed.extend(
                 stored
                     .into_iter()
-                    .filter(|l| !wanted.contains(&triple(&l.data)))
-                    .map(Into::into),
+                    .filter(|l| !retained_triples.contains(&triple(&l.data))),
             );
             written.push(target_class);
         }
+        // Reading every other class costs a store read per node, so only a call that
+        // would remove something pays for it: registering a new class does not.
+        if !doomed.is_empty() {
+            for class in self.registered_classes()? {
+                if handled.contains(&class) {
+                    continue;
+                }
+                let own: Vec<Link> = self
+                    .own_shape_links(&class)?
+                    .into_iter()
+                    .map(|l| l.data)
+                    .collect();
+                match shape_from_links(&class, &own) {
+                    Some(shape) => match shape_links(shape, &class_name_of(&class)) {
+                        Ok(links) => retained_triples.extend(links.iter().map(triple)),
+                        // The stored shape parses but does not rebuild —
+                        // declarations another class's writes merged onto a
+                        // shared node. Keep the whole of its links, as the
+                        // unreadable case does.
+                        Err(error) => {
+                            log::warn!(
+                                "register_shapes: '{class}' is stored but does not rebuild: \
+                                 {error:#}"
+                            );
+                            retained_triples.extend(own.iter().map(triple));
+                        }
+                    },
+                    // A class whose stored links do not parse keeps the whole
+                    // of them: nothing else can say which are its shape's.
+                    None => retained_triples.extend(own.iter().map(triple)),
+                }
+            }
+            mutations.removals.extend(
+                doomed
+                    .into_iter()
+                    .filter(|l| !retained_triples.contains(&triple(&l.data)))
+                    .map(Into::into),
+            );
+        }
 
-        if !written.is_empty() {
+        if !written.is_empty() || !mutations.additions.is_empty() || !mutations.removals.is_empty()
+        {
             self.link_mutations(mutations, LinkStatus::Shared, context)
                 .await?;
             // The write dropped every cached shape (`write_link_diff`): the

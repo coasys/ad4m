@@ -278,6 +278,10 @@ export async function startExecutor(dataPath: string,
     // Stdout and stderr from the first byte. T21 points this at a file in the
     // scenario run directory, which is the only path the nightly job copies.
     logPath?: string,
+    // After init, before the process starts. The data directory is the real
+    // one (`executorDataPath`), so a bootstrap bundle can be placed where
+    // startup will load it.
+    beforeRun?: (effectiveDataPath: string) => void,
 ): Promise<ChildProcess> {
     if (runHolochain && (!proxyUrl || !bootstrapUrl)) {
         const services = await ensureSharedLocalServices();
@@ -307,6 +311,7 @@ export async function startExecutor(dataPath: string,
     if (sharedStores) {
         configureSharedStores(effectiveDataPath, bootstrapSeedPath);
     }
+    beforeRun?.(effectiveDataPath);
 
     // Symlink legacy dataPath → effectiveDataPath so test helpers that
     // reference the original path (e.g. injectPublishingAgent.js) still work.

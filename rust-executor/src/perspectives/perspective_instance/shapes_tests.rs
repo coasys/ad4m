@@ -1817,6 +1817,166 @@ async fn a_polymorphic_relation_registers_once_and_reads_back() {
     );
 }
 
+/// `a://Thing` property `x.y` and `a://Thing.x` property `y` share the node
+/// `a://Thing.x.y`. Dropping `Thing` must keep the links the class that
+/// stays still stores on that node.
+#[tokio::test]
+async fn dropping_a_class_keeps_a_shared_property_node() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    let thing: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing",
+        "properties": [
+            {"path": "a://kept", "name": "x.y", "max_count": 1},
+            {"path": "a://only", "name": "only", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    let nested: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing.x",
+        "properties": [
+            {"path": "a://kept", "name": "y", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    perspective
+        .register_shapes(vec![thing, nested.clone()], &ctx)
+        .await
+        .unwrap();
+    // Each class writes its own link. The triples match: the node holds two, or
+    // one when both were written in the same millisecond (one identity).
+    const PATH: (&str, &str) = ("http://www.w3.org/ns/shacl#path", "a://kept");
+    const KIND: (&str, &str) = (
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/ns/shacl#PropertyShape",
+    );
+    let at_node = |p: &PerspectiveInstance, (predicate, target): (&str, &str)| {
+        count(p, "a://Thing.x.y", predicate, target)
+    };
+    let (paths, kinds) = (at_node(&perspective, PATH), at_node(&perspective, KIND));
+    assert!((1..=2).contains(&paths), "{paths}");
+    assert!((1..=2).contains(&kinds), "{kinds}");
+    assert_eq!(
+        count(
+            &perspective,
+            "a://Thing.only",
+            "http://www.w3.org/ns/shacl#path",
+            "a://only"
+        ),
+        1
+    );
+
+    perspective
+        .register_shapes_with(
+            vec![nested],
+            crate::types::LinkMutations::default(),
+            &["a://Thing".to_string()],
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // The retained class's links stay; whether the dropped class's copy of the
+    // same triple goes too is up to the store, but at least the triple stays.
+    assert!(
+        at_node(&perspective, PATH) >= 1,
+        "the shared property path was removed with the dropped class"
+    );
+    assert!(
+        at_node(&perspective, KIND) >= 1,
+        "the shared property node type was removed with the dropped class"
+    );
+    assert_eq!(
+        count(
+            &perspective,
+            "a://Thing.only",
+            "http://www.w3.org/ns/shacl#path",
+            "a://only"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &perspective,
+            "a://Thing",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_unrelated_drop_keeps_a_class_whose_shared_node_does_not_rebuild() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    // `a://Thing` property `x.y` and `a://Thing.x` property `y` both own the
+    // node `a://Thing.x.y`. Each class registers: alone each shape is valid,
+    // but merged the node reads as one property with both `datatype` and
+    // `class`, which `shape_links` refuses to re-encode.
+    let thing: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing",
+        "properties": [
+            {"path": "a://title", "name": "x.y", "datatype": "xsd:string", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    let nested: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "a://Thing.x",
+        "properties": [
+            {"path": "a://owner", "name": "y", "class": "a://OwnerShape", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    let gone: SHACLShape = serde_json::from_value(serde_json::json!({
+        "target_class": "b://Gone",
+        "properties": [
+            {"path": "b://title", "name": "title", "datatype": "xsd:string", "max_count": 1}
+        ]
+    }))
+    .unwrap();
+    perspective
+        .register_shapes(vec![thing, nested, gone], &ctx)
+        .await
+        .unwrap();
+
+    perspective
+        .register_shapes_with(
+            vec![],
+            crate::types::LinkMutations::default(),
+            &["b://Gone".to_string()],
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    // The drop ran and the merged node's declarations all stay: stripping
+    // either class's copy would leave its shape unreadable.
+    assert_eq!(
+        count(
+            &perspective,
+            "b://Gone",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            SUBJECT_CLASS
+        ),
+        0
+    );
+    assert!(
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            "http://www.w3.org/ns/shacl#datatype",
+            XSD_STRING
+        ) >= 1
+    );
+    assert!(
+        count(
+            &perspective,
+            "a://Thing.x.y",
+            "http://www.w3.org/ns/shacl#class",
+            "a://OwnerShape"
+        ) >= 1
+    );
+}
+
 /// A class in `bench{i}://` with 5 string properties, as an app's model
 /// registration builds it.
 fn bench_class(i: usize) -> SHACLShape {

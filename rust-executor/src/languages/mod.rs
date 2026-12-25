@@ -27,6 +27,8 @@ pub mod language_runtime_handle;
 pub mod literal;
 mod metas;
 mod metrics;
+pub(crate) mod mount_init;
+pub(crate) mod mount_routing;
 #[cfg(test)]
 pub(crate) mod mount_tests;
 pub mod mount_types;
@@ -161,6 +163,12 @@ pub struct LanguageController {
     // Profiles read from the agent language (see `agent_profile_cache`). A std mutex: never
     // held across an await.
     agent_profiles: Arc<Mutex<agent_profile_cache::AgentProfileCache>>,
+
+    // Mount reads and installs in flight, one per language (`mount_init`).
+    mount_flights: mount_init::MountFlights,
+
+    // The perspectives holding a mount of each language (`mount_routing`).
+    mount_routing: mount_routing::MountRouting,
 }
 
 /// The `(did:key author, proof.anchor)` of an expression in JSON whose signature holds
@@ -209,6 +217,8 @@ impl LanguageController {
             language_names: Arc::new(TokioMutex::new(HashMap::new())),
             installs: Arc::new(TokioMutex::new(HashMap::new())),
             agent_profiles: Arc::new(Mutex::new(agent_profile_cache::AgentProfileCache::new())),
+            mount_flights: mount_init::MountFlights::default(),
+            mount_routing: mount_routing::MountRouting::default(),
         }
     }
 
@@ -1812,8 +1822,9 @@ impl LanguageController {
 
     /// Template `source_language_hash` with `template_data` from the bundle on this
     /// machine, save it and load it. Publishes nothing and reads nothing from the
-    /// language language: the template data may hold a secret (an Acorn project
-    /// passphrase). Refuses a source with a `var happ = ` line, because that path
+    /// language language. Template data is public metadata. Language settings
+    /// are one settings.json per language address, shared by every user, and
+    /// language.all and language.get return them unredacted. Refuses a `var happ = ` source because it
     /// writes the template data into the DNA properties (`read_and_template_holochain_dna`).
     pub async fn apply_template_local(
         &self,
@@ -3345,6 +3356,7 @@ impl LanguageController {
         &self,
         lang_address: &str,
         export: &str,
+        agent: &AgentContext,
     ) -> Result<String, LanguageError> {
         // Resolve alias forward (e.g. "did" → actual hash), like
         // expression_interactions does.
@@ -3364,13 +3376,21 @@ impl LanguageController {
             }})())"#
         );
 
-        self.execute_on_language(&lang_address, &script).await
+        self.call_language(&lang_address, &script, agent.clone(), CallKind::Ordered)
+            .await
     }
 
     /// The SHACL shapes a mountable language wants installed into the
     /// perspective (`mountShapes()`), with the language's format version.
-    pub async fn mount_shapes(&self, lang_address: &str) -> Result<MountShapes, LanguageError> {
-        let result = self.call_mount_export(lang_address, "mountShapes").await?;
+    /// Runs as `agent`: a mount reads the language as its perspective's owner.
+    pub async fn mount_shapes(
+        &self,
+        lang_address: &str,
+        agent: &AgentContext,
+    ) -> Result<MountShapes, LanguageError> {
+        let result = self
+            .call_mount_export(lang_address, "mountShapes", agent)
+            .await?;
         serde_json::from_str(&result).map_err(|e| LanguageError::SerializationError {
             message: format!("mountShapes returned an invalid value: {e}"),
         })
@@ -3378,9 +3398,21 @@ impl LanguageController {
 
     /// Every record a mountable language wants shown in the perspective
     /// (`mountSnapshot()`): class name, address and data per record.
-    pub async fn mount_snapshot(&self, lang_address: &str) -> Result<MountSnapshot, LanguageError> {
+    /// Runs as `agent`: a mount reads the language as its perspective's owner, so
+    /// each owner mirrors the records its own cell sees.
+    pub async fn mount_snapshot(
+        &self,
+        lang_address: &str,
+        agent: &AgentContext,
+    ) -> Result<MountSnapshot, LanguageError> {
+        #[cfg(test)]
+        crate::perspectives::perspective_instance::mount_gates::pause(
+            lang_address,
+            crate::perspectives::perspective_instance::mount_gates::MountPoint::SnapshotReading,
+        )
+        .await;
         let result = self
-            .call_mount_export(lang_address, "mountSnapshot")
+            .call_mount_export(lang_address, "mountSnapshot", agent)
             .await?;
         serde_json::from_str(&result).map_err(|e| LanguageError::SerializationError {
             message: format!("mountSnapshot returned an invalid value: {e}"),

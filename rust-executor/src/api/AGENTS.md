@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-274 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 68, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+278 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 72, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -378,6 +378,8 @@ the guard checked:
 | `perspective.linkMutations` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.mintFlowReceipt` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.modelQuery` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.mount` | `Owns(Perspective uuid, perspective:UPDATE)` |
+| `perspective.mounts` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.mutate` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.proposeFlowTransition` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.publishSnapshot` | `Owns(Perspective uuid, perspective:READ)` |
@@ -401,6 +403,8 @@ the guard checked:
 | `perspective.status` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subjectClassesOf` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.subscribe` | `Owns(Perspective uuid, perspective:READ)` |
+| `perspective.syncMount` | `Owns(Perspective uuid, perspective:UPDATE)` |
+| `perspective.unmount` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.update` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.updateLink` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.verifyFlowReceipt` | `Owns(Perspective uuid, perspective:READ)` |

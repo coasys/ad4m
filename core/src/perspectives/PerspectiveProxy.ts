@@ -20,6 +20,8 @@ import { getPropertiesMetadata, getRelationsMetadata } from "../model/decorators
 import { AllInstancesResult } from "../model/types";
 import type { LiveOptions, LiveQuery, SparqlRows } from "./LiveQuery";
 import type { TranscriptTurn } from "../generated/api";
+import type { MountSyncReport } from "../generated/api/MountSyncReport";
+import type { MountInfo } from "../generated/api/MountInfo";
 import type { AgentMessage } from "../generated/api/AgentMessage";
 import type { AgentReply } from "../generated/api/AgentReply";
 import type { JsonValue } from "../generated/api/serde_json/JsonValue";
@@ -579,6 +581,44 @@ export class PerspectiveProxy {
     }
 
     /**
+     * Mount a language into this perspective: the executor installs the
+     * language's `mountShapes()`, reads `mountSnapshot()`, and keeps the
+     * records in step as local links. They are stored unverified: model
+     * queries, SPARQL and subscriptions see them with
+     * `includeUnverified: true` or when the perspective's
+     * `includeUnverifiedByDefault` is on.
+     * Missing or empty record authors fall back to the language address;
+     * missing or empty timestamps fall back to the mirror write time.
+     *
+     * The mount is a neighbourhood decision: one shared, signed entry under
+     * `ad4m://dna` names the `purpose` (what the language is for, e.g.
+     * `file-storage`; default: the language's name) and the language.
+     */
+    async mount(languageAddress: string, purpose?: string): Promise<boolean> {
+        return await this.#client.mount(this.#handle.uuid, languageAddress, purpose);
+    }
+
+    /** Drop a mount: every record link it expanded, plus the mount link itself. */
+    async unmount(languageAddress: string): Promise<boolean> {
+        return await this.#client.unmount(this.#handle.uuid, languageAddress);
+    }
+
+    /**
+     * Re-read the mounted language's snapshot and apply the diff.
+     * Returns how many links the sync added and removed. Duplicate owned
+     * triples keep the oldest copy, then the least author and reifier on ties.
+     */
+    async syncMount(languageAddress: string): Promise<MountSyncReport> {
+        return await this.#client.syncMount(this.#handle.uuid, languageAddress);
+    }
+
+    /** Every purpose in force: its language, shapes version, classes,
+     *  phase on this node, and the member who wrote the entry. */
+    async mounts(): Promise<MountInfo[]> {
+        return await this.#client.mounts(this.#handle.uuid);
+    }
+
+    /**
      * Evaluate property getters for a batch of instances in a single RPC call.
      * Returns a map of `{ instanceId: { prop: value, ... } }`.
      *
@@ -1122,6 +1162,10 @@ export class PerspectiveProxy {
      * Interaction commands run as the writer and also require `expression:update`. Their language
      * effects are immediate and cannot be rolled back; a caller-owned batch refuses them.
      *
+     * `includeUnverified` decides whether the ops reach unadmitted records too, such as
+     * the mounted records in the caller's private store; omitted, the perspective's
+     * `includeUnverifiedByDefault` decides.
+     *
      * @example
      * const { ids } = await perspective.mutate([
      *     { op: "create", class: "Task", values: { title: "Write" } },
@@ -1129,7 +1173,7 @@ export class PerspectiveProxy {
      */
     async mutate(
         ops: MutateOp[],
-        options: { batch?: string, returns?: Returns } = {},
+        options: { batch?: string, returns?: Returns, includeUnverified?: boolean } = {},
     ): Promise<PerspectiveMutateResult> {
         return this.#client.mutate(this.#handle.uuid, ops, options);
     }
