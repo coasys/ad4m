@@ -17,7 +17,7 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 | `device.rs` | the agent's device key, its X25519 `enc` key (`did_key`, no second secret), `WalletSigner`, `store_request` (a store request signed by a device key at a store-signed head) and `body_bytes` (the JCS bytes its `bodyHash` covers) |
 | `operator.rs` | `admits_first_link`, `first_link_check`, `main_incept_check`, `record_operator_at_init` (`ad4m-executor init --operator`), `validate_operator_did` (the `--reset` pre-wipe check) |
 | `record.rs` | `DevicePosition` (an agent's device key at its log's trusted seq: what a store request it signs names; `device_position`, `bound_position`), and the private record and request box calls (`identity.record`, `recordPut`, `signHolderFact`, `unwrapRecordKey` (with the wallet enc key; a custody service unwraps an entry sealed to its own enc key itself, and calls this only for one its key does not open, which a device linked without keeping the master key has: sealed to the wallet's), `requests`, `postRequest`, `deleteRequest`): the request the caller's master key signed, or one the agent's device key signs; a post is the device key's only. A caller's record request names its identity, so `record`/`recordPut` with one serve an agent bound to no identity yet (a restore from the words); it must be for `/v1/private/{scid}` with the call's method, else 400 before the store |
-| `custody.rs` | The custody channel's guard `admit` (the custody credential = `Principal::Custody`, on a loopback listener of an executor started with `--custody-channel`; the admin credential and every other caller get 403 `no-custody-channel`) and `CUSTODY_METHODS` with `admit_call`: the custody credential is no operator and holds no capability; dispatch lets it reach only the calls on that list (403 `not-a-custody-call` for any other), and `Session::open` refuses it off a loopback listener. The credential is the first line of stdin at start (`config::read_custody_credential`), held in memory only and wiped on drop: never the environment or a flag, which `/proc/<pid>/environ` and `/proc/<pid>/cmdline` show to other processes and to the admin credential's host file reads. `run` exits 78 without the line, with an empty line, with the admin credential's value, or with `AD4M_CUSTODY_CREDENTIAL`/`_FILE` set, and `main_device_keys`; its calls are `identity.custodyStatus`, `identity.inboxSealed`, `identity.signHolderFact`, a `identity.claimOffer` with `canKeepMaster` and `enc`, a `identity.cosignIncept` listing the custody service's key, a `identity.prepareDevice` with `enc`, and `identity.acceptJoin` / `identity.cancelJoin` (the desktop's first-run claim), `identity.prepareDevice` / `identity.endPrepared` (the code screen) |
+| `custody.rs` | The custody channel's guard `admit` (the custody credential = `Principal::Custody`, on a loopback listener of an executor started with `--custody-channel`; the admin credential and every other caller get 403 `no-custody-channel`) and `CUSTODY_METHODS` with `admit_call`: the custody credential is no operator and holds no capability; dispatch lets it reach only the calls on that list (403 `not-a-custody-call` for any other), and `Session::open` refuses it off a loopback listener. The credential is the first line of stdin at start (`config::read_custody_credential`), held in memory only and wiped on drop: never the environment or a flag, which `/proc/<pid>/environ` and `/proc/<pid>/cmdline` show to other processes and to the admin credential's host file reads. `run` exits 78 without the line, with an empty line, with the admin credential's value, or with `AD4M_CUSTODY_CREDENTIAL`/`_FILE` set, and `main_device_keys`; its calls are `identity.custodyStatus`, `identity.inboxSealed`, `identity.signHolderFact`, a `identity.claimOffer` with `canKeepMaster` and `enc`, a `identity.cosignIncept` listing the custody service's key, a `identity.prepareDevice` with `enc`, and `identity.acceptJoin` / `identity.cancelJoin` (the desktop's first-run claim), `identity.prepareDevice` / `identity.endPrepared` (the code screen), and `runtime.info` (the first run's email check reads the universe's identity services) |
 | `inbox.rs` | The device inbox: `Inbox` (the joined messages seen here, by id and times, never a body; one read of the joined inbox at a time; the open pre-join read; the pull's wake-up), `pull_inbox` (`identity.inbox`), `inbox_sealed` (`identity.inboxSealed`), `inbox_ack`, `inbox_put`, `prepare_device` (`identity.prepareDevice`: the device string and the pre-join read; `take_ticket` claims and, once claimed, sends `link-ticket`), `end_prepared` (`identity.endPrepared`: ends a device string's read and cancels its claims here, in its own task `end_claims`; the first answer kept in `Prepared::ended`), `run_pull` / `run_schedule` / `wake` (at start, at unlock and binding, every 15 minutes) |
 | `rekey.rs` | `identity.rekey` (`.local_only()`): a new main wallet key, nothing in a log; the table of every place that holds the main agent's DID and how each moves. One re-key at a time, in its own task (a dropped caller does not stop it); owners move from every retired main key, so the next re-key repairs what an earlier one left |
 | `unlink.rs` | `identity.unlinkSelf` (`UserLoginOrOperator(agent:UPDATE)`: the operator or a user's own login, no app token): the device key unlinks itself from its identity, signed with its own wallet key (the core's `build::unlink_self`), no master key; then the key is dead here: the main agent re-keys (`rekey::rekey_main`), a managed agent's key is retired (`AgentService::retire_managed_key`) and its grants revoked, and in both cases the retired key's secret is deleted (`AgentService::destroy_retired_key` → `Wallet::destroy_secret`; the public key stays, so what it signed still verifies). Before the publish an intent is stored (`db/identity.rs` `identity_unlinks`) and the key is fenced (`agent/fence.rs`: `sign_for_context` refuses it; only the `unlink` signs through `sign_for_context_unfenced`). The device seed also derives the key's X25519 key, so the deletion destroys that too: anything sealed only to the old `did:key` cannot be opened on this executor afterwards. The deletion also removes the legacy keystore backup (`agent.json.legacy`), which holds the secret otherwise; when that fails the intent stays and the resume tries again. A sure refusal clears both only when the store said so (400, 403, key-taken, or a check before the append; `publish_classified`/`PublishFailure::refused`), the log read afresh shows no `unlink`, and this call made the intent; a refusal on top of an intent an earlier call left, a refusal whose log read fails, and every ambiguous failure (transport, 429, 5xx, a cache error after the append) keep both; a retry, startup (`load_local_identities`) and wallet unlock finish a pending intent (`resume_pending`), and a retry on a key the log shows unlinked or revoked whose secret is still here cleans it up instead of answering `key-dead`. Refused with 409 `no-identity`, `not-listed`, `key-dead` (already ended and cleaned up) or `cannot-retire-key` (a shared wallet). One at a time; the cleanup runs on its own task. `end_sessions_of`: when the cache learns that a key of an agent here was unlinked or revoked in its log (by another device, with the master key), that agent is ended the same way: grants end, the key is retired and its secret deleted (the main agent re-keys); an agent with a pending intent is left to its own cleanup. While the wallet is locked a key cannot be told live from absent, so the end is recorded as an intent and the key fenced, and the unlock's `resume_pending` finishes it (an intent whose key is no longer in the wallet is only cleaned up: grants, retired secret, intent). Reacts to the live `VerdictChange`s and to the keys found at start; on a lag, and after the held logs load, `sweep_dead_keys` checks every local agent against its own trusted log |
@@ -58,6 +58,32 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   hands the app this executor's challenge and DID, but the app signs the server's own
   origin, and this executor refuses that. The executor-DID check stays as well. The
   challenge is spent before any of these checks, so a refused statement cannot be retried.
+- **A web login answers a code, not a token** (`connect.rs`, `key_login::login` and
+  `redeem_code`). A statement with `client: {kind: web, origin}` and `app: {appId,
+  capabilities}` is the same key login as a native one, with more checks: the S256
+  `codeChallenge` (43 base64url characters, a SHA-256), the `origin` normalised, and a
+  well-formed `appId` (kept with the grant as the app's name for itself; nothing checks it
+  against a registry). The capabilities and the `appId` are the signed statement's, never the
+  call's: `app.capabilities` beside a web statement is refused, a native statement and a renewal
+  name no `app`. The sizes of the request (`check_auth_info_bounds`) are checked before the
+  signature. No app registry is read. The grant is minted, but its
+  token waits in `Codes` (at most `MAX_OPEN_CODES`; `too-many-codes` when full; at most
+  `MAX_CODES_PER_IDENTITY` for one identity, whose next login drops its oldest; the next login
+  sweeps the expired ones, no timer per code) for 60 s: `user.redeemCode {code, codeVerifier}` gives it once, when
+  `S256(verifier)` is the statement's challenge and the request's `Origin` header, if it has
+  one, is the statement's origin (a native caller can send any header, so PKCE stays the
+  proof). A code that is used wrong, expires or is dropped ends its grant (`EndUnlessAnswered`
+  lives in the pending entry); a wrong try spends the code. **A web login never holds the
+  operator role**, also on the operator record's identity: it gets the grant of the agent that
+  speaks for the identity, within the capabilities it asked for (`not-known` when none does).
+  The web grant keeps `auth.app_id` and `auth.app_url` (the origin), both signed. A web statement is signed by a master key (`SessionKey::master`): `may_sign_for` admits a master only for a web statement, so a native statement from it is refused and a master never gets the operator role. A linked browser's sign-in key carries the sign-in mark in the log (`SessionKey::sign_in`): `may_sign_for` and `role_for` treat it like a master, and `KeyState::speaks_for_person` is false for it, so no link or agent record under it counts as the person's. A rotated-away master reads as revoked and ends its grants. A web renewal statement
+  must name that origin (`grant`; a native statement never renews a web grant).
+  A login for a key the cached log does not list reads the store once more, at most once per
+  identity per `UNLISTED_READ_FLOOR` (`Resolver::unlisted_read_due`). `agent.signSessionStatement`
+  stays native-only. `tests/js/tests/identity-web-login.test.ts` runs it against a real
+  executor: the master seed comes back from the
+  holder's 12 words, `@coasys/identity-wasm` signs every web statement (nothing asks the
+  executor to sign).
 - The cache only extends a log. A different event at a held seq that holds (below) records a
   fork, appends nothing and fires `identity-fork` once per fork, to the sessions of the
   identity's local agents.
@@ -158,7 +184,7 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   which `init` writes from the seed compiled in, `seeds/<universe>.json`, or from
   `--bootstrap-seed`); the seed's `identityStore` (`{ url, keys }`,
   `runtime_service::IdentityStoreSeed`, required) names its store. The committed seeds name
-  development's `https://store-dev.coasys.app` and staging's `https://store.ad4m.dev`; a
+  development's `https://store-dev.coasys.app` and staging's `https://store-staging.coasys.app`; a
   staging release seals `seeds/default-universe.txt` to `staging`, and a production release
   seals it to `production` and fills `seeds/production.json` with
   `https://store.coasys.id` before the build (`scripts/universe-seed.cjs`). A build belongs to
@@ -305,8 +331,9 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   profile's verdict: a revocation the refresh brings in does not touch a profile anchored
   before it. Offline policy: when that refresh fails (the store unreachable or behind, a
   conflict, a fork) the cached trusted head
-  answers, and the failed attempt counts as the window's read, so an unreachable store is tried
-  once per window per log, not on every read.
+  answers. `Resolver::prepare` reads a log whose head the store confirmed once per window; one it
+  did not confirm (a failed read, an unreachable store) again after `REFRESH_RETRY` (5 s), so a
+  signal waits for no more than that, and a store down is not asked on every batch.
 - An agent keeps the first identity it joined (`identity_agents`); `agent.status` and
   `agent.get` carry it as `identity` only while the agent speaks for it
   (`IdentityService::identity_of`: `key_speaks_for` at the trusted seq, no store read), so after
@@ -370,7 +397,31 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   bytes the proof names, then `verdict::judge` on what the key map holds. The check does no
   I/O, so it runs the same in the store, in flows and in every recompute.
   `identity::prepare_link_signers` fills the key map first (`persist_link_diff`, the
-  re-check).
+  re-check). A signal an agent of this executor signs and routes to its own agents
+  (`sendSignal`, `sendBroadcast`: the local delivery and the loopback) is judged on the own
+  exemption (`PerspectiveExpression::verify_own_signatures`, `check_signed_own`). The signal's
+  own signature covers its links in their plain form (`Perspective::plain`: no verdict, person,
+  validity or status), which the sender signs (`PerspectiveExpression::signed`) and the
+  receiver recomputes (`PerspectiveExpression::signature_holds`) whatever a link language
+  kept of the decoration. Any other telepresence signal is judged the same way as a link:
+  `handle_telepresence_signal_from_link_language` first checks the signal's own signature with
+  no key log (`PerspectiveExpression::signature_holds`): one that fails never joins a queue
+  (the queue key is the author the signal names, so a forger would fill the victim's 64 places)
+  and is published at once as invalid, on the cached handle or through the perspective lookup.
+  Then it verifies on the key map at once, and a signal whose signature holds but is not `valid`
+  (`PerspectiveExpression::awaits_signer_logs`) is judged again after
+  `identity::prepare_signers` read its signers' logs. That happens in
+  `perspectives/signal_queue.rs`: per sender (link language + author DID) one queue and one
+  drain task, so signals of a sender with one waiting queue behind it and publish in arrival
+  order. Each read runs in a task of its own that nothing aborts, with one read per signer
+  in flight for the whole executor (`Resolver::prepare` does not coalesce concurrent reads
+  of one key; the queue does): a drain that needs a signer being read waits on that read.
+  At most 64 signals wait per sender, 64 senders per link language and 1024 senders at once
+  (the newest signal over a limit is dropped). The 3 s limit bounds only the drain's wait:
+  past it the signals still waiting publish in order as the key map judges them
+  (unverified), and the read goes on, caches the log and notes a failure in the resolver, so
+  the next signal of that signer needs no read. The read's `PendingHold` goes to each drain
+  that waited for it, which keeps it while it judges its signal.
 - **The rules** (`judge`). A bad signature: `invalid`. No anchor and no log that lists the
   key: `valid`, as before key logs. No anchor and a log lists the key: judged as anchored at
   the seq that added the key. With an anchor: no log lists the key, `invalid`; nothing known
@@ -405,7 +456,8 @@ and answers `JoinAdded`, so a repeated claim keeps the first row's identity and 
   counts (`valid`) only when the store confirmed the signer's trusted head (`accept`,
   `KeyMap::note_confirmed`) less than `ADMIT_FRESHNESS` ago, whatever its anchor: an older
   head may miss a revocation of the key. Otherwise the link is `cantCheck`, and `prepare`
-  re-reads the log (at most once per window); with the store unreachable it stays
+  re-reads the log (once per window, or every `REFRESH_RETRY` while the head stays
+  unconfirmed); with the store unreachable it stays
   `cantCheck` and the 60 s re-check tries again. Exempt: a link this executor signs during
   the call that writes it (`addLink`, `addLinks`, `linkMutations`, `updateLink`, `commitBatch`
   and the paths through them — `check_signed_own`, the store's `own` write), so local links

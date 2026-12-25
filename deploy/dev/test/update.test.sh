@@ -17,11 +17,11 @@ set -euo pipefail
 [[ $AD4M_STAGING_DATA == "$HOME/.ad4m-dev" ]]
 [[ $AD4M_STAGING_PUBLIC_STATUS == /var/www/ad4m-dev/status.json ]]
 [[ $AD4M_STAGING_UNIT == ad4m-dev.service && $AD4M_STAGING_URL == http://127.0.0.1:12600 ]]
-[[ $AD4M_LINK_SERVER_INSTANCE == dev && $AD4M_LINK_SERVER_ALSO_PROD == 0 ]]
+[[ $AD4M_LINK_SERVER_INSTANCE == dev ]]
 echo "${1:-deploy}:${AD4M_STAGING_RETRY:-0}"
 STUB
 chmod +x "$bin/update-common.sh"
-export AD4M_STAGING_BRANCH=staging AD4M_LINK_SERVER_ALSO_PROD=1 AD4M_STAGING_RETRY=0
+export AD4M_STAGING_BRANCH=staging AD4M_STAGING_RETRY=0
 [[ $("$bin/update.sh") == deploy:0 ]]
 [[ $(AD4M_STAGING_RETRY=1 "$bin/update.sh") == deploy:1 ]]
 [[ $("$bin/update.sh" rollback) == rollback:0 ]]

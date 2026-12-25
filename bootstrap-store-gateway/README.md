@@ -60,7 +60,7 @@ jq -Rs --arg key "<key>" '{key: $key, value: .}' value.txt |
   curl -s -X POST $G/ -H 'content-type: application/json' -H "authorization: Bearer $REPLACE_TOKEN" --data-binary @-   # Stored
 ```
 
-Then push the merge to the universe's branch (`dev`, `staging`, `main`): the bootstrap seed workflow builds that universe's languages with its gateway, publishes them to it, and commits `seeds/<universe>.json`.
+Then push the merge to the universe's branch (`dev`; a release to `staging` or `main` runs the workflow first): the bootstrap seed workflow builds that universe's languages with its gateway, publishes them to it, and commits `seeds/<universe>.json`.
 
 ## Test
 

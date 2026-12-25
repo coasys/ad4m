@@ -18,7 +18,8 @@ path.
 
 Link instance `dev` is the one `deploy-link-server.sh` already deploys
 (`link-dev.coasys.app`, unit `ad4m-link-server-dev.service`). This updater
-sets `AD4M_LINK_SERVER_ALSO_PROD=0`, so it does not also deploy prod.
+sets `AD4M_LINK_SERVER_INSTANCE=dev`, so it deploys that instance and no other.
+No workflow deploys dev services yet.
 
 Routing to a link server is per universe, not per updater. The server-link-language
 source holds the placeholder `@ad4m-universe:linkServer@`
@@ -26,7 +27,7 @@ source holds the placeholder `@ad4m-universe:linkServer@`
 The build replaces it with the `linkServer` of the universe it builds for
 ([`universe-build.ts`](../../bootstrap-languages/universe-build.ts)). The
 `development` universe uses `https://link-dev.coasys.app`
-([`universes.json`](../../universes.json)). Staging uses `https://link.ad4m.dev`
+([`universes.json`](../../universes.json)). Staging uses `https://link-staging.coasys.app`
 and production uses `https://link.coasys.app`. The executor health check does not
 prove which endpoint a neighbourhood uses, or that two agents pair end to end.
 
@@ -72,7 +73,6 @@ Do not run the staging commands unchanged.
 | `AD4M_STAGING_URL` | `http://127.0.0.1:12600` |
 | `AD4M_STAGING_UNIVERSE` | `development` |
 | `AD4M_LINK_SERVER_INSTANCE` | `dev` |
-| `AD4M_LINK_SERVER_ALSO_PROD` | `0` |
 
 `$HOME` is the service user's home. The update unit is `Nice=19`, batch, idle,
 the same as `ad4m-staging-update.service`. The timer is 10 minutes.

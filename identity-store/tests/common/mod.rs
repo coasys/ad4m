@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod agent;
+pub mod vouch;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -66,6 +67,16 @@ impl TestStore {
         }
     }
 
+    /// [`Self::settings`] with the vouching service at `url` (its `/api/vouch` is under it),
+    /// with the store's credential and no `VOUCH_KEYS`: the store fetches the service key.
+    pub fn vouch_settings(url: &str) -> Settings {
+        Settings {
+            identity_services: Some(url.to_string()),
+            vouch_credential: Some(identity_store::vouch::Credential(vouch::CREDENTIAL.into())),
+            ..Self::settings()
+        }
+    }
+
     pub fn with_settings(settings: Settings) -> TestStore {
         Self::with_key_and_settings(agent::TEST_STORE_SECRET, settings)
     }
@@ -120,6 +131,35 @@ impl TestStore {
             clock: self.clock,
             dir: self.dir,
         }
+    }
+
+    /// The same store started again on its file with other `settings`.
+    pub fn restarted_with(self, settings: Settings) -> TestStore {
+        let db = Db::open(self.dir.path().join("store.sqlite")).unwrap();
+        let read = self.clock.clone();
+        let store = Store::new(
+            db,
+            StoreKey::from_secret(agent::TEST_STORE_SECRET),
+            Arc::new(move || read.load(Ordering::SeqCst)),
+            settings,
+        );
+        TestStore {
+            router: router(store.clone()),
+            store,
+            clock: self.clock,
+            dir: self.dir,
+        }
+    }
+
+    /// `logs.admitted_by` of `scid`.
+    pub fn admitted_by(&self, scid: &str) -> String {
+        let conn = self.store.db.lock().unwrap();
+        conn.query_row(
+            "SELECT admitted_by FROM logs WHERE scid = ?1",
+            [scid],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     pub fn now(&self) -> u64 {
@@ -254,7 +294,9 @@ impl TestStore {
         let (offer, s) = person.offer(kind, None, self.now() + 300);
         let reply = self.open_offer(&offer).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
-        let claim = device.claim(&person.scid(), &offer.offer.offer_id, s, true);
+        // A browser's claim never asks for the master key: the store refuses its `add`.
+        let can_keep = kind != OfferKind::SignIn;
+        let claim = device.claim(&person.scid(), &offer.offer.offer_id, s, can_keep);
         let reply = self.claim(&person.scid(), &claim).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         let view = device.view(&claim, self.now());

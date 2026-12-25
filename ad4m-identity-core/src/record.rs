@@ -78,6 +78,7 @@ use zeroize::Zeroizing;
 use crate::domain::WipedJson;
 use crate::domain::{signing_bytes, verify_signed};
 use crate::keys::{is_usable_x25519_multikey, is_x25519_multikey, X25519Secret};
+use crate::link::life_may_keep_master;
 use crate::seal::{self, b64};
 use crate::{Head, KelChain, KeyId, KeyState};
 
@@ -494,7 +495,7 @@ pub fn next_fact_n(key_id: &str, highest: u64) -> Result<u64, RecordError> {
 
 /// The fact in the `entry` of device `key_id` that this device signed: it names this identity
 /// and this key id, and its signature is that of the device key, valid at `chain`'s head and
-/// without the bot mark. A fact another key signed, or none, is no word of the device.
+/// of a kind that may keep a master key ([`life_may_keep_master`]: no bot's, no sign-in key's). A fact another key signed, or none, is no word of the device.
 pub fn own_fact<'a>(
     chain: &KelChain,
     key_id: &str,
@@ -506,7 +507,7 @@ pub fn own_fact<'a>(
     let device = state.keys.get(key_id)?;
     if fact.scid != *chain.id()
         || fact.key_id != key_id
-        || device.bot
+        || !life_may_keep_master(device.life())
         || !state.key_valid_at(key_id, head)
     {
         return None;
@@ -919,7 +920,7 @@ pub fn verify_receipt(
 }
 
 /// The writer `signer` names and its signing key, when the log at `seq` lets it write: the
-/// master key in force at `seq`, or a device key without the bot mark valid at `seq`. At the
+/// master key in force at `seq`, or a device key without the bot or the sign-in mark valid at `seq`. At the
 /// head that is the current master or a device key valid at the head.
 fn writer_at<'a>(
     signer: &str,
@@ -935,7 +936,7 @@ fn writer_at<'a>(
         return Ok((Writer::Master(m.id.clone()), &m.sign));
     }
     match state.keys.get(signer) {
-        Some(r) if !r.bot && state.key_valid_at(&r.id, seq) => {
+        Some(r) if state.speaks_for_person(&r.id) && state.key_valid_at(&r.id, seq) => {
             Ok((Writer::Device(r.id.clone()), &r.sign))
         }
         _ => Err(RecordError::Signer(signer.to_string())),
@@ -1103,7 +1104,7 @@ pub fn wrap_info(scid: &str) -> Vec<u8> {
 }
 
 /// The keys a record of `state` is wrapped to: every device key valid at `head_seq` without the
-/// bot mark, by key id with its `enc`, and `"recovery"` with `recovery_key` when there is one.
+/// bot mark (a linked browser reads the record, to list the devices, and never writes it), by key id with its `enc`, and `"recovery"` with `recovery_key` when there is one.
 /// A bot has no inbox and reads no record.
 pub fn readers(
     state: &KeyState,

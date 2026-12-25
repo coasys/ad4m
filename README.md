@@ -1,7 +1,7 @@
 [![Website](https://img.shields.io/badge/Website-coasys.org-brightgreen)](http://coasys.org/)
 [![Docs](https://img.shields.io/badge/Docs-docs.ad4m.dev-blue)](http://docs.ad4m.dev/)
 [![License: CAL 1.0](https://img.shields.io/badge/License-CAL%201.0-blue.svg)](https://github.com/holochain/cryptographic-autonomy-license)
-[![Build](https://github.com/coasys/ad4m/actions/workflows/publish.yml/badge.svg)](https://github.com/coasys/ad4m/actions/workflows/publish.yml)
+[![Build](https://github.com/coasys/ad4m/actions/workflows/release.yml/badge.svg)](https://github.com/coasys/ad4m/actions/workflows/release.yml)
 [![Discord](https://img.shields.io/discord/887669548969517056?label=Discord&logo=discord&logoColor=white)](https://discord.com/invite/fYGVM66jEz)
 [![X (Twitter)](https://img.shields.io/badge/Follow-@ad4m__layer-black?logo=x&logoColor=white)](https://x.com/ad4m_layer)
 
@@ -270,7 +270,8 @@ ad4m/
 ├── link-server/          # Self-hosted link-persistence server (Fastify/SQLite) for bootstrap-languages/server-link-language
 ├── bootstrap-store-gateway/ # Each universe's store of language bundles (Cloudflare Worker over R2)
 ├── cli/                 # Command line tools (ad4m on crates.io)
-├── connect/            # Library for connecting apps to AD4M with capability management
+├── connect/            # @coasys/ad4m-connect, deprecated (email sign-in does not work with the new executor); connect-lib/ replaces it
+├── connect-lib/        # @coasys/connect, the app's side of Coasys Connect on the web
 ├── dapp/              # DApp server for blockchain integration
 ├── ui/               # Tauri-based system tray application (AD4M Launcher)
 ├── docs-src/        # Documentation source (VitePress)

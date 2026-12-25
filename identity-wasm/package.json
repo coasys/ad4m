@@ -1,0 +1,34 @@
+{
+  "name": "@coasys/identity-wasm",
+  "description": "The master key holder's side of did:scid:coasys:1 for the coasys.id site: a new master and its words, the key log, the cloud-device link steps, the master-signed web login. WASM, built from the Rust core",
+  "license": "CAL-1.0",
+  "type": "module",
+  "main": "pkg/identity.js",
+  "module": "pkg/identity.js",
+  "types": "pkg/identity.d.ts",
+  "sideEffects": false,
+  "files": [
+    "pkg/identity.js",
+    "pkg/identity.d.ts",
+    "pkg/identity_bg.wasm",
+    "pkg/identity_bg.wasm.d.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./pkg/identity.d.ts",
+      "import": "./pkg/identity.js",
+      "default": "./pkg/identity.js"
+    },
+    "./identity_bg.wasm": "./pkg/identity_bg.wasm"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coasys/ad4m.git",
+    "directory": "identity-wasm"
+  },
+  "version": "0.13.1-staging.31"
+}

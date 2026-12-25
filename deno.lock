@@ -626,6 +626,7 @@
       "connect": {
         "packageJson": {
           "dependencies": [
+            "npm:@coasys/ad4m@0.13.1-staging.31",
             "npm:@types/node@^16.11.11",
             "npm:@undecaf/barcode-detector-polyfill@~0.9.15",
             "npm:@undecaf/zbar-wasm@~0.9.12",
@@ -640,6 +641,18 @@
             "npm:npm-run-all@^4.1.5",
             "npm:typescript@^4.6.2",
             "npm:vite@^4.1.1",
+            "npm:vitest@^1.6.0"
+          ]
+        }
+      },
+      "connect-lib": {
+        "packageJson": {
+          "dependencies": [
+            "npm:@types/node@^16.11.11",
+            "npm:esbuild@~0.15.5",
+            "npm:happy-dom@14",
+            "npm:np@^7.6.2",
+            "npm:typescript@^4.6.2",
             "npm:vitest@^1.6.0"
           ]
         }
@@ -674,8 +687,6 @@
       "dapp": {
         "packageJson": {
           "dependencies": [
-            "npm:@coasys/ad4m-connect@*",
-            "npm:@coasys/ad4m@*",
             "npm:@types/node@^16.7.13",
             "npm:@types/react-dom@18",
             "npm:@types/react@18",
