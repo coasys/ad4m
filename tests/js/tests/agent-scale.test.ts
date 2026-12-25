@@ -28,6 +28,7 @@ import { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import inspector from "node:inspector";
 import { PerformanceObserver, performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import * as chai from "chai";
@@ -147,6 +148,42 @@ interface User {
   token: string;
   client: Ad4mClient;
   perspective?: PerspectiveProxy;
+}
+
+// TRACE (ad4m#2397, not for merge): CPU profile of this process over the join loop, printed as the
+// self time per function and per package, so the log shows what keeps the event loop busy.
+async function startJoinProfile(): Promise<{ stop: (label: string) => Promise<void> }> {
+  const session = new inspector.Session();
+  session.connect();
+  const post = (method: string, params?: object) =>
+    new Promise<any>((resolve, reject) => session.post(method, params ?? {}, (err, res) => (err ? reject(err) : resolve(res))));
+  await post("Profiler.enable");
+  await post("Profiler.setSamplingInterval", { interval: 200 });
+  await post("Profiler.start");
+  const startedAt = performance.now();
+  return {
+    stop: async (label: string) => {
+      const { profile } = await post("Profiler.stop");
+      const wall = performance.now() - startedAt;
+      session.disconnect();
+      const nodes = new Map<number, any>(profile.nodes.map((n: any) => [n.id, n]));
+      const selfUs = new Map<number, number>();
+      profile.samples.forEach((id: number, i: number) => selfUs.set(id, (selfUs.get(id) ?? 0) + (profile.timeDeltas[i] ?? 0)));
+      const byFn = new Map<string, number>();
+      const byPkg = new Map<string, number>();
+      for (const [id, us] of selfUs) {
+        const cf = nodes.get(id).callFrame;
+        const url: string = cf.url || "";
+        const fn = `${cf.functionName || "(anonymous)"} ${url.replace(/^.*\/node_modules\//, "")}:${cf.lineNumber + 1}`;
+        const pkg = url.includes("/node_modules/") ? url.replace(/^.*\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?((?:@[^/]+\/)?[^/]+).*$/, "$1") : url ? url.replace(/^.*\//, "") : cf.functionName;
+        byFn.set(fn, (byFn.get(fn) ?? 0) + us);
+        byPkg.set(pkg, (byPkg.get(pkg) ?? 0) + us);
+      }
+      const top = (m: Map<string, number>, n: number) =>
+        [...m.entries()].sort((x, y) => y[1] - x[1]).slice(0, n).map(([k, us]) => `    ${(us / 1000).toFixed(0).padStart(6)} ms  ${k}`).join("\n");
+      console.log(`[agent-scale] TRACE cpu profile of the test process, ${label}, wall ${wall.toFixed(0)} ms\n  self time per package or file:\n${top(byPkg, 15)}\n  self time per function:\n${top(byFn, 40)}`);
+    },
+  };
 }
 
 // TRACE (ad4m#2397, not for merge): what the test process does while a join waits.
@@ -316,6 +353,7 @@ describe("Agent scale: one executor, many agents", function () {
         const url = await owner.client.neighbourhood.publishFromPerspective(shared.uuid, language.address, new Perspective([]));
         const joinMs: number[] = [];
         const members: PerspectiveProxy[] = [shared];
+        const profiler = await startJoinProfile(); // TRACE ad4m#2397: CPU profile of the test process over the join loop
         for (const u of users.slice(1)) {
           const startedAt = new Date().toISOString();
           const joined = await timed(() => u.client.neighbourhood.joinFromUrl(url));
@@ -326,6 +364,7 @@ describe("Agent scale: one executor, many agents", function () {
           expect(proxy, `${u.label} has the joined perspective`).to.not.equal(null);
           members.push(proxy!);
         }
+        await profiler.stop(`${agents} agents, ${joinMs.length} joins`);
         if (joinMs.length > 0) putCalls("shared.join_ms", joinMs);
         const ready = ["LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED", "SYNCED"];
         await pollUntil(async () => {
