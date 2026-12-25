@@ -5,8 +5,8 @@
 //
 //   const linkServer = await spawnLinkServer();   // { url, port, close }
 //
-// Needs `link-server/dist` built once (`cd link-server && npm install &&
-// npm run build`).
+// Needs `link-server/dist` built once (`pnpm --filter @coasys/link-server
+// install && pnpm --filter @coasys/link-server build` from the repo root).
 
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
