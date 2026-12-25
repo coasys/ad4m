@@ -59,7 +59,8 @@ export type UserInfo = {
   did?: string;
   email?: string;
   remainingCredits: number;  // in wHOT equivalent
-  hotWalletAddress: string | null;  // user's wHOT public address (null until set)
+  hotWalletAddress: string | null;  // user's wHOT public address, only once proven (null until then)
+  pendingHotWallet: { address: string; code: string } | null;  // address waiting for its proving payment
   freeAccess: boolean;
 };
 

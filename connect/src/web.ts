@@ -212,6 +212,7 @@ export class Ad4mConnectElement extends LitElement {
   @state() private lowCredit = false;
   @state() private requestingPayment = false;
   @state() private paymentError: string | null = null;
+  @state() private walletError: string | null = null;
   private openedDueToCreditDepletion = false;
   /** Aborts the background retry of the stored session (see `connectWhenReachable`). */
   private storedSessionRetry: AbortController | null = null;
@@ -250,12 +251,7 @@ export class Ad4mConnectElement extends LitElement {
 
     // Hosting events
     this.core.addEventListener('userinfochange', (e: any) => {
-      const incoming = e.detail as UserInfo;
-      // Preserve locally-set wallet address until server confirms it via polling
-      if (this.userInfo?.hotWalletAddress && !incoming.hotWalletAddress) {
-        incoming.hotWalletAddress = this.userInfo.hotWalletAddress;
-      }
-      this.userInfo = incoming;
+      this.userInfo = e.detail as UserInfo;
       this.lowCredit = this.userInfo.remainingCredits <= this.core.lowCreditThreshold;
       this.requestUpdate();
     });
@@ -439,13 +435,14 @@ export class Ad4mConnectElement extends LitElement {
   }
 
   private async handleSetWalletAddress(e: CustomEvent) {
+    this.walletError = null;
     try {
+      // The client marks its hosting info stale after this call; the credit subscription
+      // reads it again and dispatches `userinfochange` with the pending claim.
       await this.core.ad4mClient!.agent.setHotWalletAddress(e.detail.address);
-      if (this.userInfo) {
-        this.userInfo = { ...this.userInfo, hotWalletAddress: e.detail.address };
-      }
     } catch (error) {
       console.error('[Ad4m Connect] Failed to set wallet address:', error);
+      this.walletError = error instanceof Error ? error.message : "Could not save the wallet";
     }
   }
 
@@ -631,6 +628,7 @@ export class Ad4mConnectElement extends LitElement {
           .userInfo=${this.userInfo}
           .requestingPayment=${this.requestingPayment}
           .paymentError=${this.paymentError}
+          .walletError=${this.walletError}
           .forceOpen=${this.openedDueToCreditDepletion}
           @close=${() => { this.openedDueToCreditDepletion = false; this.modalOpen = false; }}
           @use-app=${() => {

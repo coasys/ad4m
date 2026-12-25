@@ -78,8 +78,21 @@ describe('toUserInfo', () => {
       email: 'user@test.com',
       remainingCredits: 42.5,
       hotWalletAddress: '0xabc',
+      pendingHotWallet: null,
       freeAccess: false,
     });
+  });
+
+  it('maps a pending wallet claim and keeps the proven address apart', () => {
+    const info = toUserInfo({
+      email: 'user@test.com',
+      remainingCredits: '1',
+      hotWalletAddress: undefined,
+      pendingHotWallet: { address: '0xnew', code: 'AB12CD' },
+      freeAccess: false,
+    });
+    expect(info.hotWalletAddress).toBeNull();
+    expect(info.pendingHotWallet).toEqual({ address: '0xnew', code: 'AB12CD' });
   });
 
   it('treats "unlimited" as Infinity', () => {
