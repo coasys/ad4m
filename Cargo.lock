@@ -12923,7 +12923,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 [[package]]
 name = "oxigraph"
 version = "0.5.13"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "dashmap 5.5.3",
  "getrandom 0.3.4",
@@ -12962,7 +12962,7 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 [[package]]
 name = "oxjsonld"
 version = "0.2.7"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "json-event-parser",
  "oxiri",
@@ -12974,7 +12974,7 @@ dependencies = [
 [[package]]
 name = "oxrdf"
 version = "0.3.5"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "hex",
  "oxilangtag",
@@ -12988,7 +12988,7 @@ dependencies = [
 [[package]]
 name = "oxrdfio"
 version = "0.2.7"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "oxjsonld",
  "oxrdf",
@@ -13000,7 +13000,7 @@ dependencies = [
 [[package]]
 name = "oxrdfxml"
 version = "0.2.5"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -13012,7 +13012,7 @@ dependencies = [
 [[package]]
 name = "oxrocksdb-sys"
 version = "0.5.13"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "bindgen 0.71.1",
  "cc",
@@ -13021,7 +13021,7 @@ dependencies = [
 [[package]]
 name = "oxsdatatypes"
 version = "0.2.4"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "js-sys",
  "thiserror 1.0.69",
@@ -13030,7 +13030,7 @@ dependencies = [
 [[package]]
 name = "oxttl"
 version = "0.2.5"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "memchr",
  "oxilangtag",
@@ -16900,7 +16900,7 @@ dependencies = [
 [[package]]
 name = "sparesults"
 version = "0.3.5"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "json-event-parser",
  "memchr",
@@ -16912,7 +16912,7 @@ dependencies = [
 [[package]]
 name = "spareval"
 version = "0.2.9"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "hex",
  "json-event-parser",
@@ -16935,7 +16935,7 @@ dependencies = [
 [[package]]
 name = "spargebra"
 version = "0.4.8"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -16948,7 +16948,7 @@ dependencies = [
 [[package]]
 name = "sparopt"
 version = "0.3.9"
-source = "git+https://github.com/coasys/oxigraph.git?tag=v0.5.13-coasys.4#2fa82c5ec79f87bc9ed86a807e3b8931ac612b85"
+source = "git+https://github.com/coasys/oxigraph.git?rev=5786ecae24e32ff34aca173a77cd87285f6464ad#5786ecae24e32ff34aca173a77cd87285f6464ad"
 dependencies = [
  "oxrdf",
  "rand 0.8.5",
