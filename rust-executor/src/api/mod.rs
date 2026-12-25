@@ -12,6 +12,7 @@ pub mod internal;
 pub mod metrics;
 pub mod openai_compat;
 pub mod types;
+pub mod ws_limits;
 pub mod ws_rpc;
 
 #[cfg(test)]
@@ -128,6 +129,8 @@ pub fn api_router(state: AppState) -> Router {
     // ── State + Middleware ──
     .with_state(state)
     .layer(Extension(handler_map))
+    // Per listener: the sockets without a token it holds and the bytes it parses at once.
+    .layer(Extension(ws_limits::SocketLimits::standard()))
     .layer(DefaultBodyLimit::max(10 * 1024 * 1024)) // 10MB default
     .layer(CatchPanicLayer::new())
     .layer(cors)

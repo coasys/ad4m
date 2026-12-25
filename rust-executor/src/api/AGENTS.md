@@ -12,6 +12,26 @@ REST/WS shim. Split plan: spec item 6.
 | `GET /metrics` | `metrics.rs` | Prometheus text of `crate::metrics::snapshot()`. Operator only (the `Guard::Operator` rule through the `RequestContext` extractor): 403 to every other caller, 401 for a token that opens no session. Users and perspectives are labels, so the output is personal data |
 | `/v1/*`, `/api/v1/openai/v1/*` | `openai_compat/router.rs` | chat/completions, embeddings, audio (`audio/transcriptions` passes through to the model's endpoint), realtime WS (`input_audio_buffer.commit` = one utterance) |
 
+RPC socket limits (`ws_limits.rs`, one `SocketLimits` per API listener, an `Extension` of
+`api_router`; constants, since the executor config has no section for API limits):
+
+- A socket that presented no token (`!ctx.session.is_authenticated()`) is upgraded with
+  `max_message_size` and `max_frame_size` of `PRE_AUTH_MAX_MESSAGE_BYTES` (64 KiB). The
+  library refuses a larger frame before the text exists: the socket closes with 1009. The
+  largest call such a socket makes is a login statement or a capability request, a few KiB.
+  A socket with a token keeps the library defaults (16 MiB frame, 64 MiB message). A socket
+  stays in the class it was upgraded in: login calls return a token, and the client opens a
+  new socket with it.
+- Sockets without a token are counted: `MAX_ANONYMOUS_SOCKETS` (1024) per listener and
+  `MAX_ANONYMOUS_SOCKETS_PER_ADDRESS` (128) per client address (`client_ip`: the socket peer,
+  or the forwarded address of a loopback or `AD4M_TRUSTED_PROXIES` peer). The next one is
+  upgraded and closed with 1013 and a reason ("Too many open sockets without a token ...").
+  `AnonymousSlot` frees the place when `handle_ws` ends. A socket with a token is never
+  counted.
+- `Connection::handle_text` takes `text.len()` bytes from the listener's `PARSE_BUDGET_BYTES`
+  (64 MiB) semaphore before `serde_json` parses it and holds them until the call is
+  dispatched; a frame waits for room (a frame above the budget takes all of it).
+
 Every connection the API accepts, cleartext or TLS, has `TCP_NODELAY` set. The socket writes
 small frames back to back, and with Nagle's algorithm on, the second frame waits for the
 client's delayed ACK (about 40 ms on Linux). A new listener must set it too.
