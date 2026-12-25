@@ -275,8 +275,9 @@ export async function startExecutor(dataPath: string,
     initArgs: string[] = [],
     // The first line of the executor's stdin: the custody credential of `--custody-channel`.
     stdinFirstLine?: string,
-    // Stdout and stderr from the first byte. T21 points this at a file in the
-    // scenario run directory, which is the only path the nightly job copies.
+    // Stdout and stderr from the first byte, instead of this process's console. T21 points
+    // this at a file in the scenario run directory, which is the only path the nightly job
+    // copies; agent-scale at the job's artifacts.
     logPath?: string,
 ): Promise<ChildProcess> {
     if (runHolochain && (!proxyUrl || !bootstrapUrl)) {
@@ -385,7 +386,11 @@ export async function spawnExecutor(
          * from its environment or command line, which other processes can read).
          */
         stdinFirstLine?: string;
-        /** Stdout and stderr, from the first byte. */
+        /**
+         * Stdout and stderr, from the first byte, instead of this process's console. A
+         * console.log to a pipe blocks this process until the reader takes the bytes, so an
+         * executor that logs much stalls the event loop and every client in it (ad4m#2397).
+         */
         logPath?: string;
     } = {},
 ): Promise<ChildProcess> {
@@ -487,14 +492,12 @@ export async function spawnExecutor(
         executorProcess.stderr!.on('data', (data: any) => checkReady(data.toString()));
     })
 
-    executorProcess.stdout!.on('data', (data) => {
-        console.log(`${data}`);
+    const forward = (data: any) => {
+        if (logFd === undefined) console.log(`${data}`);
         onOutput?.(data.toString());
-    });
-    executorProcess.stderr!.on('data', (data) => {
-        console.log(`${data}`);
-        onOutput?.(data.toString());
-    });
+    };
+    executorProcess.stdout!.on('data', forward);
+    executorProcess.stderr!.on('data', forward);
 
     console.log("Waiting for executor to settle...")
     await executorReady
