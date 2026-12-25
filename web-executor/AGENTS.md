@@ -124,7 +124,7 @@ JS calls and sends the core's `log` records to the console.
 - Brotli fallback (`js/brotli-shim.ts`): where the Worker has no brotli in
   `CompressionStream` (Chromium), `browser-worker.ts` gives the languages a Wasm one
   (brotli-wasm 3.0.1, Apache-2.0: the Rust `brotli` crate compiled to Wasm, not Google's C
-  library; `js/package.json`: `cd web-executor/js && npm ci`). Decompression streams in
+  library; `js/package.json`: `pnpm --filter @coasys/web-executor-js install`). Decompression streams in
   64 KiB steps and errors past 32 MiB (`maxDecompressedBytes`): input comes from other room
   members, so a brotli bomb must not fill the Worker. Its
   `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script —
