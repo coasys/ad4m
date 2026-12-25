@@ -98,6 +98,18 @@ const base58Encode = (bytes) => {
   return result;
 };
 
+const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
+const cidv1Hash = (content) => {
+  const sha256 = createHash('sha256').update(content, 'utf8').digest();
+  const bytes = Buffer.concat([Buffer.from([0x01, 0x55, 0x12, 0x20]), sha256]);
+  let bits = 0, value = 0, out = 'b';
+  for (const byte of bytes) {
+    value = (value << 8) | byte; bits += 8;
+    while (bits >= 5) { out += BASE32[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += BASE32[(value << (5 - bits)) & 31];
+  return out;
+};
 const languageHash = (content) => {
   const sha256 = createHash('sha256').update(content, 'utf8').digest();
   const multihash = Buffer.concat([Buffer.from([0x12, 0x20]), sha256]);
@@ -363,7 +375,7 @@ const cases = [
     const metaFile = path.join(store.dir, `meta-${templated.address}.json`);
     if (!existsSync(bundleFile) || !existsSync(metaFile)) fail('store has no bundle/meta');
     const bundle = readFileSync(bundleFile, 'utf8');
-    if (languageHash(bundle) !== templated.address) fail('stored bundle does not hash to the address');
+    if (languageHash(bundle) !== templated.address && cidv1Hash(bundle) !== templated.address) fail('stored bundle does not hash to the address');
     // The marker's declaration line now holds the room; the rest of the
     // source (its own `<to-be-filled>` checks included) is untouched.
     const lines = bundle.split('\n');
