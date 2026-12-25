@@ -219,9 +219,10 @@ pub(crate) async fn call_language_loader(
 /// Registers one language with its capability set, as the host reported it.
 /// The address then answers `is_registered`, `is_language_loaded` and
 /// `language_by_address`, and its exports take calls through its own queue
-/// with `LANGUAGE_CALL_DEADLINE`.
-/// Install-by-address stays unavailable: this is the only way a language
-/// arrives in this slice.
+/// with `LANGUAGE_CALL_DEADLINE`. Every way a language arrives ends here: a
+/// `localLanguage.load`, or install-by-address handing the verified bundle
+/// to the page's loader (`call_language_loader`), which registers its
+/// exports before its `init` runs.
 pub fn register_language(address: &str, capabilities: HashSet<Capability>) {
     register_language_with_deadline(address, capabilities, LANGUAGE_CALL_DEADLINE);
 }
