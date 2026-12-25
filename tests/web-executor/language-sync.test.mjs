@@ -4,7 +4,7 @@
 //
 //   bash scripts/web-executor/build.sh         # once: web-executor/pkg/node
 //   (cd core && pnpm run build)                # once: core/lib
-//   (cd link-server && npm run build)          # once: dist/
+//   pnpm --filter @coasys/link-server build     # once: dist/ (after pnpm install)
 //   node tests/web-executor/language-sync.test.mjs
 //
 // Red-first evidence: on the base every case after `setup` fails at
