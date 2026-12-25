@@ -4195,6 +4195,77 @@ mod tests {
         );
     }
 
+    /// Answers `get_global_units_details` with an HF unit at index 2 until the test drops
+    /// the returned conductor guard.
+    fn serve_hf_units(mut receiver: mpsc::UnboundedReceiver<Envelope>) {
+        let units = json!([
+            { "index": 0, "unit_symbol": "Z" },
+            { "index": 2, "unit_symbol": "HF" }
+        ]);
+        tokio::spawn(async move {
+            while let Some(envelope) = receiver.recv().await {
+                let HolochainServiceRequest::CallZomeFunction {
+                    fn_name, response, ..
+                } = envelope.request
+                else {
+                    panic!("unexpected request {}", envelope.request.name());
+                };
+                assert_eq!(fn_name, "get_global_units_details");
+                let _ = response.send(HolochainServiceResponse::CallZomeFunction(Ok(
+                    ZomeCallResponse::Ok(ExternIO::encode(&units).unwrap()),
+                )));
+            }
+        });
+    }
+
+    /// An address bound without proof belongs to no account, so a payment from it credits
+    /// no one.
+    #[tokio::test]
+    async fn a_payment_from_an_unproven_address_credits_no_one() {
+        let _restore_db = DbRestore(
+            Ad4mDb::global_instance()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
+        Ad4mDb::init_global_instance(":memory:").unwrap();
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let did = format!("did:key:unyt-unproven-{tag}");
+        crate::db_backend::db_backend()
+            .add_user_prehashed(&did, None, None)
+            .unwrap();
+        let wallet = holochain::prelude::AgentPubKey::from_raw_32(vec![33; 32]).to_string();
+        let ctx = Arc::new(crate::types::RequestContext::user_for_test(
+            &did,
+            vec![crate::agent::capabilities::AGENT_UPDATE_CAPABILITY.clone()],
+        ));
+        let _ = crate::api::hosting_ws::set_hot_wallet(json!({ "address": wallet }), ctx).await;
+
+        let network = set_installed_network(&format!("uhC0kUnytUnproven{tag}"));
+        let (receiver, running, was_installed) = install_mock_conductor().await;
+        serve_hf_units(receiver);
+
+        let transaction = json!({
+            "id": format!("tx-{tag}"),
+            "proposal": format!("proposal-{tag}"),
+            "tx_type": "Accept",
+            "amount": { "2": "9" },
+            "counterparty": [wallet]
+        });
+        handle_signal(&installed_network_dna_hash().unwrap(), &transaction).await;
+        poll_and_await_retries().await;
+        restore_conductor(running, was_installed).await;
+
+        let _ = network;
+        assert_eq!(
+            crate::db_backend::db_backend()
+                .get_agent_credits(&did)
+                .unwrap(),
+            0.0
+        );
+    }
+
     /// A pending settlement survives a restart: the poll of a reopened database retries
     /// it, credits once, and a redelivered signal after another restart pays nothing.
     #[tokio::test]

@@ -288,7 +288,7 @@ fn check_wallet_address(address: &str) -> Result<(), WsRpcError> {
         .map_err(|_| WsRpcError::bad_request("That is not a HoloFuel wallet address."))
 }
 
-async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+pub(crate) async fn set_hot_wallet(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: SetHotWalletAddressRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
@@ -1119,6 +1119,41 @@ mod tests {
         db.set_agent_free_access(did, true).unwrap();
         crate::billing::bill_compute(did, 1.5, "prompt", None).unwrap();
         db.set_agent_free_access(did, false).unwrap();
+    }
+
+    /// A second hosted account for the wallet tests.
+    fn second_tenant() -> (Arc<RequestContext>, &'static str) {
+        let did = "did:key:hosting-wallet-tenant-b";
+        let db = crate::db_backend::db_backend();
+        if db.get_user_by_did(did).unwrap().is_none() {
+            db.add_user(did, None, None).unwrap();
+        }
+        (
+            Arc::new(RequestContext::user_for_test(
+                did,
+                vec![AGENT_UPDATE_CAPABILITY.clone()],
+            )),
+            did,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_wallet_bound_without_proof_is_refused() {
+        let _serial = PAYMENT_TEST_LOCK.lock().await;
+        let (_ctx, _paid) = payment_context();
+        let (ctx_b, did_b) = second_tenant();
+        let db = crate::db_backend::db_backend();
+        // The address of a holder who has not bound it yet.
+        let address = holochain::prelude::AgentPubKey::from_raw_32(vec![21; 32]).to_string();
+        db.set_agent_hot_wallet(did_b, "").unwrap();
+
+        // Whatever the answer to the request, no account owns the address afterwards.
+        let _ = set_hot_wallet(json!({ "address": address }), ctx_b).await;
+        assert_eq!(db.get_agent_by_hot_wallet_address(&address).unwrap(), None);
+        assert_ne!(
+            db.get_agent_hot_wallet(did_b).unwrap().as_deref(),
+            Some(address.as_str())
+        );
     }
 
     #[tokio::test]
