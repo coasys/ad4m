@@ -3774,11 +3774,21 @@ mod empty_answer_retry_tests {
         let exact = "x".repeat(super::PARSE_FEEDBACK_CHARS);
         assert_eq!(super::cap_feedback(&exact), exact);
 
-        let long = format!("invalid type: string \"{}\", expected an object", "é😀".repeat(400));
+        let long = format!(
+            "invalid type: string \"{}\", expected an object",
+            "é😀".repeat(400)
+        );
         let cut = super::cap_feedback(&long);
-        assert_eq!(cut.chars().count(), super::PARSE_FEEDBACK_CHARS + 1, "{cut}");
+        assert_eq!(
+            cut.chars().count(),
+            super::PARSE_FEEDBACK_CHARS + 1,
+            "{cut}"
+        );
         assert!(cut.ends_with('…'), "{cut}");
-        assert!(long.starts_with(cut.trim_end_matches('…')), "the cut is a prefix");
+        assert!(
+            long.starts_with(cut.trim_end_matches('…')),
+            "the cut is a prefix"
+        );
     }
 
     /// The nudged reply parses. The stored prompt is that ask, including
