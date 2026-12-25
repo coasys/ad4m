@@ -38,15 +38,28 @@ fn neighbourhood_update(_: Vec<String>) -> Capability {
 const PUBLISHED_PERSPECTIVE: IdParam = IdParam::FirstOf(&["perspectiveUuid", "perspectiveUUID"]);
 
 async fn join_neighbourhood(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    // TRACE (ad4m#2397, not for merge): the clock times of the handler's steps.
+    let started = std::time::Instant::now();
+    let stamp = || chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let body: JoinNeighbourhoodRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let agent_context = ctx.acts_as();
+    let after_agent = started.elapsed().as_millis();
     let handle = install_neighbourhood_with_context(body.url, &agent_context)
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    let after_join = started.elapsed().as_millis();
 
-    Ok(serde_json::to_value(handle)?)
+    let value = serde_json::to_value(handle)?;
+    log::warn!(
+        "TRACE join: agent {} ms, install {} ms, total {} ms, ended at {}",
+        after_agent,
+        after_join - after_agent,
+        started.elapsed().as_millis(),
+        stamp()
+    );
+    Ok(value)
 }
 
 async fn publish_neighbourhood(

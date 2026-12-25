@@ -287,8 +287,11 @@ describe("Agent scale: one executor, many agents", function () {
         const joinMs: number[] = [];
         const members: PerspectiveProxy[] = [shared];
         for (const u of users.slice(1)) {
+          const startedAt = new Date().toISOString();
           const joined = await timed(() => u.client.neighbourhood.joinFromUrl(url));
           joinMs.push(joined.ms);
+          // trace of ad4m#2397: index, client start and end clock time of every shared join
+          console.log(`[agent-scale] join ${joinMs.length} of ${users.length - 1} at ${agents} agents: ${joined.ms.toFixed(1)} ms at ${new Date().toISOString()} (started ${startedAt})`);
           const proxy = await u.client.perspective.byUUID(joined.value.uuid);
           expect(proxy, `${u.label} has the joined perspective`).to.not.equal(null);
           members.push(proxy!);

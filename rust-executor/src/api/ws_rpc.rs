@@ -199,7 +199,7 @@ const PONG: &str = r#"{"type":"pong"}"#;
 const LATE_PONG: Duration = Duration::from_secs(1);
 
 /// An RPC that takes longer than this from its arrival to its reply is logged.
-pub(crate) const SLOW_RPC: Duration = Duration::from_secs(2);
+pub(crate) const SLOW_RPC: Duration = Duration::from_millis(50); // TRACE branch of ad4m#2397: was 2 s
 
 impl ConnStats {
     fn sent(&self, bytes: usize) {
@@ -770,6 +770,29 @@ impl Connection {
     pub(crate) async fn handle_text(&self, text: &str) {
         let tx = &self.tx;
         let received = Instant::now();
+        // TRACE (ad4m#2397, not for merge): a 10 ms ticker on this runtime; every gap over 50 ms
+        // is logged. A gap at a slow call means the whole runtime stalled.
+        static STALL_TICKER: std::sync::Once = std::sync::Once::new();
+        STALL_TICKER.call_once(|| {
+            tokio::spawn(async {
+                let mut last = Instant::now();
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let now = Instant::now();
+                    let gap = now.saturating_duration_since(last);
+                    if gap > Duration::from_millis(50) {
+                        log::warn!(
+                            "TRACE stall: the 10 ms ticker ran {} ms late at {}",
+                            gap.as_millis(),
+                            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                        );
+                    }
+                    last = now;
+                }
+            });
+        });
 
         // Parse JSON
         let parsed: Value = match serde_json::from_str(text) {
