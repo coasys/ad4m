@@ -1255,8 +1255,12 @@ jobs:
               cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked --root target/wasm-tools
             fi
             export PATH="$PWD/target/wasm-tools/bin:$PATH"
-            bash scripts/web-executor/build.sh
-            bash scripts/web-executor/build.sh node test
+            # The suites resolve esbuild and link-server's own packages.
+            pnpm install --frozen-lockfile
+            # No BASH_ENV: a nested bash would read setup_env's PATH again, and its
+            # wasm-bindgen 0.2.118 (for the languages) would shadow the one above.
+            BASH_ENV= bash scripts/web-executor/build.sh
+            BASH_ENV= bash scripts/web-executor/build.sh node test
             rc=0
             for test in tests/web-executor/*.test.mjs tests/web-executor/smoke.mjs; do
               [ -e "$test" ] || continue
