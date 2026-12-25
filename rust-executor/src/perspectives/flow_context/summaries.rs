@@ -55,7 +55,8 @@ impl PerspectiveInstance {
     /// The flows `names` names (all flows for `None`), sorted by name. A name
     /// finds the flow its `ad4m://flow_uri` link points to; a name no valid
     /// link maps, or that maps a flow that does not parse, is left out. With
-    /// no names, a flow no name maps comes under its own name.
+    /// no names, a flow no name maps comes under its own name, unless that
+    /// name maps another flow.
     pub async fn flows(&self, names: Option<Vec<String>>) -> anyhow::Result<Vec<FlowSummary>> {
         let stop = EvalStop::none();
         let catalogue = load_shacl_flows(&stop, self).await?;
@@ -95,15 +96,19 @@ impl PerspectiveInstance {
             }
         }
 
-        let mut found: Vec<(String, String)> = mapped.into_iter().collect();
-        if names.is_none() {
-            found.extend(
-                catalogue
-                    .iter()
-                    .filter(|(uri, _)| !mapped_uris.contains(*uri))
-                    .map(|(uri, flow)| (flow.name.clone(), uri.clone())),
-            );
-        }
+        // A flow whose name maps another flow is one that name was moved off (`addFlow` at a new
+        // namespace), so only a name nothing maps brings an unmapped flow in.
+        let unmapped: Vec<(String, String)> = match names {
+            Some(_) => Vec::new(),
+            None => catalogue
+                .iter()
+                .filter(|(uri, flow)| {
+                    !mapped_uris.contains(*uri) && !mapped.contains_key(&flow.name)
+                })
+                .map(|(uri, flow)| (flow.name.clone(), uri.clone()))
+                .collect(),
+        };
+        let mut found: Vec<(String, String)> = mapped.into_iter().chain(unmapped).collect();
         found.sort();
         let mut flows = Vec::with_capacity(found.len());
         for (name, uri) in found {
@@ -262,5 +267,22 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// `addFlow` at a new namespace moves the name's mapping and leaves the old definition's
+    /// links: the old one is not listed beside the new one, with or without names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flows_leaves_out_a_flow_its_name_was_moved_off() {
+        let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+        add_flow(&mut perspective, &ctx, "Todo", "a://", false).await;
+        add_flow(&mut perspective, &ctx, "Todo", "z://", true).await;
+
+        for flows in [
+            perspective.flows(None).await.unwrap(),
+            perspective.flows(Some(vec!["Todo".into()])).await.unwrap(),
+        ] {
+            assert_eq!(names(&flows), ["Todo"]);
+            assert_eq!(flows[0].flow["namespace"], "z://");
+        }
     }
 }

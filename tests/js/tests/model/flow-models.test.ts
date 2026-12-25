@@ -458,6 +458,22 @@ describe("FlowInstance.start — v5 API", function () {
     expect(all[0].currentStateName).to.equal("Identified");
   });
 
+  it("finds only the instances of the flow a name now maps, after addFlow at a new namespace", async () => {
+    const at = (namespace: string) => {
+      const flow = makeDeliveryFlow();
+      flow.namespace = namespace;
+      return flow;
+    };
+    await p.addFlow("Delivery", at("a://"));
+    await FlowInstance.start(p, "Delivery", "ad4m://task/a");
+    await p.addFlow("Delivery", at("z://"));
+    await FlowInstance.start(p, "Delivery", "ad4m://task/z");
+
+    for (const found of [await FlowInstance.findAll(p), await FlowInstance.findAll(p, "Delivery")]) {
+      expect(found.map((i) => [i.subject, i.shape.namespace])).to.deep.equal([["ad4m://task/z", "z://"]]);
+    }
+  });
+
   it("supports multiple concurrent instances on distinct bases", async () => {
     await p.addFlow("Delivery", makeDeliveryFlow());
     await FlowInstance.start(p, "Delivery", "ad4m://task/a");
