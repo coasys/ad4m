@@ -153,6 +153,31 @@ test("a follower's socket carries its URL token to the leader, which honours it"
   a.close(); b.close();
 });
 
+test('a socket that moves to this tab\'s own Worker before it connected keeps its own token', async () => {
+  let attach;
+  const tab = startTab({ ...names(), startLeader: (hook) => { attach = hook; return new Promise(() => {}); } });
+  await untilTrue(() => attach !== undefined, 2000, 'lock grant');
+  const posted = [];
+  const host = new WorkerHost((message) => posted.push(message));
+  // In one turn: the sockets register, and the Worker's host attaches before their timers run.
+  const scoped = new tab.WorkerSocket('ws://x/?token=good');
+  const operator = new tab.WorkerSocket('ws://x/');
+  const malformed = new tab.WorkerSocket('ws://x/?token=%');
+  const closed = new tab.WorkerSocket('ws://x/?token=gone');
+  const refusal = closeOf(malformed);
+  closed.close();
+  attach(host);
+  if (posted.some((m) => m.op === 'connect')) fail(`connected with no token: ${JSON.stringify(posted)}`);
+  await within(2000, Promise.all([opened(scoped), opened(operator)]), 'open');
+  if ((await within(2000, refusal, 'refusal')).code !== 1008) fail('a malformed URL was not refused');
+  scoped.send('after');
+  const connected = posted.filter((m) => m.op === 'connect');
+  if (JSON.stringify(connected.map((m) => m.token)) !== JSON.stringify(['good', ''])) fail(`connects ${JSON.stringify(connected)}`);
+  const sent = posted.find((m) => m.op === 'send');
+  if (sent?.cid !== connected[0].cid || sent.text !== 'after') fail(`send ${JSON.stringify(sent)}`);
+  tab.close();
+});
+
 test('the leader closes: the follower leads, boots, its old sockets close 1012, a new one works', async () => {
   const n = names();
   const a = startTab({ ...n, startLeader: echoLeader });
