@@ -8,8 +8,8 @@
 //! **Since.** Beside `rdf:type` each member gets `?s <ad4m://derived/since/Class> ?time`
 //! ([`since_predicate`]): the latest, over the class's constraints (each fixed-value constraint
 //! and each required predicate), of that constraint's earliest counting link. It is the one
-//! definition of when a subject became a member. The scope index (its time key) and the SPARQL
-//! time probe both read it, so both orders agree. A class with no constraint has no members here
+//! definition of when a subject became a member. The scope index (its time key) and the compiled
+//! creation-time order both read it, so both orders agree. A class with no constraint has no members here
 //! and no `since`.
 //!
 //! **Never written by apps.** The triples live in named graphs: [`ALL_GRAPH`] (the admitted

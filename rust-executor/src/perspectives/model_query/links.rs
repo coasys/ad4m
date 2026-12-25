@@ -49,10 +49,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-use super::sparql_builder::hydrated_links;
 use super::types::{IncludeValue, ModelQueryInput, ModelShape, ShapeResolver};
-use super::utils::{emittable_iri, predicate_in_filter, values_or_str_filter};
-use crate::perspectives::sparql_store::{status_from_str, EvalStop, SparqlStore};
+use super::utils::{emittable_iri, predicate_in_filter, validate_iri, values_or_str_filter};
+use crate::perspectives::sparql_store::{
+    status_from_str, EvalStop, SparqlStore, LOCAL_LINKS_GRAPH,
+};
 
 /// Instance key carrying the requested per-link rows. Reserved as a property
 /// name in `shacl_parser`, so a class cannot declare a property it would
@@ -274,6 +275,49 @@ pub(super) async fn attach_links(
     Ok(())
 }
 
+/// The links the rows come from, each bound as `?source ?predicate ?target` with
+/// its `?author` and `?timestamp`: the predicates of `predicate_filter`, those of
+/// a `local: true` property read from the Local graph alone.
+fn hydrated_links(shape: &ModelShape, predicate_filter: &str) -> String {
+    let link = |graph: Option<&str>| {
+        let patterns = r#"?source ?predicate ?target .
+    ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
+    ?_reifier <ad4m://ontology/author> ?author .
+    ?_reifier <ad4m://ontology/timestamp> ?timestamp ."#;
+        match graph {
+            None => patterns.to_string(),
+            Some(graph) => format!("GRAPH <{graph}> {{ {patterns} }}"),
+        }
+    };
+    let local = local_predicates(shape);
+    if local.is_empty() {
+        return format!(
+            "{predicate_filter}    {}\n    FILTER(isIRI(?source) && isIRI(?predicate))\n",
+            link(None)
+        );
+    }
+    let local = local.join(", ");
+    format!(
+        "{predicate_filter}    {{ {} FILTER(!(?predicate IN ({local}))) }}\n    UNION {{ {} FILTER(?predicate IN ({local})) }}\n    FILTER(isIRI(?source) && isIRI(?predicate))\n",
+        link(None),
+        link(Some(LOCAL_LINKS_GRAPH))
+    )
+}
+
+/// The `local: true` predicates, as `<iri>` terms, sorted and deduplicated.
+fn local_predicates(shape: &ModelShape) -> Vec<String> {
+    let mut preds: Vec<String> = shape
+        .properties
+        .iter()
+        .filter(|p| p.local && !p.predicate.is_empty())
+        .filter_map(|p| validate_iri(&p.predicate).ok())
+        .map(|p| format!("<{p}>"))
+        .collect();
+    preds.sort();
+    preds.dedup();
+    preds
+}
+
 /// One `__links` row from a result row binding `source`, `predicate`,
 /// `target`, `wireTarget`, `author`, `timestamp`, `wireTimestamp`, `proofKey`,
 /// `proofSig`, `proofAnchor`, `proofValid`, `person` and `byBot`, shaped as a
@@ -431,7 +475,7 @@ mod tests {
     fn links_trigger_predicates_walk_every_include_depth() {
         use super::super::test_helpers::{prop, relation, shape, StaticShapeResolver};
         use super::super::types::ShapeRelation;
-        use std::collections::HashMap;
+        use std::collections::BTreeMap;
 
         let rel = |name: &str, predicate: &str, target: &str| ShapeRelation {
             name: name.into(),
@@ -456,7 +500,7 @@ mod tests {
         let sub = |links: &[&str], include: Option<(&str, ModelQueryInput)>| ModelQueryInput {
             links: Some(links.iter().map(|s| s.to_string()).collect()),
             include: include.map(|(k, q)| {
-                HashMap::from([(k.to_string(), IncludeValue::SubQuery(Box::new(q)))])
+                BTreeMap::from([(k.to_string(), IncludeValue::SubQuery(Box::new(q)))])
             }),
             ..Default::default()
         };
@@ -518,7 +562,7 @@ mod tests {
     /// canonical rendering of a literal written in another encoding.
     #[tokio::test]
     async fn a_links_row_carries_the_signed_target() {
-        use super::super::test_helpers::execute_model_query_from_json;
+        use super::super::test_helpers::read_from_json;
         use crate::agent::signatures::TestSigner;
         use crate::types::{Link, LinkExpression, LinkStatus};
 
@@ -550,7 +594,7 @@ mod tests {
                 "name": { "predicate": "we://name", "required": false }
             }
         }"#;
-        let result = execute_model_query_from_json(
+        let result = read_from_json(
             &store,
             "Note",
             &ModelQueryInput {

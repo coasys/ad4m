@@ -1546,23 +1546,23 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
             expect(config.names).to.include("WakerTest");
             expect(config.terms).to.include("wakerbot");
             expect(config.terms[config.terms.length - 1]).to.equal(agentDid);
-            var query = JSON.parse(config.query);
+            var query = config.query;
             var notMe = { not: agentDid };
             // The text, through a link someone else wrote.
             expect(query.where.OR).to.deep.include({ text: { contains: "wakerbot", author: notMe } });
             expect(query.links).to.deep.equal(["text"]);
             // Mention links: Mentioning's `mentions` to the DID, through a link someone else wrote.
             expect(config.mention_class).to.equal("ad4m://Mentioning");
-            var mentionQuery = JSON.parse(config.mention_query);
+            var mentionQuery = config.mention_query;
             expect(mentionQuery.where).to.deep.equal({ mentions: { eq: agentDid, author: notMe } });
             expect(mentionQuery.links).to.deep.equal(["mentions"]);
             expect(config.subscription.class).to.equal(config.class);
-            expect(config.subscription.query).to.equal(config.query);
+            expect(config.subscription.query).to.deep.equal(config.query);
             expect(config.subscription.terms).to.deep.equal(config.terms);
             expect(config.subscription.did).to.equal(agentDid);
             expect(config.subscription.mentionClass).to.equal(config.mention_class);
-            expect(config.subscription.mentionQuery).to.equal(config.mention_query);
-            console.log("Mention queries:", config.query, config.mention_query);
+            expect(config.subscription.mentionQuery).to.deep.equal(config.mention_query);
+            console.log("Mention queries:", JSON.stringify(config.query), JSON.stringify(config.mention_query));
         });
 
         it("should create WakerSubscriptionManager and receive initial (empty) result via onWake", async function() {
@@ -2056,7 +2056,7 @@ describe("MCP HTTP Flux Chat Integration Test", function() {
             // A model query over the built-in Container: the channel's row,
             // whose children are everything it holds (#1446).
             expect(config.query_class).to.equal("ad4m://Container");
-            expect(JSON.parse(config.query).where.id).to.equal(wakerChannelAddr);
+            expect(config.query.where.id).to.equal(wakerChannelAddr);
             expect(config.subscription_id).to.be.a('string');
 
             // Use WakerSubscriptionManager to subscribe and verify it works

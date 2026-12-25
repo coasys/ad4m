@@ -49,7 +49,7 @@ fn world_of(shape: Arc<ModelShape>) -> World {
 }
 
 fn newest_first(order: &str) -> ModelQueryInput {
-    query(json!({"limit": 20, "count": true, "order": {"timestamp": order}}))
+    query(json!({"limit": 20, "count": true, "order": [["timestamp", order]]}))
 }
 
 /// A class of required properties only is served by the index. Its members are the subjects
@@ -197,7 +197,7 @@ async fn a_flagless_class_equals_the_sparql_path_on_random_worlds() {
                 "limit": rng.gen_range(1..=25),
                 "offset": offset,
                 "count": true,
-                "order": {"timestamp": direction},
+                "order": [["timestamp", direction]],
             }));
             served += world
                 .compare(&q, &format!("seed {seed}, round {round}"))

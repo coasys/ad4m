@@ -6,10 +6,10 @@
 //! What the `where` and `order` read is resolved for every row before the window, whether the query
 //! returns it or not; the page pass resolves the rest of what it returns.
 
+use super::late::{resolve_language_transforms, returned};
 use super::page_before_resolve_tests::{
     data_uri, file_type, id, ids, link, run, seed, shape_json, ts, ts_ms, FileLanguage,
 };
-use super::query::{resolve_language_transforms, returned};
 use super::test_helpers::{prop, shape};
 use super::types::{ModelQueryInput, TransformExpression};
 use crate::perspectives::sparql_store::SparqlStore;
@@ -194,7 +194,7 @@ async fn a_where_on_a_file_left_out_of_properties_still_reads_the_decoded_file()
             ] },
             "limit": 4,
             "offset": 2,
-            "order": { "timestamp": "DESC" },
+            "order": [["timestamp", "DESC"]],
         }),
     )
     .await;
@@ -323,19 +323,33 @@ fn seed_related(n: usize) -> SparqlStore {
     store
 }
 
+/// The query without the predicate lists that times are read by (`VALUES ?_p<n>`): a query times
+/// every own predicate, which is not a read of that predicate's relation.
+fn untimed(query: &str) -> String {
+    let mut out = String::new();
+    let mut rest = query;
+    while let Some(at) = rest.find("VALUES ?_p") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        rest = tail.find('}').map_or("", |end| &tail[end + 1..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The relation reads among `queries`: each getter's and the reverse relation's, by name.
 fn relation_reads(queries: &[String]) -> Vec<(&'static str, &String)> {
     let reads = [
-        ("comments", "?target <ad4m://type> <item://Comment>"),
-        ("owner", "?target <ad4m://type> <item://Owner>"),
-        ("markedBy", "?source <item://marks> ?target"),
+        ("comments", "<item://comment>"),
+        ("owner", "<item://owner>"),
+        ("markedBy", "<item://marks>"),
     ];
     queries
         .iter()
         .flat_map(|q| {
             reads
                 .iter()
-                .filter(|(_, marker)| q.contains(marker))
+                .filter(|(_, marker)| untimed(q).contains(marker))
                 .map(move |(name, _)| (*name, q))
         })
         .collect()
@@ -382,35 +396,28 @@ async fn a_query_without_properties_reads_every_relation() {
     );
 }
 
-/// `properties: ['title']`: no getter and no reverse relation is read, with or without
-/// `deepQuery` (relation getters run under `deepQuery: false` too).
+/// `properties: ['title']`: no getter and no reverse relation is read.
 #[tokio::test]
 async fn a_query_naming_its_properties_reads_no_relation_it_leaves_out() {
     let store = seed_related(10);
 
-    for deep_query in [true, false] {
-        let ((rows, _, _), queries) = logged(
+    let ((rows, _, _), queries) = logged(
+        &store,
+        run(
             &store,
-            run(
-                &store,
-                RELATED_SHAPE,
-                json!({ "properties": ["title"], "deepQuery": deep_query, "limit": 4 }),
-            ),
-        )
-        .await;
+            RELATED_SHAPE,
+            json!({ "properties": ["title"], "limit": 4 }),
+        ),
+    )
+    .await;
 
-        assert_eq!(rows.len(), 4);
-        for row in &rows {
-            let keys: Vec<&String> = row.as_object().unwrap().keys().collect();
-            assert_eq!(keys.len(), 3, "id, baseExpression and title only: {row}");
-            assert!(row["title"].is_string(), "{row}");
-        }
-        assert_eq!(
-            names(&relation_reads(&queries)),
-            Vec::<&str>::new(),
-            "deepQuery: {deep_query}"
-        );
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        let keys: Vec<&String> = row.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 3, "id, baseExpression and title only: {row}");
+        assert!(row["title"].is_string(), "{row}");
     }
+    assert_eq!(names(&relation_reads(&queries)), Vec::<&str>::new());
 }
 
 /// A relation named in `properties` is read, and only it.
@@ -436,8 +443,7 @@ async fn a_query_naming_one_relation_reads_only_that_one() {
 }
 
 /// A `where` and an `order` on a getter-backed relation that `properties` leaves out still filter
-/// and sort on its hydrated value; its getter, which runs on the page after both and whose value
-/// the strip would drop, is not run.
+/// and sort on its value, inside the query, and its value is stripped after.
 #[tokio::test]
 async fn a_where_and_order_on_a_getter_relation_left_out_of_properties_still_apply() {
     let store = seed_related(10);
@@ -448,7 +454,7 @@ async fn a_where_and_order_on_a_getter_relation_left_out_of_properties_still_app
         json!({
             "properties": ["title"],
             "where": { "OR": [{ "owner": owner(3) }, { "owner": owner(7) }, { "owner": owner(5) }] },
-            "order": { "owner": "DESC" },
+            "order": [["owner", "DESC"]],
             "limit": 2,
         }),
     ))
@@ -459,7 +465,14 @@ async fn a_where_and_order_on_a_getter_relation_left_out_of_properties_still_app
     for row in &rows {
         assert!(row.get("owner").is_none(), "{row}");
     }
-    assert_eq!(names(&relation_reads(&queries)), Vec::<&str>::new());
+    // The relation is read inside the query that gives the page and inside the count, and no
+    // other relation is read.
+    let reads = relation_reads(&queries);
+    assert!(names(&reads).iter().all(|name| *name == "owner"));
+    assert!(
+        reads.iter().any(|(_, q)| q.contains("LIMIT 2")),
+        "{reads:?}"
+    );
 }
 
 /// A `where` on a reverse relation that `properties` leaves out still filters on its value: it is
@@ -493,12 +506,12 @@ async fn a_where_on_a_reverse_relation_left_out_of_properties_still_filters() {
     for row in &rows {
         assert!(row.get("markedBy").is_none(), "{row}");
     }
+    // The filter reads the relation inside the query that gives the page and inside the count.
     let reads = relation_reads(&queries);
-    assert_eq!(names(&reads), vec!["markedBy"]);
+    assert!(names(&reads).iter().all(|name| *name == "markedBy"));
     assert!(
-        reads[0].1.contains(&id(1)),
-        "read for every row before the filter: {}",
-        reads[0].1
+        reads.iter().any(|(_, q)| q.contains("LIMIT 2")),
+        "{reads:?}"
     );
 }
 
@@ -530,9 +543,7 @@ async fn a_returned_reverse_relation_is_read_for_the_page_only() {
     }
     let reads = relation_reads(&queries);
     assert_eq!(names(&reads), vec!["markedBy"]);
+    // The relation is read for the members of the page sub-select, which holds the window.
     let read = reads[0].1;
-    for i in 6..9 {
-        assert!(read.contains(&id(i)), "{read}");
-    }
-    assert!(!read.contains(&id(9)), "read beyond the page: {read}");
+    assert!(read.contains("LIMIT 3"), "{read}");
 }

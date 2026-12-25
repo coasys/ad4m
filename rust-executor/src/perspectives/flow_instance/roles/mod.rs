@@ -174,7 +174,7 @@ use super::atom::{TransitionAtom, Vote};
 use crate::perspectives::flow_context::FlowInstanceRecord;
 pub use crate::perspectives::flow_evaluator::RoleRevocation;
 use crate::perspectives::flow_evaluator::{
-    requires_query_input, run_query, RequiresQueryable, RoleGrantLinks,
+    requires_query_input, run_query, typed_query, RequiresQueryable, RoleGrantLinks,
 };
 use crate::perspectives::shacl_parser::{ConsensusRule, ModelQuery};
 use dating::GrantDating;
@@ -259,7 +259,7 @@ pub async fn resolve_role_grants<Q: RequiresQueryable + ?Sized>(
         }
         let own_keys = own_link_keys.as_deref().unwrap_or_default();
         input["links"] = Value::from(RoleGrantLinks::query_keys(&dating, own_keys));
-        let matched = run_query(perspective, &role.class_name, &input).await?;
+        let matched = run_query(perspective, &role.class_name, &typed_query(&input)?).await?;
 
         let mut instances = Vec::with_capacity(matched.len());
         for item in &matched {

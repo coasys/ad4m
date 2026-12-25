@@ -102,13 +102,13 @@ async fn included(
 ) -> HashMap<String, Vec<String>> {
     let (resolver, post_shape) = resolver();
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(std::collections::BTreeMap::from([(
             relation.to_string(),
             IncludeValue::SubQuery(Box::new(sub)),
         )])),
         ..Default::default()
     };
-    let result = super::query::execute_model_query(
+    let result = super::test_helpers::read_fixture(
         &store.as_sole_private_owner(),
         post_shape.as_ref(),
         &query,
@@ -413,10 +413,13 @@ async fn a_limit_on_a_to_one_include_keeps_the_relations_value() {
         })),
     ] {
         let query = ModelQueryInput {
-            include: Some(HashMap::from([("pinned".to_string(), sub)])),
+            include: Some(std::collections::BTreeMap::from([(
+                "pinned".to_string(),
+                sub,
+            )])),
             ..Default::default()
         };
-        let result = super::query::execute_model_query(
+        let result = super::test_helpers::read_fixture(
             &store.as_sole_private_owner(),
             post_shape.as_ref(),
             &query,
@@ -519,7 +522,7 @@ async fn an_include_limit_on_a_getter_relation_pages_what_the_getter_lists() {
         parse_shape_from_json(COMMENT_SHAPE, "Comment").unwrap(),
     );
     let query = ModelQueryInput {
-        include: Some(HashMap::from([(
+        include: Some(std::collections::BTreeMap::from([(
             "comments".to_string(),
             IncludeValue::SubQuery(Box::new(ModelQueryInput {
                 limit: Some(2),
@@ -529,7 +532,7 @@ async fn an_include_limit_on_a_getter_relation_pages_what_the_getter_lists() {
         )])),
         ..Default::default()
     };
-    let result = super::query::execute_model_query(
+    let result = super::test_helpers::read_fixture(
         &store.as_sole_private_owner(),
         post_shape.as_ref(),
         &query,

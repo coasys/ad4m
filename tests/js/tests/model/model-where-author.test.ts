@@ -200,16 +200,21 @@ describe("Ad4mModel — where author: nested per link, side by side both", funct
     expect(await idsFor({ author: { not: [MALLORY] } }), "a mute list is still instance-level").to.deep.equal([id]);
   });
 
-  it("refuses a per-link author the store cannot answer, and an author with no link", async () => {
+  it("reads a per-link author beside a time condition, and refuses an author with no link", async () => {
     const id = await roleInstanceBy(me);
     await perspective.add({ source: id, predicate: "test://role_agent", target: Literal.from(BOB).toUrl() });
+    // Mallory wrote the agent link here, so my authorship must exclude it.
+    const hers = await roleInstanceBy(me);
+    await linkAsMallory(hers, "test://role_agent", Literal.from(BOB).toUrl());
 
+    expect(await idsFor({ agent: BOB, timestamp: { gt: 0 } })).to.deep.equal([id, hers].sort());
     for (const where of [
       { agent: { eq: BOB, author: me }, timestamp: { gt: 0 } },
       { agent: BOB, author: me, timestamp: { gt: 0 } },
     ]) {
-      expect(await refusal(where)).to.contain("per-link `author`");
+      expect(await idsFor(where), JSON.stringify(where)).to.deep.equal([id]);
     }
+    expect(await idsFor({ agent: { eq: BOB, author: me }, timestamp: { lt: 0 } })).to.deep.equal([]);
     expect(await refusal({ timestamp: { author: me } })).to.contain("not a property stored as a link");
   });
 });

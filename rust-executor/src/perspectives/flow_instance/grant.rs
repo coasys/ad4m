@@ -207,6 +207,7 @@ pub(crate) async fn produced_at_by_instance<Q: RequiresQueryable + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::perspectives::flow_evaluator::typed_query;
     use crate::perspectives::flow_evaluator::EvidenceItem;
     use crate::perspectives::flow_instance::atom::{
         outputs_hash, proposal_uri, OutputRef, EVIDENCE_HASHES_PREDICATE, FLOW_INSTANCE_PREDICATE,
@@ -224,6 +225,7 @@ mod tests {
     };
     use crate::perspectives::flow_instance::verify::{verify_receipt, ReceiptVerdict};
     use crate::perspectives::flow_instance::{ProposalLinks, ReadSet};
+    use crate::perspectives::model_query::ModelQueryInput;
     use crate::perspectives::shacl_parser::{ModelQuery, ModelQueryCount, SHACLFlow};
     use crate::types::LinkExpression;
     use async_trait::async_trait;
@@ -433,7 +435,7 @@ mod tests {
     /// `resolve` sees it. No `where.author`, so anyone may revoke — the row
     /// the module doc's table calls out.
     fn translated(did: &str) -> Value {
-        json!({ "className": ROLE, "where": { "agent": did } })
+        json!({ "where": { "agent": did } })
     }
 
     fn window_for<'w>(view: &'w RoleGrant, instance_id: &str) -> Option<&'w RoleGrantWindow> {
@@ -464,16 +466,13 @@ mod tests {
 
     #[async_trait]
     impl RequiresQueryable for GateStore {
-        async fn model_query(&self, _class: &str, query_json: &str) -> anyhow::Result<String> {
-            let query: Value = serde_json::from_str(query_json)?;
-            let keys: Vec<String> = query["links"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            let instances: Vec<Value> = if query_json.contains(did_of(ALICE)) {
+        async fn model_query(
+            &self,
+            _class: &str,
+            query: &ModelQueryInput,
+        ) -> anyhow::Result<String> {
+            let keys = query.links.clone().unwrap_or_default();
+            let instances: Vec<Value> = if serde_json::to_string(query)?.contains(did_of(ALICE)) {
                 self.instances
                     .iter()
                     .map(|id| {
@@ -565,7 +564,8 @@ mod tests {
         let db = store(&[], Vec::new());
         let mut query = translated(did_of(ALICE));
         query["links"] = json!([GRANT_KEY, ROLE_GRANT_REVOKED_PREDICATE, "agnet"]);
-        let raw = db.model_query(ROLE, &query.to_string()).await.unwrap();
+        let query = typed_query(&query).unwrap();
+        let raw = db.model_query(ROLE, &query).await.unwrap();
         let links = &serde_json::from_str::<Value>(&raw).unwrap()["instances"][0]["__links"];
         assert_eq!(links[GRANT_KEY].as_array().map(Vec::len), Some(1));
         assert_eq!(links[ROLE_GRANT_REVOKED_PREDICATE], json!([]));

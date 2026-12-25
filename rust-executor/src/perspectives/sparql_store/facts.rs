@@ -40,7 +40,7 @@ pub(super) fn fact_text(term: &Term) -> Option<String> {
 }
 
 /// The time `timestamp` as a literal: the instant in UTC as an `xsd:dateTime`, or a string
-/// literal when the text is no RFC 3339 time. Its `to_string` is the term in a SPARQL query.
+/// literal when the text is no RFC 3339 time.
 pub(crate) fn timestamp_literal(timestamp: &str) -> Literal {
     match DateTime::parse_from_rfc3339(timestamp) {
         Ok(time) => Literal::new_typed_literal(utc_text(time), xsd::DATE_TIME),

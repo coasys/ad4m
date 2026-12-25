@@ -3,7 +3,7 @@
 //! An abstract class is a model class whose shape carries one
 //! [`ABSTRACT_PREDICATE`] marker. It names what a record has, not which class
 //! wrote it. A query over it reads every installed concrete class that has
-//! all of its names, as one union (`execute_union_query_with_views`).
+//! all of its names, as one union ([`super::union::read_union`]).
 //!
 //! **Conformance** is checked on shapes and names only: a concrete class
 //! conforms when it has a property answering to each of the abstract class's
@@ -300,4 +300,4 @@ impl ShapeResolver for ViewResolver<'_> {
 
 #[cfg(test)]
 #[path = "abstract_classes_tests.rs"]
-mod tests;
+pub(crate) mod tests;

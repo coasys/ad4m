@@ -420,7 +420,13 @@ mod tests {
         for class_name in ["FlowInstance", "FlowTransitionProposal", "AutoProcessor"] {
             let read: serde_json::Value = serde_json::from_str(
                 &perspective
-                    .model_query(class_name, r#"{"count": true}"#)
+                    .model_query(
+                        class_name,
+                        &crate::perspectives::model_query::ModelQueryInput {
+                            count: Some(true),
+                            ..Default::default()
+                        },
+                    )
                     .await
                     .unwrap(),
             )
@@ -463,9 +469,13 @@ mod tests {
             links
         };
         assert_eq!(links_of(&stored), links_of(&sdna));
-        let read: serde_json::Value =
-            serde_json::from_str(&perspective.model_query("FlowInstance", "{}").await.unwrap())
-                .unwrap();
+        let read: serde_json::Value = serde_json::from_str(
+            &perspective
+                .model_query("FlowInstance", &Default::default())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(read["instances"].as_array().unwrap().len(), 1);
 
         // The executor's own flow path adds the proposal class; from then on
@@ -571,8 +581,13 @@ mod tests {
             (FLOW_INSTANCE_CLASS, "ad4m://flow/instance/1"),
             ("app://FlowInstance", "app://flow/1"),
         ] {
-            let read: serde_json::Value =
-                serde_json::from_str(&perspective.model_query(class, "{}").await.unwrap()).unwrap();
+            let read: serde_json::Value = serde_json::from_str(
+                &perspective
+                    .model_query(class, &Default::default())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
             let ids: Vec<_> = read["instances"]
                 .as_array()
                 .unwrap()

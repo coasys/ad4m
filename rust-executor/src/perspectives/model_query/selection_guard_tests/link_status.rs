@@ -1,7 +1,7 @@
 //! #1120 under `linkStatus`: a link of the other status does not select, count
 //! or order an instance, and status and verdict are read off one link.
 
-use super::super::test_helpers::execute_model_query_from_json;
+use super::super::test_helpers::read_from_json;
 use super::super::types::ModelQueryInput;
 use super::{add, forged, ids, run, sg_link, signed};
 use crate::agent::signatures::TestSigner;
@@ -78,7 +78,7 @@ async fn selection_link_status_restricts_selection_and_order() {
 
     let by_name = |q: Value| {
         let mut q = q;
-        q["order"] = json!({ "name": "ASC" });
+        q["order"] = json!([["name", "ASC"]]);
         q["limit"] = json!(1);
         q
     };
@@ -151,7 +151,7 @@ async fn selection_link_status_applies_to_a_relation_where() {
                 let query: ModelQueryInput =
                     serde_json::from_value(json!({ "limit": limit, "linkStatus": link_status }))
                         .unwrap();
-                let got = execute_model_query_from_json(store, "Grant", &query, shape_json)
+                let got = read_from_json(store, "Grant", &query, shape_json)
                     .await
                     .unwrap();
                 let mut m: Vec<String> = got.instances[0]["members"]

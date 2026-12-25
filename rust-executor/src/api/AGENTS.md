@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-274 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 68, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+273 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 67, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
 
 | Method | Guard |
 |---|---|
@@ -366,7 +366,6 @@ the guard checked:
 | `perspective.createBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.discardBatch` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.disposeQuery` | `Owns(Perspective uuid, perspective:READ)` |
-| `perspective.evaluateGetters` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowFired` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowStates` | `Owns(Perspective uuid, perspective:READ)` |
 | `perspective.flowValidOutputs` | `Owns(Perspective uuid, perspective:READ)` |
@@ -659,7 +658,7 @@ them against those two guards.
   may approve and its handler caps the approval at the caller's own capabilities.
   `capabilities::permit_capability` is the dev-mode auto-permit.
 - Live queries: `perspective.subscribe { uuid, subscriptionId, model | sparql }` (exactly one of
-  `model` and `sparql`, else 400; `model` is `{ className | classNames, queryJson }`) takes the id
+  `model` and `sparql`, else 400; `model` is `{ className | classNames, query }`) takes the id
   the client minted (`subscriptionId`, required: 1 to 64 characters of `[A-Za-z0-9-]`, else 400) and reply
   `{ subscriptionId, result, revision }` with it (revision 0, or later if a write landed while
   the first result was computed: the subscription is registered first). An id already

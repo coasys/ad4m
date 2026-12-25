@@ -345,8 +345,12 @@ async fn failed_shape_refresh_reads_new_membership() {
     super::FAIL_REFRESH.with(|v| v.set(false));
     result.unwrap();
     assert!(p.sparql_store.types_dirty());
-    let rows: serde_json::Value =
-        serde_json::from_str(&p.model_query("ns://Task", "{}").await.unwrap()).unwrap();
+    let rows: serde_json::Value = serde_json::from_str(
+        &p.model_query("ns://Task", &Default::default())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(rows["instances"].as_array().unwrap().len(), 1, "{rows}");
     assert_eq!(rows["instances"][0]["id"], "ad4m://new");
     crate::perspectives::remove_perspective(&p.uuid).await;
@@ -382,8 +386,12 @@ async fn short_and_full_shape_terms_give_identical_reads() {
                 .add_link(&signed("ns://doc1", pred, target))
                 .unwrap();
         }
-        let read: serde_json::Value =
-            serde_json::from_str(&p.model_query("ns://Doc", "{}").await.unwrap()).unwrap();
+        let read: serde_json::Value = serde_json::from_str(
+            &p.model_query("ns://Doc", &Default::default())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let row = &read["instances"][0];
         assert_eq!(row["title"], "hello", "{read}");
         assert_eq!(row["copy"], "hello", "{read}");

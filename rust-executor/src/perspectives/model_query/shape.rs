@@ -14,13 +14,13 @@
 //! the integration test suite, which builds shapes from JSON fixtures
 //! without going through the SHACL writer.
 
-use super::sparql_builder::shown_link_join;
 use super::types::{ModelShape, ShapeProperty, ShapeRelation, WhereCondition};
-use super::utils::escape_sparql_string;
+use super::utils::{escape_sparql_string, validate_iri};
 use crate::perspectives::shacl_parser::{
     class_name_of, current_shape_uri, SHAPE_PREDICATE, SUBJECT_CLASS,
 };
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
+use crate::perspectives::subject_classes_of::membership_triples;
 use anyhow::Error;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -784,6 +784,60 @@ pub(crate) fn parse_where_filter(val: &Value) -> Option<BTreeMap<String, WhereCo
         None
     } else {
         Some(map)
+    }
+}
+
+/// The join of the one read that must admit the verdicts a *display* read
+/// shows rather than the ones that count: `valid`, `cantCheck`, `flagged` and a
+/// link with no verdict annotation at all — every stored verdict but
+/// `invalid:*`. It reads a dataset that includes the unadmitted links
+/// ([`SparqlStore::with_unadmitted`]).
+/// `invalid` stays out: a forged declaration must never act for its victim.
+///
+/// For `ad4m://local`, where locality fails toward Local: a `true` a peer
+/// sent whose judgement is still unresolved declares the property private
+/// just as a verified one does — and an `invalid` `true` stays out, or a
+/// forged declaration could stop the victim's writes being shared.
+///
+/// A join, so two shown links over one triple yield the solution twice: the
+/// read deduplicates (`SELECT DISTINCT`). Never inside an `OPTIONAL` or a
+/// `FILTER NOT EXISTS`, where Oxigraph evaluates it per left row by scanning
+/// every reifier in the store.
+fn shown_link_join(reifier: &str, subject: &str, predicate: &str, object: &str) -> String {
+    format!(
+        " {reifier} <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+         <<( {subject} {predicate} {object} )>> . \
+         OPTIONAL {{ {reifier} <ad4m://ontology/linkVerdict> {reifier}_lv . }} \
+         FILTER(!BOUND({reifier}_lv) || !STRSTARTS(STR({reifier}_lv), \"invalid:\"))"
+    )
+}
+
+/// The predicates whose links make a record an instance of `shape`: those of the type index rule
+/// ([`membership_triples`]), else that of the first property with an initial value, else every
+/// declared predicate. The compiler reads the members of a class with no rule by these, and a
+/// write that rests on an instance being absent reads them too.
+pub(crate) fn existence_predicates(shape: &ModelShape) -> Vec<String> {
+    let triples = membership_triples(shape);
+    if !triples.is_empty() {
+        return triples
+            .into_iter()
+            .map(|(predicate, _)| predicate)
+            .collect();
+    }
+    let declared = || {
+        shape
+            .properties
+            .iter()
+            .filter(|p| !p.predicate.is_empty() && validate_iri(&p.predicate).is_ok())
+    };
+    match shape
+        .properties
+        .iter()
+        .filter(|p| p.initial_value.is_some())
+        .find(|p| validate_iri(&p.predicate).is_ok())
+    {
+        Some(p) => vec![p.predicate.clone()],
+        None => declared().map(|p| p.predicate.clone()).collect(),
     }
 }
 

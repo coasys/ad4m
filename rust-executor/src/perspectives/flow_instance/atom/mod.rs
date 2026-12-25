@@ -49,7 +49,7 @@ use super::time::parse_link_timestamp;
 use crate::perspectives::flow_classes::{
     FLOW_TRANSITION_PROPOSAL_CLASS, FLOW_TRANSITION_PROPOSAL_SDNA,
 };
-use crate::perspectives::model_query::{links_rows, utils::parse_literal_value};
+use crate::perspectives::model_query::{links_rows, utils::parse_literal_value, ModelQueryInput};
 use crate::perspectives::perspective_instance::PerspectiveInstance;
 use crate::perspectives::shacl_parser::SHACLShape;
 use crate::types::DecoratedLinkExpression;
@@ -515,13 +515,12 @@ pub async fn load_proposal_links(
             "load_proposal_links: instance_uri must not be empty"
         ));
     }
-    let query_json = serde_json::json!({
-        "where": { "flowInstance": instance_uri },
-        "links": *PROPOSAL_LINK_PREDICATES,
-    })
-    .to_string();
+    let query = ModelQueryInput {
+        links: Some(PROPOSAL_LINK_PREDICATES.clone()),
+        ..ModelQueryInput::having("flowInstance", instance_uri)
+    };
     let raw = perspective
-        .model_query(FLOW_TRANSITION_PROPOSAL_CLASS, &query_json)
+        .model_query(FLOW_TRANSITION_PROPOSAL_CLASS, &query)
         .await
         .map_err(|e| anyhow::anyhow!("load_proposal_links: model_query failed: {e:#}"))?;
     let result: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
