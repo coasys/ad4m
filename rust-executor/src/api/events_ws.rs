@@ -238,8 +238,18 @@ fn for_connection(event: &Event, connection_id: Option<&str>) -> bool {
     }
 }
 
-/// The socket message for `event`, built without parsing the payload again.
+/// The socket message for `event`, built without parsing the payload again. The first call
+/// builds it; every later call, from any socket, copies the cached text ([`shared_wire`]).
 pub(crate) fn wire_message(event: &Event) -> String {
+    shared_wire(event).to_string()
+}
+
+/// The socket message for `event`, built once per event and shared by every socket.
+fn shared_wire(event: &Event) -> &Arc<str> {
+    event.wire.get_or_build(|| build_wire(event))
+}
+
+fn build_wire(event: &Event) -> String {
     let event_type = event.topic.as_str();
     let payload = &event.payload;
     if let Some(key) = payload_key(event.topic) {
@@ -2625,5 +2635,81 @@ mod event_spec_tests {
             ),
         ];
         assert!(scoped.iter().all(|u| u == "p"));
+    }
+}
+
+#[cfg(test)]
+mod shared_wire_tests {
+    //! One event is one JSON text, whatever the number of sockets.
+    use super::*;
+    use crate::agent::session::Principal;
+    use crate::events::Audience;
+    use serde_json::json;
+
+    // The bytes a client gets, pinned as text: `link-added` puts the payload's fields beside
+    // `type` (the payload's keys in their order, `type` last), `agent-updated` nests the payload under `agent`.
+    #[test]
+    fn the_wire_form_is_the_message_clients_always_got() {
+        let link = Event::new(
+            Topic::LinkAdded,
+            Audience::Everyone,
+            json!({ "perspectiveUuid": "p", "owner": "did:x", "link": { "data": { "source": "s" } } }),
+        );
+        assert_eq!(
+            wire_message(&link),
+            r#"{"perspectiveUuid":"p","owner":"did:x","link":{"data":{"source":"s"}},"type":"link-added"}"#
+        );
+        let agent = Event::new(
+            Topic::AgentUpdated,
+            Audience::Everyone,
+            json!({ "did": "did:x" }),
+        );
+        assert_eq!(
+            wire_message(&agent),
+            r#"{"type":"agent-updated","agent":{"did":"did:x"}}"#
+        );
+        let plain = Event::new(Topic::AiModelStatus, Audience::Everyone, json!("text"));
+        assert_eq!(
+            wire_message(&plain),
+            r#"{"type":"model-status","data":"text"}"#
+        );
+    }
+
+    // N sockets read one event: each gets the same text, and the event builds its JSON once.
+    #[tokio::test]
+    async fn n_sockets_share_the_json_of_one_event() {
+        const SOCKETS: usize = 8;
+        let (tx, _keep) = tokio::sync::broadcast::channel::<Arc<Event>>(16);
+        let mut streams: Vec<_> = (0..SOCKETS)
+            .map(|_| {
+                event_stream_of(
+                    tx.subscribe(),
+                    Arc::new(Session::for_test(Principal::Operator)),
+                    event_interest::watching_all(),
+                    None,
+                )
+            })
+            .collect();
+        let event = Arc::new(Event::new(
+            Topic::LinkAdded,
+            Audience::Everyone,
+            json!({ "perspectiveUuid": "p", "link": { "n": 1 } }),
+        ));
+        tx.send(event.clone()).unwrap();
+
+        let first = streams[0].next().await.unwrap();
+        let built = shared_wire(&event).clone();
+        assert_eq!(
+            &*built,
+            first.as_str(),
+            "the first socket sent the cached text"
+        );
+        for stream in streams.iter_mut().skip(1) {
+            assert_eq!(stream.next().await.unwrap(), first);
+        }
+        assert!(
+            Arc::ptr_eq(&built, shared_wire(&event)),
+            "later sockets reuse the built text"
+        );
     }
 }

@@ -17,6 +17,7 @@ build_event_stream(session, interest, connection)     one per RPC socket
    │  Session::may_receive: in the Audience and holds Event::capability
    │  event_interest::wants: { "<event>": null | [perspective uuids] }   (nothing until the first watch)
    │  ends when Session::over() fires, or at the first event after Session::check() fails
+   │  wire_message: the JSON text, built by the first socket that sends the event and shared by the rest
    ▼
 socket: /api/v1/ws (the only event socket)
 ```
