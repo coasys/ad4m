@@ -933,7 +933,9 @@ export function startTab(options: TabOptions): Tab {
           const inner = host._register(waiting.end)
           if (inner === null) { waiting.end.ended(host.deadCode, host.deadReason ?? 'the web executor is dead', false); owned.delete(outer[0]); continue }
           owned.set(outer[0], { backend: host, inner })
-          host._connect(inner, waiting.token ?? '')
+          // No token yet: the socket's own timer connects it, through `owned`, with the token
+          // its URL names. An empty one here would open an operator session.
+          if (waiting.token !== null) host._connect(inner, waiting.token)
           for (const text of waiting.queue) host._send(inner, text)
         }
       }
