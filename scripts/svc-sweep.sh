@@ -12,11 +12,16 @@
 # `pnpm run prepare-test-local` done. Env: SVC_SWEEP_MEMORY_MAX (default 16G),
 # SVC_SWEEP_MIN_AVAILABLE_GIB (default 24: a point does not start with less available memory),
 # SVC_SWEEP_RSS_STOP_MIB (default 13000), SVC_SWEEP_LINKS is set per spec. Diagnostics (read by the
-# test): SVC_SWEEP_THREADS=1 (CPU per thread name in each idle window), SVC_SWEEP_CLOSE_SOCKETS=1 (an
+# test): SVC_SWEEP_THREADS=1 (CPU per thread name in each idle window and in the load window), SVC_SWEEP_CLOSE_SOCKETS=1 (an
 # extra idle window with every member's connections closed), SVC_SWEEP_STOP_AFTER_IDLE=1,
 # SVC_SWEEP_EXTRA_IDLE_WINDOWS=<n>, SVC_SWEEP_IDLE_SECONDS=<n>, SVC_SWEEP_LISTEN_ACTIVE_ONLY=1 (only the
 # active members ask for `link-added`; the load result also reports the test process's own CPU and
-# event-loop delay, because every member's client runs in that one process).
+# event-loop delay, because every member's client runs in that one process). SVC_SWEEP_PASSIVE_PROCS=<n>
+# runs the passive (non-active) members' clients in n child Node processes: they watch `link-added`
+# and count the events; the active members and the latency timing stay in the test process. The
+# load result then has a `passive` block: per child CPU, loop figures, events got against the
+# expected count (every link the active members wrote into the shared spaces). Not with
+# SVC_SWEEP_LISTEN_ACTIVE_ONLY=1.
 set -u
 out="${1:?usage: svc-sweep.sh <out-dir> <spec>...}"
 shift

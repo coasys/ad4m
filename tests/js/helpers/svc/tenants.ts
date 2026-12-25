@@ -49,6 +49,8 @@ export class TenantDriver {
   /** Event waiters by link target; `link-added` of this tenant's perspectives resolves them. */
   private waiting = new Map<string, () => void>();
   private counter = 0;
+  /** Links this tenant wrote, by perspective uuid, in the rounds that completed (what its co-owners' `link-added` watchers should hear). */
+  readonly written = new Map<string, number>();
 
   /** `listen` false: the tenant never asks for `link-added`, so the executor sends it none. */
   constructor(readonly handle: TenantHandle, readonly index: number, listen = true) {
@@ -81,7 +83,10 @@ export class TenantDriver {
   async round(log: CallLog, round: number): Promise<void> {
     if (this.perspectives.length === 0) throw new Error(`${this.handle.label} has no perspective to drive: perspectivesPerTenant is 0`);
     const perspective = this.perspectives[round % this.perspectives.length];
-    await timedInto(log, "write", () => perspective.addLinks(this.batch(LINK_BATCH)));
+    await timedInto(log, "write", async () => {
+      await perspective.addLinks(this.batch(LINK_BATCH));
+      this.written.set(perspective.uuid, (this.written.get(perspective.uuid) ?? 0) + LINK_BATCH);
+    });
     await timedInto(log, "read", () => perspective.querySparql(COUNT_QUERY));
     await timedInto(log, "subscribe", async () => {
       const marker = `literal://string:event-${this.index}-${this.counter++}`;
@@ -95,6 +100,7 @@ export class TenantDriver {
       try {
         // The clock of a subscribe call starts at the write that causes the event.
         await perspective.add(new Link({ source: `svc-scale://${this.handle.label}/event`, predicate: PRED + "-event", target: marker }));
+        this.written.set(perspective.uuid, (this.written.get(perspective.uuid) ?? 0) + 1);
         await seen;
       } finally {
         this.waiting.delete(marker);

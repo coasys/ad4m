@@ -27,6 +27,7 @@ import { cpuPercent, percentile } from "../helpers/agent-scale.js";
 import { ADMIN_CREDENTIAL, activeCount, parseTopology, readTopology, sampleProcs, type Topology } from "../helpers/svc/topology";
 import { TenantDriver, newCallLog, runLoad } from "../helpers/svc/tenants";
 import { setupSharedSpaces } from "../helpers/svc/shared";
+import { startPassiveProcs, type PassiveProcs } from "../helpers/svc/passive";
 import { RunSampler, eventCensus, folderSize, sampleEstablished, sampleOwnConnections, startSweepHost, threadCpuWindow, writePoint, type SweepHost, type RestartTiming, type ThreadGroup } from "../helpers/svc/sweep";
 
 const expect = chai.expect;
@@ -48,6 +49,8 @@ const STOP_AFTER_IDLE = process.env.SVC_SWEEP_STOP_AFTER_IDLE === "1";
 const EVENT_CENSUS = process.env.SVC_SWEEP_EVENT_CENSUS === "1";
 /** SVC_SWEEP_LISTEN_ACTIVE_ONLY=1: only the active members ask for `link-added` events. */
 const LISTEN_ACTIVE_ONLY = process.env.SVC_SWEEP_LISTEN_ACTIVE_ONLY === "1";
+/** SVC_SWEEP_PASSIVE_PROCS=<n>: the passive members' clients (they watch `link-added` and count) run in n child processes. */
+const PASSIVE_PROCS = Number(process.env.SVC_SWEEP_PASSIVE_PROCS ?? 0);
 const CLOCK_TICKS_PER_SECOND = 100;
 
 const topology: Topology = process.env.SVC_TOPOLOGY ? readTopology(process.env.SVC_TOPOLOGY) : parseTopology('{"isolation":"shared-process"}');
@@ -64,8 +67,10 @@ const machine = () => ({ loadavg: os.loadavg(), freeMemGiB: os.freemem() / 2 ** 
 
 describe("Svc sweep: one point", function () {
   let host: SweepHost | null = null;
+  let passive: PassiveProcs | null = null;
 
   after(async () => {
+    await passive?.stop();
     await host?.stop();
   });
 
@@ -121,7 +126,9 @@ describe("Svc sweep: one point", function () {
 
       stage = "seed";
       const seedStart = performance.now();
-      drivers = host.tenants.map((t, i) => new TenantDriver({ label: t.label, client: t.client }, i, !LISTEN_ACTIVE_ONLY || i < activeCount(topology)));
+      if (PASSIVE_PROCS > 0 && LISTEN_ACTIVE_ONLY) throw new Error("SVC_SWEEP_PASSIVE_PROCS needs passive members that watch: unset SVC_SWEEP_LISTEN_ACTIVE_ONLY");
+      // With child processes the passive drivers do not watch here: their children do.
+      drivers = host.tenants.map((t, i) => new TenantDriver({ label: t.label, client: t.client }, i, i < activeCount(topology) || (!LISTEN_ACTIVE_ONLY && PASSIVE_PROCS === 0)));
       await guarded(Promise.all(drivers.map(async (d, ti) => {
         for (let p = 0; p < topology.perspectivesPerTenant; p++) {
           const perspective = await d.handle.client.perspective.add(`svc-sweep ${d.handle.label} #${p}`);
@@ -147,6 +154,13 @@ describe("Svc sweep: one point", function () {
         body.sharedMs = performance.now() - sharedStart;
         body.openPerspectives = topology.tenants * topology.perspectivesPerTenant + shared;
         body.totalLinks = topology.tenants * topology.perspectivesPerTenant * LINKS + shared * LINKS;
+      }
+
+      if (PASSIVE_PROCS > 0) {
+        stage = "passive";
+        const passiveMembers = host.tenants.slice(activeCount(topology)).map((t) => ({ label: t.label, token: t.token }));
+        passive = await guarded(startPassiveProcs(host.port, passiveMembers, PASSIVE_PROCS));
+        body.passivePids = passive.pids;
       }
 
       stage = "idle";
@@ -212,7 +226,11 @@ describe("Svc sweep: one point", function () {
       const loopDelay = monitorEventLoopDelay({ resolution: 1 });
       loopDelay.enable();
       const eluBefore = perfHooks.eventLoopUtilization();
+      await passive?.mark();
+      // SVC_SWEEP_THREADS=1: the CPU of each executor thread over the load window too.
+      const loadThreads = THREAD_SAMPLES ? threadCpuWindow(hostPid, topology.durationSecs, 2000) : null;
       const rounds = await guarded(runLoad(active, topology.durationSecs, calls));
+      if (loadThreads) body.loadThreads = await guarded(loadThreads);
       loopDelay.disable();
       const elu = perfHooks.eventLoopUtilization(eluBefore);
       const loadSecs = (performance.now() - loadStart) / 1000;
@@ -231,6 +249,12 @@ describe("Svc sweep: one point", function () {
         // Each round is one write of a batch of links, one read and one event.
         cpuPct: cpuPercent(loadTicksBefore, sampleProcs([hostPid]).cpuTicks, loadSecs, CLOCK_TICKS_PER_SECOND),
       };
+      if (passive) {
+        // Every passive member owns every shared space: it hears each link the active members wrote into them.
+        const sharedUuids = new Set(shared > 0 ? drivers[0].perspectives.slice(-shared).map((p) => p.uuid) : []);
+        const expected = active.reduce((n, d) => n + [...d.written].filter(([uuid]) => sharedUuids.has(uuid)).reduce((m, [, k]) => m + k, 0), 0);
+        body.passive = await guarded(passive.report(expected, 20_000));
+      }
       body.calls = { read: stats(calls.ms.read), write: stats(calls.ms.write), subscribe: stats(calls.ms.subscribe), failures: calls.failures };
 
       stage = "check";
@@ -240,6 +264,9 @@ describe("Svc sweep: one point", function () {
       }
       body.peak = sampler.peak;
       sampler.stop();
+
+      await passive?.stop();
+      passive = null;
 
       stage = "restart";
       body.sizeBeforeStop = folderSize(host.dataPath);
