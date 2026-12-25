@@ -1963,6 +1963,81 @@ mod socket_tests {
             "a socket without a token got an event"
         );
     }
+
+    /// A socket without a token may send frames up to a small size; a larger frame closes it
+    /// with 1009 (message too big) and the executor keeps answering other sockets.
+    #[tokio::test]
+    async fn a_socket_without_a_token_is_closed_by_a_frame_above_the_pre_auth_limit() {
+        let addr = start_server().await;
+        let mut anonymous = connect(addr, "").await;
+        // Under the limit: answered like any other request.
+        let small = call(&mut anonymous, "small", "agent.status").await;
+        assert_eq!(small["id"], "small");
+        // Above the limit, far below the size an authenticated socket may send.
+        let big = json!({"id": "big", "type": "agent.status", "params": {"pad": "x".repeat(100 * 1024)}})
+            .to_string();
+        anonymous.send(WsMessage::Text(big.into())).await.unwrap();
+        let closed = close_within(&mut anonymous, Duration::from_secs(5)).await;
+        assert_eq!(closed.map(|(code, _)| code), Some(1009));
+
+        let mut probe = connect(addr, ADMIN).await;
+        let reply = call(&mut probe, "probe", "agent.status").await;
+        assert!(reply.get("result").is_some(), "{reply}");
+    }
+
+    /// An authenticated socket keeps the frame size it had: a frame above the pre-auth limit
+    /// is answered.
+    #[tokio::test]
+    async fn an_authenticated_socket_may_send_a_frame_above_the_pre_auth_limit() {
+        let addr = start_server().await;
+        let mut ws = connect(addr, ADMIN).await;
+        let reply = call_with(
+            &mut ws,
+            "big",
+            "agent.status",
+            json!({"pad": "x".repeat(100 * 1024)}),
+        )
+        .await;
+        assert!(reply.get("result").is_some(), "{reply}");
+    }
+
+    /// The sockets without a token that one client address may hold open at once. A socket
+    /// past it is closed with 1013 and a reason; sockets with a token are not counted.
+    #[tokio::test]
+    async fn a_socket_without_a_token_past_the_per_address_cap_is_refused() {
+        const PER_ADDRESS: usize = 128;
+        let addr = start_server().await;
+        let mut held = Vec::new();
+        for _ in 0..PER_ADDRESS {
+            held.push(connect(addr, "").await);
+        }
+        let mut refused = connect(addr, "").await;
+        let closed = close_within(&mut refused, Duration::from_secs(5)).await;
+        let (code, reason) = closed.expect("a close frame for the socket past the cap");
+        assert_eq!(code, 1013);
+        assert!(reason.contains("without a token"), "{reason}");
+
+        let mut authenticated = connect(addr, ADMIN).await;
+        let reply = call(&mut authenticated, "a", "agent.status").await;
+        assert!(reply.get("result").is_some(), "{reply}");
+
+        // A slot freed by a close is usable again: a new socket stays open.
+        let first = held.remove(0);
+        drop(first);
+        let mut again = None;
+        for _ in 0..100 {
+            let mut ws = connect(addr, "").await;
+            if close_within(&mut ws, Duration::from_millis(100))
+                .await
+                .is_none()
+            {
+                again = Some(ws);
+                break;
+            }
+        }
+        let mut again = again.expect("a socket opens once a slot is free");
+        assert_eq!(call(&mut again, "x", "agent.status").await["id"], "x");
+    }
 }
 
 #[cfg(test)]
