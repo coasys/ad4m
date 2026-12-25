@@ -1008,6 +1008,91 @@ fn restore_receipt(
     Ok(())
 }
 
+/// One row's write inside a reload transaction ([`SparqlStore::reload_rows_progress`],
+/// wasm32 [`SlicedReload::run_slice`]): the row's receipt goes back first, then the
+/// verdict its row kept (`write_link_quads_kept`) or a fresh check of the proof
+/// (`write_link_quads`). A link in the store's metadata vocabulary is skipped, as
+/// [`SparqlStore::reload`] does. `true` when the row wrote a link.
+fn restore_link_row(
+    tx: &mut Transaction<'_>,
+    link: &LinkExpression,
+    own: bool,
+    verdict: Option<&LinkVerdict>,
+    receipt: RowReceipt,
+) -> Result<bool, Error> {
+    if refuse_link_metadata(link).is_err() {
+        log::warn!(
+            "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
+            link.data.source,
+            link.data.predicate.as_deref().unwrap_or(""),
+            link.data.target
+        );
+        return Ok(false);
+    }
+    restore_receipt(tx, &link.proof, receipt)?;
+    match verdict {
+        Some(verdict) => write_link_quads_kept(tx, link, explicit_status(link)?, verdict),
+        None => write_link_quads(tx, link, explicit_status(link)?, own),
+    }?;
+    Ok(true)
+}
+
+/// A [`SparqlStore::sliced_reload`] in progress: the rest of the rows, the
+/// slice length, how many wrote, whether the first pass cleared the store.
+/// `run_slice` is synchronous; the caller owns whatever must hold across the
+/// yield between slices.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct SlicedReload<'a> {
+    store: &'a SparqlStore,
+    rows: std::iter::Peekable<
+        std::vec::IntoIter<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+    >,
+    done: usize,
+    cleared: bool,
+    slice: std::time::Duration,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SlicedReload<'_> {
+    /// One slice's transaction: the first pass clears the store, each pass
+    /// writes at least one row then as many as fit in the slice, and commits.
+    /// `true` when no rows remain (an empty reload still runs its first pass,
+    /// so an empty rebuild still empties the store).
+    pub fn run_slice(&mut self) -> Result<bool, Error> {
+        {
+            let _writer = self
+                .store
+                .writer
+                .lock()
+                .map_err(|_| anyhow!("SPARQL store writer lock poisoned"))?;
+            let mut tx = self.store.store.start_transaction()?;
+            if !self.cleared {
+                tx.clear_graph(GraphNameRef::DefaultGraph)?;
+                self.cleared = true;
+            }
+            let slice_at = crate::rt::time::Instant::now();
+            while let Some((link, own, verdict, receipt)) = self.rows.next() {
+                self.done += 1;
+                restore_link_row(&mut tx, &link, own, verdict.as_ref(), receipt)?;
+                if slice_at.elapsed() >= self.slice {
+                    break;
+                }
+            }
+            tx.commit()?;
+        }
+        if self.rows.peek().is_none() {
+            self.store.note_write(WriteDelta::Other);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The rows written so far — the progress report's `n`.
+    pub fn done(&self) -> usize {
+        self.done
+    }
+}
+
 /// The receipt time of `link`'s proof in `tx`. A proof whose signature holds and has no
 /// receipt gets one now (`now`, unix ms); it is never rewritten, and nothing removes it, so a
 /// removal and a re-add keep the first time. A proof whose signature does not hold gets none:
@@ -4068,6 +4153,76 @@ impl SparqlStore {
         Ok(links)
     }
 
+    /// How many links an unfiltered display read returns — the `links.length`
+    /// of `perspective.snapshot`, served by `perspective.linkCount`. Counted
+    /// from the index alone (one pass per annotation predicate, then one over
+    /// the reifiers), so a status panel never pays to materialise, sort and
+    /// serialise the links it only counts.
+    ///
+    /// The count matches [`Self::query_links`] + [`shown`]: a reifier stands
+    /// for one link and is counted when its decoded verdict
+    /// ([`decode_verdict`]: the `linkVerdict`, else the `proofValid` of a link
+    /// stored before verdicts) is not `invalid`, and it carries the author
+    /// and timestamp the read requires. Where a reifier holds several values
+    /// of an annotation the last wins, as the read's annotation pass writes it.
+    pub fn count_shown_links(&self, stop: &EvalStop) -> Result<u32, Error> {
+        let mut verdicts: HashMap<NamedOrBlankNode, String> = HashMap::new();
+        let mut proofs: HashMap<NamedOrBlankNode, String> = HashMap::new();
+        let mut authors: HashMap<NamedOrBlankNode, String> = HashMap::new();
+        let mut timestamps: HashMap<NamedOrBlankNode, String> = HashMap::new();
+        for (predicate, map) in [
+            (ONT_LINK_VERDICT, &mut verdicts),
+            (ONT_PROOF_VALID, &mut proofs),
+            (ONT_AUTHOR, &mut authors),
+            (ONT_TIMESTAMP, &mut timestamps),
+        ] {
+            for quad in self.store.quads_for_pattern(
+                None,
+                Some(NamedNodeRef::new_unchecked(predicate)),
+                None,
+                Some(GraphNameRef::DefaultGraph),
+            ) {
+                if stop.is_stopped() {
+                    return Err(stop
+                        .stopped_err("link count")
+                        .unwrap_or_else(|| anyhow!("query cancelled")));
+                }
+                let quad = quad?;
+                // As the read takes it: an author that is a DID is a node, not a literal.
+                if let Some(value) = fact_text(&quad.object) {
+                    map.insert(quad.subject, value);
+                }
+            }
+        }
+        let empty = String::new();
+        let mut count = 0u32;
+        for quad in self.store.quads_for_pattern(
+            None,
+            Some(NamedNodeRef::new_unchecked(RDF_REIFIES)),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            if stop.is_stopped() {
+                return Err(stop
+                    .stopped_err("link count")
+                    .unwrap_or_else(|| anyhow!("query cancelled")));
+            }
+            let reifier = &quad?.subject;
+            let shown = decode_verdict(
+                verdicts.get(reifier).unwrap_or(&empty),
+                proofs.get(reifier).unwrap_or(&empty),
+            )
+            .shown();
+            if shown
+                && !authors.get(reifier).unwrap_or(&empty).is_empty()
+                && !timestamps.get(reifier).unwrap_or(&empty).is_empty()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// Returns at most `limit` links matching the filters, sorted by RFC3339
     /// timestamp (ascending if `reverse=false`, descending if `reverse=true`).
     /// Uses a bounded heap of size `limit` so memory stays O(limit) regardless
@@ -5098,24 +5253,10 @@ impl SparqlStore {
             for (done, (link, own, verdict, receipt)) in
                 links.iter().enumerate().map(|(i, l)| (i + 1, l))
             {
-                if refuse_link_metadata(link).is_err() {
-                    log::warn!(
-                        "SPARQL reload: skipping a link in the metadata vocabulary: {} -[{}]-> {}",
-                        link.data.source,
-                        link.data.predicate.as_deref().unwrap_or(""),
-                        link.data.target
-                    );
-                    continue;
+                if restore_link_row(&mut tx, link, *own, verdict.as_ref(), *receipt)? {
+                    let (source, predicate, target) = make_direct_triple(link);
+                    diff.push(source, predicate, target);
                 }
-                restore_receipt(&mut tx, &link.proof, *receipt)?;
-                match verdict {
-                    Some(verdict) => {
-                        write_link_quads_kept(&mut tx, link, explicit_status(link)?, verdict)?
-                    }
-                    None => write_link_quads(&mut tx, link, explicit_status(link)?, *own)?,
-                }
-                let (source, predicate, target) = make_direct_triple(link);
-                diff.push(source, predicate, target);
                 if let Some(report) = &progress {
                     if done == 1 || done == total || done % 64 == 0 {
                         report(done);
@@ -5130,6 +5271,68 @@ impl SparqlStore {
         // wasm32 stores are in memory: there is no flush and nothing to flush.
         #[cfg(not(target_arch = "wasm32"))]
         self.flush()?;
+        Ok(())
+    }
+
+    /// The sliced rebuild [`Self::reload_rows_sliced`] runs, taken a slice at
+    /// a time: the caller runs each slice ([`SlicedReload::run_slice`],
+    /// synchronous) and yields the thread between slices itself. For a caller
+    /// with its own work at each boundary — `link_rows::restore_boot`, which
+    /// installs the restore's verify meter for the slice and takes it back
+    /// before the `await`.
+    ///
+    /// Only the boot restore may use it: a slice commits before the next
+    /// runs, so a failed reload leaves a partly written store — acceptable
+    /// where [`Self::reload_rows`]' atomicity is not, because the boot path
+    /// restores before the perspective registers and a failed one never
+    /// registers, so no reader can have seen it. `link_rows::latched`'s
+    /// live-store rollback keeps [`Self::reload_rows_progress`].
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn sliced_reload(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+        slice: std::time::Duration,
+    ) -> SlicedReload<'_> {
+        SlicedReload {
+            store: self,
+            rows: links.into_iter().peekable(),
+            done: 0,
+            cleared: false,
+            slice,
+        }
+    }
+
+    /// [`Self::reload_rows_progress`] for the web executor's boot restore:
+    /// the same clear and the same per-row writes, but the rebuild runs in
+    /// time-sliced transactions — `slice` of work, a commit, an event-loop
+    /// yield (`rt::time::yield_now`, a `setTimeout`) — instead of one
+    /// transaction for the whole store. A several-hundred-thousand-row
+    /// rebuild otherwise holds the Worker's single thread for seconds,
+    /// starving every task that shares it: the other perspectives' opens, the
+    /// RPC frames of the page (Connect's progress reads included), the
+    /// progress emits themselves. Public so the link test can run one row per
+    /// slice (`Duration::ZERO`) and observe a host task between slices.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn reload_rows_sliced<F>(
+        &self,
+        links: Vec<(LinkExpression, bool, Option<LinkVerdict>, RowReceipt)>,
+        progress: Option<F>,
+        slice: std::time::Duration,
+    ) -> Result<(), Error>
+    where
+        F: Fn(usize),
+    {
+        let mut reload = self.sliced_reload(links, slice);
+        loop {
+            let finished = reload.run_slice()?;
+            if let Some(report) = &progress {
+                report(reload.done());
+            }
+            if finished {
+                break;
+            }
+            crate::rt::time::yield_now().await;
+        }
         Ok(())
     }
 
@@ -10368,6 +10571,35 @@ mod tests {
         assert_eq!(store.link_counts(&none).await.unwrap(), (3, 2));
         store.remove_link(&removed).unwrap();
         assert_eq!(store.link_counts(&none).await.unwrap(), (2, 1));
+    }
+
+    /// `count_shown_links` is the length of the display read, which leaves out `invalid`.
+    #[tokio::test]
+    async fn count_shown_links_is_the_length_of_the_display_read() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        let none = EvalStop::none();
+        assert_eq!(store.count_shown_links(&none).unwrap(), 0);
+        let kept = make_link(&signer, "ad4m://s", "test://pred", "test://kept");
+        let removed = make_link(&signer, "ad4m://s", "test://pred", "test://removed");
+        let mut forged = make_link(&signer, "ad4m://s", "test://pred", "test://signed");
+        forged.data.target = "test://forged".to_string();
+        for link in [&kept, &removed, &forged] {
+            store.add_link(link).unwrap();
+        }
+        let shown_links = |store: &SparqlStore| {
+            store
+                .query_links(&EvalStop::none(), None, None, None, None, None, None)
+                .unwrap()
+                .iter()
+                .filter(|link| shown(link))
+                .count()
+        };
+        assert_eq!(shown_links(&store), 2);
+        assert_eq!(store.count_shown_links(&none).unwrap(), 2);
+        store.remove_link(&removed).unwrap();
+        assert_eq!(shown_links(&store), 1);
+        assert_eq!(store.count_shown_links(&none).unwrap(), 1);
     }
 
     /// A count made after the last write is reused, and callers that arrive together share

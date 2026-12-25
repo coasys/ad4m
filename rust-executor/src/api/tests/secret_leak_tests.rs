@@ -208,6 +208,7 @@ fn params(method: &str, fx: &Fixture) -> Value {
         | "perspective.shapes"
         | "perspective.interpretationOverlays"
         | "perspective.languageLog"
+        | "perspective.linkCount"
         | "perspective.queryLinks"
         | "perspective.snapshot"
         | "perspective.flowStates"

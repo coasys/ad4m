@@ -443,7 +443,9 @@ export async function loadFetchedLanguage(
         const rewritten =
             source.replace(HOST_SPECIFIER, JSON.stringify(shimUrl)) +
             `\n// ad4m install attempt ${attempt}`
+        const importAt = Date.now()
         const module = (await importSource(rewritten)) as LanguageModule & HostedLanguage
+        const importedMs = Date.now() - importAt
         // Registering before `init` runs is what makes a diff emitted
         // during `init` routable. A loop step between the import and `init`
         // keeps an install's synchronous stretches off the worker's message
@@ -451,6 +453,7 @@ export async function loadFetchedLanguage(
         // installs' steps run in between.
         languageHost.register(address, module)
         await new Promise((resolve) => setTimeout(resolve, 0))
+        const initAt = Date.now()
         try {
             await module.init?.()
         } catch (error) {
@@ -463,6 +466,12 @@ export async function loadFetchedLanguage(
             } catch {}
             throw error
         }
+        // The install path's `language.load` timing split, for the boot log:
+        // a slow import is a big bundle parsing, a slow init is the language's
+        // own startup (a store connect, a schema read).
+        console.log(
+            `[ad4m lang] ${address}: import ${importedMs} ms, init ${Date.now() - initAt} ms`,
+        )
         // Only a load that completed spends the key: a failed attempt's
         // module never entered service, and the install path's retry
         // re-runs the pipeline under the next attempt's specifier.

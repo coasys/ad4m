@@ -813,6 +813,16 @@ export class PerspectiveProxy {
     }
 
     /**
+     * How many links a snapshot of this perspective would list — the same
+     * count as `snapshot().links.length`, but counted in the executor's
+     * index: no link is materialised or sent. `null` when the perspective
+     * is gone.
+     */
+    async linkCount(): Promise<number|null> {
+        return this.#client.linkCountByUUID(this.#handle.uuid)
+    }
+
+    /**
      * Gets a single target value matching a query.
      * Useful when you expect only one result.
      * 
