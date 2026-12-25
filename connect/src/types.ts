@@ -29,6 +29,55 @@ export type Ad4mConnectOptions = {
   // Credit lifecycle callbacks
   onCreditsDepleted?: () => void; // Called once when credits reach zero and the modal is opened
   onUseApp?: () => void;          // Called when the user clicks "Use App" after a credit-depletion session
+  // "Run ADAM in this browser" (the web executor in this tab); `false` hides the option.
+  webExecutor?: WebExecutorOptions | false;
+};
+
+/** The in-tab executor (see browserExecutor.ts). Every tab of the app must pass the same. */
+export type WebExecutorOptions = {
+  /**
+   * Where worker.js, web_executor_bg.wasm, brotli_wasm_bg.wasm and ad4m-host-shim.mjs are
+   * served, as a directory of them. Unset, Connect resolves them itself from the
+   * `@coasys/ad4m-executor` package matching its build. Relative URLs resolve against
+   * `document.baseURI`. Same-origin files load as they are: the app's own deploy decides
+   * what runs. Cross-origin works too: the page fetches every file (the origin must send
+   * `Access-Control-Allow-Origin` for this page), checks each against `integrity` or this
+   * build's baked digests, and runs them from blob: URLs.
+   */
+  assetBaseUrl?: string | URL;
+  /**
+   * The `sha512-<base64>` digest of each file of a cross-origin `assetBaseUrl` (worker.js,
+   * web_executor_bg.wasm, brotli_wasm_bg.wasm, ad4m-host-shim.mjs, mainnet_seed.json), as
+   * `digests.json` beside them lists. Unset, the digests baked into this Connect build are
+   * used; a build without them refuses a cross-origin or package source.
+   */
+  integrity?: Record<string, string>;
+  /**
+   * The executor's one name on this origin (default `ad4m-web`): its Web Lock, BroadcastChannel,
+   * IndexedDB file store and OPFS database all derive from it. Two names, two executors.
+   */
+  name?: string;
+  /**
+   * Back-compat alias for `name`; must equal `name` when both are given. `null` selects
+   * memory-only mode (no OPFS, no IndexedDB).
+   */
+  files?: string | null;
+  /** The core's log level in the Worker. */
+  logLevel?: string;
+  /** Executor config passed to the core at boot. */
+  config?: object;
+  /**
+   * URL of the mainnet bootstrap seed JSON to fetch and merge into `config.seed` at boot.
+   * Relative URLs resolve against `assetBaseUrl`. Default: `mainnet_seed.json` next to
+   * `worker.js` (served by the same build step). Pass `null` to boot without a seed
+   * (no language-language, no system languages — `neighbourhood.joinFromUrl` will fail).
+   * If the URL is cross-origin the server must send `Access-Control-Allow-Origin: *`.
+   * The seed is a trust root (trustedAgents, knownLinkLanguages): a cross-origin seedUrl
+   * hands that trust to another host.
+   */
+  seedUrl?: string | URL | null;
+  /** Override the module load (tests, or an app that bundles the executor itself). */
+  load?: () => Promise<import('./browserExecutor').WebExecutorModule>;
 };
 
 export type ConfigStates = "port" | "url" | "token";

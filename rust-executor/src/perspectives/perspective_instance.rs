@@ -5860,7 +5860,7 @@ impl PerspectiveInstance {
             // `proof.valid == Some(true)` cut every schema reader makes. A
             // definition link a peer sent whose verdict does not count must
             // not decide what an authorised write runs.
-            .filter(|l| l.counts())
+            .filter(|l| l.authorizes())
             .map(|l| l.data.target)
             .min())
     }

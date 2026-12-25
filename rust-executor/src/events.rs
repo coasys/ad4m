@@ -53,11 +53,12 @@ pub enum Topic {
     TenantJoined,
     TenantLeft,
     HostPolicyChanged,
+    BootProgress,
 }
 
 impl Topic {
     /// Every topic, in the order of `events_ws::event_specs`.
-    pub const ALL: [Topic; 36] = [
+    pub const ALL: [Topic; 37] = [
         Topic::AiSessionChanged,
         Topic::AgentStatusChanged,
         Topic::AgentUpdated,
@@ -94,6 +95,7 @@ impl Topic {
         Topic::TenantJoined,
         Topic::TenantLeft,
         Topic::HostPolicyChanged,
+        Topic::BootProgress,
     ];
 
     /// The event type on the wire: the `type` field of the socket message and the key
@@ -136,6 +138,7 @@ impl Topic {
             Topic::TenantJoined => "tenant-joined",
             Topic::TenantLeft => "tenant-left",
             Topic::HostPolicyChanged => "host-policy-changed",
+            Topic::BootProgress => "boot-progress",
         }
     }
 
@@ -163,6 +166,9 @@ impl Topic {
             | Topic::ConfigChanged
             | Topic::LinkTicket
             | Topic::InboxMessage
+            // `agent.status` reads the same boot state the progress event reports;
+            // the executor emits it only for its operator anyway.
+            | Topic::BootProgress
             // The host's own events (AR-05 4.13.2): `host.tenants` and `host.policy` are the
             // operator's, so the operator audience keeps them from every other session.
             | Topic::TenantJoined

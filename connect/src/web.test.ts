@@ -83,3 +83,50 @@ describe('<ad4m-connect> stored session', () => {
     expect(startCreditSubscription).not.toHaveBeenCalled();
   });
 });
+
+describe('<ad4m-connect> run in this browser', () => {
+  let element: Ad4mConnectElement | undefined;
+
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    element?.remove();
+    element = undefined;
+  });
+
+  /** A reload that finds the browser choice and a locked agent: the unlock screen. */
+  const lockedAfterReload = () => {
+    localStorage.setItem('ad4m-mode', 'browser');
+    const core = new Ad4mConnect(options);
+    vi.spyOn(core, 'connectInBrowser').mockImplementation(async () => {
+      core.browserTab = { role: 'leader', close: vi.fn(), call: vi.fn() } as any;
+      core.browserAgent = { initialized: true, did: 'did:key:z1' };
+      return {} as any;
+    });
+    const leave = vi.spyOn(core, 'leaveBrowser');
+    return { core, leave };
+  };
+
+  it('the unlock screen has a Back to the options, which keeps the agent data', async () => {
+    const { core, leave } = lockedAfterReload();
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    expect(ui.currentView).toBe('browser-agent');
+    expect(ui.backTarget).toBe('connection-options');
+
+    ui.handleBack();
+    expect(leave).toHaveBeenCalled();
+    expect(ui.currentView).toBe('connection-options');
+    expect(core.mode).toBe('node');
+  });
+
+  it('a Worker that failed to boot shows its error on the browser screen', async () => {
+    const { core } = lockedAfterReload();
+    element = Ad4mConnectUI(core);
+    const ui = element as any;
+    await vi.waitFor(() => expect(core.connectInBrowser).toHaveBeenCalled());
+    core.dispatchEvent(new CustomEvent('browserfailed', { detail: 'could not load worker.js' }));
+    expect(ui.currentView).toBe('browser-agent');
+    expect(ui.browserError).toMatch(/could not load worker\.js/);
+  });
+});

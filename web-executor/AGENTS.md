@@ -14,7 +14,8 @@ JS calls and sends the core's `log` records to the console.
   has no test-only export.
   The language host channel: `register_language_host(call)` (the page's host, once),
   `register_language_loader(call)` (the install path's loader — `local-language.ts`'s
-  `loadFetchedLanguage`), `registerLanguage(address, exports)` and
+  `loadFetchedLanguage`), `register_boot_progress(call)` (the boot's `boot-progress`
+  events, replayed from the latest), `registerLanguage(address, exports)` and
   `isLanguageRegistered(address)` (synchronous host functions a language callback may
   re-enter mid-call).
 - `js/` (erasable TypeScript: Node runs it as it is; a bundler builds the browser side):
@@ -28,20 +29,26 @@ JS calls and sends the core's `log` records to the console.
   message's `testFixture` asks for it — `node.ts`'s test option, never a production boot),
   `local-language.ts` (the `ad4m:host` implementation every loaded bundle calls, plus
   `loadLocalLanguage`/`loadFetchedLanguage` — the loader `register_language_loader` points
-  at), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
-  rewritten to; `?key=<address>#<attempt>` keys the host lookup and gives each attempt its
-  own cached shim, so work a failed init leaves running resolves no host). `new
-  Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
+  at), `language-globals.ts` (the realm globals installed before any bundle evaluates:
+  `Buffer`, and the `HTMLElement`/`document`/`customElements`/`window` stubs native's
+  `language_bootstrap.js` gives each language isolate — imported for effect by
+  `local-language.ts`), `ad4m-host-shim.mjs` (the module a fetched bundle's bare `ad4m:host` specifier is
+  rewritten to; `?key=<address>#<attempt>` keys the host lookup and gives each attempt its own
+  cached shim, so work a failed init leaves running resolves no host), `worker-assets.ts` (the real URL of each file the Worker resolves beside its script,
+  for when the script is a blob: URL — how Connect loads a package or cross-origin worker.js, passed explicitly since a blob: URL is no base; the names
+  come in `browser.ts`'s `assets` Worker option; `tests/web-executor/worker-assets.test.mjs`).
+  `new Ad4mClient(url, '', { webSocketImpl: host.WorkerSocket })`.
 - The boot seed (`config.seed`, `BootSeed` in `rust-executor/src/web/boot.rs`): the same
   keys as the native `BootstrapSeed` plus `languageSettings` (per-language settings by
   address, what the `languageSettings()` host call answers — `{"storagePath": "<dir>"}`
   gives a store language its shared dir). `languageLanguageBundle` is the trust root,
   evaluated directly at the system-language load and never fetched; the seed's system
   addresses (`agentLanguage`, `neighbourhoodLanguage`, `perspectiveLanguage`) and
-  `knownLinkLanguages` install by address through it — not at boot but once the agent
-  exists (`agent.generate`/`agent.unlock` reach `wait_system_languages`, which starts them
-  in the background; their `init` can read the agent DID). `agent.generate` waits out
-  the system load; `languageLanguageOnly` scopes it to the language language alone. A boot
+  `knownLinkLanguages` install by address through it in the background, each on its own
+  install record. The known link languages start only once the agent exists (their `init` can
+  read the agent DID). `agent.generate`/`unlock` do not wait on the load; a call that
+  needs one language waits on that language's record (`wait_language_ready`, timed).
+  `languageLanguageOnly` scopes it to the language language alone. A boot
   with no seed: no system languages, and install-by-address errors when asked.
 - The web RPC surface (`rust-executor/src/api/mod_wasm.rs`): `agent.*`, `perspective.*`,
   `language.get` (the only `language.*`: install-by-address — `languages_ws` points at
@@ -106,10 +113,11 @@ JS calls and sends the core's `log` records to the console.
 - Brotli fallback (`js/brotli-shim.ts`): where the Worker has no brotli in
   `CompressionStream` (Chromium), `browser-worker.ts` gives the languages a Wasm one
   (brotli-wasm 3.0.1, Apache-2.0: the Rust `brotli` crate compiled to Wasm, not Google's C
-  library; `js/package.json`: `cd web-executor/js && npm ci`). Decompression streams in
+  library; `js/package.json`: `pnpm --filter @coasys/web-executor-js install`). Decompression streams in
   64 KiB steps and errors past 32 MiB (`maxDecompressedBytes`): input comes from other room
   members, so a brotli bomb must not fill the Worker. Its
-  `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script; it
+  `brotli_wasm_bg.wasm` (1.06 MB, 0.50 MB gzip) must be served next to the Worker's script —
+  or through the `assets` redirect (`worker-assets.ts`) when the script is a blob: URL; it
   is fetched on the first brotli stream only. Do not change a language bundle to avoid
   brotli: the bundle hash is the language address. Test: `node --test
   tests/web-executor/brotli-shim.test.mjs` (shim ↔ Node zlib, both ways; a 211 B → 256 MiB bomb).

@@ -74,6 +74,13 @@ console.log("Identity wasm version: " + identityWasm.version + " -> " + VERSION)
 identityWasm.version = VERSION
 fs.writeFileSync('identity-wasm/package.json', JSON.stringify(identityWasm, null, 2) + '\n')
 
+// Connect fetches the executor tarball of its own version at runtime, so the
+// executor asset package keeps Connect's version.
+const webExecutor = JSON.parse(fs.readFileSync('web-executor/npm/package.json', 'utf8'))
+console.log("Web executor package version: " + webExecutor.version + " -> " + VERSION)
+webExecutor.version = VERSION
+fs.writeFileSync('web-executor/npm/package.json', JSON.stringify(webExecutor, null, 2) + '\n')
+
 const core = JSON.parse(fs.readFileSync('core/package.json', 'utf8'))
 console.log("Core version: " + core.version + " -> " + VERSION)
 core.version = VERSION

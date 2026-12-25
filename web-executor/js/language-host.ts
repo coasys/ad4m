@@ -26,6 +26,7 @@ export const EXPORTS = [
   'perspectiveSyncSync',
   'perspectiveSyncRender',
   'perspectiveSyncCurrentRevision',
+  'perspectiveSyncMissing',
   'perspectiveQueryRun',
   'peersSetLocal',
   'peersRemote',

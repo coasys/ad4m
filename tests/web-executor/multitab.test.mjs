@@ -29,6 +29,7 @@ const within = (ms, promise, what) => Promise.race([
   promise,
   new Promise((_, reject) => setTimeout(() => reject(new Error(`no ${what} within ${ms} ms`)), ms)),
 ]);
+const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 // No fixed sleeps: a wait is an observable — a reply, a close event, or `cond`
 // polled at 20 ms until it shows (`ms` bounds the poll).
 const until = async (cond, ms = 2000) => {
@@ -267,6 +268,56 @@ test('a close during boot keeps the lock until the booting Worker stopped', asyn
   stopDone();
   await within(2000, c.tab.leading, 'probe leading after the stop');
   c.tab.close();
+});
+
+test('boot progress reaches the leading tab while its Worker still boots', async () => {
+  const n = names();
+  let finish;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    const host = new WorkerHost(() => {});
+    attach(host);
+    host.receive({ op: 'progress', progress: { phase: 'wasm' } });
+    await gate;
+    host.receive({ op: 'progress', progress: { phase: 'storage' } });
+    return { host, stop: () => host.shutDown() };
+  } });
+  const seen = [];
+  a.onProgress = (update) => seen.push(update.phase);
+  await tick(30);
+  if (a.role !== 'follower') fail(`A is ${a.role} before its boot finished`);
+  if (a.progress?.phase !== 'wasm') fail(`progress during boot is ${JSON.stringify(a.progress)}`);
+  if (seen.join() !== 'wasm') fail(`listener saw ${seen.join()} during boot, want wasm`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  if (seen.join() !== 'wasm,storage') fail(`listener saw ${seen.join()}`);
+  a.close();
+});
+
+test('a tab that opens mid-boot gets the latest progress and then live updates', async () => {
+  const n = names();
+  let finish, host;
+  const gate = new Promise((resolve) => { finish = resolve; });
+  const a = startTab({ ...n, startLeader: async (attach) => {
+    host = new WorkerHost(() => {});
+    attach(host);
+    host.receive({ op: 'progress', progress: { phase: 'wasm' } });
+    await gate;
+    return { host, stop: () => host.shutDown() };
+  } });
+  await tick(30);
+  const b = startTab({ ...n, startLeader: echoLeader });
+  const seen = [];
+  b.onProgress = (update) => seen.push(update.phase);
+  await tick(30);
+  if (seen.join() !== 'wasm') fail(`B saw ${seen.join()} on open, want wasm`);
+  host.receive({ op: 'progress', progress: { phase: 'storage' } });
+  await tick(30);
+  if (seen.join() !== 'wasm,storage') fail(`B saw ${seen.join()} during boot, want wasm,storage`);
+  if (b.progress?.phase !== 'storage') fail(`B progress is ${JSON.stringify(b.progress)}`);
+  finish();
+  await within(2000, a.leading, 'leader A');
+  a.close(); b.close();
 });
 
 test('close() inside onRoleChange releases the lock', async () => {

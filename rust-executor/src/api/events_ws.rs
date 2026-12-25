@@ -108,6 +108,32 @@ pub struct ExceptionOccurredEvent {
     pub exception: ExceptionInfo,
 }
 
+/// `boot-progress`, inline: where the web executor's boot stands.
+///
+/// Emitted on the web executor only (native boots synchronously before it
+/// serves): `{ phase }` walks `wasm → files → storage → boot → ready`
+/// (posted from the worker's JS side) and then `languages` — once per
+/// language install, `status` `installing`, `loaded` or `failed`, the
+/// address in `language` — until `done`, when the boot-time load settled.
+/// A language the seed's plan names carries `index`/`total` ("n of m");
+/// `pending` lists the addresses still installing.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BootProgressEvent {
+    pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Every event the executor emits, with its payload type, in the order of `Topic::ALL`.
 pub fn event_specs() -> Vec<EventSpec> {
     use crate::perspectives::auto_processor::events::{
@@ -152,6 +178,7 @@ pub fn event_specs() -> Vec<EventSpec> {
         EventSpec::of::<crate::hosting::TenantJoinedEvent>(TenantJoined, false),
         EventSpec::of::<crate::hosting::TenantLeftEvent>(TenantLeft, false),
         EventSpec::of::<crate::hosting::policy::HostPolicyView>(HostPolicyChanged, false),
+        EventSpec::of::<BootProgressEvent>(BootProgress, false),
     ]
 }
 
@@ -292,7 +319,8 @@ fn payload_key(topic: Topic) -> Option<&'static str> {
         | Topic::TenantUsageChanged
         | Topic::TenantJoined
         | Topic::TenantLeft
-        | Topic::HostPolicyChanged => None,
+        | Topic::HostPolicyChanged
+        | Topic::BootProgress => None,
     }
 }
 
@@ -2513,6 +2541,18 @@ mod event_spec_tests {
                     display: Default::default(),
                     pinned: vec![],
                     choice_needed: true,
+                }),
+            ),
+            (
+                Topic::BootProgress,
+                serde_json::to_value(super::BootProgressEvent {
+                    phase: "languages".into(),
+                    language: Some("l".into()),
+                    status: Some("loaded".into()),
+                    index: Some(1),
+                    total: Some(2),
+                    pending: Some(vec!["p".into()]),
+                    error: None,
                 }),
             ),
         ];

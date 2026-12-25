@@ -12,3 +12,4 @@ export { default as GlobeIcon } from "./GlobeIcon";
 export { default as CreditIcon } from "./CreditIcon";
 export { default as WalletIcon } from "./WalletIcon";
 export { default as MapPinIcon } from "./MapPinIcon";
+export { default as BrowserIcon } from "./BrowserIcon";

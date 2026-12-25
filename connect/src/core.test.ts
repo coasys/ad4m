@@ -216,6 +216,47 @@ describe('Ad4mConnect', () => {
 
   });
 
+  describe('capabilities and operator', () => {
+    const GRANT = [{ with: { domain: 'agent', pointers: ['*'] }, can: ['READ'] }];
+    /** A grant-shaped JWT carrying `payload` — the decode reads only the middle part. */
+    const grantJwt = (payload: object) =>
+      `a.${btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}.c`;
+
+    it('reads the grant out of the session token', () => {
+      setLocal('ad4m-token', grantJwt({ capabilities: { capabilities: GRANT } }));
+      const conn = new Ad4mConnect(defaultOptions);
+      expect(conn.capabilities).toEqual(GRANT);
+      expect(conn.operator).toBe(false);
+    });
+
+    it('a non-JWT token (the admin credential) is the operator with unknown capabilities', () => {
+      setLocal('ad4m-token', 'the-admin-credential');
+      const conn = new Ad4mConnect(defaultOptions);
+      expect(conn.capabilities).toBeNull();
+      expect(conn.operator).toBe(true);
+    });
+
+    it('no token is the operator case of an executor with no credential configured', () => {
+      const conn = new Ad4mConnect(defaultOptions);
+      expect(conn.capabilities).toBeNull();
+      expect(conn.operator).toBe(true);
+    });
+
+    it('a garbled JWT decodes to unknown, never to an empty grant', () => {
+      setLocal('ad4m-token', 'a.%%%not-base64%%%.c');
+      const conn = new Ad4mConnect(defaultOptions);
+      expect(conn.capabilities).toBeNull();
+      expect(conn.operator).toBe(false);
+    });
+
+    it('a JWT without a capabilities claim reads as unknown', () => {
+      setLocal('ad4m-token', grantJwt({ iss: 'did:example' }));
+      const conn = new Ad4mConnect(defaultOptions);
+      expect(conn.capabilities).toBeNull();
+      expect(conn.operator).toBe(false);
+    });
+  });
+
   describe('connect() — standalone mode', () => {
     it('connects, builds client, checks auth', async () => {
       const { checkConnection } = await import('./utils');

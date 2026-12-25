@@ -30,6 +30,19 @@ export interface WebExecutorOptions {
   files?: string | null
   /** Where the Worker script is, if not next to this file. */
   workerUrl?: string | URL
+  /**
+   * The real URL of each file the Worker resolves beside its own script, for when `workerUrl`
+   * is a blob: URL — a blob: URL is no base, so `new URL(<file>, import.meta.url)` throws there.
+   * A package or cross-origin worker.js is loaded that way (a Worker script cannot come from
+   * another origin): map each file's name (`web_executor_bg.wasm`, `brotli_wasm_bg.wasm`,
+   * `ad4m-host-shim.mjs`) to its URL; the Worker passes each to its loader (`worker-assets.ts`).
+   */
+  assets?: Record<string, string>
+  /**
+   * Gets the Worker's host right after it is created, before the boot finishes: boot progress
+   * and the early ops reach the caller from there. `startTabExecutor` uses it.
+   */
+  onHost?: (host: WorkerHost) => void
 }
 
 export interface StorageStatus {
@@ -72,13 +85,18 @@ export async function startWebExecutor(options: WebExecutorOptions = {}): Promis
   const { name, persist } = resolveExecutorName(options)
   // The inline `new Worker(new URL(...), { type: 'module' })` is the shape bundlers recognise as a
   // Worker entry; Vite also needs the options constant. So name and persist go in the first message.
+  // `assets` still ride the Worker's `name`: a blob: script is no base for the files it resolves.
   const worker = options.workerUrl != null
-    ? new Worker(options.workerUrl, { type: 'module', name: JSON.stringify({ name, persist }) })
+    ? new Worker(options.workerUrl, { type: 'module', name: JSON.stringify({ name, persist, assets: options.assets }) })
     : new Worker(new URL('./browser-worker.ts', import.meta.url), { type: 'module' })
   const persistent = persist ? requestPersistentStorage() : Promise.resolve(false)
   const host = new WorkerHost((message) => worker.postMessage(message))
+  options.onHost?.(host)
   worker.addEventListener('message', (event) => host.receive(event.data))
-  worker.addEventListener('error', (event) => host.died(`web executor Worker failed: ${event.message}`))
+  // A script that does not load (404, CSP, cross-origin) fires `error` with no message.
+  worker.addEventListener('error', (event) =>
+    host.died(`web executor Worker failed: ${event.message || `could not load ${String(options.workerUrl ?? './browser-worker.ts')}`}`))
+  worker.addEventListener('messageerror', () => host.died('web executor Worker sent a message that could not be read'))
   try {
     worker.postMessage({ op: 'identity', name, persist })
     host.boot(options.config ?? {}, options.logLevel)
@@ -120,8 +138,8 @@ export function startTabExecutor(options: TabExecutorOptions = {}): Tab {
   const tab = startTab({
     lockName: names.lock,
     channelName: names.channel,
-    startLeader: async () => {
-      const executor = await startWebExecutor({ ...options, name })
+    startLeader: async (attach) => {
+      const executor = await startWebExecutor({ ...options, name, onHost: attach })
       return { host: executor.host, stop: () => executor.terminate() }
     },
   })

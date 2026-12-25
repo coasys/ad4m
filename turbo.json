@@ -1,6 +1,6 @@
 {
   "$schema": "https://turborepo.org/schema.json",
-  "globalEnv": ["AD4M_UNIVERSE"],
+  "globalEnv": ["AD4M_UNIVERSE", "AD4M_EXECUTOR_SNAPSHOT", "AD4M_EXECUTOR_DIGESTS"],
   "globalDependencies": ["universes.json", "bootstrap-languages/universe-build.ts"],
   "globalPassThroughEnv": ["CARGO_PROFILE_RELEASE_STRIP", "AD4M_GIT_COMMIT", "GITHUB_SHA", "CIRCLE_SHA1"],
   "tasks": {

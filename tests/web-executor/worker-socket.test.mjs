@@ -27,6 +27,7 @@ function serveHarness(drainMs) {
     on_panic() {},
     register_language_host() {},
     register_language_loader() {},
+    register_boot_progress() {},
     flush_database() { flushes.push('flush'); return Promise.resolve(); },
     connect(token, onFrame, onClosed) {
       const connection = {

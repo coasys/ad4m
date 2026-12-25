@@ -61,4 +61,9 @@ if [ "${WASM_OPT:-1}" != 0 ] && command -v wasm-opt >/dev/null 2>&1; then
     mv "$BG.opt" "$BG"
     size "$BG" "wasm-opt -Oz"
 fi
+# The seed Connect fetches as mainnet_seed.json beside worker.js, and the web-executor
+# tests read at rust-executor/src/mainnet_seed.json: this build's default universe's
+# seed — the same one the native executor compiles in (runtime_service::embedded_seed).
+cp "seeds/$(cat seeds/default-universe.txt).json" rust-executor/src/mainnet_seed.json
+
 echo "web-executor glue: $OUT"
