@@ -4188,8 +4188,9 @@ impl SparqlStore {
                         .unwrap_or_else(|| anyhow!("query cancelled")));
                 }
                 let quad = quad?;
-                if let Term::Literal(value) = quad.object {
-                    map.insert(quad.subject, value.value().to_string());
+                // As the read takes it: an author that is a DID is a node, not a literal.
+                if let Some(value) = fact_text(&quad.object) {
+                    map.insert(quad.subject, value);
                 }
             }
         }
@@ -10570,6 +10571,35 @@ mod tests {
         assert_eq!(store.link_counts(&none).await.unwrap(), (3, 2));
         store.remove_link(&removed).unwrap();
         assert_eq!(store.link_counts(&none).await.unwrap(), (2, 1));
+    }
+
+    /// `count_shown_links` is the length of the display read, which leaves out `invalid`.
+    #[tokio::test]
+    async fn count_shown_links_is_the_length_of_the_display_read() {
+        let signer = TestSigner::generate();
+        let store = new_service();
+        let none = EvalStop::none();
+        assert_eq!(store.count_shown_links(&none).unwrap(), 0);
+        let kept = make_link(&signer, "ad4m://s", "test://pred", "test://kept");
+        let removed = make_link(&signer, "ad4m://s", "test://pred", "test://removed");
+        let mut forged = make_link(&signer, "ad4m://s", "test://pred", "test://signed");
+        forged.data.target = "test://forged".to_string();
+        for link in [&kept, &removed, &forged] {
+            store.add_link(link).unwrap();
+        }
+        let shown_links = |store: &SparqlStore| {
+            store
+                .query_links(&EvalStop::none(), None, None, None, None, None, None)
+                .unwrap()
+                .iter()
+                .filter(|link| shown(link))
+                .count()
+        };
+        assert_eq!(shown_links(&store), 2);
+        assert_eq!(store.count_shown_links(&none).unwrap(), 2);
+        store.remove_link(&removed).unwrap();
+        assert_eq!(shown_links(&store), 1);
+        assert_eq!(store.count_shown_links(&none).unwrap(), 1);
     }
 
     /// A count made after the last write is reused, and callers that arrive together share
