@@ -3,6 +3,7 @@
 //!
 //! | File | What |
 //! |---|---|
+//! | `entitlement.rs` | `verify_entitlement`: checks the Coasys entitlement token (a JWS signed by the platform). Not called yet; `entitlement-v1.json` is a copy of the platform's fixture |
 //! | `export.rs` | `ExportFile`, `export_owned` and `import_into`: links move with their proofs as stored |
 //! | `live.rs` | `LiveEnv`: the real wallet, users table and identity service |
 //! | `policy.rs` | `HostPolicy` (sign-up setting, cap, label, pinned fields) in the `settings` row `host_policy`; `seed_from_config` |
@@ -14,6 +15,7 @@
 //! Every effect outside the tenants table goes through [`HostEnv`], so the gate and the
 //! states run in unit tests without a wallet, a keyring or a store.
 
+pub mod entitlement;
 pub mod export;
 pub mod live;
 pub mod meter;

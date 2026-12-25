@@ -21,6 +21,7 @@ A **tenant** is a person whose identity a multi-user executor (a **host**) serve
 <details><summary>Where in the code</summary>
 
 - [rust-executor/src/hosting/tenants.rs](../../../rust-executor/src/hosting/tenants.rs): `TenantState`, the gate, `join`, `leave`, `remove_tenant`, `admit_call`, `admit_claimed_guest`.
+- [rust-executor/src/hosting/entitlement.rs](../../../rust-executor/src/hosting/entitlement.rs): `verify_entitlement`, the check of the platform's entitlement token (a signed claim that an account is current, with its plan limits). No call site yet: the provisioning step will make the gateway or node refuse `host.join` for an account without a current entitlement. Its test runs every case of `entitlement-v1.json`, a copy of the fixture in coasys/platform `packages/entitlement/fixtures/`; both sides change together.
 - [rust-executor/src/hosting/policy.rs](../../../rust-executor/src/hosting/policy.rs): `HostPolicy` and `seed_from_config`.
 - [rust-executor/src/hosting/live.rs](../../../rust-executor/src/hosting/live.rs): `LiveEnv`, the side effects on the wallet, the `users` table and the identity service.
 - [rust-executor/src/hosting/meter.rs](../../../rust-executor/src/hosting/meter.rs): `host.usage`, `count_ai_run`.
