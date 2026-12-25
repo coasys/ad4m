@@ -5,8 +5,9 @@
 //! uses (`get_all_links`):
 //!
 //! - **Ingest** (`diff_from_link_language`): a remote addition whose proof
-//!   does not verify against its own `author` is dropped, and a remote
-//!   addition or removal never touches a link stored as `Local`.
+//!   does not verify against its own `author` is dropped, a remote removal
+//!   must carry a valid proof of its link, and a remote addition or removal
+//!   never touches a link stored as `Local`.
 //! - **Store** (`SparqlStore::add_link`): a re-insert on an existing reifier
 //!   writes the proof only as an upgrade (stored proof missing or not
 //!   verified, incoming verified). This covers local write paths such as
@@ -442,8 +443,8 @@ async fn ingest_leaves_a_local_link_written_after_the_filter_alone() {
     }
 }
 
-/// Control: removal semantics for Shared links are unchanged here (#1146
-/// PR 2 adds the author check). A remote removal of a Shared link applies.
+/// Control: a remote removal of a Shared link that carries its genuine proof
+/// applies.
 #[tokio::test]
 async fn ingest_still_applies_a_removal_of_a_shared_link() {
     let p = perspective().await;
@@ -471,4 +472,57 @@ async fn ingest_remove_then_replay_in_one_diff_keeps_the_stored_key() {
     replay.proof.key = "not-alices-key".to_string();
     ingest(&p, vec![replay], vec![genuine.clone()]).await;
     assert_row_is(&only_link(links_from(&p, "ingest://rr")), &genuine);
+}
+
+/// A removal must carry a valid proof of the link it removes: an empty proof
+/// removes nothing.
+#[tokio::test]
+async fn removal_with_empty_proof_does_not_remove_a_shared_link() {
+    let p = perspective().await;
+    let alice = TestSigner::generate();
+    let genuine = signed(&alice, "ingest://rm-empty", "ingest://t");
+    ingest(&p, vec![genuine.clone()], vec![]).await;
+
+    let mut unproven = genuine.clone();
+    unproven.proof.key = String::new();
+    unproven.proof.signature = String::new();
+    ingest(&p, vec![], vec![unproven]).await;
+    assert_row_is(&only_link(links_from(&p, "ingest://rm-empty")), &genuine);
+}
+
+/// A removal whose proof is signed by another key than its `author`'s removes
+/// nothing.
+#[tokio::test]
+async fn removal_with_forged_proof_does_not_remove_a_shared_link() {
+    let p = perspective().await;
+    let alice = TestSigner::generate();
+    let mallory = TestSigner::generate();
+    let genuine = signed(&alice, "ingest://rm-forged", "ingest://t");
+    ingest(&p, vec![genuine.clone()], vec![]).await;
+
+    let by_mallory = signed(&mallory, "ingest://rm-forged", "ingest://t");
+    let mut forged = genuine.clone();
+    forged.proof = by_mallory.proof;
+    assert!(!forged.compute_proof_valid(), "fixture must not verify");
+    ingest(&p, vec![], vec![forged]).await;
+    assert_row_is(&only_link(links_from(&p, "ingest://rm-forged")), &genuine);
+
+    // A garbage signature under the author's own key does not remove it either.
+    ingest(&p, vec![], vec![with_garbage_signature(&genuine)]).await;
+    assert_row_is(&only_link(links_from(&p, "ingest://rm-forged")), &genuine);
+}
+
+/// A removal with the link's own valid proof removes it, and the same diff
+/// leaves a forged removal of another link in place.
+#[tokio::test]
+async fn removal_with_valid_proof_removes_the_link() {
+    let p = perspective().await;
+    let alice = TestSigner::generate();
+    let gone = signed(&alice, "ingest://rm-valid", "ingest://gone");
+    let kept = signed(&alice, "ingest://rm-valid", "ingest://kept");
+    ingest(&p, vec![gone.clone(), kept.clone()], vec![]).await;
+    assert_eq!(links_from(&p, "ingest://rm-valid").len(), 2);
+
+    ingest(&p, vec![], vec![gone, with_garbage_signature(&kept)]).await;
+    assert_row_is(&only_link(links_from(&p, "ingest://rm-valid")), &kept);
 }
