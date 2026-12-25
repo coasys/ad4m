@@ -1,0 +1,6 @@
+{
+  // The connect-page bundle must not define class fields: lit's legacy
+  // decorators register a reactive accessor that a defined field shadows.
+  "extends": "../../../connect/tsconfig.json",
+  "compilerOptions": { "useDefineForClassFields": false }
+}
