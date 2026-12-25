@@ -346,7 +346,7 @@ the guard checked:
 | `language.source` | `Cap(language:READ)` |
 | `language.writeSettings` | `Executor(language:UPDATE)` |
 | `neighbourhood.hasTelepresence` | `Owns(Perspective uuid, neighbourhood:READ)` |
-| `neighbourhood.join` | `Cap(neighbourhood:READ)` |
+| `neighbourhood.join` | `Cap(neighbourhood:CREATE)` |
 | `neighbourhood.onlineAgents` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.otherAgents` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.ownOnlineStatus` | `Owns(Perspective uuid, neighbourhood:READ)` |

@@ -16,7 +16,7 @@ Publish (`neighbourhood.publish(perspectiveUuid, linkLanguage, meta)`):
 3. Set `shared_url`, `neighbourhood`, state `NeighbourhoodCreationInitiated`; add the caller's DID to `owners`.
 4. In the background, the state update wakes `ensure_link_language`, which attaches the link language. While the state is `NeighbourhoodCreationInitiated`, `attach_link_language` queues every shared link that no queued or parked diff holds (`queue_unsent_shared_links`), without asking the language which links it lacks: the new room is empty. The pending-diffs loop sends them (batches, queue and retry: [Neighbourhood sync](sync.md) loop 1 and step 4).
 
-Join (`neighbourhood.join(url)`):
+Join (`neighbourhood.join(url)`, which needs `neighbourhood:CREATE` because it creates a perspective):
 
 1. If any perspective already has this `shared_url`: add the caller's DID to its `owners` (memory and SQLite), and return that handle. A background task (`register_owners_in_background`) calls `update_local_agents`, which reads the owners when it sends.
 2. Otherwise fetch the `Neighbourhood` and create a new perspective with name and `shared_url` = the URL, `owners` = [caller], state `NeighbourhoodJoinInitiated`. The join returns here. `ensure_link_language` installs the link language in the background. The state then moves to `LinkLanguageInstalledButNotSynced` and `Synced`, or to `LinkLanguageFailedToInstall`.
