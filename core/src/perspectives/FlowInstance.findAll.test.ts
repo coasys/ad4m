@@ -38,6 +38,7 @@ describe('FlowInstance.findAll reads the flow definitions in one call', () => {
 
     expect(found.map(f => f.uri)).toEqual(['1', '2', '3']);
     expect(find).toHaveBeenCalledTimes(1);
+    expect(perspective.flows).toHaveBeenCalledWith(undefined);
     expect(perspective.flows).toHaveBeenCalledTimes(1);
     expect(perspective.getFlow).not.toHaveBeenCalled();
   });
@@ -50,6 +51,8 @@ describe('FlowInstance.findAll reads the flow definitions in one call', () => {
 
     expect(found.map(f => f.uri)).toEqual(['1']);
     expect(find).toHaveBeenCalledWith(perspective, { where: { flowUri: todo.flowUri, subject: 's://1' } });
+    // The name is read as `getFlow` reads it: the unfiltered list also holds flows no name maps.
+    expect(perspective.flows).toHaveBeenCalledWith(['Todo']);
     expect(perspective.flows).toHaveBeenCalledTimes(1);
     expect(perspective.getFlow).not.toHaveBeenCalled();
   });

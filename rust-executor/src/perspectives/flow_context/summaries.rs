@@ -56,10 +56,14 @@ impl PerspectiveInstance {
     /// finds the flow its `ad4m://flow_uri` link points to; a name no valid
     /// link maps, or that maps a flow that does not parse, is left out. With
     /// no names, a flow no name maps comes under its own name, unless that
-    /// name maps another flow.
-    pub async fn flows(&self, names: Option<Vec<String>>) -> anyhow::Result<Vec<FlowSummary>> {
-        let stop = EvalStop::none();
-        let catalogue = load_shacl_flows(&stop, self).await?;
+    /// name maps another flow. Every store read runs under `stop`, the
+    /// request's query gate.
+    pub async fn flows(
+        &self,
+        stop: &EvalStop,
+        names: Option<Vec<String>>,
+    ) -> anyhow::Result<Vec<FlowSummary>> {
+        let catalogue = load_shacl_flows(stop, self).await?;
 
         // name -> least flow URI its valid mapping links point to.
         let mut mapped: BTreeMap<String, String> = BTreeMap::new();
@@ -77,7 +81,7 @@ impl PerspectiveInstance {
                 predicate: Some(FLOW_URI_PREDICATE.to_string()),
                 ..Default::default()
             };
-            for link in self.get_links_stopped(&stop, &query).await? {
+            for link in self.get_links_stopped(stop, &query).await? {
                 if link.proof.valid != Some(true) {
                     continue;
                 }
@@ -180,10 +184,13 @@ mod tests {
         add_flow(&mut perspective, &ctx, "Todo", "todo://", true).await;
         add_flow(&mut perspective, &ctx, "Review", "review://", true).await;
 
-        let all = perspective.flows(None).await.unwrap();
+        let all = perspective.flows(&EvalStop::none(), None).await.unwrap();
         assert_eq!(names(&all), ["Review", "Todo"]);
 
-        let one = perspective.flows(Some(vec!["Todo".into()])).await.unwrap();
+        let one = perspective
+            .flows(&EvalStop::none(), Some(vec!["Todo".into()]))
+            .await
+            .unwrap();
         assert_eq!(names(&one), ["Todo"]);
         let flow = &one[0].flow;
         assert_eq!(flow["name"], "Todo");
@@ -203,7 +210,10 @@ mod tests {
         );
 
         let two = perspective
-            .flows(Some(vec!["Review".into(), "Todo".into(), "Todo".into()]))
+            .flows(
+                &EvalStop::none(),
+                Some(vec!["Review".into(), "Todo".into(), "Todo".into()]),
+            )
             .await
             .unwrap();
         assert_eq!(names(&two), ["Review", "Todo"]);
@@ -215,13 +225,17 @@ mod tests {
         add_flow(&mut perspective, &ctx, "Todo", "todo://", true).await;
 
         let none = perspective
-            .flows(Some(vec!["Missing".into()]))
+            .flows(&EvalStop::none(), Some(vec!["Missing".into()]))
             .await
             .unwrap();
         assert!(none.is_empty());
         // A flow's own name does not find it when it was added under another.
         let empty = setup_perspective_no_llm(&[]).await.0;
-        assert!(empty.flows(None).await.unwrap().is_empty());
+        assert!(empty
+            .flows(&EvalStop::none(), None)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -247,10 +261,10 @@ mod tests {
                 .unwrap();
         }
 
-        let all = perspective.flows(None).await.unwrap();
+        let all = perspective.flows(&EvalStop::none(), None).await.unwrap();
         assert_eq!(names(&all), ["Todo"]);
         let named = perspective
-            .flows(Some(vec!["Broken".into()]))
+            .flows(&EvalStop::none(), Some(vec!["Broken".into()]))
             .await
             .unwrap();
         assert!(named.is_empty());
@@ -261,12 +275,29 @@ mod tests {
         let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
         add_flow(&mut perspective, &ctx, "Todo", "todo://", false).await;
 
-        assert_eq!(names(&perspective.flows(None).await.unwrap()), ["Todo"]);
+        assert_eq!(
+            names(&perspective.flows(&EvalStop::none(), None).await.unwrap()),
+            ["Todo"]
+        );
         assert!(perspective
-            .flows(Some(vec!["Todo".into()]))
+            .flows(&EvalStop::none(), Some(vec!["Todo".into()]))
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// The request's stop reaches the store reads: a cancelled one ends the call with the
+    /// cancellation, which the handler answers as a cancelled query.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flows_reads_under_the_callers_stop() {
+        let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+        add_flow(&mut perspective, &ctx, "Todo", "todo://", true).await;
+
+        let err = perspective
+            .flows(&EvalStop::cancelled(), None)
+            .await
+            .expect_err("a cancelled stop ends the read");
+        assert!(format!("{err:#}").contains("query cancelled"), "{err:#}");
     }
 
     /// `addFlow` at a new namespace moves the name's mapping and leaves the old definition's
@@ -278,8 +309,11 @@ mod tests {
         add_flow(&mut perspective, &ctx, "Todo", "z://", true).await;
 
         for flows in [
-            perspective.flows(None).await.unwrap(),
-            perspective.flows(Some(vec!["Todo".into()])).await.unwrap(),
+            perspective.flows(&EvalStop::none(), None).await.unwrap(),
+            perspective
+                .flows(&EvalStop::none(), Some(vec!["Todo".into()]))
+                .await
+                .unwrap(),
         ] {
             assert_eq!(names(&flows), ["Todo"]);
             assert_eq!(flows[0].flow["namespace"], "z://");

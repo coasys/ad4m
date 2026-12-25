@@ -1937,7 +1937,10 @@ async fn shapes_with_links_answers_the_links_on_the_shape_nodes() {
         "the key is absent from the answer"
     );
 
-    let with = perspective.shapes_with_links(None).await.unwrap();
+    let with = perspective
+        .shapes_with_links(&crate::perspectives::sparql_store::EvalStop::none(), None)
+        .await
+        .unwrap();
     assert_eq!(with.len(), 1);
     let links = with[0].links.as_ref().expect("links asked for");
     let triples: BTreeSet<(String, String)> = links
@@ -1989,7 +1992,10 @@ async fn shapes_with_links_answers_the_links_on_the_shape_nodes() {
     }
 
     let none = perspective
-        .shapes_with_links(Some(vec!["Unknown".into()]))
+        .shapes_with_links(
+            &crate::perspectives::sparql_store::EvalStop::none(),
+            Some(vec!["Unknown".into()]),
+        )
         .await
         .unwrap();
     assert!(none.is_empty());

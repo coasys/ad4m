@@ -426,9 +426,13 @@ export class FlowInstance {
     // would silently return nothing anyway).
     //
     // Every flow definition comes from one `flows()` call, read when the
-    // filter or the records first need it and not again.
+    // filter or the records first need it and not again. A name filter reads
+    // that name only, as `getFlow` and `start` do: the unfiltered list also
+    // holds flows no name maps, under their own names. The records are then
+    // limited to that flow, so the same read serves the pairing.
     let flowsRead: ReturnType<PerspectiveProxy["flows"]> | undefined;
-    const readFlows = () => (flowsRead ??= perspective.flows());
+    const readFlows = () =>
+      (flowsRead ??= perspective.flows(flowName !== undefined ? [flowName] : undefined));
     const where: Record<string, string> = {};
     if (flowName !== undefined) {
       const named = (await readFlows()).find(f => f.name === flowName);

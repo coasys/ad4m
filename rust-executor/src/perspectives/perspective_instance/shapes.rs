@@ -93,6 +93,7 @@ impl PerspectiveInstance {
     /// shape gives is not held, so `register_shapes` writes a counting one.
     fn own_shape_links(
         &self,
+        stop: &EvalStop,
         target_class: &str,
     ) -> Result<Vec<DecoratedLinkExpression>, AnyError> {
         #[cfg(test)]
@@ -100,7 +101,7 @@ impl PerspectiveInstance {
         let own_of = |node: ShapeNode, source: &str| -> Result<_, AnyError> {
             Ok(self
                 .sparql_store
-                .get_links_by_source(&EvalStop::none(), source)?
+                .get_links_by_source(stop, source)?
                 .into_iter()
                 .filter(|l| {
                     l.counts()
@@ -158,7 +159,7 @@ impl PerspectiveInstance {
         let mut own_links = BTreeMap::new();
         for target_class in classes {
             let links: Vec<Link> = self
-                .own_shape_links(&target_class)?
+                .own_shape_links(&EvalStop::none(), &target_class)?
                 .into_iter()
                 .map(|l| l.data)
                 .collect();
@@ -232,14 +233,16 @@ impl PerspectiveInstance {
     /// [`Self::shapes`], each class with the links on its shape nodes
     /// (`ShapeSummary::links`): the links of the node shape and of each
     /// property shape, read as `perspective.queryLinks` reads them, so a
-    /// link whose verdict is `invalid` is not in them.
+    /// link whose verdict is `invalid` is not in them. Every store read runs
+    /// under `stop`, the request's query gate.
     pub async fn shapes_with_links(
         &self,
+        stop: &EvalStop,
         names: Option<Vec<String>>,
     ) -> Result<Vec<ShapeSummary>, AnyError> {
         let mut shapes = self.shapes(names)?;
         for summary in &mut shapes {
-            let own = self.own_shape_links(&summary.shape.target_class)?;
+            let own = self.own_shape_links(stop, &summary.shape.target_class)?;
             let node_shapes: BTreeSet<&str> = own
                 .iter()
                 .filter(|l| l.data.predicate.as_deref() == Some(SHAPE_PREDICATE))
@@ -261,7 +264,7 @@ impl PerspectiveInstance {
                     source: Some(source.to_string()),
                     ..Default::default()
                 };
-                links.extend(self.get_links_shown(&query).await?);
+                links.extend(self.get_links_shown_stopped(stop, &query).await?);
             }
             summary.links = Some(links);
         }
@@ -401,7 +404,7 @@ impl PerspectiveInstance {
         let mut mutations = LinkMutations::default();
         for (target_class, links) in expected {
             let wanted: BTreeSet<Triple> = links.iter().map(triple).collect();
-            let stored = self.own_shape_links(&target_class)?;
+            let stored = self.own_shape_links(&EvalStop::none(), &target_class)?;
             let held: BTreeSet<Triple> = stored.iter().map(|l| triple(&l.data)).collect();
             if wanted == held {
                 unchanged.push(target_class);
