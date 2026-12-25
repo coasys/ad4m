@@ -19,8 +19,9 @@ use ad4m_ldk::identity::{AgentRecord, SignedHead, SignedRequest};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
+use super::backend_error;
 use super::device::{body_bytes, store_request, WalletSigner, REQUEST_TTL_S};
-use super::service::{backend_error, IdentityService};
+use super::service::IdentityService;
 use crate::agent::AgentContext;
 use crate::api::ws_handler::WsRpcError;
 
@@ -171,7 +172,7 @@ mod tests {
     use crate::identity::backend::IdentityBackend;
     use crate::identity::cache::tests::{accept_signed, trusting, FakeStore, TestLog};
     use crate::identity::device::{device_key, enc_key_of};
-    use crate::identity::service::{db, now};
+    use crate::identity::{db, now};
     use ad4m_hash_chain::{canonical_json, decode_proof_value, hash_bytes};
     use ad4m_identity_core::build::{add_unsigned, cosign, revoke};
     use ad4m_identity_core::{did_of, verify_signed, REQUEST_DOMAIN};

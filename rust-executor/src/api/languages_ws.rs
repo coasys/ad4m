@@ -363,8 +363,12 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<LanguageListParams, Vec<LanguageHandle>>("language.all", list_languages)
         .read()
         .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
+    // `.long()`: a `language.get` installs the language on demand when it is
+    // not loaded (fetch, hash check, evaluate — `language_by_ref`), which the
+    // default client window does not outlast.
     map.method::<LanguageAddressParams, LanguageHandle>("language.get", get_language)
         .read()
+        .long()
         .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
     map.method::<LanguageAddressParams, LanguageMeta>("language.meta", get_language_meta)
         .read()

@@ -12,6 +12,8 @@
 !skills/ad4m/waker/*.js
 !bootstrap-languages/local/*.js
 !rust-executor/src/tool_bundles/*.js
+!tests/web-executor/*.bundle.js
+bootstrap-languages/local/dist/
 build/*
 node_modules
 !executor/src/rollup-plugin-hc-dna.js

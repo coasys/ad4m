@@ -95,8 +95,12 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     )
     .long()
     .guard(Guard::Cap(LANGUAGE_CREATE_CAPABILITY.clone()));
+    // `.long()`, as on native: the call installs the language on demand —
+    // fetch, hash check, evaluate — which the default client window does not
+    // outlast.
     map.method::<LanguageAddressParams, LanguageHandle>("language.get", get_language)
         .read()
+        .long()
         .guard(Guard::Cap(LANGUAGE_READ_CAPABILITY.clone()));
 }
 

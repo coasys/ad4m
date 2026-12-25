@@ -4695,7 +4695,7 @@ mod link_check_tests {
             *store.raw_tail.lock().unwrap() = tail;
             store.store_down.store(outage, Ordering::SeqCst);
             let resolver = resolver_on(store.clone());
-            let now = super::super::service::now();
+            let now = crate::identity::now();
             let links = [
                 signed_with(&log.device, Some(0)),
                 signed_with(&log.device, None),
@@ -4741,7 +4741,7 @@ mod link_check_tests {
         let store = Arc::new(FakeStore::new(log.events.clone()));
         *store.raw_tail.lock().unwrap() = Some(serde_json::json!({"format": "coasys/1", "seq": 1}));
         let resolver = resolver_on(store.clone());
-        let now = super::super::service::now();
+        let now = crate::identity::now();
         let links = [
             signed_with(&log.device, Some(0)),
             signed_with(&log.device, None),
@@ -4848,7 +4848,7 @@ mod link_check_tests {
         let resolver = resolver_on(store.clone());
         let device = format!("did:key:{}", log.device.key());
         let scid = log.scid();
-        let now = super::super::service::now();
+        let now = crate::identity::now();
         let link = signed_with(&log.device, Some(0));
         let judge = |at: u64| check_signed_with(&link, resolver.cache.key_map(), None, at);
 
@@ -5044,7 +5044,7 @@ mod link_check_tests {
             }
         };
         fill("during");
-        let now = super::super::service::now();
+        let now = super::super::now();
         assert_eq!(
             check_signed_import_with(&expr, map, &signers, None, now).verdict,
             LinkVerdict::Valid,

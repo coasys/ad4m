@@ -26,7 +26,7 @@ identity each local agent's device key speaks for, the key logs it checked, and 
 | `service.rs` | `IdentityService`: status (`revoked` and `unlinked` of the device key), log, resetLog, cosignIncept, publish, openOffer, offers, devices, keyOwner (`identity.keyOwner`: the store's key index for a key, `null` when no log lists it; `agent:READ` like the logs); error mapping |
 | `types.rs` | the RPC contracts (ts-rs) mirroring `ad4m_ldk::identity`'s JSON, `IdentityForkEvent`, `AgentWithIdentity`; the key session contracts (`KeyStatement`, `SignedKeyStatement`, `SessionChallenge`, `KeySessionResult`, `SessionInfo`, ...) |
 
-Rows in `db/identity.rs`, reached through `db_backend()` (`service::db`): `operator_record`, `identity_agents` (agent `did:key` → SCID),
+Rows in `db/identity.rs`, reached through `db_backend()` (`identity::db`): `operator_record`, `identity_agents` (agent `did:key` → SCID),
 `identity_joins` (claims to follow, each with the agent that made it, `agent_did`, empty for the
 main agent; written before the store call, so a claim the store
 committed whose answer was lost is still followed by `joinStatus`, and a refused one reports

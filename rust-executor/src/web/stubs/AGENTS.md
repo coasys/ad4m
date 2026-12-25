@@ -10,7 +10,7 @@ ring 2 compiles unchanged. `perspectives/mod.rs` declares `interpretation.rs` an
 | `languages/` | `capability`, `error`, `literal`, `byte_array`, `mount_types`, `report` | `LanguageController` (a language the host registered takes calls through `crate::language_host`; `language_by_ref`, `install_language` and the system-language wait delegate to `language_host::install`'s records; `get_agent_language` answers the seed's `agentLanguage` pin; `expression_create` / `get_expression` answer for `literal`, see the rule exception; `expression_interact` stays `NotAvailable` — the host channel has no interact call; the rest keeps `NotAvailable`/`NotFound`), `Language` (the host-reported capability set: `has()` as native, the native absent answer for the rest) |
 | `ai_service/` | all of it (the real module compiles: the `ai.*` RPCs, the OpenAI-compatible providers over `fetch`, the utterance feed) — declared in `lib_wasm.rs`, not here | `ai_harness.rs`: the tool-calling loop (`interpretation`/`agent_session` never run, so only the `CreditGate` ring 2 names is here). `ai_local.rs`: `local/` (child processes, model files — a tab runs no model server); every `local::` item the shared files name answers as native does when nothing is installed. Both declared by `#[path]` inside `ai_service/mod.rs` |
 | `ai_sessions.rs` | `types` | `ai_session_store()` (a database lookup, as native) |
-| `identity_wasm.rs` | all of `identity/` (the real module compiles: `resolver`, `cache`, `backend`, `head`, `verdict`, `types` — a signer's key log is resolved through the agent language's `identityLog`/`identityKeyOwner` exports on the [web language host](../languages/mod.rs) channel, and `judge` reads the key map as native) — declared by path inside `identity/mod.rs` | `service` (the `identity.*` API — always the native "not started" answer), `inbox`, `custody`, `rekey`, key login, `src` resolution |
+| `identity_wasm.rs` | all of `identity/` (the real module compiles: `resolver`, `cache`, `backend`, `head`, `verdict`, `types`, `device` — the device key derivations `status` needs: `device_key`, `multikey_of`, `enc_key_of`; a signer's key log is resolved through the agent language's `identityLog`/`identityKeyOwner` exports on the [web language host](../languages/mod.rs) channel, and `judge` reads the key map as native) — declared by path inside `identity/mod.rs` | `service` (the `identity.*` API beyond `status` — always the native "not started" answer; `identity.status` alone is served, through `identity_ws_wasm.rs` over `STARTED`), `inbox`, `custody`, `rekey`, key login, `src` resolution |
 | `runtime_service.rs` | `notification_access` | `RuntimeService` without a seed |
 | `holochain_service.rs` | — | errors |
 | `sfu.rs`, `config_rpc.rs` | `sfu/types.rs` | payload types only |
@@ -32,6 +32,11 @@ Rules:
   - `identity::check_signed*` and `verdict::judge` do real work (they verify the
     signature and judge it against the signer's resolved log) and so return
     verdicts, not an "absent" answer.
+  - `identity.status` answers for real (`identity/mod.rs::status` over the link
+    path's `STARTED`: the device keys from the wallet, the binding from
+    `identity_agents`, the key record, head, forks and store position from the
+    cache), so apps that read it (We's selfAcrossDevices) get the same shape as
+    native, not a refusal.
   - `LanguageController::expression_create` and `get_expression` for the literal
     language: `literal` is a URL codec, not a language runtime, and the signature
     is `crate::agent`'s (ring 2). The signed envelope is the stored value itself —

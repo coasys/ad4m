@@ -746,12 +746,53 @@ pub async fn model_available() -> bool {
     {
         test_hooks::model_available()
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
         match crate::ai_service::AIService::global_instance().await {
             Ok(ai) => ai.default_llm_ready().await,
             Err(_) => false,
         }
+    }
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Whether this executor has no interpretation engine at all. On the web
+/// executor the engine is stubbed ([`crate::web::stubs`]): every transcript
+/// read and every pass is an error, whatever LLM is configured. A tick asks
+/// this first, before any transcript read, and backs off as
+/// [`TickOutcome::NoModel`]; [`warn_interpretation_unsupported`] says why
+/// once per process, not per tick or per auto-processor.
+pub fn interpretation_unsupported() -> bool {
+    #[cfg(test)]
+    {
+        test_hooks::interpretation_unsupported()
+    }
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    {
+        false
+    }
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    {
+        true
+    }
+}
+
+/// Log, once per process, that AI interpretation is not available here.
+pub fn warn_interpretation_unsupported() {
+    #[cfg(test)]
+    let warned = test_hooks::unsupported_warned();
+    #[cfg(not(test))]
+    let warned = {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        &WARNED
+    };
+    if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("AI interpretation is not available in the web executor");
+        #[cfg(test)]
+        test_hooks::count_unsupported_warning();
     }
 }
 
@@ -1679,6 +1720,15 @@ pub(crate) mod test_hooks {
         pub model_readiness: Option<Arc<tokio::sync::watch::Sender<u64>>>,
         /// How many times a tick asked [`model_available`].
         pub model_checks: Arc<std::sync::atomic::AtomicUsize>,
+        /// The executor has no interpretation engine, as on the web executor
+        /// ([`interpretation_unsupported`]).
+        pub unsupported: bool,
+        /// Stands in for the process-wide warn-once flag.
+        pub unsupported_warned: Arc<AtomicBool>,
+        /// How many times [`warn_interpretation_unsupported`] logged.
+        pub unsupported_warnings: Arc<std::sync::atomic::AtomicUsize>,
+        /// How many transcript reads a tick started.
+        pub transcript_reads: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     tokio::task_local! {
@@ -1758,6 +1808,24 @@ pub(crate) mod test_hooks {
                 !h.no_model.load(Ordering::Relaxed)
             })
             .unwrap_or(true)
+    }
+
+    pub(crate) fn interpretation_unsupported() -> bool {
+        HOOKS.try_with(|h| h.unsupported).unwrap_or(false)
+    }
+
+    pub(crate) fn unsupported_warned() -> Arc<AtomicBool> {
+        HOOKS
+            .try_with(|h| h.unsupported_warned.clone())
+            .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn count_unsupported_warning() {
+        let _ = HOOKS.try_with(|h| h.unsupported_warnings.fetch_add(1, Ordering::Relaxed));
+    }
+
+    pub(crate) fn count_transcript_read() {
+        let _ = HOOKS.try_with(|h| h.transcript_reads.fetch_add(1, Ordering::Relaxed));
     }
 
     pub(super) fn model_readiness() -> Option<tokio::sync::watch::Receiver<u64>> {

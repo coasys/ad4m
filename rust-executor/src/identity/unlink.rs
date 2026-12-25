@@ -51,9 +51,10 @@ use ad4m_identity_core::build::unlink_self;
 
 use super::cache::KelCache;
 use super::device::{device_key, WalletSigner};
-use super::service::{cache_error, db, error, mirror_head, now, IdentityService};
+use super::service::IdentityService;
 use super::types::{PublishParams, SignedHead};
 use super::verdict::{key_verdict, KeyVerdict, VerdictChange};
+use super::{cache_error, db, error, mirror_head, now};
 use crate::agent::grants::Grants;
 use crate::agent::{AgentContext, AgentService};
 use crate::api::ws_handler::WsRpcError;
@@ -214,10 +215,7 @@ impl IdentityService {
         scid: &str,
     ) -> Result<SignedHead, WsRpcError> {
         begin(did, scid)?;
-        let head = self
-            .cache
-            .accepted_head(scid)
-            .map_err(super::service::cache_error)?;
+        let head = self.cache.accepted_head(scid).map_err(super::cache_error)?;
         let seq = head.as_ref().map_or(0, |h| h.seq);
         finish_local(agent.clone(), did.to_string())
             .await

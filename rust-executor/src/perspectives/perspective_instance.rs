@@ -7530,7 +7530,8 @@ impl PerspectiveInstance {
             delta_read::{delta_query, DeltaRead},
             events::{emit, AutoProcessorEvent, AutoProcessorStep},
             watcher::{
-                model_available, run_one_pass, CachedTurn, PassOutcome, PendingTurn, TickOutcome,
+                interpretation_unsupported, model_available, run_one_pass,
+                warn_interpretation_unsupported, CachedTurn, PassOutcome, PendingTurn, TickOutcome,
             },
         };
 
@@ -7556,6 +7557,13 @@ impl PerspectiveInstance {
         };
         if configs.is_empty() {
             return TickOutcome::Idle;
+        }
+        // No interpretation engine (the web executor): every transcript read
+        // and pass would fail and warn per processor, on every tick. Say it
+        // once and back off before any read.
+        if interpretation_unsupported() {
+            warn_interpretation_unsupported();
+            return TickOutcome::NoModel;
         }
 
         // 1. Record new-since-last-processed turns per config (payload kept).
@@ -7615,6 +7623,8 @@ impl PerspectiveInstance {
                     drop(kept);
                     let gained = match delta {
                         DeltaRead::Query(query) => {
+                            #[cfg(test)]
+                            crate::perspectives::auto_processor::watcher::test_hooks::count_transcript_read();
                             crate::perspectives::interpretation::gather_transcript_sparql(
                                 self, &query,
                             )
@@ -7640,27 +7650,32 @@ impl PerspectiveInstance {
                         }
                     }
                 }
-                _ => match crate::perspectives::interpretation::gather_transcript_sparql(
-                    self,
-                    &cfg.source_scope_query,
-                )
-                .await
-                {
-                    Ok(t) => watcher.reads.set_transcript(
-                        cfg,
-                        generation,
-                        t.iter().map(PendingTurn::from_transcript).collect(),
-                        queueable,
-                    ),
-                    Err(e) => {
-                        log::warn!(
-                            "auto_processor `{}` [{}]: gather_transcript_sparql failed: {e:#}",
-                            cfg.processor_id,
-                            uuid
-                        );
-                        continue;
+                _ => {
+                    #[cfg(test)]
+                    crate::perspectives::auto_processor::watcher::test_hooks::count_transcript_read(
+                    );
+                    match crate::perspectives::interpretation::gather_transcript_sparql(
+                        self,
+                        &cfg.source_scope_query,
+                    )
+                    .await
+                    {
+                        Ok(t) => watcher.reads.set_transcript(
+                            cfg,
+                            generation,
+                            t.iter().map(PendingTurn::from_transcript).collect(),
+                            queueable,
+                        ),
+                        Err(e) => {
+                            log::warn!(
+                                "auto_processor `{}` [{}]: gather_transcript_sparql failed: {e:#}",
+                                cfg.processor_id,
+                                uuid
+                            );
+                            continue;
+                        }
                     }
-                },
+                }
             };
             for turn in transcript.iter() {
                 // A turn kept without text was not queueable at this tick's `now_ms` (checked above).
