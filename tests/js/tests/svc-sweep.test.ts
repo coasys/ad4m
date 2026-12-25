@@ -28,7 +28,7 @@ import { ADMIN_CREDENTIAL, activeCount, parseTopology, readTopology, sampleProcs
 import { THINK_MS, TenantDriver, newCallLog, runLoad } from "../helpers/svc/tenants";
 import { setupSharedSpaces } from "../helpers/svc/shared";
 import { startPassiveProcs, type PassiveProcs } from "../helpers/svc/passive";
-import { RunSampler, snapMemory, eventCensus, folderSize, sampleEstablished, sampleOwnConnections, startSweepHost, threadCpuWindow, writePoint, type SweepHost, type RestartTiming, type ThreadGroup } from "../helpers/svc/sweep";
+import { HOLOCHAIN, RunSampler, snapMemory, eventCensus, folderSize, sampleEstablished, sampleOwnConnections, startSweepHost, threadCpuWindow, writePoint, type SweepHost, type RestartTiming, type ThreadGroup } from "../helpers/svc/sweep";
 
 const expect = chai.expect;
 const LINKS = Number(process.env.SVC_SWEEP_LINKS ?? 50);
@@ -167,7 +167,7 @@ describe("Svc sweep: one point", function () {
       if (shared > 0) {
         stage = "shared";
         const sharedStart = performance.now();
-        body.shared = await guarded(setupSharedSpaces(drivers, shared, LINKS, JOIN_CONCURRENCY));
+        body.shared = await guarded(setupSharedSpaces(drivers, shared, LINKS, JOIN_CONCURRENCY, host.linkLanguage));
         body.sharedMs = performance.now() - sharedStart;
         snap("3-shared");
         body.openPerspectives = topology.tenants * topology.perspectivesPerTenant + shared;
@@ -184,7 +184,7 @@ describe("Svc sweep: one point", function () {
       }
       // The offline members close their clients: no socket of theirs stays open in the load.
       for (let i = onlineN; i < drivers.length; i++) drivers[i].handle.client.close();
-      body.profile = { watchOpen: WATCH_OPEN, onlineShare: ONLINE_SHARE, thinkMs: THINK, members: topology.tenants, online: onlineN, active: activeN, sharedSpaces: shared };
+      body.profile = { watchOpen: WATCH_OPEN, onlineShare: ONLINE_SHARE, thinkMs: THINK, members: topology.tenants, online: onlineN, active: activeN, sharedSpaces: shared, holochain: HOLOCHAIN };
 
       if (PASSIVE_PROCS > 0) {
         stage = "passive";
@@ -309,14 +309,17 @@ describe("Svc sweep: one point", function () {
       await passive?.stop();
       passive = null;
 
-      stage = "restart";
-      body.sizeBeforeStop = folderSize(host.dataPath);
-      const restart: RestartTiming = await host.restart();
-      hostPid = host.pid();
-      body.restart = restart;
-      body.sizeAfterStop = folderSize(host.dataPath);
-      // A tenant that sees no perspective after the restart is a result of the point (restart.notAnswered), not a failed run.
-      console.log(`restart: ${restart.tenantsAnswered} of ${topology.tenants} tenants answered`);
+      // The restart stage does not run with Holochain: the host's Holochain arguments are not kept.
+      if (!HOLOCHAIN) {
+        stage = "restart";
+        body.sizeBeforeStop = folderSize(host.dataPath);
+        const restart: RestartTiming = await host.restart();
+        hostPid = host.pid();
+        body.restart = restart;
+        body.sizeAfterStop = folderSize(host.dataPath);
+        // A tenant that sees no perspective after the restart is a result of the point (restart.notAnswered), not a failed run.
+        console.log(`restart: ${restart.tenantsAnswered} of ${topology.tenants} tenants answered`);
+      }
     } catch (e) {
       body.error = (e as Error).message;
       body.failedInStage = stage;

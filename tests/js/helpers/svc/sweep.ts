@@ -13,7 +13,7 @@ import { ChildProcess } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Ad4mClient } from "@coasys/ad4m";
+import { Ad4mClient, type LanguageMetaInput } from "@coasys/ad4m";
 import WebSocket from "ws";
 import { baseUrl, pollUntil, executorDataPath, gracefulShutdown, spawnExecutor, startExecutor } from "../../utils/utils";
 import { deregisterPorts, getFreePorts, registerPorts } from "../ports.js";
@@ -24,6 +24,14 @@ import { ADMIN_CREDENTIAL, sampleProcs, type ProcSample, type Topology } from ".
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BOOTSTRAP_SEED = path.join(__dirname, "..", "..", "bootstrapSeed.json");
 const PASSPHRASE = "passphrase";
+/** The Holochain p2p link language (perspective-diff-sync), built by `bootstrap-languages/p-diff-sync`. */
+const HC_LINK_BUNDLE = path.join(__dirname, "..", "..", "..", "..", "bootstrap-languages", "p-diff-sync", "build", "bundle.js");
+
+/**
+ * SVC_SWEEP_HOLOCHAIN=1: the host runs Holochain (with the local bootstrap and proxy services that
+ * `startExecutor` starts) and the shared spaces use the Holochain link language. Off by default.
+ */
+export const HOLOCHAIN = process.env.SVC_SWEEP_HOLOCHAIN === "1";
 
 /** A multi-user executor with its tenants, which the scenario can restart over its data folder. */
 export interface SweepHost {
@@ -32,6 +40,8 @@ export interface SweepHost {
   /** The folder the executor keeps its data in (the shortened path the executor really uses). */
   dataPath: string;
   pid(): number;
+  /** The link language template the shared spaces use: the Holochain one when `HOLOCHAIN`, else null (the local one). */
+  linkLanguage: string | null;
   /** Milliseconds from the start of `startSweepHost` until every tenant answered a call. */
   readyMs: number;
   /** Stops the host, starts it again over the same data folder; returns the timings. */
@@ -93,7 +103,7 @@ export function folderSize(dir: string): { apparent: number; onDisk: number; fil
 }
 
 /**
- * Starts one multi-user host (no Holochain) and mints `topology.tenants` tenants on it, `mintConcurrency`
+ * Starts one multi-user host (with Holochain when `HOLOCHAIN`) and mints `topology.tenants` tenants on it, `mintConcurrency`
  * at a time. `name` keeps the run's folders apart from another run's.
  */
 export async function startSweepHost(topology: Topology, name: string, mintConcurrency: number): Promise<SweepHost> {
@@ -106,6 +116,7 @@ export async function startSweepHost(topology: Topology, name: string, mintConcu
   const dataPath = executorDataPath(logicalPath);
   let host: ChildProcess | null = null;
   let tenants: Tenant[] = [];
+  let linkLanguage: string | null = null;
   let stopped = false;
 
   const stop = async () => {
@@ -133,11 +144,15 @@ export async function startSweepHost(topology: Topology, name: string, mintConcu
     host = await startExecutor(
       logicalPath, BOOTSTRAP_SEED, ports[0], ports[1], ports[2],
       false, ADMIN_CREDENTIAL, undefined, undefined, undefined, false, undefined, undefined,
-      false, true, factory.executorEnv(),
+      HOLOCHAIN, true, factory.executorEnv(),
     );
     const admin = new Ad4mClient(baseUrl(ports[0]), ADMIN_CREDENTIAL);
     clients.push(admin);
     await admin.agent.generate(PASSPHRASE);
+    if (HOLOCHAIN) {
+      const meta: LanguageMetaInput = { name: "perspective-diff-sync", description: "", possibleTemplateParams: ["uid", "name", "description"] } as LanguageMetaInput;
+      linkLanguage = (await admin.languages.publish(HC_LINK_BUNDLE, meta)).address;
+    }
     await admin.runtime.setMultiUserEnabled(true);
     tenants = await factory.mintMany({ admin, port: ports[0] }, name, topology.tenants, mintConcurrency);
     await Promise.all(tenants.map((t) => admin.runtime.setUserFreeAccess(t.did, true)));
@@ -208,6 +223,7 @@ export async function startSweepHost(topology: Topology, name: string, mintConcu
     port: ports[0],
     dataPath,
     pid: () => host!.pid!,
+    linkLanguage,
     readyMs,
     restart,
     stop,
@@ -402,7 +418,13 @@ export function sampleOwnConnections(port: number): number {
  */
 export function snapMemory(pid: number, dir: string, label: string): void {
   for (const [file, ext] of [["smaps_rollup", "rollup"], ["status", "status"], ["smaps", "smaps"]] as const) {
-    writeFileSync(path.join(dir, `${label}.${ext}`), readFileSync(`/proc/${pid}/${file}`));
+    // A host with Holochain refuses its smaps to its own user (EACCES); the status file stays readable.
+    try {
+      writeFileSync(path.join(dir, `${label}.${ext}`), readFileSync(`/proc/${pid}/${file}`));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EACCES") throw e;
+      writeFileSync(path.join(dir, `${label}.${ext}`), "EACCES\n");
+    }
   }
   const counts: Record<string, number> = {};
   for (const tid of readdirSync(`/proc/${pid}/task`)) {

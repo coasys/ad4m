@@ -33,6 +33,10 @@
 #   SVC_SWEEP_ONLINE_SHARE=<f>   only this share of the members keeps a client open in the load (the active
 #                                members always do); the others close their clients and watch nothing.
 #   SVC_SWEEP_THINK_MS=<ms>      pause between the rounds of an active member (default 200).
+#   SVC_SWEEP_HOLOCHAIN=1        the host runs Holochain and the shared spaces use the Holochain link
+#                                language (bootstrap-languages/p-diff-sync/build/bundle.js must be built).
+#                                The restart stage is skipped. SVC_SWEEP_SMAPS then copies only `status`:
+#                                the host refuses its smaps files (EACCES).
 # The point file records the values under `profile` and the executor's open connections at the load start.
 set -u
 out="${1:?usage: svc-sweep.sh <out-dir> <spec>...}"

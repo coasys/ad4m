@@ -2,7 +2,7 @@
  * The shared spaces of a svc-sweep point: neighbourhoods that every member joins. In a multi-user
  * executor the members of a neighbourhood share ONE perspective with several owners. The first
  * member publishes each neighbourhood with the local link language (the one the JS tests use
- * when Holochain is off); the others join it by URL.
+ * when Holochain is off), or with `hcLinkLanguage`, the Holochain p2p one; the others join it by URL.
  */
 
 import { randomUUID } from "node:crypto";
@@ -30,8 +30,8 @@ const READY = ["LINK_LANGUAGE_INSTALLED_BUT_NOT_SYNCED", "SYNCED"];
  * other driver joins each one, `concurrency` joins at a time. The joined perspectives are added to
  * each driver's `perspectives` (after its private ones), so the load rounds reach them too.
  */
-export async function setupSharedSpaces(drivers: TenantDriver[], spaces: number, links: number, concurrency: number): Promise<SharedSetup> {
-  const linkLanguage = preparedLinkLanguage();
+export async function setupSharedSpaces(drivers: TenantDriver[], spaces: number, links: number, concurrency: number, hcLinkLanguage: string | null = null): Promise<SharedSetup> {
+  const linkLanguage = hcLinkLanguage ?? preparedLinkLanguage();
   const owner = drivers[0];
   const publishMs: number[] = [];
   const urls: string[] = [];
