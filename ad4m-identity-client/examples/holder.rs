@@ -18,6 +18,8 @@
 //! {"cmd":"takeMaster"}                                          -> {"did","index","record"} | null
 //! {"cmd":"record","did":"did:scid:…"}                            -> {"version","record"} | null
 //! {"cmd":"recordDevice","did":"…","keyId":"d1","name":"Home","kind":"desktop-app"} -> {"record"}
+//! {"cmd":"vrcReceive","did":"did:scid:…","sealed":"…"}          -> {"vrc","reply"}
+//! {"cmd":"vrcs","did":"did:scid:…"}                            -> [Vrc]
 //! {"cmd":"postRequest","body":{"kind":"send-master"}}           -> {"id"}
 //! {"cmd":"requests"}                                            -> [DeviceRequest]
 //! {"cmd":"answer","did":"did:scid:…","id":"…"}                   -> {"answered","record","deleted"}
@@ -70,6 +72,7 @@ use ad4m_identity_client::flows::requests::{answer, Answered};
 use ad4m_identity_client::flows::restore::RestoreFlow;
 use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::flows::rotate::rotate;
+use ad4m_identity_client::flows::vouch;
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
     ClientError, MemoryVault, OsRandom, Random, SoftEncKey, SystemClock, Vault, ViaExecutor,
@@ -597,6 +600,27 @@ async fn main() {
                         .await
                         .map_err(|e| e.to_string())?;
                     Ok(json!({ "record": version }))
+                }
+                .await
+            }
+            Some("vrcReceive") => {
+                async {
+                    let did = field(&command, "did")?;
+                    let sealed = field(&command, "sealed")?;
+                    let received = vouch::receive(&executor, &vault, &CLOCK, &RANDOM, did, sealed)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!({ "vrc": received.vrc, "reply": received.reply }))
+                }
+                .await
+            }
+            Some("vrcs") => {
+                async {
+                    let did = field(&command, "did")?;
+                    let held = vouch::credentials(&executor, &vault, did)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!(held))
                 }
                 .await
             }

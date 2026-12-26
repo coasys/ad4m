@@ -479,6 +479,101 @@ pub struct DeviceView {
     pub this_device: bool,
 }
 
+/// `identity.vrcOffer`: what a person shows as a QR code so another person can propose a
+/// relationship credential (VRC). `nonce` is single use and ties the credential to this
+/// exchange; `kelHash` is the head of this device's log that the credential names; the
+/// proposal is sealed to `enc`. The executor keeps the offer until `expires` (seconds).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcOffer {
+    pub did: String,
+    pub key_id: String,
+    pub enc: String,
+    pub nonce: String,
+    pub kel_hash: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
+/// `identity.vrcPropose`: the offer another person showed, and the context the credential
+/// states (what the relationship is, 1 to 128 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcProposeParams {
+    pub offer: VrcOffer,
+    pub context: String,
+}
+
+/// A sealed relationship message (`identity.vrcPropose` answers it): it travels out of band, as
+/// a QR code or an NFC tap, and opens only with the key of the device it is for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcSealed {
+    pub sealed: String,
+}
+
+/// One end's signature on a VRC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcSignature {
+    pub key_id: String,
+    /// The head of the signer's log that the signature names.
+    pub kel_hash: String,
+    pub sig: String,
+}
+
+/// A relationship credential: two people, each by a device key of their identity, signed the
+/// same terms. `a` is the lower of the two DIDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Vrc {
+    pub id: String,
+    pub a: String,
+    pub b: String,
+    pub context: String,
+    #[ts(type = "number")]
+    pub issued_ms: u64,
+    pub nonce: String,
+    pub sig_a: VrcSignature,
+    pub sig_b: VrcSignature,
+}
+
+/// `identity.vrcReceive`: a sealed relationship message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcReceiveParams {
+    pub sealed: String,
+}
+
+/// `identity.vrcReceive`: the credential the message makes, and, for a proposal, the sealed
+/// `VrcAccept` that the proposer opens with `identity.vrcReceive` to get the same credential.
+/// The executor keeps none: the app writes it to the private record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcReceived {
+    pub vrc: Vrc,
+    pub reply: Option<String>,
+}
+
+/// `identity.vrcCheck`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcCheckParams {
+    pub vrc: Vrc,
+}
+
+/// The verdict of `identity.vrcCheck`. `code` names the refusal (`bad-signature`,
+/// `key-revoked`, `key-revoked-since`, `log-unavailable`, ...) and `end` the end (`a` or `b`)
+/// it concerns, when it concerns one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcVerdict {
+    pub valid: bool,
+    pub code: Option<String>,
+    pub end: Option<String>,
+    pub message: Option<String>,
+}
+
 /// `identity.prepareDevice`: this executor's device string (`coasys:device:1:…`), shown as a QR
 /// code, and the keys it holds; the executor reads its pre-join inbox until `expires`. `enc` is
 /// the string's: the wallet's X25519 key, which opens the pre-join ticket.

@@ -271,6 +271,23 @@
         "seq": 3,
         "subject": "coasys:room-key"
       }
+    },
+    {
+      "domain": "coasys:vrc",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "7c00e3bc67b6b6e620108b1a68480a0c4f7d67c1f20a3d7df3cf10aa4fc9d7df015924dec21ea4dc65538355942b6bae8ba354be9d49cb63f170b9778a0c2106",
+      "signingBytes": "{\"domain\":\"coasys:vrc\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:vrc\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:vrc"
+      }
     }
   ],
   "description": "The domain-field scheme: Ed25519 over JCS(value + {\"domain\": d}). A signature verifies only under its own domain; labels and coasys:kel are refused.",
@@ -358,6 +375,11 @@
     {
       "name": "coasys:room-key",
       "owner": "server link language",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:vrc",
+      "owner": "relationship credentials",
       "scheme": "domain-field"
     }
   ],
