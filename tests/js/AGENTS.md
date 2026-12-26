@@ -121,6 +121,27 @@ executor's `/metrics`.
 - The restart waits for each user's perspective: `agent.unlock` answers before the
   executor has loaded every perspective, so a query at once finds none.
 
+## Svc-scale wind tunnel (hosted-executors spike)
+
+What N tenants cost on ONE node and how fast they answer. `tests/js/tests/svc-scale.test.ts`
+reads a topology file (`SVC_TOPOLOGY`, `helpers/svc/topology.ts`, examples in
+`helpers/svc/topologies/`) and runs: start, seed (`perspectivesPerTenant` perspectives each),
+an idle window, then a load window where `activeShare` of the tenants make rounds of a write, a
+read and an event (`helpers/svc/tenants.ts`). Only `topology: "single"` runs: `isolation:
+"process-per-tenant"` starts N executors with a data folder each, `"shared-process"` one
+multi-user executor with N users. `one-node`, `multi-node` and `sharedSpaces` fail with a "not
+built yet" error. `PERF_RESULTS_DIR` writes `svc-scale.json` (same shape as `agent-scale.json`);
+the `svc-scale` rules in `scripts/perf/thresholds.json` judge it; the CircleCI job `svc-scale` is
+defined and in no workflow. `scripts/svc-scale-baseline.sh <out>` runs the baseline cases 3 times
+and `scripts/perf/svc-scale-summary.mjs` gives median and spread.
+
+- Run it inside a memory cap (`systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0`),
+  under Node 24, with `NODE_ENV` unset for `pnpm install` (production skips the dev tools).
+- The executor forbids core dumps (`PR_SET_DUMPABLE` 0), so `/proc/<pid>/fd` is readable by
+  root only: without root the fd count is not recorded and `fd_table` (`FDSize`, an upper bound)
+  stands in for it.
+- Unit tests: `tests/svc-scale.unit.test.ts` (in `pnpm run test-perf-unit`).
+
 ## Link-scale wind tunnel
 
 How the server link language and the link server hold up as a room grows.
