@@ -22,7 +22,10 @@ fail() {
 setup() {
     TMP="$(mktemp -d)"
     mkdir -p "$TMP/ad4m/scripts"
-    cp "$SOURCE" "$TMP/ad4m/scripts/"
+    cp "$SOURCE" "$(dirname "$SOURCE")/executor-verify.sh" "$(dirname "$SOURCE")/executor-sign.sh" "$TMP/ad4m/scripts/"
+    # The key the checkout pins is a throwaway one; the fake publish folder is signed with it.
+    ssh-keygen -q -t ed25519 -N '' -C test -f "$TMP/signing-key"
+    printf 'ad4m-executor namespaces="ad4m-executor" %s\n' "$(cut -d' ' -f1,2 "$TMP/signing-key.pub")" >"$TMP/ad4m/scripts/executor-signers"
     git init -q "$TMP/ad4m"
     git -C "$TMP/ad4m" add -A
     git -C "$TMP/ad4m" -c user.name=t -c user.email=t@t commit -q -m ad4m
@@ -44,6 +47,14 @@ publish() {
     publish_one "$1" ad4m-executor manifest.json
     publish_one "$1" identity-store identity-store.manifest.json
     publish_one "$1" holder holder.manifest.json
+    sign_published
+}
+
+# Signs every manifest in the publish folder, as the publish-executor job does.
+sign_published() {
+    local dest="$EXECUTOR_PUBLISH_DIR/$SHA"
+    EXECUTOR_SIGNING_KEY="$(cat "$TMP/signing-key")" bash "$TMP/ad4m/scripts/executor-sign.sh" "$dest" \
+        manifest.json identity-store.manifest.json holder.manifest.json >/dev/null || fail "signing failed"
 }
 
 # $1: zst or gz. $2: the program. $3: its manifest.
@@ -68,6 +79,7 @@ publish_one() {
 manifest_set() {
     local m="$EXECUTOR_PUBLISH_DIR/$SHA/manifest.json"
     jq "$1" "$m" >"$m.new" && mv "$m.new" "$m"
+    sign_published
 }
 
 test_executor_from_zst() {
@@ -116,6 +128,16 @@ test_identity_programs_come_with_the_executor() {
     packed="$(jq -r .file "$EXECUTOR_PUBLISH_DIR/$SHA/identity-store.manifest.json")"
     printf x >>"$EXECUTOR_PUBLISH_DIR/$SHA/$packed"
     expect_refused "does not match the manifest's sha256"
+}
+
+# A manifest nobody signed, or one changed after it was signed, is not used.
+test_executor_unsigned_or_changed_after_signing() {
+    publish zst
+    rm "$EXECUTOR_PUBLISH_DIR/$SHA/manifest.json.sig"
+    expect_refused "no signature"
+    publish zst
+    jq '.glibc = "9.99"' "$EXECUTOR_PUBLISH_DIR/$SHA/manifest.json" >"$TMP/m.new" && mv "$TMP/m.new" "$EXECUTOR_PUBLISH_DIR/$SHA/manifest.json"
+    expect_refused "signature does not verify"
 }
 
 test_executor_missing() {

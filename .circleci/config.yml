@@ -843,6 +843,11 @@ jobs:
           name: Test coasys-spaces.sh
           command: bash scripts/coasys-spaces.test.sh
       - run:
+          # Throwaway key and a fake publish folder, no network; about a second. The
+          # signature on the executor manifest: signing, and every way verifying refuses.
+          name: Test executor-sign.sh and executor-verify.sh
+          command: bash scripts/executor-verify.test.sh
+      - run:
           # Fake WE suite, fake scripts/perf, local git repo; about a second. The nightly
           # feed-scale job's skip, data dir and calls to the performance history.
           name: Test feed-scale.sh
@@ -976,9 +981,12 @@ jobs:
   # https://executor.ad4m.dev/<commit>/manifest.json. Not a CircleCI artifact: that storage is
   # billed, and one file is about 90 MB per push. No job requires this one.
   #
-  # A consumer (coasys/we scripts/ad4m-executor-download.mjs) fetches the manifest, then the
-  # file it names, and checks the sha256. The manifest schema is unchanged: commit, platform,
-  # file, sha256, glibc, size. Beside it are identity-store and the identity test holder, each with
+  # A consumer (coasys/we scripts/ad4m-executor-download.mjs, scripts/fetch-ci-executor.py,
+  # scripts/coasys-spaces.sh) fetches the manifest and manifest.json.sig, verifies the signature
+  # with the key pinned in scripts/executor-signers (scripts/executor-verify.sh), then fetches the
+  # file the manifest names and checks the sha256. Every manifest is signed here with
+  # EXECUTOR_SIGNING_KEY (scripts/executor-sign.sh). The manifest schema is unchanged: commit,
+  # platform, file, sha256, glibc, size. Beside it are identity-store and the identity test holder, each with
   # a manifest of the same form (<name>.manifest.json): WE's nightly suites make their tenants with
   # them (scripts/coasys-spaces.sh, scripts/feed-scale.sh). Directories older than 35 days are
   # removed, which covers the month a pkg.pr.new snapshot of the commit is kept. A missing file is
@@ -1004,6 +1012,12 @@ jobs:
           name: Publish the executor on this host
           command: |
             set -euo pipefail
+            # EXECUTOR_SIGNING_KEY comes from the CircleCI context `executor-signing`, which only
+            # this job uses. A run that publishes has it, or fails here, before it writes anything.
+            if [ -z "${EXECUTOR_SIGNING_KEY:-}" ]; then
+              echo "EXECUTOR_SIGNING_KEY is not set: add the CircleCI context 'executor-signing' (see .circleci/AGENTS.md)"
+              exit 1
+            fi
             root="${EXECUTOR_PUBLISH_DIR:-/mnt/hdd/executor-artifacts}"
             if ! printf '%s' "$CIRCLE_SHA1" | grep -Eq '^[0-9a-f]{40}$'; then
               echo "refusing to publish: CIRCLE_SHA1 is not 40 hex"
@@ -1037,6 +1051,13 @@ jobs:
             publish target/release/ad4m-executor manifest.json
             publish target/release/identity-store identity-store.manifest.json
             publish target/release/examples/holder holder.manifest.json
+            # Every manifest is signed, then checked against the key the repository pins, so a
+            # file that no consumer could verify is never published.
+            manifests=(manifest.json identity-store.manifest.json holder.manifest.json)
+            bash scripts/executor-sign.sh "$stage" "${manifests[@]}"
+            for m in "${manifests[@]}"; do
+              bash scripts/executor-verify.sh "$stage" "$m"
+            done
             dest="$root/$CIRCLE_SHA1"
             if [ -e "$dest" ]; then
               old=$(mktemp -d "$root/.old.XXXXXX")
@@ -2623,6 +2644,9 @@ workflows:
           requires:
             - build
       - publish-executor:
+          # Provides EXECUTOR_SIGNING_KEY. Only this job uses the context.
+          context:
+            - executor-signing
           requires:
             - build
       - rust-tests:

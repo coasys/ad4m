@@ -1,0 +1,12 @@
+# The public key that signs the executor manifest (ssh-keygen -Y sign, namespace ad4m-executor).
+# scripts/executor-verify.sh checks every published manifest against the keys listed here before
+# anything it names is used. While this file lists no key, verification fails with
+# "no executor signing key is pinned".
+#
+# Add the key as one line, the public half of the key in the CircleCI context `executor-signing`
+# (variable EXECUTOR_SIGNING_KEY), taking the first two fields of its .pub file:
+#
+#   ad4m-executor namespaces="ad4m-executor" ssh-ed25519 AAAA...
+#
+# To rotate, see "Executor signing key" in .circleci/AGENTS.md. The same line goes into
+# .github/executor-signers in coasys/we.

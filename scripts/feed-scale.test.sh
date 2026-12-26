@@ -23,7 +23,10 @@ fail() {
 setup() {
     TMP="$(mktemp -d)"
     mkdir -p "$TMP/ad4m/scripts/perf"
-    cp "$HERE/feed-scale.sh" "$HERE/coasys-spaces.sh" "$TMP/ad4m/scripts/"
+    cp "$HERE/feed-scale.sh" "$HERE/coasys-spaces.sh" "$HERE/executor-verify.sh" "$HERE/executor-sign.sh" "$TMP/ad4m/scripts/"
+    # The key the checkout pins is a throwaway one; test_executor_step signs with it.
+    ssh-keygen -q -t ed25519 -N '' -C test -f "$TMP/signing-key"
+    printf 'ad4m-executor namespaces="ad4m-executor" %s\n' "$(cut -d' ' -f1,2 "$TMP/signing-key.pub")" >"$TMP/ad4m/scripts/executor-signers"
     # Each call is logged as its arguments, and the PERF_ARTIFACTS_DIR it saw as a line of its own.
     for tool in record check report; do
         printf '#!/usr/bin/env bash\necho "%s $*" >>"%s/perf-calls"\necho "%s sees PERF_ARTIFACTS_DIR=$PERF_ARTIFACTS_DIR" >>"%s/perf-env"\nexit "${FAKE_PERF_%s_EXIT:-0}"\n' \
@@ -634,6 +637,8 @@ test_executor_step_uses_its_own_work_dir() {
         printf '{"commit": "%s", "file": "%s", "sha256": "%s", "size": %s}\n' \
             "$SHA" "$program.gz" "$(sha256sum "$dest/$program.gz" | cut -d' ' -f1)" "$(stat -c %s "$TMP/exe")" >"$dest/$manifest"
     done
+    EXECUTOR_SIGNING_KEY="$(cat "$TMP/signing-key")" bash "$TMP/ad4m/scripts/executor-sign.sh" "$dest" \
+        manifest.json identity-store.manifest.json holder.manifest.json >/dev/null || fail "signing failed"
     out="$(bash "$SCRIPT" executor 2>&1)" || fail "executor failed: $out"
     cmp -s "$TMP/exe" "$FEED_SCALE_WORK/ad4m-executor" || fail "the executor is not in the feed-scale work dir: $out"
     cmp -s "$TMP/exe" "$FEED_SCALE_WORK/holder" || fail "the holder is not in the feed-scale work dir: $out"

@@ -12,6 +12,9 @@ on:
     paths:
       - we.ref
       - scripts/fetch-ci-executor*
+      - scripts/executor-sign.sh
+      - scripts/executor-verify*
+      - scripts/executor-signers
       - scripts/setup-we-runner*
       - scripts/we-runner-routing.test.cjs
       - .github/actions/setup-we-runner/**
