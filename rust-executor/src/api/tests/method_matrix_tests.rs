@@ -2107,3 +2107,41 @@ fn a_method_the_socket_handles_itself_takes_no_guard() {
         .inline::<NoParams, bool>("test.inline")
         .guard(Guard::Cap(AGENT_AUTH_CAPABILITY.clone()));
 }
+
+/// Joining a neighbourhood creates a perspective, so it needs the neighbourhood create
+/// capability, as `perspective.create` needs its own: a session that holds only
+/// `neighbourhood:READ *` is refused, and no perspective appears.
+#[tokio::test]
+async fn neighbourhood_join_refuses_a_read_only_grant() {
+    crate::perspectives::interpretation_test_support::ensure_db_init();
+    crate::config::set_global_config(crate::config::Ad4mConfig::default());
+    let map = build_handler_map();
+    let every =
+        RequestContext::app_for_test(vec![crate::agent::capabilities::ALL_CAPABILITY.clone()]);
+    let count = |reply: Value| reply.as_array().map(|all| all.len()).expect("a list");
+    let before = count(
+        map.dispatch("perspective.all", json!({}), Arc::new(every.clone()))
+            .await
+            .unwrap(),
+    );
+
+    let read_only = RequestContext::app_for_test(vec![
+        crate::agent::capabilities::NEIGHBOURHOOD_READ_CAPABILITY.clone(),
+    ]);
+    let refused = map
+        .dispatch(
+            "neighbourhood.join",
+            json!({ "url": "neighbourhood://Qm" }),
+            Arc::new(read_only),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403, "{}", refused.message);
+
+    let after = count(
+        map.dispatch("perspective.all", json!({}), Arc::new(every))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(before, after);
+}
