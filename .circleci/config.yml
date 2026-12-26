@@ -1767,6 +1767,11 @@ jobs:
           name: Run multi-user-simple integration tests
           command: cd ./tests/js && ./test-multi-user-with-setup.sh
           no_output_timeout: 30m
+      # The tenants' executor logs (tests/js/helpers/tenants.ts writes them to $TEST_ARTIFACTS).
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
       - fail_fast
 
   # On dev pushes only (the workflow's branch filter).
@@ -1803,6 +1808,11 @@ jobs:
           name: Run flow integration tests
           command: cd ./tests/js && pnpm run test-flow
           no_output_timeout: 30m
+      # The tenants' executor logs (tests/js/helpers/tenants.ts writes them to $TEST_ARTIFACTS).
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
       - fail_fast
 
   # Runs everything gated by #[ignore = "llm-e2e"] (Rust) or LLM_E2E=1 (JS).
@@ -1973,6 +1983,12 @@ jobs:
                   node scripts/perf/llm-e2e-results.mjs --dir "$PERF_RESULTS_DIR/raw" \
                     --model "${INTERPRETATION_E2E_MODEL:-qwen3.8-27b-48k}" \
                     --out "$PERF_RESULTS_DIR/llm-e2e.json"
+      # The tenants' executor logs (tests/js/helpers/tenants.ts writes them to $TEST_ARTIFACTS);
+      # perf_finish stores only test-artifacts/perf.
+      - store_artifacts:
+          when: always
+          path: test-artifacts
+          destination: test-logs
 
   # Wind tunnel across executors: cascade, the two-executor session (T21)
   # and network baselines, over Holochain. Several scenarios sleep on

@@ -75,7 +75,7 @@ export class TenantFactory {
         const [port] = await getFreePorts(1);
         registerPorts([port]);
         const store = await IdentityStore.start(path.join(TEST_DIR, `identity-store-${name}`), port);
-        return new TenantFactory(name, store, seedPath, true);
+        return new TenantFactory(name, store, seedPath);
     }
 
     /** A factory over the identity-store `store` of the suite, which the suite stops itself. */
