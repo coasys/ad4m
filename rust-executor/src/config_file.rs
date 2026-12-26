@@ -298,6 +298,10 @@ pub struct ExecutorConfigFile {
     /// are not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<crate::node::NodeConfigSection>,
+    /// The billing service the executor syncs its compute log with. Its token and HMAC secret are
+    /// not in it ([`ExecutorSecrets`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::UsageConfigSection>,
     /// AI endpoints registered at startup, by name. A key comes from the
     /// environment variable an entry's `api_key_env` names.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -669,6 +673,8 @@ impl ExecutorConfigFile {
             local_ai_device: self.local_ai_device,
             admin_credential: secrets.admin_credential.clone(),
             host: self.host.clone(),
+            usage_service_url: self.usage.as_ref().and_then(|u| u.service_url.clone()),
+            usage_interval_secs: self.usage.as_ref().and_then(|u| u.interval_secs),
             ..Ad4mConfig::unprepared()
         })
     }

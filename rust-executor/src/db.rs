@@ -4018,6 +4018,23 @@ impl Ad4mDb {
         })
     }
 
+    /// The compute log rows with an id above `after_id` of every agent, oldest first, at most
+    /// `limit`. Hosted billing sync walks the log with it.
+    pub fn compute_log_after(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Ad4mDbResult<Vec<ComputeLogEntry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE c.id > ?1 ORDER BY c.id ASC LIMIT ?2",
+            Self::COMPUTE_LOG_SELECT
+        ))?;
+        let entries = stmt
+            .query_map(params![after_id, limit], Self::compute_log_entry)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(entries)
+    }
+
     /// Query compute log entries of the agent `agent_did`, ordered newest-first.
     /// If `since` is provided (ISO 8601), only entries after that timestamp are returned.
     pub fn get_compute_log(

@@ -210,6 +210,11 @@ pub struct Ad4mConfig {
     /// DID of the cascade node that takes redirected joins first. Unset:
     /// the least-loaded node.
     pub sfu_preferred_node: Option<String>,
+    /// `usage.service_url`: the platform billing service this executor syncs its compute log
+    /// with. Unset: no sync, the executor as it was.
+    pub usage_service_url: Option<String>,
+    /// `usage.interval_secs`: seconds between syncs. Unset: 60.
+    pub usage_interval_secs: Option<u64>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
     /// `storeUrl` setting. Unset: the universe seed's `identityStore`, else no store.
     pub identity_store_url: Option<String>,
@@ -837,6 +842,8 @@ impl Ad4mConfig {
             sfu_udp_port: None,
             sfu_public_addr: None,
             sfu_preferred_node: None,
+            usage_service_url: None,
+            usage_interval_secs: None,
             identity_store_url: None,
             identity_store_keys: None,
             identity_allow_private_src: None,
