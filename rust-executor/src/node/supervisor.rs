@@ -339,6 +339,11 @@ impl Supervisor {
             internal_api_token: self.cfg.internal_api_token.clone(),
             admin_credential: t.admin_credential.clone(),
             unlock_passphrase_file: None,
+            public_origin: self
+                .cfg
+                .base_domain
+                .as_deref()
+                .map(|base| super::tenant_public_origin(base, &t.name)),
             launcher,
         }
     }

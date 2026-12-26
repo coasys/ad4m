@@ -12,9 +12,12 @@
 //! the row of a removed person) counts as `detached`.
 //!
 //! The platform decides `held` and `released` itself (it asks the directory), so the node never
-//! reports them. A report the platform refuses for good (an unknown account, a transition it
-//! does not allow) is kept as accepted, so it is not sent again; a report that failed because
-//! the platform was not reachable is sent again with a growing pause.
+//! reports them. A report the platform refuses for good (a transition it does not allow, bad
+//! credentials) is kept as accepted, so it is not sent again. A report that failed because the
+//! platform was not reachable, or got a 404 (`unknown-account` and `no-executor` can change
+//! later, and a wrong URL must not count as answered), is not kept: it is sent again with a
+//! growing pause, up to five minutes. Every
+//! refusal is logged at `warn` with the instance, the DID, the state and the platform's answer.
 
 use super::platform::{PlatformClient, PlatformLink, ReportError};
 use super::supervisor::Supervisor;
@@ -124,13 +127,15 @@ impl Reporter {
                 match self.client.report_tenant_state(&did, &state).await {
                     Ok(()) => {}
                     Err(ReportError::Rejected(why)) => {
-                        log::warn!("node: the platform refused {instance}: {state}: {why}");
+                        log::warn!(
+                            "node: the platform refused the report for good: instance {instance}, did {did}, state {state}: {why}"
+                        );
                     }
                     Err(ReportError::Retry(why)) => {
                         let failures = self.retry.get(&key).map_or(0, |r| r.failures) + 1;
                         let pause = self.backoff.delay(failures);
                         log::warn!(
-                            "node: the platform did not take {instance}: {state}, again in {pause:?}: {why}"
+                            "node: the platform did not take the report: instance {instance}, did {did}, state {state}, again in {pause:?}: {why}"
                         );
                         self.retry.insert(
                             key,

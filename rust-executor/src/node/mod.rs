@@ -228,6 +228,25 @@ pub struct NodeConfig {
     pub directory: Option<DirectoryLink>,
     /// The platform this node reports the people of its instances to. `None`: no reports.
     pub platform: Option<platform::PlatformLink>,
+    /// The domain the gateway serves instances under (`<instance>.<base_domain>`, the
+    /// gateway's `--base-domain`). Each tenant executor gets `<scheme>://<instance>.<base_domain>`
+    /// as its only public origin, so a key login for that audience is accepted. `None`: a
+    /// tenant has no public origin.
+    pub base_domain: Option<String>,
+}
+
+/// The origin a client reaches `tenant` at through the gateway: `https://<tenant>.<base_domain>`,
+/// or `http://` when the base domain is `localhost` or under it (with or without a port), as the platform
+/// builds the URL.
+pub fn tenant_public_origin(base_domain: &str, tenant: &str) -> String {
+    let host = base_domain.split(':').next().unwrap_or(base_domain);
+    let host = host.to_ascii_lowercase();
+    let scheme = if host == "localhost" || host.ends_with(".localhost") {
+        "http"
+    } else {
+        "https"
+    };
+    format!("{scheme}://{tenant}.{}", base_domain.to_ascii_lowercase())
 }
 
 /// The `node` group of the config file. Secrets are not in it: `INTERNAL_API_TOKEN`,
@@ -242,6 +261,7 @@ pub struct NodeConfigSection {
     pub proxy_listen: Option<String>,
     pub limits: Option<TenantLimits>,
     pub snapshot_interval_secs: Option<u64>,
+    pub base_domain: Option<String>,
 }
 
 /// A running node agent.
@@ -413,6 +433,22 @@ mod tests {
         let json = serde_json::to_string(&ensure).unwrap();
         assert!(json.contains(r#""from":{"tenant":"acme""#), "{json}");
         assert_eq!(serde_json::from_str::<NodeRequest>(&json).unwrap(), ensure);
+    }
+
+    #[test]
+    fn a_tenant_public_origin_is_its_gateway_host() {
+        assert_eq!(
+            tenant_public_origin("Hosted.Example", "acme"),
+            "https://acme.hosted.example"
+        );
+        assert_eq!(
+            tenant_public_origin("localhost:4300", "acme"),
+            "http://acme.localhost:4300"
+        );
+        assert_eq!(
+            tenant_public_origin("localhost", "acme"),
+            "http://acme.localhost"
+        );
     }
 
     #[test]

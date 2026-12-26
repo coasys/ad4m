@@ -93,6 +93,7 @@ fn config(backend: &Backend, tenant: &str, data_path: &Path) -> TenantUnitConfig
         admin_credential: ADMIN.to_string(),
         launcher: Vec::new(),
         unlock_passphrase_file: None,
+        public_origin: None,
     }
 }
 

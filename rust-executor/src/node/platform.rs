@@ -45,10 +45,12 @@ pub fn signature(secret: &str, timestamp: &str, method: &str, path: &str, body: 
 /// How the platform answered a report that did not succeed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportError {
-    /// The platform could not be reached or failed (5xx, 408, 429): send the report again later.
+    /// The platform could not be reached or failed (5xx, 408, 429), or it found nothing (404:
+    /// `unknown-account` and `no-executor` can change later, and a wrong URL must not count as
+    /// answered): send the report again later.
     Retry(String),
-    /// The platform understood the report and refused it (an unknown account, a transition it
-    /// does not allow, bad credentials): sending it again gets the same answer.
+    /// The platform understood the report and refused it (a transition it does not allow,
+    /// bad credentials): sending it again gets the same answer.
     Rejected(String),
 }
 
@@ -101,7 +103,7 @@ impl PlatformClient {
         }
         let text = response.text().await.unwrap_or_default();
         let message = format!("{status}: {text}");
-        if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        if status.is_server_error() || matches!(status.as_u16(), 404 | 408 | 429) {
             Err(ReportError::Retry(message))
         } else {
             Err(ReportError::Rejected(message))

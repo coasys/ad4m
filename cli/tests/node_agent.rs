@@ -627,3 +627,50 @@ async fn numbers_at_1_5_and_30_perspectives() {
         );
     }
 }
+
+/// The argv of the running child of `tenant`.
+async fn child_args(node: &Node, tenant: &str) -> Vec<String> {
+    let pid = node.tenant(tenant).await["pid"].as_u64().unwrap();
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .expect("read the child's cmdline")
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).to_string())
+        .collect()
+}
+
+/// The audience of a key login is the origin a client reaches the instance at through the
+/// gateway; the executor takes key statements for that origin only.
+#[tokio::test]
+async fn a_tenant_takes_key_logins_for_the_origin_the_gateway_serves_it_at() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let backend = Backend::start();
+    for (base, origin) in [
+        ("Hosted.Example", "https://acme.hosted.example"),
+        ("localhost:4300", "http://acme.localhost:4300"),
+    ] {
+        let node = Node::start(&backend, &["--base-domain", base], None);
+        node.ensure("acme", 1).await;
+        let client = node.client("acme").await;
+        ready(&client).await;
+        client.ws().close().await;
+        let args = child_args(&node, "acme").await;
+        let at = args
+            .iter()
+            .position(|a| a == "--public-origin")
+            .unwrap_or_else(|| panic!("no --public-origin in {args:?}"));
+        assert_eq!(args[at + 1], origin);
+        assert_eq!(args.iter().filter(|a| *a == "--public-origin").count(), 1);
+    }
+
+    // Without a base domain a tenant has no public origin.
+    let node = Node::start(&backend, &[], None);
+    node.ensure("acme", 1).await;
+    let client = node.client("acme").await;
+    ready(&client).await;
+    client.ws().close().await;
+    assert!(!child_args(&node, "acme")
+        .await
+        .contains(&"--public-origin".to_string()));
+}

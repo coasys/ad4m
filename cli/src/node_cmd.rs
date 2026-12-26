@@ -58,6 +58,12 @@ pub struct NodeArgs {
     /// (default: the config file's `snapshot_interval_secs`, else none).
     #[arg(long)]
     pub snapshot_interval_secs: Option<u64>,
+    /// The domain the gateway serves instances under (the gateway's --base-domain). Each tenant
+    /// gets https://<instance>.<base-domain> as its public origin (http:// for a localhost base
+    /// domain), the audience a key login must name. Default: the config file's `base_domain`,
+    /// else tenants have no public origin.
+    #[arg(long)]
+    pub base_domain: Option<String>,
     /// Write the bound addresses here as JSON once the node listens.
     #[arg(long)]
     pub ports_file: Option<PathBuf>,
@@ -209,6 +215,11 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
             stable_run_ms: 60_000,
         },
         directory,
+        base_domain: args
+            .base_domain
+            .or(section.base_domain)
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty()),
         platform: platform_link(|name| std::env::var(name).ok())?,
         max_failures: 5,
         snapshot_interval_secs: args
@@ -220,6 +231,8 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
 }
 
 pub async fn run(args: NodeArgs) -> Result<()> {
+    // Without a logger every `log::` line of the node is lost, a refused report included.
+    rust_executor::logging::init_cli_logging(None);
     let (config, ports_file) = resolve(args)?;
     let agent = NodeAgent::start(config).await.map_err(|e| anyhow!("{e}"))?;
     println!(

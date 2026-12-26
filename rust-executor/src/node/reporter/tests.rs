@@ -80,7 +80,11 @@ struct Platform {
     statuses: Mutex<Vec<u16>>,
 }
 
-async fn take(State(p): State<Arc<Platform>>, headers: HeaderMap, body: Bytes) -> StatusCode {
+async fn take(
+    State(p): State<Arc<Platform>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
     let text = |name: &str| {
         headers
             .get(name)
@@ -101,7 +105,13 @@ async fn take(State(p): State<Arc<Platform>>, headers: HeaderMap, body: Bytes) -
     } else {
         statuses.remove(0)
     };
-    StatusCode::from_u16(status).unwrap()
+    // The platform names the refusal in the body, as the real one does.
+    let reason = match status {
+        404 => r#"{"error":"unknown-account"}"#,
+        409 => r#"{"error":"bad-transition"}"#,
+        _ => "",
+    };
+    (StatusCode::from_u16(status).unwrap(), reason.to_string())
 }
 
 async fn fake_platform(statuses: Vec<u16>) -> (Arc<Platform>, String) {
@@ -200,12 +210,45 @@ async fn a_change_is_sent_once_and_a_failed_report_is_sent_again() {
 
 #[tokio::test]
 async fn a_refusal_for_good_is_not_sent_again() {
+    // 409 bad-transition and 401 (bad credentials) never change.
+    for status in [409, 401] {
+        let (platform, url) = fake_platform(vec![status]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut reporter = Reporter::new(link(url), dir.path(), quick());
+        assert_eq!(reporter.pass(&observed("active")).await, 1, "{status}");
+        assert_eq!(reporter.pass(&observed("active")).await, 0, "{status}");
+        assert_eq!(platform.calls.lock().unwrap().len(), 1, "{status}");
+    }
+}
+
+/// The platform knows no account by that DID yet: the person may have joined before the
+/// account exists. The report is not stored as accepted and is sent again.
+#[tokio::test]
+async fn an_unknown_account_is_sent_again_and_not_stored() {
+    let (platform, url) = fake_platform(vec![404, 404]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut reporter = Reporter::new(link(url.clone()), dir.path(), quick());
+    let people = observed("active");
+
+    assert_eq!(reporter.pass(&people).await, 0);
+    let mut answered = 0;
+    while answered == 0 {
+        answered = reporter.pass(&people).await;
+        tokio::task::yield_now().await;
+    }
+    // Two refusals, then the account exists and the third call is taken.
+    assert_eq!(platform.calls.lock().unwrap().len(), 3);
+
+    // A refused report is never in the file: a restart before the third call sends it again.
     let (platform, url) = fake_platform(vec![404]).await;
     let dir = tempfile::tempdir().unwrap();
-    let mut reporter = Reporter::new(link(url), dir.path(), quick());
-    assert_eq!(reporter.pass(&observed("active")).await, 1);
-    assert_eq!(reporter.pass(&observed("active")).await, 0);
-    assert_eq!(platform.calls.lock().unwrap().len(), 1);
+    {
+        let mut first = Reporter::new(link(url.clone()), dir.path(), quick());
+        assert_eq!(first.pass(&people).await, 0);
+    }
+    let mut second = Reporter::new(link(url), dir.path(), quick());
+    assert_eq!(second.pass(&people).await, 1);
+    assert_eq!(platform.calls.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
