@@ -201,6 +201,7 @@ fn the_generated_contract_is_fresh_enough_to_name_new_methods() {
         "perspective.discardBatch",
         "perspective.registerShapes",
         "perspective.shapes",
+        "perspective.flows",
         "perspective.proposeFlowTransition",
         "perspective.acceptFlowProposal",
         "perspective.rejectFlowProposal",

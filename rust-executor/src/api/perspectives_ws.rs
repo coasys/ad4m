@@ -8,6 +8,7 @@ use ts_rs::TS;
 
 use crate::agent::capabilities::*;
 use crate::helpers::can_access_perspective_with_did;
+use crate::perspectives::flow_context::FlowSummary;
 use crate::perspectives::flow_instance::refusal::FlowError;
 use crate::perspectives::model_query::QueryClasses;
 use crate::perspectives::perspective_instance::{
@@ -727,14 +728,36 @@ async fn register_shapes(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(result)?)
 }
 
-async fn shapes(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+async fn shapes(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: PerspectiveShapesParams = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
     let perspective = guarded_perspective(&params).await?;
-    let shapes = perspective
-        .shapes(body.names)
-        .map_err(|e| WsRpcError::internal(e.to_string()))?;
+    // Without links the shapes come from memory; with them the store is read, under the gate
+    // every query call gets.
+    let shapes = if body.links == Some(true) {
+        let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+        perspective
+            .shapes_with_links(&gate.stop(), body.names)
+            .await
+            .map_err(query_eval_error_ws)?
+    } else {
+        perspective
+            .shapes(body.names)
+            .map_err(|e| WsRpcError::internal(e.to_string()))?
+    };
     Ok(serde_json::to_value(shapes)?)
+}
+
+async fn flows(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: PerspectiveFlowsParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let perspective = guarded_perspective(&params).await?;
+    let gate = crate::perspectives::sparql_store::query_gate(&ctx, &perspective).await;
+    let flows = perspective
+        .flows(&gate.stop(), body.names)
+        .await
+        .map_err(query_eval_error_ws)?;
+    Ok(serde_json::to_value(flows)?)
 }
 
 async fn create_batch(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -2107,6 +2130,9 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<PerspectiveShapesParams, Vec<ShapeSummary>>("perspective.shapes", shapes)
         .read()
         .guard(query());
+    map.method::<PerspectiveFlowsParams, Vec<FlowSummary>>("perspective.flows", flows)
+        .read()
+        .guard(query());
     map.method::<PerspectiveGetSubjectDataParams, String>(
         "perspective.getSubjectData",
         get_subject_data,
@@ -2437,10 +2463,25 @@ pub struct PerspectiveDiscardBatchParams {
 
 /// `names` restricts the reply to those classes, each named by its name
 /// (every class of that name) or its target class IRI; unknown ones are left
-/// out.
+/// out. With `links`, each class also carries the links on its node shape and
+/// property shapes (`ShapeSummary::links`).
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct PerspectiveShapesParams {
+    pub uuid: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub names: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub links: Option<bool>,
+}
+
+/// `names` restricts the reply to the flows added under those names; unknown
+/// ones are left out.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct PerspectiveFlowsParams {
     pub uuid: String,
     #[serde(default)]
     #[ts(optional)]

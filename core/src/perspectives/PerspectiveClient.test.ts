@@ -532,6 +532,19 @@ describe('PerspectiveProxy.shapes reads shapes in one RPC', () => {
         expect(mockCall.mock.calls).toEqual([['perspective.shapes', { uuid: 'uuid-shacl', names: ['B', 'Missing'] }]])
         expect(shapes.map(s => s.name)).toEqual(['B'])
     })
+
+    it('shapes(names, { links: true }) sends links in the same single RPC', async () => {
+        mockCall.mockResolvedValue([summary('B')])
+        await proxy().shapes(['B'], { links: true })
+        expect(mockCall.mock.calls).toEqual([['perspective.shapes', { uuid: 'uuid-shacl', names: ['B'], links: true }]])
+    })
+
+    it('flows(names) makes one perspective.flows RPC', async () => {
+        mockCall.mockResolvedValue([{ name: 'Todo', flow: { name: 'Todo', namespace: 'todo://', states: [], transitions: [] } }])
+        const flows = await proxy().flows(['Todo'])
+        expect(mockCall.mock.calls).toEqual([['perspective.flows', { uuid: 'uuid-shacl', names: ['Todo'] }]])
+        expect(flows.map(f => [f.name, f.flow.flowUri])).toEqual([['Todo', 'todo://TodoFlow']])
+    })
 })
 
 describe('PerspectiveProxy.flowFired reads many instances in one RPC (P9)', () => {

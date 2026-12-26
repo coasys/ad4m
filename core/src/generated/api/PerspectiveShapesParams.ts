@@ -3,6 +3,7 @@
 /**
  * `names` restricts the reply to those classes, each named by its name
  * (every class of that name) or its target class IRI; unknown ones are left
- * out.
+ * out. With `links`, each class also carries the links on its node shape and
+ * property shapes (`ShapeSummary::links`).
  */
-export type PerspectiveShapesParams = { uuid: string, names?: Array<string>, };
+export type PerspectiveShapesParams = { uuid: string, names?: Array<string>, links?: boolean, };

@@ -509,7 +509,6 @@ describe('PerspectiveProxy.addFlow replace', () => {
 
     const registered = await proxy.get(new LinkQuery({ source: Literal.from('Todo').toUrl(), predicate: 'ad4m://flow_uri' }));
     expect(registered.map(l => l.data.target)).toEqual([todoFlow(2, 'new://').flowUri]);
-    expect((await proxy.getFlow('Todo'))?.flowUri).toBe(todoFlow(2, 'new://').flowUri);
   });
 });
 

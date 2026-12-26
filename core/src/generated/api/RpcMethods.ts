@@ -85,6 +85,7 @@ import type { ExpressionUrlRequest } from "./ExpressionUrlRequest";
 import type { FireOutcome } from "./FireOutcome";
 import type { FlowFiredEntry } from "./FlowFiredEntry";
 import type { FlowStateEntry } from "./FlowStateEntry";
+import type { FlowSummary } from "./FlowSummary";
 import type { FriendsListRequest } from "./FriendsListRequest";
 import type { GenerateAgentRequest } from "./GenerateAgentRequest";
 import type { GenerateJwtRequest } from "./GenerateJwtRequest";
@@ -171,6 +172,7 @@ import type { PerspectiveFlowProposalParams } from "./PerspectiveFlowProposalPar
 import type { PerspectiveFlowReceiptVerdict } from "./PerspectiveFlowReceiptVerdict";
 import type { PerspectiveFlowStatesParams } from "./PerspectiveFlowStatesParams";
 import type { PerspectiveFlowValidOutputsParams } from "./PerspectiveFlowValidOutputsParams";
+import type { PerspectiveFlowsParams } from "./PerspectiveFlowsParams";
 import type { PerspectiveGetSubjectDataParams } from "./PerspectiveGetSubjectDataParams";
 import type { PerspectiveHandle } from "./PerspectiveHandle";
 import type { PerspectiveLanguageLogParams } from "./PerspectiveLanguageLogParams";
@@ -459,6 +461,7 @@ export interface RpcMethods {
   "perspective.flowFired": { params: PerspectiveFlowFiredParams; result: Array<FlowFiredEntry> };
   "perspective.flowStates": { params: PerspectiveFlowStatesParams; result: Array<FlowStateEntry> };
   "perspective.flowValidOutputs": { params: PerspectiveFlowValidOutputsParams; result: Array<ValidOutput> };
+  "perspective.flows": { params: PerspectiveFlowsParams; result: Array<FlowSummary> };
   "perspective.get": { params: PerspectiveUuidParams; result: PerspectiveHandle | null };
   "perspective.getSubjectData": { params: PerspectiveGetSubjectDataParams; result: string };
   "perspective.interpretationOverlays": { params: InterpretationOverlaysParams; result: Array<OverlayView> };
@@ -641,6 +644,7 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "perspective.flowFired",
   "perspective.flowStates",
   "perspective.flowValidOutputs",
+  "perspective.flows",
   "perspective.get",
   "perspective.getSubjectData",
   "perspective.interpretationOverlays",

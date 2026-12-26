@@ -424,11 +424,20 @@ export class FlowInstance {
     // the URI (James PR #929 R5). Unknown name → no matches (short-circuit
     // with an empty result rather than issuing a bare-name query that
     // would silently return nothing anyway).
+    //
+    // Every flow definition comes from one `flows()` call, read when the
+    // filter or the records first need it and not again. A name filter reads
+    // that name only, as `getFlow` and `start` do: the unfiltered list also
+    // holds flows no name maps, under their own names. The records are then
+    // limited to that flow, so the same read serves the pairing.
+    let flowsRead: ReturnType<PerspectiveProxy["flows"]> | undefined;
+    const readFlows = () =>
+      (flowsRead ??= perspective.flows(flowName !== undefined ? [flowName] : undefined));
     const where: Record<string, string> = {};
     if (flowName !== undefined) {
-      const flow = await perspective.getFlow(flowName);
-      if (!flow) return [];
-      where.flowUri = flow.flowUri;
+      const named = (await readFlows()).find(f => f.name === flowName);
+      if (!named) return [];
+      where.flowUri = named.flow.flowUri;
     }
     if (subject !== undefined) where.subject = subject;
 
@@ -461,32 +470,30 @@ export class FlowInstance {
       throw e;
     }
 
-    // Pair each record with its parsed SHACLFlow. Cache lookups by
-    // flow-URI so `getFlow` fires at most once per distinct flow —
-    // matters when a perspective has hundreds of instances against
-    // one shape.
+    // Pair each record with its parsed SHACLFlow, found by the name its
+    // flow URI gives.
     //
     // The URI stored on the record is `${namespace}${name}Flow`
-    // (see SHACLFlow.flowUri) — recovering the name for `getFlow`
-    // means stripping the namespace + the `Flow` suffix. Records that
-    // don't parse this way are treated as stale and skipped.
-    const shapesByUri = new Map<string, SHACLFlow>();
+    // (see SHACLFlow.flowUri) — recovering the name means stripping the
+    // namespace + the `Flow` suffix. Records that don't parse this way are
+    // treated as stale and skipped.
     const paired: Array<[FlowInstanceRecord, SHACLFlow]> = [];
-    for (const record of records) {
-      let shape = shapesByUri.get(record.flowUri);
-      if (!shape) {
+    if (records.length > 0) {
+      const flowsByName = new Map<string, SHACLFlow>();
+      for (const { name, flow } of await readFlows()) {
+        if (!flowsByName.has(name)) flowsByName.set(name, flow);
+      }
+      for (const record of records) {
         const name = flowNameFromUri(record.flowUri);
         if (!name) continue;
-        const loaded = await perspective.getFlow(name);
+        const loaded = flowsByName.get(name);
         if (!loaded || loaded.flowUri !== record.flowUri) {
           // Stale record — the flow it references was unregistered,
           // or a different flow now owns that name.
           continue;
         }
-        shape = loaded;
-        shapesByUri.set(record.flowUri, shape);
+        paired.push([record, loaded]);
       }
-      paired.push([record, shape]);
     }
     // Every state in one round-trip, not one per instance.
     const recorded = await FlowInstance.recordedStates(
