@@ -44,7 +44,7 @@ The other HTTP languages keep their back-end hosts (a Cloudflare Worker, easscan
 
 - [bootstrap-languages/](../../../bootstrap-languages): all packages above.
 - [bootstrap-languages/embedding-vector-language/index.ts](../../../bootstrap-languages/embedding-vector-language/index.ts), [bootstrap-languages/eas/index.ts](../../../bootstrap-languages/eas/index.ts): the two languages without a child page.
-- [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): `get_agent_language`, `get_language_language`, `get_neighbourhood_language`, `get_perspective_language`.
+- [rust-executor/src/languages/mod.rs](../../../rust-executor/src/languages/mod.rs): `get_agent_language`.
 - [cli/seed_proto.json](../../../cli/seed_proto.json): which packages the default seed publishes.
 
 </details>

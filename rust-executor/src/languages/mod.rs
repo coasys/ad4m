@@ -1178,14 +1178,6 @@ impl LanguageController {
         Ok(saved_bundle_path)
     }
 
-    pub async fn create_neighbourhood(neighbourhood: Neighbourhood) -> Result<Address, AnyError> {
-        Self::create_neighbourhood_with_context(
-            neighbourhood,
-            &crate::agent::AgentContext::main_agent(),
-        )
-        .await
-    }
-
     pub async fn create_neighbourhood_with_context(
         neighbourhood: Neighbourhood,
         context: &crate::agent::AgentContext,
@@ -2532,42 +2524,6 @@ impl LanguageController {
     ) -> Result<Language, LanguageError> {
         let agent = self.get_agent_language().await?;
         self.language_for_capability(agent.address(), cap).await
-    }
-
-    /// Get the language language
-    pub async fn get_language_language(&self) -> Result<Language, LanguageError> {
-        let sys = self.system_addresses.lock().await;
-        let address = sys
-            .language_language
-            .clone()
-            .ok_or_else(|| LanguageError::NotFound {
-                address: "language_language".to_string(),
-            })?;
-        Ok(Language::new(address))
-    }
-
-    /// Get the neighbourhood language
-    pub async fn get_neighbourhood_language(&self) -> Result<Language, LanguageError> {
-        let sys = self.system_addresses.lock().await;
-        let address =
-            sys.neighbourhood_language
-                .clone()
-                .ok_or_else(|| LanguageError::NotFound {
-                    address: "neighbourhood_language".to_string(),
-                })?;
-        Ok(Language::new(address))
-    }
-
-    /// Get the perspective language
-    pub async fn get_perspective_language(&self) -> Result<Language, LanguageError> {
-        let sys = self.system_addresses.lock().await;
-        let address = sys
-            .perspective_language
-            .clone()
-            .ok_or_else(|| LanguageError::NotFound {
-                address: "perspective_language".to_string(),
-            })?;
-        Ok(Language::new(address))
     }
 
     /// Get settings for a language (public accessor)
