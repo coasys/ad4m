@@ -469,6 +469,7 @@ mod tests {
     fn coasys_terminal_bundle_has_no_block_renderer() {
         let shipped = BUNDLE.matches("\"type\": \"BlockRenderer\"").count();
         assert!(shipped > 0, "the shipped bundle uses BlockRenderer");
+        let composers = BUNDLE.matches("\"type\": \"BlockComposer\"").count();
         let terminal = terminal_bundle();
         assert!(
             !terminal.contains("BlockRenderer"),
@@ -476,7 +477,7 @@ mod tests {
         );
         assert_eq!(
             terminal.matches("\"type\": \"BlockComposer\"").count(),
-            shipped,
+            composers + shipped,
             "each BlockRenderer node becomes a BlockComposer"
         );
         Bundle::parse(&terminal).expect("the terminal bundle parses");
