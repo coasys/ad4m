@@ -236,6 +236,55 @@ impl LanguageController {
             .unwrap_or_else(|| address.to_string())
     }
 
+    /// The address of the language language, or a `LoadError` naming the
+    /// address the caller needed it for.
+    async fn language_language_address(&self, for_address: &str) -> Result<String, LanguageError> {
+        let sys = self.system_addresses.lock().await;
+        sys.language_language
+            .clone()
+            .ok_or_else(|| LanguageError::LoadError {
+                address: for_address.to_string(),
+                message: "Language language not loaded".to_string(),
+            })
+    }
+
+    /// The script that reads the meta expression of `address` from the
+    /// language language. The address is JSON-encoded so it embeds as a
+    /// well-formed JS string literal regardless of any
+    /// quote/backslash/newline in the input.
+    fn meta_script(address: &str) -> String {
+        let address = serde_json::to_string(address).unwrap_or_else(|_| "\"\"".to_string());
+        format!(
+            r#"JSON.stringify((await globalThis.__ad4m_language_instance__.expressionGet({})) ?? null)"#,
+            address
+        )
+    }
+
+    /// The script that reads the bundle source of `address` from the
+    /// language language.
+    fn source_script(address: &str) -> String {
+        let address = serde_json::to_string(address).unwrap_or_else(|_| "\"\"".to_string());
+        format!(
+            r#"await globalThis.__ad4m_language_instance__.languageGetSource({})"#,
+            address
+        )
+    }
+
+    /// The `data` of a language-language meta expression: the object it
+    /// holds, or — a language language may store the meta stringified —
+    /// the JSON a string `data` parses to.
+    fn expression_data(expression: &JsonValue) -> JsonValue {
+        let data = expression
+            .get("data")
+            .cloned()
+            .unwrap_or(JsonValue::Object(serde_json::Map::new()));
+        if let JsonValue::String(s) = &data {
+            serde_json::from_str::<JsonValue>(s).unwrap_or(data)
+        } else {
+            data
+        }
+    }
+
     /// Load a language from a bundle path
     ///
     /// Creates a dedicated per-language runtime with isolated Deno worker.
@@ -682,14 +731,8 @@ impl LanguageController {
                 })?
         };
 
-        // Get meta from expressionGet() — JSON-encode the address so it
-        // embeds as a well-formed JS string literal regardless of any
-        // quote/backslash/newline in the input.
-        let addr_lit = serde_json::to_string(&address).unwrap_or_else(|_| "\"\"".to_string());
-        let meta_script = format!(
-            r#"JSON.stringify((await globalThis.__ad4m_language_instance__.expressionGet({})) ?? null)"#,
-            addr_lit
-        );
+        // Get meta from expressionGet()
+        let meta_script = Self::meta_script(address);
 
         let meta_result = self
             .call_language(
@@ -709,10 +752,7 @@ impl LanguageController {
         let meta = meta_expression.get("data");
 
         // Get bundle source from languageGetSource()
-        let source_script = format!(
-            r#"await globalThis.__ad4m_language_instance__.languageGetSource({})"#,
-            addr_lit
-        );
+        let source_script = Self::source_script(address);
 
         let bundle_source = self
             .call_language(
@@ -1099,7 +1139,6 @@ impl LanguageController {
                 language
             ));
         };
-        let language_lit = serde_json::to_string(&language).unwrap_or_else(|_| "\"\"".to_string());
 
         // The language language's store is consistent, so one request decides:
         // a miss means the language was never published. The timeout only ends
@@ -1126,11 +1165,7 @@ impl LanguageController {
         };
 
         let fetching = span(format!("installLanguage.fetchSource {}", language));
-        let source = ask(format!(
-            r#"await globalThis.__ad4m_language_instance__.languageGetSource({})"#,
-            language_lit
-        ))
-        .await?;
+        let source = ask(Self::source_script(language)).await?;
         drop(fetching);
         // An unknown address comes back as null/undefined, stringified.
         let trimmed = source.trim();
@@ -1148,12 +1183,7 @@ impl LanguageController {
             Some(serde_json::from_str(&fs::read_to_string(&meta_path)?)?)
         } else {
             let _fetching = span(format!("installLanguage.fetchMeta {}", language));
-            match ask(format!(
-                r#"JSON.stringify((await globalThis.__ad4m_language_instance__.expressionGet({})) ?? null)"#,
-                language_lit
-            ))
-            .await
-            {
+            match ask(Self::meta_script(language)).await {
                 Ok(result) => serde_json::from_str::<JsonValue>(&result)
                     .ok()
                     .and_then(|expression| expression.get("data").cloned()),
@@ -1596,23 +1626,11 @@ impl LanguageController {
         source_language_hash: &str,
         mut template_data: serde_json::Map<String, JsonValue>,
     ) -> Result<LanguageLanguageInput, LanguageError> {
-        let language_language_address = {
-            let sys = self.system_addresses.lock().await;
-            sys.language_language
-                .clone()
-                .ok_or_else(|| LanguageError::LoadError {
-                    address: source_language_hash.to_string(),
-                    message: "Language language not loaded".to_string(),
-                })?
-        };
+        let language_language_address =
+            self.language_language_address(source_language_hash).await?;
 
         // Get the language expression (meta)
-        let source_language_hash_lit =
-            serde_json::to_string(&source_language_hash).unwrap_or_else(|_| "\"\"".to_string());
-        let meta_script = format!(
-            r#"JSON.stringify((await globalThis.__ad4m_language_instance__.expressionGet({})) ?? null)"#,
-            source_language_hash_lit
-        );
+        let meta_script = Self::meta_script(source_language_hash);
         let reading = span("applyTemplate.templateMeta");
         let meta_result = self
             .call_language(
@@ -1636,10 +1654,7 @@ impl LanguageController {
         }
 
         // Get the language source
-        let source_script = format!(
-            r#"await globalThis.__ad4m_language_instance__.languageGetSource({})"#,
-            source_language_hash_lit
-        );
+        let source_script = Self::source_script(source_language_hash);
         let reading = span("applyTemplate.templateSource");
         let source_language = self
             .call_language(
@@ -1711,17 +1726,7 @@ impl LanguageController {
         template_data.shift_remove("happ");
 
         // Build the updated LanguageMeta
-        let meta_data = meta_expression
-            .get("data")
-            .cloned()
-            .unwrap_or(JsonValue::Object(serde_json::Map::new()));
-
-        // If data is a string, parse it as JSON first
-        let meta_data = if let JsonValue::String(s) = &meta_data {
-            serde_json::from_str::<JsonValue>(s).unwrap_or(meta_data)
-        } else {
-            meta_data
-        };
+        let meta_data = Self::expression_data(&meta_expression);
 
         let mut meta: LanguageMeta = match serde_json::from_value(meta_data.clone()) {
             Ok(m) => m,
@@ -1921,23 +1926,10 @@ impl LanguageController {
         }
 
         // Get the language language address
-        let language_language_address = {
-            let sys = self.system_addresses.lock().await;
-            sys.language_language
-                .clone()
-                .ok_or_else(|| LanguageError::LoadError {
-                    address: resolved_address.clone(),
-                    message: "Language language not loaded".to_string(),
-                })?
-        };
+        let language_language_address = self.language_language_address(&resolved_address).await?;
 
         // Fetch language expression (meta) from language language
-        let resolved_address_lit =
-            serde_json::to_string(&resolved_address).unwrap_or_else(|_| "\"\"".to_string());
-        let meta_script = format!(
-            r#"JSON.stringify((await globalThis.__ad4m_language_instance__.expressionGet({})) ?? null)"#,
-            resolved_address_lit
-        );
+        let meta_script = Self::meta_script(&resolved_address);
         let meta_result = self
             .call_language(
                 &language_language_address,
@@ -1981,17 +1973,7 @@ impl LanguageController {
             .unwrap_or("")
             .to_string();
 
-        let language_meta_data = language_meta
-            .get("data")
-            .cloned()
-            .unwrap_or(JsonValue::Object(serde_json::Map::new()));
-
-        // If data is a string, parse it as JSON
-        let language_meta_data = if let JsonValue::String(s) = &language_meta_data {
-            serde_json::from_str::<JsonValue>(s).unwrap_or(language_meta_data)
-        } else {
-            language_meta_data
-        };
+        let language_meta_data = Self::expression_data(&language_meta);
 
         // Get trusted agents
         let trusted_agents = RuntimeService::trusted_agents();
@@ -2000,10 +1982,7 @@ impl LanguageController {
         // Check if author is trusted
         if trusted_agents.contains(&language_author) || agent_did == language_author {
             // Trusted author path: fetch source, verify hash, install
-            let source_script = format!(
-                r#"await globalThis.__ad4m_language_instance__.languageGetSource({})"#,
-                resolved_address_lit
-            );
+            let source_script = Self::source_script(&resolved_address);
             let language_source = self
                 .call_language(
                     &language_language_address,
@@ -2107,13 +2086,7 @@ impl LanguageController {
             }
 
             // Get source language meta and verify its author is trusted
-            let template_source_language_address_lit =
-                serde_json::to_string(&template_source_language_address)
-                    .unwrap_or_else(|_| "\"\"".to_string());
-            let source_meta_script = format!(
-                r#"JSON.stringify((await globalThis.__ad4m_language_instance__.expressionGet({})) ?? null)"#,
-                template_source_language_address_lit
-            );
+            let source_meta_script = Self::meta_script(template_source_language_address);
             let source_meta_result = self
                 .call_language(
                     &language_language_address,
@@ -2169,10 +2142,7 @@ impl LanguageController {
                 .await?;
 
             // Fetch actual source of the language to install
-            let source_script = format!(
-                r#"await globalThis.__ad4m_language_instance__.languageGetSource({})"#,
-                resolved_address_lit
-            );
+            let source_script = Self::source_script(&resolved_address);
             let language_source = self
                 .call_language(
                     &language_language_address,
@@ -2330,21 +2300,9 @@ impl LanguageController {
         &self,
         address: &str,
     ) -> Result<LanguageMeta, LanguageError> {
-        let language_language_address = {
-            let sys = self.system_addresses.lock().await;
-            sys.language_language
-                .clone()
-                .ok_or_else(|| LanguageError::LoadError {
-                    address: address.to_string(),
-                    message: "Language language not loaded".to_string(),
-                })?
-        };
+        let language_language_address = self.language_language_address(address).await?;
 
-        let addr_lit = serde_json::to_string(&address).unwrap_or_else(|_| "\"\"".to_string());
-        let meta_script = format!(
-            r#"JSON.stringify((await globalThis.__ad4m_language_instance__.expressionGet({})) ?? null)"#,
-            addr_lit
-        );
+        let meta_script = Self::meta_script(address);
 
         let meta_result = self
             .call_language(
@@ -2373,17 +2331,7 @@ impl LanguageController {
             .unwrap_or("")
             .to_string();
 
-        let data = meta_expression
-            .get("data")
-            .cloned()
-            .unwrap_or(JsonValue::Object(serde_json::Map::new()));
-
-        // If data is a string, parse it as JSON first
-        let data = if let JsonValue::String(s) = &data {
-            serde_json::from_str::<JsonValue>(s).unwrap_or(data)
-        } else {
-            data
-        };
+        let data = Self::expression_data(&meta_expression);
 
         let mut meta: LanguageMeta = serde_json::from_value(data).unwrap_or_default();
         // Override author from the expression envelope
@@ -2399,21 +2347,9 @@ impl LanguageController {
 
     /// Get language source from the language language.
     pub async fn get_language_source(&self, address: &str) -> Result<String, LanguageError> {
-        let language_language_address = {
-            let sys = self.system_addresses.lock().await;
-            sys.language_language
-                .clone()
-                .ok_or_else(|| LanguageError::LoadError {
-                    address: address.to_string(),
-                    message: "Language language not loaded".to_string(),
-                })?
-        };
+        let language_language_address = self.language_language_address(address).await?;
 
-        let addr_lit = serde_json::to_string(&address).unwrap_or_else(|_| "\"\"".to_string());
-        let source_script = format!(
-            r#"await globalThis.__ad4m_language_instance__.languageGetSource({})"#,
-            addr_lit
-        );
+        let source_script = Self::source_script(address);
 
         self.call_language(
             &language_language_address,

@@ -167,7 +167,7 @@ changed on another executor shows after the TTL, as in the SDK's own 5-minute ca
 Readers that need the live record (`agent_version`) call the language directly.
 Other languages are not cached here (only immutable expressions, in the database).
 
-Calls into a Language are built as JS source via `format!` and evaluated (≈20
+Calls into a Language are built as JS source via `format!` and evaluated (≈10
 sites in `mod.rs`). A malformed template used to deadlock that language forever
 (`js_core/mod.rs` comments). Keep templates small and escape inputs with
 `serde_json::to_string`.
