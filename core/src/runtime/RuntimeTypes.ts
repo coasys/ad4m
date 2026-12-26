@@ -13,6 +13,9 @@ export class RuntimeInfo {
     ad4mExecutorCommit: string | null;
     isInitialized: Boolean;
     isUnlocked: Boolean;
+    /** Optional executor features a client can test for, e.g. `hostingAutoPayout`
+     * (the `hosting.payout*` RPCs). */
+    features: string[];
     /** The universe this executor runs on: its name, the hash of the bootstrap seed it
      * uses, and the service URLs in use. */
     universe: UniverseDescriptor;

@@ -14,6 +14,7 @@ mod globals;
 pub mod helpers;
 pub mod holochain_service;
 pub mod hosting;
+pub mod hosting_payout;
 pub mod identity;
 pub mod js_core;
 pub mod mcp;
@@ -956,6 +957,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                 Err(e) => error!("Failed to install Unyt alliance DNA: {}", e),
             }
         });
+
+        // Automatic HoloFuel payout to the host owner's address.
+        hosting_payout::spawn_scheduler();
 
         // Spawn payment completion polling (every 30 seconds)
         tokio::spawn(async {

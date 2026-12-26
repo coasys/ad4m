@@ -602,6 +602,9 @@ impl Ad4mDb {
                 completed_at TEXT
             )",
         )?;
+        // The host payout a send belongs to (its log id); NULL for every other send. It is
+        // proof that this executor sent the payout, so a backup does not carry it.
+        alter_add_column("ALTER TABLE pending_sends ADD COLUMN payout_id TEXT")?;
         // Dedup before creating unique index to handle legacy duplicate rows
         conn.execute_batch(
             "DELETE FROM pending_sends WHERE id NOT IN (SELECT MIN(id) FROM pending_sends WHERE proposal_action_hash IS NOT NULL GROUP BY proposal_action_hash) AND proposal_action_hash IS NOT NULL",
@@ -4236,10 +4239,11 @@ impl Ad4mDb {
         recipient: &str,
         amount_hot: &str,
         proposal_hash: &str,
+        payout_id: Option<&str>,
     ) -> Ad4mDbResult<i64> {
         let rows = self.conn.execute(
-            "INSERT OR IGNORE INTO pending_sends (recipient, amount_hot, proposal_action_hash) VALUES (?1, ?2, ?3)",
-            params![recipient, amount_hot, proposal_hash],
+            "INSERT OR IGNORE INTO pending_sends (recipient, amount_hot, proposal_action_hash, payout_id) VALUES (?1, ?2, ?3, ?4)",
+            params![recipient, amount_hot, proposal_hash, payout_id],
         )?;
         if rows > 0 {
             Ok(self.conn.last_insert_rowid())
@@ -4294,6 +4298,18 @@ impl Ad4mDb {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(sends)
+    }
+
+    /// The proposal hash of the host payout `payout_id`, whatever became of it.
+    pub fn get_payout_send(&self, payout_id: &str) -> Ad4mDbResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT proposal_action_hash FROM pending_sends WHERE payout_id = ?1",
+                params![payout_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Get all sends (for transaction history display)
@@ -4432,6 +4448,26 @@ mod tests {
             timestamp: Utc::now().to_rfc3339(),
             status: Some(status),
         }
+    }
+
+    #[test]
+    fn a_payout_send_is_found_by_its_id_only_and_never_from_a_backup() {
+        let db = Ad4mDb::new(":memory:").unwrap();
+        db.create_pending_send("uhCAkA", "1", "direct", None)
+            .unwrap();
+        db.create_pending_send("uhCAkA", "1", "payout", Some("p1"))
+            .unwrap();
+        db.complete_pending_send("payout").unwrap();
+        let copy = Ad4mDb::new(":memory:").unwrap();
+        let mut backup = db.export_all_to_json().unwrap();
+        for send in backup["pending_sends"].as_array_mut().unwrap() {
+            send["payout_id"] = "p1".into();
+        }
+        copy.import_from_json(backup, None).unwrap();
+        assert_eq!(copy.get_all_sends().unwrap().len(), 2);
+        assert_eq!(copy.get_payout_send("p1").unwrap(), None);
+        assert_eq!(db.get_payout_send("p1").unwrap().as_deref(), Some("payout"));
+        assert_eq!(db.get_payout_send("p2").unwrap(), None);
     }
 
     #[test]
