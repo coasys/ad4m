@@ -1,6 +1,6 @@
 # Local and shared links
 
-Every stored link has a **link status**: `Shared` (the default) or `Local`. In a neighbourhood, the executor commits a shared link to the link language, so it reaches other agents; a local link stays in this executor's store. Status decides only whether a link leaves the executor.
+Every stored link has a **link status**: `Shared` (the default) or `Local`. In a neighbourhood, the executor commits a shared link to the link language, so it reaches other agents; a local link stays in this executor's store. Status decides whether a link leaves the executor, and a `Shared` collection order leaves `Local` members out of the chain it publishes.
 
 **Why:** Apps need private notes, drafts and per-agent state next to shared data, and one graph lets one query read both. A per-link flag gives this at the lowest cost.
 

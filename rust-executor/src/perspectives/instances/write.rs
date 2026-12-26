@@ -18,7 +18,9 @@ use super::{
 use crate::agent::AgentContext;
 use crate::mcp::shacl;
 use crate::perspectives::model_query::existence_predicates;
-use crate::perspectives::perspective_instance::PerspectiveInstance;
+use crate::perspectives::perspective_instance::{
+    member_not_local, ordering_target_in_chain, PerspectiveInstance,
+};
 use crate::types::{Link, LinkExpression, LinkQuery, LinkStatus};
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -841,10 +843,6 @@ pub(crate) async fn add_to_collection_with(
     } else {
         property_value_target(perspective, &class_name, &collection, &coerced, agent).await
     };
-    let members: Vec<(String, String)> = existing
-        .iter()
-        .map(|e| (e.link.data.target.clone(), e.link.timestamp.clone()))
-        .collect();
     let link = Link {
         source: stored.clone(),
         predicate: Some(predicate.clone()),
@@ -853,12 +851,23 @@ pub(crate) async fn add_to_collection_with(
     // This path writes the membership link directly rather than running the collection's
     // `adder` action, so the action's `local` flag never reaches it — resolve the status from
     // the property shape instead, or a `local: true` collection would be gossiped by this path
-    // alone.
+    // alone. A Shared append leaves out a member whose counting links are all Local. Peers
+    // receive the ordering entry and never that member. A member that also has a Shared link
+    // stays. A Local write still chains on every member.
     let status = if info.local() {
         LinkStatus::Local
     } else {
         LinkStatus::Shared
     };
+    let member_links: Vec<_> = existing.iter().map(|e| e.link.clone()).collect();
+    let not_local = member_not_local(&member_links, true);
+    let members: Vec<(String, String)> = existing
+        .iter()
+        .filter(|e| {
+            ordering_target_in_chain(&status, not_local.get(e.link.data.target.as_str()).copied())
+        })
+        .map(|e| (e.link.data.target.clone(), e.link.timestamp.clone()))
+        .collect();
     // The member and its ordering entry go in one batch: with no caller's, they commit
     // together or not at all.
     let batch = params.batch_id.clone();

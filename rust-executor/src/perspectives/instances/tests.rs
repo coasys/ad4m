@@ -215,6 +215,23 @@ const NOTE_SDNA: &str = r#"{
   ]
 }"#;
 
+/// Same ordered collection, declared `local: true`. An add through the instance
+/// API writes Local links and still chains on every member.
+const LOCAL_ORDERED_SDNA: &str = r#"{
+  "target_class": "ns://LocalNote",
+  "constructor_actions": [
+    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://LocalNote"}
+  ],
+  "properties": [
+    {"path":"ns://local_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
+     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://local_title","target":"value"}]},
+    {"path":"ns://local_child","name":"children","collection":true,"writable":true,"ordering":"linkedList","local":true,
+     "setter":[{"action":"collectionSetter","source":"this","predicate":"ns://local_child","target":"value"}],
+     "adder":[{"action":"addLink","source":"this","predicate":"ns://local_child","target":"value"}],
+     "remover":[{"action":"removeLink","source":"this","predicate":"ns://local_child","target":"value"}]}
+  ]
+}"#;
+
 /// No destructor: a delete removes the links of the declared predicates.
 const MEMO_SDNA: &str = r#"{
   "target_class": "ns://Memo",
@@ -2272,6 +2289,189 @@ mod review_round_4 {
             stored_targets(&p, "ns://n", "ns://note_child").await,
             vec!["ns://first"]
         );
+    }
+
+    /// A Shared `add_to_collection` must not name a Local-only member as `after`.
+    /// A is Shared. B is a hand-written Local link on the same relation, not a
+    /// member the instance API wrote. C is added through the instance API.
+    /// C's ordering entry follows A. Peers receive that entry and never B.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_add_leaves_a_local_member_out_of_the_chain() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Note", NOTE_SDNA)]).await;
+        note(&mut p, &ctx, "ns://n").await;
+        let add = |item: &str| InstanceAddToCollection {
+            class_name: "Note".into(),
+            base_uri: "ns://n".into(),
+            collection: "children".into(),
+            item_uri: item.into(),
+            batch_id: None,
+        };
+        super::add_to_collection(&mut p, &ctx, add("ns://a"))
+            .await
+            .expect("add A");
+        p.add_link(
+            crate::types::Link {
+                source: "ns://n".into(),
+                predicate: Some("ns://note_child".into()),
+                target: "ns://b".into(),
+            },
+            crate::types::LinkStatus::Local,
+            None,
+            &ctx,
+        )
+        .await
+        .expect("hand-written Local member");
+        assert_eq!(
+            member_status(&p, "ns://n", "ns://note_child", "ns://b").await,
+            Some(crate::types::LinkStatus::Local),
+            "B's membership link stays Local"
+        );
+
+        super::add_to_collection(&mut p, &ctx, add("ns://c"))
+            .await
+            .expect("add C");
+
+        let links = ordering_entries_with_status(&p, "ns://n", "ns://note_child").await;
+        let (entry, status) = winning_order_entry(&links, "ns://c");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("ns://a"),
+            "a Shared add follows the last Shared member"
+        );
+        assert_ne!(
+            entry.after.as_deref(),
+            Some("ns://b"),
+            "a Shared add must not name the Local member as after"
+        );
+        assert_eq!(
+            status,
+            Some(crate::types::LinkStatus::Shared),
+            "the ordering entry is the one a Shared add publishes"
+        );
+        assert!(
+            links.iter().all(|(got, got_status)| {
+                got_status != &Some(crate::types::LinkStatus::Shared)
+                    || (got.item != "ns://b" && got.after.as_deref() != Some("ns://b"))
+            }),
+            "a Shared entry must not place or follow B: {links:?}"
+        );
+    }
+
+    /// A collection declared `local: true` still chains on every member.
+    /// A, B and C are all written through the instance API, so every link is
+    /// Local, and C follows B.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_local_collection_add_chains_on_every_member() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("LocalNote", LOCAL_ORDERED_SDNA)]).await;
+        ok(
+            &mut p,
+            &ctx,
+            json!([{"op":"create","class":"LocalNote","id":"ns://n","values":{"title":"t"}}]),
+        )
+        .await;
+        for item in ["ns://a", "ns://b", "ns://c"] {
+            super::add_to_collection(
+                &mut p,
+                &ctx,
+                InstanceAddToCollection {
+                    class_name: "LocalNote".into(),
+                    base_uri: "ns://n".into(),
+                    collection: "children".into(),
+                    item_uri: item.into(),
+                    batch_id: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("add {item}: {e:?}"));
+        }
+        assert_eq!(
+            member_status(&p, "ns://n", "ns://local_child", "ns://a").await,
+            Some(crate::types::LinkStatus::Local),
+            "a local collection writes Local membership links"
+        );
+        let links = ordering_entries_with_status(&p, "ns://n", "ns://local_child").await;
+        let (entry, status) = winning_order_entry(&links, "ns://c");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("ns://b"),
+            "a Local add chains on the previous member"
+        );
+        assert_eq!(status, Some(crate::types::LinkStatus::Local));
+    }
+
+    async fn member_status(
+        p: &PerspectiveInstance,
+        source: &str,
+        predicate: &str,
+        target: &str,
+    ) -> Option<crate::types::LinkStatus> {
+        p.get_links(&LinkQuery {
+            source: Some(source.into()),
+            predicate: Some(predicate.into()),
+            target: Some(target.into()),
+            ..Default::default()
+        })
+        .await
+        .expect("member link")
+        .into_iter()
+        .find_map(|link| link.status)
+    }
+
+    async fn ordering_entries_with_status(
+        p: &PerspectiveInstance,
+        source: &str,
+        predicate: &str,
+    ) -> Vec<(
+        crate::perspectives::ordering::OrderingEntry,
+        Option<crate::types::LinkStatus>,
+    )> {
+        p.get_links(&LinkQuery {
+            source: Some(source.into()),
+            predicate: Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.into()),
+            ..Default::default()
+        })
+        .await
+        .expect("order links")
+        .into_iter()
+        .filter_map(|link| {
+            let entry = crate::perspectives::ordering::parse_ordering_entries(
+                std::slice::from_ref(&link.data.target),
+                predicate,
+            )
+            .into_iter()
+            .next()?;
+            Some((entry, link.status))
+        })
+        .collect()
+    }
+
+    fn winning_order_entry(
+        links: &[(
+            crate::perspectives::ordering::OrderingEntry,
+            Option<crate::types::LinkStatus>,
+        )],
+        item: &str,
+    ) -> (
+        crate::perspectives::ordering::OrderingEntry,
+        Option<crate::types::LinkStatus>,
+    ) {
+        use crate::perspectives::ordering::LIST_HEAD;
+        links
+            .iter()
+            .filter(|(entry, _)| entry.item == item)
+            .max_by(|left, right| {
+                let left_key = (
+                    left.0.pid.as_str(),
+                    left.0.after.as_deref().unwrap_or(LIST_HEAD),
+                );
+                let right_key = (
+                    right.0.pid.as_str(),
+                    right.0.after.as_deref().unwrap_or(LIST_HEAD),
+                );
+                left_key.cmp(&right_key)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no ordering entry for {item}"))
     }
 
     async fn note(p: &mut PerspectiveInstance, ctx: &AgentContext, id: &str) {

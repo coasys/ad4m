@@ -73,6 +73,22 @@ use uuid::Uuid;
 mod abstract_classes;
 #[cfg(test)]
 thread_local! {pub(super) static FAIL_REFRESH:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+// When set, the ordering lookup's classification fails: the failure a deadline
+// or a store read error would be.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_CLASSIFICATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+// When set, `get_shape` fails for this class name: with `MissingShape` when the
+// flag is true (no shape stored), else with a load error. Classification loads
+// shapes through the resolver, so this is the failure the ordering lookup sees
+// after the class is already known.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SHAPE_NAME: std::cell::Cell<Option<(&'static str, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
 // `interact` commands: shape actions that invoke a language interaction (design §3).
 mod interaction_commands;
 pub(crate) use abstract_classes::Staged;
@@ -104,6 +120,10 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // The ordering entry for members just appended to a collection.
 mod order_appended;
+// `addLink` on an ordered relation records the new member, and any raw
+// member before it, on the chain from the head.
+mod ordering_append;
+pub(crate) use ordering_append::{member_not_local, ordering_target_in_chain};
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
@@ -787,9 +807,10 @@ pub struct PerspectiveInstance {
     /// stale answer — see `flow_instance::verify::memo` (#1177).
     pub(crate) receipt_verdict_memo:
         Arc<crate::perspectives::flow_instance::verify::memo::VerdictMemo>,
-    /// The abstract classes and aliases installed here, and the classes each
-    /// abstract class reads (#1435). Derived from every class's shape, so
-    /// dropped whenever any shape is (see `forget_derived_shapes`).
+    /// The abstract classes and aliases installed here, the classes each
+    /// abstract class reads (#1435), and the predicates some class orders.
+    /// Derived from every class's shape, so dropped whenever any shape is
+    /// (see `forget_derived_shapes`).
     abstract_cache: Arc<std::sync::RwLock<abstract_classes::AbstractCache>>,
     /// The one debounced flow consensus pass this perspective may have
     /// queued for inbound neighbourhood links — see
@@ -1082,6 +1103,23 @@ impl PerspectiveInstance {
     /// hold a stale or another class's shape. Returns an `Arc<ModelShape>`
     /// shared across query and subscription re-evaluation.
     pub fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, AnyError> {
+        // A test fails one class here, after classification has loaded that
+        // class through the resolver. The ordering lookup is what must
+        // surface the error instead of treating the predicate as unordered.
+        #[cfg(test)]
+        if let Some((name, missing)) = FAIL_SHAPE_NAME.with(|cell| cell.get()) {
+            if name == class_name {
+                // `missing`: no shape stored at all; else a stored shape that will not load.
+                return Err(if missing {
+                    super::model_query::MissingShape {
+                        class_name: class_name.to_string(),
+                    }
+                    .into()
+                } else {
+                    anyhow!("ordering: shape for '{class_name}' could not be loaded")
+                });
+            }
+        }
         self.shape_resolver().get_shape(class_name)
     }
 
@@ -3867,38 +3905,81 @@ impl PerspectiveInstance {
     /// and populated in one save — which is the ordinary create path, and would
     /// leave it with no ordering entries at all.
     ///
-    /// Answering `None` — because the source is not a subject instance, or no
-    /// conforming class declares anything — is the ordinary case.
+    /// `Ok(None)` — the source is not a subject instance, or no conforming
+    /// class declares an ordering for this predicate — is the ordinary case.
+    /// A shape that will not load is an error, so the write does not report
+    /// success and then store the member with no position.
+    ///
+    /// A classification that fails (an `EvalStop` deadline, a store read error)
+    /// is an error too: the add fails and stores nothing, where it used to
+    /// answer "not ordered" and store the member with no position. While such a
+    /// failure lasts, every add on an ordered predicate fails with it. A class
+    /// with no shape stored at all is skipped with a warning instead.
     async fn ordering_strategy_for(
         &self,
         source: &str,
         predicate: &str,
         batch_id: Option<&str>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, AnyError> {
+        // Most links are not ordered. Classifying the source and loading its
+        // shapes to discover that is the expensive part, and it used to run
+        // on every `addLink`. A predicate no installed class orders can be
+        // answered from the cached set. A predicate some class orders still
+        // classifies: the declaration may belong to a class this source is
+        // not. A set that could not be built is not treated as "nothing is
+        // ordered" — that would skip a write.
+        match self.ordered_predicate_set() {
+            Ok(Some(set)) if !set.contains(predicate) => return Ok(None),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                log::warn!("ordering: ordered-predicate set was not kept; classifying anyway");
+            }
+            Err(e) => {
+                log::warn!("ordering: could not list ordered predicates, classifying anyway: {e}");
+            }
+        }
         let pending = self.staged_triples_for(source, batch_id).await;
         let resolver = self.shape_resolver();
+        #[cfg(test)]
+        if FAIL_CLASSIFICATION.with(|cell| cell.get()) {
+            return Err(anyhow!("ordering: classification failed"));
+        }
         let classes = super::subject_classes_of::subject_classes_of_with_pending(
             &EvalStop::none(),
             &self.sparql_store,
             &resolver,
             &[source.to_string()],
             &pending,
-        )
-        .ok()?;
-        for class_name in classes.get(source)? {
-            let Ok(shape) = self.get_shape(class_name) else {
-                continue;
-            };
-            let declared = shape
-                .properties
-                .iter()
-                .find(|p| p.predicate == predicate && p.ordering.is_some())
-                .and_then(|p| p.ordering.clone());
-            if declared.is_some() {
-                return declared;
+        )?;
+        if let Some(class_names) = classes.get(source) {
+            for class_name in class_names {
+                let Some(shape) = self.shape_unless_missing(class_name, source, predicate)? else {
+                    continue;
+                };
+                let declared = shape
+                    .properties
+                    .iter()
+                    .find(|p| p.predicate == predicate && p.ordering.is_some())
+                    .and_then(|p| p.ordering.clone());
+                if declared.is_some() {
+                    return Ok(declared);
+                }
             }
+            // No shape that loaded orders the predicate. A class with no shape
+            // stored was skipped above.
+            return Ok(None);
         }
-        None
+        // Not classified. An index class whose shape will not load is not
+        // "unordered": the class may have been skipped because its shape
+        // failed, and the type index can still name it.
+        for class in crate::perspectives::sparql_store::type_index::concrete_types_of(
+            &self.sparql_store,
+            crate::perspectives::sparql_store::type_index::ALL_GRAPH,
+            source,
+        ) {
+            self.shape_unless_missing(&class, source, predicate)?;
+        }
+        Ok(None)
     }
 
     /// The `(source, predicate, target)` triples an open batch has staged for
@@ -3967,8 +4048,12 @@ impl PerspectiveInstance {
                 }
         };
 
-        // A target this batch has already removed is gone as far as the batch is
-        // concerned, even though the store still has it.
+        // A target this batch has removed is gone, even though the store still
+        // has it. A target it has also staged again is not: the new expression
+        // replaces the one in `removals`. Remove A, add A, add D — D's append
+        // has to see A. Skipping every addition whose target was removed drops
+        // that replacement, D lands after C, and the read comes back
+        // `[b, c, d, a]`. A target that was only removed stays out.
         let removed: std::collections::HashSet<&str> = batch
             .diff
             .removals
@@ -3981,24 +4066,33 @@ impl PerspectiveInstance {
             .into_iter()
             .filter(|l| !removed.contains(l.data.target.as_str()))
             .collect();
-        // A persisted link hides a staged addition for its target only when it
-        // counts — the same cut the collection diff below applies. A stored
-        // link whose verdict does not count cannot stand in for the member the
-        // batch already set: hiding the staged link would leave the target
-        // looking unset to the next save in this batch, and it would be staged
-        // a second time.
+        // A counting persisted link hides a staged addition of the same
+        // target only when the status matches. A stored link whose verdict
+        // does not count cannot stand in for the member the batch already
+        // set. A Local link must not hide a Shared one staged in this batch,
+        // or the target looks Local-only and a Shared order drops it.
         let mut seen: std::collections::HashSet<String> = out
             .iter()
             .filter(|l| l.proof.valid == Some(true))
             .map(|l| l.data.target.clone())
             .collect();
 
+        // The (target, status) pairs that can hide a staged link: the links that
+        // count, and the links this batch staged. A link whose verdict does not
+        // count (a peer's copy that does not verify) hides nothing.
+        let mut hiding: Vec<(String, LinkStatus)> = out
+            .iter()
+            .filter(|l| l.counts())
+            .filter_map(|l| Some((l.data.target.clone(), l.status.clone()?)))
+            .collect();
+
         for expr in batch.diff.additions.iter().filter(|e| relevant(&e.data)) {
-            if removed.contains(expr.data.target.as_str()) || !seen.insert(expr.data.target.clone())
-            {
+            let status = expr.status.clone().unwrap_or_default();
+            let pair = (expr.data.target.clone(), status.clone());
+            if !seen.insert(expr.data.target.clone()) && hiding.contains(&pair) {
                 continue;
             }
-            let status = expr.status.clone().unwrap_or_default();
+            hiding.push(pair);
             out.push(DecoratedLinkExpression::from((expr.clone(), status)));
         }
         out
@@ -4025,7 +4119,7 @@ impl PerspectiveInstance {
     ) -> Result<(), AnyError> {
         let strategy_name = match self
             .ordering_strategy_for(source, predicate, batch_id.as_deref())
-            .await
+            .await?
         {
             Some(s) => s,
             None => return Ok(()),
@@ -4062,15 +4156,31 @@ impl PerspectiveInstance {
                 batch_id.as_deref(),
             )
             .await;
-        let targets: Vec<String> = existing_order_links
+        // Same split as `collection_append_link`: a Shared write chains on
+        // Shared entries only, and the stamp still outranks every entry this
+        // agent holds, Local ones included.
+        let stamp_targets: Vec<String> = existing_order_links
             .iter()
-            .map(|l| l.data.target.clone())
+            .map(|link| link.data.target.clone())
+            .collect();
+        let stamp_entries =
+            crate::perspectives::ordering::parse_ordering_entries(&stamp_targets, predicate);
+        let chain_targets: Vec<String> = existing_order_links
+            .iter()
+            .filter(|link| ordering_append::ordering_entry_in_chain(&status, link.status.as_ref()))
+            .map(|link| link.data.target.clone())
             .collect();
         let current_entries =
-            crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
+            crate::perspectives::ordering::parse_ordering_entries(&chain_targets, predicate);
 
         let agent_did = crate::agent::did();
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        // Same stamp as `collection_append_link`. An append that lands on an
+        // existing millisecond writes `t+1`; a setter that still stamps `t`
+        // loses to that entry, and reversing two members cycles.
+        let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+            &stamp_entries,
+        );
 
         let entries = if current_entries.is_empty() {
             // No prior ordering: the first save on an ordered collection, or one
@@ -4091,7 +4201,7 @@ impl PerspectiveInstance {
             } else {
                 desired
             };
-            strategy
+            let mut add = strategy
                 .diff(
                     &current_entries,
                     current_members,
@@ -4100,7 +4210,33 @@ impl PerspectiveInstance {
                     &agent_did,
                     now_ms,
                 )
-                .add
+                .add;
+            // A Shared save reorders what peers see (the Shared entries above). It
+            // must also reorder what this agent sees, which includes its Local
+            // entries: one of them can be newer than the Shared entry that is
+            // still right, and read with the new Shared entries it closes a cycle.
+            // Write a Shared entry for every member whose predecessor is wrong in
+            // either view. A Shared reorder replaces an earlier private reorder.
+            if !appended && status == LinkStatus::Shared {
+                let written: std::collections::HashSet<String> =
+                    add.iter().map(|entry| entry.item.clone()).collect();
+                let all_view = strategy
+                    .diff(
+                        &stamp_entries,
+                        current_members,
+                        desired,
+                        predicate,
+                        &agent_did,
+                        now_ms,
+                    )
+                    .add;
+                add.extend(
+                    all_view
+                        .into_iter()
+                        .filter(|entry| !written.contains(&entry.item)),
+                );
+            }
+            add
         };
 
         if entries.is_empty() {
@@ -5554,17 +5690,61 @@ impl PerspectiveInstance {
                     ));
                 }
                 Action::AddLink => {
-                    self.add_link(
-                        Link {
+                    // Expand once, before the ordering entry is built. `add_link`
+                    // expands again when it signs, and a short spelling
+                    // (`rdfs:Class`) would otherwise be a different item from
+                    // the member that gets stored.
+                    let Link {
+                        source,
+                        predicate,
+                        target,
+                    } = prefixes::expand_link(Link {
+                        source,
+                        predicate,
+                        target,
+                    });
+                    // `addLink` is how `addChild` writes one member. It has no
+                    // array to diff, so without an entry here the member is
+                    // unpositioned and a getter-backed read keeps SPARQL order.
+                    // The entries are computed before any of these links are
+                    // stored, from members already committed or staged in this
+                    // batch, and the member link goes in with every ordering
+                    // entry, under one status.
+                    let order_links = match predicate.as_deref() {
+                        Some(pred) => {
+                            self.collection_append_link(
+                                &source,
+                                pred,
+                                &target,
+                                batch_id.as_deref(),
+                                &status,
+                            )
+                            .await?
+                        }
+                        None => Vec::new(),
+                    };
+                    if order_links.is_empty() {
+                        self.add_link(
+                            Link {
+                                source,
+                                predicate,
+                                target,
+                            },
+                            status,
+                            batch_id.clone(),
+                            context,
+                        )
+                        .await?;
+                    } else {
+                        let mut links = vec![Link {
                             source,
                             predicate,
                             target,
-                        },
-                        status,
-                        batch_id.clone(),
-                        context,
-                    )
-                    .await?;
+                        }];
+                        links.extend(order_links);
+                        self.add_links(links, status, batch_id.clone(), context)
+                            .await?;
+                    }
                 }
                 Action::RemoveLink => {
                     let remove_source = source.clone();
@@ -5758,17 +5938,29 @@ impl PerspectiveInstance {
 
                     // What the collection holds now, with each member's earliest
                     // link timestamp — the ordering module's membership input.
+                    // One pass records whether any counting link of a target is
+                    // not Local. The chain check below is then O(members), and
+                    // a target that has both a Local and a Shared link stays in
+                    // a Shared chain. The first link still supplies the timestamp.
+                    let not_local = ordering_append::member_not_local(&existing, true);
                     let mut current_members: Vec<(String, String)> = Vec::new();
                     let mut existing_targets: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
                     for link in &existing {
                         // Membership is what a model read counts: a link whose
                         // stored verdict does not count cannot keep a member
-                        // from being set.
+                        // from being set. A Local link still counts here, so
+                        // the setter does not write it again as Shared.
                         if link.proof.valid != Some(true) {
                             continue;
                         }
-                        if existing_targets.insert(link.data.target.clone()) {
+                        if !existing_targets.insert(link.data.target.clone()) {
+                            continue;
+                        }
+                        if ordering_append::ordering_target_in_chain(
+                            &status,
+                            not_local.get(&link.data.target).copied(),
+                        ) {
                             current_members
                                 .push((link.data.target.clone(), link.timestamp.clone()));
                         }
@@ -5789,11 +5981,26 @@ impl PerspectiveInstance {
                     }
 
                     if let Some(ref pred) = predicate {
+                        // The entries carry `status`. Drop a target whose links
+                        // are all Local from a Shared desired order, or the
+                        // diff names it as `after`. A target with any Shared
+                        // link stays. A target this write is adding is absent
+                        // from the map and stays too.
+                        let order_desired: Vec<String> = desired
+                            .iter()
+                            .filter(|target| {
+                                ordering_append::ordering_target_in_chain(
+                                    &status,
+                                    not_local.get(target.as_str()).copied(),
+                                )
+                            })
+                            .cloned()
+                            .collect();
                         self.apply_collection_ordering(
                             &source,
                             pred,
                             &current_members,
-                            &desired,
+                            &order_desired,
                             false,
                             status,
                             batch_id.clone(),
@@ -7854,7 +8061,7 @@ mod tests {
         );
     }
 
-    async fn setup() -> PerspectiveInstance {
+    pub(super) async fn setup() -> PerspectiveInstance {
         setup_wallet();
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
