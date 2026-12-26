@@ -253,12 +253,16 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     let config = crate::config::get_global_config();
     if config.db_backend.as_deref() == Some("shared") {
         crate::rt::spawn_blocking(|| {
+            let known: std::collections::HashSet<String> = crate::perspectives::all_handles()
+                .into_iter()
+                .map(|h| h.uuid)
+                .collect();
             let backend = crate::db_backend::db_backend();
             if let Ok(remote_perspectives) = backend.list("shared:platform", "perspectives") {
                 for meta in remote_perspectives {
                     if let Some(uuid) = meta.get("uuid").and_then(|u| u.as_str()) {
                         // Only rehydrate if not already loaded
-                        if crate::perspectives::get_perspective(uuid).is_none() {
+                        if !known.contains(uuid) {
                             let _ = rehydrate_perspective_from_backend(uuid);
                         }
                     }
@@ -269,15 +273,12 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
         .map_err(|e| WsRpcError::internal(format!("rehydrate task join: {}", e)))?;
     }
 
-    let all: Vec<PerspectiveInstance> = crate::perspectives::all_perspectives();
+    // Every stored perspective, open or not: listing opens nothing.
+    let all: Vec<PerspectiveHandle> = crate::perspectives::all_handles();
 
     // Admin sees everything; regular users see only their own perspectives
     if ctx.is_operator() {
-        let mut handles: Vec<PerspectiveHandle> = Vec::new();
-        for p in all {
-            handles.push(p.persisted.snapshot());
-        }
-        return Ok(serde_json::to_value(handles)?);
+        return Ok(serde_json::to_value(all)?);
     }
 
     // The guard admitted the caller for holding perspective READ on some pointer; when that
@@ -285,8 +286,7 @@ async fn list_perspectives(_params: Value, ctx: Arc<RequestContext>) -> Result<V
     // pointers it names. `None` is `*`: every perspective, as before.
     let readable = pointers_covered(&ctx.session.capabilities(), PERSPECTIVE, READ);
     let mut filtered: Vec<PerspectiveHandle> = Vec::new();
-    for p in all {
-        let handle = p.persisted.snapshot();
+    for handle in all {
         if can_access_perspective_with_did(ctx.user_did(), &handle)
             && readable
                 .as_ref()

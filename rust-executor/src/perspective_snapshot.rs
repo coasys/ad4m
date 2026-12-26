@@ -243,6 +243,38 @@ fn missing_stores(
         .collect()
 }
 
+/// Copies the folder of each closed perspective in `closed` from `source` (the data folder's
+/// `perspectives`) into `staging` (the `perspectives` folder of a snapshot). A closed store is
+/// quiescent, and a lazy open waits while its folder is copied. A perspective that opened
+/// meanwhile is checkpointed like an open one.
+fn archive_closed_stores(closed: &[String], source: &Path, staging: &Path) -> Result<(), AnyError> {
+    for uuid in closed {
+        let from = source.join(uuid).join("sparql_store");
+        let to = staging.join(uuid).join("sparql_store");
+        let copied = crate::perspectives::while_closed(uuid, || {
+            if from.exists() {
+                std::fs::create_dir_all(&to)
+                    .map_err(|e| anyhow!("Failed to create {:?}: {}", to, e))?;
+                let options = fs_extra::dir::CopyOptions::new().content_only(true);
+                fs_extra::dir::copy(&from, &to, &options)
+                    .map_err(|e| anyhow!("Failed to copy {:?}: {}", from, e))?;
+            }
+            Ok::<(), AnyError>(())
+        });
+        match copied {
+            Some(result) => result?,
+            None => {
+                if let Some(p) = crate::perspectives::find_open_perspective(uuid) {
+                    let stores = [(p.uuid.clone(), p.sparql_store.clone())];
+                    let parent = staging.parent().unwrap_or(staging);
+                    checkpoint_stores(&stores, parent)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Backup all perspective data to the platform backend.
 ///
 /// 1. Checkpoint every open SPARQL store into a staging directory next to
@@ -263,13 +295,24 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         .into_iter()
         .map(|p| (p.uuid.clone(), p.sparql_store.clone()))
         .collect();
-    // Start-up opens each stored perspective in its own task. An archive taken
+    // Start-up opens each shared perspective in its own task. An archive taken
     // before all are open would replace the last full snapshot with a partial
-    // one, so refuse until every stored perspective has its store.
+    // one, so refuse until the start-up has opened them, and while a perspective
+    // it could not open has no store to archive. A closed private perspective is
+    // copied from its folder below.
     let stored = crate::db_backend::db_backend()
         .get_all_perspectives()
         .map_err(|e| anyhow!("Failed to list perspectives: {}", e))?;
-    let loading = missing_stores(&stored, &stores);
+    let closed = missing_stores(&stored, &stores);
+    let loading: Vec<String> = if crate::perspectives::is_opened() {
+        closed
+            .iter()
+            .filter(|uuid| crate::perspectives::failed_to_open(uuid))
+            .cloned()
+            .collect()
+    } else {
+        closed.clone()
+    };
     if !loading.is_empty() {
         return Err(anyhow!(
             "Skipping snapshot: {} perspective(s) still loading: {}",
@@ -282,7 +325,9 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
         .parent()
         .unwrap_or(&persp_dir)
         .join(format!(".snapshot-{}", uuid::Uuid::new_v4()));
-    let data = checkpoint_stores(&stores, &staging).and_then(|dir| create_snapshot(&dir));
+    let data = checkpoint_stores(&stores, &staging)
+        .and_then(|dir| archive_closed_stores(&closed, &persp_dir, &dir).map(|()| dir))
+        .and_then(|dir| create_snapshot(&dir));
     if let Err(e) = std::fs::remove_dir_all(&staging) {
         log::warn!("Failed to remove snapshot staging {:?}: {}", staging, e);
     }
@@ -455,6 +500,56 @@ mod tests {
                 "{uuid}"
             );
         }
+    }
+
+    /// A closed perspective's folder goes into the archive as it is: the restored store opens
+    /// with its links.
+    #[test]
+    fn a_closed_store_is_archived_by_copying_its_folder() {
+        use crate::types::{Link, LinkExpression, LinkStatus};
+
+        let signer = crate::agent::signatures::TestSigner::generate();
+        let signed = signer.sign(
+            Link {
+                source: "ad4m://s".to_string(),
+                predicate: Some("ad4m://p".to_string()),
+                target: "ad4m://t".to_string(),
+            }
+            .normalize(),
+        );
+        let link = LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Shared),
+        };
+        let live = TempDir::new().unwrap();
+        let source = live.path().join("perspectives");
+        let store_dir = source.join("closed-uuid").join("sparql_store");
+        {
+            let store = SparqlStore::new(Some(store_dir.to_str().unwrap())).unwrap();
+            store.add_link(&link).unwrap();
+        }
+
+        let staging = live.path().join(".snapshot-test");
+        let persp_dir = checkpoint_stores(&[], &staging).unwrap();
+        archive_closed_stores(&["closed-uuid".to_string()], &source, &persp_dir).unwrap();
+        let data = create_snapshot(&persp_dir).unwrap();
+
+        let restored = TempDir::new().unwrap();
+        restore_snapshot(restored.path(), &data).unwrap();
+        let dir = restored
+            .path()
+            .join("perspectives/closed-uuid/sparql_store");
+        let store = SparqlStore::new(Some(dir.to_str().unwrap())).unwrap();
+        assert_eq!(
+            store
+                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// A stored perspective whose store is not open yet blocks the backup.

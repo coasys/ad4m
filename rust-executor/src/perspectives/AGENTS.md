@@ -34,6 +34,14 @@ or writes the graph. Split plan: spec items 3, 7, 8.
 
 ## Invariants
 
+- A private perspective (no neighbourhood, no shared URL) is closed until something asks for it:
+  the start-up (`initialize_from_db`) opens only shared ones, `get_perspective(uuid)` opens a
+  stored one on the first ask (`open_perspective`, one instance per uuid under `OPEN_LOCKS`),
+  and a lazy open judges its links again against the key logs (`Recheck::Logged`, `CantCheck`).
+  `all_perspectives()` and `find_open_perspective` see only open ones: a caller that needs every
+  perspective's handle (lists, counts, the meter, export, owner moves) uses `all_handles()`; one
+  that needs its links calls `get_perspective` for the ones it needs. A copy of a closed store's
+  folder runs in `while_closed`. No idle close yet: an opened perspective stays open.
 - Handle reads use `persisted.load()` (shared immutable value) or `persisted.snapshot()`
   (owned clone), never the writer mutex. Keep related fields on one snapshot. Handle writes
   use `persisted.update(...)`: its synchronous closure serializes mutations and ordered DB/cache
@@ -65,7 +73,7 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   after its write (`register_shapes`, `import_perspective`, the publish path); a reload that
   rebuilds the store clears too. So an IRI key and a name key never hold a stale or crossed shape.
   The clear also gives the store the type rules (`refresh_type_index`), which it holds in memory
-  only. A start-up that keeps the stored data calls it itself (`initialize_from_db`), after the
+  only. An open of stored data calls it itself (`open_perspective`), after the
   sweep and the migrations and before the perspective is registered.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
 - An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
