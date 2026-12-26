@@ -121,6 +121,9 @@ mod status;
 pub use status::PerspectiveStatus;
 // A link re-check's wait for the write in progress.
 mod write_barrier;
+// The memory stats of one perspective, for the periodic diagnostics.
+mod memory_stats;
+pub use memory_stats::PerspectiveMemoryStats;
 
 #[cfg(test)]
 #[path = "perspective_instance_subscription_tests.rs"]
@@ -602,17 +605,6 @@ struct TimestampedBatch {
 
 /// Maximum age of an uncommitted batch before it is automatically cleaned up.
 static BATCH_TIMEOUT_SECS: u64 = 300; // 5 minutes
-
-/// Diagnostic stats for a single perspective's memory-relevant data structures.
-pub struct PerspectiveMemoryStats {
-    pub uuid: String,
-    pub name: String,
-    pub subscriptions: usize,
-    pub sub_result_bytes: usize,
-    pub batches: usize,
-    pub batch_links: usize,
-    pub quad_count: usize,
-}
 
 /// Parameters for a model query subscription. Stored alongside the trigger SPARQL
 /// so that `check_subscribed_queries` can re-execute the model query in Rust.
@@ -1282,75 +1274,6 @@ impl PerspectiveInstance {
         self.is_teardown.store(true, Ordering::Release);
         self.wakes.all();
         self.language_broadcasts.lock().unwrap().abort();
-    }
-
-    /// Return diagnostic stats for this perspective's memory-relevant data structures.
-    pub async fn memory_diagnostics(&self) -> PerspectiveMemoryStats {
-        let (subscriptions, sub_result_bytes) = {
-            let subs = self.subscribed_queries.lock().await;
-            let count = subs.len();
-            let bytes: usize = subs
-                .values()
-                .map(|q| q.last_result.len() + q.query.len())
-                .sum();
-            (count, bytes)
-        };
-        let (batches, batch_links) = {
-            let bs = self.batch_store.read().await;
-            let count = bs.len();
-            let links: usize = bs
-                .values()
-                .map(|b| b.diff.additions.len() + b.diff.removals.len())
-                .sum();
-            (count, links)
-        };
-        let quad_count = self.sparql_store.quad_count();
-        let name = self.persisted.load().name.clone().unwrap_or_default();
-
-        PerspectiveMemoryStats {
-            uuid: self.uuid.clone(),
-            name,
-            subscriptions,
-            sub_result_bytes,
-            batches,
-            batch_links,
-            quad_count,
-        }
-    }
-
-    /// Synchronous version of memory_diagnostics for use from sync contexts
-    /// (e.g. when holding the sync PERSPECTIVES RwLock).
-    pub fn memory_diagnostics_sync(&self) -> PerspectiveMemoryStats {
-        let (subscriptions, sub_result_bytes) = {
-            let subs = self.subscribed_queries.blocking_lock();
-            let count = subs.len();
-            let bytes: usize = subs
-                .values()
-                .map(|q| q.last_result.len() + q.query.len())
-                .sum();
-            (count, bytes)
-        };
-        let (batches, batch_links) = {
-            let bs = self.batch_store.blocking_read();
-            let count = bs.len();
-            let links: usize = bs
-                .values()
-                .map(|b| b.diff.additions.len() + b.diff.removals.len())
-                .sum();
-            (count, links)
-        };
-        let quad_count = self.sparql_store.quad_count();
-        let name = self.persisted.load().name.clone().unwrap_or_default();
-
-        PerspectiveMemoryStats {
-            uuid: self.uuid.clone(),
-            name,
-            subscriptions,
-            sub_result_bytes,
-            batches,
-            batch_links,
-            quad_count,
-        }
     }
 
     /// Attach this neighbourhood's link language as soon as it can be: at
@@ -7826,7 +7749,7 @@ mod tests {
         );
     }
 
-    async fn setup() -> PerspectiveInstance {
+    pub(super) async fn setup() -> PerspectiveInstance {
         setup_wallet();
         Ad4mDb::init_global_instance(":memory:").unwrap();
 

@@ -26,6 +26,29 @@ async fn seed_unguarded_fixture() -> Fixture {
     f
 }
 
+/// The shared premise of the two foreign-terminal-proposal regressions: a
+/// fresh two-voter fixture where Bob's proposal into `scoped` names `task`
+/// but commits to the empty-output hash — a proposal no voter can sign.
+/// Answers the fixture and Bob's proposal URI.
+async fn seed_unsignable_foreign_proposal(task: &str) -> (Fixture, String) {
+    let mut f = seed_satisfied_fixture(None).await;
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", r#"{"n":2}"#).await;
+    let bob = TestSigner::generate();
+    let seal = seal_for(&f, "scoped").await;
+    let bobs = sync_committed_proposal_from(
+        &mut f,
+        &bob,
+        "bob-1",
+        "identified",
+        "scoped",
+        &seal,
+        &[task_ref(task)],
+        Some(&outputs_hash(&[])),
+    )
+    .await;
+    (f, bobs)
+}
+
 /// Required test (b) through the production co-sign path: Bob names the
 /// Task as the output but signs a hash over the Task and another Task. The
 /// seal reproduces, so only the outputs check can refuse, and it does,
@@ -449,23 +472,9 @@ async fn propose_neither_joins_nor_twins_a_proposal_naming_other_outputs() {
 /// the live atom the way a co-signer would.
 #[tokio::test(flavor = "multi_thread")]
 async fn propose_mints_past_a_foreign_terminal_proposal_with_a_bad_commitment() {
-    let mut f = seed_satisfied_fixture(None).await;
-    set_consensus_rule(&mut f, "delivery://Delivery.scoped", r#"{"n":2}"#).await;
-    let instance = f.instance_uri.clone();
-    let bob = TestSigner::generate();
-    let seal = seal_for(&f, "scoped").await;
     // Bob names the Task but signs a hash the Task's content does not produce.
-    let bobs = sync_committed_proposal_from(
-        &mut f,
-        &bob,
-        "bob-1",
-        "identified",
-        "scoped",
-        &seal,
-        &[task_ref(TASK)],
-        Some(&outputs_hash(&[])),
-    )
-    .await;
+    let (mut f, bobs) = seed_unsignable_foreign_proposal(TASK).await;
+    let instance = f.instance_uri.clone();
 
     let out = propose_flow_transition(
         &mut f.perspective,
@@ -505,22 +514,9 @@ async fn propose_mints_past_a_foreign_terminal_proposal_with_a_bad_commitment() 
 /// whether the proposal is signable at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn propose_mints_past_a_foreign_terminal_proposal_whose_output_does_not_load() {
-    let mut f = seed_satisfied_fixture(None).await;
-    set_consensus_rule(&mut f, "delivery://Delivery.scoped", r#"{"n":2}"#).await;
+    // Bob names an output that does not load on this replica (never written).
+    let (mut f, bobs) = seed_unsignable_foreign_proposal("ad4m://task/never-written").await;
     let instance = f.instance_uri.clone();
-    let bob = TestSigner::generate();
-    let seal = seal_for(&f, "scoped").await;
-    let bobs = sync_committed_proposal_from(
-        &mut f,
-        &bob,
-        "bob-1",
-        "identified",
-        "scoped",
-        &seal,
-        &[task_ref("ad4m://task/never-written")],
-        Some(&outputs_hash(&[])),
-    )
-    .await;
 
     let out = propose_flow_transition(
         &mut f.perspective,
