@@ -8,7 +8,8 @@
 //!    flight finish, the store is checkpointed again and only the files the base lacks are
 //!    archived.
 //! 3. `shard.import` on the target: it pulls that archive in chunks, checks its hash, lays it
-//!    over the base and opens the perspective. The hold does not grow with the size of the store.
+//!    over the base and opens the perspective. The hold follows the size of the delta, not of the
+//!    store, unless RocksDB compacted between the two checkpoints (see `delta`).
 //! 4. `FinishShardMove` (directory): the shard is on the target. Held calls go there.
 //! 5. `shard.release` on the source: the perspective is removed there.
 //!

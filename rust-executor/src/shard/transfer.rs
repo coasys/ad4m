@@ -263,8 +263,11 @@ pub async fn prepare(uuid: &str) -> Result<Prepared, String> {
         let result = (|| -> anyhow::Result<(u64, String, BTreeMap<String, u64>)> {
             std::fs::create_dir_all(&checkpoint_dir)?;
             // Flush and compact first, while writes go on. Then the base holds every write in
-            // bottom-level tables that no later compaction rewrites, and not in the write-ahead
-            // log, which every delta sends whole.
+            // bottom-level tables, and not in the write-ahead log, which every delta sends
+            // whole. RocksDB may still compact on its own after this (a small flush that lands
+            // late adds a level-0 table, and the compaction it triggers rewrites every table
+            // under a new name with the same content), so the size of a delta is not bounded:
+            // it is what the store rewrote between the two checkpoints.
             store.optimize()?;
             let stores = crate::perspective_snapshot::checkpoint_stores(
                 &[(id.clone(), store)],

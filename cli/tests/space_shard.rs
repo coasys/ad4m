@@ -1691,7 +1691,10 @@ async fn a_large_shard_moves_under_load() {
 /// sent the archive in one reply) moves in chunks, and the staging files are gone after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shard_larger_than_one_frame_moves_in_chunks() {
-    let links = env_count("CHUNKED_LINKS", 16_000);
+    // The base archive is 1.0 to 1.1 KB per link, and its size depends on when RocksDB
+    // compacts (16.0 MB or 18.1 MB for 16,000 links on one machine): the count leaves a margin
+    // over one frame (16 MiB) under either.
+    let links = env_count("CHUNKED_LINKS", 24_000);
     let fleet = Fleet::start(&["acme", "acme-b"]).await;
     let gateway = fleet.gateway(true).await;
     let member = Client::open(
@@ -1712,16 +1715,21 @@ async fn a_shard_larger_than_one_frame_moves_in_chunks() {
         report.base_bytes > 16 * 1024 * 1024,
         "the base must pass one frame to prove the chunks: {report:?}"
     );
-    assert!(
-        report.archive_bytes < report.base_bytes / 100,
-        "the delta, which moves with the gate closed, is far smaller than the base: {report:?}"
-    );
+    // The size of the delta is not asserted: when RocksDB compacts between the two checkpoints
+    // it rewrites every table under a new name, and the delta then holds them (17.4 MB of a
+    // base of 27.1 MB, in 3 runs of 25). What the move must keep is the content.
     let total = member
         .ok("perspective.queryLinks", json!({"uuid": p}))
         .await
         .as_array()
         .map_or(0, Vec::len);
-    assert_eq!(total, links + 1, "every link arrived");
+    assert_eq!(total, links + 1, "every link arrived: {report:?}");
+    println!("chunked: {report:?}");
+    assert_eq!(
+        member.written(&p).await,
+        BTreeMap::from([(0, 1)]),
+        "the write made before the move arrived, once: {report:?}"
+    );
     for instance in ["acme", "acme-b"] {
         assert_eq!(
             fleet.staged_files(instance),

@@ -4,7 +4,10 @@
 //! unpacks that base (`shard.prepare`, `shard.stage`). Only then does the write gate close, and
 //! the source checkpoints again and sends what the base does not hold ([`link_delta`]); the
 //! target lays it over the base ([`overlay`]) and opens the store. The gate is closed for the
-//! delta, which does not grow with the size of the store, not for the store.
+//! delta, not for the store. The delta holds the new tables of the store; when RocksDB compacts
+//! between the two checkpoints (it does so on its own, after a late small flush) it rewrites the
+//! tables under new names, and the delta then holds all of them, up to the size of the base. The
+//! move is correct then, only longer.
 //!
 //! RocksDB writes a table file (`NNNNNN.sst`) once and never changes it, and numbers files
 //! upward: a file of the second checkpoint with the name and size of one of the first is the
