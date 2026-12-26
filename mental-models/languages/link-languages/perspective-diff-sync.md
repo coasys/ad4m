@@ -9,7 +9,7 @@
 <details><summary>How it works</summary>
 
 1. `init()` reads `agentDid()` (the main agent) into `myDid` and calls `holochainRegisterDnas` with the DNA bundled in `build/happ.js`. Templating sets the DNA `network_seed` from `uid`, so each neighbourhood is its own DHT. Every agent on the executor shares one Holochain agent key, so one cell per DNA ([Holochain service](../../agents/executor/services/holochain.md)).
-2. `perspectiveCommit(diff)`: zome `commit` with `my_did`, up to 5 attempts. Returns the new revision. `my_did` is the `myDid` set at `init()`, also in a neighbourhood that a managed agent owns.
+2. `perspectiveCommit(diff)`: zome `commit` with `my_did`, up to 5 attempts. Returns the new revision. `my_did` is the `myDid` set at `init()`, also in a neighbourhood that a managed agent owns. The zome's own revision is the newest private `LocalHashReference` on the source chain, found by a query over a window of chain sequence numbers back from the chain head (the window doubles until it holds one). The commit's remote signal names the revision the call started from, never the one it just wrote: a signal leaves before the call's actions are flushed, and a flush that finds the chain head moved drops them, which would leave receivers with a revision nobody serves.
 3. `perspectiveSyncSync()`: `create_did_pub_key_link` for each local agent, zome `sync`, then gossip:
    - collect peers from `get_online_agents` and from received broadcasts (dropped after 30 s);
    - scribe = the lowest DID in `[peers…, myDid]`, sorted. Each agent computes this from the peers it sees;
