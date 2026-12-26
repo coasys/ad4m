@@ -16,6 +16,7 @@
 //                  `hosted_executors` row; `token` is the instance token, the executor's `internal_api_token`.
 //                  This script is the one place that mints it: `<instance>.<hex HMAC-SHA256(key, "ad4m-instance-token:" + instance)>`)
 //   POST /grant   {accountId, micro, key}             -> {ok: true}   (a top up, once per key)
+//   POST /rate    {name, micro_per_unit}              -> {ok: true}   (a price in force from the start; the usage reply's `rates` lists it)
 //   GET  /ledger  -> {usage: [...], usageEntries: [...], grants: [...], balances: [...]}
 //   POST /stop    -> stops Workers and exits
 
@@ -149,7 +150,14 @@ await mf.ready;
 
 const db = await mf.getD1Database("DB", "coasys-api");
 await db.batch(
-  ["0001_init.sql", "0002_executor_hosting.sql", "0003_billing.sql", "0004_executors.sql"].flatMap((file) =>
+  [
+    "0001_init.sql",
+    "0002_executor_hosting.sql",
+    "0003_billing.sql",
+    "0004_executors.sql",
+    "0005_reconcile.sql",
+    "0006_rates.sql",
+  ].flatMap((file) =>
     statements(join(platform, "apps/api/migrations", file)).map((sql) => db.prepare(sql)),
   ),
 );
@@ -193,6 +201,16 @@ async function grant({ accountId, micro, key }) {
     .run();
 }
 
+/** A price of the platform's list, in force from the start of time. The `/v1/internal/usage` reply lists it. */
+async function rate({ name, micro_per_unit }) {
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO rates (name, effective_from, micro_per_unit, created_at) VALUES (?, 0, ?, ?)`,
+    )
+    .bind(name, micro_per_unit, Date.now())
+    .run();
+}
+
 async function ledger() {
   const rows = async (sql) => (await db.prepare(sql).all()).results;
   return {
@@ -218,6 +236,8 @@ const control = createServer(async (req, res) => {
       reply = { ok: true, token: await seed(JSON.parse(await body(req))) };
     } else if (req.method === "POST" && url.pathname === "/grant") {
       await grant(JSON.parse(await body(req)));
+    } else if (req.method === "POST" && url.pathname === "/rate") {
+      await rate(JSON.parse(await body(req)));
     } else if (req.method === "GET" && url.pathname === "/ledger") {
       reply = await ledger();
     } else if (req.method === "POST" && url.pathname === "/stop") {

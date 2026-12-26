@@ -167,6 +167,15 @@ impl Worker {
         .await;
     }
 
+    /// A price on the platform's list, in force now.
+    async fn rate(&self, name: &str, micro_per_unit: u64) {
+        self.control_post(
+            "rate",
+            json!({"name": name, "micro_per_unit": micro_per_unit}),
+        )
+        .await;
+    }
+
     async fn ledger(&self) -> Value {
         self.http
             .get(format!("http://127.0.0.1:{}/ledger", self.control))
@@ -786,4 +795,95 @@ async fn a_grant_with_no_hosted_user_fails_and_credits_nobody() {
     served.await.unwrap();
     assert!(error.contains("no active hosted user"), "{error}");
     assert_eq!(executor.credits(), 10.0);
+}
+
+fn ok_reply_with_rates(rates: Value) -> Value {
+    let mut reply = ok_reply(json!([]));
+    reply["rates"] = rates;
+    reply
+}
+
+fn host_rates() -> Vec<(String, f64)> {
+    let mut rates = db_backend().get_host_rates().unwrap();
+    rates.sort_by(|a, b| a.0.cmp(&b.0));
+    rates
+}
+
+#[tokio::test]
+async fn the_rates_of_a_reply_become_the_host_rates() {
+    let _executor = Executor::new();
+    db_backend()
+        .set_host_rates(&[("stale".to_string(), 9.0), ("model-a".to_string(), 9.0)])
+        .unwrap();
+    let (url, served) = answer_once(ok_reply_with_rates(json!([
+        {"name": "link write", "micro_per_unit": 250_000},
+        {"name": "model-a", "micro_per_unit": 1_500},
+    ])))
+    .await;
+
+    syncer(&url, "instance-token").sync_once().await.unwrap();
+
+    // The list replaces the table: `stale` has no price any more, `model-a` has the new one.
+    assert_eq!(
+        host_rates(),
+        vec![
+            ("link write".to_string(), 0.25),
+            ("model-a".to_string(), 0.0015)
+        ]
+    );
+    let _ = served.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_without_rates_leaves_the_host_rates() {
+    let _executor = Executor::new();
+    db_backend()
+        .set_host_rates(&[("model-a".to_string(), 0.5)])
+        .unwrap();
+    // An older service sends no `rates`; a service with no price yet sends an empty list.
+    for reply in [ok_reply(json!([])), ok_reply_with_rates(json!([]))] {
+        let (url, served) = answer_once(reply).await;
+        syncer(&url, "instance-token").sync_once().await.unwrap();
+        let _ = served.await.unwrap();
+        assert_eq!(host_rates(), vec![("model-a".to_string(), 0.5)]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_sync_changes_no_rate() {
+    let executor = Executor::new();
+    executor.bill("ai_prompt", 1.0, "row");
+    db_backend()
+        .set_host_rates(&[("model-a".to_string(), 0.5)])
+        .unwrap();
+    // A refusal, and an ok reply the executor cannot read: neither moves a rate.
+    for reply in [
+        json!({"status": "refused", "reason": "unknown-instance"}),
+        json!({"status": "ok", "rates": [{"name": "model-a", "micro_per_unit": 1}]}),
+    ] {
+        let (url, served) = answer_once(reply).await;
+        assert!(syncer(&url, "instance-token").sync_once().await.is_err());
+        let _ = served.await.unwrap();
+        assert_eq!(host_rates(), vec![("model-a".to_string(), 0.5)]);
+        assert_eq!(executor.last_id(), None);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PLATFORM_V2_DIR: run with --ignored"]
+async fn the_price_list_of_the_platform_reaches_the_host_rates() {
+    let worker = Worker::start().await;
+    let _executor = Executor::new();
+    worker.rate("model-a", 1_500).await;
+    worker.rate("link write", 250_000).await;
+
+    worker_syncer(&worker).sync_once().await.unwrap();
+
+    assert_eq!(
+        host_rates(),
+        vec![
+            ("link write".to_string(), 0.25),
+            ("model-a".to_string(), 0.0015)
+        ]
+    );
 }

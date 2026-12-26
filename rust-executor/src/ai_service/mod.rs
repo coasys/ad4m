@@ -930,6 +930,7 @@ impl AIService {
         json_schema: Option<serde_json::Value>,
     ) -> Result<PromptResult> {
         let resolved = Self::replace_model_variables(&model_id)?;
+        Self::require_priced(bill_to.as_deref(), &resolved)?;
         let chat = self.chat_model(&resolved).await?;
         let (turns, final_prompt) = Self::turns_for_messages(messages);
 
@@ -1148,6 +1149,7 @@ impl AIService {
         bill_to: Option<String>,
     ) -> Result<ChatReply> {
         let resolved = Self::replace_model_variables(&model_id)?;
+        Self::require_priced(bill_to.as_deref(), &resolved)?;
         let chat = self.chat_model(&resolved).await?;
 
         // Estimated before the turns are handed over, because everything below
@@ -1197,6 +1199,7 @@ impl AIService {
         oneshot::Receiver<Result<PromptResult>>,
     )> {
         let resolved = Self::replace_model_variables(&model_id)?;
+        Self::require_priced(bill_to.as_deref(), &resolved)?;
         let chat = self.chat_model(&resolved).await?;
         let (turns, final_prompt) = Self::turns_for_messages(messages);
 
@@ -1343,6 +1346,7 @@ impl AIService {
             .ok_or_else(|| anyhow::anyhow!("Task not found for task_id: {}", task_id))?;
 
         let model_id = Self::replace_model_variables(&task.model_id)?;
+        Self::require_priced(bill_to.as_deref(), &model_id)?;
 
         let prompt_tokens = estimate_token_count(&prompt);
         let prompt_chars = prompt.chars().count();
@@ -1442,6 +1446,16 @@ impl AIService {
             );
         }
         let _ = done_tx.send(result);
+    }
+
+    /// Refuses the billed caller `bill_to` a model with no price on a hosted executor, before
+    /// any compute ([`crate::billing::ensure_ai_priced`]). The paths that bill by `bill_to`
+    /// call it first.
+    fn require_priced(bill_to: Option<&str>, model_id: &str) -> Result<()> {
+        match bill_to {
+            Some(_) => crate::billing::ensure_ai_priced(model_id),
+            None => Ok(()),
+        }
     }
 
     /// Shared post-compute billing hook for prompt paths.
@@ -1581,6 +1595,7 @@ impl AIService {
         caller: Option<&RequestContext>,
     ) -> Result<EmbedBatch> {
         let model_id = Self::embedding_model_id(model, caller)?;
+        Self::require_priced(caller.and_then(RequestContext::user_did), &model_id)?;
         let estimate: usize = texts.iter().map(|t| estimate_token_count(t)).sum();
         log::debug!(
             "🤖 embed start model={} n={} tokens_in={}",
@@ -1656,6 +1671,7 @@ impl AIService {
         };
         let (client, remote_model, endpoint_id) = transcription::endpoint_transcriber(&model_id)?;
         let (agent_did, user_did) = transcription_stream_owner(caller.acts_as())?;
+        Self::require_priced(agent_did.as_deref(), &model_id)?;
         Ok(self
             .open_remote_stream(
                 model_id,

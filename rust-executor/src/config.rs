@@ -64,6 +64,14 @@ impl Drop for CustodyChannelForTest {
     }
 }
 
+/// A clone of the global Ad4mConfig, or `None` before it is set. Never panics.
+pub fn try_global_config() -> Option<Ad4mConfig> {
+    GLOBAL_AD4M_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Get a clone of the global Ad4mConfig.
 /// Recovers from a poisoned mutex (see `set_global_config` for rationale).
 pub fn get_global_config() -> Ad4mConfig {

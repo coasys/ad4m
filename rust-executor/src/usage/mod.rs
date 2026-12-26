@@ -30,6 +30,12 @@
 //! as a Unyt payment credits its payee. With none or several such users the sync fails and the
 //! grant stays on the platform.
 //!
+//! **Prices.** The service owns the price list and sends it in every `ok` reply as `rates`
+//! (micro-credits per unit). [`apply_rates`] makes `host_rates` that list, after the reply is
+//! read and before `last_id` moves; an empty or absent list changes nothing. On a hosted
+//! executor ([`UsageSettings::hosted`]) a model without a price is refused before it computes
+//! ([`crate::billing::ensure_ai_priced`]).
+//!
 //! **Credits.** The executor counts credits as `f64`, the ledger as whole micro-credits. The one
 //! conversion is [`micro_of`] and [`credits_of`]: nearest micro, 1 credit = 1 000 000 micro.
 //!
@@ -93,6 +99,14 @@ pub struct Grant {
     pub micro: u64,
 }
 
+/// The price in force now of one priced name: an AI model's name, or `link write`. The service
+/// sends it in micro-credits per unit, like every amount here.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UsageRate {
+    pub name: String,
+    pub micro_per_unit: u64,
+}
+
 /// The service's answer. A refusal has the HTTP status 400 or 404 and the same body shape.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
@@ -102,6 +116,9 @@ pub enum UsageReply {
         duplicates: u64,
         balance_micro: u64,
         grants: Vec<Grant>,
+        /// Absent from an older service, which sends no prices.
+        #[serde(default)]
+        rates: Vec<UsageRate>,
     },
     Refused {
         reason: String,
@@ -127,6 +144,13 @@ pub struct UsageSettings {
 }
 
 impl UsageSettings {
+    /// Whether this executor is hosted: its global config names a billing service and carries the
+    /// token to sync with. `false` before the config is set.
+    pub fn hosted() -> bool {
+        crate::config::try_global_config()
+            .is_some_and(|config| matches!(Self::from_config(&config), Ok(Some(_))))
+    }
+
     /// `Ok(None)` when `billing_url` is unset. `Err` says so when it is set without the
     /// executor's `internal_api_token`.
     pub fn from_config(config: &Ad4mConfig) -> Result<Option<Self>, String> {
@@ -198,6 +222,23 @@ pub fn apply_grant(did: &str, grant: &Grant) -> Result<bool> {
         crate::pubsub::mark_credits_dirty(did);
     }
     Ok(credited)
+}
+
+/// Makes `host_rates` the service's price list. A list replaces the table whole
+/// (`set_host_rates` is one transaction: it all lands or nothing does), because the service
+/// lists every name it prices and a name it does not list has no price. An empty list changes
+/// nothing: an older service sends none, and a service with no price yet must not wipe the
+/// operator's rates.
+pub fn apply_rates(rates: &[UsageRate]) -> Result<()> {
+    if rates.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(String, f64)> = rates
+        .iter()
+        .map(|rate| (rate.name.clone(), credits_of(rate.micro_per_unit)))
+        .collect();
+    db_backend().set_host_rates(&rows)?;
+    Ok(())
 }
 
 fn entry_of(row: &ComputeLogEntry) -> UsageEntry {
@@ -294,18 +335,20 @@ impl Syncer {
         let (status, text) = self.post(serde_json::to_string(&request)?).await?;
         let reply: UsageReply =
             serde_json::from_str(&text).map_err(|_| anyhow!("HTTP {status}: unreadable answer"))?;
-        let (counted, duplicates, balance_micro, grants) = match reply {
+        let (counted, duplicates, balance_micro, grants, rates) = match reply {
             UsageReply::Ok {
                 counted,
                 duplicates,
                 balance_micro,
                 grants,
-            } => (counted, duplicates, balance_micro, grants),
+                rates,
+            } => (counted, duplicates, balance_micro, grants, rates),
             UsageReply::Refused { reason } => {
                 return Err(anyhow!("the billing service refused the sync: {reason}"))
             }
         };
 
+        apply_rates(&rates)?;
         if let Some(last) = rows.last() {
             db.set_setting(LAST_ID_SETTING, &last.id.to_string())?;
         }

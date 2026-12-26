@@ -1559,3 +1559,37 @@ async fn a_chat_stream_ends_when_its_session_is_revoked() {
     assert_eq!(ended, Ok(None), "the stream's sender is dropped");
     forwarder.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_hosted_executor_refuses_an_unpriced_model_before_it_computes() {
+    init_test_db();
+    let _guard = DbSettingsGuard::set(true, &[("other-model".to_string(), 0.5)]);
+    let service = AIService::empty();
+    let billed = Some("did:key:billing-user".to_string());
+
+    // Hosted: the refusal is the price, not the missing model the compute would hit.
+    let hosted = crate::test_utils::HostedConfig::set(true);
+    let refused = service
+        .prompt_messages("unpriced-model".into(), Vec::new(), billed.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "model unpriced-model has no price on this host"
+    );
+    // A caller nobody bills (the main agent) is not refused for the price.
+    let unbilled = service
+        .prompt_messages("unpriced-model".into(), Vec::new(), None, None)
+        .await
+        .unwrap_err();
+    assert!(!unbilled.to_string().contains("has no price"), "{unbilled}");
+    drop(hosted);
+
+    // Self-hosted: the same call goes on to compute, and fails there.
+    let _self_hosted = crate::test_utils::HostedConfig::set(false);
+    let computed = service
+        .prompt_messages("unpriced-model".into(), Vec::new(), billed, None)
+        .await
+        .unwrap_err();
+    assert!(!computed.to_string().contains("has no price"), "{computed}");
+}
