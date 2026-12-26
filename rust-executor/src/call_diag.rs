@@ -8,6 +8,7 @@
 //! | `ws.open` / `ws.close` | debug | `api::ws_rpc` | every RPC socket |
 //! | `ws.pong-late` | warn | `api::ws_rpc` | a pong left the writer > 1 s after its ping arrived |
 //! | `rpc.slow` | warn | `api::ws_rpc` | an RPC took > 2 s or its reply / subscription update exceeded 1,000,000 bytes |
+//! | `rpc.error` | info | `api::ws_rpc` | an RPC that was neither slow nor large answered an error (`outcome=error:<code>`); at most 60 a minute per connection, the rest counted in the next line's `suppressed`; at most 10,000 a run, the last with `run_limit` |
 //! | `broadcast.slow` | warn | `perspectives` | `neighbourhood.sendBroadcast` took > 1 s |
 //! | `language.queue` | debug | `languages` | every 30 s per language with calls waiting |
 //! | `log.filter-set` / `log.filter-reverted` | warn / info | `log_filter` | `runtime.setLogFilter` and its end |
@@ -41,6 +42,13 @@ pub fn line(event: &str, fields: &[(&str, String)]) -> String {
         line.push_str(&field_value(value));
     }
     line
+}
+
+/// Whether the log filter writes a line at `level` under `target`, so a caller can keep a
+/// budget of lines for the ones that are written. Under test, every line is: `capture` keeps
+/// them all.
+pub fn enabled(level: log::Level, target: &str) -> bool {
+    cfg!(test) || log::log_enabled!(target: target, level)
 }
 
 /// Log `event` with `fields` at `level` under `target` (the caller's module).
