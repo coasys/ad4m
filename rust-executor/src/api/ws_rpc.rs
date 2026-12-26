@@ -198,6 +198,28 @@ pub(crate) struct ConnStats {
 /// fail at will, so a client in a retry loop would otherwise fill the host's log.
 const RPC_ERROR_LINES_PER_MINUTE: u32 = 60;
 
+/// How many `rpc.error` lines the executor writes in one run, over all connections: about
+/// 4 MB, under a tenth of a run's log file ([`MAX_FILE_BYTES`](crate::log_files::MAX_FILE_BYTES)).
+/// Many connections could otherwise fill the file, and the file drops every later line of
+/// the run, warnings and operator actions too.
+const RPC_ERROR_LINES_PER_RUN: u32 = 10_000;
+
+/// The `rpc.error` lines written in this run (see [`run_error_line`]).
+static RPC_ERROR_LINES_WRITTEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the run's budget `written` (at most [`RPC_ERROR_LINES_PER_RUN`]) has a line left.
+/// `Some(true)`: yes, and it is the last one, which says so (`run_limit`), so the lines do not
+/// stop without a trace. `Some(false)`: yes. `None`: the run's lines are spent.
+fn run_error_line(written: &std::sync::atomic::AtomicU32) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = written
+        .fetch_update(Relaxed, Relaxed, |n| {
+            (n < RPC_ERROR_LINES_PER_RUN).then_some(n + 1)
+        })
+        .ok()?;
+    Some(n + 1 == RPC_ERROR_LINES_PER_RUN)
+}
+
 /// One connection's `rpc.error` lines: when the current minute started, the lines written in
 /// it, and the lines suppressed since the last line written.
 #[derive(Debug, Default)]
@@ -1040,10 +1062,15 @@ impl Connection {
             let done = Instant::now();
             let total = done.saturating_duration_since(received);
             let line = rpc_event(total, response.len(), &outcome).and_then(|(level, event, reason)| {
-                let suppressed = if event == "rpc.error" { stats.error_line(done)? } else { 0 };
-                Some((level, event, reason, suppressed))
+                let (suppressed, last) = if event == "rpc.error" {
+                    let suppressed = stats.error_line(done)?;
+                    (suppressed, run_error_line(&RPC_ERROR_LINES_WRITTEN)?)
+                } else {
+                    (0, false)
+                };
+                Some((level, event, reason, suppressed, last))
             });
-            if let Some((level, event, reason, suppressed)) = line {
+            if let Some((level, event, reason, suppressed, last)) = line {
                 let (queued_ms, handler_ms, total_ms) =
                     rpc_timing(received, handler_started.get().copied(), done);
                 let mut fields = vec![
@@ -1059,6 +1086,9 @@ impl Connection {
                 ];
                 if suppressed > 0 {
                     fields.push(("suppressed", suppressed.to_string()));
+                }
+                if last {
+                    fields.push(("run_limit", RPC_ERROR_LINES_PER_RUN.to_string()));
                 }
                 fields.extend(model_fields);
                 // Where the store's share went: the SPARQL queries the call awaited (the
@@ -1144,6 +1174,16 @@ mod size_trigger_tests {
         // The next minute's first line carries the count, and the count starts again.
         assert_eq!(stats.error_line(start + Duration::from_secs(60)), Some(2));
         assert_eq!(stats.error_line(start + Duration::from_secs(61)), Some(0));
+    }
+
+    #[test]
+    fn rpc_error_lines_per_run() {
+        let written = std::sync::atomic::AtomicU32::new(RPC_ERROR_LINES_PER_RUN - 2);
+        assert_eq!(run_error_line(&written), Some(false));
+        // The last line of the run says so.
+        assert_eq!(run_error_line(&written), Some(true));
+        assert_eq!(run_error_line(&written), None);
+        assert_eq!(run_error_line(&written), None);
     }
 }
 
