@@ -1083,6 +1083,26 @@ pub trait ShapeResolver: Send + Sync {
         true
     }
 
+    /// How many members `shape`'s class has, when the store answers exactly
+    /// and cheaply: a ready scope index's count of *this shape's* members —
+    /// not a rule a changed class left behind, whose count is of another
+    /// membership. `None` when unknown — the class has no ready index the
+    /// shape can use — so a plan choice that needs the member side's size
+    /// must not guess.
+    fn member_count(&self, _shape: &ModelShape) -> Option<usize> {
+        None
+    }
+
+    /// How many link triples `parent` holds on `predicate` (all of them when
+    /// `None`), counted only up to `cap`: `cap` answers "at least `cap`",
+    /// since a plan bound needs no bigger number. It is an estimate for the
+    /// parent-scope plan, not a link count — no link guard applies, so a
+    /// caller that needs the links a read would see must not use it.
+    /// `None` when the store cannot say cheaply.
+    fn edge_count(&self, _parent: &str, _predicate: Option<&str>, _cap: usize) -> Option<usize> {
+        None
+    }
+
     fn get_shape(&self, class_name: &str) -> Result<std::sync::Arc<ModelShape>, anyhow::Error>;
 }
 

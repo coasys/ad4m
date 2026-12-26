@@ -73,6 +73,16 @@ pub(super) fn level_limits(query: &ModelQueryInput) -> Option<&Vec<usize>> {
     }
 }
 
+/// The most edges a parent may hold while a refused and uncounted class
+/// under it keeps the join: the join enumerates the parent's edges
+/// (~4 µs each), so within the bound it stays the cheap side whatever the
+/// member side's uncounted size; past it that member side is the smaller
+/// enumeration the probe was made for. A class the scope index counts
+/// members of needs no bound: it probes while the member side is under a
+/// tenth of the parent's edges (a probe row costs ~40 µs, a join edge
+/// ~4 µs).
+const PROBE_EDGE_LIMIT: usize = 256;
+
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
@@ -225,6 +235,13 @@ pub(super) fn instance_link_predicates(shape: &ModelShape) -> Vec<&str> {
     unique.into_iter().collect()
 }
 
+/// The `?predicate` filter hydration reads the shape's links under — a
+/// filter, not `VALUES`: see `predicate_in_filter`. On its own for a page
+/// the scope index gave, whose plan was never built.
+pub(super) fn instance_predicate_filter(shape: &ModelShape) -> String {
+    super::utils::predicate_in_filter(&instance_link_predicates(shape))
+}
+
 /// Cursor mode for the timestamp order: `HAVING` keeps rows strictly after
 /// the cursor's `(first timestamp, id)`, and `?source` breaks timestamp ties
 /// so the order is total and pages neither repeat nor skip rows.
@@ -263,10 +280,7 @@ pub(super) fn build_instance_sparql(
     let guard = LinkGuard::of(query);
     let selection = selection_of(&conformance, &where_extra);
 
-    let needed = instance_link_predicates(shape);
-
-    // A filter, not `VALUES`: see `predicate_in_filter`.
-    let predicate_filter = super::utils::predicate_in_filter(&needed);
+    let predicate_filter = instance_predicate_filter(shape);
 
     let pagination_suffix = if let Some(pg) = sparql_pagination {
         let mut suffix = String::new();
@@ -474,7 +488,7 @@ pub(super) fn created_at_query(
         Some(ids) => super::utils::values_or_str_filter("source", ids),
         None => format!("{conformance}\n{where_extra}"),
     };
-    let predicate_filter = super::utils::predicate_in_filter(&instance_link_predicates(shape));
+    let predicate_filter = instance_predicate_filter(shape);
     let links = hydrated_links(shape, query, &predicate_filter);
     format!(
         r#"SELECT DISTINCT ?source (MIN(?timestamp) AS ?_first_ts) WHERE {{
@@ -966,16 +980,40 @@ pub(super) fn build_query_patterns(
         }
     }
 
+    /// A single-edge parent scope test, kept in both its forms: the SPARQL
+    /// terms it emits (`subj`, `pred`, `filters`) and the (`id`,
+    /// `predicate`) the store counts its edges by — `None` when the scope's
+    /// predicate is a variable, so the count is of every edge the parent
+    /// holds.
+    struct ParentEdge {
+        subj: String,
+        pred: String,
+        filters: Vec<String>,
+        id: String,
+        predicate: Option<String>,
+    }
+
+    // A single-edge parent scope is a per-`?source` test: "`subj` reaches
+    // `?source` over `pred` through a link the guard admits". Whether it runs
+    // as a join (which binds `?source` to the parent's children) or a
+    // `FILTER EXISTS` probe per row the class side already produced is decided
+    // below, once `class_member` has said whether it binds `?source` at all —
+    // see the comment there.
+    let mut parent_edges: Vec<ParentEdge> = Vec::new();
+
     // Parent filter
     if let Some(ref parent) = query.parent {
         match parent {
             Scope::Raw { id, predicate } => {
                 if let (Ok(safe_id), Ok(safe_pred)) = (validate_iri(id), validate_iri(predicate)) {
                     let (subj, filter) = parent_subject(safe_id);
-                    let pred = format!("<{safe_pred}>");
-                    let guarded = guard.join("?_sr", &subj, &pred, "?source");
-                    conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
-                    conformance_patterns.extend(filter);
+                    parent_edges.push(ParentEdge {
+                        subj,
+                        pred: format!("<{safe_pred}>"),
+                        filters: filter.into_iter().map(|f| f.trim().to_string()).collect(),
+                        id: safe_id.to_string(),
+                        predicate: Some(safe_pred.to_string()),
+                    });
                 } else {
                     log::warn!(
                         "Parent scope matches nothing: invalid IRI in id='{}' or predicate='{}'",
@@ -996,10 +1034,13 @@ pub(super) fn build_query_patterns(
                 if let Some(ref f) = field {
                     if let Ok(safe_f) = validate_iri(f) {
                         let (subj, filter) = parent_subject(safe_id);
-                        let pred = format!("<{safe_f}>");
-                        let guarded = guard.join("?_sr", &subj, &pred, "?source");
-                        conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
-                        conformance_patterns.extend(filter);
+                        parent_edges.push(ParentEdge {
+                            subj,
+                            pred: format!("<{safe_f}>"),
+                            filters: filter.into_iter().map(|f| f.trim().to_string()).collect(),
+                            id: safe_id.to_string(),
+                            predicate: Some(safe_f.to_string()),
+                        });
                     } else {
                         log::warn!("Parent scope matches nothing: invalid IRI in field='{}'", f);
                         return matches_nothing();
@@ -1008,13 +1049,18 @@ pub(super) fn build_query_patterns(
                     let safe_model = escape_sparql_string(model);
                     let hash_model = format!("#{safe_model}");
                     let (subj, filter) = parent_subject(safe_id);
-                    let guarded = guard.join("?_sr", &subj, "?_parentPred", "?source");
-                    conformance_patterns
-                        .push(format!("    {subj} ?_parentPred ?source .{guarded}"));
-                    conformance_patterns.extend(filter);
-                    conformance_patterns.push(format!(
-                        "    FILTER(STRENDS(STR(?_parentPred), \"/{safe_model}\") || STRENDS(STR(?_parentPred), \"{hash_model}\"))",
+                    let mut filters: Vec<String> =
+                        filter.into_iter().map(|f| f.trim().to_string()).collect();
+                    filters.push(format!(
+                        "FILTER(STRENDS(STR(?_parentPred), \"/{safe_model}\") || STRENDS(STR(?_parentPred), \"{hash_model}\"))",
                     ));
+                    parent_edges.push(ParentEdge {
+                        subj,
+                        pred: "?_parentPred".to_string(),
+                        filters,
+                        id: safe_id.to_string(),
+                        predicate: None,
+                    });
                 }
             }
             Scope::Traverse {
@@ -1171,14 +1217,113 @@ pub(super) fn build_query_patterns(
 
     // The scan of an unindexed class is a last resort, and a parent scope has already narrowed
     // `?source` to one node's children, so there it costs more than it excludes.
-    let scoped_by_parent = !conformance_patterns.is_empty();
-    conformance_patterns.push(class_member(
+    let scoped_by_parent = !conformance_patterns.is_empty() || !parent_edges.is_empty();
+    let member = member_pattern(
         shape,
         guard,
         "?source",
         !scoped_by_parent,
-        resolver,
-    ));
+        resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)),
+    );
+
+    // `member_pattern` answers "" when nothing restricts the read (a
+    // Container, or a class with no marker and no property worth scanning) —
+    // then the parent edge join is what binds `?source` to the parent's
+    // children and it must stay a join. When the class side binds `?source`
+    // the join's role is only a test, and one cost rule decides it: the join
+    // enumerates every edge the parent holds through `pred` (~4 µs each; a
+    // root with a million children scans a million rows to select the few
+    // that are also members — measured ~4 s against 6 ms for the probe form
+    // there), the probe costs ~40 µs per member row, so it stands while the
+    // member rows are under a tenth of the parent's edges — the member side
+    // is then the smaller enumeration for sure.
+    //
+    // A class the scope index counts answers its member side exactly: it
+    // probes when `members * 10 < edges`, the parent's edge count capped at
+    // `10 * members + 1` — the bound that decides it costs at most the probe
+    // it enables (~150× faster was the join over a 30-edge parent than the
+    // probe of a 10k-member refused class, in `index_measure_tests`; a
+    // 200-member class under a 5-edge parent likewise keeps the ~20 µs
+    // join). The member test of a class the type index refuses is its
+    // direct triples — the case the probe was made for — but its row count
+    // is the thing no index answers, so it probes only under a parent the
+    // resolver counts past `PROBE_EDGE_LIMIT`. A parent that cannot be
+    // counted keeps the probe: the join over an uncountable parent is the
+    // read the probe exists to avoid. Everything else — an index-`GRAPH`
+    // member of unknown count, an unindexed class's link scan — keeps the
+    // join, which the read ran as before. Both keep every consumer's
+    // `?source` dedupe sound.
+    let member_binds_source = !member.text.trim().is_empty();
+    let probe = member_binds_source
+        && !parent_edges.is_empty()
+        && match resolver.and_then(|r| r.member_count(shape)) {
+            Some(members) => {
+                // The cost rule: the probe is ~40 µs a member row, the join
+                // ~4 µs a parent edge — probe while the member side is
+                // under a tenth of the edge side. `edge_count` is asked
+                // only up to the cap that decides it, so the check costs at
+                // most the probe it enables.
+                let bound = members.saturating_mul(10);
+                parent_edges.iter().all(|edge| {
+                    resolver
+                        .and_then(|r| {
+                            r.edge_count(
+                                &edge.id,
+                                edge.predicate.as_deref(),
+                                bound.saturating_add(1),
+                            )
+                        })
+                        .is_none_or(|edges| bound < edges)
+                })
+            }
+            None => {
+                member.direct_triples
+                    && parent_edges.iter().all(|edge| {
+                        resolver
+                            .and_then(|r| {
+                                r.edge_count(
+                                    &edge.id,
+                                    edge.predicate.as_deref(),
+                                    PROBE_EDGE_LIMIT + 1,
+                                )
+                            })
+                            .is_none_or(|edges| edges > PROBE_EDGE_LIMIT)
+                    })
+            }
+        };
+    if probe {
+        conformance_patterns.push(member.text);
+        for ParentEdge {
+            subj,
+            pred,
+            filters,
+            ..
+        } in parent_edges
+        {
+            let exists = guard.exists(&subj, &pred, "?source");
+            let mut test = format!("{subj} {pred} ?source .");
+            if !exists.is_empty() {
+                test.push_str(&exists);
+            }
+            for f in filters {
+                test.push_str(&format!(" {f}"));
+            }
+            conformance_patterns.push(format!("    FILTER EXISTS {{ {test} }}"));
+        }
+    } else {
+        for ParentEdge {
+            subj,
+            pred,
+            filters,
+            ..
+        } in parent_edges
+        {
+            let guarded = guard.join("?_sr", &subj, &pred, "?source");
+            conformance_patterns.push(format!("    {subj} {pred} ?source .{guarded}"));
+            conformance_patterns.extend(filters.into_iter().map(|f| format!("    {f}")));
+        }
+        conformance_patterns.push(member.text);
+    }
 
     // WHERE clause filters that can be pushed to SPARQL.
     let where_patterns = query
@@ -1257,6 +1402,18 @@ pub(super) fn class_member(
         allow_scan,
         resolver.is_none_or(|r| r.has_type_rule(&shape.target_class)),
     )
+    .text
+}
+
+/// The member side's pattern, and which side of the parent-scope plan
+/// decision it is.
+pub(super) struct MemberPattern {
+    /// The SPARQL that binds the member variable, or `""` when nothing
+    /// restricts the read.
+    pub(super) text: String,
+    /// `text` is the direct-triple membership test of a class the type index
+    /// has no rule for — the member form the parent-scope probe was made for.
+    pub(super) direct_triples: bool,
 }
 
 pub(super) fn member_pattern(
@@ -1265,13 +1422,24 @@ pub(super) fn member_pattern(
     subject: &str,
     allow_scan: bool,
     indexed: bool,
-) -> String {
+) -> MemberPattern {
+    let none = || MemberPattern {
+        text: String::new(),
+        direct_triples: false,
+    };
+    let direct_triples = |text: String| MemberPattern {
+        text,
+        direct_triples: true,
+    };
     // Container reads any node that holds children: it has no class, so no triple.
     if shape.target_class == super::builtin_classes::CONTAINER_URI {
-        return String::new();
+        return none();
     }
     if membership_triples(shape).is_empty() {
-        return unindexed_member(shape, guard, subject, allow_scan).unwrap_or_default();
+        return MemberPattern {
+            text: unindexed_member(shape, guard, subject, allow_scan).unwrap_or_default(),
+            direct_triples: false,
+        };
     }
     if !indexed {
         let guard = LinkGuard {
@@ -1283,13 +1451,13 @@ pub(super) fn member_pattern(
             shape.target_class
         );
         let Some(triples) = crate::perspectives::subject_classes_of::required_triples(shape) else {
-            return " FILTER(false)".into();
+            return direct_triples(" FILTER(false)".into());
         };
         let var = subject.replace(|c: char| !c.is_alphanumeric(), "_");
         let mut body = String::new();
         for (i, (p, v)) in triples.iter().enumerate() {
             if !emittable_iri(p) {
-                return " FILTER(false)".into();
+                return direct_triples(" FILTER(false)".into());
             }
             let pred = format!("<{p}>");
             let obj = format!("?_member_{var}_{i}");
@@ -1299,36 +1467,39 @@ pub(super) fn member_pattern(
                 let term = crate::perspectives::sparql_store::target_to_storage_term(value);
                 if let oxigraph::model::Term::NamedNode(n) = &term {
                     if !emittable_iri(n.as_str()) {
-                        return " FILTER(false)".into();
+                        return direct_triples(" FILTER(false)".into());
                     }
                 }
                 body.push_str(&format!(" FILTER(sameTerm({obj}, {term})) "));
             }
         }
-        return body;
+        return direct_triples(body);
     }
     let graph = if guard.status == Some(&LinkStatus::Shared) {
         SHARED_GRAPH
     } else {
         ALL_GRAPH
     };
-    match validate_iri(&shape.target_class) {
-        Ok(class) if emittable_iri(class) => {
-            format!("    GRAPH <{graph}> {{ {subject} a <{class}> }}")
-        }
-        // A class name that is not an absolute IRI is a term of the store all the same (the
-        // index writes it unchecked), so it is matched by its text.
-        Ok(class) => {
-            let var = format!(
-                "?_cls_{}",
-                subject.replace(|c: char| !c.is_alphanumeric(), "_")
-            );
-            format!(
-                "    GRAPH <{graph}> {{ {subject} a {var} }} FILTER(STR({var}) = \"{}\")",
-                escape_sparql_string(class)
-            )
-        }
-        Err(_) => "    FILTER(false)".to_string(),
+    MemberPattern {
+        text: match validate_iri(&shape.target_class) {
+            Ok(class) if emittable_iri(class) => {
+                format!("    GRAPH <{graph}> {{ {subject} a <{class}> }}")
+            }
+            // A class name that is not an absolute IRI is a term of the store all the same (the
+            // index writes it unchecked), so it is matched by its text.
+            Ok(class) => {
+                let var = format!(
+                    "?_cls_{}",
+                    subject.replace(|c: char| !c.is_alphanumeric(), "_")
+                );
+                format!(
+                    "    GRAPH <{graph}> {{ {subject} a {var} }} FILTER(STR({var}) = \"{}\")",
+                    escape_sparql_string(class)
+                )
+            }
+            Err(_) => "    FILTER(false)".to_string(),
+        },
+        direct_triples: false,
     }
 }
 
@@ -3739,5 +3910,296 @@ mod traverse_scope_tests {
         }))
         .expect("model scope");
         assert!(matches!(model, Scope::Model { .. }), "got {model:?}");
+    }
+}
+
+/// A single-edge parent scope (`Scope::Raw`, `Scope::Model`) tests whether the
+/// parent reaches `?source`. When the member side is the smaller enumeration
+/// for sure — a class the scope index counts at under a tenth of the
+/// parent's edges, or a refused class's direct-triple membership test under
+/// a parent whose edges pass the probe bound — that test is a `FILTER
+/// EXISTS` probe per member rather than a join enumerating the parent's
+/// whole child list — the read a class with few or no members under a
+/// million-child parent pays for. A class whose member side is not the
+/// smaller enumeration keeps the join, since the probe there is the
+/// per-member cost the join was avoiding, and a classless read keeps it
+/// because the edge is what binds `?source` to the children. A parent whose
+/// edge count cannot be read keeps the probe, for a counted class of any size
+/// and for a refused class.
+#[cfg(test)]
+mod parent_scope_tests {
+    use super::*;
+    use crate::perspectives::model_query::test_helpers::{flag, prop, shape};
+    use std::sync::Arc;
+
+    /// A resolver that reports no type rule for a class — the member side is
+    /// then the refused class's direct-triple test, the case the probe was
+    /// made for — and no member count and no edge count, so the probe
+    /// stands.
+    struct Refused;
+    impl ShapeResolver for Refused {
+        fn has_type_rule(&self, _: &str) -> bool {
+            false
+        }
+        fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+            Err(anyhow::anyhow!("no shape for {class}"))
+        }
+    }
+
+    /// A resolver that reports the class indexed, with the member count and
+    /// the parent's edge count it holds — the two numbers the cost rule
+    /// reads.
+    struct Counted {
+        members: usize,
+        edges: usize,
+    }
+    impl ShapeResolver for Counted {
+        fn member_count(&self, _: &ModelShape) -> Option<usize> {
+            Some(self.members)
+        }
+        fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {
+            Some(self.edges)
+        }
+        fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+            Err(anyhow::anyhow!("no shape for {class}"))
+        }
+    }
+
+    /// The class the `Refused` resolver refuses, with the counts it reports:
+    /// a counted member side decides the plan on its size whatever form the
+    /// member test takes.
+    struct RefusedCounted {
+        members: usize,
+        edges: usize,
+    }
+    impl ShapeResolver for RefusedCounted {
+        fn has_type_rule(&self, _: &str) -> bool {
+            false
+        }
+        fn member_count(&self, _: &ModelShape) -> Option<usize> {
+            Some(self.members)
+        }
+        fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {
+            Some(self.edges)
+        }
+        fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+            Err(anyhow::anyhow!("no shape for {class}"))
+        }
+    }
+
+    /// A refused class whose resolver also reports the parent's edge count —
+    /// or `None`, the parent it cannot count.
+    struct RefusedEdges(Option<usize>);
+    impl ShapeResolver for RefusedEdges {
+        fn has_type_rule(&self, _: &str) -> bool {
+            false
+        }
+        fn edge_count(&self, _: &str, _: Option<&str>, _: usize) -> Option<usize> {
+            self.0
+        }
+        fn get_shape(&self, class: &str) -> Result<Arc<ModelShape>, anyhow::Error> {
+            Err(anyhow::anyhow!("no shape for {class}"))
+        }
+    }
+
+    fn scoped_query() -> ModelQueryInput {
+        ModelQueryInput {
+            parent: Some(Scope::Raw {
+                id: "test://parent".to_string(),
+                predicate: "test://holds".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The scope edge plus its reifier checks, inside one `FILTER EXISTS`, for
+    /// each row a refused class's membership test produced.
+    #[test]
+    fn a_membered_class_probes_scope_membership_per_row() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let (conformance, _) = build_query_patterns(&s, &scoped_query(), Some(&Refused));
+
+        let probe = conformance
+            .lines()
+            .find(|l| l.contains("FILTER EXISTS { <test://parent> <test://holds> ?source ."))
+            .unwrap_or_else(|| {
+                panic!("the scope should probe membership per member:\n{conformance}")
+            });
+        assert!(
+            probe.contains(
+                "?_pv <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <test://parent> <test://holds> ?source )>>"
+            ),
+            "the scope link's reifier check belongs inside the probe: {probe}"
+        );
+        assert!(
+            !conformance.lines().any(|l| l
+                .trim_start()
+                .starts_with("<test://parent> <test://holds> ?source .")),
+            "the child-list join line must be gone:\n{conformance}"
+        );
+    }
+
+    /// `Scope::Model` is the same single edge once the field resolves.
+    #[test]
+    fn a_model_scope_probes_the_same_way() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let query = ModelQueryInput {
+            parent: Some(Scope::Model {
+                id: "test://parent".to_string(),
+                field: Some("test://holds".to_string()),
+                model: "Task".to_string(),
+            }),
+            ..Default::default()
+        };
+        let (conformance, _) = build_query_patterns(&s, &query, Some(&Refused));
+        assert!(
+            conformance.contains("FILTER EXISTS { <test://parent> <test://holds> ?source ."),
+            "{conformance}"
+        );
+    }
+
+    /// A read nothing restricts but the parent (no flag, no marker, no scan
+    /// allowed) keeps the join: the edge is what binds `?source` there.
+    #[test]
+    fn a_classless_read_keeps_the_scope_join() {
+        let s = shape("Note", vec![prop("text", "test://text")]);
+        let (conformance, _) = build_query_patterns(&s, &scoped_query(), None);
+
+        assert!(
+            conformance.lines().any(|l| l
+                .trim_start()
+                .starts_with("<test://parent> <test://holds> ?source .")),
+            "without a member side the join is what binds ?source:\n{conformance}"
+        );
+        assert!(
+            !conformance.contains("FILTER EXISTS { <test://parent>"),
+            "a probe that binds nothing would answer nothing:\n{conformance}"
+        );
+    }
+
+    /// With `include_unverified` the guard is open and the probe is the bare
+    /// edge — no reifier check is asked for.
+    #[test]
+    fn an_open_guard_leaves_a_bare_edge_probe() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let mut query = scoped_query();
+        query.include_unverified = Some(true);
+        let (conformance, _) = build_query_patterns(&s, &query, Some(&Refused));
+        assert!(
+            conformance.contains("FILTER EXISTS { <test://parent> <test://holds> ?source . }"),
+            "the open guard should leave the bare edge inside the probe:\n{conformance}"
+        );
+    }
+
+    /// An indexed class whose member count is unknown keeps the join the
+    /// scope read ran as before — the probe is the per-member cost a large
+    /// class under a small parent must not pay.
+    #[test]
+    fn an_indexed_class_of_unknown_count_keeps_the_scope_join() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let (conformance, _) = build_query_patterns(&s, &scoped_query(), None);
+
+        assert!(
+            conformance.lines().any(|l| l
+                .trim_start()
+                .starts_with("<test://parent> <test://holds> ?source .")),
+            "the join stays while the member side is not known small:\n{conformance}"
+        );
+        assert!(
+            !conformance.contains("FILTER EXISTS { <test://parent>"),
+            "an uncounted indexed class must not probe per member:\n{conformance}"
+        );
+    }
+
+    /// A counted class keeps the join while its members are not under a
+    /// tenth of the parent's edges — the probe there is the per-member cost
+    /// the join was avoiding. The case a member-count bound alone got
+    /// wrong: 200 members under a parent of 5 edges probe ~8 ms where the
+    /// join costs ~20 µs, so the cost rule keeps the join — on the refused
+    /// class's direct-triple member test too, since the count answers what
+    /// the direct-triple heuristic was guessing at.
+    #[test]
+    fn a_class_counted_not_far_under_the_parents_edges_keeps_the_scope_join() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        let (conformance, _) = build_query_patterns(
+            &s,
+            &scoped_query(),
+            Some(&Counted {
+                members: 200,
+                edges: 5,
+            }),
+        );
+        assert!(
+            conformance.lines().any(|l| l
+                .trim_start()
+                .starts_with("<test://parent> <test://holds> ?source ."))
+                && !conformance.contains("FILTER EXISTS { <test://parent>"),
+            "200 members under 5 edges join:\n{conformance}"
+        );
+
+        let (conformance, _) = build_query_patterns(
+            &s,
+            &scoped_query(),
+            Some(&RefusedCounted {
+                members: 200,
+                edges: 5,
+            }),
+        );
+        assert!(
+            !conformance.contains("FILTER EXISTS { <test://parent>"),
+            "a counted class joins whatever form its member test takes:\n{conformance}"
+        );
+    }
+
+    /// A counted class probes while its members stay under a tenth of the
+    /// parent's edges — the member side is then the smaller enumeration for
+    /// sure. At exactly a tenth the join stays.
+    #[test]
+    fn a_class_counted_far_under_the_parents_edges_probes_scope_membership_per_row() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        for (edges, probes) in [(50, false), (51, true)] {
+            let (conformance, _) =
+                build_query_patterns(&s, &scoped_query(), Some(&Counted { members: 5, edges }));
+            assert_eq!(
+                conformance.contains("FILTER EXISTS { <test://parent>"),
+                probes,
+                "5 members under {edges} edges:\n{conformance}"
+            );
+        }
+    }
+
+    /// A refused and uncounted class keeps the join under a parent counted
+    /// within the probe's edge bound: its member side is the size no index
+    /// answers, and a bounded enumeration is the read not to pay a probe per
+    /// row for.
+    #[test]
+    fn a_refused_class_under_a_counted_small_parent_keeps_the_scope_join() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        for edges in [0, PROBE_EDGE_LIMIT] {
+            let (conformance, _) =
+                build_query_patterns(&s, &scoped_query(), Some(&RefusedEdges(Some(edges))));
+            assert!(
+                conformance.lines().any(|l| l
+                    .trim_start()
+                    .starts_with("<test://parent> <test://holds> ?source ."))
+                    && !conformance.contains("FILTER EXISTS { <test://parent>"),
+                "edges {edges}: a refused class under a bounded parent joins:\n{conformance}"
+            );
+        }
+    }
+
+    /// Past the edge bound — or with no count to take — the refused class
+    /// probes per member, the plan it always took.
+    #[test]
+    fn a_refused_class_under_a_big_parent_probes_scope_membership_per_row() {
+        let s = shape("Task", vec![flag("type", "test://type", "test://task")]);
+        for edges in [Some(PROBE_EDGE_LIMIT + 1), None] {
+            let (conformance, _) =
+                build_query_patterns(&s, &scoped_query(), Some(&RefusedEdges(edges)));
+            assert!(
+                conformance.contains("FILTER EXISTS { <test://parent> <test://holds> ?source ."),
+                "edges {edges:?}: a refused class under a big parent probes:\n{conformance}"
+            );
+        }
     }
 }

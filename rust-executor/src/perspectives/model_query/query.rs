@@ -21,8 +21,8 @@ use super::projection::resolve_projections;
 use super::relations::{resolve_includes_recursive, resolve_reverse_relations};
 use super::sparql_builder::{
     all_where_pushable, build_count_sparql, build_instance_sparql, created_at_query, ids_query,
-    level_limits, link_status_filter, local_status_filter, per_anchor_limit, proof_valid_filter,
-    LinkGuard, ANCHOR_VAR,
+    instance_predicate_filter, level_limits, link_status_filter, local_status_filter,
+    per_anchor_limit, proof_valid_filter, LinkGuard, ANCHOR_VAR,
 };
 use super::types::{
     InstanceQueryPlan, ModelQueryInput, ModelQueryResult, ModelShape, OrderDirection, Scope,
@@ -616,6 +616,42 @@ pub(super) async fn select_ids(
     Ok(Some(serde_json::from_str(&rows_json)?))
 }
 
+/// Phase two of a paged read: one hydration of whatever ids phase one (the
+/// pagination subquery, a level walk, or the scope index) settled on. `predicate_filter`
+/// limits the links read to the shape's own (see
+/// [`instance_predicate_filter`]); the caller's link-status, proof and
+/// `local` filters apply on top.
+async fn hydrate_ids(
+    stop: &EvalStop,
+    store: &SparqlStore,
+    shape: &ModelShape,
+    query_input: &ModelQueryInput,
+    predicate_filter: &str,
+    ordered_ids: &[String],
+) -> Result<Vec<Value>, Error> {
+    if ordered_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    // Every id the store answered, whatever its text: an id that cannot sit in `<…>`
+    // (a space, a quote) is matched by `STR`, escaped.
+    let source_constraint = values_or_str_filter("source", ordered_ids);
+    let local_status = local_status_filter(shape);
+    let link_status = link_status_filter(query_input.link_status.as_ref());
+    let proof_valid = proof_valid_filter(query_input.include_unverified);
+    let property_sparql = format!(
+        r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
+    {source_constraint}
+{predicate_filter}    ?source ?predicate ?target .
+    ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
+    FILTER(isIRI(?predicate))
+    ?_reifier <ad4m://ontology/author> ?author .
+    ?_reifier <ad4m://ontology/timestamp> ?timestamp .
+{link_status}{proof_valid}{local_status}}}"#
+    );
+    let result_json = store.query_async(stop, &property_sparql).await?;
+    Ok(serde_json::from_str(&result_json)?)
+}
+
 /// Inner implementation with recursion depth tracking.
 ///
 /// The `depth` parameter prevents infinite cycles when resolving nested
@@ -909,12 +945,19 @@ pub(super) async fn execute_model_query_inner(
         .map(|pg| pg.limit.is_some() || pg.offset.is_some())
         .unwrap_or(false);
 
-    let query_plan = build_instance_sparql(
-        shape,
-        query_input,
-        sparql_pagination.as_ref(),
-        Some(resolver),
-    );
+    // The scope index gives the page when the store applies the window and
+    // the query is one it answers exactly — asked before the fallback plan is
+    // built, so a page it serves pays neither the conformance plan nor the
+    // parent-edge count the plan's probe decision reads. The index does not
+    // page by a cursor, so a cursor query always takes the id phase.
+    let indexed = match &sparql_pagination {
+        Some(pg)
+            if window_pushed && anchor_limit.is_none() && walk.is_none() && keyset.is_none() =>
+        {
+            index_path::index_page(stop, store, shape, query_input, pg)?
+        }
+        _ => None,
+    };
 
     // Captures the source IRI order returned by the phase-1 pagination subquery
     // so we can restore it after hydration (which uses BTreeMap, alphabetical order).
@@ -924,56 +967,55 @@ pub(super) async fn execute_model_query_inner(
     // Cursor mode: size of the id page and its last `(first timestamp, id)`.
     let mut page_tail: Option<(usize, Option<(String, String)>)> = None;
 
-    let raw_results: Vec<Value> = match query_plan {
-        InstanceQueryPlan::Single(sparql) => {
-            let result_json = store.query_async(stop, &sparql).await?;
-            serde_json::from_str(&result_json)?
-        }
-        InstanceQueryPlan::TwoPhase {
-            pagination_subquery,
-            predicate_filter,
-        } => {
-            // Phase one either asks once, or walks a level at a time — the difference being where
-            // the ids come from. Phase two is the same either way: one hydration for whatever it
-            // settled on, which is what keeps a three-level walk to a single pass over records.
-            let ordered_ids: Vec<String> = match (&walk, walk_roots(query_input)) {
-                (Some(levels), Some((roots, predicate, direction))) => {
-                    walk_levels(
-                        stop,
-                        store,
-                        shape,
-                        query_input,
-                        resolver,
-                        sparql_pagination
-                            .as_ref()
-                            .expect("a walk forces the two-phase plan, which needs pagination"),
-                        roots,
-                        &predicate,
-                        direction,
-                        levels,
-                    )
-                    .await?
-                }
-                _ => {
-                    // The scope index gives the page when the store applies the
-                    // window and the query is one it answers exactly; otherwise
-                    // the SPARQL id phase does. The index does not page by a
-                    // cursor, so a cursor query always takes the id phase.
-                    let indexed = match &sparql_pagination {
-                        Some(pg)
-                            if window_pushed
-                                && anchor_limit.is_none()
-                                && walk.is_none()
-                                && keyset.is_none() =>
-                        {
-                            index_path::index_page(stop, store, shape, query_input, pg)?
-                        }
-                        _ => None,
-                    };
-                    if let Some(page) = indexed {
-                        index_total = page.total;
-                        page.ids
-                    } else {
+    let raw_results: Vec<Value> = if let Some(page) = indexed {
+        index_total = page.total;
+        pagination_source_order = Some(page.ids.clone());
+        hydrate_ids(
+            stop,
+            store,
+            shape,
+            query_input,
+            &instance_predicate_filter(shape),
+            &page.ids,
+        )
+        .await?
+    } else {
+        match build_instance_sparql(
+            shape,
+            query_input,
+            sparql_pagination.as_ref(),
+            Some(resolver),
+        ) {
+            InstanceQueryPlan::Single(sparql) => {
+                let result_json = store.query_async(stop, &sparql).await?;
+                serde_json::from_str(&result_json)?
+            }
+            InstanceQueryPlan::TwoPhase {
+                pagination_subquery,
+                predicate_filter,
+            } => {
+                // Phase one either asks once, or walks a level at a time — the difference being where
+                // the ids come from. Phase two is the same either way: one hydration for whatever it
+                // settled on, which is what keeps a three-level walk to a single pass over records.
+                let ordered_ids: Vec<String> = match (&walk, walk_roots(query_input)) {
+                    (Some(levels), Some((roots, predicate, direction))) => {
+                        walk_levels(
+                            stop,
+                            store,
+                            shape,
+                            query_input,
+                            resolver,
+                            sparql_pagination
+                                .as_ref()
+                                .expect("a walk forces the two-phase plan, which needs pagination"),
+                            roots,
+                            &predicate,
+                            direction,
+                            levels,
+                        )
+                        .await?
+                    }
+                    _ => {
                         let page_json = store.query_async(stop, &pagination_subquery).await?;
                         let mut page_results: Vec<Value> = serde_json::from_str(&page_json)?;
                         if let Some(n) = anchor_limit {
@@ -993,32 +1035,18 @@ pub(super) async fn execute_model_query_inner(
                             .filter_map(|r| r["source"].as_str().map(|s| s.to_string()))
                             .collect()
                     }
-                }
-            };
+                };
 
-            pagination_source_order = Some(ordered_ids.clone());
-
-            if ordered_ids.is_empty() {
-                vec![]
-            } else {
-                // Every id the store answered, whatever its text: an id that cannot sit in `<…>`
-                // (a space, a quote) is matched by `STR`, escaped.
-                let source_constraint = values_or_str_filter("source", &ordered_ids);
-                let local_status = local_status_filter(shape);
-                let link_status = link_status_filter(query_input.link_status.as_ref());
-                let proof_valid = proof_valid_filter(query_input.include_unverified);
-                let property_sparql = format!(
-                    r#"SELECT ?source ?predicate ?target ?author ?timestamp WHERE {{
-    {source_constraint}
-{predicate_filter}    ?source ?predicate ?target .
-    ?_reifier <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?source ?predicate ?target )>> .
-    FILTER(isIRI(?predicate))
-    ?_reifier <ad4m://ontology/author> ?author .
-    ?_reifier <ad4m://ontology/timestamp> ?timestamp .
-{link_status}{proof_valid}{local_status}}}"#
-                );
-                let result_json = store.query_async(stop, &property_sparql).await?;
-                serde_json::from_str(&result_json)?
+                pagination_source_order = Some(ordered_ids.clone());
+                hydrate_ids(
+                    stop,
+                    store,
+                    shape,
+                    query_input,
+                    &predicate_filter,
+                    &ordered_ids,
+                )
+                .await?
             }
         }
     };

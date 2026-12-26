@@ -2827,6 +2827,16 @@ fn consume_segment(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Arms the next [`SparqlStore::parent_edge_count`] on this thread to fire
+    /// the stop it counts under once its scan has counted past the armed row
+    /// — `Some(0)` at the first row — so a test ends the count mid-scan or
+    /// past its last chunk check rather than at entry.
+    pub(crate) static EDGE_COUNT_CANCEL_AT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl SparqlStore {
     /// Create a new SparqlStore.
     ///
@@ -3222,6 +3232,76 @@ impl SparqlStore {
             .rules()
             .get(super::scope_index::ClassId::of(class))
             .cloned()
+    }
+
+    /// The number of `shape`'s members in the scope index, when the index
+    /// knows them: the shape's own membership rule (see
+    /// [`ClassRule::from_shape`]) is still the class's installed rule, the
+    /// index still serves the shape's queries (see
+    /// [`index_serves`](super::model_query::index_path::index_serves)) — the
+    /// same bar `scope_index_ensure` sets — and its build is done. `None`
+    /// when no index answers for the shape: without the rule check, a class
+    /// that kept a rule the shape moved off would answer that other
+    /// membership's count, and the plan would pick the probe it sizes.
+    pub(crate) fn scope_member_count(&self, shape: &ModelShape) -> Option<usize> {
+        let rule = ClassRule::from_shape(shape)?;
+        if self.scope_index_rule(&rule.class).as_ref() != Some(&rule)
+            || self.scope_index_readiness(&rule) != Readiness::Ready
+            || !super::model_query::index_path::index_serves(shape, &rule)
+        {
+            return None;
+        }
+        self.scope_reader()
+            .count(&rule.class_scope())
+            .ok()
+            .map(|n| n.max(0) as usize)
+    }
+
+    /// How many link triples `parent` holds on `predicate` (all its link
+    /// triples when `predicate` is `None`), capped at `cap`: the scan stops
+    /// at `cap`, so the count is exact below it and `cap` at or past it. It
+    /// counts quads in `DefaultGraph` and does not apply the link guard —
+    /// an estimate for the parent-scope plan, not a link count. `None` when
+    /// the store fails the read, or the eval's stop fired: the plan treats
+    /// the parent as uncountable then, and the eval the plan builds reports
+    /// the stop.
+    pub(crate) fn parent_edge_count(
+        &self,
+        stop: &EvalStop,
+        parent: &str,
+        predicate: Option<&str>,
+        cap: usize,
+    ) -> Option<usize> {
+        let mut count: usize = 0;
+        for quad in self.store.quads_for_pattern(
+            Some(NamedNodeRef::new_unchecked(parent).into()),
+            predicate.map(NamedNodeRef::new_unchecked),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        ) {
+            if count.is_multiple_of(128) && stop.is_stopped() {
+                return None;
+            }
+            if quad.is_err() {
+                return None;
+            }
+            count += 1;
+            #[cfg(test)]
+            if EDGE_COUNT_CANCEL_AT
+                .with(|c| c.get())
+                .is_some_and(|armed| count > armed)
+            {
+                EDGE_COUNT_CANCEL_AT.with(|c| c.set(None));
+                stop.cancel();
+            }
+            if count >= cap {
+                break;
+            }
+        }
+        if stop.is_stopped() {
+            return None;
+        }
+        Some(count)
     }
 
     /// The scope index's rule epoch: raised each time a rule is installed.
