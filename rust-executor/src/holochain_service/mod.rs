@@ -75,10 +75,18 @@ pub struct LocalConductorConfig {
     pub use_proxy: bool,
     pub use_local_proxy: bool,
     pub use_mdns: bool,
+    /// Whether the conductor publishes the ops its cells write to the DHT. Read once, when the
+    /// conductor starts. See `Ad4mConfig::hc_publish`.
+    #[serde(default = "default_publish")]
+    pub publish: bool,
     pub proxy_url: String,
     pub bootstrap_url: String,
     pub relay_url: Option<String>,
     pub app_port: u16,
+}
+
+fn default_publish() -> bool {
+    true
 }
 
 impl LocalConductorConfig {
@@ -97,6 +105,7 @@ impl LocalConductorConfig {
             use_proxy: config.hc_use_proxy.unwrap_or(true),
             use_local_proxy: config.hc_use_local_proxy.unwrap_or(false),
             use_mdns: config.hc_use_mdns.unwrap_or(false),
+            publish: config.hc_publish.unwrap_or(true),
             proxy_url: config.hc_proxy_url.clone().unwrap_or_default(),
             bootstrap_url: config.hc_bootstrap_url.clone().unwrap_or_default(),
             relay_url: config.hc_relay_url.clone(),
@@ -268,10 +277,6 @@ impl HolochainService {
     }
 
     pub async fn new(local_config: LocalConductorConfig) -> Result<HolochainService, AnyError> {
-        // Resolve the relay_url once. Precedence: use_proxy → explicit
-        // relay_url → default. CodeRabbit review PR #907 finding #4.
-        let resolved_relay_url = resolve_relay_url(&local_config);
-
         // The conductor config is always constructed in code from
         // LocalConductorConfig. Nothing in AD4M has ever written a
         // conductor_config.yaml into conductor_path, so the old
@@ -286,22 +291,7 @@ impl HolochainService {
         config.data_root_path = Some(data_root_path);
         config.admin_interfaces = None;
 
-        let mut network_config = NetworkConfig {
-            bootstrap_url: Url2::parse(crate::runtime_service::effective_bootstrap_url(
-                local_config.use_bootstrap,
-                Some(local_config.bootstrap_url.as_str()),
-                &crate::runtime_service::active_seed(),
-            )),
-            ..NetworkConfig::default()
-        };
-
-        // HC 0.7.0 dropped NetworkConfig.signal_url — the signal-server
-        // concept was folded into bootstrap+relay. Old AD4M code set
-        // signal_url to a WS URL for direct peer signaling; under 0.7
-        // this responsibility moved to the iroh relay (relay_url).
-        network_config.relay_url = Url2::parse(resolved_relay_url.as_str());
-
-        config.network = network_config;
+        config.network = conductor_network_config(&local_config);
 
         // Apply unyt space override: the unyt DNA gets its own bootstrap,
         // relay, and auth material. All other DNAs use the AD4M defaults above.
@@ -1027,6 +1017,28 @@ impl HolochainService {
     }
 }
 
+/// The conductor-wide network config of `local_config`: bootstrap, relay and publishing.
+fn conductor_network_config(local_config: &LocalConductorConfig) -> NetworkConfig {
+    let mut network_config = NetworkConfig {
+        bootstrap_url: Url2::parse(crate::runtime_service::effective_bootstrap_url(
+            local_config.use_bootstrap,
+            Some(local_config.bootstrap_url.as_str()),
+            &crate::runtime_service::active_seed(),
+        )),
+        // `disable_publish` skips Holochain's publish workflow, whose queue grows with every op
+        // while no peer holds it. Gossip still moves the ops to any peer that joins. The field
+        // exists because `holochain` is built with `test_utils`.
+        disable_publish: !local_config.publish,
+        ..NetworkConfig::default()
+    };
+
+    // HC 0.7.0 dropped NetworkConfig.signal_url: the signal-server concept was folded into
+    // bootstrap+relay. Under 0.7 direct peer signalling is the iroh relay (relay_url).
+    // Precedence: use_proxy → explicit relay_url → default (CodeRabbit review PR #907 finding #4).
+    network_config.relay_url = Url2::parse(resolve_relay_url(local_config).as_str());
+    network_config
+}
+
 /// Resolve the relay_url that HC 0.7's NetworkConfig requires.
 ///
 /// Precedence (matches pre-0.7 AD4M semantics):
@@ -1147,6 +1159,36 @@ fn redacted_config_for_log(config: &ConductorConfig) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{conductor_network_config, LocalConductorConfig};
+
+    fn local_config_from(hc_publish: Option<bool>) -> LocalConductorConfig {
+        let mut ad4m = crate::config::Ad4mConfig::unprepared();
+        ad4m.app_data_path = Some("/tmp/ad4m-publish-test".to_string());
+        ad4m.hc_publish = hc_publish;
+        LocalConductorConfig::from_ad4m_config(&ad4m, "pw".to_string())
+    }
+
+    /// Publishing is on unless `hc_publish` says false, so a node with peers is unchanged.
+    #[test]
+    fn publish_is_on_unless_the_config_turns_it_off() {
+        assert!(local_config_from(None).publish);
+        assert!(local_config_from(Some(true)).publish);
+        assert!(!local_config_from(Some(false)).publish);
+    }
+
+    /// The setting reaches the conductor's network config: `disable_publish` is the inverse of
+    /// `publish`, and nothing else in the network config moves.
+    #[test]
+    fn the_conductor_network_config_disables_publish_only_when_asked() {
+        let on = conductor_network_config(&local_config_from(None));
+        let off = conductor_network_config(&local_config_from(Some(false)));
+        assert!(!on.disable_publish);
+        assert!(off.disable_publish);
+        assert_eq!(on.bootstrap_url, off.bootstrap_url);
+        assert_eq!(on.relay_url, off.relay_url);
+        assert!(!off.disable_gossip && !off.disable_bootstrap);
+    }
+
     /// A3: the hc-auth credential in a space override never reaches the log line.
     #[test]
     fn the_logged_conductor_config_has_no_auth_material() {
@@ -1342,6 +1384,7 @@ mod tests {
             use_proxy: false,
             use_local_proxy: false,
             use_mdns: false,
+            publish: true,
             proxy_url: "ws://localhost:4444".into(),
             bootstrap_url: "http://localhost:4445".into(),
             relay_url: None,
@@ -1439,6 +1482,7 @@ mod tests {
             use_proxy: false,
             use_local_proxy: false,
             use_mdns: false,
+            publish: true,
             proxy_url: "ws://localhost:4444".into(),
             bootstrap_url: "http://localhost:4445".into(),
             relay_url: None,
@@ -1516,6 +1560,7 @@ mod tests {
             use_proxy: false,
             use_local_proxy: false,
             use_mdns: false,
+            publish: true,
             proxy_url: "ws://localhost:4444".into(),
             bootstrap_url: "http://localhost:4445".into(),
             relay_url: None,

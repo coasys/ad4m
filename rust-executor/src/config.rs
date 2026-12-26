@@ -96,6 +96,12 @@ pub struct Ad4mConfig {
     pub hc_app_port: Option<u16>,
     pub hc_use_local_proxy: Option<bool>,
     pub hc_use_mdns: Option<bool>,
+    /// Whether the Holochain conductor publishes the ops its cells write to the DHT (default
+    /// true). Set false on a host whose spaces have no remote peer, such as a fully hosted
+    /// multi-user executor: with no peer to confirm an op, Holochain keeps selecting every op
+    /// for publish again, and that work grows with each write. Gossip still delivers the ops to a
+    /// peer that joins later. Read when the conductor starts; a change needs a restart.
+    pub hc_publish: Option<bool>,
     pub hc_use_proxy: Option<bool>,
     pub hc_use_bootstrap: Option<bool>,
     pub hc_proxy_url: Option<String>,
@@ -800,6 +806,7 @@ impl Ad4mConfig {
             hc_app_port: None,
             hc_use_local_proxy: None,
             hc_use_mdns: None,
+            hc_publish: None,
             hc_use_proxy: None,
             hc_use_bootstrap: None,
             hc_proxy_url: None,
