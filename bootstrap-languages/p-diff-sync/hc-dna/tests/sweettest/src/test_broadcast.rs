@@ -53,7 +53,9 @@ async fn test_commit_announces_only_flushed_revisions() {
                 Ok(hash) => {
                     committed.insert(hash);
                 }
-                Err(_) => failed_commits += 1,
+                // Only a commit that lost the race for the chain head may fail.
+                Err(e) if format!("{e:?}").contains("HeadMoved") => failed_commits += 1,
+                Err(e) => panic!("a commit failed for another reason: {e:?}"),
             }
         }
 
