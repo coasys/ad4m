@@ -44,6 +44,13 @@ pub fn line(event: &str, fields: &[(&str, String)]) -> String {
     line
 }
 
+/// Whether the log filter writes a line at `level` under `target`, so a caller can keep a
+/// budget of lines for the ones that are written. Under test, every line is: `capture` keeps
+/// them all.
+pub fn enabled(level: log::Level, target: &str) -> bool {
+    cfg!(test) || log::log_enabled!(target: target, level)
+}
+
 /// Log `event` with `fields` at `level` under `target` (the caller's module).
 pub fn emit(level: log::Level, target: &str, event: &str, fields: &[(&str, String)]) {
     let line = line(event, fields);

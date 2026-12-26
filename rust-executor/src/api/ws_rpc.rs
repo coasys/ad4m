@@ -1063,6 +1063,10 @@ impl Connection {
             let total = done.saturating_duration_since(received);
             let line = rpc_event(total, response.len(), &outcome).and_then(|(level, event, reason)| {
                 let (suppressed, last) = if event == "rpc.error" {
+                    // A line the filter hides spends no budget and keeps the count.
+                    if !crate::call_diag::enabled(level, module_path!()) {
+                        return None;
+                    }
                     let suppressed = stats.error_line(done)?;
                     (suppressed, run_error_line(&RPC_ERROR_LINES_WRITTEN)?)
                 } else {

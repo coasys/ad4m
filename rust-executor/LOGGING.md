@@ -162,7 +162,8 @@ connection writes at most 60 `rpc.error` lines a minute. The rest are counted, a
 next line written carries the count as `suppressed=<n>`. Over all connections, one
 run writes at most 10,000 `rpc.error` lines (about 4 MB, under a tenth of a run's
 50 MiB log file), so failed calls cannot fill the file and push out the warnings and
-operator actions after them. The last of them carries `run_limit=10000`. The `method` field of both
+operator actions after them. The last of them carries `run_limit=10000`. Both budgets count only lines the filter
+writes: while `ws_rpc` is below info, failed calls spend nothing and keep the count. The `method` field of both
 lines holds at most 64 bytes, because a caller can send any name. `kind=response` is an ordinary
 reply; `kind=initial` is a live-query opening reply. Sizes are serialized UTF-8
 wire-envelope bytes, not just the embedded result JSON.
