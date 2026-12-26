@@ -2,7 +2,8 @@
 //!
 //! A diff from a neighbourhood is untrusted: the link language does not bind
 //! `LinkExpression.author` to whoever committed it. `diff_from_link_language`
-//! passes every diff through [`retain_ingestible`] and then writes it with
+//! passes the additions and the removals through [`retain_ingestible`], and
+//! then writes the diff with
 //! [`SparqlStore::add_remote_link`] / [`SparqlStore::remove_remote_link`],
 //! and decorates and publishes only what those applied, so no reader
 //! (model_query, Prolog, raw SPARQL, `query_links`, flows) sees what is
@@ -10,12 +11,20 @@
 //!
 //! ```text
 //! link language ─► dedup ─► retain_ingestible ─► add/remove_remote_link ─► prolog / pubsub
-//!                           └ addition: verdict   └ addition or removal: link not
-//!                             not `invalid`         stored as Local (checked and
-//!                                                   written under one store lock)
+//!                           └ addition or       └ addition or removal: link not
+//!                             removal: verdict    stored as Local (checked and
+//!                             not `invalid`       written under one store lock)
 //! ```
 //!
-//! Removals of Shared links are not checked for authority here.
+//! What is checked: a removal must carry a proof of the link it removes that
+//! holds (its signature verifies against its `author`'s key, and the signer's
+//! key log does not rule the key out). A removal with an empty, malformed or
+//! mismatched proof removes nothing. A removal whose signer cannot be checked
+//! yet (`cantCheck`) is applied, as such an addition is stored.
+//!
+//! What is not checked: who sent the diff. A removal that carries the
+//! genuine, validly signed link is applied, whoever committed it. Binding a
+//! removal to its committer needs the committer's signature on the diff.
 
 use super::monotonic::RetractionEffects;
 use super::perspective_instance::{touches_shape, PerspectiveInstance};
@@ -27,14 +36,16 @@ use crate::types::{LinkExpression, PerspectiveDiff};
 use anyhow::Error as AnyError;
 use std::sync::PoisonError;
 
-/// Drop from a remote diff every addition whose verdict is `invalid`: its
-/// proof does not verify against its own `author`, or the signer's key log
-/// rules the key out. A `cantCheck` link stays (its signer's log is not
-/// known yet; the store re-checks it once it is), and so does a `flagged`
-/// one: both are stored with that verdict, and logic reads count neither.
+/// Drop from a remote diff's additions, or its removals, every link whose
+/// verdict is `invalid`: its proof does not verify against its own `author`,
+/// or the signer's key log rules the key out. A `cantCheck` link stays (its
+/// signer's log is not known yet; the store re-checks it once it is), and so
+/// does a `flagged` one: both are stored with that verdict, and logic reads
+/// count neither. The same rule for removals means a link stored with such a
+/// verdict can still be removed by its own proof.
 /// The caller fills the key map first ([`crate::identity::prepare_link_signers`]).
-pub(crate) fn retain_ingestible(additions: &mut Vec<LinkExpression>) {
-    additions.retain(|link| {
+pub(crate) fn retain_ingestible(links: &mut Vec<LinkExpression>) {
+    links.retain(|link| {
         let verdict = link.check().verdict;
         let invalid = matches!(verdict, LinkVerdict::Invalid(_));
         if invalid {
