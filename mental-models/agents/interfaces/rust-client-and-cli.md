@@ -12,13 +12,15 @@
 
 A plaintext executor that is not on loopback is refused before a credential is sent, unless `--allow-insecure-remote` is set. `ad4m log` reads `ad4m.log` in the executor's data folder (`~/.ad4m`; `~/.ad4m-staging` or `~/.ad4m-dev` for a CLI of another universe) and does not open a socket. The CLI's own folders (`~/.ad4m-cli`, `~/.ad4m-publish`, the token folder `ad4m-connect`) take the same `-staging` / `-dev` suffix.
 
-Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime`, `expression`) use the token in this order:
+Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime`, `expression`, `tui`) use the token in this order:
 
 1. With `--admin-credential`, the CLI uses it as the token (operator).
 2. `--no-capability` sends no token.
 3. Otherwise the command sends the token stored for that URL under the seed the executor reports now: an anonymous `runtime.info` reads it before the stored key is looked up, so a URL that moved to another universe sends none. `agent lock`, `agent unlock` and `agent generate` send it when one is stored, and send none when it is not. Any other command on loopback sends none when nothing is stored. A remote command with nothing stored stops and tells the operator to run `ad4m login`.
 
 `ad4m unyt` commands that open an executor do not use that stored token. `status`, `agent-key`, and `request-proof` stop before the token is read unless `--admin-credential` or `--no-capability` is set. `join` and `reset` require `--admin-credential`; `reset` then deletes the host account and local session, and its flow is in [Billing and hosting](../executor/services/billing-and-hosting.md). `host-signup`, `verify-email`, `login`, and `delete-host` talk only to the hosting index.
+
+`ad4m tui` opens full-screen admin screens over one `Ad4mClient`: executor status, Unyt, perspectives, the links of one perspective, and settings.
 
 `ad4m-executor`:
 
@@ -43,6 +45,7 @@ Other commands (`agent`, `languages`, `perspectives`, `neighbourhoods`, `runtime
 - [cli/src/ad4m.rs](../../../cli/src/ad4m.rs): the `ad4m` binary.
 - [cli/src/login.rs](../../../cli/src/login.rs): `login`, `credential_transport`, `stored_token`, `verified_token`.
 - [cli/src/startup.rs](../../../cli/src/startup.rs): `data_path`, `clear_login_state`, `reset_executor_port` (the `ad4m` side of `init --reset`).
+- [cli/src/tui.rs](../../../cli/src/tui.rs), [cli/src/tui/admin.rs](../../../cli/src/tui/admin.rs): `ad4m tui`.
 - [cli/src/unyt.rs](../../../cli/src/unyt.rs): the Unyt host session (`session_path`, `AD4M_HOSTING_SESSION`) and its provision caches (`remove_saved_session`).
 - [cli/src/ad4m_executor.rs](../../../cli/src/ad4m_executor.rs), [cli/src/run_config.rs](../../../cli/src/run_config.rs): the `ad4m-executor` binary.
 - [cli/src/identity.rs](../../../cli/src/identity.rs): `init_with_operator`, `claim`, `link_code`, `rekey`, `admin_credential`.
