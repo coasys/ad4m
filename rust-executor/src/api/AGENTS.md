@@ -529,7 +529,7 @@ them against those two guards.
   (`src/events.rs`); there is no default audience. Wire names live in `Topic::as_str` only;
   `events_ws::event_specs()` is keyed by `Topic`. A socket's stream
   (`events_ws::build_event_stream`) delivers an event when `Session::may_receive` and
-  `event_interest::wants` (the watch, keyed by `Topic`) hold, as `events_ws::wire_message`.
+  `event_interest::wants` (the watch, keyed by `Topic`) hold, as `events_ws::wire_message`. The event builds its JSON once (`Event::wire`, a `WireCache`); every socket copies that text. A copy of an event with a new `payload` must reset `wire` before the first send.
 - `Audience = Everyone | Dids(Vec<String>) | Operator | DidsAndOperator(Vec<String>)`. `may_receive`
   needs both: the session is in the audience (everyone, `Session::acts_as_did` is one of the DIDs,
   for `Operator` the operator principal only, for `DidsAndOperator` either of the two, once; a grant acts as its agent, the operator as the main agent it owns),
