@@ -80,5 +80,18 @@ async fn the_file_storage_alias_reaches_the_seeds_language_and_names_its_urls() 
         address
     );
 
+    controller
+        .set_language_name(FILE_STORAGE_ALIAS, "files by alias")
+        .await;
+    assert_eq!(
+        controller.get_language_name(FILE_STORAGE_ALIAS).await,
+        "files by alias"
+    );
+    assert_eq!(
+        controller.get_language_name(&address).await,
+        "files by alias",
+        "the name is stored under the resolved address"
+    );
+
     controller.set_runtime_for_test(&address, None).await;
 }
