@@ -38,9 +38,9 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
   metric (a rule with `params` narrows to those series), and live only in `scripts/perf/thresholds.json`; a ceiling or floor
   fails at any history. With fewer than 3 earlier runs, the factor rule only
   reports. Values with different `params` (such as another LLM
-  model) never compare. A regressed run stays out of later baselines.
-  `scripts/perf/check --job J --accept <run_id>` takes it as the new normal: it
-  resets the baseline, so later runs compare only with it and the runs after it.
+  model) never compare. A regressed run stays out of later baselines. So does a run of any branch other than `dev`: `record` writes `branch` (`--branch`, else `$CIRCLE_BRANCH`), and `check` judges every run against the dev runs only. A record with no `branch` (written before the field) counts as a dev run.
+  `scripts/perf/check --job J --accept <run_id>` takes a dev run (or a record with no `branch`) as the new normal: it
+  resets the baseline, so later runs compare only with it and the runs after it. A run of another branch is refused: only a dev run can become the baseline. An accepted marker already written for a non-dev run does not move the cutoff. A run whose records include status `failed` is refused: the nightly `perf_finish` writes `failed` when the test steps failed and `passed` when they passed, before `check`, so a run `check` found regressed has status `passed` and can be accepted.
 - **What each job measures.**
   - `integration-tests-sfu`: every scenario writes `$PERF_RESULTS_DIR/sfu-<id>.json`
     (`tests/js/helpers/sfu/perf.ts`), and the step adds `sfu.suite.duration_ms`.
