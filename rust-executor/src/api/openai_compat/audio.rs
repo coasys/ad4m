@@ -93,6 +93,7 @@ pub async fn transcriptions(
         check_compute_credits(agent_did)
             .map_err(|_| OpenAIError::insufficient_quota("Insufficient compute credits"))?;
     }
+    super::passthrough::require_priced(&auth, &model_id)?;
     crate::hosting::meter::count_ai_run(auth.user_did());
 
     let started = std::time::Instant::now();

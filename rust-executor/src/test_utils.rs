@@ -274,3 +274,28 @@ pub fn granted_token(auth: crate::agent::capabilities::AuthInfo) -> String {
         .expect("the test wallet signs and the test database stores the grant")
         .0
 }
+
+/// The global config of a hosted executor (`billing_url` and the instance token set) or of a
+/// self-hosted one; the previous config is back on drop, even if the test panics.
+pub struct HostedConfig(Option<Ad4mConfig>);
+
+impl HostedConfig {
+    pub fn set(hosted: bool) -> Self {
+        let previous = crate::config::try_global_config();
+        let mut config = Ad4mConfig::default();
+        if hosted {
+            config.billing_url = Some("http://billing.test".into());
+            config.internal_api_token = Some("instance-token".into());
+        }
+        set_global_config(config);
+        HostedConfig(previous)
+    }
+}
+
+impl Drop for HostedConfig {
+    fn drop(&mut self) {
+        *crate::config::GLOBAL_AD4M_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = self.0.take();
+    }
+}

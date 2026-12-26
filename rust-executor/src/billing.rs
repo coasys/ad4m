@@ -147,6 +147,7 @@ pub fn bill_ai_operation(
         rate_key,
         endpoint_id,
         rate,
+        ..
     } = AiRate::of(model_id)?;
 
     let cost = unit_count as f64 * rate;
@@ -189,11 +190,12 @@ pub fn bill_ai_operation(
 }
 
 /// What a unit of an AI model costs: `host_rates` keyed by the model's name (by `model_id`
-/// when the model has no row), 0 when the operator has not priced it.
+/// when the model has no row). `priced` is false when there is no row: `rate` is then 0.
 struct AiRate {
     rate_key: String,
     endpoint_id: Option<String>,
     rate: f64,
+    priced: bool,
 }
 
 impl AiRate {
@@ -205,12 +207,44 @@ impl AiRate {
             Some(model) => (model.name, Some(model.endpoint_id)),
             None => (model_id.to_string(), None),
         };
-        let rate = db.get_host_rate(&rate_key)?.unwrap_or(0.0);
+        let row = db.get_host_rate(&rate_key)?;
         Ok(AiRate {
             rate_key,
             endpoint_id,
-            rate,
+            rate: row.unwrap_or(0.0),
+            priced: row.is_some(),
         })
+    }
+}
+
+/// An AI model with no `host_rates` row, refused by [`ensure_ai_priced`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpricedModel(pub String);
+
+impl std::fmt::Display for UnpricedModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "model {} has no price on this host", self.0)
+    }
+}
+
+impl std::error::Error for UnpricedModel {}
+
+/// The one rule for a model with no price: on a hosted executor
+/// ([`crate::usage::UsageSettings::hosted`]) it is refused, so the operator never computes what
+/// [`bill_ai_operation`] would bill at 0. A self-hosted executor leaves it free. Call it before
+/// any compute of a billed AI call; the error is an [`UnpricedModel`]. A rate of 0 is a price:
+/// that model is free on purpose.
+pub fn ensure_ai_priced(model_id: &str) -> Result<(), anyhow::Error> {
+    if !crate::usage::UsageSettings::hosted() {
+        return Ok(());
+    }
+    let AiRate {
+        rate_key, priced, ..
+    } = AiRate::of(model_id)?;
+    if priced {
+        Ok(())
+    } else {
+        Err(UnpricedModel(rate_key).into())
     }
 }
 
@@ -330,5 +364,66 @@ mod closed_db_tests {
         let billed =
             super::bill_ai_operation("did:key:z6MkClosedDbRate", "model", "chat", 10, "tokens");
         assert!(billed.is_err());
+    }
+}
+
+#[cfg(test)]
+mod unpriced_model_tests {
+    use crate::billing::test_seam;
+    use crate::test_utils::HostedConfig;
+
+    const DID: &str = "did:key:z6MkUnpriced";
+
+    fn rates(rates: &[(&str, f64)]) {
+        crate::test_utils::ensure_test_db();
+        let rows: Vec<(String, f64)> = rates.iter().map(|(n, r)| (n.to_string(), *r)).collect();
+        crate::db_backend::db_backend()
+            .set_host_rates(&rows)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_hosted_executor_refuses_a_model_with_no_price() {
+        let _config = HostedConfig::set(true);
+        rates(&[("other-model", 0.5)]);
+        let refused = super::ensure_ai_priced("unpriced-model").unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "model unpriced-model has no price on this host"
+        );
+    }
+
+    #[test]
+    fn a_hosted_executor_bills_a_priced_model_at_its_rate() {
+        let _config = HostedConfig::set(true);
+        rates(&[("priced-model", 0.5)]);
+        test_seam::reset();
+        test_seam::force_result(test_seam::ForcedResult::Success);
+
+        super::ensure_ai_priced("priced-model").unwrap();
+        super::bill_ai_operation(DID, "priced-model", "ai_prompt", 10, "tokens").unwrap();
+
+        let calls = test_seam::calls();
+        assert_eq!(calls.len(), 1);
+        assert!((calls[0].amount - 5.0).abs() < f64::EPSILON);
+        test_seam::reset();
+    }
+
+    #[test]
+    fn a_self_hosted_executor_leaves_a_model_with_no_price_free() {
+        let _config = HostedConfig::set(false);
+        rates(&[]);
+        super::ensure_ai_priced("unpriced-model").unwrap();
+        assert_eq!(
+            super::affordable_ai_units(DID, "unpriced-model").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_hosted_model_priced_at_zero_stays_free() {
+        let _config = HostedConfig::set(true);
+        rates(&[("free-model", 0.0)]);
+        super::ensure_ai_priced("free-model").unwrap();
     }
 }

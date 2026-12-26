@@ -298,6 +298,13 @@ pub struct ExecutorConfigFile {
     /// are not in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<crate::node::NodeConfigSection>,
+    /// Base URL of the platform's billing service (env `BILLING_URL`): the executor syncs its
+    /// compute log with it, with its `internal_api_token` as bearer. Unset: no sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_url: Option<String>,
+    /// The usage sync's settings. The token is not in it ([`ExecutorSecrets`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::UsageConfigSection>,
     /// AI endpoints registered at startup, by name. A key comes from the
     /// environment variable an entry's `api_key_env` names.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -669,6 +676,8 @@ impl ExecutorConfigFile {
             local_ai_device: self.local_ai_device,
             admin_credential: secrets.admin_credential.clone(),
             host: self.host.clone(),
+            billing_url: self.billing_url.clone(),
+            usage_interval_secs: self.usage.as_ref().and_then(|u| u.interval_secs),
             ..Ad4mConfig::unprepared()
         })
     }
@@ -690,6 +699,20 @@ mod tests {
             .to_ad4m_config(&ExecutorSecrets::default())
             .unwrap();
         assert_eq!(config.log_dir.as_deref(), Some("/data/adam/logs"));
+    }
+
+    /// `billing_url` reaches the executor's config; the old `usage.service_url` is refused.
+    #[test]
+    fn billing_url_reaches_the_executor_config() {
+        let config = parse(r#"{"billing_url": "https://billing.example"}"#)
+            .unwrap()
+            .to_ad4m_config(&ExecutorSecrets::default())
+            .unwrap();
+        assert_eq!(
+            config.billing_url.as_deref(),
+            Some("https://billing.example")
+        );
+        assert!(parse(r#"{"usage": {"service_url": "https://billing.example"}}"#).is_err());
     }
 
     /// The `host` section reaches the executor's config, and the settings file Coasys cloud

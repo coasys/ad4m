@@ -441,6 +441,20 @@ fn cap_cost(
     Ok(())
 }
 
+/// Refuses a billed caller a model with no price on a hosted executor, before any compute
+/// ([`crate::billing::ensure_ai_priced`]). Every `/v1` route that bills a model calls it.
+pub(super) fn require_priced(auth: &RequestContext, model_id: &str) -> Result<(), OpenAIError> {
+    if auth.user_did().is_none() {
+        return Ok(());
+    }
+    crate::billing::ensure_ai_priced(model_id).map_err(|e| {
+        match e.downcast_ref::<crate::billing::UnpricedModel>() {
+            Some(unpriced) => OpenAIError::model_not_supported(unpriced.to_string()),
+            None => OpenAIError::internal(format!("Could not read the model's price: {e}")),
+        }
+    })
+}
+
 /// For a caller who pays, check that its credits cover a prompt of `prompt_estimate`
 /// tokens of `model_id` and at least one token of answer, and return the tokens they buy.
 /// `Ok(None)`: the caller pays nothing. Every `/v1` completion path checks this before it
@@ -455,6 +469,7 @@ pub(super) fn afford_prompt(
     };
     check_compute_credits(agent_did)
         .map_err(|_| OpenAIError::insufficient_quota("Insufficient compute credits"))?;
+    require_priced(auth, model_id)?;
     crate::hosting::meter::count_ai_run(Some(agent_did));
     let affordable = affordable_ai_units(agent_did, model_id)
         .map_err(|e| OpenAIError::internal(format!("Could not read the credits: {e}")))?;

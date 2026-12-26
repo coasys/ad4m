@@ -123,6 +123,11 @@ macro_rules! ad4m_db_methods {
                 cost: f64,
                 credits_after: f64
             ) -> Ad4mDbResult<i64>;
+            fn compute_log_after(
+                &self,
+                after_id: i64,
+                limit: i64
+            ) -> Ad4mDbResult<Vec<ComputeLogEntry>>;
             fn get_compute_log(
                 &self,
                 agent_did: &str,
