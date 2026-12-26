@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use super::{PerspectiveInstance, SubscribedQuery};
 use crate::agent::{did_for_context, AgentContext};
 use crate::events::{Audience, Event, Topic};
+#[cfg(test)]
 use crate::pubsub::get_global_pubsub;
 
 /// A subscribe call named an id that a subscription on the perspective already has.
@@ -31,6 +32,56 @@ impl std::fmt::Display for SubscriptionIdTaken {
 }
 
 impl std::error::Error for SubscriptionIdTaken {}
+
+/// The identity of one registration in `subscribed_queries`, fresh for
+/// each `SubscribedQuery`. The id is the client's, and a dispose frees it
+/// for re-use while a previous open or a re-check that collected the
+/// entry is still in flight — a model open can wait on a run slot
+/// (`RECHECK_SLOTS`) after registering. A path that resolves the entry again after such a wait —
+/// an open's completion or cancellation cleanup (`open_subscription`), a
+/// re-check's commit (`check_subscribed_queries`) — compares this token,
+/// never the id alone.
+#[derive(Clone)]
+pub(super) struct Registration(Arc<()>);
+
+impl Registration {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    /// Whether `other` is this same registration.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The identity as it appears in a log line: the token's address.
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "registration@{:p}", Arc::as_ptr(&self.0))
+    }
+}
+
+/// Remove `id` from `queries` only when its entry is still `registration`.
+/// Cleanup that runs after its id was disposed and registered again must
+/// not take the replacement with it.
+fn remove_registration(
+    queries: &mut HashMap<String, SubscribedQuery>,
+    id: &str,
+    registration: &Registration,
+) {
+    if queries
+        .get(id)
+        .is_some_and(|q| q.registration.is(registration))
+    {
+        // The registration ends: a first eval still queued for a run slot
+        // ends with it, instead of taking a permit for a query nobody holds.
+        if let Some(stop) = queries.get_mut(id).and_then(|q| q.open_stop.take()) {
+            stop.cancel();
+        }
+        queries.remove(id);
+    }
+}
 
 impl PerspectiveInstance {
     /// Resync after a revision gap (`perspective.resyncSubscription`): the
@@ -58,12 +109,18 @@ impl PerspectiveInstance {
     /// newer revision a check already published. An `id` already registered on
     /// this perspective, by any connection, fails with [`SubscriptionIdTaken`]
     /// and registers nothing.
+    ///
+    /// The first result can be a wait (a model open queues for a run slot),
+    /// and the client may dispose the id and register it again meanwhile.
+    /// Completion and cancellation cleanup then act on this registration —
+    /// never on whatever entry the id holds by then.
     pub(super) async fn open_subscription(
         &self,
         id: String,
         query: SubscribedQuery,
         first_result: impl std::future::Future<Output = Result<String, AnyError>>,
     ) -> Result<(String, u64, String), AnyError> {
+        let registration = query.registration.clone();
         {
             let mut queries = self.subscribed_queries.lock().await;
             if queries.contains_key(&id) {
@@ -83,6 +140,7 @@ impl PerspectiveInstance {
         let mut unregister = UnregisterOnDrop {
             queries: self.subscribed_queries.clone(),
             id: Some(id.clone()),
+            registration: registration.clone(),
         };
         let first = first_result.await;
         // Disarm only with the lock held: a call dropped while it waits for the lock gets no
@@ -92,13 +150,15 @@ impl PerspectiveInstance {
         let result = match first {
             Ok(result) => result,
             Err(e) => {
-                queries.remove(&id);
+                remove_registration(&mut queries, &id, &registration);
                 return Err(e);
             }
         };
         Ok(match queries.get_mut(&id) {
-            Some(q) if q.revision > 0 => (id, q.revision, q.last_result.clone()),
-            Some(q) => {
+            Some(q) if q.registration.is(&registration) && q.revision > 0 => {
+                (id, q.revision, q.last_result.clone())
+            }
+            Some(q) if q.registration.is(&registration) => {
                 // A model trigger was built before this result existed;
                 // point it at the nodes of the first result, so an edit to
                 // an instance in it re-runs the query (#1237).
@@ -108,11 +168,14 @@ impl PerspectiveInstance {
                 q.last_result = result.clone();
                 (id, 0, result)
             }
-            None => (id, 0, result),
+            // Disposed and the id registered again while the first result
+            // computed: the entry is the replacement's. The dead open's reply
+            // carries its own result and leaves the replacement's state alone.
+            _ => (id, 0, result),
         })
     }
 
-    /// Publish one `query-subscription-update` event:
+    /// One `query-subscription-update` event:
     /// `{ perspectiveUuid, uuid, subscriptionId, revision, ... }`
     /// (`QuerySubscriptionUpdate`) plus the change (see [`result_delta`]).
     ///
@@ -124,14 +187,19 @@ impl PerspectiveInstance {
     /// ([`super::super::event_recipients`], read here): the query ran as the
     /// subscriber, so a co-owner does not get its results, and an agent that
     /// lost the perspective gets nothing more.
-    pub(crate) async fn send_delta_update(
+    ///
+    /// Sync — the broadcast's `send` needs no runtime, so
+    /// `check_subscribed_queries` builds and publishes it inside the
+    /// registry lock (a dispose in between would otherwise see the update
+    /// delivered to the id's new registration).
+    pub(super) fn delta_update_event(
         &self,
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
         revision: u64,
         mut payload: Map<String, Value>,
-    ) {
+    ) -> Event {
         payload.insert("perspectiveUuid".into(), json!(self.uuid));
         payload.insert("uuid".into(), json!(self.uuid));
         payload.insert("subscriptionId".into(), json!(subscription_id));
@@ -142,13 +210,35 @@ impl PerspectiveInstance {
             .into_iter()
             .filter(|owner| Some(owner) == subscriber.as_ref())
             .collect();
-        let event = Event::new(
+        Event::new(
             Topic::PerspectiveQuerySubscription,
             Audience::Dids(audience),
             Value::Object(payload),
         )
-        .for_connection(connection_id);
-        get_global_pubsub().await.publish_event(event);
+        .for_connection(connection_id)
+    }
+
+    /// Publish [`Self::delta_update_event`] — the event tests drive
+    /// directly (the production publish is inside the registry lock, so the
+    /// registration is checked once more at delivery).
+    #[cfg(test)]
+    pub(crate) async fn send_delta_update(
+        &self,
+        subscription_id: String,
+        connection_id: String,
+        subscriber: Option<String>,
+        revision: u64,
+        payload: Map<String, Value>,
+    ) {
+        get_global_pubsub()
+            .await
+            .publish_event(self.delta_update_event(
+                subscription_id,
+                connection_id,
+                subscriber,
+                revision,
+                payload,
+            ));
     }
 
     /// The subscriber of each live subscription (a managed agent's DID; `None` for the main
@@ -180,11 +270,42 @@ impl PerspectiveInstance {
             .await
     }
 
+    /// End the subscription the call that ran under `stop` opened — its own
+    /// registration only. A subscribe call cancelled as its open completed
+    /// disposes here (`perspectives_ws::subscribed`): its id may have been
+    /// disposed and registered again meanwhile, and the replacement is not
+    /// the dead call's to remove.
+    pub async fn dispose_opened_subscription(
+        &self,
+        stop: &crate::perspectives::sparql_store::EvalStop,
+        subscription_id: &str,
+        connection_id: &str,
+    ) -> bool {
+        self.dispose_where(|id, q| {
+            id == subscription_id
+                && q.connection == connection_id
+                && q.open_stop.as_ref().is_some_and(|s| s.is(stop))
+        })
+        .await
+            > 0
+    }
+
     async fn dispose_where(&self, matches: impl Fn(&str, &SubscribedQuery) -> bool) -> usize {
         let removed = {
             let mut queries = self.subscribed_queries.lock().await;
             let before = queries.len();
-            queries.retain(|id, q| !matches(id, q));
+            queries.retain(|id, q| {
+                let keep = !matches(id, q);
+                if !keep {
+                    // The registration ends: a first eval still queued for a
+                    // run slot ends with it, instead of taking a permit for a
+                    // query nobody holds.
+                    if let Some(stop) = q.open_stop.take() {
+                        stop.cancel();
+                    }
+                }
+                keep
+            });
             before - queries.len()
         };
         if removed > 0 {
@@ -286,27 +407,33 @@ fn rows_delta(old: &Value, new: &Value) -> Option<Map<String, Value>> {
     ]))
 }
 
-/// Removes subscription `id` from `queries` when dropped, unless `id` was taken
-/// first: what `open_subscription` leaves behind when its caller drops it before
-/// the first result is in.
+/// Removes the `registration` entry of `id` from `queries` when dropped,
+/// unless `id` was taken first: what `open_subscription` leaves behind when
+/// its caller drops it before the first result is in. The registration is
+/// checked, not only the id: the client may have disposed the id and
+/// registered it again while this open was still waiting — the replacement
+/// is not this open's to remove.
 struct UnregisterOnDrop {
     queries: std::sync::Arc<tokio::sync::Mutex<HashMap<String, SubscribedQuery>>>,
     id: Option<String>,
+    registration: Registration,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for UnregisterOnDrop {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
+        let registration = self.registration.clone();
         // Drop cannot await the lock: take it if free, else remove from a task.
         if let Ok(mut queries) = self.queries.try_lock() {
-            queries.remove(&id);
+            remove_registration(&mut queries, &id, &registration);
             return;
         }
         let queries = self.queries.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                queries.lock().await.remove(&id);
+                let mut queries = queries.lock().await;
+                remove_registration(&mut queries, &id, &registration);
             });
         }
     }
@@ -318,13 +445,15 @@ impl Drop for UnregisterOnDrop {
 impl Drop for UnregisterOnDrop {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
+        let registration = self.registration.clone();
         if let Ok(mut queries) = self.queries.try_lock() {
-            queries.remove(&id);
+            remove_registration(&mut queries, &id, &registration);
             return;
         }
         let queries = self.queries.clone();
         crate::rt::spawn(async move {
-            queries.lock().await.remove(&id);
+            let mut queries = queries.lock().await;
+            remove_registration(&mut queries, &id, &registration);
         });
     }
 }
@@ -428,6 +557,18 @@ pub(super) mod evaluations {
         if let Some(gate) = gate {
             gate.hold();
         }
+    }
+
+    /// A gate for a hold point that is not an eval — a pass's delivery
+    /// phase, `refresh_abstract_subscriptions`'s commit — keyed
+    /// `uuid:what`, beside the perspective's eval gate.
+    pub(in crate::perspectives) fn gate(perspective_uuid: &str, what: &str) -> Arc<Gate> {
+        Gate::install(&format!("{perspective_uuid}:{what}"))
+    }
+
+    /// `note` for a non-eval hold point (see [`gate`]).
+    pub(in crate::perspectives) fn note_at(perspective_uuid: &str, what: &str) {
+        note(&format!("{perspective_uuid}:{what}"))
     }
 
     pub(in crate::perspectives) fn count(perspective_uuid: &str) -> usize {
@@ -991,6 +1132,174 @@ mod tests {
         assert!(p.subscribed_queries.lock().await.is_empty());
     }
 
+    /// An open still waiting on its first result (a model open queues for
+    /// a run slot after registering) can see its id disposed and registered
+    /// again before it completes. Its completion then acts on the
+    /// registration, not the id: the replacement's stored result and
+    /// revision are not the dead open's to write.
+    #[tokio::test]
+    async fn a_completion_over_a_reused_id_writes_nothing_to_the_replacement() {
+        let (p, _, _) = setup_perspective_no_llm(&[]).await;
+        let (computed, first_result) =
+            tokio::sync::oneshot::channel::<Result<String, anyhow::Error>>();
+        let mut opening = Box::pin(p.open_subscription(
+            "s".into(),
+            super::SubscribedQuery::new(
+                "SELECT ?s ?o WHERE { ?s <test://old> ?o }".into(),
+                "c".into(),
+                None,
+            ),
+            async move { first_result.await.unwrap() },
+        ));
+        let short = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(short, opening.as_mut()).await.is_err());
+
+        // The client gives up on the call, disposes the id and subscribes
+        // the same id again — a new registration on the same connection.
+        assert!(p.dispose_query_subscription("s", "c").await);
+        p.open_subscription(
+            "s".into(),
+            super::SubscribedQuery::new(
+                "SELECT ?s ?o WHERE { ?s <test://new> ?o }".into(),
+                "c".into(),
+                None,
+            ),
+            async { Ok("[]".to_string()) },
+        )
+        .await
+        .unwrap();
+
+        computed.send(Ok("old result".to_string())).unwrap();
+        let (id, revision, result) = opening.await.unwrap();
+        assert_eq!(
+            (id.as_str(), revision, result.as_str()),
+            ("s", 0, "old result")
+        );
+        assert_eq!(
+            p.subscription_state("s", "c").await.unwrap(),
+            (0, "[]".to_string()),
+            "the old open's result overwrites the replacement's"
+        );
+    }
+
+    /// The same wait, with the replacement already at a later revision when
+    /// the dead open completes: the reply is the open's own first result,
+    /// not the replacement's state.
+    #[tokio::test]
+    async fn a_completion_over_a_reused_id_returns_nothing_of_the_replacement() {
+        let (p, _, _) = setup_perspective_no_llm(&[]).await;
+        let (computed, first_result) =
+            tokio::sync::oneshot::channel::<Result<String, anyhow::Error>>();
+        let mut opening = Box::pin(p.open_subscription(
+            "s".into(),
+            super::SubscribedQuery::new(
+                "SELECT ?s ?o WHERE { ?s <test://old> ?o }".into(),
+                "c".into(),
+                None,
+            ),
+            async move { first_result.await.unwrap() },
+        ));
+        let short = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(short, opening.as_mut()).await.is_err());
+
+        assert!(p.dispose_query_subscription("s", "c").await);
+        p.open_subscription(
+            "s".into(),
+            super::SubscribedQuery::new(
+                "SELECT ?s ?o WHERE { ?s <test://new> ?o }".into(),
+                "c".into(),
+                None,
+            ),
+            async { Ok("[]".to_string()) },
+        )
+        .await
+        .unwrap();
+        // The replacement already moved on while the old open was out.
+        let mut writer = p.clone();
+        add(&mut writer, "test://i", "test://new", "literal://string:v").await;
+        let updates = updates_after_check(&p, "s").await;
+        assert_eq!(updates[0]["revision"], json!(1));
+        let replacements = p.subscription_state("s", "c").await.unwrap();
+        assert_eq!(replacements.0, 1);
+
+        computed.send(Ok("old result".to_string())).unwrap();
+        let (id, revision, result) = opening.await.unwrap();
+        assert_eq!(
+            (id.as_str(), revision, result.as_str()),
+            ("s", 0, "old result"),
+            "the dead open's reply carries its own result, not the replacement's"
+        );
+        assert_eq!(
+            p.subscription_state("s", "c").await.unwrap(),
+            replacements,
+            "the replacement's state is untouched"
+        );
+    }
+
+    /// The removal half of the same rule: an open that ends after its id
+    /// was registered again — its first result failed, or the call was
+    /// dropped — removes its own registration only.
+    #[tokio::test]
+    async fn cleanup_of_an_open_over_a_reused_id_leaves_the_replacement() {
+        let (p, _, _) = setup_perspective_no_llm(&[]).await;
+        let short = std::time::Duration::from_millis(20);
+        let old_query = || {
+            super::SubscribedQuery::new(
+                "SELECT ?s ?o WHERE { ?s <test://old> ?o }".into(),
+                "c".into(),
+                None,
+            )
+        };
+        let replacement = || {
+            super::SubscribedQuery::new(
+                "SELECT ?s ?o WHERE { ?s <test://new> ?o }".into(),
+                "c".into(),
+                None,
+            )
+        };
+
+        // The failure path: the first result errors after the id was
+        // registered again.
+        let (computed, first_result) =
+            tokio::sync::oneshot::channel::<Result<String, anyhow::Error>>();
+        let mut opening = Box::pin(p.open_subscription("s".into(), old_query(), async move {
+            first_result.await.unwrap()
+        }));
+        assert!(tokio::time::timeout(short, opening.as_mut()).await.is_err());
+        assert!(p.dispose_query_subscription("s", "c").await);
+        p.open_subscription("s".into(), replacement(), async { Ok("[]".to_string()) })
+            .await
+            .unwrap();
+        computed
+            .send(Err(anyhow::anyhow!("the eval's deadline passed")))
+            .unwrap();
+        assert!(opening.await.is_err());
+        assert!(
+            p.subscription_state("s", "c").await.is_some(),
+            "the failed open removed the replacement"
+        );
+
+        // The cancellation path: the call is dropped after the id was
+        // registered again.
+        assert!(p.dispose_query_subscription("s", "c").await);
+        let (_keep, first_result) =
+            tokio::sync::oneshot::channel::<Result<String, anyhow::Error>>();
+        let mut opening = Box::pin(p.open_subscription("s".into(), old_query(), async move {
+            first_result.await.unwrap()
+        }));
+        assert!(tokio::time::timeout(short, opening.as_mut()).await.is_err());
+        assert!(p.dispose_query_subscription("s", "c").await);
+        p.open_subscription("s".into(), replacement(), async { Ok("[]".to_string()) })
+            .await
+            .unwrap();
+        drop(opening);
+        tokio::task::yield_now().await;
+        assert!(
+            p.subscription_state("s", "c").await.is_some(),
+            "the dropped open removed the replacement"
+        );
+    }
+
     // ── Re-check passes ─────────────────────────────────────────────────
 
     /// A pass never runs more re-checks at once than its semaphore has
@@ -1086,5 +1395,52 @@ mod tests {
 
         outputs.sort();
         assert_eq!(outputs, vec![1, 3]);
+    }
+
+    /// A dispose ends an open still queued for a run slot: the registration
+    /// keeps the open's stop (`SubscribedQuery::open_stop`) and the dispose
+    /// fires it, so the first run ends with the registration instead of
+    /// taking a slot for a subscription that is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dispose_ends_an_open_queued_for_a_run_slot() {
+        let (p, _, _) = setup_perspective_no_llm(&[("Todo", TODO_SDNA)]).await;
+        // The run pool is full: the open's first run queues on it.
+        let held = super::super::hold_all_but(0);
+        let gate =
+            crate::perspectives::sparql_store::EvalGate::request(Duration::from_secs(60), None);
+        let opening = tokio::spawn({
+            let p = p.clone();
+            let stop = gate.stop();
+            async move {
+                p.model_subscribe_and_query(
+                    &stop,
+                    "Todo".into(),
+                    r#"{"includeUnverified": true}"#.to_string(),
+                    "s".into(),
+                    "c".into(),
+                    None,
+                )
+                .await
+            }
+        });
+        // Registered, then queued on the pool.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !p.subscribed_queries.lock().await.contains_key("s") {
+            assert!(tokio::time::Instant::now() < deadline, "never registered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(p.dispose_query_subscription("s", "c").await);
+        let err = tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .expect("the queued open still waits for a slot — the dispose did not end it")
+            .unwrap()
+            .expect_err("the queued open ends with the dispose");
+        assert!(
+            crate::perspectives::sparql_store::is_stop_error(&err),
+            "the open's stop fired: {err}"
+        );
+        drop(held);
+        drop(gate);
+        assert!(p.subscribed_queries.lock().await.is_empty());
     }
 }

@@ -119,12 +119,30 @@ impl EvalStop {
         stop
     }
 
-    /// Fire this stop (and every clone) as cancelled: for tests that cancel
-    /// a run part-way.
-    #[cfg(test)]
+    /// Fire this stop (and every clone) as cancelled: a dispose ending a
+    /// subscription's still-running first eval, the gate's own drop, and
+    /// tests that cancel a run part-way.
     pub(crate) fn cancel(&self) {
         self.stop.mark(STOP_CANCELLED);
         self.token.cancel();
+    }
+
+    /// Whether `other` is a clone of the same stop — the cancel channel
+    /// one gate's evals share.
+    pub(crate) fn is(&self, other: &EvalStop) -> bool {
+        Arc::ptr_eq(&self.stop, &other.stop)
+    }
+
+    /// The stop as a registered subscription keeps it: the cancel channel
+    /// alone — not the slots the eval holds or the query timer, which end
+    /// with the eval, not with the registration.
+    pub(crate) fn stored(&self) -> EvalStop {
+        EvalStop {
+            token: self.token.clone(),
+            stop: self.stop.clone(),
+            permits: Vec::new(),
+            timer: None,
+        }
     }
 
     /// Whether the eval carrying this stop must end. The evaluator checks the
@@ -232,8 +250,7 @@ impl EvalGate {
 impl Drop for EvalGate {
     fn drop(&mut self) {
         // The call's future ended — whatever still runs under the stop ends now.
-        self.stop.stop.mark(STOP_CANCELLED);
-        self.stop.token.cancel();
+        self.stop.cancel();
     }
 }
 

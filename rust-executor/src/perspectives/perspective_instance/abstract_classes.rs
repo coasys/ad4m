@@ -1031,7 +1031,12 @@ impl PerspectiveInstance {
     /// unresolved waits for the next pass.
     pub(super) async fn refresh_abstract_subscriptions(&self) -> HashSet<String> {
         let generation = self.shapes_generation();
-        let stale: Vec<(String, QueryClasses, String)> = {
+        let stale: Vec<(
+            String,
+            super::subscriptions::Registration,
+            QueryClasses,
+            String,
+        )> = {
             let queries = self.subscribed_queries.lock().await;
             queries
                 .iter()
@@ -1040,6 +1045,7 @@ impl PerspectiveInstance {
                     match &params.abstract_read {
                         Some(at) if *at != generation => Some((
                             id.clone(),
+                            q.registration.clone(),
                             params.classes.clone(),
                             params.query_json.clone(),
                         )),
@@ -1049,17 +1055,25 @@ impl PerspectiveInstance {
                 .collect()
         };
         let mut changed = HashSet::new();
-        for (id, classes, query_json) in stale {
+        for (id, registration, classes, query_json) in stale {
             let targets = self.trigger_targets(&classes, &query_json);
             if targets.unresolved {
                 continue;
             }
             // No resolution: no longer abstract (re-registered as a concrete
             // class). The re-run reads it as named; watch it as named.
+            #[cfg(test)]
+            super::subscriptions::evaluations::note_at(&self.uuid, "refresh");
             let mut queries = self.subscribed_queries.lock().await;
             let Some(query) = queries.get_mut(&id) else {
                 continue;
             };
+            // Re-registered under the same id while this resolved: the
+            // trigger and the resolution were computed for the entry that
+            // is gone, not this one.
+            if !query.registration.is(&registration) {
+                continue;
+            }
             let trigger = self.build_model_trigger_for(&targets, &query_json, &query.last_result);
             let Some(params) = query.model_query_params.as_mut() else {
                 continue;
