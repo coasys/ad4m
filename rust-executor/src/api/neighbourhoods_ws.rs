@@ -82,9 +82,8 @@ fn build_signed_perspective(
                 WsRpcError::bad_request(format!("Invalid perspective input: {}", e))
             })?;
         let perspective = DomainPerspective::from(perspective_input);
-        let signed = create_signed_expression(perspective, agent_context)
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-        Ok(PerspectiveExpression::from(signed))
+        PerspectiveExpression::signed(perspective, agent_context)
+            .map_err(|e| WsRpcError::internal(e.to_string()))
     } else {
         let unsigned: PerspectiveUnsignedInput =
             serde_json::from_value(payload.clone()).map_err(|e| {
@@ -97,20 +96,16 @@ fn build_signed_perspective(
             .map(|l| create_signed_expression(l, agent_context))
             .filter_map(Result::ok)
             .map(LinkExpression::from)
-            // No `status`: the perspective signature below must cover only
-            // what reaches the receiver, and a link language carries a
-            // signal's links without one (p-diff-sync's zome type has no such
-            // field). Signed with it, every signal from another node failed
-            // verification there.
+            // No `status`: a link language carries a signal's links without one
+            // (p-diff-sync's zome type has no such field).
             .map(|l| DecoratedLinkExpression {
                 status: None,
-                ..DecoratedLinkExpression::from((l, LinkStatus::Shared))
+                ..DecoratedLinkExpression::own(l, LinkStatus::Shared)
             })
             .collect();
         let perspective = DomainPerspective { links };
-        let signed = create_signed_expression(perspective, agent_context)
-            .map_err(|e| WsRpcError::internal(e.to_string()))?;
-        Ok(PerspectiveExpression::from(signed))
+        PerspectiveExpression::signed(perspective, agent_context)
+            .map_err(|e| WsRpcError::internal(e.to_string()))
     }
 }
 
@@ -411,6 +406,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("signing failed: {}", e.message));
 
         let mut received = through_link_language(&signal);
+        assert!(
+            received.signature_holds(),
+            "the envelope holds before the links are judged again"
+        );
         received.verify_signatures();
 
         assert_eq!(
@@ -424,6 +423,108 @@ mod tests {
             "link verdict"
         );
         assert_eq!(received.proof.valid, Some(true), "perspective signature");
+    }
+
+    /// A signal an agent of this executor sends to another agent of it (`sendSignal`, and the
+    /// local delivery and the loopback of `sendBroadcast`) is judged on the sender's own key,
+    /// as a link the agent writes is: a signer's head the store confirmed more than
+    /// `ADMIT_FRESHNESS` ago does not make its signal `cantCheck`, so the mesh of a call does not
+    /// drop the signalling of two tenants of one host a minute after their logs were read.
+    #[tokio::test]
+    async fn a_signal_between_agents_of_this_executor_counts_on_a_stale_head() {
+        use crate::events::Topic;
+        use crate::identity::cache::tests::TestLog;
+        use crate::identity::cache::{global_key_map, TrustedLog};
+        use crate::identity::resolver::ADMIT_FRESHNESS;
+        use crate::perspectives::perspective_instance::PerspectiveInstance;
+        use ad4m_identity_core::build::Signer;
+
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        let main = crate::agent::did();
+        // The main agent's key is the device of a log the store last confirmed long ago.
+        let secret = crate::wallet::wallet_backend()
+            .get_secret_key(crate::wallet::KEY_NAME_MAIN)
+            .expect("the test wallet holds the main key");
+        let device = ed25519_dalek::SigningKey::from_bytes(
+            &secret[..32]
+                .try_into()
+                .expect("the wallet holds a 32-byte ed25519 secret"),
+        );
+        let log = TestLog::with_device(110, device);
+        assert_eq!(format!("did:key:{}", log.device.key()), main);
+        let map = global_key_map();
+        map.publish(
+            &log.scid(),
+            TrustedLog {
+                state: log.chain().state().clone(),
+                trusted: 0,
+            },
+        );
+        map.note_confirmed(
+            &log.scid(),
+            chrono::Utc::now().timestamp() as u64 - ADMIT_FRESHNESS - 10,
+        );
+
+        let run = uuid::Uuid::new_v4().to_string();
+        let instance = PerspectiveInstance::new(
+            PerspectiveHandle {
+                uuid: run.clone(),
+                shared_url: Some(format!("neighbourhood://{run}")),
+                owners: Some(vec![main.clone(), "did:key:tenant-b".to_string()]),
+                ..Default::default()
+            },
+            None,
+        );
+        let payload = json!({ "links": [
+            { "source": "{\"kind\":\"description\"}", "predicate": "ad4m://session/rtc", "target": "*" },
+        ]});
+        let signal = build_signed_perspective(&payload, false, &AgentContext::main_agent())
+            .unwrap_or_else(|e| panic!("signing failed: {}", e.message));
+
+        let mut published = crate::pubsub::get_global_pubsub().await.subscribe_events();
+        let delivered = |published: &mut tokio::sync::broadcast::Receiver<
+            std::sync::Arc<crate::events::Event>,
+        >| {
+            let mut got = Vec::new();
+            while let Ok(event) = published.try_recv() {
+                if event.topic == Topic::NeighbourhoodSignal
+                    && event.perspective.as_deref() == Some(run.as_str())
+                {
+                    let signal = &event.payload["signal"];
+                    got.push((
+                        signal["proof"]["valid"].clone(),
+                        signal["data"]["links"][0]["proof"]["valid"].clone(),
+                    ));
+                }
+            }
+            got
+        };
+
+        instance
+            .send_signal("did:key:tenant-b".to_string(), signal.clone())
+            .await
+            .expect("an owner's signal is delivered here");
+        assert_eq!(
+            delivered(&mut published),
+            vec![(json!(true), json!(true))],
+            "sendSignal to another agent of this executor"
+        );
+
+        // No link language: the broadcast fails after its local delivery.
+        let _ = instance.send_broadcast(signal, true).await;
+        tokio::task::yield_now().await;
+        let got = delivered(&mut published);
+        assert_eq!(
+            got.len(),
+            4,
+            "two copies to each of the two owners: {got:?}"
+        );
+        assert!(
+            got.iter().all(|g| *g == (json!(true), json!(true))),
+            "sendBroadcast on this executor: {got:?}"
+        );
+        map.forget(&log.scid());
     }
 
     // `sendSignal` / `setOnlineStatus` with a link the caller built: the executor

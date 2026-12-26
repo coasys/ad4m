@@ -5,6 +5,8 @@
 .hc-toolchain/
 # Per-job CI test artifacts (.circleci/config.yml test_artifacts_dir)
 /test-artifacts/
+# Profiles that the executor's unit tests write for key-only managed agents
+/rust-executor/test/did_key_*/
 *.js
 !executor/scripts/*.js
 !skills/ad4m/waker/*.js

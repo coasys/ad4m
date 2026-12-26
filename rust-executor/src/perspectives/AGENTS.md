@@ -153,6 +153,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `is_pending = 0` (`Ad4mDb::park_pending_diffs`; the export lists it), logged at
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.
+  Only a refusal parks: when the second failure is an `httpFetch` timeout or network error
+  (`is_transport_failure`, matched on the text of js_core/host.js), the tick returns it without
+  trying the later rows, so the diff stays first and the loop backs off. A diff that always times
+  out therefore holds the queue.
   The fallback sync (`ensure_public_links_are_shared`) skips every unsent addition, queued or
   parked: the queue owns them. `fallback_sync_loop` runs no pass while a row is queued
   (`has_queued_diffs`): a pass then would ask the language about every link sent so far while
@@ -316,6 +320,21 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   pool can fund the extra above 266), measures a typical store
   against the floor budget, and checks the release on drop. Never open a second `SparqlStore`
   on a path that is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
+- **Write-ahead log bound.** `SparqlStore::new` opens the store with
+  `StoreOptions::with_max_total_wal_size(MAX_TOTAL_WAL_BYTES)` (256 MiB, RocksDB
+  `max_total_wal_size`). RocksDB deletes a WAL file only when every column family with data in
+  it has flushed, and its default bound (4 times all write buffers, tens of GiB) lets a family
+  that is rarely written keep every WAL alive; each shape-rule change rewrites all derived
+  quads in one transaction, so the log outgrew the data many times over. Past the
+  bound RocksDB flushes the families that hold the oldest WAL and deletes it. The option also
+  turns on atomic flush: flushed one by one, concurrent flushes left the oldest WAL marked as
+  needed and the bound never freed it. The bound is on the sum of the store's WAL files, and
+  RocksDB checks it only when a write arrives. One transaction is never split across files,
+  so a transaction larger than the bound leaves one file above it, and a store that only
+  reads keeps its logs until its next write. An existing store needs
+  no step: RocksDB's recovery flushes the old log at open and drops it. Tests:
+  `the_write_ahead_log_stays_bounded_over_link_writes_and_rule_changes`,
+  `reopening_a_store_with_a_large_write_ahead_log_shrinks_it` (`sparql_store.rs`).
 - **Scope index writes.** Every store write path ends in `SparqlStore::commit_indexed`, under
   the writer lock, so the index commits with the quads. `E`/`M`/`F` keys are put only when absent
   and removed only with `aux_single_delete`; `C`/`B`/`V` keys only with `aux_delete` (a single

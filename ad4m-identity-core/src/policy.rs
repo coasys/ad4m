@@ -48,8 +48,6 @@ pub enum FormatError {
     NotIncept,
     #[error("an incept may only open a log")]
     InceptAfterGenesis,
-    #[error("an incept must list at least one device key")]
-    EmptyAdd,
     #[error("a revoke must name at least one key")]
     EmptyRevoke,
     #[error(
@@ -90,6 +88,8 @@ pub enum FoldError {
     KeyIdOrder { want: KeyId, got: KeyId },
     #[error("BotInIncept: an incept lists no bot key")]
     BotInIncept,
+    #[error("SignInInIncept: an incept lists no sign-in key")]
+    SignInInIncept,
     #[error("AddNotOne: an add lists exactly one key")]
     AddNotOne,
     #[error("NextMismatch: master and salt do not hash to the committed next key")]
@@ -140,7 +140,6 @@ impl FormatError {
             FormatError::Scid { .. } => "Scid",
             FormatError::NotIncept => "NotIncept",
             FormatError::InceptAfterGenesis => "InceptAfterGenesis",
-            FormatError::EmptyAdd => "EmptyAdd",
             FormatError::EmptyRevoke => "EmptyRevoke",
             FormatError::TooLarge(_) => "TooLarge",
         }
@@ -160,6 +159,7 @@ impl FoldError {
             FoldError::DuplicateKey(_) => "DuplicateKey",
             FoldError::KeyIdOrder { .. } => "KeyIdOrder",
             FoldError::BotInIncept => "BotInIncept",
+            FoldError::SignInInIncept => "SignInInIncept",
             FoldError::AddNotOne => "AddNotOne",
             FoldError::NextMismatch => "NextMismatch",
             FoldError::Ended => "Ended",
@@ -248,9 +248,6 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         return Err(FoldError::UnsupportedKeyType);
     }
     check_hash(next)?;
-    if add.is_empty() {
-        return Err(FormatError::EmptyAdd.into());
-    }
     let mut state = KeyState {
         did: format!("{DID_PREFIX}{}", event.scid),
         scid: event.scid.clone(),
@@ -264,6 +261,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
             unlinked: None,
             revoked_since: None,
             bot: false,
+            sign_in: false,
         }],
         next: Some(next.clone()),
         keys: BTreeMap::new(),
@@ -271,8 +269,10 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         ended: false,
     };
     for key in add {
-        if key.life == KeyLife::Bot {
-            return Err(FoldError::BotInIncept);
+        match key.life {
+            KeyLife::Standing => {}
+            KeyLife::Bot => return Err(FoldError::BotInIncept),
+            KeyLife::SignIn => return Err(FoldError::SignInInIncept),
         }
         insert_key(&mut state, key, 0, replay)?;
     }
@@ -374,6 +374,7 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 unlinked: None,
                 revoked_since: None,
                 bot: false,
+                sign_in: false,
             });
             state.next = next.clone();
             if next.is_none() {
@@ -462,6 +463,7 @@ fn insert_key(
             unlinked: None,
             revoked_since: None,
             bot: key.life == KeyLife::Bot,
+            sign_in: key.life == KeyLife::SignIn,
         },
     );
     Ok(())

@@ -2068,7 +2068,7 @@ impl LanguageController {
         };
 
         // Get trusted agents
-        let trusted_agents = RuntimeService::with_global_instance(|rs| rs.get_trusted_agents());
+        let trusted_agents = RuntimeService::trusted_agents();
         let agent_did = did();
 
         // Check if author is trusted
