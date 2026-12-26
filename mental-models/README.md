@@ -135,6 +135,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
       - [Agent languages](languages/other-kinds/agent-languages.md)
       - [Neighbourhood and perspective languages](languages/other-kinds/neighbourhood-and-perspective-languages.md)
       - [File storage languages](languages/other-kinds/file-storage-languages.md)
+      - [Direct message language](languages/other-kinds/direct-message-language.md)
   - [Perspectives](perspectives/README.md)
     - [Links and store](perspectives/links/README.md)
       - [Links](perspectives/links/link-expressions.md)
