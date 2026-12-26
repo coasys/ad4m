@@ -198,6 +198,8 @@ impl Directory {
                 data_version,
             } => self.finish_move(&tenant, epoch, data_version).await,
             DirectoryRequest::MoveTenant { tenant, to } => self.move_tenant(&tenant, to).await,
+            DirectoryRequest::Hold { tenant } => self.hold(&tenant).await,
+            DirectoryRequest::Release { tenant } => self.release_hold(&tenant).await,
             DirectoryRequest::NodeHeartbeat {
                 node,
                 control_url,
@@ -234,7 +236,7 @@ impl Directory {
     /// Chooses a node, stores the placement at the next epoch and has the node run the
     /// tenant. The caller holds the tenant's lock. On failure the record goes back to
     /// `fallback` with no node (its epoch stays raised) and the text says why.
-    async fn place_and_ensure(
+    pub(super) async fn place_and_ensure(
         &self,
         mut rec: TenantRecord,
         fallback: State,
@@ -312,7 +314,7 @@ impl Directory {
     }
 
     /// [`Self::activate`] for a caller that holds the tenant's lock.
-    async fn activate_locked(self: &Arc<Self>, mut rec: TenantRecord) -> DirectoryReply {
+    pub(super) async fn activate_locked(self: &Arc<Self>, mut rec: TenantRecord) -> DirectoryReply {
         let tenant = rec.tenant.clone();
         let tenant = tenant.as_str();
         let node_live = rec
@@ -552,6 +554,14 @@ impl Directory {
         };
         // Placed elsewhere since (an activate that found the lease over): nothing to do.
         if rec.node.as_deref() != Some(node) {
+            return;
+        }
+        // A held instance runs nowhere and stays held; its release places it.
+        if rec.state == State::Held {
+            rec.node = None;
+            if let Err(e) = self.store.put(&rec) {
+                log::error!("directory: {tenant} lost its node while held: {e}");
+            }
             return;
         }
         // Every instance on the node runs somewhere: none is suspended, so each is placed again.

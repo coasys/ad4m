@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub struct DirectoryTenantRow {
     pub tenant: String,
     pub node: Option<String>,
-    /// `unplaced`, `running`, `starting`, `moving` or `failed_over`.
+    /// `unplaced`, `running`, `starting`, `moving`, `failed_over` or `held`.
     pub state: String,
     pub epoch: u64,
     pub data_version: u64,
@@ -48,7 +48,7 @@ pub(crate) fn create_directory_tables(conn: &Connection) -> rusqlite::Result<()>
         "CREATE TABLE IF NOT EXISTS directory_tenants (
             tenant TEXT PRIMARY KEY,
             node TEXT,
-            state TEXT NOT NULL CHECK (state IN ('unplaced','running','starting','moving','failed_over')),
+            state TEXT NOT NULL CHECK (state IN ('unplaced','running','starting','moving','failed_over','held')),
             epoch INTEGER NOT NULL,
             data_version INTEGER NOT NULL,
             moving_to TEXT,

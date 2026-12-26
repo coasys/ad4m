@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use rust_executor::directory::client::DirectoryLink;
 use rust_executor::node::fence::Fence;
 use rust_executor::node::limits::TenantLimits;
+use rust_executor::node::platform::PlatformLink;
 use rust_executor::node::{NodeAgent, NodeConfig, NodeConfigSection};
 use rust_executor::svc_kit::Backoff;
 use std::net::SocketAddr;
@@ -21,7 +22,9 @@ use std::time::Duration;
 each one's agent itself, and proxies client connections to the running ones \
 (/t/<instance>/<path>). An instance never suspends. Requests come in on the control socket \
 (POST /node). Needs INTERNAL_API_TOKEN, AD4M_NODE_SECRET (derives each instance's admin \
-credential and unlock passphrase) and AD4M_NODE_CONTROL_TOKEN in the environment."
+credential and unlock passphrase) and AD4M_NODE_CONTROL_TOKEN in the environment. With \
+PLATFORM_TENANT_STATE_URL set (and PLATFORM_SERVICE_TOKEN and PLATFORM_SERVICE_HMAC_SECRET), \
+it tells the platform when a person joins or leaves an instance."
 )]
 pub struct NodeArgs {
     /// A config file whose `node` section holds these settings.
@@ -68,6 +71,66 @@ pub struct NodeArgs {
     /// Milliseconds between lease renewals (default 3000).
     #[arg(long, default_value_t = 3000)]
     pub directory_renew_ms: u64,
+}
+
+/// The node's link to the platform, from the environment: `None` while
+/// `PLATFORM_TENANT_STATE_URL` is unset; with it set, the token and the HMAC secret must be too.
+fn platform_link(env: impl Fn(&str) -> Option<String>) -> Result<Option<PlatformLink>> {
+    let need = |name: &str| {
+        env(name)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow!("{name} is not set (needed with PLATFORM_TENANT_STATE_URL)"))
+    };
+    let Some(url) = env("PLATFORM_TENANT_STATE_URL").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(PlatformLink {
+        tenant_state_url: url,
+        token: need("PLATFORM_SERVICE_TOKEN")?,
+        hmac_secret: need("PLATFORM_SERVICE_HMAC_SECRET")?,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn the_platform_link_is_off_without_a_url() {
+        assert!(platform_link(env(&[])).unwrap().is_none());
+        const ONLY_SECRETS: &[(&str, &str)] = &[
+            ("PLATFORM_SERVICE_TOKEN", "t"),
+            ("PLATFORM_SERVICE_HMAC_SECRET", "s"),
+        ];
+        assert!(platform_link(env(ONLY_SECRETS)).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_platform_link_needs_the_token_and_the_secret_with_a_url() {
+        const URL: &str = "http://127.0.0.1:1/v1/internal/tenant-state";
+        const NO_SECRET: &[(&str, &str)] = &[
+            ("PLATFORM_TENANT_STATE_URL", URL),
+            ("PLATFORM_SERVICE_TOKEN", "t"),
+        ];
+        let error = platform_link(env(NO_SECRET)).err().unwrap();
+        assert!(error.to_string().contains("PLATFORM_SERVICE_HMAC_SECRET"));
+        const ALL: &[(&str, &str)] = &[
+            ("PLATFORM_TENANT_STATE_URL", URL),
+            ("PLATFORM_SERVICE_TOKEN", "t"),
+            ("PLATFORM_SERVICE_HMAC_SECRET", "s"),
+        ];
+        let link = platform_link(env(ALL)).unwrap().unwrap();
+        assert_eq!(link.tenant_state_url, URL);
+    }
 }
 
 fn secret(name: &str) -> Result<String> {
@@ -146,6 +209,7 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
             stable_run_ms: 60_000,
         },
         directory,
+        platform: platform_link(|name| std::env::var(name).ok())?,
         max_failures: 5,
         snapshot_interval_secs: args
             .snapshot_interval_secs

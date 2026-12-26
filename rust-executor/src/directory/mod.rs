@@ -19,10 +19,11 @@
 //! - The **placer** ([`placer`]) picks the node for a tenant.
 //!
 //! The requests come in as `POST /directory` (JSON, bearer token). A node's token may only send
-//! heartbeats and leave; the gateway's token registers, resolves, activates and moves tenants
+//! heartbeats and leave; the gateway's token registers, resolves, activates, holds, releases and moves tenants
 //! ([`crate::svc_kit::CallerProof`]).
 
 pub mod client;
+pub mod hold;
 pub mod lease;
 pub mod mover;
 pub mod node_client;
@@ -48,6 +49,10 @@ pub enum TenantPlacement {
     Moving,
     /// Its node lost the lease while the tenant ran, and no other node holds it yet.
     FailedOver,
+    /// The platform put the instance on hold: its executor is stopped, its data stays, and the
+    /// directory places it nowhere until a `Release`. The node is the one that holds the data
+    /// (none when the node was lost at the hold).
+    Held,
 }
 
 impl TenantPlacement {
@@ -58,6 +63,7 @@ impl TenantPlacement {
             TenantPlacement::Starting => "starting",
             TenantPlacement::Moving => "moving",
             TenantPlacement::FailedOver => "failed_over",
+            TenantPlacement::Held => "held",
         }
     }
 
@@ -68,6 +74,7 @@ impl TenantPlacement {
             "starting" => TenantPlacement::Starting,
             "moving" => TenantPlacement::Moving,
             "failed_over" => TenantPlacement::FailedOver,
+            "held" => TenantPlacement::Held,
             _ => return None,
         })
     }
@@ -151,6 +158,15 @@ pub enum DirectoryRequest {
     /// copy. Answers [`DirectoryReply::Moved`], or `Refused` with the tenant back where it
     /// was ([`mover`]).
     MoveTenant { tenant: String, to: Option<String> },
+    /// Stop the instance's executor and keep its data; the instance is `held` and no call
+    /// reaches it until a `Release`. Answers [`DirectoryReply::Ok`], also for an instance that
+    /// is held already, and [`DirectoryReply::NotFound`] for one the directory does not know.
+    /// Refused while a move is under way.
+    Hold { tenant: String },
+    /// Run a held instance again, on its node (any node with room when that node is gone), and
+    /// answer [`DirectoryReply::Ok`] when its executor is ready. An instance that is not held
+    /// is activated: a repeat answers `Ok` too.
+    Release { tenant: String },
     /// A node renews its lease. `control_url` is where the directory reaches its control socket;
     /// `proxy_url` is where gateways reach its proxy.
     NodeHeartbeat {
@@ -280,6 +296,34 @@ mod tests {
     }
 
     #[test]
+    fn hold_and_release_are_the_wire_the_platform_sends() {
+        for (text, request) in [
+            (
+                r#"{"type":"hold","tenant":"acme"}"#,
+                DirectoryRequest::Hold {
+                    tenant: "acme".into(),
+                },
+            ),
+            (
+                r#"{"type":"release","tenant":"acme"}"#,
+                DirectoryRequest::Release {
+                    tenant: "acme".into(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<DirectoryRequest>(text).unwrap(),
+                request
+            );
+            assert_eq!(serde_json::to_string(&request).unwrap(), text);
+        }
+        assert_eq!(
+            serde_json::to_string(&DirectoryReply::Ok).unwrap(),
+            r#"{"type":"ok"}"#
+        );
+    }
+
+    #[test]
     fn a_move_is_one_request_and_one_report() {
         let request = DirectoryRequest::MoveTenant {
             tenant: "acme".into(),
@@ -324,6 +368,7 @@ mod tests {
             TenantPlacement::Starting,
             TenantPlacement::Moving,
             TenantPlacement::FailedOver,
+            TenantPlacement::Held,
         ] {
             assert_eq!(TenantPlacement::parse(p.as_str()), Some(p));
         }

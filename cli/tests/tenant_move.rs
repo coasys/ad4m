@@ -230,9 +230,11 @@ impl Dir {
                 .await;
             match body["type"].as_str() {
                 Some("placed") => Some(body["value"].clone()),
+                // The directory knows the node from its first heartbeat; the node counts its
+                // lease from the reply to it.
                 _ if body["value"]
                     .as_str()
-                    .is_some_and(|e| e.starts_with("no node")) =>
+                    .is_some_and(|e| e.starts_with("no node") || e.contains("holds no lease")) =>
                 {
                     None
                 }
@@ -240,6 +242,11 @@ impl Dir {
             }
         })
         .await
+    }
+
+    /// `hold` or `release` as the platform sends it: the bare request, the reply body.
+    async fn billing(&self, kind: &str, tenant: &str) -> Value {
+        self.gateway(json!({"type": kind, "tenant": tenant})).await
     }
 
     /// Moves `tenant` to `to`: the directory's reply (`moved` or `refused`).
@@ -1313,4 +1320,124 @@ async fn a_target_that_stops_answering_times_the_move_out_and_the_tenant_runs_on
     again.ready().await;
     assert_eq!(assert_state(&mut again, &uuids, &acked).await, 0);
     drop(rpc);
+}
+
+#[tokio::test]
+async fn a_held_tenant_runs_no_executor_refuses_calls_and_returns_with_its_data() {
+    let fleet = Fleet::start(0, 300_000);
+    let gateway = Gateway::start(&fleet.dir);
+    let (_rpc, uuids) = tenant_with(&fleet.dir, &gateway, 1).await;
+    let node = fleet.node_of(TENANT).await;
+    let epoch = fleet.dir.resolve(TENANT).await["epoch"].as_u64().unwrap();
+    let pid = fleet.node(&node).tenant(TENANT).await["pid"]
+        .as_u64()
+        .expect("the tenant has an executor");
+
+    // Hold, twice: the second finds it held. The executor is gone, the folder stays.
+    for _ in 0..2 {
+        assert_eq!(
+            fleet.dir.billing("hold", TENANT).await,
+            json!({"type": "ok"})
+        );
+    }
+    wait_for("the executor to stop", DEADLINE, || async {
+        (!alive(pid)).then_some(())
+    })
+    .await;
+    let held = fleet.dir.resolve(TENANT).await;
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(held["epoch"].as_u64().unwrap() > epoch);
+    assert!(fleet.node(&node).tenant_folder(TENANT).exists());
+    assert_eq!(fleet.node(&node).tenant(TENANT).await["phase"], "drained");
+    assert!(
+        !fleet
+            .node(Fleet::other(&node))
+            .tenant_folder(TENANT)
+            .exists(),
+        "no other node took it"
+    );
+    // The gateway names the hold; it neither waits nor restarts the executor.
+    let refused = Rpc::open(&gateway.endpoint(TENANT)).await.err();
+    assert_eq!(refused.as_deref(), Some("http 423"));
+    assert!(!alive(pid));
+
+    // Release, twice: it runs again on its node, from its folder, and the data is there.
+    for _ in 0..2 {
+        assert_eq!(
+            fleet.dir.billing("release", TENANT).await,
+            json!({"type": "ok"})
+        );
+    }
+    let running = fleet.dir.resolve(TENANT).await;
+    assert_eq!(running["state"], "running", "{running}");
+    assert_eq!(running["node"], node.as_str());
+    assert!(running["epoch"].as_u64().unwrap() > held["epoch"].as_u64().unwrap());
+    let new_pid = fleet.node(&node).tenant(TENANT).await["pid"]
+        .as_u64()
+        .expect("the tenant runs again");
+    assert_ne!(new_pid, pid);
+    let mut again = Rpc::open(&gateway.endpoint(TENANT))
+        .await
+        .expect("the gateway lets the tenant in again");
+    again.ready().await;
+    assert_eq!(assert_state(&mut again, &uuids, &[]).await, 0);
+
+    // A hold or a release of an instance nobody registered is `notFound`.
+    for kind in ["hold", "release"] {
+        assert_eq!(
+            fleet.dir.billing(kind, "nobody").await,
+            json!({"type": "notFound"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hold_is_refused_while_a_move_is_open() {
+    let fleet = Fleet::start(0, 300_000);
+    fleet.dir.register_when_nodes_are_known(TENANT).await;
+    // An outside mover began a move and has not finished it.
+    let begun = fleet
+        .dir
+        .gateway(json!({"type": "beginMove", "tenant": TENANT}))
+        .await;
+    assert_eq!(begun["type"], "placed", "{begun}");
+    let refused = fleet.dir.billing("hold", TENANT).await;
+    assert_eq!(refused["type"], "refused", "{refused}");
+    assert!(refused["value"].as_str().unwrap().contains("moving"));
+    assert_eq!(fleet.dir.resolve(TENANT).await["state"], "moving");
+}
+
+#[tokio::test]
+async fn a_held_tenant_is_not_moved_and_a_lost_node_does_not_place_it() {
+    let mut fleet = Fleet::start(0, 300_000);
+    fleet.dir.register_when_nodes_are_known(TENANT).await;
+    assert_eq!(fleet.dir.billing("hold", TENANT).await["type"], "ok");
+    let moved = fleet
+        .dir
+        .move_tenant(TENANT, Fleet::other(&fleet.node_of(TENANT).await))
+        .await;
+    assert_eq!(moved["type"], "refused", "{moved}");
+
+    // The node that holds the folder dies: the lease ends, and nothing places a held tenant
+    // (a failover would start it on the other node).
+    let from = fleet.node_of(TENANT).await;
+    fleet.nodes[usize::from(from != "a")].kill();
+    wait_for(
+        "the directory to see the node's lease end",
+        DEADLINE,
+        || async { (fleet.dir.resolve(TENANT).await["node"].is_null()).then_some(()) },
+    )
+    .await;
+    let held = fleet.dir.resolve(TENANT).await;
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(!fleet
+        .node(Fleet::other(&from))
+        .tenant_folder(TENANT)
+        .exists());
+
+    // A release then places it on the node that is left, from its last snapshot.
+    assert_eq!(fleet.dir.billing("release", TENANT).await["type"], "ok");
+    let running = fleet.dir.resolve(TENANT).await;
+    assert_eq!(running["state"], "running", "{running}");
+    assert_eq!(running["node"], Fleet::other(&from));
 }

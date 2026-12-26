@@ -223,6 +223,24 @@ impl Supervisor {
         &self.capability
     }
 
+    /// The running instances: name, loopback API port and admin credential. The node agent
+    /// talks to an executor with it as the operator.
+    pub fn endpoints(&self) -> Vec<(String, u16, String)> {
+        let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
+        tenants
+            .into_iter()
+            .filter_map(|t| {
+                let view = t.view.lock().unwrap();
+                match (view.phase, view.api_port) {
+                    (Phase::Running, Some(port)) => {
+                        Some((t.name.clone(), port, t.admin_credential.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     fn new_tenant(&self, name: &str, persisted: Persisted) -> Tenant {
         let phase = if persisted.drained_at.is_some() {
             Phase::Drained

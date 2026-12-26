@@ -55,6 +55,10 @@ pub enum GatewayError {
     /// The directory refuses the instance.
     #[error("refused: {0}")]
     Refused(String),
+    /// The platform put the instance on hold (its account has no balance): its executor is
+    /// stopped and no call reaches it until the directory releases it. Waiting does not help.
+    #[error("held: the instance is on hold")]
+    Held,
     #[error("failed: {0}")]
     Failed(String),
 }
@@ -65,6 +69,7 @@ impl GatewayError {
             GatewayError::Overloaded(_) => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::NotFound => StatusCode::NOT_FOUND,
             GatewayError::Refused(_) => StatusCode::FORBIDDEN,
+            GatewayError::Held => StatusCode::LOCKED,
             GatewayError::Failed(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -74,6 +79,7 @@ impl GatewayError {
             GatewayError::Overloaded(_) => "overloaded",
             GatewayError::NotFound => "not_found",
             GatewayError::Refused(_) => "refused",
+            GatewayError::Held => "held",
             GatewayError::Failed(_) => "failed",
         }
     }

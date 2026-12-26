@@ -31,7 +31,9 @@
 
 pub mod fence;
 pub mod limits;
+pub mod platform;
 pub mod proxy;
+pub mod reporter;
 pub mod supervisor;
 
 use crate::directory::client::DirectoryLink;
@@ -224,6 +226,8 @@ pub struct NodeConfig {
     pub snapshot_interval_secs: u64,
     /// The directory this node holds a lease from. `None`: no directory, no fence.
     pub directory: Option<DirectoryLink>,
+    /// The platform this node reports the people of its instances to. `None`: no reports.
+    pub platform: Option<platform::PlatformLink>,
 }
 
 /// The `node` group of the config file. Secrets are not in it: `INTERNAL_API_TOKEN`,
@@ -256,6 +260,8 @@ impl NodeAgent {
         let proxy_listen = config.proxy_listen;
         let control_token = config.control_token.clone();
         let directory = config.directory.clone();
+        let platform = config.platform.clone();
+        let data_root = config.data_root.clone();
         let supervisor = Supervisor::new(config).await?;
 
         let control = tokio::net::TcpListener::bind(control_listen)
@@ -286,6 +292,13 @@ impl NodeAgent {
                 supervisor.clone(),
                 control_url,
                 proxy_url,
+            )));
+        }
+        if let Some(link) = platform {
+            tasks.push(tokio::spawn(reporter::run(
+                supervisor.clone(),
+                link,
+                data_root,
             )));
         }
         Ok(NodeAgent {
