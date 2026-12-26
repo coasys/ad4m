@@ -16,7 +16,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ad4mClient, Perspective, type SfuMode } from "@coasys/ad4m";
-import { baseUrl, gracefulShutdown, pollUntil, spawnExecutor, startExecutor } from "../../../utils/utils.js";
+import { baseUrl, executorLogPath, gracefulShutdown, pollUntil, spawnExecutor, startExecutor } from "../../../utils/utils.js";
 import { deregisterPorts, getFreePorts, registerPorts } from "../../ports.js";
 import { TenantFactory } from "../../tenants.js";
 
@@ -109,6 +109,8 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
   const [port, hcAdmin, hcApp] = ports;
   const clients: Ad4mClient[] = [];
   let executor: ChildProcess | null = null;
+  /** Restarts so far: each restart's executor logs to its own file. */
+  let restarts = 0;
   // The users of the executor join it by a key of their own: it has no email sign-up.
   const tenants = spec.users.some((u) => !u.main) ? await TenantFactory.start(spec.id) : null;
   const stop = async () => {
@@ -128,6 +130,9 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
       false, // runHolochain
       true, // sharedStores
       { ...spec.executorEnv, ...tenants?.executorEnv() },
+      [], // initArgs
+      undefined, // stdinFirstLine
+      executorLogPath("sfu-e2e", `${spec.id}-executor.log`),
     );
     phase("start the executor");
     const admin = new Ad4mClient(baseUrl(port), `${spec.id}-admin`);
@@ -187,7 +192,10 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
         const old = executor!;
         await gracefulShutdown(old, `${spec.id} executor`);
         // The same arguments, without the init that would wipe its data.
-        executor = await spawnExecutor(old.spawnargs.slice(1), port, { env: spec.executorEnv });
+        executor = await spawnExecutor(old.spawnargs.slice(1), port, {
+          env: spec.executorEnv,
+          logPath: executorLogPath("sfu-e2e", `${spec.id}-executor-restart-${++restarts}.log`),
+        });
         await admin.agent.unlock("passphrase", true);
       },
       stop,
