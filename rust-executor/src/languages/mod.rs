@@ -12,6 +12,8 @@ mod file_storage_alias_tests;
 #[cfg(test)]
 mod heap_limit_tests;
 #[cfg(test)]
+mod icon_tests;
+#[cfg(test)]
 mod install_tests;
 #[cfg(test)]
 mod seed_language_language_tests;
@@ -219,6 +221,17 @@ impl LanguageController {
             Some(name) => format!("{} ({})", name, address),
             None => address.to_string(),
         }
+    }
+
+    /// Resolve a system alias ("did", "lang", "neighbourhood",
+    /// "perspective", "file-storage") to the address it names, passing
+    /// `address` through unchanged when it is no alias.
+    async fn resolve_alias(&self, address: &str) -> String {
+        let aliases = self.language_aliases.lock().await;
+        aliases
+            .get(address)
+            .cloned()
+            .unwrap_or_else(|| address.to_string())
     }
 
     /// Load a language from a bundle path
@@ -437,13 +450,7 @@ impl LanguageController {
         // Resolve system aliases up front — the runtimes map is keyed
         // by the real content hash, so a caller passing "did" would
         // otherwise silently no-op.
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(language_address)
-                .cloned()
-                .unwrap_or_else(|| language_address.to_string())
-        };
+        let resolved = self.resolve_alias(language_address).await;
         let language_address = resolved.as_str();
 
         let label = self.language_label(language_address).await;
@@ -481,13 +488,7 @@ impl LanguageController {
     /// Check if a language is loaded
     pub async fn is_language_loaded(&self, language_address: &str) -> bool {
         // Resolve alias forward (e.g. "did" → actual hash)
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(language_address)
-                .cloned()
-                .unwrap_or_else(|| language_address.to_string())
-        };
+        let resolved = self.resolve_alias(language_address).await;
         let runtimes = self.runtimes.lock().await;
         runtimes.contains_key(&resolved)
     }
@@ -525,13 +526,7 @@ impl LanguageController {
         // helpers like get_language_icons that were written to accept
         // whatever the REST handler passed in — works with the real
         // content hash that the runtimes map is keyed by.
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(language_address)
-                .cloned()
-                .unwrap_or_else(|| language_address.to_string())
-        };
+        let resolved = self.resolve_alias(language_address).await;
         let language_address = resolved.as_str();
 
         let handle = {
@@ -597,13 +592,7 @@ impl LanguageController {
         // e.g. `languages/did/settings.json`, a directory that has
         // no bundle.js and is never read by the runtime, so the
         // write silently no-ops from the caller's perspective.
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(language_address)
-                .cloned()
-                .unwrap_or_else(|| language_address.to_string())
-        };
+        let resolved = self.resolve_alias(language_address).await;
         let language_dir = languages_directory().join(&resolved);
         fs::create_dir_all(&language_dir)?;
 
@@ -1178,14 +1167,6 @@ impl LanguageController {
         Ok(saved_bundle_path)
     }
 
-    pub async fn create_neighbourhood(neighbourhood: Neighbourhood) -> Result<Address, AnyError> {
-        Self::create_neighbourhood_with_context(
-            neighbourhood,
-            &crate::agent::AgentContext::main_agent(),
-        )
-        .await
-    }
-
     pub async fn create_neighbourhood_with_context(
         neighbourhood: Neighbourhood,
         context: &crate::agent::AgentContext,
@@ -1254,13 +1235,7 @@ impl LanguageController {
         // execute_on_language call (Language::sync, Language::commit,
         // ...) misses the runtimes map — which is keyed by the real
         // content hash — and fails with NotFound.
-        let resolved = {
-            let aliases = controller.language_aliases.lock().await;
-            aliases
-                .get(&address)
-                .cloned()
-                .unwrap_or_else(|| address.clone())
-        };
+        let resolved = controller.resolve_alias(&address).await;
 
         // Only return a Language if the runtime is actually loaded and can execute.
         // On the old JS-executor branch, a single JsCore worker could load languages on-demand,
@@ -1276,13 +1251,7 @@ impl LanguageController {
     /// Resolve a language for an expression reference, resolving aliases first
     pub async fn language_for_expression(&self, address: &str) -> Result<Language, LanguageError> {
         // Resolve alias if present
-        let resolved_address = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(address)
-                .cloned()
-                .unwrap_or_else(|| address.to_string())
-        };
+        let resolved_address = self.resolve_alias(address).await;
 
         // Look up in runtimes
         let runtimes = self.runtimes.lock().await;
@@ -1698,18 +1667,7 @@ impl LanguageController {
         let mut source_lines: Vec<String> = source_language.split('\n').map(String::from).collect();
 
         // Sort template_data keys (equivalent to JS orderObject)
-        let sorted_data: serde_json::Map<String, JsonValue> = {
-            let mut keys: Vec<String> = template_data.keys().cloned().collect();
-            keys.sort();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                if let Some(val) = template_data.remove(&key) {
-                    sorted.insert(key, val);
-                }
-            }
-            sorted
-        };
-        template_data = sorted_data;
+        template_data.sort_keys();
 
         // Read and template Holochain DNA
         let templating = span("applyTemplate.dna");
@@ -1724,18 +1682,7 @@ impl LanguageController {
         }
 
         // Re-sort after potentially adding "happ"
-        let sorted_data: serde_json::Map<String, JsonValue> = {
-            let mut keys: Vec<String> = template_data.keys().cloned().collect();
-            keys.sort();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                if let Some(val) = template_data.remove(&key) {
-                    sorted.insert(key, val);
-                }
-            }
-            sorted
-        };
-        template_data = sorted_data;
+        template_data.sort_keys();
 
         // Apply template data to source lines
         Self::apply_template_data(&mut source_lines, &template_data);
@@ -1856,18 +1803,7 @@ impl LanguageController {
         }
 
         // Sort template_data keys (equivalent to JS orderObject)
-        let sorted_data: serde_json::Map<String, JsonValue> = {
-            let mut keys: Vec<String> = template_data.keys().cloned().collect();
-            keys.sort();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                if let Some(val) = template_data.remove(&key) {
-                    sorted.insert(key, val);
-                }
-            }
-            sorted
-        };
-        template_data = sorted_data;
+        template_data.sort_keys();
 
         Self::apply_template_data(&mut source_lines, &template_data);
 
@@ -1906,13 +1842,7 @@ impl LanguageController {
         // operating on the real content hash — otherwise the Holochain
         // app removal and the on-disk cleanup would target bogus
         // directories/app-ids while the real language stayed on disk.
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(address)
-                .cloned()
-                .unwrap_or_else(|| address.to_string())
-        };
+        let resolved = self.resolve_alias(address).await;
         let address = resolved.as_str();
 
         // Drop Holochain signal handler entries BEFORE unloading the
@@ -1981,13 +1911,7 @@ impl LanguageController {
     /// Port of JS languageByRef method.
     pub async fn language_by_ref(&self, address: &str) -> Result<Language, LanguageError> {
         // Resolve alias if present
-        let resolved_address = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(address)
-                .cloned()
-                .unwrap_or_else(|| address.to_string())
-        };
+        let resolved_address = self.resolve_alias(address).await;
 
         // Check if already loaded
         if self.is_language_loaded(&resolved_address).await {
@@ -2534,53 +2458,11 @@ impl LanguageController {
         self.language_for_capability(agent.address(), cap).await
     }
 
-    /// Get the language language
-    pub async fn get_language_language(&self) -> Result<Language, LanguageError> {
-        let sys = self.system_addresses.lock().await;
-        let address = sys
-            .language_language
-            .clone()
-            .ok_or_else(|| LanguageError::NotFound {
-                address: "language_language".to_string(),
-            })?;
-        Ok(Language::new(address))
-    }
-
-    /// Get the neighbourhood language
-    pub async fn get_neighbourhood_language(&self) -> Result<Language, LanguageError> {
-        let sys = self.system_addresses.lock().await;
-        let address =
-            sys.neighbourhood_language
-                .clone()
-                .ok_or_else(|| LanguageError::NotFound {
-                    address: "neighbourhood_language".to_string(),
-                })?;
-        Ok(Language::new(address))
-    }
-
-    /// Get the perspective language
-    pub async fn get_perspective_language(&self) -> Result<Language, LanguageError> {
-        let sys = self.system_addresses.lock().await;
-        let address = sys
-            .perspective_language
-            .clone()
-            .ok_or_else(|| LanguageError::NotFound {
-                address: "perspective_language".to_string(),
-            })?;
-        Ok(Language::new(address))
-    }
-
     /// Get settings for a language (public accessor)
     pub async fn get_settings_public(&self, language_address: &str) -> JsonValue {
         // Resolve system aliases so "did" reads from the real hash's
         // settings.json, not a non-existent `languages/did/settings.json`.
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(language_address)
-                .cloned()
-                .unwrap_or_else(|| language_address.to_string())
-        };
+        let resolved = self.resolve_alias(language_address).await;
         self.get_settings(&resolved).unwrap_or(JsonValue::Null)
     }
 
@@ -2588,28 +2470,58 @@ impl LanguageController {
     pub async fn get_language_name(&self, address: &str) -> String {
         // Resolve system aliases so REST callers asking for "did"
         // get the same result as callers asking for the real hash.
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(address)
-                .cloned()
-                .unwrap_or_else(|| address.to_string())
-        };
+        let resolved = self.resolve_alias(address).await;
         let names = self.language_names.lock().await;
         names.get(&resolved).cloned().unwrap_or_default()
     }
 
     /// Override the cached language name (e.g. after templating).
     pub async fn set_language_name(&self, address: &str, name: &str) {
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(address)
-                .cloned()
-                .unwrap_or_else(|| address.to_string())
-        };
+        let resolved = self.resolve_alias(address).await;
         let mut names = self.language_names.lock().await;
         names.insert(resolved, name.to_string());
+    }
+
+    /// Read one icon export (`expressionConstructorIcon` etc.) of `address`:
+    /// the `JSON.stringify({code})` string it answers, `None` when the
+    /// language lacks the export, answers "null" or the call fails.
+    async fn icon_export(&self, address: &str, export_name: &str) -> Option<String> {
+        let script = format!(
+            r#"(function() {{
+                const lang = globalThis.__ad4m_language_instance__;
+                if (lang && typeof lang.{export_name} === "function") {{
+                    const code = lang.{export_name}();
+                    return code ? JSON.stringify({{code: code}}) : JSON.stringify({{code: ""}});
+                }}
+                return "null";
+            }})()"#
+        );
+        match self
+            .call_language(
+                address,
+                &script,
+                AgentContext::main_agent(),
+                CallKind::Concurrent,
+            )
+            .await
+        {
+            Ok(result) => {
+                // The inner IIFE returns either the JS string "null"
+                // (literal, not the JSON value) or `JSON.stringify({code})`.
+                // `to_rust_string_lossy` captures JS string contents
+                // verbatim, with no enclosing quotes, so a direct trim +
+                // literal "null" compare is correct — the trim_matches
+                // used to live here was dead code operating on a value
+                // that never has outer quotes.
+                let trimmed = result.trim();
+                if trimmed == "null" {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Err(_) => None,
+        }
     }
 
     /// Get icon code from a language's expressionIcon / expressionConstructorIcon
@@ -2622,107 +2534,9 @@ impl LanguageController {
         // execute_on_language resolves aliases internally now, but
         // keep this note so future refactors don't "helpfully"
         // pre-resolve and double-lock.
-        let constructor_icon = match self
-            .call_language(
-                address,
-                r#"(function() {
-                    const lang = globalThis.__ad4m_language_instance__;
-                    if (lang && typeof lang.expressionConstructorIcon === "function") {
-                        const code = lang.expressionConstructorIcon();
-                        return code ? JSON.stringify({code: code}) : JSON.stringify({code: ""});
-                    }
-                    return "null";
-                })()"#,
-                AgentContext::main_agent(),
-                CallKind::Concurrent,
-            )
-            .await
-        {
-            Ok(result) => {
-                // The inner IIFE returns either the JS string "null"
-                // (literal, not the JSON value) or `JSON.stringify({code})`.
-                // `to_rust_string_lossy` captures JS string contents
-                // verbatim, with no enclosing quotes, so a direct trim +
-                // literal "null" compare is correct — the trim_matches
-                // used to live here was dead code operating on a value
-                // that never has outer quotes.
-                let trimmed = result.trim();
-                if trimmed == "null" {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            Err(_) => None,
-        };
-
-        let icon = match self
-            .call_language(
-                address,
-                r#"(function() {
-                    const lang = globalThis.__ad4m_language_instance__;
-                    if (lang && typeof lang.expressionIcon === "function") {
-                        const code = lang.expressionIcon();
-                        return code ? JSON.stringify({code: code}) : JSON.stringify({code: ""});
-                    }
-                    return "null";
-                })()"#,
-                AgentContext::main_agent(),
-                CallKind::Concurrent,
-            )
-            .await
-        {
-            Ok(result) => {
-                // The inner IIFE returns either the JS string "null"
-                // (literal, not the JSON value) or `JSON.stringify({code})`.
-                // `to_rust_string_lossy` captures JS string contents
-                // verbatim, with no enclosing quotes, so a direct trim +
-                // literal "null" compare is correct — the trim_matches
-                // used to live here was dead code operating on a value
-                // that never has outer quotes.
-                let trimmed = result.trim();
-                if trimmed == "null" {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            Err(_) => None,
-        };
-
-        let settings_icon = match self
-            .call_language(
-                address,
-                r#"(function() {
-                    const lang = globalThis.__ad4m_language_instance__;
-                    if (lang && typeof lang.settingsIcon === "function") {
-                        const code = lang.settingsIcon();
-                        return code ? JSON.stringify({code: code}) : JSON.stringify({code: ""});
-                    }
-                    return "null";
-                })()"#,
-                AgentContext::main_agent(),
-                CallKind::Concurrent,
-            )
-            .await
-        {
-            Ok(result) => {
-                // The inner IIFE returns either the JS string "null"
-                // (literal, not the JSON value) or `JSON.stringify({code})`.
-                // `to_rust_string_lossy` captures JS string contents
-                // verbatim, with no enclosing quotes, so a direct trim +
-                // literal "null" compare is correct — the trim_matches
-                // used to live here was dead code operating on a value
-                // that never has outer quotes.
-                let trimmed = result.trim();
-                if trimmed == "null" {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            Err(_) => None,
-        };
+        let constructor_icon = self.icon_export(address, "expressionConstructorIcon").await;
+        let icon = self.icon_export(address, "expressionIcon").await;
+        let settings_icon = self.icon_export(address, "settingsIcon").await;
 
         (constructor_icon, icon, settings_icon)
     }
@@ -2786,13 +2600,7 @@ impl LanguageController {
         expression_address: &str,
     ) -> Result<Option<JsonValue>, LanguageError> {
         // Resolve alias forward (e.g. "did" → actual hash)
-        let lang_address = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(lang_address)
-                .cloned()
-                .unwrap_or_else(|| lang_address.to_string())
-        };
+        let lang_address = self.resolve_alias(lang_address).await;
         let lang_address = lang_address.as_str();
 
         let expression = if !self.is_agent_language(lang_address).await {
@@ -3164,10 +2972,7 @@ impl LanguageController {
         let (lang_address, expression_address) = Self::parse_expr_url(url)?;
 
         // Resolve alias forward (e.g. "did" → actual hash)
-        let lang_address = {
-            let aliases = self.language_aliases.lock().await;
-            aliases.get(&lang_address).cloned().unwrap_or(lang_address)
-        };
+        let lang_address = self.resolve_alias(&lang_address).await;
 
         let escaped_addr =
             serde_json::to_string(&expression_address).unwrap_or_else(|_| "\"\"".to_string());
@@ -3226,10 +3031,7 @@ impl LanguageController {
         let (lang_address, expression_address) = Self::parse_expr_url(url)?;
 
         // Resolve alias forward (e.g. "did" → actual hash)
-        let lang_address = {
-            let aliases = self.language_aliases.lock().await;
-            aliases.get(&lang_address).cloned().unwrap_or(lang_address)
-        };
+        let lang_address = self.resolve_alias(&lang_address).await;
 
         let escaped_addr =
             serde_json::to_string(&expression_address).unwrap_or_else(|_| "\"\"".to_string());
@@ -3348,13 +3150,7 @@ impl LanguageController {
     ) -> Result<String, LanguageError> {
         // Resolve alias forward (e.g. "did" → actual hash), like
         // expression_interactions does.
-        let lang_address = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(lang_address)
-                .cloned()
-                .unwrap_or_else(|| lang_address.to_string())
-        };
+        let lang_address = self.resolve_alias(lang_address).await;
 
         let script = format!(
             r#"JSON.stringify(await (async () => {{
@@ -3396,13 +3192,7 @@ impl LanguageController {
         // unload_language / load_language both key by raw address,
         // so an unresolved alias would silently no-op the unload and
         // then fail to find bundle.js on the load side.
-        let resolved = {
-            let aliases = self.language_aliases.lock().await;
-            aliases
-                .get(address)
-                .cloned()
-                .unwrap_or_else(|| address.to_string())
-        };
+        let resolved = self.resolve_alias(address).await;
         let is_system = {
             let sys = self.system_addresses.lock().await;
             sys.system_language_set.contains(&resolved)
