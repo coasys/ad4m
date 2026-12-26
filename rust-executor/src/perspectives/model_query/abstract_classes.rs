@@ -276,28 +276,6 @@ pub fn resolve(
     Ok(resolution)
 }
 
-/// Answers with the views of an abstract class's classes and with `inner`'s
-/// shapes otherwise: a subscription trigger's `where` keys are abstract names.
-pub struct ViewResolver<'a> {
-    inner: &'a dyn ShapeResolver,
-    views: &'a HashMap<String, Arc<ModelShape>>,
-}
-
-impl<'a> ViewResolver<'a> {
-    pub fn new(inner: &'a dyn ShapeResolver, views: &'a HashMap<String, Arc<ModelShape>>) -> Self {
-        ViewResolver { inner, views }
-    }
-}
-
-impl ShapeResolver for ViewResolver<'_> {
-    fn get_shape(&self, class_name: &str) -> Result<Arc<ModelShape>, Error> {
-        match self.views.get(class_name) {
-            Some(view) => Ok(view.clone()),
-            None => self.inner.get_shape(class_name),
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "abstract_classes_tests.rs"]
 pub(crate) mod tests;

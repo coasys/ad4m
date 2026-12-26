@@ -123,6 +123,11 @@ fn start(admin_credential: Option<&str>) -> Option<Executor> {
         "true".to_string(),
         "--run-dapp-server".to_string(),
         "false".to_string(),
+        // A store with no trusted key: no key log speaks for any signer, so a
+        // link signed by another executor's agent is judged by its signature
+        // alone and the tests need no identity store.
+        "--identity-store-url".to_string(),
+        "http://127.0.0.1:9".to_string(),
     ];
     match admin_credential {
         Some(credential) => args.extend(["--admin-credential".to_string(), credential.to_string()]),

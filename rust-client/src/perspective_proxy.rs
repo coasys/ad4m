@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::query_subscription::QuerySubscription;
 use crate::{
     subject_proxy::SubjectProxy,
     types::{LinkExpression, LinkExpressionInput, LinkInput},
@@ -89,6 +90,12 @@ impl PerspectiveProxy {
                 }),
             )
             .await
+    }
+
+    /// A live SPARQL query: its result, then every later one.
+    pub async fn subscribe(&self, sparql: &str) -> Result<QuerySubscription> {
+        let query = ("sparql", sparql.into());
+        QuerySubscription::open(self.ws.clone(), &self.perspective_uuid, query).await
     }
 
     pub async fn remove_link(&self, link: LinkExpression) -> Result<bool> {

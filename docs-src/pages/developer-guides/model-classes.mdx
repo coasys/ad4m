@@ -1292,7 +1292,7 @@ count.dispose();
 page.dispose();
 ```
 
-`Model.query(perspective, query?, options?)` returns a `LiveQuery<Page<T>>` and `perspective.liveSparql(sparql)` a `LiveQuery<SparqlRows>`. `getSnapshot()` returns the same object until the result, the status or `reopening` changes, so it fits `useSyncExternalStore(live.subscribe, live.getSnapshot)`. A result equal to the last emits nothing. Over the wire, `Model.query()` calls the `perspective.subscribe` RPC with `model`, and `liveSparql()` with `sparql`.
+`Model.query(perspective, query?, options?)` returns a `LiveQuery<Page<T>>` and `perspective.liveSparql(sparql)` a `LiveQuery<SparqlRows>` (of a `CONSTRUCT` it gives the triples; see [SPARQL Queries](/developer-guides/sparql-queries)). `getSnapshot()` returns the same object until the result, the status or `reopening` changes, so it fits `useSyncExternalStore(live.subscribe, live.getSnapshot)`. A result equal to the last emits nothing. Over the wire, `Model.query()` calls the `perspective.subscribe` RPC with `model`, and `liveSparql()` with `sparql`.
 
 Always call `dispose()` when you're done with a live query to prevent memory leaks.
 
@@ -1304,9 +1304,11 @@ That covers the records the query reads beyond its own class: an edit to an
 linked record that starts or stops matching a typed relation (`@HasMany(() =>
 Comment)` lists only targets that carry `Comment`'s flag and required
 properties, so `post.comments` updates when one does, with or without
-`include`). It does not cover a record of another class: creating a `Note` does
-not re-run a `Post` subscription, even when both classes use the same flag
-predicate. A query over several classes (`Ad4mModel.queryOf`) is one
+`include`). The executor knows what each query read, so writes elsewhere cost
+nothing: creating a `Note` does not re-run a `Post` subscription, even when both
+classes use the same flag predicate (a predicate that both classes require can
+still re-run it, and then nothing is sent). Writes within 100 ms of the first
+one are read by the same run. A query over several classes (`Ad4mModel.queryOf`) is one
 subscription that re-runs on a write any of its classes would re-run on. When
 the result changes, the executor sends only the change (the records added,
 updated and removed, with the new `totalCount` when the query set `count: true`), and the `LiveQuery` applies it to

@@ -160,6 +160,7 @@ thiserror = "2.0.12"
 # workspace's oxigraph fork, so its terms are oxigraph's own `oxrdf` types. `sep-0006` is
 # `LATERAL`: a query asks for the newest N of each of several parents in one read.
 spargebra = { workspace = true, features = ["sparql-12", "sep-0006"] }
+sparql-reads = { path = "../sparql-reads" }
 # Already in the lockfile as a transitive dependency: 128-bit scope and member
 # hashes of the scope index.
 blake3 = "1.8"
