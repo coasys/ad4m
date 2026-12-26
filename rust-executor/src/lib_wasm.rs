@@ -63,7 +63,8 @@ pub mod entanglement_service;
 pub mod holochain_service;
 #[path = "web/stubs/hosting.rs"]
 pub mod hosting;
-#[path = "web/stubs/identity.rs"]
+// The real module: the link path (resolver, cache, backend) runs here; `identity/mod.rs`
+// keeps the rest behind `wasm32` gates (`web/stubs/identity_wasm.rs`).
 pub mod identity;
 #[path = "web/stubs/languages/mod.rs"]
 pub mod languages;

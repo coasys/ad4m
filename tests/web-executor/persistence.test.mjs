@@ -25,8 +25,8 @@ async function setUp() {
   ({ startWebExecutor } = await import(path.join(root, 'web-executor/js/node.ts')));
   dir = await mkdtemp(path.join(tmpdir(), 'ad4m-web-a1-'));
 }
-const start = async (files) => {
-  host = await startWebExecutor({ files: files ?? undefined, quiet: true, logLevel: 'error' });
+const start = async (files, extra = {}) => {
+  host = await startWebExecutor({ files: files ?? undefined, quiet: true, logLevel: 'error', ...extra });
   ad4m = new Ad4mClient(URL_, '', { webSocketImpl: host.WorkerSocket });
 };
 
@@ -75,6 +75,23 @@ const cases = [
     if (link.author !== did) fail(`link author ${link.author}`);
     await host.terminate();
     return 'unlocked, signed a link';
+  }],
+  ['a restart restores the stored perspective, counted in the boot progress', async () => {
+    const seen = [];
+    await start(dir, { onProgress: (p) => seen.push(p) });
+    // The restore runs after the Worker's ready — wait for its closing emit
+    // (the detail line the boot log shows), then read the counted steps back.
+    const steps = () => seen.filter((p) => p.phase === 'perspective a1');
+    for (let i = 0; i < 400 && !steps().some((p) => p.detail != null); i++)
+      await new Promise((r) => setTimeout(r, 50));
+    // The boot plan's "n of m" step…
+    if (!steps().some((p) => p.index === 1 && p.total === 1))
+      fail(`no "perspective a1" step in ${JSON.stringify(seen.map((p) => p.phase))}`);
+    // …and its row count while the links restore.
+    if (!steps().some((p) => p.status === 'restoring' && (p.total ?? 0) >= 1))
+      fail(`no counted restore in ${JSON.stringify(steps())}`);
+    await host.terminate();
+    return `restored in ${steps().length} updates`;
   }],
   ['a replaced file keeps a stricter mode', async () => {
     const { directoryFileStore } = await import(path.join(root, 'web-executor/js/node-file-store.ts'));

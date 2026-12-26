@@ -24,8 +24,11 @@
 //!
 //! The installed VFS is SQLite's default, so `Ad4mDb`'s unchanged `Connection::open` and
 //! everything kept in that database (settings, AI endpoints with their API keys,
-//! perspectives' handles, pending diffs, and since A3 their link rows) use it. The KelCache is stubbed on wasm and not in
-//! it. **The whole database is unencrypted at rest**, `ai_endpoints.api_key` included, in
+//! perspectives' handles, pending diffs, and since A3 their link rows) use it. The
+//! KelCache opens its own `SqliteChainStore` on [`DB_FILE`] under OPFS and on
+//! `":memory:"` elsewhere: its log copy is a rebuildable cache, so only the
+//! OPFS database file keeps it across a reload. **The whole database is
+//! unencrypted at rest**, `ai_endpoints.api_key` included, in
 //! OPFS or the file store alike: anyone with the origin's storage reads it. Perspectives'
 //! Oxigraph stores are in memory, rebuilt at boot from the link rows (A3).
 //!

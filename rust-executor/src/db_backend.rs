@@ -38,9 +38,9 @@ use tokio::sync::OnceCell;
 use crate::ai_sessions::types::{AiSession, AiSessionMessage, AiSessionUpdate};
 use crate::db::{
     Ad4mDb, Ad4mDbResult, ComputeLogEntry, FlowReplicaStateRow, GrantRow, InviteRow, JoinAccept,
-    JoinAdded, JoinCancel, JoinRow, LinkRow, LinkRowKey, OperatorRecordRow, OperatorSetBy,
-    OwnerLeave, PaymentRequest, PendingDiffCounts, Promotion, TenantInsert, TenantRow,
-    UnytSettlement,
+    JoinAdded, JoinCancel, JoinRow, LinkReceipt, LinkRow, LinkRowKey, OperatorRecordRow,
+    OperatorSetBy, OwnerLeave, PaymentRequest, PendingDiffCounts, Promotion, TenantInsert,
+    TenantRow, UnytSettlement,
 };
 use crate::secret::Secret;
 use crate::types::{
@@ -403,6 +403,7 @@ macro_rules! ad4m_db_methods {
             ) -> Ad4mDbResult<()>;
             fn replace_link_rows(&self, perspective_uuid: &str, rows: &[LinkRow]) -> Ad4mDbResult<()>;
             fn get_link_rows(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkRow>>;
+            fn get_link_receipts(&self, perspective_uuid: &str) -> Ad4mDbResult<Vec<LinkReceipt>>;
             fn add_pending_diff(&self, perspective_uuid: &str, diff: &PerspectiveDiff) -> Ad4mDbResult<()>;
             fn get_pending_diffs(
                 &self,

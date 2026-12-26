@@ -18,9 +18,11 @@ use ad4m_ldk::identity::{
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
+#[cfg(not(target_arch = "wasm32"))]
 use serde::Deserialize;
 use serde_json::Value;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::agent::AgentContext;
 use crate::languages::capability::Capability;
 use crate::languages::language_runtime::CallKind;
@@ -194,7 +196,9 @@ pub trait IdentityBackend: Send + Sync {
 /// The script that calls `export` with `args` (JSON literals) on the language and answers
 /// `{"ok": result}`, `{"undefined": true}` when the export answered `undefined`, or
 /// `{"err": {"message": …}}`. A refusal's message is the refusal as JSON (`IdentityError` in
-/// `ad4m-ldk/js`, `IdentityErrorCode` in `ad4m-ldk/rust`).
+/// `ad4m-ldk/js`, `IdentityErrorCode` in `ad4m-ldk/rust`). Native only: the web executor's
+/// host channel names the export, so no script runs there.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn call_script(export: &str, args: &[Value]) -> String {
     let args = args
         .iter()
@@ -214,6 +218,7 @@ pub(crate) fn call_script(export: &str, args: &[Value]) -> String {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct Envelope {
     #[serde(default)]
@@ -224,6 +229,7 @@ struct Envelope {
     err: Option<EnvelopeError>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct EnvelopeError {
     message: String,
@@ -240,6 +246,7 @@ pub(crate) enum Undefined {
 }
 
 /// The answer of a [`call_script`] run: the result as `T`, or the refusal it carried.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_answer<T: DeserializeOwned>(
     text: &str,
     undefined: Undefined,
@@ -303,13 +310,29 @@ impl AgentLanguageBackend {
     async fn call_export<T: DeserializeOwned>(
         &self,
         cap: Capability,
-        export: &str,
+        export: &'static str,
         args: &[Value],
         undefined: Undefined,
         kind: CallKind,
     ) -> Result<T, IdentityError> {
+        let language = self.agent_language(cap).await?;
+        self.serve(&language, export, args, undefined, kind).await
+    }
+
+    /// The agent language, checked to serve `cap` — `call_export`'s first step
+    /// on either target.
+    async fn agent_language(
+        &self,
+        cap: Capability,
+    ) -> Result<crate::languages::language::Language, IdentityError> {
         let controller = LanguageController::global_instance();
+        #[cfg(not(target_arch = "wasm32"))]
         let settled = controller.system_addresses.lock().await.settled;
+        // The seed's pin decides whether an agent language can exist at all: a
+        // `NotFound` (no pin) is the settled answer, and a failed install runs
+        // again on the next caller.
+        #[cfg(target_arch = "wasm32")]
+        let settled = true;
         let language = controller
             .agent_language_for(cap)
             .await
@@ -327,7 +350,22 @@ impl AgentLanguageBackend {
                 },
             );
         }
+        Ok(language)
+    }
+
+    /// `export` on `language` and the answer read back: a script in the
+    /// language's isolate, timed at [`CALL_TIMEOUT`].
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn serve<T: DeserializeOwned>(
+        &self,
+        language: &crate::languages::language::Language,
+        export: &'static str,
+        args: &[Value],
+        undefined: Undefined,
+        kind: CallKind,
+    ) -> Result<T, IdentityError> {
         let script = call_script(export, args);
+        let controller = LanguageController::global_instance();
         let run = controller.call_language(
             language.address(),
             &script,
@@ -339,6 +377,60 @@ impl AgentLanguageBackend {
             .map_err(|_| IdentityError::Unavailable(format!("{export} timed out")))?
             .map_err(|e| IdentityError::Unavailable(e.to_string()))?;
         read_answer(&text, undefined)
+    }
+
+    /// `serve` on the host channel: the export by name (no script runs in the
+    /// web executor), its answer judged as [`read_answer`] judges a native
+    /// run's — the refusal the channel carried decoded by [`read_call_error`],
+    /// `undefined` by `undefined` (the host marks it, so `identityLog`'s
+    /// "no log" `null` stays distinct from an `undefined` that is `Invalid`).
+    #[cfg(target_arch = "wasm32")]
+    async fn serve<T: DeserializeOwned>(
+        &self,
+        language: &crate::languages::language::Language,
+        export: &'static str,
+        args: &[Value],
+        undefined: Undefined,
+        kind: CallKind,
+    ) -> Result<T, IdentityError> {
+        let address = language.address().to_string();
+        let run = async move {
+            crate::language_host::call_answer(&address, export, args.to_vec(), kind).await
+        };
+        let answer = crate::rt::time::timeout(CALL_TIMEOUT, run)
+            .await
+            .map_err(|_| IdentityError::Unavailable(format!("{export} timed out")))?
+            .map_err(read_call_error)?;
+        let value = match answer {
+            crate::language_host::CallAnswer::Value(value) => value,
+            crate::language_host::CallAnswer::Undefined => match undefined {
+                Undefined::Null => Value::Null,
+                Undefined::Refused => {
+                    return Err(IdentityError::Invalid(
+                        "the agent language answered undefined".into(),
+                    ));
+                }
+            },
+        };
+        serde_json::from_value(value)
+            .map_err(|e| IdentityError::Invalid(format!("the agent language answered {e}")))
+    }
+}
+
+/// The refusal a host-channel call carries: an LDK language throws its
+/// `LanguageError` object, whose `message` is the refusal as JSON — the same
+/// decode [`read_answer`] does on `err.message` natively. A call error that is
+/// no refusal (the language or the channel itself failing) is `Unavailable`.
+#[cfg(target_arch = "wasm32")]
+fn read_call_error(error: crate::languages::error::LanguageError) -> IdentityError {
+    match error {
+        crate::languages::error::LanguageError::RuntimeError { message, .. } => {
+            match serde_json::from_str::<IdentityErrorCode>(&message) {
+                Ok(code) => code.into(),
+                Err(_) => IdentityError::Unavailable(message),
+            }
+        }
+        e => IdentityError::Unavailable(e.to_string()),
     }
 }
 

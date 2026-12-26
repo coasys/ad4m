@@ -57,6 +57,10 @@ fn fixture_host() -> js_sys::Function {
                     };
                     match answer {
                         Ok(text) => {
+                            // The host's reply envelope (`language-host.ts`:
+                            // `{ok, undefined}`); the fixture never answers
+                            // `undefined`.
+                            let text = format!("{{\"ok\":{text},\"undefined\":false}}");
                             let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&text));
                         }
                         Err(message) => {

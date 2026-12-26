@@ -40,7 +40,7 @@ pub(crate) use identity::set_operator_record_if_empty_in;
 #[cfg(test)]
 pub(crate) use identity::{operator_record_in, FAIL_NEXT_JOIN_CANCEL};
 pub use identity::{JoinAccept, JoinAdded, JoinCancel, JoinRow, OperatorRecordRow, OperatorSetBy};
-pub use link_rows::{LinkRow, LinkRowKey};
+pub use link_rows::{LinkReceipt, LinkRow, LinkRowKey};
 pub use unyt_settlements::UnytSettlement;
 
 #[derive(Serialize, Deserialize)]
@@ -84,6 +84,7 @@ fn delete_flow_rows(conn: &Connection, perspective: &str) -> rusqlite::Result<()
 /// last, the handle.
 fn delete_perspective_rows(conn: &Connection, uuid: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM link WHERE perspective = ?1", [uuid])?;
+    conn.execute("DELETE FROM link_receipt WHERE perspective = ?1", [uuid])?;
     conn.execute(
         "DELETE FROM perspective_diff WHERE perspective = ?1",
         [uuid],
@@ -580,6 +581,23 @@ impl Ad4mDb {
         // wrote it (`identity::verdict::VERIFIER_VERSION`). NULL on rows from before; a
         // reload re-judges them once and writes the verdict back.
         alter_add_column("ALTER TABLE link ADD COLUMN verdict TEXT")?;
+        // When the store first received the row's proof (unix ms): a revoke's `since` is
+        // judged against it. NULL on rows from before; a reload restores those as "received,
+        // time unknown" (`sparql_store::RowReceipt::Unknown`).
+        alter_add_column("ALTER TABLE link ADD COLUMN received_at INTEGER")?;
+        // The receipt times of removed links' proofs: a deleted row keeps its `received_at`
+        // here, so a restart followed by the same proof again is judged against the first
+        // receipt, not the restart's clock (`Ad4mDb::get_link_receipts`).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS link_receipt (
+                perspective TEXT NOT NULL,
+                key TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                PRIMARY KEY (perspective, key, signature)
+             )",
+            [],
+        )?;
         // The rows' identity as the canonical lookups (`LINK_ROW_OWN_SQL`,
         // `LINK_ROW_DELETE_SQL`) spell it, so a write finds its row by index instead of
         // scanning its source/predicate group (`link_unique_idx` keys the raw target).

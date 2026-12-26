@@ -31,6 +31,13 @@ pub mod mount_types;
 #[path = "../../../languages/report.rs"]
 pub mod report;
 
+/// `crate::languages::language_runtime` on wasm32. No language isolate runs
+/// here: `CallKind` is the scheduling kind of the host channel
+/// (`crate::language_host`), re-exported under the native path.
+pub mod language_runtime {
+    pub(crate) use crate::language_host::CallKind;
+}
+
 /// `crate::languages::language_runtime_handle` on wasm32. No language runs here, so there is
 /// no per-language queue: a host task is spawned on the tab's executor.
 pub mod language_runtime_handle {
@@ -219,6 +226,23 @@ impl LanguageController {
         Ok(Language::new(address))
     }
 
+    /// `agent_language_for` on native: the agent language for a call that
+    /// only it may serve (an identity capability). Native's
+    /// `language_for_capability` check is vacuous here — the address is the
+    /// seed's `agentLanguage` pin itself — and `call_export`'s `has` check
+    /// reads what the language actually advertised.
+    pub async fn agent_language_for(
+        &self,
+        _cap: capability::Capability,
+    ) -> Result<Language, LanguageError> {
+        self.get_agent_language().await
+    }
+
+    /// `forget_agent_profile` on native: the agent-language profile cache
+    /// drops `did`'s entry after a write. The web executor keeps no such
+    /// cache: nothing to forget.
+    pub async fn forget_agent_profile(&self, _did: &str) {}
+
     /// `expressionGet` on a registered language. `literal` decodes its expression part and
     /// re-verifies the proof, as native `get_expression` does on every read: `proof.valid` /
     /// `proof.invalid` come from the check, never from what the URL carried. An unregistered
@@ -241,28 +265,69 @@ impl LanguageController {
                 .await?;
         // The stored flags the language kept are not the executor's verdict:
         // native recomputes them on every read (`verify_expression_proof`),
-        // so does this. `signature_holds` is the tab's check — the key map a
-        // revocation verdict would read does not exist here (stubs AGENTS.md),
-        // so a revoked signer's real signature still reads valid.
+        // so does this — through the real resolver: the signer's log is
+        // prepared into the key map, then `check_signed` judges it.
         if let Some(expr_json) = &mut expression {
-            Self::verify_stored_proof(expr_json);
+            Self::verify_stored_proof(lang_address, expr_json).await;
         }
         Ok(expression)
     }
 
-    /// `verify_expression_proof` for a language's stored expression: the
-    /// signature must hold under the expression's own `did:key` author
-    /// (`signature_holds`, the install path's check) — anything else, or no
-    /// parseable envelope at all, reads invalid. The flags are written only
-    /// onto an object that carries `proof`, as on native.
-    fn verify_stored_proof(expr_json: &mut JsonValue) {
+    /// `verify_expression_proof` for a language's stored expression, the same steps: the
+    /// signer's log is prepared into the key map first (`resolver.prepare`), then a
+    /// `did:key` author is judged through `check_signed` — a revoked signer's real
+    /// signature reads invalid — and a `did:scid` author only through `verify_expression`
+    /// on its `proof.record`, admitted on the agent language alone (`honours_record`).
+    /// A malformed or unparseable envelope reads invalid. The flags are written only onto
+    /// an object that carries `proof`, as on native.
+    async fn verify_stored_proof(lang_address: &str, expr_json: &mut JsonValue) {
+        // The identity module's running state is `STARTED` on this target —
+        // `identity::service()` is native-only, so the resolver and cache come from the
+        // `started_*` shares `identity.status` also reads.
+        let resolver = crate::identity::started_resolver();
+        // A `did:key` signer a log lists is checked from the key map, which admits it only
+        // on a recently confirmed head: refresh it first, as a link's signers are before a
+        // write. The hold keeps the signer pending until the check below has judged it.
+        let _signer = match (&resolver, did_key_signer(expr_json)) {
+            (Some(resolver), Some(signer)) => Some(resolver.prepare(&[signer]).await),
+            _ => None,
+        };
+        // `honours_record`: a record counts on the agent language's answers alone — the
+        // store refuses an agent record anchored before a revocation; anyone else could
+        // wrap a fresh signature by a revoked key in a record naming an earlier anchor.
+        let record_admitted = crate::web::boot::seed()
+            .and_then(|seed| seed.agent_language)
+            .as_deref()
+            == Some(lang_address);
         let valid = match serde_json::from_value::<crate::types::Expression<JsonValue>>(
             expr_json.clone(),
         ) {
             Ok(mut expr) => {
                 // Native signs over alphabetically sorted keys.
                 expr.data = sort_json_value(&expr.data);
-                crate::agent::signatures::signature_holds(&expr)
+                let verdict = if expr.author.starts_with(ad4m_identity_core::DID_PREFIX) {
+                    // Only the agent language's profile names a `did:scid` author, with
+                    // the agent record it came in as `proof.record`.
+                    let record = expr_json
+                        .get("proof")
+                        .and_then(|proof| proof.get("record"))
+                        .filter(|record| record_admitted && !record.is_null());
+                    match (crate::identity::started_cache(), record) {
+                        (Some(cache), Some(record)) => {
+                            crate::identity::verify_expression(
+                                cache.as_ref(),
+                                resolver.as_deref().map(|r| r.backend()),
+                                &expr,
+                                record,
+                            )
+                            .await
+                        }
+                        _ => Ok(false),
+                    }
+                } else {
+                    crate::agent::signatures::verify(&expr)
+                };
+                verdict.unwrap_or(false)
             }
             Err(_) => false,
         };
@@ -470,4 +535,23 @@ fn sort_json_value(value: &JsonValue) -> JsonValue {
         JsonValue::Array(arr) => JsonValue::Array(arr.iter().map(sort_json_value).collect()),
         _ => value.clone(),
     }
+}
+
+/// The `(author, anchor)` a `did:key` author of `expr_json` is worth a key-index call for —
+/// [`LanguageController::verify_stored_proof`]'s prepare, copied from native
+/// `languages::did_key_signer`. `None`: not a `did:key`, or a signature that does not hold
+/// (already `invalid`, whatever a log says — no lookup owed it).
+fn did_key_signer(expr_json: &JsonValue) -> Option<(String, Option<u64>)> {
+    let author = expr_json.get("author")?.as_str()?;
+    if !author.starts_with("did:key:") {
+        return None;
+    }
+    let mut expr: crate::types::Expression<JsonValue> =
+        serde_json::from_value(expr_json.clone()).ok()?;
+    // The same bytes the check verifies: the data in its canonical key order.
+    expr.data = sort_json_value(&expr.data);
+    if !crate::agent::signatures::signature_holds(&expr) {
+        return None;
+    }
+    Some((expr.author, expr.proof.anchor))
 }
