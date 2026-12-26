@@ -14,7 +14,12 @@
 //!
 //! `shards_move_at_random_under_load` is the stress run (`#[ignore]`: 3 instances, 20
 //! perspectives, `STRESS_SECS`, `STRESS_MOVERS`; `STRESS_BIG` of them hold `STRESS_BIG_LINKS`
-//! links each).
+//! links each). `STRESS_NODE_KILLS` SIGKILLs the node agent process n times (it comes back after
+//! `STRESS_NODE_DOWN_MS`, on the same folder and ports; `STRESS_SNAPSHOT_SECS` sets the live
+//! snapshot interval a failover restores from). The run also fails when an instance has more or
+//! fewer than one executor process.
+//! `a_large_shard_moves_under_load` (`LARGE_LINKS`, `LARGE_MOVES`) moves one large perspective
+//! several times and prints the hold, catch-ups and delta of each move.
 #![cfg(unix)]
 
 use futures::{SinkExt, StreamExt};
@@ -27,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -374,25 +379,66 @@ impl Drop for Dir {
 }
 
 struct Node {
-    child: Child,
-    proxy: u16,
-    _ports: tempfile::TempDir,
+    child: Mutex<Child>,
+    proxy: AtomicU16,
+    control: u16,
+    id: String,
+    backend_port: u16,
+    directory_url: String,
+    data_root: PathBuf,
+    ports: tempfile::TempDir,
 }
 
 impl Node {
     fn start(backend: &Backend, dir: &Dir, id: &str, data_root: &Path) -> Node {
-        let ports_dir = tempfile::tempdir().unwrap();
-        let ports = ports_dir.path().join("ports.json");
+        let ports = tempfile::tempdir().unwrap();
+        let (child, control, proxy) = Node::spawn(
+            backend.port,
+            &dir.url(),
+            id,
+            data_root,
+            ports.path(),
+            ["127.0.0.1:0".to_string(), "127.0.0.1:0".to_string()],
+        );
+        Node {
+            child: Mutex::new(child),
+            proxy: AtomicU16::new(proxy),
+            control,
+            id: id.to_string(),
+            backend_port: backend.port,
+            directory_url: dir.url(),
+            data_root: data_root.to_path_buf(),
+            ports,
+        }
+    }
+
+    /// Starts the node agent process over `data_root`; `listen` is its control and proxy
+    /// addresses. Returns it with the control and proxy ports it bound.
+    fn spawn(
+        backend_port: u16,
+        directory_url: &str,
+        id: &str,
+        data_root: &Path,
+        ports_dir: &Path,
+        listen: [String; 2],
+    ) -> (Child, u16, u16) {
+        let ports = ports_dir.join("ports.json");
+        let _ = std::fs::remove_file(&ports);
         let mut child = Command::new(EXECUTOR)
             .arg("node")
             .arg("--data-root")
             .arg(data_root)
             .arg("--hosting-backend-url")
-            .arg(format!("http://127.0.0.1:{}", backend.port))
-            .args(["--snapshot-interval-secs", "0"])
+            .arg(format!("http://127.0.0.1:{backend_port}"))
+            // STRESS_SNAPSHOT_SECS: the live snapshot interval a failover restores from.
+            .args([
+                "--snapshot-interval-secs",
+                &env_count("STRESS_SNAPSHOT_SECS", 0).to_string(),
+            ])
+            .args(["--control-listen", &listen[0], "--proxy-listen", &listen[1]])
             .arg("--ports-file")
             .arg(&ports)
-            .args(["--directory-url", &dir.url(), "--node-id", id])
+            .args(["--directory-url", directory_url, "--node-id", id])
             .args(["--directory-renew-ms", "500"])
             .env("EXECUTOR_TOKEN_KEY", EXECUTOR_TOKEN_KEY)
             .env("AD4M_NODE_SECRET", NODE_SECRET)
@@ -405,11 +451,48 @@ impl Node {
             .spawn()
             .expect("start the node agent");
         let v = wait_for_file(&ports, "the node agent", &mut child);
-        Node {
+        (
             child,
-            proxy: v["proxy"].as_u64().unwrap() as u16,
-            _ports: ports_dir,
+            v["control"].as_u64().unwrap() as u16,
+            v["proxy"].as_u64().unwrap() as u16,
+        )
+    }
+
+    /// SIGKILLs the node agent process (its executors end with it: they exit with their
+    /// parent), stays away for `down`, and starts it again over the same folder on the same
+    /// ports. Returns when the agent listens again.
+    fn kill_and_restart(&self, down: Duration) -> Duration {
+        let began = Instant::now();
+        {
+            let mut child = self.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        std::thread::sleep(down);
+        let proxy = self.proxy.load(Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(20);
+        let child = loop {
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Node::spawn(
+                    self.backend_port,
+                    &self.directory_url,
+                    &self.id,
+                    &self.data_root,
+                    self.ports.path(),
+                    [
+                        format!("127.0.0.1:{}", self.control),
+                        format!("127.0.0.1:{proxy}"),
+                    ],
+                )
+            }));
+            match attempt {
+                Ok((child, _, _)) => break child,
+                Err(e) if Instant::now() >= end => std::panic::resume_unwind(e),
+                Err(_) => std::thread::sleep(POLL),
+            }
+        };
+        *self.child.lock().unwrap() = child;
+        began.elapsed()
     }
 
     /// The instance's executor socket straight through the node's proxy: the baseline of the
@@ -417,7 +500,7 @@ impl Node {
     fn direct_url(&self, tenant: &str) -> String {
         format!(
             "ws://127.0.0.1:{}/t/{tenant}/api/v1/ws?token={}",
-            self.proxy,
+            self.proxy.load(Ordering::Relaxed),
             urlencoding::encode(&admin_credential(tenant))
         )
     }
@@ -425,19 +508,20 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
+        let child = self.child.get_mut().unwrap();
+        if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
         let end = Instant::now() + Duration::from_secs(60);
-        signal(&self.child, "-TERM");
+        signal(child, "-TERM");
         while Instant::now() < end {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
             }
             std::thread::sleep(POLL);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -495,6 +579,13 @@ impl Fleet {
     /// The pid of the executor process of `instance` (the node agent's child that runs with
     /// `--app-data-path <node root>/tenants/<instance>`), if one runs.
     fn executor_pid(&self, instance: &str) -> Option<u32> {
+        self.executor_pids(instance).into_iter().next()
+    }
+
+    /// Every pid of an executor process that runs over the folder of `instance`: two of them
+    /// would be two owners of one instance.
+    fn executor_pids(&self, instance: &str) -> Vec<u32> {
+        let mut found = Vec::new();
         let folders: Vec<String> = self
             ._roots
             .iter()
@@ -506,7 +597,10 @@ impl Fleet {
                     .into_owned()
             })
             .collect();
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(proc) = std::fs::read_dir("/proc") else {
+            return found;
+        };
+        for entry in proc.flatten() {
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -525,10 +619,10 @@ impl Fleet {
                     .iter()
                     .any(|a| folders.iter().any(|f| f.as_bytes() == *a))
             {
-                return Some(pid);
+                found.push(pid);
             }
         }
-        None
+        found
     }
 
     /// The data folder of `instance` (it exists on the node that runs it).
@@ -737,13 +831,26 @@ impl Client {
 
     /// The write numbers on `uuid`, with how often each is there.
     async fn written(&self, uuid: &str) -> BTreeMap<usize, usize> {
-        let mut found = BTreeMap::new();
-        for link in self
-            .ok("perspective.queryLinks", json!({"uuid": uuid}))
+        self.written_if_present(uuid)
             .await
-            .as_array()
-            .unwrap()
-        {
+            .unwrap_or_else(|| panic!("perspective.queryLinks: {uuid} not found"))
+    }
+
+    /// As [`Client::written`]; `None` when the fleet no longer has the perspective (404).
+    async fn written_if_present(&self, uuid: &str) -> Option<BTreeMap<usize, usize>> {
+        let frame = self
+            .frame("perspective.queryLinks", json!({"uuid": uuid}))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        if frame["error"]["code"] == 404 {
+            return None;
+        }
+        assert!(
+            frame.get("error").is_none(),
+            "perspective.queryLinks: {frame}"
+        );
+        let mut found = BTreeMap::new();
+        for link in frame["result"].as_array().unwrap() {
             if let Some(n) = link["data"]["source"]
                 .as_str()
                 .and_then(|s| s.strip_prefix("test://w/"))
@@ -752,7 +859,7 @@ impl Client {
                 *found.entry(n).or_insert(0) += 1;
             }
         }
-        found
+        Some(found)
     }
 
     /// Adds `links` bulk links to `uuid`, 2,000 to a call.
@@ -1622,6 +1729,73 @@ async fn shards_move_at_random_under_load() {
             away
         })
     });
+    // STRESS_NODE_KILLS=n: the node agent process (not only its executors) is SIGKILLed n times,
+    // alternating between the two nodes, and started again over the same folder after
+    // STRESS_NODE_DOWN_MS (default 0; above the lease of 3000 the directory fails the node over).
+    // STRESS_KILL_MOVING=1 aims the kill at the node of the source or target of a move in flight.
+    let node_kills = env_count("STRESS_NODE_KILLS", 0);
+    let node_down = Duration::from_millis(env_count("STRESS_NODE_DOWN_MS", 0) as u64);
+    let node_killer = (node_kills > 0).then(|| {
+        let fleet = fleet.clone();
+        let uuids = uuids.clone();
+        tokio::spawn(async move {
+            let mut away = Vec::new();
+            for k in 0..node_kills {
+                let until = Instant::now()
+                    + Duration::from_secs(secs) * (k as u32 + 1) / (node_kills as u32 + 1)
+                    + Duration::from_millis(333);
+                tokio::time::sleep_until(until.into()).await;
+                let mut which = k % 2;
+                if kill_moving {
+                    let end = Instant::now() + Duration::from_secs(10);
+                    'seek: while Instant::now() < end {
+                        for u in &uuids {
+                            let s = fleet.dir.shard(u).await;
+                            if s["value"]["state"] == "moving" {
+                                let side = if k % 2 == 0 { "instance" } else { "movingTo" };
+                                if let Some(name) = s["value"][side].as_str() {
+                                    which = usize::from(
+                                        fleet.node_of(name).await.id != fleet.nodes[0].id,
+                                    );
+                                }
+                                println!("stress: node killed with a move in flight {}", s["value"]);
+                                break 'seek;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                let blocking = fleet.clone();
+                let took = tokio::task::spawn_blocking(move || {
+                    blocking.nodes[which].kill_and_restart(node_down)
+                })
+                .await
+                .unwrap();
+                // The outage the instances of that node see: until each answers through the
+                // node's proxy again.
+                let killed = Instant::now() - took;
+                let mut served = Vec::new();
+                for instance in instances {
+                    let node = fleet.node_of(instance).await;
+                    if node.id != fleet.nodes[which].id {
+                        continue;
+                    }
+                    wait_for("an instance to answer after its node restarted", DEADLINE, || async {
+                        let c = Client::open(&node.direct_url(instance), None).await.ok()?;
+                        c.frame("perspective.all", json!({})).await.ok()?.get("result")?;
+                        Some(())
+                    })
+                    .await;
+                    served.push((instance, killed.elapsed()));
+                }
+                println!(
+                    "stress: node kill {k}: n{which} listens again after {took:?}; instances answer after {served:?}"
+                );
+                away.push(took);
+            }
+            away
+        })
+    });
     let tasks: Vec<_> = (0..movers)
         .map(|m| {
             let (fleet, uuids, busy, moves, failures, totals) = (
@@ -1687,6 +1861,9 @@ async fn shards_move_at_random_under_load() {
     tokio::time::sleep_until(end.into()).await;
     if let Some(dir_killer) = dir_killer {
         dir_killer.await.unwrap();
+    }
+    if let Some(node_killer) = node_killer {
+        node_killer.await.unwrap();
     }
     if let Some(killer) = killer {
         for (old, new, took) in killer.await.unwrap() {
@@ -1766,6 +1943,14 @@ async fn shards_move_at_random_under_load() {
         );
     }
     let mut inconsistent = 0;
+    // Two owners of one instance: an executor process over its folder besides the node's.
+    for instance in instances {
+        let pids = fleet.executor_pids(instance);
+        if pids.len() != 1 {
+            inconsistent += 1;
+            println!("stress: INCONSISTENT: {instance} has executors {pids:?}");
+        }
+    }
     for uuid in &uuids {
         let placed = fleet.dir.shard(uuid).await;
         let held = held_on.get(uuid).cloned().unwrap_or_default();
@@ -1791,13 +1976,20 @@ async fn shards_move_at_random_under_load() {
         }
     }
     let mut lost = 0;
+    let mut gone = 0;
     let mut doubled = 0;
     let mut failed_writes = 0;
     let mut acked = 0;
     let mut longest = 0.0f64;
     let mut waits = Vec::new();
     for (uuid, writes) in uuids.iter().zip(&all) {
-        let present = member.written(uuid).await;
+        let Some(present) = member.written_if_present(uuid).await else {
+            gone += 1;
+            lost += writes.acked.len();
+            acked += writes.acked.len();
+            failed_writes += writes.failed.len();
+            continue;
+        };
         acked += writes.acked.len();
         failed_writes += writes.failed.len();
         lost += writes
@@ -1882,6 +2074,7 @@ async fn shards_move_at_random_under_load() {
         stats.unsure_writes.load(Ordering::Relaxed),
         member.closed.lock().unwrap()
     );
+    println!("stress: {gone} perspectives are gone from the fleet");
     for failure in failures.lock().unwrap().iter().take(5) {
         println!("move failure: {failure}");
     }
@@ -1922,7 +2115,27 @@ async fn a_large_shard_moves_under_load() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let source_rss = PeakRss::start(fleet.executor_pid("acme").expect("the source runs"));
     let target_rss = PeakRss::start(fleet.executor_pid("acme-b").expect("the target runs"));
-    let report = fleet.mover().move_shard(&p, "acme-b").await;
+    // LARGE_MOVES moves in a row (default 1), to acme-b and back, one writer writing throughout;
+    // each report is printed. The first failure ends the loop.
+    let mover = fleet.mover();
+    let mut reports = Vec::new();
+    let mut report = Err("no move".to_string());
+    for m in 0..env_count("LARGE_MOVES", 1) {
+        let to = if m % 2 == 0 { "acme-b" } else { "acme" };
+        report = mover.move_shard(&p, to).await;
+        match &report {
+            Ok(r) => {
+                println!(
+                    "large: move {m} to {to}: held {} ms, catch-ups {} ({} bytes), delta {} bytes, base {} bytes, prepare {} ms, export {} ms, import {} ms, release {} ms, total {} ms",
+                    r.held_ms, r.catch_ups, r.catch_up_bytes, r.archive_bytes, r.base_bytes,
+                    r.prepare_ms, r.export_ms, r.import_ms, r.release_ms, r.total_ms
+                );
+                reports.push(r.clone());
+            }
+            Err(_) => break,
+        }
+    }
+    let report = report.map(|_| reports.len());
     let (source_kib, target_kib) = (source_rss.finish().await, target_rss.finish().await);
     println!(
         "large: peak RSS during the move: source {} MiB, target {} MiB",
@@ -1932,7 +2145,7 @@ async fn a_large_shard_moves_under_load() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let writes = writer.finish().await;
     match &report {
-        Ok(r) => println!("large: moved: {r:?}"),
+        Ok(n) => println!("large: {n} moves done"),
         Err(e) => println!("large: the move failed: {e}"),
     }
     let longest = writes
@@ -1959,6 +2172,7 @@ async fn a_large_shard_moves_under_load() {
     println!("large: {total} links on the perspective after the move");
     report.expect("the move");
     assert_eq!(lost, 0);
+    assert!(present.values().all(|c| *c == 1), "no write is doubled");
     assert_eq!(total, links + present.len());
 }
 
