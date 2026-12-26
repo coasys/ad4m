@@ -41,30 +41,17 @@ impl PerspectiveDiffRetreiver for HolochainRetreiver {
     }
 
     fn current_revision() -> SocialContextResult<Option<LocalHashReference>> {
-        let query = query(
-            QueryFilter::new()
-                .entry_type(EntryType::App(AppEntryDef {
-                    entry_index: 3.into(),
-                    zome_index: 0.into(),
-                    visibility: EntryVisibility::Private,
-                }))
-                .include_entries(true)
-                .descending(),
-        );
+        let query = newest_private_record(3);
 
         let revision = match query {
-            Ok(records) => {
-                if records.len() == 0 {
-                    None
-                } else {
-                    let record = records[0].clone();
-                    let entry = record
-                        .entry
-                        .to_app_option::<LocalHashReference>()
-                        .unwrap()
-                        .unwrap();
-                    Some(entry)
-                }
+            Ok(None) => None,
+            Ok(Some(record)) => {
+                let entry = record
+                    .entry
+                    .to_app_option::<LocalHashReference>()
+                    .unwrap()
+                    .unwrap();
+                Some(entry)
             }
             Err(e) => {
                 debug!("PerspectiveDiffSync.current_revision(): Error when getting current revision: {:?}", e);
@@ -114,6 +101,41 @@ impl PerspectiveDiffRetreiver for HolochainRetreiver {
         let hash_ref = LocalHashReference { hash, timestamp };
         create_entry(EntryTypes::LocalHashReference(hash_ref.clone()))?;
         Ok(())
+    }
+}
+
+/// First window of the newest-record search, in chain actions.
+const NEWEST_RECORD_WINDOW: u32 = 64;
+
+/// The newest private record of the app entry type `entry_index` of this zome on the source
+/// chain, or `None` when there is none. It returns the record a full descending query would
+/// put first. It reads a window of sequence numbers back from the chain head and doubles the
+/// window until the window holds a record or reaches the chain start, so the cost follows the
+/// distance to the newest record and not the length of the chain.
+pub fn newest_private_record(entry_index: u8) -> ExternResult<Option<Record>> {
+    let head_seq = agent_info()?.chain_head.1;
+    let mut window = NEWEST_RECORD_WINDOW;
+    loop {
+        let start = head_seq.saturating_sub(window);
+        // The end bound stays open: it keeps records of this call that the head may not count.
+        let records = query(
+            QueryFilter::new()
+                .entry_type(EntryType::App(AppEntryDef {
+                    entry_index: entry_index.into(),
+                    zome_index: 0.into(),
+                    visibility: EntryVisibility::Private,
+                }))
+                .sequence_range(ChainQueryFilterRange::ActionSeqRange(start, u32::MAX))
+                .include_entries(true)
+                .descending(),
+        )?;
+        if let Some(record) = records.into_iter().next() {
+            return Ok(Some(record));
+        }
+        if start == 0 {
+            return Ok(None);
+        }
+        window = window.saturating_mul(2);
     }
 }
 

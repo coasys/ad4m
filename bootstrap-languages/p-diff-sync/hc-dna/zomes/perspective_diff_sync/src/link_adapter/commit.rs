@@ -172,7 +172,9 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
 
     let latest_current_revision: Option<LocalHashReference> = current_revision::<Retriever>()?;
 
-    if initial_current_revision.map(|r| format!("{:?}", r))
+    if initial_current_revision
+        .clone()
+        .map(|r| format!("{:?}", r))
         == latest_current_revision.map(|r| format!("{:?}", r))
     {
         update_current_revision::<Retriever>(diff_entry_reference.clone(), now)?;
@@ -184,7 +186,14 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
             //     reference_hash: diff_entry_reference.clone(),
             // };
             // send_revision_signal(signal_data)?;
-            broadcast_current::<Retriever>(&my_did)?;
+            // Announce the revision this call started from, not `diff_entry_reference`: a
+            // remote signal leaves before the call's actions are flushed. When another call
+            // moved the chain head meanwhile, the flush fails and drops them, and the
+            // receivers keep a revision no agent can serve. The next sync announces the new
+            // revision once it is flushed.
+            if let Some(announced) = &initial_current_revision {
+                broadcast_revision::<Retriever>(announced.hash.clone(), &my_did)?;
+            }
         };
     } else {
         // Concurrent update detected; decide how to handle it
@@ -242,24 +251,27 @@ pub fn add_active_agent_link<Retriever: PerspectiveDiffRetreiver>() -> SocialCon
 pub fn broadcast_current<Retriever: PerspectiveDiffRetreiver>(
     my_did: &str,
 ) -> SocialContextResult<Option<Hash>> {
-    //debug!("Running broadcast_current");
     let current = current_revision::<Retriever>()?;
-    //debug!("Current revision: {:#?}", current);
-
-    if current.is_some() {
-        let current_revision = current.clone().unwrap();
-        let entry_ref =
-            Retriever::get::<PerspectiveDiffEntryReference>(current_revision.hash.clone())?;
-
-        let signal_data = HashBroadcast {
-            reference: entry_ref,
-            reference_hash: current_revision.hash.clone(),
-            broadcast_author: my_did.to_string(),
-        };
-
-        let recent_agents = get_active_agents()?;
-        //debug!("Recent agents: {:#?}", recent_agents);
-        send_remote_signal(signal_data.get_sb()?, recent_agents.clone())?;
+    if let Some(current_revision) = &current {
+        broadcast_revision::<Retriever>(current_revision.hash.clone(), my_did)?;
     };
     Ok(current.map(|rev| rev.hash))
+}
+
+/// Sends the revision `hash` to the recently active agents. The caller names a revision that is
+/// already flushed to the chain: the receivers fetch it from the network, and an action that a
+/// failed flush drops is never served.
+fn broadcast_revision<Retriever: PerspectiveDiffRetreiver>(
+    hash: Hash,
+    my_did: &str,
+) -> SocialContextResult<()> {
+    let entry_ref = Retriever::get::<PerspectiveDiffEntryReference>(hash.clone())?;
+    let signal_data = HashBroadcast {
+        reference: entry_ref,
+        reference_hash: hash,
+        broadcast_author: my_did.to_string(),
+    };
+    let recent_agents = get_active_agents()?;
+    send_remote_signal(signal_data.get_sb()?, recent_agents)?;
+    Ok(())
 }

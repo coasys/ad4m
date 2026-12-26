@@ -137,3 +137,63 @@ async fn test_sequential_commits() {
 
     conductor.shutdown().await;
 }
+
+fn status_expression(author: &str, marker: &str) -> perspective_diff_sync_integrity::PerspectiveExpression {
+    use perspective_diff_sync_integrity::{ExpressionProof, Perspective, PerspectiveExpression};
+    PerspectiveExpression {
+        author: author.to_string(),
+        timestamp: marker.to_string(),
+        data: Perspective { links: vec![] },
+        proof: ExpressionProof {
+            signature: "test_sig".to_string(),
+            key: "test_key".to_string(),
+            anchor: None,
+        },
+    }
+}
+
+/// The newest revision is found after many commits (the lookup window has to stay at the chain
+/// head), and after many later chain entries that are not revisions (the window has to widen
+/// until it reaches the newest revision). An empty chain has no revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_current_revision_after_many_commits_and_far_back() {
+    let (mut conductor, cell) = setup_1_conductor().await;
+    create_did_link(&conductor, &cell, "did:test:alice").await;
+
+    let none: Option<ActionHash> = call_zome(&conductor, &cell, "current_revision", ()).await;
+    assert!(none.is_none(), "An empty chain has no revision");
+
+    let mut last = None;
+    for i in 0..150 {
+        let commit = commit_link(&conductor, &cell, &format!("alice_{}", i)).await;
+        let rev: Option<ActionHash> = call_zome(&conductor, &cell, "current_revision", ()).await;
+        assert_eq!(rev, Some(commit.clone()), "Revision should match commit {}", i);
+        last = Some(commit);
+    }
+
+    // 300 private status entries after the newest revision: more than two doublings of the window.
+    for i in 0..300 {
+        call_zome::<_, ()>(
+            &conductor,
+            &cell,
+            "set_online_status",
+            status_expression("did:test:alice", &format!("t{}", i)),
+        )
+        .await;
+    }
+    let rev: Option<ActionHash> = call_zome(&conductor, &cell, "current_revision", ()).await;
+    assert_eq!(rev, last, "The newest revision is far back from the chain head");
+
+    // The same lookup serves the online status: the newest one wins behind 150 later commits.
+    let status: perspective_diff_sync_integrity::OnlineAgentAndAction =
+        call_zome(&conductor, &cell, "get_online_status", ()).await;
+    assert_eq!(status.status.map(|s| s.timestamp), Some("t299".to_string()));
+    for i in 0..150 {
+        commit_link(&conductor, &cell, &format!("bob_{}", i)).await;
+    }
+    let status: perspective_diff_sync_integrity::OnlineAgentAndAction =
+        call_zome(&conductor, &cell, "get_online_status", ()).await;
+    assert_eq!(status.status.map(|s| s.timestamp), Some("t299".to_string()));
+
+    conductor.shutdown().await;
+}
