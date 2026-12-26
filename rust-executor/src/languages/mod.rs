@@ -12,6 +12,8 @@ mod file_storage_alias_tests;
 #[cfg(test)]
 mod heap_limit_tests;
 #[cfg(test)]
+mod icon_tests;
+#[cfg(test)]
 mod install_tests;
 #[cfg(test)]
 mod seed_language_language_tests;
@@ -2535,6 +2537,48 @@ impl LanguageController {
         names.insert(resolved, name.to_string());
     }
 
+    /// Read one icon export (`expressionConstructorIcon` etc.) of `address`:
+    /// the `JSON.stringify({code})` string it answers, `None` when the
+    /// language lacks the export, answers "null" or the call fails.
+    async fn icon_export(&self, address: &str, export_name: &str) -> Option<String> {
+        let script = format!(
+            r#"(function() {{
+                const lang = globalThis.__ad4m_language_instance__;
+                if (lang && typeof lang.{export_name} === "function") {{
+                    const code = lang.{export_name}();
+                    return code ? JSON.stringify({{code: code}}) : JSON.stringify({{code: ""}});
+                }}
+                return "null";
+            }})()"#
+        );
+        match self
+            .call_language(
+                address,
+                &script,
+                AgentContext::main_agent(),
+                CallKind::Concurrent,
+            )
+            .await
+        {
+            Ok(result) => {
+                // The inner IIFE returns either the JS string "null"
+                // (literal, not the JSON value) or `JSON.stringify({code})`.
+                // `to_rust_string_lossy` captures JS string contents
+                // verbatim, with no enclosing quotes, so a direct trim +
+                // literal "null" compare is correct — the trim_matches
+                // used to live here was dead code operating on a value
+                // that never has outer quotes.
+                let trimmed = result.trim();
+                if trimmed == "null" {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Get icon code from a language's expressionIcon / expressionConstructorIcon
     /// / settingsIcon exports.
     /// Returns (constructorIcon, icon, settingsIcon) as Option<String>.
@@ -2545,107 +2589,9 @@ impl LanguageController {
         // execute_on_language resolves aliases internally now, but
         // keep this note so future refactors don't "helpfully"
         // pre-resolve and double-lock.
-        let constructor_icon = match self
-            .call_language(
-                address,
-                r#"(function() {
-                    const lang = globalThis.__ad4m_language_instance__;
-                    if (lang && typeof lang.expressionConstructorIcon === "function") {
-                        const code = lang.expressionConstructorIcon();
-                        return code ? JSON.stringify({code: code}) : JSON.stringify({code: ""});
-                    }
-                    return "null";
-                })()"#,
-                AgentContext::main_agent(),
-                CallKind::Concurrent,
-            )
-            .await
-        {
-            Ok(result) => {
-                // The inner IIFE returns either the JS string "null"
-                // (literal, not the JSON value) or `JSON.stringify({code})`.
-                // `to_rust_string_lossy` captures JS string contents
-                // verbatim, with no enclosing quotes, so a direct trim +
-                // literal "null" compare is correct — the trim_matches
-                // used to live here was dead code operating on a value
-                // that never has outer quotes.
-                let trimmed = result.trim();
-                if trimmed == "null" {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            Err(_) => None,
-        };
-
-        let icon = match self
-            .call_language(
-                address,
-                r#"(function() {
-                    const lang = globalThis.__ad4m_language_instance__;
-                    if (lang && typeof lang.expressionIcon === "function") {
-                        const code = lang.expressionIcon();
-                        return code ? JSON.stringify({code: code}) : JSON.stringify({code: ""});
-                    }
-                    return "null";
-                })()"#,
-                AgentContext::main_agent(),
-                CallKind::Concurrent,
-            )
-            .await
-        {
-            Ok(result) => {
-                // The inner IIFE returns either the JS string "null"
-                // (literal, not the JSON value) or `JSON.stringify({code})`.
-                // `to_rust_string_lossy` captures JS string contents
-                // verbatim, with no enclosing quotes, so a direct trim +
-                // literal "null" compare is correct — the trim_matches
-                // used to live here was dead code operating on a value
-                // that never has outer quotes.
-                let trimmed = result.trim();
-                if trimmed == "null" {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            Err(_) => None,
-        };
-
-        let settings_icon = match self
-            .call_language(
-                address,
-                r#"(function() {
-                    const lang = globalThis.__ad4m_language_instance__;
-                    if (lang && typeof lang.settingsIcon === "function") {
-                        const code = lang.settingsIcon();
-                        return code ? JSON.stringify({code: code}) : JSON.stringify({code: ""});
-                    }
-                    return "null";
-                })()"#,
-                AgentContext::main_agent(),
-                CallKind::Concurrent,
-            )
-            .await
-        {
-            Ok(result) => {
-                // The inner IIFE returns either the JS string "null"
-                // (literal, not the JSON value) or `JSON.stringify({code})`.
-                // `to_rust_string_lossy` captures JS string contents
-                // verbatim, with no enclosing quotes, so a direct trim +
-                // literal "null" compare is correct — the trim_matches
-                // used to live here was dead code operating on a value
-                // that never has outer quotes.
-                let trimmed = result.trim();
-                if trimmed == "null" {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            Err(_) => None,
-        };
+        let constructor_icon = self.icon_export(address, "expressionConstructorIcon").await;
+        let icon = self.icon_export(address, "expressionIcon").await;
+        let settings_icon = self.icon_export(address, "settingsIcon").await;
 
         (constructor_icon, icon, settings_icon)
     }
