@@ -181,6 +181,22 @@ mod tests {
         assert_eq!(text.matches("limit reached").count(), 1);
     }
 
+    /// A file at its size limit does not end the run's log: the lines past it go to a
+    /// new file, and the tail still returns the newest.
+    #[test]
+    fn a_file_at_its_limit_rotates_and_the_run_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = LogFile::open_with(dir.path(), KEPT_RUNS, 16).unwrap();
+        file.write_all(b"0123456789\n").unwrap();
+        file.write_all(b"the newest line\n").unwrap();
+        assert_eq!(read(dir.path(), 0), "the newest line\n");
+        assert_eq!(read(dir.path(), 1), "0123456789\n");
+        assert_eq!(
+            tail(dir.path(), 2).unwrap(),
+            vec!["0123456789", "the newest line"]
+        );
+    }
+
     #[test]
     fn the_tail_is_the_newest_lines_oldest_first_and_at_most_2000() {
         let dir = tempfile::tempdir().unwrap();
