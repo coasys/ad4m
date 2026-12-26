@@ -23,6 +23,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:test-forgery": "node scripts/build.mjs --test-forgery",
     "smoke": "node scripts/smoke.mjs"
   },
   "repository": {

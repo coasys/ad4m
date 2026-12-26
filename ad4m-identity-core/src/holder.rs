@@ -22,6 +22,8 @@
 //! | check the host's claim, the match code | [`check_claim`] |
 //! | the `add` that spends the claim | [`sign_add`] |
 //! | a web login of the identity | [`sign_web_login`] |
+//! | the master key of the 12 words, as typed | [`master_from_words`] |
+//! | a statement of any client signed by it (feature `test-forgery`, a test's forgery) | `sign_key_statement` |
 
 use std::fmt;
 
@@ -191,6 +193,22 @@ pub fn words_of(entropy: &[u8]) -> Result<Vec<String>, Failure> {
 /// first word the list lacks, or a failed checksum.
 pub fn entropy_from_words(list: &[String]) -> Result<Zeroizing<[u8; 16]>, Failure> {
     Ok(words::parse(&list.join(" "))?.entropy())
+}
+
+/// Master key `index` of 12 words, as a person typed them. Unlike [`entropy_from_words`], the
+/// failure never carries a word: it says which part is wrong (a count, a position, the checksum).
+pub fn master_from_words(list: &[String], index: u32) -> Result<MasterKey, Failure> {
+    let words = words::parse(&Zeroizing::new(list.join(" "))).map_err(|e| match e {
+        WordsError::Count(n) => failure("words", "Words", format!("{n} words, expected 12")),
+        WordsError::UnknownWord { position, .. } => failure(
+            "words",
+            "Words",
+            format!("word {position} is not a BIP-39 English word"),
+        ),
+        other => Failure::from(other),
+    })?;
+    let signer = words::master_key(&words::seed(&words), index)?;
+    Ok(MasterKey::of(index, &signer))
 }
 
 /// Event #0 of a new identity, signed by master key 0, with no devices: it commits to master key
@@ -439,5 +457,28 @@ pub fn sign_web_login(master: &MasterKey, statement: &Value) -> Result<Value, Fa
         return Err(not_master());
     }
     let sig = encode_proof_value(&sign_domain(SESSION_DOMAIN, statement, &signer)?);
+    Ok(json!({ "statement": statement, "sig": sig }))
+}
+
+/// `{ statement, sig }`: any `KeyStatement` (web or native, any purpose) signed by `master`
+/// under [`SESSION_DOMAIN`]. A statement without `key` gets master's public key; a statement
+/// that names another key is refused (`NotMaster`). It is the tool of a test that forges what
+/// the master key must never sign (see [`sign_web_login`], which refuses it); the site does not
+/// call it. Only with the feature `test-forgery`, which the site's build never enables.
+#[cfg(feature = "test-forgery")]
+pub fn sign_key_statement(master: &MasterKey, statement: &Value) -> Result<Value, Failure> {
+    let mut statement = statement.clone();
+    let object = statement
+        .as_object_mut()
+        .ok_or_else(|| malformed("a statement is an object"))?;
+    let signer = master.signer();
+    match object.get("key") {
+        None | Some(Value::Null) => {
+            object.insert("key".into(), Value::String(signer.key()));
+        }
+        Some(Value::String(key)) if *key == signer.key() => {}
+        Some(_) => return Err(not_master()),
+    }
+    let sig = encode_proof_value(&sign_domain(SESSION_DOMAIN, &statement, &signer)?);
     Ok(json!({ "statement": statement, "sig": sig }))
 }

@@ -237,3 +237,112 @@ fn a_phone_page_links_a_browser_by_its_typed_code() {
     let chain = KelChainJs::fold(js(&Value::Array(ended))).unwrap();
     assert_eq!(chain.device_key_id(&me), None);
 }
+
+fn vector_words() -> Vec<String> {
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        .split(' ')
+        .map(str::to_string)
+        .collect()
+}
+
+#[wasm_bindgen_test]
+fn the_master_of_the_vector_words_is_the_key_createlog_keeps() {
+    let words = vector_words();
+    let master = master_from_words(words.clone(), None).unwrap();
+    // Master key 0 of the words' entropy is what `createLog` keeps.
+    let entropy = master_entropy_from_words(words.clone()).unwrap();
+    let created = create_log(&entropy).unwrap();
+    assert_eq!(
+        rust(&master),
+        rust(&js_sys::Reflect::get(&created, &"master".into()).unwrap())
+    );
+    assert_eq!(rust(&master)["index"], 0);
+    assert_eq!(
+        rust(&master_from_words(words.clone(), Some(1.0)).unwrap())["index"],
+        1
+    );
+}
+
+#[wasm_bindgen_test]
+fn an_index_that_is_not_a_u32_is_refused() {
+    for bad in [
+        1.5,
+        -1.0,
+        4294967296.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let error = rust(&master_from_words(vector_words(), Some(bad)).unwrap_err());
+        assert_eq!(error["code"], "malformed", "index {bad}");
+        assert_eq!(error["reason"], "a master key has an index", "index {bad}");
+        #[cfg(feature = "test-forgery")]
+        assert_eq!(
+            rust(&sign_key_statement(vector_words(), js(&json!({})), Some(bad)).unwrap_err())
+                ["code"],
+            "malformed",
+            "index {bad}"
+        );
+    }
+    // `u32::MAX` passes the index check; the derivation (hardened indexes stop below 2**31) says no.
+    let top = rust(&master_from_words(vector_words(), Some(4294967295.0)).unwrap_err());
+    assert_ne!(top["code"], "malformed");
+}
+
+#[cfg(feature = "test-forgery")]
+#[wasm_bindgen_test]
+fn the_master_of_the_vector_words_signs_a_native_statement() {
+    let words = vector_words();
+    let master = master_from_words(words.clone(), None).unwrap();
+    let statement = json!({ "v": 1, "purpose": "login", "client": { "kind": "native" },
+                            "executor": "did:key:z6MkExecutor", "challenge": "c-1",
+                            "audience": "https://host.example" });
+    let signed = rust(&sign_key_statement(words.clone(), js(&statement), None).unwrap());
+    let key = Signer::key(&SigningKey::from_bytes(&bs58_secret(&master)));
+    assert_eq!(signed["statement"]["key"], json!(key));
+    let sig = ad4m_hash_chain::decode_proof_value(signed["sig"].as_str().unwrap()).unwrap();
+    assert!(verify_signed(
+        SESSION_DOMAIN,
+        &signed["statement"],
+        &key,
+        &sig
+    ));
+    // The web login export still refuses the same statement.
+    assert!(sign_web_login(master, js(&signed["statement"])).is_err());
+    let other = json!({ "key": "z6MkSomeoneElse", "client": { "kind": "native" } });
+    assert_eq!(
+        rust(&sign_key_statement(words, js(&other), None).unwrap_err())["reason"],
+        "NotMaster"
+    );
+}
+
+#[cfg(feature = "test-forgery")]
+fn bs58_secret(master: &JsValue) -> [u8; 32] {
+    let secret = js_sys::Reflect::get(master, &"secret".into()).unwrap();
+    js_sys::Uint8Array::from(secret)
+        .to_vec()
+        .try_into()
+        .unwrap()
+}
+
+#[wasm_bindgen_test]
+fn bad_words_throw_a_code_without_the_words() {
+    let mut typo = vector_words();
+    typo[3] = "gardan".into();
+    for error in [
+        master_from_words(typo.clone(), None).unwrap_err(),
+        master_from_words(vector_words()[..3].to_vec(), None).unwrap_err(),
+        #[cfg(feature = "test-forgery")]
+        sign_key_statement(typo, js(&json!({})), None).unwrap_err(),
+    ] {
+        let text = js_sys::JSON::stringify(&error)
+            .unwrap()
+            .as_string()
+            .unwrap();
+        assert_eq!(rust(&error)["code"], "words");
+        assert!(
+            !text.contains("gardan") && !text.contains("abandon"),
+            "{text}"
+        );
+    }
+}

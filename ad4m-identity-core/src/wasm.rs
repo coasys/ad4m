@@ -30,6 +30,10 @@
 //!   { matchCode: string, deviceKey: string, encKey: string, canKeepMaster: boolean, hint?: string };
 //! signAdd(master, events: object[], signedOffer: object, claimView: object): object;  // the `add` event
 //! signWebLogin(master, statement: object): { statement: object, sig: string };
+//! masterFromWords(words: string[], index?: number): Master;        // index 0 unless given
+//! // Only in the test build (feature `test-forgery`, `identity-wasm/pkg-test/`), never in the package:
+//! signKeyStatement(words: string[], statement: object, index?: number):
+//!   { statement: object, sig: string };   // any client; adds `key` when absent
 //! ```
 //!
 //! "Link this browser", on the page that holds the master key (`crate::browser_link`):
@@ -287,18 +291,49 @@ fn master_to_js(master: &MasterKey) -> Result<JsValue, JsValue> {
     Ok(out.into())
 }
 
+/// A master key index from a JS number: a whole number in `0..=u32::MAX`; anything else (absent,
+/// `NaN`, infinite, fractional, negative, too large) is malformed.
+fn index_of(n: Option<f64>) -> Result<u32, JsValue> {
+    n.filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64)
+        .map(|n| n as u32)
+        .ok_or_else(|| malformed("a master key has an index"))
+}
+
 /// The derived master key `{ index, secret }` a JS caller passes in.
 fn master_of(master: &JsValue) -> Result<MasterKey, JsValue> {
-    let index = js_sys::Reflect::get(master, &"index".into())?
-        .as_f64()
-        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64)
-        .ok_or_else(|| malformed("a master key has an index"))? as u32;
+    let index = index_of(js_sys::Reflect::get(master, &"index".into())?.as_f64())?;
     let secret = js_sys::Reflect::get(master, &"secret".into())?;
     if !secret.is_instance_of::<js_sys::Uint8Array>() {
         return Err(malformed("a master key's secret is a Uint8Array"));
     }
     let bytes = Zeroizing::new(js_sys::Uint8Array::from(secret).to_vec());
     MasterKey::from_parts(index, &bytes).map_err(failed)
+}
+
+/// The master key `index` (default 0) of the 12 `words`: `{ index, secret }`, what the site seals.
+/// Throws `{ code: "words", ... }` for a wrong count, an unknown word or a failed checksum; the
+/// error never holds a word.
+#[wasm_bindgen(js_name = masterFromWords)]
+pub fn master_from_words(words: Vec<String>, index: Option<f64>) -> Result<JsValue, JsValue> {
+    let words = Zeroizing::new(words);
+    let index = index.map(|n| index_of(Some(n))).transpose()?.unwrap_or(0);
+    master_to_js(&holder::master_from_words(&words, index).map_err(failed)?)
+}
+
+/// `{ statement, sig }`, a `KeyStatement` of any client signed with master key `index` (default 0)
+/// of the 12 `words`; adds `key` when the statement lacks it, throws `NotMaster` for another key.
+/// For a test that forges what the master key must never sign; use `signWebLogin` otherwise.
+#[cfg(feature = "test-forgery")]
+#[wasm_bindgen(js_name = signKeyStatement)]
+pub fn sign_key_statement(
+    words: Vec<String>,
+    statement: JsValue,
+    index: Option<f64>,
+) -> Result<JsValue, JsValue> {
+    let words = Zeroizing::new(words);
+    let index = index.map(|n| index_of(Some(n))).transpose()?.unwrap_or(0);
+    let master = holder::master_from_words(&words, index).map_err(failed)?;
+    to_js(&holder::sign_key_statement(&master, &value_of(&statement)?).map_err(failed)?)
 }
 
 /// The 12 words of `entropy`.
