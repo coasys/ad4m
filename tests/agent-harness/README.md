@@ -102,7 +102,7 @@ two concurrent runs of the *same* script will.
 The CircleCI job `integration-tests-agent-harness` runs these scenarios. No
 workflow runs it now: it needs Docker, and no runner host has it. To run it
 again, put it back in the `nightly-llm-e2e` workflow (serial group
-`nightly-agent-harness`, on `coasys/marvin`). It builds the binaries from the commit
+`nightly-box`, on `coasys/marvin`). It builds the binaries from the commit
 (`setup_integration_test_environment` with `build_binaries: true`), builds the
 executor image with `build-image.sh`, and runs all scenarios with every
 OpenClaw and Hermes route required:

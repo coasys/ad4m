@@ -603,8 +603,8 @@ commands:
   # Nothing of the history outlives the job on the runner: the key (in ~/.ssh, its
   # ~/.ssh/config lines and this build's copy, found by fixed paths, so a failed
   # perf_history_key is cleaned too), and any clone a killed command left (each
-  # command removes its own). Only this job's clones: each nightly job has its own
-  # serial group, so none of them is in use.
+  # command removes its own). Only this job's clones: the nightly jobs run one at a time
+  # (serial group `nightly-box`), so none of them is in use.
   perf_history_cleanup:
     parameters:
       job:
@@ -837,6 +837,11 @@ jobs:
           # frees only CI-owned leftovers, and fails with a message when that is not enough (#2021).
           name: Test the free_disk step
           command: bash scripts/ci-free-disk.test.sh
+      - run:
+          # Reads the nightly-llm-e2e workflow in this file. No network. A self-hosted
+          # job with its own serial group fails this step.
+          name: Test the nightly serial group
+          command: bash scripts/ci-nightly-serial-group.test.sh
       - run:
           # Fake executor, local git repo, local HTTP server; about a second. The nightly
           # coasys-spaces job's executor fetch, skip and model check.
@@ -2054,7 +2059,7 @@ jobs:
   # It needs Docker on the runner host; no resource class provides that by
   # itself (.circleci/AGENTS.md), so the first check fails before the build.
   # No workflow runs it now: no runner host has Docker. To run it again, put it
-  # back in `nightly-llm-e2e` with serial group `nightly-agent-harness`.
+  # back in `nightly-llm-e2e` in the serial group `nightly-box`.
   integration-tests-agent-harness:
     machine: true
     resource_class: coasys/marvin
@@ -2153,7 +2158,7 @@ jobs:
       COASYS_SPACES_LLM_REQUEST_TIMEOUT_SECS: "900"
       COASYS_SPACES_LLM_MAX_NUM_CTX: "90112"
       # Its own directory, which preflight empties; one coasys-spaces runs at a time (serial
-      # group nightly-llm).
+      # group nightly-box).
       COASYS_SPACES_ARTIFACTS: /tmp/coasys-spaces-artifacts
       # The record's `pipeline` field (scripts/perf/record reads it from here only).
       PERF_PIPELINE_NUMBER: << pipeline.number >>
@@ -2246,7 +2251,7 @@ jobs:
   # older page a scroll loads, the executor's model query under those loads, the executor's
   # CPU over the loads (with the auto-processor WE registers for the space), its RSS, and the
   # seeding itself (WE apps/we-web/e2e/feed-scale/, `test:feed-scale`).
-  # No model and no GPU. Nightly only, in `nightly-llm-e2e`, in a serial group of its own.
+  # No model and no GPU. Nightly only, in `nightly-llm-e2e`, in the serial group `nightly-box`.
   #
   # The shell steps are in scripts/feed-scale.sh, which also runs by hand (`all`). The
   # executor, SDK, WE and we-web steps are coasys-spaces.sh's, run in this job's work dir.
@@ -2357,7 +2362,7 @@ jobs:
   # (`params: {agents: N}`) with its growth from 10 to 100, and scripts/perf/check judges it by
   # the `agent-scale` rules in scripts/perf/thresholds.json. The test fails only on a functional
   # error; a metric that scales poorly is flagged in its table, not failed. Nightly only, in
-  # `nightly-llm-e2e`, in a serial group of its own. It builds its own binaries: that pipeline has
+  # `nightly-llm-e2e`, in the serial group `nightly-box`. It builds its own binaries: that pipeline has
   # no `build` job.
   agent-scale:
     machine: true
@@ -2390,7 +2395,7 @@ jobs:
   # `/now` and a signer of our own, the bundled alliance DNA. The progenitor sets the network up
   # (global definition, HF unit), a hosted user is refused with no credits, the host proposes a
   # payment, the payer commits, the host settles and credits once. No model and no GPU; a real
-  # DHT on loopback. Nightly only, in `nightly-llm-e2e`, in a serial group of its own. It builds
+  # DHT on loopback. Nightly only, in `nightly-llm-e2e`, in the serial group `nightly-box`. It builds
   # its own binaries: that pipeline has no `build` job.
   unyt-billing:
     machine: true
@@ -2434,7 +2439,7 @@ jobs:
   # `link-scale` rules in scripts/perf/thresholds.json. The test fails only on a functional
   # error (a link that never arrives, no key, a commit retried without end, a ramp step that
   # hangs, an executor that exits, a language directory of 1 MB or more). Nightly only, in
-  # `nightly-llm-e2e`, in a serial group of its own; it builds its own binaries.
+  # `nightly-llm-e2e`, in the serial group `nightly-box`; it builds its own binaries.
   link-scale:
     machine: true
     resource_class: coasys/marvin
@@ -2676,9 +2681,11 @@ workflows:
   # feed-scale, agent-scale, link-scale, unyt-billing and the two timing jobs start together and do not build on
   # each other's result: one failing must not skip the others. More than one trigger may fire
   # this pipeline on a night (nightly-trigger.yml, a CircleCI trigger, a manual run) on one host.
-  # Each job has its own serial group, so a second trigger waits instead of
-  # sharing ports, DIDs and the GPU with the first. llm-e2e and coasys-spaces
-  # share one group (`nightly-llm`) so they do not run at once on that one slot.
+  # Every job is in one serial group (`nightly-box`), so one job runs at a time on the box. A
+  # second trigger waits instead of sharing ports, DIDs and the GPU with the first, and the
+  # timing and scale jobs (feed-scale, agent-scale, link-scale, the SFU ones) no longer run
+  # next to another heavy job, which the perf history check read as a regression (nightly 16433).
+  # The night takes the sum of the jobs (about 2.5 hours) instead of the longest.
   nightly-llm-e2e:
     when: << pipeline.parameters.run-nightly-llm >>
     jobs:
@@ -2686,30 +2693,30 @@ workflows:
           # Provides `CIRCLECI_API_TOKEN` for the skip-if-unchanged preflight.
           context:
             - nightly-llm-e2e
-          serial-group: << pipeline.project.slug >>/nightly-llm
+          serial-group: << pipeline.project.slug >>/nightly-box
       - integration-tests-sfu:
-          serial-group: << pipeline.project.slug >>/nightly-sfu
+          serial-group: << pipeline.project.slug >>/nightly-box
       - integration-tests-sfu-browsers:
-          serial-group: << pipeline.project.slug >>/nightly-sfu-browsers
+          serial-group: << pipeline.project.slug >>/nightly-box
       - integration-tests-sfu-capacity:
-          serial-group: << pipeline.project.slug >>/nightly-sfu-capacity
+          serial-group: << pipeline.project.slug >>/nightly-box
       - coasys-spaces:
-          serial-group: << pipeline.project.slug >>/nightly-llm
+          serial-group: << pipeline.project.slug >>/nightly-box
       - feed-scale:
-          serial-group: << pipeline.project.slug >>/nightly-feed-scale
+          serial-group: << pipeline.project.slug >>/nightly-box
       - agent-scale:
-          serial-group: << pipeline.project.slug >>/nightly-agent-scale
+          serial-group: << pipeline.project.slug >>/nightly-box
       - link-scale:
-          serial-group: << pipeline.project.slug >>/nightly-link-scale
+          serial-group: << pipeline.project.slug >>/nightly-box
       - unyt-billing:
-          serial-group: << pipeline.project.slug >>/nightly-unyt-billing
+          serial-group: << pipeline.project.slug >>/nightly-box
       # The timed parts the PR jobs rust-tests and integration-tests-sfu-e2e leave out.
       # A red run opens or comments the GitHub issue "dev red: <job>" (dev_red_report).
       - rust-tests-timing:
-          serial-group: << pipeline.project.slug >>/nightly-rust-tests-timing
+          serial-group: << pipeline.project.slug >>/nightly-box
       - integration-tests-sfu-e2e:
           name: integration-tests-sfu-e2e-timing
           set: timing
           build_binaries: true
           workflow: nightly-llm-e2e
-          serial-group: << pipeline.project.slug >>/nightly-sfu-e2e-timing
+          serial-group: << pipeline.project.slug >>/nightly-box
