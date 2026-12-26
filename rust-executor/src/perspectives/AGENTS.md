@@ -45,8 +45,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   link language if `LinkStatus::Shared`. Use the same sequence; a helper `apply_diff` is planned.
   The persist step (`persist_link_diff`) writes the whole diff in one store transaction
   (`SparqlStore::apply_diff`); a write the store refuses fails the call with nothing written,
-  and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`
-  instead, which writes link by link and publishes only the links it wrote.
+  and the later steps do not run. A peer's diff goes through `ingest::persist_remote_diff`,
+  which writes it the same way — the whole diff in one transaction
+  (`SparqlStore::apply_remote_diff`), so a mid-diff store failure leaves nothing written and
+  the link language's redelivery re-derives every effect — and publishes only the links it wrote.
 - `SparqlStore::reload` clears and rewrites
   the links, with the type index and the scope index, in one transaction under the writer lock
   (the receipts stay): a read in one SPARQL

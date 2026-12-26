@@ -40,7 +40,7 @@ Two kinds of derived named graph hold triples that are not links: the [type inde
 
 <details><summary>Where in the code</summary>
 
-- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `table_cache_files`, `table_cache_allowance`, `SparqlStore::new`, `add_link`, `remove_link`, `add_remote_link`, `remove_remote_link`, `proof_write`, `rejudge_link`, `received_at`, `migrate_link_verdicts`, `is_link_metadata`, `purge_link_metadata_links`, `insert_link_triples`, `query_links`, `query_links_top_n_by_timestamp`, `query_arbitrary`, `validate_readonly_query`, `decorated_links_query`, `backup`, `reload`.
+- [perspectives/sparql_store.rs](../../../rust-executor/src/perspectives/sparql_store.rs): `table_cache_files`, `table_cache_allowance`, `SparqlStore::new`, `add_link`, `remove_link`, `add_remote_link`, `remove_remote_link`, `apply_remote_diff`, `proof_write`, `rejudge_link`, `received_at`, `migrate_link_verdicts`, `is_link_metadata`, `purge_link_metadata_links`, `insert_link_triples`, `query_links`, `query_links_top_n_by_timestamp`, `query_arbitrary`, `validate_readonly_query`, `decorated_links_query`, `backup`, `reload`.
 - [perspectives/sparql_store/facts.rs](../../../rust-executor/src/perspectives/sparql_store/facts.rs): `fact_term`, `fact_text`, `timestamp_literal`, `signed_timestamp_annotation`.
 - [perspectives/migration.rs](../../../rust-executor/src/perspectives/migration.rs): `migrate_links_from_rusqlite_to_sparql`.
 - [perspectives/mod.rs](../../../rust-executor/src/perspectives/mod.rs): `set_app_data_path`, `initialize_from_db`, `sweep_link_metadata`.

@@ -43,9 +43,6 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
         merge_entry_reference_hash
     );
 
-    let now = get_now()?;
-    update_current_revision::<Retriever>(merge_entry_reference_hash.clone(), now)?;
-
     let fn_end = get_now()?.time();
     debug!(
         "===PerspectiveDiffSync.merge() - Profiling: Took: {} to complete merge() function",
@@ -54,6 +51,15 @@ fn merge<Retriever: PerspectiveDiffRetreiver>(
     Ok(merge_entry_reference_hash)
 }
 
+/// Works out what `theirs` has that we have not stored yet.
+///
+/// It does not move `current_revision`. It returns the links and the revision
+/// we reach once they are stored; the caller stores the links and then calls
+/// [`confirm_revision`]. If the caller drops the result (a language call past
+/// its deadline, a signal that cannot be routed, a failed store), the next pull
+/// starts from the same revision and gives the same links again. A scribe's
+/// retried merge is a new action, so a new revision (revisions are
+/// `ActionHash`es): the links it carries are the same, and nothing is lost.
 pub fn pull<Retriever: PerspectiveDiffRetreiver>(
     emit: bool,
     theirs: Hash,
@@ -83,11 +89,9 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
     if current.is_none() {
         workspace.collect_only_from_latest::<Retriever>(theirs.clone())?;
         let diff = workspace.squashed_diff::<Retriever>()?;
-        update_current_revision::<Retriever>(theirs, get_now()?)?;
-        emit_signal(diff.clone())?;
         return Ok(PullResult {
-            diff: PerspectiveDiff::default(),
-            current_revision: None,
+            diff,
+            current_revision: Some(theirs),
         });
     }
 
@@ -164,7 +168,6 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
             out.additions.append(&mut loaded_diff.additions);
             out.removals.append(&mut loaded_diff.removals);
         }
-        update_current_revision::<Retriever>(theirs.clone(), get_now()?)?;
         let fn_end = get_now()?.time();
         debug!(
             "===PerspectiveDiffSync.pull() - Profiling: Took: {} to complete pull() function",
@@ -202,11 +205,10 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
         )
     };
 
-    //Emit the signal in case the client connection has a timeout during the zome call
-    if emit {
-        if diffs.additions.len() > 0 || diffs.removals.len() > 0 {
-            emit_signal(diffs.clone())?;
-        }
+    // The links go back as the return value only. A signal copy reached the
+    // executor whether or not it stored them, and the revision had moved anyway.
+    if emit && (diffs.additions.len() > 0 || diffs.removals.len() > 0) {
+        emit_signal(diffs.clone())?;
     }
     Ok(PullResult {
         diff: diffs,
@@ -214,40 +216,42 @@ pub fn pull<Retriever: PerspectiveDiffRetreiver>(
     })
 }
 
+/// Records the broadcast for the language (which peer is at which revision).
+///
+/// It does not fast-forward `current_revision`. It used to: it moved the
+/// revision and sent the links only as a signal, so a signal the executor
+/// dropped (language busy) lost those links for good. The language now pulls
+/// the broadcast revision, stores the links and then confirms it.
 pub fn handle_broadcast<Retriever: PerspectiveDiffRetreiver>(
     broadcast: HashBroadcast,
 ) -> SocialContextResult<()> {
-    // debug!("===PerspectiveDiffSync.fast_forward_signal(): Function start");
-    // let fn_start = get_now()?.time();
-    let diff_reference = broadcast.reference.clone();
-    let revision = broadcast.reference_hash.clone();
-
-    let current_revision = current_revision::<Retriever>()?;
-
-    if current_revision.is_some() {
-        let current_revision = current_revision.unwrap();
-        if revision == current_revision.hash {
-            // debug!("===PerspectiveDiffSync.fast_forward_signal(): Revision is the same as current");
-        };
-        if diff_reference.parents == Some(vec![current_revision.hash]) {
-            // debug!("===PerspectiveDiffSync.fast_forward_signal(): Revisions parent is the same as current, we can fast forward our current");
-            // CRITICAL: Load diff BEFORE updating current_revision
-            // If loading fails (e.g., chunks not available), we should NOT update current_revision
-            let loaded_diff = load_diff_from_entry::<Retriever>(&broadcast.reference)?;
-            // Only update current_revision if we successfully loaded the diff
-            update_current_revision::<Retriever>(revision, get_now()?)?;
-            emit_signal(loaded_diff)?;
-        };
-    };
     emit_signal(broadcast)?;
-    // let fn_end = get_now()?.time();
-    // debug!("===PerspectiveDiffSync.fast_forward_signal() - Profiling: Took: {} to complete fast_forward_signal() function", (fn_end - fn_start).num_milliseconds());
     Ok(())
+}
+
+/// Moves `current_revision` to `revision` after the caller has stored the
+/// links of the pull that returned it. `base` is the revision that pull
+/// started from. If `current_revision` has moved since (a local commit), the
+/// confirm does nothing and returns `false`; the next pull starts from the
+/// new revision.
+pub fn confirm_revision<Retriever: PerspectiveDiffRetreiver>(
+    base: Option<Hash>,
+    revision: Hash,
+) -> SocialContextResult<bool> {
+    let current = current_revision::<Retriever>()?.map(|r| r.hash);
+    if current.as_ref() == Some(&revision) {
+        return Ok(true);
+    }
+    if current != base {
+        return Ok(false);
+    }
+    update_current_revision::<Retriever>(revision, get_now()?)?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pull;
+    use super::{confirm_revision, pull};
     use crate::retriever::{
         create_node_id_link_expression, create_node_id_vec, node_id_hash, MockPerspectiveGraph,
         PerspectiveDiffRetreiver, GLOBAL_MOCKED_GRAPH,
@@ -507,15 +511,25 @@ mod tests {
         let pull_res = pull::<MockPerspectiveGraph>(false, latest_node_hash.clone(), true);
         assert!(pull_res.is_ok());
         assert!(pull_res
+            .as_ref()
             .unwrap()
             .diff
             .additions
             .iter()
             .all(|item| expected_additions.contains(item)));
 
-        //ensure that merge was created and thus current revision got updated
+        // A merge was made; the revision moves only on confirm.
         let current = MockPerspectiveGraph::current_revision();
-        assert!(current.unwrap().unwrap().hash != current_node_hash);
+        assert!(current.unwrap().unwrap().hash == current_node_hash);
+        let merged = pull_res.as_ref().unwrap().current_revision.clone().unwrap();
+        assert!(merged != current_node_hash);
+        assert!(confirm_revision::<MockPerspectiveGraph>(
+            Some(current_node_hash.clone()),
+            merged.clone()
+        )
+        .unwrap());
+        let current = MockPerspectiveGraph::current_revision();
+        assert!(current.unwrap().unwrap().hash == merged);
     }
 
     #[test]
@@ -568,15 +582,25 @@ mod tests {
         let pull_res = pull::<MockPerspectiveGraph>(false, latest_node_hash.clone(), true);
         assert!(pull_res.is_ok());
         assert!(pull_res
+            .as_ref()
             .unwrap()
             .diff
             .additions
             .iter()
             .all(|item| expected_additions.contains(item)));
 
-        //ensure that merge was created and thus current revision got updated
+        // A merge was made; the revision moves only on confirm.
         let current = MockPerspectiveGraph::current_revision();
-        assert!(current.unwrap().unwrap().hash != current_node_hash);
+        assert!(current.unwrap().unwrap().hash == current_node_hash);
+        let merged = pull_res.as_ref().unwrap().current_revision.clone().unwrap();
+        assert!(merged != current_node_hash);
+        assert!(confirm_revision::<MockPerspectiveGraph>(
+            Some(current_node_hash.clone()),
+            merged.clone()
+        )
+        .unwrap());
+        let current = MockPerspectiveGraph::current_revision();
+        assert!(current.unwrap().unwrap().hash == merged);
     }
 
     #[test]
@@ -693,9 +717,18 @@ mod tests {
             .iter()
             .all(|item| expected_additions.contains(item)));
 
-        //ensure that merge was created and thus current revision got updated
+        // A merge was made; the revision moves only on confirm.
         let current = MockPerspectiveGraph::current_revision();
-        assert!(current.unwrap().unwrap().hash != current_node_hash);
+        assert!(current.unwrap().unwrap().hash == current_node_hash);
+        let merged = pull_res.current_revision.clone().unwrap();
+        assert!(merged != current_node_hash);
+        assert!(confirm_revision::<MockPerspectiveGraph>(
+            Some(current_node_hash.clone()),
+            merged.clone()
+        )
+        .unwrap());
+        let current = MockPerspectiveGraph::current_revision();
+        assert!(current.unwrap().unwrap().hash == merged);
     }
 
     #[test]
@@ -736,9 +769,18 @@ mod tests {
             .iter()
             .all(|item| expected_additions.contains(item)));
 
-        //ensure that merge was created and thus current revision got updated
+        // A merge was made; the revision moves only on confirm.
         let current = MockPerspectiveGraph::current_revision();
-        assert!(current.unwrap().unwrap().hash != current_node_hash);
+        assert!(current.unwrap().unwrap().hash == current_node_hash);
+        let merged = pull_res.current_revision.clone().unwrap();
+        assert!(merged != current_node_hash);
+        assert!(confirm_revision::<MockPerspectiveGraph>(
+            Some(current_node_hash.clone()),
+            merged.clone()
+        )
+        .unwrap());
+        let current = MockPerspectiveGraph::current_revision();
+        assert!(current.unwrap().unwrap().hash == merged);
     }
 
     #[test]
@@ -772,9 +814,18 @@ mod tests {
             .iter()
             .all(|item| expected_additions.contains(item)));
 
-        //ensure that merge was created and thus current revision got updated
+        // A merge was made; the revision moves only on confirm.
         let current = MockPerspectiveGraph::current_revision();
-        assert!(current.unwrap().unwrap().hash != current_node_hash);
+        assert!(current.unwrap().unwrap().hash == current_node_hash);
+        let merged = pull_res.current_revision.clone().unwrap();
+        assert!(merged != current_node_hash);
+        assert!(confirm_revision::<MockPerspectiveGraph>(
+            Some(current_node_hash.clone()),
+            merged.clone()
+        )
+        .unwrap());
+        let current = MockPerspectiveGraph::current_revision();
+        assert!(current.unwrap().unwrap().hash == merged);
     }
 
     #[test]
@@ -811,9 +862,18 @@ mod tests {
             .iter()
             .all(|item| expected_additions.contains(item)));
 
-        //ensure that merge was created and thus current revision got updated
+        // A merge was made; the revision moves only on confirm.
         let current = MockPerspectiveGraph::current_revision();
-        assert!(current.unwrap().unwrap().hash != current_node_hash);
+        assert!(current.unwrap().unwrap().hash == current_node_hash);
+        let merged = pull_res.current_revision.clone().unwrap();
+        assert!(merged != current_node_hash);
+        assert!(confirm_revision::<MockPerspectiveGraph>(
+            Some(current_node_hash.clone()),
+            merged.clone()
+        )
+        .unwrap());
+        let current = MockPerspectiveGraph::current_revision();
+        assert!(current.unwrap().unwrap().hash == merged);
     }
 
     #[test]
@@ -846,8 +906,66 @@ mod tests {
             .iter()
             .all(|item| expected_additions.contains(item)));
 
-        //ensure that merge was created and thus current revision got updated
+        // A merge was made; the revision moves only on confirm.
         let current = MockPerspectiveGraph::current_revision();
-        assert!(current.unwrap().unwrap().hash != current_node_hash);
+        assert!(current.unwrap().unwrap().hash == current_node_hash);
+        let merged = pull_res.current_revision.clone().unwrap();
+        assert!(merged != current_node_hash);
+        assert!(confirm_revision::<MockPerspectiveGraph>(
+            Some(current_node_hash.clone()),
+            merged.clone()
+        )
+        .unwrap());
+        let current = MockPerspectiveGraph::current_revision();
+        assert!(current.unwrap().unwrap().hash == merged);
+    }
+
+    /// A fast-forward pull leaves the revision alone; the same pull gives the
+    /// same links until they are confirmed. A confirm from a stale base does nothing.
+    #[test]
+    fn test_pull_moves_revision_only_on_confirm() {
+        {
+            let mut graph = GLOBAL_MOCKED_GRAPH.lock().unwrap();
+            *graph = MockPerspectiveGraph::from_dot(
+                r#"digraph {
+                0 [ label = "0" ]
+                1 [ label = "1" ]
+                2 [ label = "2" ]
+                1 -> 0
+                2 -> 1
+            }"#,
+            )
+            .unwrap();
+        }
+        let id = |n: &str| node_id_hash(&dot_structures::Id::Plain(String::from(n)));
+        MockPerspectiveGraph::update_current_revision(id("1"), chrono::Utc::now()).unwrap();
+
+        let first = pull::<MockPerspectiveGraph>(false, id("2"), false).unwrap();
+        assert_eq!(first.diff.additions.len(), 1);
+        assert_eq!(first.current_revision, Some(id("2")));
+        assert_eq!(
+            MockPerspectiveGraph::current_revision()
+                .unwrap()
+                .unwrap()
+                .hash,
+            id("1")
+        );
+
+        // The result was dropped: the next pull gives the links again.
+        let again = pull::<MockPerspectiveGraph>(false, id("2"), false).unwrap();
+        assert_eq!(again.diff.additions, first.diff.additions);
+
+        // A stale base does not move the revision.
+        assert!(!confirm_revision::<MockPerspectiveGraph>(Some(id("0")), id("2")).unwrap());
+        assert!(confirm_revision::<MockPerspectiveGraph>(Some(id("1")), id("2")).unwrap());
+        assert_eq!(
+            MockPerspectiveGraph::current_revision()
+                .unwrap()
+                .unwrap()
+                .hash,
+            id("2")
+        );
+        let after = pull::<MockPerspectiveGraph>(false, id("2"), false).unwrap();
+        assert!(after.diff.additions.is_empty());
     }
 }
