@@ -10,6 +10,8 @@
 
 Charging a link write has two deductions. Both run only for a managed agent. Free hosting, or free access on that agent, skips both.
 
+An account is free on its own when its stored flag is set, or when its agent's device key speaks for the person the main agent speaks for. `billing::account_is_free` reads that at each decision. It writes nothing onto the `users` row. Each caller reads the global free-hosting switch. `identity::operator::operator_person` is `None` when there is no main agent, the main agent has no device key, or that key is bound to nobody. Then the read exempts nobody.
+
 1. `bill_compute` deducts the host rate and writes a `compute_log` row (`deduct_credits_and_log`). `add_link` and `update_link` do this for one link. `add_links` does it when the write is not in a batch. `link_mutations` does it for additions only. `check_compute_credits` runs before the write and allows it when free hosting is on, the agent has free access, or credits > 0.
 2. `reserve_credits` deducts `DEFAULT_LINK_WRITE` (0.25) through `deduct_agent_credits_if_available` and writes no `compute_log` row. These methods call it after the write: `perspective.addLink` (one), `perspective.addLinks` (each addition; the handler calls `link_mutations`), `perspective.linkMutations` (each addition and each removal), `perspective.addLinkExpression` (one; it does not call `bill_compute`), `perspective.mutate` (each completed op), `perspective.runInterpretation` and `perspective.runInterpretationWithHarness` (each base). `perspective.updateLink` does not call `reserve_credits`.
 
@@ -69,7 +71,8 @@ Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled
 
 <details><summary>Where in the code</summary>
 
-- [rust-executor/src/billing.rs](../../../../rust-executor/src/billing.rs): `check_compute_credits`, `bill_compute`, `bill_ai_operation`, `get_link_write_rate`.
+- [rust-executor/src/billing.rs](../../../../rust-executor/src/billing.rs): `check_compute_credits`, `bill_compute`, `bill_ai_operation`, `get_link_write_rate`, `account_is_free`.
+- [rust-executor/src/identity/operator.rs](../../../../rust-executor/src/identity/operator.rs): `operator_person`, `is_operator_person`.
 - [rust-executor/src/holochain_service/mod.rs](../../../../rust-executor/src/holochain_service/mod.rs): `alliance_generation`, `AllianceMutation`.
 - [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs): alliance DNA install, `alliance_dna_hash`, proposals, `handle_signal`, `check_pending_payments`, `ALLIANCE_CALL_LOCK`.
 - [rust-executor/src/unyt_join.rs](../../../../rust-executor/src/unyt_join.rs): provision authentication, `network_urls_for_signer`, the one-setting store, `join`.

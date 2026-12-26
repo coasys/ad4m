@@ -102,6 +102,7 @@ export class UserStatistics {
     lastSeen?: string;
     perspectiveCount: number;
     remainingCredits: string;
+    /** The stored flag only. The operator's own identity is free without it. See hosting.info. */
     freeAccess: boolean;
     hotWalletAddress?: string;
 }

@@ -1015,6 +1015,7 @@ pub struct UserStatistics {
     pub last_seen: Option<DateTime>,
     pub perspective_count: i32,
     pub remaining_credits: String,
+    /// The stored flag only. The operator's own identity is free without it. See `hosting.info`.
     pub free_access: bool,
     pub hot_wallet_address: Option<String>,
 }
