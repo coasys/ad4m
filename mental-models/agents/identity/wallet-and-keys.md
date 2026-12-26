@@ -25,7 +25,7 @@ Life of the local keystore:
 1. `agent.generate { passphrase }`: create `main` and write `agent.json` (`AgentStore`: DID, DID document, signing key id, encrypted `keystore`, main profile).
 2. Restart: `AgentService::load` reads `agent.json`. The wallet holds only the cipher text.
 3. `agent.unlock { passphrase }`, or `AD4M_UNLOCK_PASSPHRASE_FILE` at startup (`unlock_agent_at_startup`): decrypt the keystore. A legacy-format keystore is rewritten in the current format. A copy stays in `agent.json.legacy` until an unlock opens the new file directly.
-4. `agent.lock { passphrase }`: save `agent.json` under the unlock passphrase. Then encrypt the keys in memory under the given passphrase and drop the plain keys.
+4. `agent.lock { passphrase }`: takes only the passphrase the executor was unlocked with — any other is refused before anything changes (constant-time compare). A lock on a locked wallet is a no-op; an unlocked wallet the executor never saw the passphrase of (a shared wallet) refuses it too. With the right passphrase: save `agent.json` under it, then encrypt the keys in memory under it and drop the plain keys.
 
 | Keystore detail | Value |
 |---|---|
