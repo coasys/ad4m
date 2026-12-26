@@ -463,6 +463,36 @@ fn diff_needs_no_entry_to_remove_an_item() {
 }
 
 #[test]
+fn an_append_in_the_millisecond_of_the_newest_member_still_lands_last() {
+    // `z` was appended earlier and has no entry, so the tail holds it by its link's
+    // timestamp. `b` is appended next: its link is stamped in the same millisecond as
+    // `z`'s, and `diff` runs a millisecond later. Projected at that later time, `b`
+    // looked already last and no entry was written; read back, the tie went to the
+    // URI and `b` came before `z`.
+    let ordering = s().generate_full(&["a".into()], PRED, "did:x", 1_788_220_800_000);
+    let at = "2026-09-01T00:00:01.000Z".to_string();
+    let before = vec![
+        ("a".to_string(), "2026-09-01T00:00:00.000Z".to_string()),
+        ("z".to_string(), at.clone()),
+    ];
+    let desired: Vec<String> = vec!["a".into(), "z".into(), "b".into()];
+    let diff = s().diff(
+        &ordering,
+        &before,
+        &desired,
+        PRED,
+        "did:x",
+        1_788_220_801_001,
+    );
+    let mut merged = ordering.clone();
+    merged.extend(diff.add);
+    // The new link landed in `z`'s millisecond.
+    let mut after = before.clone();
+    after.push(("b".to_string(), at));
+    assert_eq!(s().reconstruct(&after, &merged), desired);
+}
+
+#[test]
 fn generate_append_lands_at_the_end() {
     let ordering = s().generate_full(&["a".into(), "b".into()], PRED, "did:x", 1_000);
     let e = s().generate_append("c", &ordering, &members(&["a", "b"]), PRED, "did:x", 2_000);

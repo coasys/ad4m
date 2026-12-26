@@ -773,6 +773,34 @@ mod mutate_rules {
         );
     }
 
+    /// Children created one call after the other under an ordered relation read back in the
+    /// order of the calls, however close in time the calls land (several in one millisecond).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sequential_creates_under_an_ordered_relation_keep_call_order() {
+        let (mut p, _s, ctx) = setup_perspective_no_llm(&[("Note", NOTE_SDNA)]).await;
+        note(&mut p, &ctx, "ns://folder", json!({"title":"folder"})).await;
+        let parent = json!({"id":"ns://folder","relation":"children"});
+        let mut expected = Vec::new();
+        for i in 0..40 {
+            // Descending URIs: a tie in the link timestamps reads back in reverse call order.
+            let id = format!("ns://c{:02}", 99 - i);
+            run(
+                &mut p,
+                &ctx,
+                json!([{"op":"create","class":"Note","id":id,"values":{"title":"x"},"parent":parent}]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{:?}", e.error));
+            expected.push(id);
+            assert_eq!(
+                ordered(&p, "ns://folder").await.1,
+                expected,
+                "after {} creates",
+                i + 1
+            );
+        }
+    }
+
     /// A create whose parent names a single-valued relation (`@HasOne`) sets that relation to the
     /// new instance, replacing the one it had.
     #[tokio::test(flavor = "multi_thread")]
