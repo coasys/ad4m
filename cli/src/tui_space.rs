@@ -29,6 +29,28 @@ const BUNDLE: &str = include_str!("../data/coasys.bundle.json");
 /// The connected-mode document derived from W — see its `provenance` key.
 const CONNECTED: &str = include_str!("../data/coasys-connected.json");
 
+/// The terminal renderer pinned here has no `BlockRenderer`: a node of that
+/// type shows as an unknown component, so a note body or a reply is not
+/// readable. Its catalog has `BlockComposer`, which takes the same
+/// `editorState` and shows the plain text of the blocks, one line per block.
+/// The shipped file stays byte for byte W's; the rename is made in memory,
+/// on the text, so no key of the document changes its place. A file that
+/// spells the node another way keeps the unknown component, and the test
+/// `coasys_terminal_bundle_has_no_block_renderer` fails.
+const TERMINAL_RENAMES: [(&str, &str); 1] = [("BlockRenderer", "BlockComposer")];
+
+/// The shipped Coasys bundle as the terminal renderer reads it.
+fn terminal_bundle() -> String {
+    TERMINAL_RENAMES
+        .iter()
+        .fold(BUNDLE.to_string(), |text, (from, to)| {
+            text.replace(
+                &format!("\"type\": \"{from}\""),
+                &format!("\"type\": \"{to}\""),
+            )
+        })
+}
+
 /// A recorded store with its recording left out, as we-app's `GapNs`: what
 /// the connected document still holds answers; a read it cannot answer is
 /// noted unavailable rather than silently `Undefined`.
@@ -77,8 +99,8 @@ pub struct SpaceApp {
     pub live_members: Vec<String>,
     /// The bag — the notice-row code writes `spaceStore.firstScreenOpen`.
     bag: Arc<StoreBag>,
-    /// Dropped-call lines, newest last.
-    notices: Vec<String>,
+    /// The newest dropped call, kept while no newer one comes.
+    latest_notice: Option<String>,
     /// How many dropped calls `notice` has already folded in.
     dropped_seen: usize,
     /// The first frame painted — `firstScreenOpen` may open now.
@@ -137,7 +159,8 @@ fn theme_id() -> &'static str {
 /// on the notice row). Pure setup: every live read runs on `conn`'s
 /// runtime, so this never blocks.
 pub fn open(conn: &Connection, space: SpaceRow) -> Result<SpaceApp, String> {
-    let bundle = Bundle::parse(BUNDLE).map_err(|e| format!("bundle did not parse: {e}"))?;
+    let bundle_text = terminal_bundle();
+    let bundle = Bundle::parse(&bundle_text).map_err(|e| format!("bundle did not parse: {e}"))?;
     let connected: serde_json::Value =
         serde_json::from_str(CONNECTED).map_err(|e| format!("connected doc parse: {e}"))?;
     let live_map = LiveMap::bundled();
@@ -205,7 +228,7 @@ pub fn open(conn: &Connection, space: SpaceRow) -> Result<SpaceApp, String> {
         provenance: data.provenance.clone(),
         live_members,
         bag: data.bag.clone(),
-        notices: Vec::new(),
+        latest_notice: None,
         dropped_seen: 0,
         first_frame_open: false,
         _live: live,
@@ -241,15 +264,15 @@ impl SpaceApp {
     /// The notice row under the app — the read-only fact, always, then
     /// the count of reads nothing answered and the newest dropped call.
     pub fn notice_line(&mut self) -> String {
-        for call in self.drain_dropped() {
-            self.notices.push(format!("dropped: {call}"));
+        if let Some(call) = self.drain_dropped().pop() {
+            self.latest_notice = Some(format!("dropped: {call}"));
         }
         let mut line = READ_ONLY_NOTICE.to_string();
         let unavailable = self.provenance.report().unavailable.len();
         if unavailable > 0 {
             line.push_str(&format!("  ·  unavailable reads: {unavailable}"));
         }
-        if let Some(last) = self.notices.last() {
+        if let Some(last) = &self.latest_notice {
             line.push_str(&format!("  ·  {last}"));
         }
         line
@@ -437,6 +460,26 @@ mod tests {
             space.app.session.screen().nav.href(),
             "/space/11111111-2222-3333-4444-555555555555"
         );
+    }
+
+    /// The terminal reads no `BlockRenderer`: every one of the shipped file's
+    /// nodes is a `BlockComposer` there, with the same props, and the result
+    /// still parses as a bundle.
+    #[test]
+    fn coasys_terminal_bundle_has_no_block_renderer() {
+        let shipped = BUNDLE.matches("\"type\": \"BlockRenderer\"").count();
+        assert!(shipped > 0, "the shipped bundle uses BlockRenderer");
+        let terminal = terminal_bundle();
+        assert!(
+            !terminal.contains("BlockRenderer"),
+            "a BlockRenderer node is left"
+        );
+        assert_eq!(
+            terminal.matches("\"type\": \"BlockComposer\"").count(),
+            shipped,
+            "each BlockRenderer node becomes a BlockComposer"
+        );
+        Bundle::parse(&terminal).expect("the terminal bundle parses");
     }
 
     /// `open` mounts the shipped bundle's app root — `Bundle::parse` and
