@@ -9,6 +9,7 @@ members = [
     "ad4m-identity-steps",
     "ad4m-custody",
     "ad4m-phone-custody",
+    "ad4m-social-proof",
     "cli",
     "rust-client",
     "rust-executor",
