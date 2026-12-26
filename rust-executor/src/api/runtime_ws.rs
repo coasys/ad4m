@@ -87,7 +87,7 @@ async fn log_filter(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, 
     Ok(serde_json::to_value(LogFilter::from(status))?)
 }
 
-/// `runtime.logTail { lines }`: the newest lines of this run's log file (at most 2000).
+/// `runtime.logTail { lines }`: the newest lines of the log files (at most 2000).
 async fn log_tail(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: LogTailParams = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -1347,7 +1347,7 @@ impl From<crate::log_filter::FilterStatus> for LogFilter {
     }
 }
 
-/// `runtime.logTail` result: the newest lines of this run's log file, oldest first.
+/// `runtime.logTail` result: the newest lines of the log files, oldest first.
 #[derive(serde::Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct LogTail {

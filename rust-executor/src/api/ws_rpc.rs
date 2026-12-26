@@ -190,60 +190,77 @@ pub(crate) struct ConnStats {
     /// Arrival time of each ping whose pong is still queued, and the bytes written by then.
     /// Pongs leave in the order their pings came: the queue is one FIFO.
     pings: std::sync::Mutex<std::collections::VecDeque<(Instant, u64)>>,
-    /// The connection's `rpc.error` lines in the current minute (see [`ConnStats::error_line`]).
+    /// The connection's `rpc.error` lines in the current minute (see [`error_budget`]).
     errors: std::sync::Mutex<ErrorLines>,
 }
 
 /// How many `rpc.error` lines one connection writes in a minute. A caller can make a call
-/// fail at will, so a client in a retry loop would otherwise fill the host's log.
+/// fail at will, so a client in a retry loop would otherwise push every other line out of
+/// the log's kept files.
 const RPC_ERROR_LINES_PER_MINUTE: u32 = 60;
 
-/// How many `rpc.error` lines the executor writes in one run, over all connections: about
-/// 4 MB, under a tenth of a run's log file ([`MAX_FILE_BYTES`](crate::log_files::MAX_FILE_BYTES)).
-/// Many connections could otherwise fill the file, and the file drops every later line of
-/// the run, warnings and operator actions too.
-const RPC_ERROR_LINES_PER_RUN: u32 = 10_000;
+/// How many `rpc.error` lines all connections together write in a minute: about 170 MB a day
+/// at 400 bytes a line, so many failing clients need more than a day to push the warnings
+/// and operator actions out of the kept files ([`KEPT_FILES`](crate::log_files::KEPT_FILES) ×
+/// [`MAX_FILE_BYTES`](crate::log_files::MAX_FILE_BYTES)). No limit under test: the tests of
+/// one process share it.
+const RPC_ERROR_LINES_PER_MINUTE_ALL: u32 = if cfg!(test) { u32::MAX } else { 300 };
 
-/// The `rpc.error` lines written in this run (see [`run_error_line`]).
-static RPC_ERROR_LINES_WRITTEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Whether the run's budget `written` (at most [`RPC_ERROR_LINES_PER_RUN`]) has a line left.
-/// `Some(true)`: yes, and it is the last one, which says so (`run_limit`), so the lines do not
-/// stop without a trace. `Some(false)`: yes. `None`: the run's lines are spent.
-fn run_error_line(written: &std::sync::atomic::AtomicU32) -> Option<bool> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let n = written
-        .fetch_update(Relaxed, Relaxed, |n| {
-            (n < RPC_ERROR_LINES_PER_RUN).then_some(n + 1)
-        })
-        .ok()?;
-    Some(n + 1 == RPC_ERROR_LINES_PER_RUN)
-}
+/// The `rpc.error` lines of all connections in the current minute.
+static ALL_ERROR_LINES: std::sync::Mutex<ErrorLines> = std::sync::Mutex::new(ErrorLines::NEW);
 
 /// Whether a failed call at `now` writes its `rpc.error` line: `shown` (the log filter writes
-/// it), then the connection's budget ([`ConnStats::error_line`]), then the run's
-/// ([`run_error_line`]). `Some((suppressed, last))`: yes. A line the filter hides spends no
-/// budget and keeps the count of suppressed lines for the next line that is written.
+/// it), then the connection's budget `own`, then `all`, the budget of all connections with
+/// its limit. `Some(n)`: yes, and `n` lines of this connection were suppressed since the last
+/// one it wrote. A line the filter hides spends no budget and keeps that count.
 fn error_budget(
-    stats: &ConnStats,
-    written: &std::sync::atomic::AtomicU32,
+    own: &std::sync::Mutex<ErrorLines>,
+    (all, all_limit): (&std::sync::Mutex<ErrorLines>, u32),
     shown: bool,
     now: Instant,
-) -> Option<(u64, bool)> {
+) -> Option<u64> {
     if !shown {
         return None;
     }
-    let suppressed = stats.error_line(now)?;
-    Some((suppressed, run_error_line(written)?))
+    let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+    if !own.has_room(now, RPC_ERROR_LINES_PER_MINUTE) || !all.has_room(now, all_limit) {
+        own.suppressed += 1;
+        return None;
+    }
+    own.written += 1;
+    all.written += 1;
+    Some(std::mem::take(&mut own.suppressed))
 }
 
-/// One connection's `rpc.error` lines: when the current minute started, the lines written in
-/// it, and the lines suppressed since the last line written.
+/// `rpc.error` lines, of one connection or of all: when the current minute started, the lines
+/// written in it, and (one connection) the lines suppressed since the last line written.
 #[derive(Debug, Default)]
 struct ErrorLines {
     minute: Option<Instant>,
     written: u32,
     suppressed: u64,
+}
+
+impl ErrorLines {
+    const NEW: ErrorLines = ErrorLines {
+        minute: None,
+        written: 0,
+        suppressed: 0,
+    };
+
+    /// Whether the minute of `now` has room for a line under `limit`. Starts a new minute
+    /// when the last one is over.
+    fn has_room(&mut self, now: Instant, limit: u32) -> bool {
+        let new_minute = self
+            .minute
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(60));
+        if new_minute {
+            self.minute = Some(now);
+            self.written = 0;
+        }
+        self.written < limit
+    }
 }
 
 /// The reply to an app-level ping, as the reader queues it.
@@ -276,26 +293,6 @@ impl ConnStats {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back((at, bytes));
-    }
-
-    /// Whether a failed call at `now` may write its `rpc.error` line: at most
-    /// [`RPC_ERROR_LINES_PER_MINUTE`] in each minute. `Some(n)`: yes, and `n` lines were
-    /// suppressed since the last one written. `None`: the line is suppressed and counted.
-    fn error_line(&self, now: Instant) -> Option<u64> {
-        let mut lines = self.errors.lock().unwrap_or_else(|e| e.into_inner());
-        let new_minute = lines
-            .minute
-            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(60));
-        if new_minute {
-            lines.minute = Some(now);
-            lines.written = 0;
-        }
-        if lines.written >= RPC_ERROR_LINES_PER_MINUTE {
-            lines.suppressed += 1;
-            return None;
-        }
-        lines.written += 1;
-        Some(std::mem::take(&mut lines.suppressed))
     }
 
     /// The pong of the oldest ping left the writer now: log it when it was late, with the
@@ -1079,15 +1076,20 @@ impl Connection {
             let done = Instant::now();
             let total = done.saturating_duration_since(received);
             let line = rpc_event(total, response.len(), &outcome).and_then(|(level, event, reason)| {
-                let (suppressed, last) = if event == "rpc.error" {
+                let suppressed = if event == "rpc.error" {
                     let shown = crate::call_diag::enabled(level, module_path!());
-                    error_budget(&stats, &RPC_ERROR_LINES_WRITTEN, shown, done)?
+                    error_budget(
+                        &stats.errors,
+                        (&ALL_ERROR_LINES, RPC_ERROR_LINES_PER_MINUTE_ALL),
+                        shown,
+                        done,
+                    )?
                 } else {
-                    (0, false)
+                    0
                 };
-                Some((level, event, reason, suppressed, last))
+                Some((level, event, reason, suppressed))
             });
-            if let Some((level, event, reason, suppressed, last)) = line {
+            if let Some((level, event, reason, suppressed)) = line {
                 let (queued_ms, handler_ms, total_ms) =
                     rpc_timing(received, handler_started.get().copied(), done);
                 let mut fields = vec![
@@ -1104,12 +1106,9 @@ impl Connection {
                 if suppressed > 0 {
                     fields.push(("suppressed", suppressed.to_string()));
                 }
-                if last {
-                    fields.push(("run_limit", RPC_ERROR_LINES_PER_RUN.to_string()));
-                }
                 // A model call's shape and class names can run to kilobytes: only `rpc.slow`
                 // carries them. Every field of `rpc.error` is bounded (the longest, `origin`, at
-                // 512 bytes), so its run budget bounds its bytes too.
+                // 512 bytes), so a budget of lines bounds its bytes too.
                 if event == "rpc.slow" {
                     fields.extend(model_fields);
                 }
@@ -1183,50 +1182,71 @@ mod size_trigger_tests {
         );
     }
 
+    /// [`error_budget`] of the connection `own` under a budget of `limit` lines for `all`.
+    fn budget(
+        own: &std::sync::Mutex<ErrorLines>,
+        all: &std::sync::Mutex<ErrorLines>,
+        limit: u32,
+        shown: bool,
+        now: Instant,
+    ) -> Option<u64> {
+        error_budget(own, (all, limit), shown, now)
+    }
+
     #[test]
     fn rpc_error_lines_per_minute() {
-        let stats = ConnStats::default();
+        let (own, all) = Default::default();
+        let line = |now| budget(&own, &all, u32::MAX, true, now);
         let start = Instant::now();
         for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
-            assert_eq!(stats.error_line(start), Some(0));
+            assert_eq!(line(start), Some(0));
         }
         // The rest of the minute is counted, not written.
-        assert_eq!(stats.error_line(start + Duration::from_secs(30)), None);
-        assert_eq!(stats.error_line(start + Duration::from_secs(59)), None);
+        assert_eq!(line(start + Duration::from_secs(30)), None);
+        assert_eq!(line(start + Duration::from_secs(59)), None);
         // The next minute's first line carries the count, and the count starts again.
-        assert_eq!(stats.error_line(start + Duration::from_secs(60)), Some(2));
-        assert_eq!(stats.error_line(start + Duration::from_secs(61)), Some(0));
+        assert_eq!(line(start + Duration::from_secs(60)), Some(2));
+        assert_eq!(line(start + Duration::from_secs(61)), Some(0));
+    }
+
+    /// Many connections share one budget: past it, each connection counts its own lines.
+    #[test]
+    fn rpc_error_lines_per_minute_of_all_connections() {
+        let (one, two, all) = Default::default();
+        let start = Instant::now();
+        assert_eq!(budget(&one, &all, 2, true, start), Some(0));
+        assert_eq!(budget(&two, &all, 2, true, start), Some(0));
+        assert_eq!(budget(&one, &all, 2, true, start), None);
+        assert_eq!(budget(&one, &all, 2, true, start), None);
+        assert_eq!(budget(&two, &all, 2, true, start), None);
+        let next = start + Duration::from_secs(60);
+        assert_eq!(budget(&one, &all, 2, true, next), Some(2));
+        assert_eq!(budget(&two, &all, 2, true, next), Some(1));
     }
 
     #[test]
     fn a_line_the_filter_hides_spends_no_budget() {
-        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-        let stats = ConnStats::default();
-        let written = AtomicU32::new(0);
+        let (own, all) = Default::default();
+        let line = |shown, now| budget(&own, &all, u32::MAX, shown, now);
         let start = Instant::now();
         for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
-            assert_eq!(error_budget(&stats, &written, false, start), None);
+            assert_eq!(line(false, start), None);
         }
-        assert_eq!(written.load(Relaxed), 0);
         // The hidden lines left the connection's whole minute.
         for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
-            assert_eq!(
-                error_budget(&stats, &written, true, start),
-                Some((0, false))
-            );
+            assert_eq!(line(true, start), Some(0));
         }
-        assert_eq!(error_budget(&stats, &written, true, start), None);
+        assert_eq!(line(true, start), None);
         // A hidden line in the next minute keeps that count for the next line written.
         let next = start + Duration::from_secs(60);
-        assert_eq!(error_budget(&stats, &written, false, next), None);
-        assert_eq!(error_budget(&stats, &written, true, next), Some((1, false)));
-        assert_eq!(written.load(Relaxed), RPC_ERROR_LINES_PER_MINUTE + 1);
+        assert_eq!(line(false, next), None);
+        assert_eq!(line(true, next), Some(1));
     }
 
     /// Every field `rpc.error` holds at its bound, in the characters that escaping makes
-    /// longest: a run's lines stay far inside its log file.
+    /// longest: a budget of lines is a budget of bytes too.
     #[test]
-    fn the_runs_rpc_error_lines_stay_well_inside_the_log_file() {
+    fn an_rpc_error_line_is_bounded() {
         use crate::call_diag::model::bounded;
         // A frame's `type` can hold control characters (6 bytes each, escaped); an Origin
         // header only visible ASCII, of which `"` doubles.
@@ -1246,26 +1266,11 @@ mod size_trigger_tests {
             ("response_bytes", number.clone()),
             ("outcome", format!("error:{}", i64::MIN)),
             ("suppressed", number.clone()),
-            ("run_limit", RPC_ERROR_LINES_PER_RUN.to_string()),
             ("sparql_ms", number.clone()),
             ("sparql_n", number),
         ];
         let longest = crate::call_diag::line("rpc.error", &fields).len() as u64 + 1;
         assert!(longest <= 2048, "{longest} bytes");
-        assert!(
-            u64::from(RPC_ERROR_LINES_PER_RUN) * longest <= crate::log_files::MAX_FILE_BYTES / 2,
-            "{longest} bytes a line"
-        );
-    }
-
-    #[test]
-    fn rpc_error_lines_per_run() {
-        let written = std::sync::atomic::AtomicU32::new(RPC_ERROR_LINES_PER_RUN - 2);
-        assert_eq!(run_error_line(&written), Some(false));
-        // The last line of the run says so.
-        assert_eq!(run_error_line(&written), Some(true));
-        assert_eq!(run_error_line(&written), None);
-        assert_eq!(run_error_line(&written), None);
     }
 }
 

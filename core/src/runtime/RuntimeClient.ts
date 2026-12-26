@@ -43,7 +43,7 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.restart', {})
     }
 
-    /** The newest lines (at most 2000) of the executor's log file (`--log-dir`). */
+    /** The newest lines (at most 2000) of the executor's log files (`--log-dir`). */
     async logTail(lines: number): Promise<LogTail> {
         return this.#apiClient.call('runtime.logTail', { lines })
     }
