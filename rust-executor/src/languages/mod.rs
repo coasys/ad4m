@@ -23,6 +23,8 @@ mod seed_language_language_tests;
 const LANGUAGE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub mod language;
 pub mod language_context;
+#[cfg(test)]
+mod language_language_read_tests;
 pub mod language_log;
 pub mod language_runtime;
 pub mod language_runtime_handle;
