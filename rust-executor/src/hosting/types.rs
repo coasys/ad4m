@@ -18,11 +18,22 @@ pub enum HostRefusal {
     HostFull,
     UnknownIdentity,
     OfferInvalid,
-    RateLimited { retry_after_secs: u64 },
+    RateLimited {
+        retry_after_secs: u64,
+    },
     StoreUnreachable,
     PinnedByConfig,
     NotAdmitted,
     NotATenant,
+    /// The host asks for an entitlement and none came (nothing presented, or the fleet holds
+    /// no valid one).
+    EntitlementRequired,
+    /// The entitlement does not verify, has expired, or names another person: the reason is
+    /// the platform's error kind, `expired` or `sub`.
+    EntitlementInvalid(String),
+    /// The entitlement is valid and the platform's status for the account is `held` or
+    /// `closed`.
+    EntitlementRefused(&'static str),
     Internal(String),
 }
 
@@ -46,6 +57,9 @@ impl HostRefusal {
             HostRefusal::PinnedByConfig => "pinned-by-config",
             HostRefusal::NotAdmitted => "not-admitted",
             HostRefusal::NotATenant => "not-a-tenant",
+            HostRefusal::EntitlementRequired => "entitlement-required",
+            HostRefusal::EntitlementInvalid(_) => "entitlement-invalid",
+            HostRefusal::EntitlementRefused(_) => "entitlement-refused",
             HostRefusal::Internal(_) => "internal",
         }
     }
@@ -57,7 +71,10 @@ impl HostRefusal {
             HostRefusal::SignupsClosed
             | HostRefusal::InviteInvalid
             | HostRefusal::NotAdmitted
-            | HostRefusal::NotATenant => 403,
+            | HostRefusal::NotATenant
+            | HostRefusal::EntitlementRequired
+            | HostRefusal::EntitlementInvalid(_)
+            | HostRefusal::EntitlementRefused(_) => 403,
             HostRefusal::AlreadyATenant | HostRefusal::PinnedByConfig => 409,
             HostRefusal::HostFull | HostRefusal::StoreUnreachable => 503,
             HostRefusal::OfferInvalid => 400,
@@ -86,6 +103,9 @@ impl std::fmt::Display for HostRefusal {
             HostRefusal::PinnedByConfig => "the config file fixes this field",
             HostRefusal::NotAdmitted => "this tenant is held: only reads, exports, usage and leave",
             HostRefusal::NotATenant => "the session is the operator or the main agent",
+            HostRefusal::EntitlementRequired => "this host asks for an entitlement of the account",
+            HostRefusal::EntitlementInvalid(reason) => reason,
+            HostRefusal::EntitlementRefused(status) => status,
             HostRefusal::Internal(text) => text,
         };
         write!(f, "{}: {text}", self.code())

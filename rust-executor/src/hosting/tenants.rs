@@ -143,6 +143,13 @@ pub struct JoinRequest {
     #[serde(default)]
     #[ts(optional)]
     pub join_handle: Option<String>,
+    /// The platform's entitlement token for the person's account (`GET /v1/entitlement`). A host
+    /// that is configured with the platform's keys and no billing service refuses a join
+    /// without a valid one (`entitlement-required`); a host that asks the platform itself, or
+    /// asks for none, ignores it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub entitlement: Option<String>,
 }
 
 /// `host.join`'s answer.
@@ -717,6 +724,10 @@ pub async fn join(
         return Err(HostRefusal::NotAHost);
     }
     limiter.check(peer, env.now())?;
+    // The entitlement is checked offline, before the store is asked or any record changes.
+    if let Some(gate) = env.entitlement_gate() {
+        gate.admit(request.entitlement.as_deref(), &request.did_scid, env.now())?;
+    }
     identity_gate(env, &request.did_scid).await?;
     let now = env.now();
 

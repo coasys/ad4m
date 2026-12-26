@@ -28,8 +28,8 @@
 //! case of it. Both sides must change together: change the file in coasys/platform first, then
 //! copy it here.
 //!
-//! Nothing calls the verifier yet. The provisioning step will call it: the gateway or the node
-//! will refuse `host.join` for an account that has no current entitlement.
+//! `entitlement_gate.rs` calls the verifier: `host.join` refuses an account with no current
+//! entitlement when the host is configured with the platform's keys.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

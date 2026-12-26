@@ -62,6 +62,8 @@ struct FakeEnv {
     on_bind: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// What `undo_first_join` does first, once: what the abandon of a first join runs under.
     on_undo: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The entitlement gate of the host; none is a host that asks for no entitlement.
+    gate: Option<crate::hosting::entitlement_gate::EntitlementGate>,
 }
 
 const T0: u64 = 1_000_000;
@@ -101,6 +103,7 @@ impl FakeEnv {
             pend_move: Mutex::new(false),
             on_bind: Mutex::new(None),
             on_undo: Mutex::new(None),
+            gate: None,
         }
     }
 
@@ -132,6 +135,9 @@ impl HostEnv for FakeEnv {
     }
     fn multi_user(&self) -> bool {
         self.multi_user
+    }
+    fn entitlement_gate(&self) -> Option<&crate::hosting::entitlement_gate::EntitlementGate> {
+        self.gate.as_ref()
     }
     async fn log_known(&self, did_scid: &str) -> Result<(), HostRefusal> {
         self.logs
@@ -326,6 +332,7 @@ fn request(scid: &str, invite: Option<&str>) -> JoinRequest {
         offer: offer_for(scid),
         invite_secret: invite.map(str::to_string),
         join_handle: None,
+        entitlement: None,
     }
 }
 
@@ -2738,4 +2745,137 @@ async fn a_rejoin_that_finds_the_mark_taken_is_retryable_and_undone_at_expiry() 
         vec![first.tenant_id.clone()]
     );
     assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
+}
+
+// ---- The entitlement gate ---------------------------------------------------------------
+
+/// [`join_as`] presenting `entitlement`.
+async fn join_entitled(
+    env: &FakeEnv,
+    scid: &str,
+    entitlement: Option<&str>,
+) -> Result<JoinResult, HostRefusal> {
+    let mut request = request(scid, None);
+    request.entitlement = entitlement.map(str::to_string);
+    join(
+        env,
+        &RateLimiter::new(1000, 3600),
+        "10.0.0.1",
+        request,
+        None,
+    )
+    .await
+}
+
+/// Puts `env`'s clock at the time the platform's test tokens are issued, and its offer claim
+/// after it.
+fn at_platform_time(env: &FakeEnv) {
+    let now = crate::hosting::entitlement_gate::test_support::NOW;
+    *env.now.lock().unwrap() = now;
+    *env.claim.lock().unwrap() = Ok(ClaimFacts {
+        is_node: true,
+        expires: now + 300,
+    });
+}
+
+/// An env of a pool host, whose gate trusts `platform`'s key, with its clock inside the tokens.
+fn pool_env(platform: &crate::hosting::entitlement_gate::test_support::Platform) -> FakeEnv {
+    let mut env = FakeEnv::new();
+    env.gate = Some(crate::hosting::entitlement_gate::EntitlementGate::pool(
+        platform.keys(),
+    ));
+    at_platform_time(&env);
+    env
+}
+
+#[tokio::test]
+async fn a_pool_host_refuses_a_join_with_no_entitlement_before_it_touches_anything() {
+    use crate::hosting::entitlement_gate::test_support::Platform;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = pool_env(&Platform::new("k1"));
+    env.knows(&did("a"));
+    assert_eq!(
+        join_entitled(&env, "a", None).await.unwrap_err(),
+        HostRefusal::EntitlementRequired
+    );
+    assert!(live_tenant_of(&did("a")).unwrap().is_none());
+    assert!(env.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_pool_host_admits_a_join_with_an_active_entitlement_of_the_joiner() {
+    use crate::hosting::entitlement_gate::test_support::Platform;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let platform = Platform::new("k1");
+    let env = pool_env(&platform);
+    env.knows(&did("a"));
+    let token = platform.live(&did("a"), "active");
+    let joined = join_entitled(&env, "a", Some(&token)).await.unwrap();
+    assert_eq!(row_of(&joined.tenant_id).row.did_scid, did("a"));
+}
+
+#[tokio::test]
+async fn a_pool_host_refuses_a_token_of_another_person_or_of_a_held_account() {
+    use crate::hosting::entitlement_gate::test_support::Platform;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let platform = Platform::new("k1");
+    let env = pool_env(&platform);
+    env.knows(&did("a"));
+    let others = platform.live(&did("b"), "active");
+    assert_eq!(
+        join_entitled(&env, "a", Some(&others)).await.unwrap_err(),
+        HostRefusal::EntitlementInvalid("sub".into())
+    );
+    let held = platform.live(&did("a"), "held");
+    assert_eq!(
+        join_entitled(&env, "a", Some(&held)).await.unwrap_err(),
+        HostRefusal::EntitlementRefused("held")
+    );
+    assert!(live_tenant_of(&did("a")).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_host_with_no_gate_ignores_an_entitlement_and_asks_for_none() {
+    use crate::hosting::entitlement_gate::test_support::Platform;
+    fresh();
+    open(SignupPolicy::Anyone);
+    let env = FakeEnv::new();
+    env.knows(&did("a"));
+    env.knows(&did("b"));
+    join_entitled(&env, "a", None).await.unwrap();
+    // A token that would not verify anywhere changes nothing when no gate is set.
+    let junk = Platform::new("k1").live(&did("zzz"), "closed");
+    join_entitled(&env, "b", Some(&junk)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fleet_host_admits_by_the_entitlement_it_fetched_not_by_a_presented_one() {
+    use crate::hosting::entitlement_gate::test_support::{Platform, NOW};
+    use crate::hosting::entitlement_gate::{EntitlementGate, FleetEntitlement};
+    fresh();
+    open(SignupPolicy::Anyone);
+    let platform = Platform::new("k1");
+    let holder = std::sync::Arc::new(FleetEntitlement::new(
+        platform.keys(),
+        "http://billing.invalid",
+        crate::secret::Secret::new("instance-token"),
+        std::sync::Arc::new(|| NOW),
+    ));
+    let mut env = FakeEnv::new();
+    env.gate = Some(EntitlementGate::fleet(platform.keys(), holder.clone()));
+    at_platform_time(&env);
+    env.knows(&did("a"));
+    // Nothing fetched: refused, and a presented token does not stand in for it.
+    let presented = platform.live(&did("a"), "active");
+    assert_eq!(
+        join_entitled(&env, "a", Some(&presented))
+            .await
+            .unwrap_err(),
+        HostRefusal::EntitlementRequired
+    );
+    holder.accept(&presented).unwrap();
+    join_entitled(&env, "a", None).await.unwrap();
 }
