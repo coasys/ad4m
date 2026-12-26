@@ -1,0 +1,205 @@
+# Format 2: how the fold checks a guardian's approval
+
+Status: spike. Format 2 (`guard` and `recover`, spec section 5, "Format 2") is built behind the
+cargo feature `format-2` in `ad4m-identity-core`. This page records which way of checking a
+guardian's approval the code uses, and the tests that show why.
+
+## The threat
+
+A `recover` hands the identity to a new master key. It has no proof by a key of the log. Its
+approvals are its proofs. The threat is **a forged approval**: an attacker builds a `recover`
+whose approvals look like a guardian's, and the log accepts it. These are the forged forms the
+tests build (`tests/recover.rs`):
+
+- an approval that signs another statement (another new master, another head, another log);
+- a signature by the attacker under a guardian's DID and key id;
+- a signature in another signing domain;
+- an approval by a key that the guardian's log does not list, or lists as a master key;
+- an approval by a key that the guardian had revoked or unlinked at the head that the approval names;
+- an approval that names a head that is not in the guardian's log;
+- an approval of a guardian whose log is not available;
+- one guardian twice, a person who is no guardian, the owner as its own guardian.
+
+A signature check needs the guardian's key. The key is in the guardian's log, not in the log
+that is being folded. So the question is where the guardian's log enters the check.
+
+## The three options
+
+| Option | Where the guardians' logs enter | Result |
+|---|---|---|
+| 1 | `fold` takes a `&dyn LogLookup` | Cannot be built without a change in `ad4m-hash-chain` or in the shape of `KelPolicy` |
+| 2 | `fold` checks the structure; `verify_recover(&KelChain, &dyn LogLookup)` checks the guardians | **Chosen**, with entry points that fail closed |
+| 3 | Each approval carries evidence (the guardian's log) | Evidence goes stale and does not fit in an event |
+
+### Option 1: `fold` takes the lookup
+
+`ChainPolicy::apply(&self, state, entry)` has no lookup parameter, and `Chain` keeps no events.
+`KelPolicy` is a unit type (`tests/recover.rs`, `option_1_has_no_place_for_a_lookup_in_the_policy`
+asserts that its size is 0). A lookup must either enter the policy, which makes `KelPolicy` a
+value with a lifetime and a borrowed store, or enter the `ad4m-hash-chain` functions as one more
+parameter. Twelve Rust files name `KelPolicy`; four of them are outside `ad4m-identity-core`
+(`identity-store`, `rust-executor`). Every caller passes `&KelPolicy`. A change of that shape
+is a change of the hash-chain crate and of the store and the executor, for a format that is
+not released. Not chosen.
+
+### Option 3: each approval carries evidence
+
+An approval would carry the guardian's log up to the key. The fold could then check alone. Two
+reasons:
+
+- The evidence is the attacker's to choose. A thief who holds a guardian's key can pick the
+  guardian's log from before the revoke. In option 2 the approval names a head, and the verifier
+  reads the guardian's log itself and checks that the head is in it. The head in the approval is
+  the thief's choice too (see Limits), so the head does not make option 2 safer than option 3 on
+  this point. It makes the check repeatable: the answer for one approval does not change when
+  the guardian revokes a key later.
+- `option_3_evidence_outgrows_an_event`. A guardian with 120 linked devices has a log longer
+  than `EVENT_MAX_BYTES` (64 KB). One approval would need more than one whole event.
+
+Not chosen.
+
+### Option 2: structure in `fold`, guardians in `verify_recover`
+
+`fold` checks everything that the log alone can show (`apply_recover`, in this order):
+
+1. a `guard` is in force (`NoGuardians`);
+2. the hash of the revealed policy equals the latest `recovery` (`PolicyHashMismatch`);
+3. the policy is valid: sorted guardians that are DIDs, no duplicate, not the owner,
+   `1 <= threshold <= n`, a good salt;
+4. the approvals are by distinct guardians of the policy, in order, none by the owner, at least
+   `threshold` (`SelfApproval`, `ApprovalNotGuardian`, `DuplicateApproval`, `ApprovalOrder`,
+   `ThresholdNotMet`);
+5. the new master is a new Ed25519 key, `next` is a hash;
+6. `unlink` lists exactly the active device keys (`UnlinkMismatch`);
+7. the proof of the new master, and no other proof.
+
+The fold records each `recover` in `KeyState.recovers`, because a `Chain` keeps no events.
+`verify_recover(&chain, &lookup)` then builds the statement
+`JCS({scid, prev, newMaster, next, guardian, guardianHead})` of each approval of each recover.
+It asks `LogLookup::key_listed(guardian, keyId, head)` with the head that the approval names, and
+checks the signature in the domain `coasys:recover-approval`. The lookup answers:
+
+- the head is not in the guardian's log (a head of a fork): `GuardianHeadNotInLog`;
+- the key is no device key that the log listed at `head.seq`: `GuardianKeyUnlisted`;
+- the key was revoked or unlinked at a seq up to `head.seq`: `GuardianKeyRevoked`;
+- the key was revoked after `head.seq`: the approval is valid;
+- no log for the guardian: `GuardianLogUnavailable`.
+
+The other errors are `ApprovalBadSignature` and `GuardianLookupFailed`. Each guardian signs its
+own statement, with its own DID and head, so one signature serves one guardian only. The vector
+`vectors/recover.json` holds a case of each answer, and the list `alsoAccepted` holds the log
+in which the key is revoked after the head.
+
+The weak point of option 2 is a caller that forgets the second step. So the entry points fail
+closed:
+
+- `fold`, `fold_json`, `import` and `import_json` refuse any `recover` with
+  `ApprovalsUnchecked`.
+- `fold_with`, `fold_json_with`, `import_with` and `import_json_with` take the lookup, run the
+  structure rules and then `verify_recover`. `import_with` works on a trial copy and changes the
+  chain only when both pass (`import_with_changes_nothing_when_an_approval_fails`).
+- A raw `KelChain::append(&KelPolicy, ..)`, `ad4m_hash_chain::{fold, import}` and `fold_stored`
+  check the structure only. This is a known hole. `option_2_refuses_a_forged_approval_in_every_checked_entry_point`
+  shows that a forged `recover` appends on the raw chain and that `verify_recover` then refuses
+  it. The workstream that lets the store take format 2 must call `import_with` or
+  `verify_recover`. The store stays a format-1 build until then: without the feature `format-2`,
+  `coasys/2` is refused with `Version` (`tests/format2_off.rs`).
+
+## Verdict
+
+Option 2 with fail-closed entry points. The forged forms above are all refused through the
+checked entry points (`a_forged_approval_is_refused_by_the_guardians_logs`,
+`an_approval_made_after_the_guardians_key_ended_is_refused`,
+`a_head_that_is_not_in_the_guardians_log_is_refused`,
+`a_guardian_the_lookup_cannot_give_refuses_the_recover`,
+`the_approvals_must_meet_the_threshold_with_distinct_guardians`). The vector file
+`vectors/recover.json` holds one accepted log, one more accepted log (`alsoAccepted`) and the
+refused ones, and runs on native and on wasm32. The wasm exports `foldWith`, `importWith`,
+`verifyRecover`, `policyHash` and `approvalBytes` are tested on wasm32 against the same vectors
+(`tests/wasm_recovery.rs`).
+
+## The words replace the guard
+
+A format-2 `rotate` may have the member `recovery`. With it, the policy hash of the log is
+replaced at once by that value; without it, the hash stays as it was. A format-1 `rotate` is
+unchanged and has no such member. The reason: a thief with the master key can add a `guard` of
+his own guardians. The holder of the 12 words, who rotates to the committed next key, must be
+able to end that `guard` in the same event, else the thief's guardians can take the identity
+back later. The tests are `a_rotate_without_a_recovery_keeps_the_guard_in_place`,
+`a_rotate_with_a_recovery_replaces_the_policy_hash_at_once` and
+`a_rotate_with_a_recovery_works_on_a_log_that_never_had_a_guard`; the vector `guard.json` has the
+section `rotateWithRecovery`.
+
+## Where a guardian-kind check goes
+
+Which kinds of identity may be a guardian is an open question. Today the policy accepts any DID.
+A kind rule is one added rule in `verify_recover`: `check_approval` in `src/recovery.rs` asks
+`LogLookup::key_listed` for the guardian's key and gets `KeyListing::Valid`. The rule goes
+after that call. `KeyListing::Valid` would carry the guardian's `Kind` (the `ChainLookup`
+knows it from the guardian's state), and the rule would refuse a kind that the policy does not
+allow. The fold, the events and the policy hash do not change.
+
+## Limits
+
+- A thief with a stolen guardian key can sign an approval that names a guardian head from before
+  the guardian revoked the key. The check accepts it, by design: a key revoked after the named
+  head stays valid for that approval, so that an old `recover` stays valid when the guardian
+  revokes a key later. A store that wants more may add a stricter lookup (for example, a head
+  that is not older than a limit, or a delay with a cancel). This is an open question.
+- A format-2 `rotate` without `recovery` leaves a thief's `guard` in force
+  (`a_rotate_without_a_recovery_keeps_the_guard_in_place`). A wallet that rotates by the 12 words
+  after a theft must send `recovery`.
+- The store can take format 2 only through its own cargo feature `format-2`. Cargo unifies
+  features, so another crate in the same build could turn the feature of the core on. The store
+  fails to compile in that case (`const` assert in `identity-store/src/lib.rs`), and without the
+  feature it refuses `coasys/2` (`identity-store/tests/format_2_opt_in.rs`).
+- `delayS` is hashed and carried. The fold reads no clock, so a store enforces it.
+
+## Compatibility with the origin fold
+
+A build without format 2 (the code of origin/dev) must refuse the first format-2 event with
+`Version` and name it as a later format. The check feeds the events of
+`vectors/recover.json` to `fold_json` of a checkout of origin/dev. A small program outside both
+trees (a path dependency on that crate) does it. Command:
+
+```bash
+cd /tmp/compat-base   # Cargo.toml: path dependency on ad4m-identity-core of origin/dev
+CARGO_TARGET_DIR=<origin/dev checkout>/target-spike cargo run --offline
+```
+
+The program (`src/main.rs`; its `recover.json` is a copy of `vectors/recover.json`):
+
+```rust
+use ad4m_identity_core::{fold_json, ChainError, FoldError};
+
+fn main() {
+    let file: serde_json::Value = serde_json::from_str(include_str!("../recover.json")).unwrap();
+    let events = file["events"].as_array().unwrap();
+    let prefix = fold_json(&events[..2]).unwrap();
+    println!("prefix folds, head {}", prefix.head().hash);
+    match fold_json(events) {
+        Err(ChainError::Policy(FoldError::Format(err))) => {
+            println!("Format({}): {err:?}", err.name());
+            println!("later_format: {:?}", err.later_format());
+        }
+        _ => panic!("the origin fold accepted format 2"),
+    }
+}
+```
+
+Output (of the first version of the program, which also listed each event):
+
+```text
+event 0: format "coasys/1", op "incept"
+event 1: format "coasys/1", op "add"
+event 2: format "coasys/2", op "guard"
+event 3: format "coasys/2", op "recover"
+prefix of 2 events folds, head QmdjB24iBQyh8tjTD4iYan3DJGyh6JVbtaaDi7j47FJVeu
+fold_json of the whole log: Format(Version)
+error: Version { format: "coasys/2", seq: Some(2) }
+later_format: Some((2, "coasys/2"))
+```
+
+The two format-1 events fold to the same head as the format-2 build (`hashes[1]` of
+`vectors/recover.json`). A build of this branch without the feature gives the same refusal
+(`tests/format2_off.rs`).

@@ -259,6 +259,55 @@ Example: `{"format":"coasys/2","seq":5,...}` names format 2 at seq 5; `{"format"
 Nothing else is frozen across formats. The rules of format 1 (P1–P7, K1–K15) apply to the
 events of format 1; a later format defines its own for its events.
 
+#### Format 2: `guard` and `recover` (spike)
+
+Format 2 adds two ops, for social recovery by guardians. A build accepts format 2 only when it
+is built with the cargo feature `format-2`; every other build refuses a format-2 event with
+`Version`, and names it as a later format (above). Format 2 is not released.
+
+- **Hash.** The same as format 1: `multihash(SHA-256(JCS(event without proof)))`. The first
+  format-2 event has `prev` = the format-1 hash of the event before it. No earlier hash changes.
+- **Format.** The first event (`incept`) is format 1. Later events use the format of the log
+  or a higher one; a lower number is refused (`FormatDecrease`). `guard` and `recover` are
+  format-2 ops; under `coasys/1` they are unknown ops. The other ops (`add`, `revoke`,
+  `unlink`, `rotate`) keep their members and rules in format 2.
+- **`guard`.** `{"op":"guard","recovery":<hash>}`, signed by the current master. `recovery` is
+  `multihash(SHA-256(JCS(policy)))` of a guardian policy `{guardians, threshold, delayS, salt}`:
+  `guardians` are DIDs, sorted, without duplicates and without the owner's DID; `threshold` is
+  from 1 to the number of guardians; `delayS` is a number that the fold carries and does not
+  read; `salt` is 16 random bytes in base58btc. The policy stays private. A later `guard`
+  replaces the commitment.
+- **`recover`.** `{"op":"recover","policy":<policy>,"newMaster":<key>,"next":<hash>,
+  "approvals":[{"guardian":<DID>,"keyId":<id>,"head":{"seq":<n>,"hash":<hash>},
+  "sig":<base58btc>}],"unlink":[<key id>]}`. It has
+  no proof by a key of this log. Its one proof is by `newMaster`, with id `m<n>` of the master
+  that it adds. The fold checks, in this order: a `guard` is in force; the hash of `policy`
+  equals the latest `recovery`; the policy is valid; the approvals are by distinct guardians of
+  the policy, sorted by DID, none by the owner, and at least `threshold`; `newMaster` is a new
+  Ed25519 key; `unlink` lists exactly the device keys that are active before the event; the proof.
+  The event ends every device key (at its seq, as `unlink`), ends the master, adds `newMaster`
+  with commitment `next`, and clears the `guard`. The DID stays.
+- **Approval.** A guardian signs
+  `JCS({scid, prev, newMaster, next, guardian, guardianHead})` in the domain
+  `coasys:recover-approval` (section 16) with a device key. The statement names the identity,
+  the head that the recover follows, the new keys, the guardian and the guardian's own log head
+  (`guardianHead`, `{seq, hash}`; the approval carries the same `head`). So an approval does not
+  carry to another identity, another head, another new master or another guardian. A verifier
+  gets the guardian's log (a `LogLookup`) and asks `key_listed(guardian, keyId, head)`. The log
+  must contain `head` at its `seq` (else `GuardianHeadNotInLog`; a head of a fork is not in the
+  log). The key must be a device key that the log listed at `head.seq` (added at or before it,
+  not a bot key, not a sign-in key). A key that the guardian revoked or unlinked at a seq up to
+  `head.seq` is refused (`GuardianKeyRevoked`). A key revoked after `head.seq` stays valid for
+  this approval. The fold checks the structure only; the guardians' logs are checked by
+  `verify_recover` (see `format-2-guardian-check.md`).
+- **`rotate`.** A `rotate` by the committed next key stays valid at any seq, also after a
+  `guard`: the 12 words win every race. A format-1 `rotate` does not change a `guard`. A
+  format-2 `rotate` may have the member `recovery` (a hash, as in `guard`): then the policy
+  hash is replaced at once by that value, and the former `guard` is void; without the member
+  the hash stays. A `rotate` with `recovery` is a format-2 event: a `coasys/1` event with the member
+  is refused as an unknown member, and a fold of it under format 1 gives `OpNotInFormat`. A holder of the 12 words so replaces a thief's `guard` in the same event
+  that takes the identity back.
+
 ## 6. Key validity
 
 `fold` gives the state after the head: every master and device key with the seq that added it
@@ -811,7 +860,8 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
 `coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:inbox`, `coasys:inbox-read`,
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
-`coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
+`coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:recover-approval` (format 2,
+section 5: the approval of a guardian). These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`

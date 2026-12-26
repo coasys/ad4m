@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::policy::{FoldError, FormatError};
+use crate::recovery::{Approval, GuardianPolicy};
 use crate::KeyId;
 
 /// One key-log event. Its fields do not change: a new field is a new format.
@@ -56,11 +57,29 @@ pub enum Op {
     Unlink { unlink: KeyId },
     /// `unlink` lists device keys the rotation drops: each is unlinked at this seq, as by an
     /// `unlink` event (never revoked: links it made earlier stay valid). Left out of the JSON
-    /// when empty; an explicit `"unlink": []` is refused.
+    /// when empty; an explicit `"unlink": []` is refused. `recovery` (format 2 only; left out of
+    /// the JSON when absent) replaces the guardian policy hash at once; a rotate without it keeps
+    /// the hash the log holds.
     Rotate {
         master: Multikey,
         salt: String,
         next: Option<Hash>,
+        unlink: Vec<KeyId>,
+        recovery: Option<Hash>,
+    },
+    /// Format 2. Commits the log to a guardian policy: `recovery` is the hash of the policy
+    /// ([`crate::policy_hash`]); the policy itself stays private until a `recover` reveals it.
+    /// Signed by the master key. A later `guard` replaces the commitment.
+    Guard { recovery: Hash },
+    /// Format 2. Hands the identity to a new master key on the approval of its guardians. It has
+    /// no proof by a key of this log: the guardians' `approvals` are the authority, and the new
+    /// master signs it to show it holds the key. It ends every device key (`unlink` lists them
+    /// all, in the order of the state) and the old master, and keeps the DID.
+    Recover {
+        policy: GuardianPolicy,
+        new_master: Multikey,
+        next: Hash,
+        approvals: Vec<Approval>,
         unlink: Vec<KeyId>,
     },
 }
@@ -74,6 +93,8 @@ impl Op {
             Op::Revoke { .. } => "revoke",
             Op::Unlink { .. } => "unlink",
             Op::Rotate { .. } => "rotate",
+            Op::Guard { .. } => "guard",
+            Op::Recover { .. } => "recover",
         }
     }
 }
@@ -181,6 +202,7 @@ impl Serialize for Event {
                 salt,
                 next,
                 unlink,
+                recovery,
             } => {
                 map.serialize_entry("master", master)?;
                 map.serialize_entry("salt", salt)?;
@@ -188,6 +210,23 @@ impl Serialize for Event {
                 if !unlink.is_empty() {
                     map.serialize_entry("unlink", unlink)?;
                 }
+                if let Some(recovery) = recovery {
+                    map.serialize_entry("recovery", recovery)?;
+                }
+            }
+            Op::Guard { recovery } => map.serialize_entry("recovery", recovery)?,
+            Op::Recover {
+                policy,
+                new_master,
+                next,
+                approvals,
+                unlink,
+            } => {
+                map.serialize_entry("policy", policy)?;
+                map.serialize_entry("newMaster", new_master)?;
+                map.serialize_entry("next", next)?;
+                map.serialize_entry("approvals", approvals)?;
+                map.serialize_entry("unlink", unlink)?;
             }
         }
         if !self.proof.is_empty() {
@@ -337,7 +376,7 @@ impl Event {
         // The format comes first: a later format is named with its seq before format 1's
         // canonical form or any other format-1 rule can call the event invalid.
         if let Some(format) = value.get("format").and_then(Value::as_str) {
-            if format != crate::FORMAT {
+            if crate::format_number(format).is_none() {
                 return Err(format_err(FormatError::Version {
                     format: format.to_string(),
                     seq: value.get("seq").and_then(Value::as_u64),
@@ -350,11 +389,16 @@ impl Event {
             .ok_or_else(|| format_err(FormatError::Type("event".into())))?;
         let format = string(map, "format")?;
         let op_name = string(map, "op")?;
+        let number = crate::format_number(&format)
+            .ok_or_else(|| format_err(FormatError::Type("format".into())))?;
         let op_fields: &[&str] = match op_name.as_str() {
+            "guard" if number >= 2 => &["recovery"],
+            "recover" if number >= 2 => &["policy", "newMaster", "next", "approvals", "unlink"],
             "incept" => &["kind", "master", "next", "add"],
             "add" => &["add", "offer", "coSig"],
             "revoke" => &["revoke", "since"],
             "unlink" => &["unlink"],
+            "rotate" if number >= 2 => &["master", "salt", "next", "unlink", "recovery"],
             "rotate" => &["master", "salt", "next", "unlink"],
             _ => return Err(format_err(FormatError::UnknownOp(op_name))),
         };
@@ -385,6 +429,16 @@ impl Event {
             "unlink" => Op::Unlink {
                 unlink: string(map, "unlink")?,
             },
+            "guard" => Op::Guard {
+                recovery: string(map, "recovery")?,
+            },
+            "recover" => Op::Recover {
+                policy: typed(map, "policy")?,
+                new_master: string(map, "newMaster")?,
+                next: string(map, "next")?,
+                approvals: typed(map, "approvals")?,
+                unlink: strings(map, "unlink")?,
+            },
             _ => Op::Rotate {
                 master: string(map, "master")?,
                 salt: string(map, "salt")?,
@@ -400,6 +454,10 @@ impl Event {
                         }
                         list
                     }
+                },
+                recovery: match map.get("recovery") {
+                    None => None,
+                    Some(_) => Some(string(map, "recovery")?),
                 },
             },
         };
@@ -481,6 +539,15 @@ fn string(map: &Map<String, Value>, name: &str) -> Result<String, FoldError> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| format_err(FormatError::Type(name.to_string())))
+}
+
+/// A member read through serde into `T`; a member of the wrong shape is a `Type` error.
+fn typed<T: serde::de::DeserializeOwned>(
+    map: &Map<String, Value>,
+    name: &str,
+) -> Result<T, FoldError> {
+    serde_json::from_value(field(map, name)?.clone())
+        .map_err(|_| format_err(FormatError::Type(name.to_string())))
 }
 
 fn optional_string(map: &Map<String, Value>, name: &str) -> Result<Option<String>, FoldError> {

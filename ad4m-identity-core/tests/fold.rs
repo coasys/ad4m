@@ -108,7 +108,7 @@ fn version_of(value: serde_json::Value) -> FormatError {
 fn later_format_is_named_with_its_seq_before_any_format_1_rule() {
     // Not canonical under format 1 (a float, an unknown op, an unknown member): still `Version`.
     for extra in [json!({}), json!({"op": "vote", "x": 1.5, "y": 1})] {
-        let mut value = json!({"format": "coasys/2", "seq": 7});
+        let mut value = json!({"format": "coasys/3", "seq": 7});
         for (k, v) in extra.as_object().unwrap() {
             value[k] = v.clone();
         }
@@ -116,11 +116,11 @@ fn later_format_is_named_with_its_seq_before_any_format_1_rule() {
         assert_eq!(
             err,
             FormatError::Version {
-                format: "coasys/2".into(),
+                format: "coasys/3".into(),
                 seq: Some(7)
             }
         );
-        assert_eq!(err.later_format(), Some((7, "coasys/2".to_string())));
+        assert_eq!(err.later_format(), Some((7, "coasys/3".to_string())));
         assert_eq!(err.name(), "Version");
     }
 }
@@ -131,7 +131,7 @@ fn only_coasys_n_above_1_at_seq_above_0_is_a_later_format() {
         version_of(json!({"format": format, "seq": seq})).later_format()
     };
     assert_eq!(at("coasys/12", json!(3)), Some((3, "coasys/12".into())));
-    assert_eq!(at("coasys/2", json!(0)), None);
+    assert_eq!(at("coasys/3", json!(0)), None);
     for bad in [
         "coasys/0",
         "coasys/02",
@@ -143,10 +143,10 @@ fn only_coasys_n_above_1_at_seq_above_0_is_a_later_format() {
     ] {
         assert_eq!(at(bad, json!(4)), None, "{bad:?}");
     }
-    assert_eq!(at("coasys/2", json!("4")), None);
-    assert_eq!(at("coasys/2", json!(-1)), None);
+    assert_eq!(at("coasys/3", json!("4")), None);
+    assert_eq!(at("coasys/3", json!(-1)), None);
     assert_eq!(
-        version_of(json!({"format": "coasys/2"})).later_format(),
+        version_of(json!({"format": "coasys/3"})).later_format(),
         None
     );
 }

@@ -70,7 +70,15 @@ fn still_to_end<'e>(kept: &'e Event, chain: &KelChain) -> Option<Vec<&'e KeyId>>
         Op::Rotate { master, .. } if state.masters.iter().any(|m| m.sign == *master) => {
             Some(Vec::new())
         }
-        _ => None,
+        // A `guard` ends no key.
+        Op::Guard { .. } => Some(Vec::new()),
+        // A `recover` ends every device key and changes the master key, as a `rotate` does:
+        // done once the log lists its new master, else only another event replaces it. It has no
+        // proof by a key of the log, so `publish_by_master` never keeps one.
+        Op::Recover { new_master, .. } if state.masters.iter().any(|m| m.sign == *new_master) => {
+            Some(Vec::new())
+        }
+        Op::Recover { .. } | Op::Rotate { .. } | Op::Incept { .. } => None,
     }
 }
 
@@ -242,7 +250,14 @@ impl Ending {
     fn of(op: &Op) -> Self {
         match op {
             Op::Revoke { since, .. } => Ending::revoking(*since),
-            _ => Ending::Unlink,
+            // `unlink`, `rotate` and `recover` end keys by unlinking them; the other ops end
+            // none, which is the least.
+            Op::Unlink { .. }
+            | Op::Rotate { .. }
+            | Op::Recover { .. }
+            | Op::Incept { .. }
+            | Op::Add { .. }
+            | Op::Guard { .. } => Ending::Unlink,
         }
     }
 }
@@ -627,4 +642,91 @@ pub(crate) fn master_request(
     // The same members: the wire type is the core's signed store request.
     let signed = serde_json::to_value(&signed).map_err(|e| ClientError::Protocol(e.to_string()))?;
     serde_json::from_value(signed).map_err(|e| ClientError::Protocol(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad4m_identity_core::build::{cosign, incept_human, Signer};
+    use ad4m_identity_core::{commitment, DeviceKey, GuardianPolicy, KeyLife};
+    use ed25519_dalek::SigningKey;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// A log of one human with device `d1` and master `m0` (key 1).
+    fn log() -> (Event, KelChain) {
+        let (m0, m1, d1) = (key(1), key(2), key(3));
+        let mut incept = incept_human(
+            &m0,
+            commitment(&m1.key(), &bs58::encode([1u8; 16]).into_string()),
+            vec![DeviceKey {
+                id: "d1".into(),
+                sign: d1.key(),
+                enc: ad4m_identity_core::encode_x25519_multikey(&[5u8; 32]),
+                life: KeyLife::Standing,
+            }],
+        )
+        .unwrap();
+        cosign(&mut incept, "d1", &d1).unwrap();
+        let chain = crate::fold(std::slice::from_ref(&incept)).unwrap();
+        (incept, chain)
+    }
+
+    /// A kept event with `op`; `still_to_end` reads its op only.
+    fn kept(base: &Event, op: Op) -> Event {
+        let mut event = base.clone();
+        event.op = op;
+        event
+    }
+
+    fn recover_to(new_master: &str) -> Op {
+        Op::Recover {
+            policy: GuardianPolicy {
+                guardians: Vec::new(),
+                threshold: 1,
+                delay_s: 0,
+                salt: "s".into(),
+            },
+            new_master: new_master.into(),
+            next: "Qmnext".into(),
+            approvals: Vec::new(),
+            unlink: vec!["d1".into()],
+        }
+    }
+
+    #[test]
+    fn a_kept_recover_is_done_once_the_log_lists_its_new_master_and_else_waits() {
+        let (base, chain) = log();
+        // A recover to a master that the log lists: nothing is left to end.
+        let listed = chain.state().masters[0].sign.clone();
+        let done = kept(&base, recover_to(&listed));
+        assert_eq!(still_to_end(&done, &chain), Some(Vec::new()));
+        // A recover to a master the log does not list: only another event replaces it.
+        let waiting = kept(&base, recover_to(&key(9).key()));
+        assert_eq!(still_to_end(&waiting, &chain), None);
+        // A guard ends no key.
+        let guard = kept(
+            &base,
+            Op::Guard {
+                recovery: "Qmx".into(),
+            },
+        );
+        assert_eq!(still_to_end(&guard, &chain), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_recover_ends_keys_by_unlinking_them_and_a_guard_ends_none() {
+        let (base, _) = log();
+        let recover = kept(&base, recover_to("z6Mknew"));
+        let guard = kept(
+            &base,
+            Op::Guard {
+                recovery: "Qmx".into(),
+            },
+        );
+        assert_eq!(Ending::of(&recover.op), Ending::Unlink);
+        assert_eq!(Ending::of(&guard.op), Ending::Unlink);
+    }
 }

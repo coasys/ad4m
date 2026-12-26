@@ -72,6 +72,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:recover-approval",
+        signs: "a guardian's approval of one `recover` (format 2), by a device key of the guardian",
+        owner: "identity",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:offer",
         signs: "offers",
         owner: "device linking",

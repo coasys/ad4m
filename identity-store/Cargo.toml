@@ -34,6 +34,13 @@ thiserror = "2.0.12"
 # The redeem and key calls to the vouching service (`IDENTITY_SERVICES`), over HTTPS with the webpki roots.
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 
+[features]
+# The store's own opt-in to format 2 of the key log (spike: the store's later workstream). It
+# turns on the same feature of `ad4m-identity-core`. Without it the store build refuses format 2
+# even when another crate of the same cargo build turns the core feature on: `src/lib.rs` then
+# fails to compile.
+format-2 = ["ad4m-identity-core/format-2"]
+
 [dev-dependencies]
 tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }

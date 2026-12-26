@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 
 use crate::event::{DeviceKey, Event, KeyLife, Op};
 use crate::keys::{is_ed25519_multikey, is_usable_x25519_multikey, is_x25519_multikey};
+use crate::recovery::{check_approvals, policy_hash, AppliedRecover};
 use crate::state::{KeyRecord, KeyState};
-use crate::{commitment, derive_scid, KeyId, DID_PREFIX, FORMAT, KEL_DOMAIN, PROOF_PURPOSE};
+use crate::{commitment, derive_scid, format_number, KeyId, DID_PREFIX, KEL_DOMAIN, PROOF_PURPOSE};
 
 /// Why an event does not have the format-1 shape. Reaches callers as `FoldError::Format`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -98,6 +99,54 @@ pub enum FoldError {
     Ended,
     #[error("UnsupportedKeyType: format 1 takes Ed25519 signing and X25519 encryption keys")]
     UnsupportedKeyType,
+    #[error("FormatDecrease: format {to} after format {from}")]
+    FormatDecrease { from: u32, to: u32 },
+    #[error("OpNotInFormat: op {op:?} is not an op of {format:?}")]
+    OpNotInFormat { op: &'static str, format: String },
+    #[error("NoGuardians: the log holds no guard")]
+    NoGuardians,
+    #[error("PolicyHashMismatch: the policy does not hash to the recovery the log holds")]
+    PolicyHashMismatch,
+    #[error("GuardiansNotSorted: the guardians are not in ascending order")]
+    GuardiansNotSorted,
+    #[error("DuplicateGuardian: {0} is listed twice")]
+    DuplicateGuardian(String),
+    #[error("GuardianNotDid: {0:?} is not a did:scid:coasys:1 DID")]
+    GuardianNotDid(String),
+    #[error("ThresholdOutOfRange: threshold {threshold} of {guardians} guardians")]
+    ThresholdOutOfRange { threshold: u32, guardians: usize },
+    #[error("OwnerIsGuardian: the identity is among its own guardians")]
+    OwnerIsGuardian,
+    #[error("SelfApproval: the identity approves its own recover")]
+    SelfApproval,
+    #[error("ApprovalNotGuardian: {0} is not a guardian of the policy")]
+    ApprovalNotGuardian(String),
+    #[error("ApprovalOrder: the approvals are not in ascending order of guardian")]
+    ApprovalOrder,
+    #[error("DuplicateApproval: {0} approves twice")]
+    DuplicateApproval(String),
+    #[error("ThresholdNotMet: {have} approvals, {need} needed")]
+    ThresholdNotMet { have: usize, need: u32 },
+    #[error("UnlinkMismatch: a recover unlinks exactly the device keys that are still active")]
+    UnlinkMismatch,
+    #[error("ApprovalsUnchecked: the log holds a recover whose approvals nobody checked against the guardians' logs; use fold_with or import_with")]
+    ApprovalsUnchecked,
+    #[error("ApprovalBadSignature: the approval by {0} does not verify")]
+    ApprovalBadSignature(String),
+    #[error("GuardianKeyRevoked: the key of {0} is ended")]
+    GuardianKeyRevoked(String),
+    #[error(
+        "GuardianKeyUnlisted: the log of {0} does not list the key as a device key of the person"
+    )]
+    GuardianKeyUnlisted(String),
+    #[error("GuardianLogUnavailable: no log of {0}")]
+    GuardianLogUnavailable(String),
+    #[error(
+        "GuardianHeadNotInLog: the head the approval of {0} names is not in the guardian's log"
+    )]
+    GuardianHeadNotInLog(String),
+    #[error("GuardianLookupFailed: {0}")]
+    GuardianLookupFailed(String),
 }
 
 impl FormatError {
@@ -164,6 +213,28 @@ impl FoldError {
             FoldError::NextMismatch => "NextMismatch",
             FoldError::Ended => "Ended",
             FoldError::UnsupportedKeyType => "UnsupportedKeyType",
+            FoldError::FormatDecrease { .. } => "FormatDecrease",
+            FoldError::OpNotInFormat { .. } => "OpNotInFormat",
+            FoldError::NoGuardians => "NoGuardians",
+            FoldError::PolicyHashMismatch => "PolicyHashMismatch",
+            FoldError::GuardiansNotSorted => "GuardiansNotSorted",
+            FoldError::DuplicateGuardian(_) => "DuplicateGuardian",
+            FoldError::GuardianNotDid(_) => "GuardianNotDid",
+            FoldError::ThresholdOutOfRange { .. } => "ThresholdOutOfRange",
+            FoldError::OwnerIsGuardian => "OwnerIsGuardian",
+            FoldError::SelfApproval => "SelfApproval",
+            FoldError::ApprovalNotGuardian(_) => "ApprovalNotGuardian",
+            FoldError::ApprovalOrder => "ApprovalOrder",
+            FoldError::DuplicateApproval(_) => "DuplicateApproval",
+            FoldError::ThresholdNotMet { .. } => "ThresholdNotMet",
+            FoldError::UnlinkMismatch => "UnlinkMismatch",
+            FoldError::ApprovalsUnchecked => "ApprovalsUnchecked",
+            FoldError::ApprovalBadSignature(_) => "ApprovalBadSignature",
+            FoldError::GuardianKeyRevoked(_) => "GuardianKeyRevoked",
+            FoldError::GuardianKeyUnlisted(_) => "GuardianKeyUnlisted",
+            FoldError::GuardianLogUnavailable(_) => "GuardianLogUnavailable",
+            FoldError::GuardianHeadNotInLog(_) => "GuardianHeadNotInLog",
+            FoldError::GuardianLookupFailed(_) => "GuardianLookupFailed",
         }
     }
 }
@@ -226,7 +297,7 @@ enum Replay {
 }
 
 fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldError> {
-    check_format(event)?;
+    check_format(event, None)?;
     let Op::Incept {
         kind,
         master,
@@ -267,6 +338,10 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         keys: BTreeMap::new(),
         encs: Default::default(),
         ended: false,
+        format: 1,
+        recovery: None,
+        guard_seq: None,
+        recovers: Vec::new(),
     };
     for key in add {
         match key.life {
@@ -286,7 +361,7 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
     if state.ended {
         return Err(FoldError::Ended);
     }
-    check_format(event)?;
+    state.format = check_format(event, Some(state.format))?;
     let seq = event.seq;
     match &event.op {
         Op::Incept { .. } => return Err(FormatError::InceptAfterGenesis.into()),
@@ -332,12 +407,16 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
             salt,
             next,
             unlink,
+            recovery,
         } => {
             if !is_ed25519_multikey(master) {
                 return Err(FoldError::UnsupportedKeyType);
             }
             if let Some(next) = next {
                 check_hash(next)?;
+            }
+            if let Some(recovery) = recovery {
+                check_hash(recovery)?;
             }
             check_salt(salt)?;
             if state.next.as_deref() != Some(commitment(master, salt).as_str()) {
@@ -376,6 +455,12 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 bot: false,
                 sign_in: false,
             });
+            // A rotate by the words replaces the guardian policy at once; without `recovery`
+            // the policy the log holds stays.
+            if let Some(recovery) = recovery {
+                state.recovery = Some(recovery.clone());
+                state.guard_seq = Some(seq);
+            }
             state.next = next.clone();
             if next.is_none() {
                 // `next: null` ends the log: every key stops at this seq.
@@ -385,19 +470,148 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 }
             }
         }
+        Op::Guard { recovery } => {
+            check_hash(recovery)?;
+            require_master(state, event, replay)?;
+            state.recovery = Some(recovery.clone());
+            state.guard_seq = Some(seq);
+        }
+        Op::Recover {
+            policy,
+            new_master,
+            next,
+            approvals,
+            unlink,
+        } => apply_recover(
+            state, event, replay, policy, new_master, next, approvals, unlink,
+        )?,
     }
     Ok(())
 }
 
-fn check_format(event: &Event) -> Result<(), FoldError> {
-    if event.format != FORMAT {
+/// The structure rules of a `recover` (see `docs-src/identity/format-2-guardian-check.md`):
+/// the revealed policy is the one the log committed to, it is well formed, enough distinct
+/// guardians approve, and the new master key signs. The guardians' keys are not checked here:
+/// they sit in other logs ([`crate::recovery::verify_recover`]).
+#[allow(clippy::too_many_arguments)]
+fn apply_recover(
+    state: &mut KeyState,
+    event: &Event,
+    replay: Replay,
+    policy: &crate::recovery::GuardianPolicy,
+    new_master: &Multikey,
+    next: &Hash,
+    approvals: &[crate::recovery::Approval],
+    unlink: &[KeyId],
+) -> Result<(), FoldError> {
+    let seq = event.seq;
+    let committed = state.recovery.clone().ok_or(FoldError::NoGuardians)?;
+    if policy_hash(policy)? != committed {
+        return Err(FoldError::PolicyHashMismatch);
+    }
+    policy.check(&state.did)?;
+    check_approvals(policy, &state.did, approvals)?;
+    if !is_ed25519_multikey(new_master) {
+        return Err(FoldError::UnsupportedKeyType);
+    }
+    if replay == Replay::Full && state.key_id_of(new_master).is_some() {
+        return Err(FoldError::DuplicateKey(new_master.clone()));
+    }
+    check_hash(next)?;
+    let active: Vec<&KeyId> = state
+        .keys
+        .iter()
+        .filter(|(_, r)| r.revoked.is_none() && r.unlinked.is_none())
+        .map(|(id, _)| id)
+        .collect();
+    if !active.iter().copied().eq(unlink.iter()) {
+        return Err(FoldError::UnlinkMismatch);
+    }
+    let prev = event
+        .prev
+        .clone()
+        .ok_or_else(|| FormatError::Missing("prev".into()))?;
+    // No key of this log proves a recover. The new master signs it, to show it holds the key.
+    let id = state.next_master_id();
+    check_signers(
+        &state.did,
+        event,
+        &[(id.clone(), new_master.clone())],
+        replay,
+    )?;
+    for key in unlink {
+        if let Some(record) = state.keys.get_mut(key) {
+            record.unlinked = Some(seq);
+        }
+    }
+    if let Some(old) = state.masters.last_mut() {
+        old.revoked = Some(seq);
+    }
+    state.masters.push(KeyRecord {
+        id,
+        sign: new_master.clone(),
+        enc: None,
+        added: seq,
+        revoked: None,
+        unlinked: None,
+        revoked_since: None,
+        bot: false,
+        sign_in: false,
+    });
+    state.next = Some(next.clone());
+    // The policy is revealed: the commitment is spent, and the new master guards afresh.
+    state.recovery = None;
+    state.guard_seq = None;
+    state.recovers.push(AppliedRecover {
+        seq,
+        prev,
+        new_master: new_master.clone(),
+        next: next.clone(),
+        guardians: policy.guardians.clone(),
+        threshold: policy.threshold,
+        approvals: approvals.to_vec(),
+    });
+    Ok(())
+}
+
+/// The number of the event's format, after the rules of the formats: a format the build does
+/// not know is `Version`; a log opens in format 1; the number never goes down; `guard` and
+/// `recover` are ops of format 2 only. `before` is the format of the log so far (`None` at #0).
+fn check_format(event: &Event, before: Option<u32>) -> Result<u32, FoldError> {
+    let Some(number) = format_number(&event.format) else {
         return Err(FormatError::Version {
             format: event.format.clone(),
             seq: Some(event.seq),
         }
         .into());
+    };
+    match before {
+        None if number != 1 => {
+            return Err(FormatError::Version {
+                format: event.format.clone(),
+                seq: Some(event.seq),
+            }
+            .into())
+        }
+        Some(from) if number < from => return Err(FoldError::FormatDecrease { from, to: number }),
+        _ => {}
     }
-    Ok(())
+    let format_2_only = matches!(
+        event.op,
+        Op::Guard { .. }
+            | Op::Recover { .. }
+            | Op::Rotate {
+                recovery: Some(_),
+                ..
+            }
+    );
+    if format_2_only && number != 2 {
+        return Err(FoldError::OpNotInFormat {
+            op: event.op.name(),
+            format: event.format.clone(),
+        });
+    }
+    Ok(number)
 }
 
 fn check_hash(hash: &Hash) -> Result<(), FoldError> {
@@ -408,7 +622,7 @@ fn check_hash(hash: &Hash) -> Result<(), FoldError> {
 
 /// A next-key salt is base58btc of [`SALT_LEN`] bytes, nothing else (spec rule K13). The text
 /// is bounded before decoding: 16 bytes take at most 22 base58 characters.
-fn check_salt(salt: &str) -> Result<(), FoldError> {
+pub(crate) fn check_salt(salt: &str) -> Result<(), FoldError> {
     let ok = salt.len() <= 22
         && bs58::decode(salt)
             .into_vec()

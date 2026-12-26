@@ -537,6 +537,16 @@ tests name them by these names.
 
 `serve` prints `identity-store listening on http://<addr> store-key <multikey>` once it listens.
 
+## Format 2 of the key log (spike)
+
+The store has the cargo feature `format-2` (off by default; it turns on `ad4m-identity-core/format-2`).
+Without it the store refuses `coasys/2` with `Version`, also when another crate of the same cargo
+build turned the core's feature on: `src/lib.rs` then fails to compile (`KNOWS_FORMAT_2`), and
+`tests/format_2_opt_in.rs` pins the default build. The store does not check guardians' logs yet
+(it appends through the raw chain, which checks the structure only), so a store built with the
+feature must not be run for real until it calls `verify_recover`. The log rules treat `recover` as a
+rotation of the master (`next_commitment_of`, `indexed_signer`, the supersede rule).
+
 ## Tests
 
 ```bash

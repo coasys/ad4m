@@ -196,6 +196,11 @@ pub fn state_before(state: &KeyState, seq: u64, next: Option<Hash>) -> KeyState 
         encs: keys.values().filter_map(|r| r.enc.clone()).collect(),
         keys,
         ended: false,
+        // The store refuses every format after 1, so a rewound state is a format-1 state.
+        format: 1,
+        recovery: None,
+        guard_seq: None,
+        recovers: Vec::new(),
     }
 }
 

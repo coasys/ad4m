@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::event::{KeyLife, Kind};
+use crate::recovery::AppliedRecover;
 use crate::KeyId;
 
 /// The replayed state of one log.
@@ -26,6 +27,26 @@ pub struct KeyState {
     #[serde(skip)]
     pub encs: HashSet<Multikey>,
     pub ended: bool,
+    /// The number of the format of the latest event: 1 until a later-format event (it never goes
+    /// down along a log). Left out of the JSON while it is 1, so a format-1 state serialises as it did.
+    #[serde(skip_serializing_if = "is_format_one")]
+    pub format: u32,
+    /// The hash of the latest guardian policy: set by a `guard`, cleared by a `recover` (its
+    /// policy is revealed, so the hash no longer hides it). `None` while no `guard` is in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Hash>,
+    /// The seq of the `guard` that set `recovery`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_seq: Option<u64>,
+    /// Every `recover` the log holds with what its approvals sign, for
+    /// [`crate::recovery::verify_recover`]: the fold checks the structure of a `recover`; the
+    /// guardians' keys sit in other logs, so this record is what a verifier checks against them.
+    #[serde(skip)]
+    pub recovers: Vec<AppliedRecover>,
+}
+
+fn is_format_one(format: &u32) -> bool {
+    *format == 1
 }
 
 /// One key of a log: a master (`m<n>`, no `enc`) or a device key (`d<n>`).
