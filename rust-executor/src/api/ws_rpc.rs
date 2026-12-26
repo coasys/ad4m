@@ -999,10 +999,11 @@ impl Connection {
             let mut guard = inflight.lock().await;
             guard.remove(&id);
             drop(guard);
+            let outcome = outcome(&response);
             let response = response.to_string();
             let done = Instant::now();
             let total = done.saturating_duration_since(received);
-            if let Some(reason) = rpc_trigger(total, response.len()) {
+            if let Some((level, event, reason)) = rpc_event(total, response.len(), &outcome) {
                 let (queued_ms, handler_ms, total_ms) =
                     rpc_timing(received, handler_started.get().copied(), done);
                 let mut fields = vec![
@@ -1012,7 +1013,7 @@ impl Connection {
                     ("kind", if opens_live_query { "initial" } else { "response" }.into()),
                     ("queued_ms", queued_ms.to_string()), ("handler_ms", handler_ms.to_string()),
                     ("total_ms", total_ms.to_string()), ("response_bytes", response.len().to_string()),
-                    ("outcome", outcome(&response)),
+                    ("outcome", outcome),
                 ];
                 fields.extend(model_fields);
                 // Where the store's share went: the SPARQL queries the call awaited (the
@@ -1022,7 +1023,7 @@ impl Connection {
                     fields.push(("sparql_ms", crate::call_diag::phase_ms(&phases, "sparql").to_string()));
                     fields.push(("sparql_n", sparql_n.to_string()));
                 }
-                crate::call_diag::emit(log::Level::Warn, module_path!(), "rpc.slow", &fields);
+                crate::call_diag::emit(level, module_path!(), event, &fields);
             }
             let _ = tx.send(response);
         });
@@ -1038,6 +1039,22 @@ fn rpc_trigger(total: Duration, bytes: usize) -> Option<&'static str> {
         (false, false) => None,
     }
 }
+
+/// The `[call-diag]` line a finished call gets, if any: `rpc.slow` at warn when [`rpc_trigger`]
+/// fires, else `rpc.error` at info when the reply is an error (`outcome` is not `ok`), with
+/// `reason=error`. One line per call at most, and a fast failed call leaves a trace too.
+fn rpc_event(
+    total: Duration,
+    bytes: usize,
+    outcome: &str,
+) -> Option<(log::Level, &'static str, &'static str)> {
+    match rpc_trigger(total, bytes) {
+        Some(reason) => Some((log::Level::Warn, "rpc.slow", reason)),
+        None if outcome != "ok" => Some((log::Level::Info, "rpc.error", "error")),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod size_trigger_tests {
     use super::*;
@@ -1054,6 +1071,20 @@ mod size_trigger_tests {
             Some("slow,size")
         );
     }
+
+    #[test]
+    fn a_failed_call_gets_a_line_even_when_fast() {
+        assert_eq!(rpc_event(Duration::ZERO, 10, "ok"), None);
+        assert_eq!(
+            rpc_event(Duration::ZERO, 10, "error:499"),
+            Some((log::Level::Info, "rpc.error", "error"))
+        );
+        // A slow failed call is one rpc.slow line; its outcome field carries the error.
+        assert_eq!(
+            rpc_event(SLOW_RPC + Duration::from_nanos(1), 10, "error:504"),
+            Some((log::Level::Warn, "rpc.slow", "slow"))
+        );
+    }
 }
 
 /// Milliseconds queued before the handler, inside the handler, and in total, all measured
@@ -1066,11 +1097,12 @@ fn rpc_timing(received: Instant, started: Option<Instant>, done: Instant) -> (u1
     (queued.as_millis(), handler.as_millis(), total.as_millis())
 }
 
-/// `ok`, or `error:<code>`, from a reply's JSON text.
-fn outcome(response: &str) -> String {
-    serde_json::from_str::<Value>(response)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.get("code")).cloned())
+/// `ok`, or `error:<code>`, from a reply before it is written as text: a lookup, not a parse,
+/// so every reply can be checked.
+fn outcome(response: &Value) -> String {
+    response
+        .get("error")
+        .and_then(|e| e.get("code"))
         .map_or("ok".to_string(), |code| format!("error:{code}"))
 }
 

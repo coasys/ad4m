@@ -119,7 +119,8 @@ one kind. The events and their levels are in the module doc on `call_diag`.
 A line for every socket (`ws.open`, `ws.close`) or for the queue timer
 (`language.queue`) is debug: anything that fires per connection or on a timer
 stays off info. A line for a call that was slow or late (`rpc.slow`,
-`ws.pong-late`, `broadcast.slow`) stays at warn. `log.filter-set` is warn and
+`ws.pong-late`, `broadcast.slow`) stays at warn. A call that failed fast
+(`rpc.error`) is info: one line per failed call, never per successful one. `log.filter-set` is warn and
 `log.filter-reverted` is info: one line per operator action, not a timer.
 
 ## Changing the filter while running
@@ -151,7 +152,12 @@ Log messages should distinguish these.
 `rpc.slow` stays at **warn**, but triggers when either elapsed time is **> 2 s**
 (from arrival through serialization) or serialized response size is **> 1,000,000
 bytes**. `reason=slow|size|slow,size` distinguishes triggers; one record is emitted
-when both apply. No per-call info logging is added. `kind=response` is an ordinary
+when both apply. A call that is neither slow nor large but answers an error gets the
+same fields as **`rpc.error`** at **info**, with `reason=error` and `outcome=error:<code>`
+(499 cancelled, 504 past the query deadline, and so on), so a fast cancelled or refused
+read leaves a trace. A slow failed call stays one `rpc.slow` line; its `outcome` shows
+the error. The line holds no error message, query text or values. No info line is
+written for a call that succeeds. `kind=response` is an ordinary
 reply; `kind=initial` is a live-query opening reply. Sizes are serialized UTF-8
 wire-envelope bytes, not just the embedded result JSON.
 
