@@ -11,7 +11,6 @@ use rust_executor::config_file::ExecutorSecrets;
 use rust_executor::logging::{get_default_log_config, init_launcher_logging};
 use rust_executor::utils::find_port;
 use rust_executor::Ad4mConfig;
-use std::env;
 use std::fs;
 use std::fs::File;
 use std::io;
@@ -32,7 +31,6 @@ use uuid::Uuid;
 mod app_state;
 mod commands;
 mod config;
-mod encryption;
 mod menu;
 mod system_tray;
 mod util;
@@ -41,10 +39,9 @@ use crate::app_state::LauncherState;
 use crate::commands::app::{
     add_app_agent_state, clear_state, close_application, close_main_window, delete_agent,
     get_app_agent_list, get_data_path, get_host_registration, get_log_config, get_mcp_config,
-    get_smtp_config, get_tls_config, open_dapp, open_tray, open_tray_message,
-    remove_app_agent_state, set_host_registration, set_log_config, set_mcp_config,
-    set_selected_agent, set_smtp_config, set_tls_config, show_main_window, test_smtp_config,
-    validate_tls_config,
+    get_tls_config, open_dapp, open_tray, open_tray_message, remove_app_agent_state,
+    set_host_registration, set_log_config, set_mcp_config, set_selected_agent, set_tls_config,
+    show_main_window, validate_tls_config,
 };
 use crate::commands::state::{get_port, request_credential};
 use crate::config::log_path;
@@ -284,9 +281,6 @@ pub fn run() {
             get_data_path,
             get_log_config,
             set_log_config,
-            get_smtp_config,
-            set_smtp_config,
-            test_smtp_config,
             get_tls_config,
             set_tls_config,
             validate_tls_config,
@@ -317,16 +311,14 @@ pub fn run() {
             build_system_tray(app.handle())?;
 
             let launcher_state = LauncherState::load().unwrap();
-            let (config_file, smtp_password) =
+            let config_file =
                 launcher_state.executor_config(String::from(app_path.to_str().unwrap()), free_port);
             // to_ad4m_config fails only on inputs the launcher does not
-            // produce: an SMTP password is always set (possibly "", which is
-            // valid here), and free_port + 1 cannot overflow. Should that
-            // change, setup fails with the reason logged instead of a panic.
+            // produce: free_port + 1 cannot overflow. Should that change,
+            // setup fails with the reason logged instead of a panic.
             let mut config = config_file
                 .to_ad4m_config(&ExecutorSecrets {
                     admin_credential: Some(req_credential.clone().into()),
-                    smtp_password,
                     unlock_passphrase: None,
                 })
                 .map_err(|e| {

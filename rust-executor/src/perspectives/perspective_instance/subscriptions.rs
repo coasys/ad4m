@@ -179,9 +179,10 @@ fn next_part(parts: &mut Parts) -> Result<(Vec<Value>, bool), AnyError> {
 fn reply(query: &mut SubscribedQuery, store: &SparqlStore) -> Result<Subscribed, AnyError> {
     query.parts = None;
     let items = match &query.target {
-        Target::Copy { local, .. } => {
-            copy::items(&store.viewed_as(query.viewer.as_deref()), *local)
-        }
+        Target::Copy { local, .. } => copy::items(
+            &query.view(store, store.include_unverified_by_default()),
+            *local,
+        ),
         target => match held_json(&query.held) {
             Value::Array(items) if !target.is_model() => Box::new(items.into_iter().map(Ok)),
             whole => {
@@ -232,7 +233,9 @@ impl PerspectiveInstance {
     /// DID, `None` for the main agent). A `SELECT` or `ASK` replies and updates
     /// rows, a `CONSTRUCT` or `DESCRIBE` the triples of its result graph. See
     /// [`Self::subscribe`]. A query that is not SPARQL fails with
-    /// [`PROLOG_LIVE_QUERY_UNSUPPORTED`].
+    /// [`PROLOG_LIVE_QUERY_UNSUPPORTED`]. `include_unverified` is the subscriber's
+    /// choice ([`Self::admitting`]): `None` follows `includeUnverifiedByDefault` on
+    /// every run, so a change of the setting reaches it.
     pub async fn subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -240,17 +243,26 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<Subscribed, AnyError> {
         if !is_sparql_query(&query) {
             return Err(anyhow::anyhow!(PROLOG_LIVE_QUERY_UNSUPPORTED));
         }
         let target = sparql_target(&query);
-        self.subscribe(stop, target, subscription_id, connection_id, subscriber)
-            .await
+        self.subscribe(
+            stop,
+            target,
+            subscription_id,
+            connection_id,
+            subscriber,
+            include_unverified,
+        )
+        .await
     }
 
     /// [`Self::subscribe_and_query`] of a model query: `classes` is one class or
     /// a union, and its updates are keyed by instance id.
+    #[allow(clippy::too_many_arguments)] // the subscription's identity, its query and its dataset
     pub async fn model_subscribe_and_query(
         &self,
         stop: &EvalStop,
@@ -259,13 +271,21 @@ impl PerspectiveInstance {
         subscription_id: String,
         connection_id: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<Subscribed, AnyError> {
         let target = Target::Model {
             classes,
             query: Arc::new(query),
         };
-        self.subscribe(stop, target, subscription_id, connection_id, subscriber)
-            .await
+        self.subscribe(
+            stop,
+            target,
+            subscription_id,
+            connection_id,
+            subscriber,
+            include_unverified,
+        )
+        .await
     }
 
     /// Open a subscription under `id`, or, when `connection` already holds
@@ -278,13 +298,16 @@ impl PerspectiveInstance {
         id: String,
         connection: String,
         subscriber: Option<String>,
+        include_unverified: Option<bool>,
     ) -> Result<Subscribed, AnyError> {
-        let query = SubscribedQuery::new(
+        let mut query = SubscribedQuery::new(
             target.clone(),
             connection,
             subscriber,
             self.viewer().map(str::to_string),
         );
+        query.include_unverified = include_unverified;
+        let view = self.admitting(include_unverified);
         let replacement = {
             let mut registry = self.registry();
             match registry.get_mut(&id) {
@@ -297,9 +320,9 @@ impl PerspectiveInstance {
             }
         };
         match replacement {
-            Some(ticket) => self.replace(stop, id, query, ticket).await,
+            Some(ticket) => view.replace(stop, id, query, ticket).await,
             None => {
-                let first = self.evaluate(stop, &target, MODEL_QUERY_SHAPE_WAIT);
+                let first = view.evaluate(stop, &target, MODEL_QUERY_SHAPE_WAIT);
                 self.open(id, query, first).await
             }
         }
@@ -585,9 +608,16 @@ mod tests {
     }
 
     async fn subscribe(p: &super::PerspectiveInstance, id: &str, query: &str) -> super::Subscribed {
-        p.subscribe_and_query(&EvalStop::none(), query.into(), id.into(), "c".into(), None)
-            .await
-            .unwrap()
+        p.subscribe_and_query(
+            &EvalStop::none(),
+            query.into(),
+            id.into(),
+            "c".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
     }
 
     const ROWS: &str = "SELECT ?s ?o WHERE { ?s <test://p> ?o }";
@@ -651,6 +681,7 @@ mod tests {
                 query.clone(),
                 id.clone(),
                 "c".into(),
+                None,
                 None,
             )
             .await
@@ -735,6 +766,7 @@ mod tests {
             "client-minted-model".into(),
             "c".into(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -753,6 +785,7 @@ mod tests {
                 "taken".into(),
                 "other".into(),
                 None,
+                None,
             )
             .await
             .expect_err("the id is taken");
@@ -767,6 +800,7 @@ mod tests {
                 Default::default(),
                 "taken".into(),
                 "other".into(),
+                None,
                 None,
             )
             .await
@@ -841,6 +875,7 @@ mod tests {
                 r#"triple(X, _, "test://b")."#.into(),
                 uuid::Uuid::new_v4().to_string(),
                 "c".into(),
+                None,
                 None,
             )
             .await

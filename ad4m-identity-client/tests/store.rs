@@ -13,7 +13,7 @@ use ad4m_identity_client::flows::master::{refresh_master, remove_master, take_ma
 use ad4m_identity_client::flows::requests::{answer, ask_for_master, check_poster, Answered};
 use ad4m_identity_client::flows::revoke::revoke;
 use ad4m_identity_client::flows::rotate::rotate;
-use ad4m_identity_client::flows::unlink::unlink_key;
+use ad4m_identity_client::flows::unlink::{unlink_key, unlink_self};
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::store::{
     Checkpoint, CheckpointError, HttpClient, HttpError, HttpRequest, HttpResponse, LogCheckpoints,
@@ -98,6 +98,11 @@ impl HttpClient for RouterHttp {
 
 /// A store router on a temp SQLite file (as `flows.rs`'s `TestStore`).
 fn store() -> (Router, tempfile::TempDir) {
+    store_with(Settings::default())
+}
+
+/// [`store`] with `settings` on top of the test's proof-of-work and burst values.
+fn store_with(settings: Settings) -> (Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path().join("store.sqlite")).unwrap();
     let store = Store::new(
@@ -107,7 +112,7 @@ fn store() -> (Router, tempfile::TempDir) {
         Settings {
             pow_bits: 8,
             identity_burst: 100,
-            ..Settings::default()
+            ..settings
         },
     );
     (router(store), dir)
@@ -281,6 +286,61 @@ async fn create(executor: &ViaExecutor<ViaStore>, vault: &MemoryVault, entropy: 
         .await
         .unwrap()
         .did
+}
+
+// The vouching token of `finish` is the one the store gets with event #0: a store that requires
+// vouching refuses a create without one (`vouch-required`), and one with a token reaches the
+// redeem, which has no vouching service here (`503 vouch-unavailable`). A retry that finds the
+// incept kept sends no token.
+#[tokio::test]
+async fn a_create_sends_its_vouching_token_with_event_zero() {
+    let (router, _dir) = store_with(Settings {
+        vouch_required: true,
+        ..Settings::default()
+    });
+    let phone = phone(&router, 1, None);
+    let vault = MemoryVault::new();
+
+    let without = confirmed(60)
+        .finish(&phone, &vault, this_phone(), &SystemClock, &OsRandom)
+        .await
+        .expect_err("a store that requires vouching admits no log without a token");
+    assert!(
+        matches!(&without, ClientError::Rpc(e) if e.message.contains("vouch-required")),
+        "{without:?}"
+    );
+
+    // A vault of its own: the first try kept its incept, which a retry publishes without a token.
+    let mut flow = confirmed(60);
+    flow.vouched_by("a-token");
+    let with = flow
+        .finish(
+            &phone,
+            &MemoryVault::new(),
+            this_phone(),
+            &SystemClock,
+            &OsRandom,
+        )
+        .await
+        .expect_err("the token reaches the store, which has no vouching service to redeem it");
+    assert!(
+        matches!(&with, ClientError::Rpc(e) if e.code == 503 && e.message.contains("vouch-unavailable")),
+        "{with:?}"
+    );
+}
+
+// The DID is known from the confirmed words and the executor's keys, before anything is
+// published: the one the vouching service binds its token to is the one `finish` makes.
+#[tokio::test]
+async fn a_confirmed_flow_names_the_did_finish_makes() {
+    let (router, _dir) = store();
+    let phone = phone(&router, 1, None);
+    let flow = confirmed(62);
+    let before = flow
+        .new_did(&phone.status().await.unwrap())
+        .expect("the words are confirmed");
+    let made = create(&phone, &MemoryVault::new(), 62).await;
+    assert_eq!(before, made);
 }
 
 /// The SCID of a `did:scid` DID.
@@ -1507,9 +1567,9 @@ async fn a_phones_removed_master_key_does_not_come_back_from_a_waiting_message()
 }
 
 // The two screens compare the match code: the phone's is the holder's for the same offer and
-// `r`, and neither is the code of another `r` or of none.
+// `r` and `reveal`, and it is not the code of the claim alone.
 #[tokio::test]
-async fn a_phones_match_code_is_the_holders_and_covers_r() {
+async fn a_phones_match_code_is_the_holders_and_covers_more_than_the_claim() {
     let scanned = Scanned::new().await;
     let holder = phone(&scanned.router, 1, None);
     let holder_vault = MemoryVault::new();
@@ -1531,11 +1591,11 @@ async fn a_phones_match_code_is_the_holders_and_covers_r() {
     let claimed = flow.wait_for_claim().await.unwrap();
     assert_eq!(ticket["matchCode"], json!(claimed.match_code));
     let offer_id = ticket["offerId"].as_str().unwrap();
-    let code = |r: Option<&str>| match_code(scid(&did), offer_id, &scanned.device.sign, r);
-    let r = &scanned.device.r;
-    assert_eq!(claimed.match_code, code(Some(r)));
-    assert_ne!(claimed.match_code, code(Some(&another_r(r))));
-    assert_ne!(claimed.match_code, code(None));
+    // It covers the string's `r` and the claim's `reveal`, not the claim alone.
+    assert_ne!(
+        claimed.match_code,
+        match_code(scid(&did), offer_id, &scanned.device.sign, None)
+    );
 }
 
 // A phone without the master key posts `send-master` (signed by its device key); the holder
@@ -1968,6 +2028,54 @@ async fn a_bot_offer_links_through_via_store_and_the_bot_signs_nothing_for_the_p
     );
 }
 
+// A linked browser's sign-in key, held by a `ViaStore`: it has no position in the log, so it signs no
+// request for the person.
+#[tokio::test]
+async fn a_sign_in_key_signs_nothing_for_the_person_through_via_store() {
+    let (router, _dir) = store();
+    let holder = phone(&router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 47).await;
+    let flow = LinkFlow::open(
+        &holder,
+        &holder_vault,
+        &did,
+        OfferKind::SignIn,
+        None,
+        STORE_URL,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    let page = phone(&router, 8, None);
+    let params = json!({ "offer": flow.offer_string(), "canKeepMaster": false });
+    let claimed = page
+        .rpc()
+        .call("identity.claimOffer", params)
+        .await
+        .unwrap();
+    accept(&page, &claimed["offerId"]).await;
+    let seen = flow.wait_for_claim().await.unwrap();
+    flow.confirm(&seen, entry("Browser", DeviceKind::Browser), false)
+        .await
+        .unwrap();
+    let join = join_status(&page, &claimed["offerId"]).await;
+    assert_eq!(join["state"], "spent");
+
+    let refusal = page
+        .rpc()
+        .call("identity.requests", json!({ "since": 0 }))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, 409);
+    assert!(
+        refusal.message.starts_with("no-identity"),
+        "{}",
+        refusal.message
+    );
+}
+
 // A device the log shows unlinked: `identity.devices` names the seq in `unlinkedSeq` and the
 // device's own `identity.status` in `unlinked`, as the executor answers both from the log. A
 // live key has `null`, and an unlink is no revoke.
@@ -2095,6 +2203,74 @@ async fn a_restore_reads_and_writes_the_record_with_the_recovery_key() {
     assert_eq!(status(&new_phone).await["did"].as_str().unwrap(), did);
 
     // The restored phone reads and writes the record as a device of the identity.
+    let opened = record::read(&new_phone, &new_vault, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(opened.record.devices.contains_key(&enrolled.key_id));
+}
+
+// The 12 words restore an identity from a store that holds only what `identity-store export`
+// wrote and `import` replayed into an empty database under the same head key: the log, and the
+// private record the recovery key opens.
+#[tokio::test]
+async fn the_words_restore_an_identity_from_an_imported_store() {
+    use ad4m_identity_client::flows::restore::RestoreFlow;
+
+    let (old_router, old_dir) = store();
+    let holder = phone(&old_router, 1, None);
+    let holder_vault = MemoryVault::new();
+    let did = create(&holder, &holder_vault, 47).await;
+
+    let mut ndjson = Vec::new();
+    identity_store::transfer::export(&old_dir.path().join("store.sqlite"), &mut ndjson).unwrap();
+    assert!(!ndjson.is_empty());
+
+    let new_dir = tempfile::tempdir().unwrap();
+    let new_store = Store::new(
+        Db::open(new_dir.path().join("store.sqlite")).unwrap(),
+        StoreKey::from_secret(STORE_SECRET),
+        system_clock(),
+        Settings {
+            pow_bits: 8,
+            identity_burst: 100,
+            ..Settings::default()
+        },
+    );
+    let mut errors = Vec::new();
+    let summary = identity_store::transfer::import(&new_store, &ndjson[..], &mut errors).unwrap();
+    assert_eq!(
+        summary.identities,
+        1,
+        "{}",
+        String::from_utf8_lossy(&errors)
+    );
+    assert_eq!(summary.failed, 0);
+    let imported = router(new_store);
+
+    let new_phone = phone(&imported, 9, None);
+    let new_vault = MemoryVault::new();
+    let mut flow = RestoreFlow::start(
+        &new_phone,
+        &new_vault,
+        words::from_entropy(&[47; 16]).phrase(),
+        &SystemClock,
+        &OsRandom,
+    )
+    .await
+    .unwrap();
+    // The device names come from the private record only: they show the import kept it.
+    assert!(
+        flow.devices()
+            .iter()
+            .any(|d| d.name.as_deref() == Some("My phone")),
+        "the imported store lost the private record: {:?}",
+        flow.devices()
+    );
+    let lock_out: Vec<String> = flow.devices().iter().map(|d| d.key_id.clone()).collect();
+    let restored = flow.finish(&lock_out, None, this_phone()).await.unwrap();
+    assert_eq!(restored.did, did);
+    let enrolled = restored.enrolled.as_ref().expect("the phone enrolled");
     let opened = record::read(&new_phone, &new_vault, &did)
         .await
         .unwrap()
@@ -3647,4 +3823,133 @@ async fn a_phone_with_no_store_key_signs_and_commits_nothing() {
             "{method}: {refused}"
         );
     }
+}
+
+/// What the store answers a log read with, besides the real log.
+#[derive(Clone, Copy, PartialEq)]
+enum LogRead {
+    /// The real log.
+    Plain,
+    /// The real log with one more event, `coasys/2`, after its signed head.
+    LaterFormat,
+    /// The store cannot be reached.
+    Down,
+}
+
+/// The test store, whose log reads answer as `mode` says.
+struct LogReadHttp {
+    inner: RouterHttp,
+    mode: Rc<Cell<LogRead>>,
+}
+
+#[async_trait(?Send)]
+impl HttpClient for LogReadHttp {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        if !request.url.contains("/v1/logs/") {
+            return self.inner.send(request).await;
+        }
+        match self.mode.get() {
+            LogRead::Plain => self.inner.send(request).await,
+            LogRead::Down => Err(HttpError("the store is down".into())),
+            LogRead::LaterFormat => {
+                let mut response = self.inner.send(request).await?;
+                let mut page: Value = serde_json::from_slice(&response.body).unwrap();
+                let seq = page["head"]["seq"].as_u64().unwrap() + 1;
+                page["events"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({ "format": "coasys/2", "seq": seq }));
+                response.body = serde_json::to_vec(&page).unwrap();
+                Ok(response)
+            }
+        }
+    }
+}
+
+/// The phone of `seed` on the store, reading logs as `mode` says.
+fn phone_reading(
+    router: &Router,
+    seed: u8,
+    identity: &str,
+    mode: &Rc<Cell<LogRead>>,
+) -> ViaExecutor<ViaStore> {
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let enc = SoftEncKey::from_ed25519(&key);
+    ViaExecutor::new(ViaStore::new(
+        Box::new(LogReadHttp {
+            inner: RouterHttp {
+                router: router.clone(),
+            },
+            mode: mode.clone(),
+        }),
+        Box::new(key),
+        Box::new(enc),
+        Box::new(SystemClock),
+        Box::new(OsRandom),
+        StoreEndpoint {
+            url: STORE_URL.to_string(),
+            keys: store_keys(),
+        },
+        Some(identity.to_string()),
+    ))
+}
+
+/// A log whose next event the store serves in a later format ends every flow that signs with
+/// `NewerFormat`, before anything is signed or published; a store that cannot be reached is
+/// the store-unavailable error instead, and the flow works once the log reads again.
+#[tokio::test]
+async fn a_later_format_in_the_stores_log_is_the_named_error_and_an_outage_is_not() {
+    let (router, _dir) = store();
+    let mode = Rc::new(Cell::new(LogRead::Plain));
+    let a = phone(&router, 1, None);
+    let vault = MemoryVault::new();
+    let did = create(&a, &vault, 71).await;
+    let reader = phone_reading(&router, 1, &did, &mode);
+    let signer = SigningKey::from_bytes(&[1; 32]);
+    let head = reader.events(&did).await.unwrap().len();
+    let unlocks = vault.unlocks().len();
+
+    mode.set(LogRead::LaterFormat);
+    let later = unlink_self(&reader, &did, &"d1".to_string(), &signer).await;
+    assert!(
+        matches!(&later, Err(ClientError::NewerFormat { detail }) if detail.contains("coasys/2")),
+        "{later:?}"
+    );
+    let later = revoke(
+        &reader,
+        &vault,
+        &did,
+        &["d1".to_string()],
+        None,
+        &SystemClock,
+        &OsRandom,
+    )
+    .await;
+    assert!(
+        matches!(later, Err(ClientError::NewerFormat { .. })),
+        "{later:?}"
+    );
+    assert_eq!(
+        vault.unlocks().len(),
+        unlocks,
+        "the master key was not opened"
+    );
+
+    mode.set(LogRead::Down);
+    let down = unlink_self(&reader, &did, &"d1".to_string(), &signer).await;
+    assert!(
+        matches!(&down, Err(ClientError::Rpc(e)) if e.code == 503),
+        "{down:?}"
+    );
+
+    mode.set(LogRead::Plain);
+    assert_eq!(
+        reader.events(&did).await.unwrap().len(),
+        head,
+        "nothing was published"
+    );
+    let done = unlink_self(&reader, &did, &"d1".to_string(), &signer)
+        .await
+        .unwrap();
+    assert_eq!(done.destroy_key, "d1");
 }

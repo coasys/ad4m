@@ -21,6 +21,6 @@ pub use domain::{
     PerspectiveLinkEvent, PerspectiveLinkUpdatedEvent, PerspectiveRemovedEvent, PerspectiveState,
     PerspectiveStateFilter, PerspectiveUnsignedInput, PromptOutput, QuerySubscriptionUpdate,
     QuerySubscriptionUpdateEvent, QueryUpdatesLagged, ReadinessStatus, RequestContext, Resource,
-    ResourceInput, RuntimeInfo, SentMessage, TranscriptionTextFilter, UserCreationResult,
-    UserStatistics, VerificationRequestResult,
+    ResourceInput, RuntimeInfo, SentMessage, TranscriptionTextFilter, UniverseDescriptor,
+    UniverseIdentityStore, UserStatistics,
 };

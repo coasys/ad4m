@@ -64,7 +64,7 @@ pub struct EmbedBatch {
 /// formula and catch accidental changes.
 pub(crate) fn estimate_token_count(text: &str) -> usize {
     let chars = text.chars().count();
-    (chars + 3) / 4
+    chars.div_ceil(4)
 }
 
 /// At least 10% above a chars/4 estimate, rounded up.
@@ -1249,9 +1249,9 @@ impl AIService {
     /// stay there instead of spending another reasoning attempt.
     ///
     /// The empty-content retry (a parsed answer with nothing in it, on a pass
-    /// that had transcript items) is the caller's. It uses
-    /// [`Self::prompt_interpretation_call`] with the size retry off, so this
-    /// pass does not become a second loop.
+    /// that had transcript items) and the zero-base retry are the caller's.
+    /// Both use [`Self::prompt_interpretation_call`] with the size retry off,
+    /// so neither nests another thinking-off attempt.
     pub(crate) async fn prompt_interpretation_pass(
         &self,
         task_id: String,
@@ -1264,9 +1264,9 @@ impl AIService {
 
     /// [`Self::prompt_interpretation_pass`] with the size retry optional.
     ///
-    /// `allow_size_retry` is false for the one empty-answer retry. That call
-    /// must not nest another thinking-off attempt: a pass makes at most one
-    /// extra model call for emptiness.
+    /// `allow_size_retry` is false when the caller is already an extra ask
+    /// (the empty-answer retry, or the zero-base retry after thinking was
+    /// turned off). That call must not nest another thinking-off attempt.
     pub(crate) async fn prompt_interpretation_call(
         &self,
         task_id: String,
@@ -3946,8 +3946,8 @@ mod remote_stream_tests {
         let service = AIService::empty();
         let id = open(&service, Some("did:key:broke")).await;
         Ad4mDb::with_global_instance(|db| {
-            db.add_user("broke@example.com", "did:key:broke", "password")?;
-            db.set_user_credits("broke@example.com", 0.0)?;
+            db.add_user("did:key:broke", Some("broke@example.com"), Some("password"))?;
+            db.set_agent_credits("did:key:broke", 0.0)?;
             db.set_free_hosting_enabled(false)
         })
         .unwrap();

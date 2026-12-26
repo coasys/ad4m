@@ -16,6 +16,49 @@ use crate::types::{Link, LinkExpression, LinkStatus};
 
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 
+/// A class the type index serves is dated by its derived `since`: one plain triple of the
+/// type index, no reifier. A class it does not serve has none.
+#[test]
+fn an_indexed_class_is_dated_by_its_derived_since() {
+    use super::compile::since_pattern;
+    use super::lower::read_shape;
+    use std::collections::HashMap;
+
+    let model = |class: &str, json: &str| {
+        super::shape::parse_shape_from_json(json, class).expect("the shape parses")
+    };
+    let task = model(
+        "pt://Task",
+        r#"{"className":"pt://Task","properties":{"type":{"predicate":"pt://type","required":true,"flag":true,"initial":"pt://Task"}},"relations":{}}"#,
+    );
+    let note = model(
+        "pt://Note",
+        r#"{"className":"pt://Note","properties":{"title":{"predicate":"pt://title","required":true}},"relations":{}}"#,
+    );
+    let free = model(
+        "pt://Free",
+        r#"{"className":"pt://Free","properties":{"free":{"predicate":"pt://free"}},"relations":{}}"#,
+    );
+    let named = HashMap::new();
+    assert_eq!(
+        since_pattern(&read_shape(&task, &named, None, true), "?s", "?t").as_deref(),
+        Some("GRAPH derived:all { ?s <ad4m://derived/since/pt://Task> ?t }")
+    );
+    assert_eq!(
+        since_pattern(&read_shape(&note, &named, None, true), "?s", "?t").as_deref(),
+        Some("GRAPH derived:all { ?s <ad4m://derived/since/pt://Note> ?t }")
+    );
+    // A class with no constraint has no `since`, and a read with no type rule has no index.
+    assert_eq!(
+        since_pattern(&read_shape(&free, &named, None, true), "?s", "?t"),
+        None
+    );
+    assert_eq!(
+        since_pattern(&read_shape(&task, &named, None, false), "?s", "?t"),
+        None
+    );
+}
+
 const TASK_SHAPE_JSON: &str = r#"{
     "className": "Task",
     "properties": {

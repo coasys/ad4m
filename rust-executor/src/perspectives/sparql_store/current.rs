@@ -18,14 +18,14 @@
 //! links only. A reader of the private store's agent sees that value in
 //! place of the shared one (`overlay`).
 //!
-//! **When it changes.** With the type index, in the same transaction
-//! ([`type_index::refresh`](super::type_index::refresh)).
+//! **When it changes.** With the type index: in the same transaction for a write
+//! ([`type_index::refresh`](super::type_index::refresh)), and in one bulk load for a rebuild
+//! ([`type_index::rebuild_committed`](super::type_index::rebuild_committed)).
 
 use super::storage_term_to_target_string;
 use super::type_index::Evidence;
 use chrono::{DateTime, FixedOffset};
 use oxigraph::model::*;
-use oxigraph::store::Transaction;
 
 /// The current values of the subjects of a store (the shared store: from its links; a private
 /// store: from its links and the shared ones).
@@ -62,7 +62,7 @@ fn winner<'a>(evidence: impl Iterator<Item = &'a Evidence>) -> Option<&'a Term> 
     let mut held: Option<(&str, String, &Term)> = None;
     for link in evidence {
         let wire = storage_term_to_target_string(&link.target);
-        let wins = held.as_ref().map_or(true, |(timestamp, target, _)| {
+        let wins = held.as_ref().is_none_or(|(timestamp, target, _)| {
             supersedes((&link.timestamp, &wire), (timestamp, target))
         });
         if wins {
@@ -72,22 +72,21 @@ fn winner<'a>(evidence: impl Iterator<Item = &'a Evidence>) -> Option<&'a Term> 
     held.map(|(_, _, term)| term)
 }
 
-/// Write the current value of one property of `subject` in the graph `name`, from the counting
-/// reifiers of the property. The caller removed the old triples of the subject.
-pub(super) fn write(
-    tx: &mut Transaction<'_>,
+/// The current value of one property of `subject` in the graph `name`, from the counting
+/// reifiers of the property: the quad to write, or none when no link gives a value there.
+pub(super) fn value<'a>(
     name: &str,
     subject: &NamedNode,
     property: &SingleProperty,
-    evidence: &[Evidence],
-) {
-    let in_graph = evidence.iter().filter(|link| link.local || !property.local);
-    if let Some(target) = winner(in_graph) {
-        tx.insert(QuadRef::new(
-            subject.as_ref(),
-            NamedNodeRef::new_unchecked(&property.predicate),
-            target.as_ref(),
-            NamedNodeRef::new_unchecked(name),
-        ));
-    }
+    evidence: impl Iterator<Item = &'a Evidence>,
+) -> Option<Quad> {
+    let in_graph = evidence.filter(|link| link.local || !property.local);
+    winner(in_graph).map(|target| {
+        Quad::new(
+            subject.clone(),
+            NamedNode::new_unchecked(&property.predicate),
+            target.clone(),
+            NamedNode::new_unchecked(name),
+        )
+    })
 }

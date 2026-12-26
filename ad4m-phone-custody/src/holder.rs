@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use ad4m_identity_client::flows::link::LinkFlow;
 use ad4m_identity_client::{Clock, MasterUse, OsRandom, SystemClock};
-use ad4m_identity_core::link::{DeviceString, OfferKind};
-use ad4m_identity_core::record::{DeviceEntry, DeviceKind, HoldsMaster, Place};
+use ad4m_identity_core::link::{DeviceString, ShownBy};
+use ad4m_identity_steps::{linked_entry, NewDevice};
 use futures_executor::block_on;
 
 use crate::identity::{phone_error, Parts};
@@ -33,6 +33,10 @@ pub enum LinkStep {
         code: String,
         hint: Option<String>,
         can_keep_master: bool,
+        /// The code says a browser shows it: the key signs the person in on web pages only. When
+        /// false, the card says that the device will act as the person, and that a code shown on
+        /// a web page is not from the app.
+        browser: bool,
     },
     /// The device is in the log as `key_id`, added at `seq`.
     Linked {
@@ -74,6 +78,7 @@ impl Drop for SetOnDrop {
 
 impl HolderLink {
     /// Checks the code against the clock and the store, then starts the link's thread.
+    /// A device whose string says `browser` is listed as a browser and never keeps the master key.
     pub(crate) fn start(
         parts: Parts,
         vault: Arc<PhoneVault>,
@@ -165,6 +170,7 @@ fn run(
     commands: &Receiver<Command>,
 ) -> Result<(), PhoneKeyError> {
     let exec = parts.executor(Some(cancelled.clone()))?;
+    let browser = device.kind == ShownBy::SignIn;
     let clock = SystemClock;
     let random = OsRandom;
     block_on(async {
@@ -177,7 +183,8 @@ fn run(
             &exec,
             vault,
             did,
-            OfferKind::Device,
+            // A page's string says so, and its key goes into the log marked as a sign-in key.
+            device.kind.offer_kind(),
             device,
             store_url,
             &clock,
@@ -189,42 +196,28 @@ fn run(
             expires: device.exp,
         }));
         let claimed = flow.wait_for_claim().await.map_err(phone_error)?;
-        let can_keep = flow.may_keep(&claimed);
+        let can_keep = flow.may_keep(&claimed) && !browser;
         let _ = steps.send(Ok(LinkStep::Claimed {
             code: claimed.match_code.clone(),
             hint: claimed.hint.clone(),
             can_keep_master: can_keep,
+            browser,
         }));
         let Command::Confirm { name, keep_master } =
             await_command(commands, unlocked_until, clock.now())?;
         if cancelled.load(Ordering::SeqCst) {
             return Err(PhoneKeyError::Cancelled);
         }
-        let entry = DeviceEntry {
-            name: name
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .or_else(|| claimed.hint.clone())
-                .unwrap_or_else(|| "Another device".into()),
-            kind: if can_keep {
-                DeviceKind::DesktopApp
+        let entry = linked_entry(
+            name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+            claimed.hint.clone(),
+            if browser {
+                NewDevice::Browser
             } else {
-                DeviceKind::Server
+                NewDevice::Other
             },
-            place: Some(if can_keep {
-                Place::Computer
-            } else {
-                Place::Server
-            }),
-            address: None,
-            runs_executor: true,
-            holds_master: HoldsMaster::No,
-            master_index: None,
-            vault: None,
-            operator: None,
-            // The device's own signed word: it writes it itself.
-            holder_fact: None,
-        };
+            can_keep,
+        );
         let linked = flow
             .confirm(&claimed, entry, keep_master && can_keep)
             .await

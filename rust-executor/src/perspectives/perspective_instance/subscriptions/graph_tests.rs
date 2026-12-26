@@ -41,9 +41,16 @@ async fn add(
 }
 
 async fn subscribe(p: &PerspectiveInstance, id: &str, query: &str) -> Subscribed {
-    p.subscribe_and_query(&EvalStop::none(), query.into(), id.into(), "c".into(), None)
-        .await
-        .unwrap()
+    p.subscribe_and_query(
+        &EvalStop::none(),
+        query.into(),
+        id.into(),
+        "c".into(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 fn uri(value: &str) -> Value {

@@ -23,7 +23,9 @@ pub mod agent_ws;
 pub mod ai_sessions_ws;
 pub mod ai_ws;
 pub mod config_ws;
+pub mod data_ws;
 pub mod expressions_ws;
+pub mod host_ws;
 pub mod hosting_ws;
 pub mod identity_ws;
 pub mod key_login_ws;
@@ -148,7 +150,7 @@ pub fn listener_router(
         log::warn!(
             "API on {addr} is reachable from the network and no --admin-credential is set. \
              Callers there without a token can only request a capability, check whether \
-             multi-user mode is on and sign up and log in when it is; they are not the operator. Set an admin credential to \
+             multi-user mode is on; they are not the operator. Set an admin credential to \
              administer this executor remotely."
         );
     }
@@ -224,9 +226,6 @@ pub(crate) async fn bind_api_listeners(
 
 /// Start the API server (HTTP + WebSocket).
 pub async fn start_server(config: Ad4mConfig) -> Result<(), AnyError> {
-    // Set global SMTP config for email verification
-    crate::config::set_smtp_config(config.smtp_config.clone())?;
-
     let port = config
         .port
         .ok_or_else(|| deno_core::anyhow::anyhow!("API port not configured"))?;

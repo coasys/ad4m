@@ -485,9 +485,9 @@ describe("Ad4mModel — Subscriptions (SPARQL)", function () {
     live.dispose();
   });
 
-  // ── 9. the other trigger rules (#1237) ────────────────────────────────────
+  // ── 9. the other ways a write wakes a subscription (#1237) ─────────────────
   //
-  // One test per way a write reaches a subscription in `subscription_triggers.rs`
+  // One test per way a write reaches a subscription through its read set
   // that section 8 does not exercise. Each sets up, settles, subscribes,
   // settles again, then makes the one write under test, so the write is checked
   // in a batch of its own and nothing else can re-run the query.

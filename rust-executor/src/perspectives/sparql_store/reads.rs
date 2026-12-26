@@ -17,14 +17,14 @@
 use super::type_index::{self, ClassRule, TypeRules};
 use super::{
     current, facts::fact_term, is_link_metadata, make_direct_triple, reifier_with_key,
-    target_to_storage_term, SparqlStore, LOCAL_LINKS_GRAPH, ONT_AUTHOR, ONT_PREFIX, RDF_REIFIES,
+    target_to_storage_term, HeldStore, SparqlStore, LOCAL_LINKS_GRAPH, ONT_AUTHOR, ONT_PREFIX,
+    RDF_REIFIES,
 };
 use crate::types::{prefixes, LinkExpression, LinkStatus};
 use anyhow::Error;
 use oxigraph::model::{
     GraphName, GraphNameRef, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad, Term, Triple,
 };
-use oxigraph::store::Store;
 use sparql_reads::{
     extract_with, Facts, Guard, Position, QuotedTemplate, ReadPattern, ReadSet, ReadTemplate, Slot,
 };
@@ -382,7 +382,7 @@ impl Facts for SparqlStore {
 /// The default graph of a handle's dataset, or with `local` of its viewer's `Local` links, read
 /// quad by quad.
 impl SparqlStore {
-    fn link_stores(&self, local: bool) -> Vec<Arc<Store>> {
+    fn link_stores(&self, local: bool) -> Vec<Arc<HeldStore>> {
         if local {
             self.view_private().map(|p| p.store).into_iter().collect()
         } else {
@@ -396,7 +396,7 @@ impl SparqlStore {
         &self,
         local: bool,
     ) -> impl Iterator<Item = Result<Triple, Error>> + Send {
-        let mut read: Vec<(Arc<Store>, GraphNameRef<'static>)> = Vec::new();
+        let mut read: Vec<(Arc<HeldStore>, GraphNameRef<'static>)> = Vec::new();
         let mut parts = Vec::new();
         for store in self.link_stores(local) {
             for graph in self.read_graphs() {

@@ -32,6 +32,8 @@ use crate::perspectives::sparql_store::type_index::{ClassRule, TypeRules};
 use crate::perspectives::sparql_store::{EvalStop, SparqlStore};
 use crate::types::LinkExpression;
 
+mod since;
+
 /// The flag value of class `Channel`.
 const CHANNEL: &str = "si://Channel";
 /// The queries the index answered on this thread so far.
@@ -1031,8 +1033,8 @@ fn raw_queries(rng: &mut StdRng, world: &World) -> Vec<(String, bool)> {
     );
     let class = |extra: &str| {
         format!(
-            "?m <{TYPE}> <{MESSAGE}> . ?r <{REIFIES}> <<( ?m <{TYPE}> <{MESSAGE}> )>> . \
-             ?r <{TS}> ?t . GRAPH <{ALL}> {{ ?m a ?c }} FILTER(STR(?c) = \"Message\") {extra}"
+            "GRAPH <{ALL}> {{ ?m <{SINCE_MESSAGE}> ?t . ?m a ?c }} \
+             FILTER(STR(?c) = \"Message\") {extra}"
         )
     };
     let page = |body: String| {
@@ -1157,6 +1159,8 @@ fn raw_queries(rng: &mut StdRng, world: &World) -> Vec<(String, bool)> {
 const REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 const TS: &str = "ad4m://ontology/timestamp";
 const ALL: &str = "ad4m://derived/all";
+/// The type index's `since` of `Message`: the time a raw query orders its members by.
+const SINCE_MESSAGE: &str = "ad4m://derived/since/Message";
 
 /// The result of a raw query on `store`, and whether the index answered it.
 fn raw(store: &SparqlStore, sparql: &str, index_off: bool) -> (String, bool) {
@@ -1542,9 +1546,8 @@ fn a_dataset_beyond_the_admitted_links_is_not_answered_from_the_index() {
     }
     // The shared view is answered from the index; a view with the unadmitted graph is not.
     let newest = format!(
-        "SELECT ?m (MIN(?t) AS ?first) WHERE {{ ?m <{TYPE}> <{MESSAGE}> . \
-         ?r <{REIFIES}> <<( ?m <{TYPE}> <{MESSAGE}> )>> . ?r <{TS}> ?t . \
-         GRAPH <{ALL}> {{ ?m a ?c }} FILTER(STR(?c) = \"Message\") }} \
+        "SELECT ?m (MIN(?t) AS ?first) WHERE {{ \
+         GRAPH <{ALL}> {{ ?m <{SINCE_MESSAGE}> ?t . ?m a ?c }} FILTER(STR(?c) = \"Message\") }} \
          GROUP BY ?m ORDER BY DESC(?first) ASC(?m) LIMIT 1"
     );
     let (_, used) = raw(&views[0].1, &newest, false);
@@ -1651,8 +1654,7 @@ fn bench_raw_shapes_at_500k() {
     eprintln!("type and scope index built in {:?}", start.elapsed());
 
     let class = format!(
-        "?m <{TYPE}> <{MESSAGE}> . ?r <{REIFIES}> <<( ?m <{TYPE}> <{MESSAGE}> )>> . \
-         ?r <{TS}> ?t . GRAPH <{ALL}> {{ ?m a ?c }} FILTER(STR(?c) = \"Message\")"
+        "GRAPH <{ALL}> {{ ?m <{SINCE_MESSAGE}> ?t . ?m a ?c }} FILTER(STR(?c) = \"Message\")"
     );
     let parent = format!("<{ch}> <{IN_CHANNEL}> ?m .");
     let page = |body: &str| {

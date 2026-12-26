@@ -209,7 +209,8 @@ impl Compiler<'_> {
                 o.by == "createdAt"
                     && o.nulls.is_none()
                     && shapes.iter().all(|s| {
-                        (s.flag.is_some() || s.probe.is_some()) && s.field("createdAt").is_none()
+                        (s.flag.is_some() || s.probe.is_some() || s.member == Membership::Type)
+                            && s.field("createdAt").is_none()
                     })
             });
         let mut selects: Vec<String> = Vec::new();

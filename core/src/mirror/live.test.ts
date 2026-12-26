@@ -11,6 +11,7 @@ function setup() {
     const listeners = new Set<(u: QueryUpdate | QueryLagged) => void>()
     const reconnects = new Set<() => void>()
     const call = jest.fn(async (type: string, params: any): Promise<any> => {
+        if (type === "perspective.setIncludeUnverifiedByDefault") return true
         if (type === 'perspective.subscribe') {
             return {
                 subscriptionId: params.subscriptionId,
@@ -39,7 +40,7 @@ function setup() {
         call,
         calls: (type: string) => call.mock.calls.filter(c => c[0] === type).length,
         /** The id the first subscribe call minted: the one an update names. */
-        subscriptionId: () => call.mock.calls.find(c => c[0] === 'perspective.subscribe')![1].subscriptionId as string,
+        subscriptionId: (n = 0) => call.mock.calls.filter(c => c[0] === 'perspective.subscribe')[n][1].subscriptionId as string,
         push: (update: Partial<QueryUpdate> | QueryLagged) => listeners.forEach(cb => cb(update as any)),
         reconnect: () => reconnects.forEach(cb => cb()),
         socketListeners: () => listeners.size,
@@ -322,6 +323,55 @@ describe('live entries of the mirror', () => {
     })
 
     describe('one-shot reads', () => {
+        it("does not reuse snapshots across a default change", async () => {
+            const { client, calls } = setup()
+            await client.liveQuery("p1", model, project).first
+            await client.liveQuery("p1", { sparql: "SELECT * WHERE {}" }, rows => rows).first
+            await client.setIncludeUnverifiedByDefault("p1", true)
+            await client.modelQuery("p1", model.className, model.query)
+            await client.querySparql("p1", "SELECT * WHERE {}")
+            expect(calls("perspective.modelQuery")).toBe(1)
+            expect(calls("perspective.querySparql")).toBe(1)
+        })
+        it('an update computed before a default change answers no read after it', async () => {
+            for (const enabled of [true, false]) {
+                const { client, calls, push, subscriptionId } = setup()
+                const sparql = client.liveQuery('p1', { sparql: 'SELECT * WHERE {}' }, rows => rows)
+                await sparql.first
+                const models = client.liveQuery('p1', model, project)
+                await models.first
+                const [sparqlId, modelId] = [0, 1].map(i => subscriptionId(i))
+                await client.setIncludeUnverifiedByDefault('p1', enabled)
+                // A re-check that began under the old setting publishes after the change settled.
+                push({ subscriptionId: sparqlId, perspectiveUuid: 'p1', revision: 1, result: [{ s: 'old mode' }] } as any)
+                push({ subscriptionId: modelId, perspectiveUuid: 'p1', revision: 1, result: { instances: [{ id: 'old mode' }], totalCount: 1 } } as any)
+                await flush()
+                await expect(client.querySparql('p1', 'SELECT * WHERE {}')).resolves.toEqual([{ s: 'one-shot' }])
+                expect((await client.modelQuery('p1', model.className, model.query)).instances).toEqual([{ id: 'one-shot' }])
+                expect(calls('perspective.querySparql')).toBe(1)
+                expect(calls('perspective.modelQuery')).toBe(1)
+                sparql.dispose()
+                models.dispose()
+            }
+        })
+        it('a one-shot after a default change settled does not join one sent before it', async () => {
+            const { client, call, calls } = setup()
+            const base = call.getMockImplementation()!
+            let answer: ((raw: string) => void) | undefined
+            call.mockImplementation((type: string, params: any) =>
+                type === 'perspective.querySparql' && !answer
+                    ? new Promise(resolve => { answer = resolve })
+                    : base(type, params))
+            const before = client.querySparql('p1', 'SELECT * WHERE {}')
+            await flush()
+            await client.setIncludeUnverifiedByDefault('p1', true)
+            const after = client.querySparql('p1', 'SELECT * WHERE {}')
+            await flush()
+            expect(calls('perspective.querySparql')).toBe(2)
+            answer!(JSON.stringify([]))
+            await expect(after).resolves.toEqual([{ s: 'one-shot' }])
+            await before
+        })
         it('a model query with the key of a ready live query answers from it, with no request', async () => {
             const { client, calls } = setup()
             const live = client.liveQuery('p1', model, project)
@@ -572,6 +622,24 @@ describe('the barrier of a write', () => {
         const joined = s.client.liveQuery('p1', model, project)
         expect(await joined.first).toEqual(['a'])
         expect(s.calls('perspective.subscribe')).toBe(1)
+    })
+})
+
+describe('a seed change under live queries', () => {
+    beforeEach(() => jest.useFakeTimers())
+    afterEach(() => jest.useRealTimers())
+
+    it('a handle opened while the seed changed waits for the reopened result', async () => {
+        const { client, mirror, calls } = setup()
+        const a = client.liveQuery('p1', model, project)
+        await a.first
+        mirror.seedRevealed('sha256:net-a')
+        mirror.seedRevealed('sha256:net-b')
+        const joined = client.liveQuery('p1', model, project)
+        expect(await joined.first).toEqual(['a'])
+        expect(calls('perspective.subscribe')).toBe(2)
+        joined.dispose()
+        a.dispose()
     })
 })
 

@@ -344,6 +344,7 @@ async fn a_closed_socket_ends_its_subscriptions_without_waiting_for_calls() {
                             id.clone(),
                             ctx.connection_id.clone().unwrap(),
                             None,
+                            None,
                         )
                         .await
                         .unwrap();

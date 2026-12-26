@@ -70,6 +70,7 @@ pub async fn load_processed_sources(
     perspective: &PerspectiveInstance,
     processor_id: &str,
 ) -> anyhow::Result<Vec<ProcessedSource>> {
+    let perspective = &perspective.processing_view();
     let rows_json = perspective
         .sparql_store
         .query_arbitrary(&EvalStop::none(), &processed_ids_query(processor_id))

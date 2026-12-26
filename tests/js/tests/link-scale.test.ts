@@ -61,6 +61,7 @@ import { fileURLToPath } from "node:url";
 import * as chai from "chai";
 import { Ad4mClient, Link, Perspective, PerspectiveProxy } from "@coasys/ad4m";
 import { baseUrl, executorDataPath, gracefulShutdown, pollUntil, sleep, spawnExecutor, startExecutor } from "../utils/utils";
+import { TenantFactory } from "../helpers/tenants";
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 import { parseCounts, parseStatus, percentile, writeResultsFile, type HistoryMetric } from "../helpers/agent-scale.js";
 import { LOOPBACK, NET_PROFILES, parseProfiles, startThrottleProxy, type ThrottleProxy } from "../helpers/throttle-proxy.js";
@@ -81,7 +82,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BOOTSTRAP_SEED = path.join(__dirname, "..", "bootstrapSeed.json");
 const SERVER_LINK_HASH_PATH = path.join(__dirname, "..", "scripts", "server-link-language-hash");
 const ADMIN_CREDENTIAL = "link-scale-admin";
-const PASSWORD = "link-scale-password";
 
 const COUNTS = parseCounts(process.env.LINK_SCALE_COUNTS, "1000,5000,20000", "LINK_SCALE_COUNTS");
 const PROFILES = parseProfiles(process.env.LINK_SCALE_PROFILES, "loopback,wan", "LINK_SCALE_PROFILES");
@@ -110,6 +110,9 @@ const WIRE_BYTES_PER_LINK = 1500;
  * The language's console goes to the executor's log at debug (`console.log` is debug in
  * utils_extension.rs); the key ring line is the signal that a member holds the room key.
  */
+/** The tenants of the nodes join through the identity-store of this factory (started by the suite). */
+let tenants: TenantFactory | null = null;
+const executorEnv = () => ({ ...EXECUTOR_ENV, ...tenants!.executorEnv() });
 const EXECUTOR_ENV = { RUST_LOG: "rust_executor=info,warp::server=info,holochain=warn,rust_executor::js_core::utils_extension=debug" };
 const KEY_RING_LINE = /E2E key ring acquired/;
 
@@ -260,7 +263,7 @@ async function startNode(name: string): Promise<Node> {
     false, ADMIN_CREDENTIAL, undefined, undefined, undefined, false, undefined, undefined,
     false, // runHolochain
     true, // sharedStores: Bob finds the language and the neighbourhood Alice published
-    EXECUTOR_ENV,
+    executorEnv(),
   );
   started.executor = executor;
   if (!running.has(started)) {
@@ -274,13 +277,9 @@ async function startNode(name: string): Promise<Node> {
   started.clients.push(admin);
   await admin.agent.generate("passphrase");
   await admin.runtime.setMultiUserEnabled(true);
-  const email = `${name}@example.com`;
-  const created = await admin.agent.createUser(email, PASSWORD);
-  expect(created.success, `createUser ${email}: ${created.error}`).to.equal(true);
-  await admin.runtime.setUserFreeAccess(email, true);
-  const token = await admin.agent.loginUser(email, PASSWORD);
-  expect(token, `loginUser ${email}`).to.be.a("string").and.not.equal("");
-  const user = new Ad4mClient(baseUrl(port), token);
+  const tenant = await tenants!.mint({ admin, port }, name);
+  await admin.runtime.setUserFreeAccess(tenant.did, true);
+  const { token, client: user } = tenant;
   started.clients.push(user);
   return Object.assign(started, { port, executor, token, user, lines });
 }
@@ -294,7 +293,7 @@ async function restartNode(node: Node, stop: () => Promise<void> = async () => {
   await gracefulShutdown(node.executor, `link-scale ${node.name}`, 60_000);
   await stop();
   // The same arguments, without the init that would wipe the data.
-  node.executor = await spawnExecutor(node.executor.spawnargs.slice(1), node.port, { env: EXECUTOR_ENV });
+  node.executor = await spawnExecutor(node.executor.spawnargs.slice(1), node.port, { env: executorEnv() });
   const readyAt = now();
   if (!running.has(node)) {
     // The cleanup ran while the new executor started, so it stopped the old one only.
@@ -398,6 +397,7 @@ describe("Link scale: the server link language over a growing room", function ()
   before(async () => {
     languageHash = readFileSync(SERVER_LINK_HASH_PATH, "utf8").trim();
     expect(languageHash, `${SERVER_LINK_HASH_PATH}: run pnpm run prepare-test-local`).to.not.equal("");
+    tenants = await TenantFactory.start("link-scale");
     server = await startLinkServer();
     commits = new CommitLog(server.process);
     serverDb = new DatabaseSync(path.join(server.dataDir, "data.sqlite"), { readOnly: true });
@@ -415,6 +415,7 @@ describe("Link scale: the server link language over a growing room", function ()
     for (const proxy of proxies.values()) await proxy.close();
     serverDb?.close();
     await server?.kill();
+    await tenants?.stop();
     // Print and write what was measured, also when a case failed half way.
     if (metrics.length === 0) return;
     console.log("\nLink scale:");

@@ -86,6 +86,7 @@ async fn open_query(
             id.clone(),
             connection.into(),
             subscriber,
+            None,
         )
         .await
         .expect("subscribe");
@@ -109,6 +110,7 @@ async fn open_model(
             id.clone(),
             connection.into(),
             subscriber,
+            None,
         )
         .await
         .expect("model subscribe");

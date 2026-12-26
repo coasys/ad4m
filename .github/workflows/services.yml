@@ -1,0 +1,357 @@
+name: Services
+
+# The identity store and the link server as container images, deployed on push to a branch:
+#
+#   push to `staging` or `main` that touches a service's sources
+#     -> plan:        the environment of the branch
+#     -> per service: tests, then the image ghcr.io/coasys/<service>:<commit sha> is built and pushed
+#     -> deploy:      each service whose image was pushed, by digest over SSH to the environment of
+#                     the branch (`staging` -> staging, `main` -> production), then the public
+#                     health URL. Production waits for a reviewer of the `production` environment.
+#
+# Every push run deploys both services from the commit it ran for, so the hosts follow the
+# branch head even when an earlier deploy failed. One run per branch at a time: a newer push
+# replaces a run still waiting. A push deploy does nothing when the branch has moved past its
+# commit with a service change (that newer run deploys), so an older image never replaces a newer
+# one, whatever order GitHub starts the runs in. A service whose
+# build fails is not deployed; the other one still is.
+#
+# By hand (Run workflow): pick the branch `staging` or `main`, a service and an image digest
+# (sha256:…) from the step summary of the run that pushed or deployed it. The run deploys that
+# digest to the branch's environment: a redeploy, or a rollback to an older image. The reviewer
+# sees the digest in the run's inputs, and no registry lookup can change it. Any other branch is
+# refused.
+#
+# A pull request that touches a service's sources runs the same tests and image build, and
+# pushes nothing.
+#
+# Pushing uses this run's GITHUB_TOKEN (`packages: write`); no other secret. Deploys name the
+# digest, never a moving tag, so no `latest` is pushed.
+#
+# Each environment holds its own deploy key (secret DEPLOY_SSH_KEY). GitHub gives an
+# environment's secrets only to a job of that environment, on an allowed branch, after its
+# reviewers approve (production). The deployment branch policies of the environments must
+# allow `staging` (environment staging) and `main` (environment production). On the host the key
+# can run only deploy/services/ssh-command.sh, which allows deploy, rollback and status of the
+# two services for that one environment; the host's own copy of deploy.sh pulls the image by
+# digest, gates on its health URL and rolls back. No job runs on the host, and no GitHub code
+# runs there. Setup of the hosts and the environments: deploy/services/README.md.
+
+on:
+  pull_request:
+    paths:
+      - 'identity-store/**'
+      - 'ad4m-hash-chain/**'
+      - 'ad4m-identity-core/**'
+      - 'ad4m-ldk/rust/**'
+      - 'link-server/**'
+      # The image's one-member workspace repeats the root's workspace tables (lints).
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/services.yml'
+      - '.github/actions/deploy-service/**'
+  push:
+    branches: [staging, main]
+    paths:
+      - 'identity-store/**'
+      - 'ad4m-hash-chain/**'
+      - 'ad4m-identity-core/**'
+      - 'ad4m-ldk/rust/**'
+      - 'link-server/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/services.yml'
+      - '.github/actions/deploy-service/**'
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service to deploy
+        required: true
+        type: choice
+        options: [identity-store, link-server]
+      digest:
+        description: Image digest (sha256:<64 hex>) from the step summary of the run that pushed it
+        required: true
+        type: string
+
+# One run per branch at a time. A pull request run cancels the older run of its branch. A push or
+# dispatch run is never cancelled while it runs; a newer one replaces it while it waits.
+concurrency:
+  group: services-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      # true unless a dispatch: build and test both images.
+      build: ${{ steps.plan.outputs.build }}
+      # JSON list of the services to deploy; [] on a pull request.
+      services: ${{ steps.plan.outputs.services }}
+      # The GitHub environment of the branch; empty on a pull request.
+      environment: ${{ steps.plan.outputs.environment }}
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          build=true
+          services='[]'
+          environment=''
+
+          if [ "$EVENT" != pull_request ]; then
+            case "$BRANCH" in
+              staging) environment=staging ;;
+              main) environment=production ;;
+              *)
+                echo "::error::deploys run from the branch staging or main, not from '$BRANCH'"
+                exit 1 ;;
+            esac
+          fi
+
+          case "$EVENT" in
+            pull_request) ;;
+            workflow_dispatch)
+              build=false
+              if ! printf '%s' "$INPUT_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+                echo "::error::'$INPUT_DIGEST' is not an image digest (sha256: and 64 lower-case hex digits)"
+                exit 1
+              fi
+              services=$(jq -nc --arg s "$INPUT_SERVICE" '[$s]') ;;
+            *) services='["identity-store","link-server"]' ;;
+          esac
+
+          {
+            echo "build=$build"
+            echo "services=$services"
+            echo "environment=$environment"
+          } >> "$GITHUB_OUTPUT"
+
+  identity-store:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # ghcr.io/coasys/identity-store
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/coasys/identity-store
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The Dockerfile's `test` stage: `cargo test` on the image's own one-member workspace,
+      # with the image's toolchain. The image build below reuses its build stage from the cache.
+      - name: identity-store tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: identity-store/Dockerfile
+          target: test
+          platforms: linux/amd64
+          cache-from: type=gha,scope=identity-store
+          cache-to: type=gha,mode=max,scope=identity-store
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the image (and push it, on a push)
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: identity-store/Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=identity-store
+          cache-from: type=gha,scope=identity-store
+
+  link-server:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # ghcr.io/coasys/link-server
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/coasys/link-server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The Node major of the image (link-server/Dockerfile, node:22-slim).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: link-server/package-lock.json
+
+      - name: link-server tests
+        working-directory: link-server
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the image (and push it, on a push)
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: link-server
+          file: link-server/Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=link-server
+          cache-from: type=gha,scope=link-server
+          cache-to: type=gha,mode=max,scope=link-server
+
+  deploy:
+    needs: [plan, identity-store, link-server]
+    # Both services on a push, or the dispatched one. Each matrix leg needs only its own image:
+    # a service whose build failed has no digest, and its leg fails in Plan.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.plan.outputs.services) }}
+    # The environment's secrets and variables: the deploy key, the host and its key. Production
+    # waits here for its required reviewers.
+    environment: ${{ needs.plan.outputs.environment }}
+    # One deploy per service and environment; a running deploy is never cancelled. A third
+    # request replaces the one waiting (GitHub keeps one pending run per group).
+    concurrency:
+      group: deploy-${{ matrix.service }}-${{ needs.plan.outputs.environment }}
+      cancel-in-progress: false
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/actions/deploy-service
+            deploy/services
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          SERVICE: ${{ matrix.service }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+          INPUT_DIGEST: ${{ inputs.digest }}
+          BRANCH: ${{ github.ref_name }}
+          IDENTITY_STORE_DIGEST: ${{ needs.identity-store.outputs.digest }}
+          LINK_SERVER_DIGEST: ${{ needs.link-server.outputs.digest }}
+          STAGING_IDENTITY_STORE_URL: ${{ vars.STAGING_IDENTITY_STORE_URL || 'https://store-staging.coasys.app' }}
+          PRODUCTION_IDENTITY_STORE_URL: ${{ vars.PRODUCTION_IDENTITY_STORE_URL || 'https://store.coasys.id' }}
+          STAGING_LINK_SERVER_URL: ${{ vars.STAGING_LINK_SERVER_URL || 'https://link-staging.coasys.app' }}
+          PRODUCTION_LINK_SERVER_URL: ${{ vars.PRODUCTION_LINK_SERVER_URL }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/coasys/$SERVICE
+          if [ "$EVENT" = workflow_dispatch ]; then
+            digest=$INPUT_DIGEST
+            source="by hand"
+          else
+            source="commit \`$GITHUB_SHA\`"
+            # GitHub does not start runs in push order. When any commit on the branch after this one
+            # changes a service source (the paths of on.push), that commit's own run deploys both
+            # services, so this older run must not replace them. The check reads the branch's recent
+            # history and fails closed when this commit is not in it. Keep the paths in step with
+            # on.push.paths.
+            git fetch --quiet --no-tags --filter=blob:none --depth=200 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH"; then
+              echo "::error::$GITHUB_SHA is not in the last 200 commits of $BRANCH; deploy by hand if it must run"
+              exit 1
+            fi
+            # --full-history: count every such commit, also one on a merged side whose change a merge
+            # later undid (default simplification hides it).
+            newer=$(git rev-list --full-history --count "$GITHUB_SHA..origin/$BRANCH" -- identity-store ad4m-hash-chain \
+              ad4m-identity-core ad4m-ldk/rust link-server Cargo.toml Cargo.lock \
+              .github/workflows/services.yml .github/actions/deploy-service)
+            if [ "$newer" != 0 ]; then
+              echo "::notice::$BRANCH moved past $GITHUB_SHA with a service change; that run deploys $SERVICE"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            case "$SERVICE" in
+              identity-store) digest=$IDENTITY_STORE_DIGEST ;;
+              link-server) digest=$LINK_SERVER_DIGEST ;;
+            esac
+          fi
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::no image digest for $SERVICE ($source)"
+            exit 1
+          fi
+          case "$SERVICE-$ENVIRONMENT" in
+            identity-store-staging) url=$STAGING_IDENTITY_STORE_URL; health_path=/v1/health ;;
+            identity-store-production) url=$PRODUCTION_IDENTITY_STORE_URL; health_path=/v1/health ;;
+            link-server-staging) url=$STAGING_LINK_SERVER_URL; health_path=/health ;;
+            link-server-production) url=$PRODUCTION_LINK_SERVER_URL; health_path=/health ;;
+          esac
+          if [ -z "$url" ]; then
+            echo "::error::set the repository variable $(printf '%s_%s' "$ENVIRONMENT" "$SERVICE" | tr 'a-z-' 'A-Z_')_URL: the smoke test needs the public URL"
+            exit 1
+          fi
+          {
+            echo "image=$image@$digest"
+            echo "health_url=${url%/}$health_path"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### $SERVICE to $ENVIRONMENT"
+            echo "- from: $source"
+            echo "- digest: \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: ./.github/actions/deploy-service
+        if: steps.plan.outputs.skip != 'true'
+        with:
+          service: ${{ matrix.service }}
+          image: ${{ steps.plan.outputs.image }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          ssh-target: ${{ vars.DEPLOY_SSH_TARGET }}
+          known-hosts: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
+          health-url: ${{ steps.plan.outputs.health_url }}

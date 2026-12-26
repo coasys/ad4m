@@ -11,9 +11,9 @@
 //! - **A page of members of a class**, in the order of their creation time, of the class or of
 //!   the class under one parent (or under several, as one `UNION` of `<parent> <relation> ?m`):
 //!   `SELECT ?m (MIN(?t) AS ?c) WHERE { GRAPH <ad4m://derived/all> { ?m a <C> }
-//!   [<parent> <relation> ?m .] ?m <flag> <v> . ?r rdf:reifies <<( ?m <flag> <v> )>> ;
-//!   ad4m://ontology/timestamp ?t } GROUP BY ?m ORDER BY DESC(?c) LIMIT n [OFFSET k]`.
-//!   `<flag> <v>` is the probe of the class's type rule ([`ClassRule::probe`]).
+//!   [<parent> <relation> ?m .] GRAPH <ad4m://derived/all> { ?m <ad4m://derived/since/C> ?t } }
+//!   GROUP BY ?m ORDER BY DESC(?c) LIMIT n [OFFSET k]`. The `since` triple is the time the type
+//!   index gives a member of the class (`since_predicate`).
 //! - **A page of the links of one source and predicate**, in the order of the link time:
 //!   `?r rdf:reifies <<( <source> <predicate> ?target )>> ; ad4m://ontology/timestamp ?t`,
 //!   with any other join, `OPTIONAL` and `FILTER`, `ORDER BY DESC(?t) LIMIT n [OFFSET k]`.
@@ -42,9 +42,9 @@
 //! the links that are not admitted or the private store alone, and a read during a write or a
 //! rule change. The readers of the lists are in [`super::candidates`].
 
-use super::candidates::{concrete_classes, probe_of, Guard, Reader, Target, MAX_SCAN};
+use super::candidates::{concrete_classes, is_indexed, Guard, Reader, Target, MAX_SCAN};
 use super::ordered_rewrite::{inject, values, with_count};
-use super::type_index::{TypeRules, ALL_GRAPH, RDF_TYPE};
+use super::type_index::{TypeRules, ALL_GRAPH, RDF_TYPE, SINCE_PREFIX};
 use super::{EvalStop, SparqlStore, ONT_TIMESTAMP, RDF_REIFIES};
 use crate::types::prefixes;
 use anyhow::Error;
@@ -658,7 +658,7 @@ fn classes_of(parts: &Parts, member: &Variable) -> (Vec<String>, usize) {
 }
 
 /// A page of members: `pattern` grouped by the member, ordered by the `MIN` of the probe's
-/// timestamps, `key`.
+/// `since` values, `key`.
 fn members(
     rules: &TypeRules,
     pattern: &GraphPattern,
@@ -703,34 +703,25 @@ fn members(
         }
         _ => return None,
     }
-    // The probe: `?r rdf:reifies <<( ?member <flag> <value> )>>` and `?r timestamp ?time`.
-    let (class, probe_at, time_at, reifier) =
-        parts.required.iter().enumerate().find_map(|(i, r)| {
-            let (reifier, triple) = reifies(r.triple)?;
-            let is_probe = r.graph.is_none()
-                && variable(&triple.subject) == Some(member)
-                && !matches!(triple.predicate, NamedNodePattern::Variable(_));
-            is_probe.then_some(())?;
-            let TermPattern::NamedNode(value) = &triple.object else {
-                return None;
-            };
-            let flag = (predicate(triple)?, value.as_str());
-            let (j, _) = parts.required.iter().enumerate().find(|(_, t)| {
-                t.graph.is_none()
-                    && predicate(t.triple) == Some(ONT_TIMESTAMP)
-                    && variable(&t.triple.subject) == Some(reifier)
-                    && variable(&t.triple.object) == Some(time)
-            })?;
-            let class = classes_of(&parts, member).0.into_iter().find(|class| {
-                probe_of(rules, class).is_some_and(|p| (p.0.as_str(), p.1.as_str()) == flag)
-            })?;
-            Some((class, i, j, reifier))
-        })?;
-    // No other pattern restricts the probe's reifiers or times: the earliest of them would not
-    // be the member's time in the index then. A `VALUES` of the members selects from the list.
-    // A `BIND` from the reifier or the time is the same restriction under another name.
-    let selected = [member.as_str(), reifier.as_str(), time.as_str()];
-    let mut own = vec![reifier.as_str(), time.as_str()];
+    // The time: `GRAPH <derived/all> { ?member <derived/since/Class> ?time }`.
+    let (class, since_at) = parts.required.iter().enumerate().find_map(|(i, r)| {
+        let is_since = r.graph.is_some_and(|g| g.as_str() == ALL_GRAPH)
+            && variable(&r.triple.subject) == Some(member)
+            && variable(&r.triple.object) == Some(time);
+        is_since.then_some(())?;
+        let class = predicate(r.triple)?.strip_prefix(SINCE_PREFIX)?;
+        is_indexed(rules, class).then_some(())?;
+        classes_of(&parts, member)
+            .0
+            .iter()
+            .any(|c| c == class)
+            .then(|| (class.to_string(), i))
+    })?;
+    // No other pattern restricts the time: the earliest of them would not be the member's time
+    // in the index then. A `VALUES` of the members selects from the list. A `BIND` from the time
+    // is the same restriction under another name.
+    let selected = [member.as_str(), time.as_str()];
+    let mut own = vec![time.as_str()];
     let extends: Vec<&(&Variable, &Expression)> = parts
         .extends
         .iter()
@@ -746,7 +737,7 @@ fn members(
         .required
         .iter()
         .enumerate()
-        .any(|(n, r)| n != probe_at && n != time_at && triple_mentions(r.triple, &own))
+        .any(|(n, r)| n != since_at && triple_mentions(r.triple, &own))
         || parts.filters.iter().any(|f| filter_mentions(f, &own))
         || parts.binds(&selected)
         || branch_parts.iter().any(|b| {

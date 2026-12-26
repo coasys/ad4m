@@ -216,7 +216,7 @@ pub(crate) fn is_local_agent(did: &str) -> bool {
         .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
     main.as_deref() == Some(did)
         || crate::db_backend::db_backend()
-            .get_username_by_did(did)
+            .get_email_by_did(did)
             .ok()
             .flatten()
             .is_some()
@@ -232,7 +232,14 @@ pub async fn prepare_link_signers(_links: &[LinkExpression]) -> cache::PendingHo
     cache::PendingHold::none()
 }
 
-/// No resolver runs in the web executor: an import reads no signers.
+/// No log to fetch: there is no key index.
+pub async fn prepare_signers(_signers: &[(String, Option<u64>)]) -> cache::PendingHold {
+    cache::PendingHold::none()
+}
+
+/// No resolver runs in the web executor: an import reads no signers. Called only by
+/// `perspective_instance::import`, which nothing under wasm32 calls into.
+#[allow(dead_code)]
 pub(crate) fn current_resolver() -> Option<std::sync::Arc<resolver::Resolver>> {
     None
 }

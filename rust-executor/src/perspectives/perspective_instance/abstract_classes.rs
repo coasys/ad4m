@@ -102,7 +102,7 @@ impl PerspectiveInstance {
         let mut rules = TypeRules {
             classes: class_rules(
                 &resolver,
-                concrete_subject_classes(&EvalStop::none(), &self.sparql_store.shared_only())?,
+                concrete_subject_classes(&EvalStop::none(), &self.sparql_store.admitted_shared())?,
             ),
             ..TypeRules::default()
         };
@@ -157,7 +157,7 @@ impl PerspectiveInstance {
             }
             cache.generation
         };
-        let index = Arc::new(AbstractIndex::load(&self.sparql_store.shared_only())?);
+        let index = Arc::new(AbstractIndex::load(&self.sparql_store.admitted_shared())?);
         let mut cache = self.abstract_cache.write().unwrap();
         // Computed against shapes that changed meanwhile: answer, don't keep.
         if cache.generation == generation {
@@ -197,7 +197,7 @@ impl PerspectiveInstance {
         let index = self.abstract_index()?;
         let (alias_key, shape) = self.abstract_shape(abstract_class)?;
         let mut resolution = abstract_classes::resolve(
-            &self.sparql_store.shared_only(),
+            &self.sparql_store.admitted_shared(),
             &self.shape_resolver(),
             &index,
             &alias_key,
@@ -733,6 +733,7 @@ impl PerspectiveInstance {
     /// declared predicates, and the links its constructor writes, instead. Through an abstract class, each target class does the same,
     /// each command once; the record's other classes are left as they are. Links that point at
     /// the instance are not touched here.
+    #[cfg(test)]
     pub(crate) async fn remove_subject_raw(
         &mut self,
         subject_class: SubjectClassOption,

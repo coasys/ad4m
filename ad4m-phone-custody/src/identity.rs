@@ -16,12 +16,13 @@ use std::sync::Arc;
 use ad4m_identity_client::flows::{master, requests, revoke};
 use ad4m_identity_client::record::{self, Change};
 use ad4m_identity_client::{
-    ClientError, ExecutorRpc, OsRandom, RpcError, StoreEndpoint, SystemClock, Vault, VaultError,
-    ViaExecutor, ViaStore,
+    ClientError, OsRandom, RpcError, StoreEndpoint, SystemClock, Vault, VaultError, ViaExecutor,
+    ViaStore,
 };
 use ad4m_identity_core::link::{match_code, may_keep_master};
 use ad4m_identity_core::record::{claims_master, DeviceEntry, DeviceKind, HoldsMaster};
 use ad4m_identity_core::{did_of, Event, KelChain};
+use ad4m_identity_steps::{rpc_sentence, NEWER_FORMAT};
 use ad4m_ldk::identity::DeviceRequestBody;
 use futures_executor::block_on;
 
@@ -232,23 +233,46 @@ fn answered_note(answered: requests::Answered) -> Option<String> {
     }
 }
 
+/// The store served a log under the head this phone admitted before (`store-behind`).
+const OLD_LOG: &str =
+    "This phone got an old copy of your key log. Nothing was signed. Try again in a moment.";
+
+/// The store served a log that does not pass through the head this phone admitted (`fork`).
+const FORKED_LOG: &str =
+    "Your key log doesn't match the one this phone saw before. Nothing was signed.";
+
 /// `ClientError` as the app sees it.
 pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
     match e {
         ClientError::Vault(v) => vault_error(v),
-        ClientError::Rpc(RpcError { code, message }) => {
-            if message.contains(CANCELLED) {
+        ClientError::Rpc(e) => {
+            if e.message.contains(CANCELLED) {
                 PhoneKeyError::Cancelled
-            } else if code >= 500 || code == 429 {
-                PhoneKeyError::Unavailable { reason: message }
-            } else if code == 410 {
-                ended(message)
+            } else if e.code == 409 && e.message.starts_with("store-behind") {
+                PhoneKeyError::Refused {
+                    reason: OLD_LOG.into(),
+                }
+            } else if e.code == 409 && e.message.starts_with("fork") {
+                PhoneKeyError::Refused {
+                    reason: FORKED_LOG.into(),
+                }
+            } else if e.code >= 500 || e.code == 429 {
+                PhoneKeyError::Unavailable {
+                    reason: rpc_sentence(&e),
+                }
+            } else if e.code == 410 {
+                PhoneKeyError::Ended {
+                    reason: rpc_sentence(&e),
+                }
             } else {
                 PhoneKeyError::Refused {
-                    reason: format!("{message} ({code})"),
+                    reason: rpc_sentence(&e),
                 }
             }
         }
+        ClientError::NewerFormat { .. } => PhoneKeyError::Refused {
+            reason: NEWER_FORMAT.into(),
+        },
         ClientError::OfferEnded(reason) => ended(reason),
         ClientError::NotAKeeper(key) => PhoneKeyError::NotAKeeper { key },
         ClientError::NeedsWords => PhoneKeyError::NeedsWords,
@@ -259,14 +283,10 @@ pub(crate) fn phone_error(e: ClientError) -> PhoneKeyError {
         // The same sentences as the desktop's custody service; the client's text is not for
         // the person.
         ClientError::ServedLog { .. } | ClientError::LogBehind { .. } => PhoneKeyError::Refused {
-            reason: "This phone got an old copy of your key log. Nothing was signed. Try again \
-                     in a moment."
-                .into(),
+            reason: OLD_LOG.into(),
         },
         ClientError::ForkedLog { .. } => PhoneKeyError::Refused {
-            reason: "Your key log doesn't match the one this phone saw before. Nothing was \
-                     signed."
-                .into(),
+            reason: FORKED_LOG.into(),
         },
         ClientError::WriteReceipt(_) => PhoneKeyError::Refused {
             reason: "Saved, but this phone could not confirm it. Try again.".into(),
@@ -324,7 +344,7 @@ pub(crate) fn vault_error(e: VaultError) -> PhoneKeyError {
 }
 
 pub(crate) fn rpc(e: RpcError) -> PhoneKeyError {
-    phone_error(ClientError::Rpc(e))
+    phone_error(e.into())
 }
 
 /// "ABCD EFGH": the last eight characters of a signing key, as the desktop shows them.
@@ -452,7 +472,8 @@ pub struct DeviceView {
     pub key_id: String,
     pub fingerprint: String,
     pub name: String,
-    /// The record's kind (`phone-app`, `desktop-app`, …); `None` when the record does not list it.
+    /// `browser` for a key the log marks as a sign-in key (listed as the browser it is); else the record's kind (`phone-app`,
+    /// `desktop-app`, …), `None` when the record does not list it.
     pub kind: Option<String>,
     pub added_seq: u64,
     pub revoked_seq: Option<u64>,
@@ -693,22 +714,24 @@ impl PhoneIdentity {
         })
     }
 
-    /// Whether "Take the master key" has something to do, without doing it: a master key another
-    /// device sent waits in this phone's inbox, or the mark for the key this phone keeps is still
-    /// owed to the record ([`receipt_owed`]), which [`Self::take_master`] makes. No prompt, and a
-    /// waiting message stays for the take. Reads the store, so a key put there since the last
-    /// read is seen.
+    /// Whether a master key another device sent waits in this phone's inbox: a message of kind
+    /// `master`, nothing else. No prompt, and the message stays for [`Self::take_master`]. Reads
+    /// the store, so a key put there since the last read is seen. A mark still owed to the record
+    /// is [`Self::record_owed`], not this.
     pub fn master_waiting(&self) -> Result<bool, PhoneKeyError> {
+        self.parts.member(&self.vault)?;
+        let exec = self.parts.executor(None)?;
+        block_on(exec.waiting_masters())
+            .map(|waiting| !waiting.is_empty())
+            .map_err(rpc)
+    }
+
+    /// Whether this phone owes the record its mark for the master key it keeps ([`receipt_owed`]);
+    /// [`Self::take_master`] makes the mark. Apart from [`Self::master_waiting`]: a take whose
+    /// record write failed after the key was kept leaves both true until the next take. No prompt.
+    pub fn record_owed(&self) -> Result<bool, PhoneKeyError> {
         let (scid, _) = self.parts.member(&self.vault)?;
         let exec = self.parts.executor(None)?;
-        let listed =
-            block_on(exec.rpc().call("identity.inbox", serde_json::json!({}))).map_err(rpc)?;
-        if listed
-            .as_array()
-            .is_some_and(|messages| messages.iter().any(|m| m["kind"] == "master"))
-        {
-            return Ok(true);
-        }
         block_on(receipt_owed(&exec, self.vault.as_ref(), &scid)).map_err(phone_error)
     }
 
@@ -822,7 +845,12 @@ impl PhoneIdentity {
                     key_id: key.id.clone(),
                     fingerprint: fingerprint(&key.sign),
                     name: device_name(&devices, &key.id),
-                    kind: entry.map(|e| kind_name(e.kind)),
+                    // The log's mark goes before the record's word, which any device writes.
+                    kind: if key.sign_in {
+                        Some(kind_name(DeviceKind::Browser))
+                    } else {
+                        entry.map(|e| kind_name(e.kind))
+                    },
                     added_seq: key.added,
                     revoked_seq: key.revoked,
                     this_device: Some(&key.id) == status.key_id.as_ref(),
@@ -881,12 +909,12 @@ impl PhoneIdentity {
         }))
     }
 
-    /// Adds the device whose `coasys:device:1:` code this phone scanned: puts its ticket in the
-    /// device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
+    /// Adds the device whose `coasys:device:1:` code (or a browser's link to it) this phone scanned. The code
+    /// says whether a browser shows it; its key then carries the sign-in mark. Puts its ticket in the device's inbox (after the biometric prompt) and waits for its claim, on a thread of the
     /// link's own.
     pub fn scan_device(&self, code: String) -> Result<Arc<HolderLink>, PhoneKeyError> {
         let (_, did) = self.parts.member(&self.vault)?;
-        let device = ad4m_identity_core::link::DeviceString::parse(code.trim())
+        let device = ad4m_identity_core::link::DeviceString::parse_link(&code)
             .map_err(|e| crate::invalid(format!("that is not a device code: {e}")))?;
         HolderLink::start(self.parts.clone(), self.vault.clone(), did, device)
     }
@@ -998,6 +1026,51 @@ mod tests {
                 "Another change to your identity finished first. Nothing was sent. Try again."
             ),
             other => panic!("a refusal, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_later_format_is_told_as_an_upgrade_not_as_a_store_text() {
+        let from_executor = ClientError::from(RpcError {
+            code: 409,
+            message: "newer-format: event 3 of this identity uses coasys/2".into(),
+        });
+        match phone_error(from_executor) {
+            PhoneKeyError::Refused { reason } => assert_eq!(reason, NEWER_FORMAT),
+            other => panic!("a refusal, not {other:?}"),
+        }
+    }
+
+    /// The store's refusals reach the screen as the sentences the desktop shows
+    /// (`ad4m_identity_steps::rpc_sentence`), never as a code or the store's own text.
+    #[test]
+    fn no_raw_store_code_reaches_a_phone_screen() {
+        for (code, message) in [
+            (404, "not-found: no log of this identity"),
+            (
+                400,
+                "invalid: the events start at seq 3, the log ends at None",
+            ),
+            (403, "forbidden: \"signer\""),
+            (409, "conflict: the store's head is seq 3 (h)"),
+            (410, "gone: the offer is expired"),
+            (429, "rate-limited: Ip, retry after 30 s"),
+            (502, "bad-head-signature: the store's head is not signed"),
+            (503, "unavailable: the store did not answer"),
+        ] {
+            let e = RpcError {
+                code,
+                message: message.into(),
+            };
+            let shown = match phone_error(ClientError::Rpc(e.clone())) {
+                PhoneKeyError::Refused { reason }
+                | PhoneKeyError::Unavailable { reason }
+                | PhoneKeyError::Ended { reason } => reason,
+                other => panic!("{code}: {other:?}"),
+            };
+            assert_eq!(shown, rpc_sentence(&e));
+            assert!(!shown.contains(message), "{shown}");
+            assert!(!shown.contains(&format!("({code})")), "{shown}");
         }
     }
 

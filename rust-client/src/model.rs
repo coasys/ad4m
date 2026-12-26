@@ -60,6 +60,7 @@ impl Classes {
 /// object and in everything nested in it.
 #[derive(Debug, Clone, Default)]
 pub struct ModelQuery {
+    pub include_unverified: Option<bool>,
     pub where_: Option<Value>,
     /// Property → direction pairs (`"ASC"` / `"DESC"`), in order.
     pub order: Option<Vec<(String, String)>>,
@@ -136,6 +137,9 @@ impl ModelQuery {
         }
         if let Some(offset) = self.offset {
             q.insert("offset".into(), Value::from(offset));
+        }
+        if let Some(include) = self.include_unverified {
+            q.insert("includeUnverified".into(), Value::from(include));
         }
         if let Some(limit) = self.limit {
             q.insert("limit".into(), Value::from(limit));
@@ -1915,6 +1919,7 @@ mod tests {
             links: Some(vec!["name".into()]),
             parent: Some(json!({"id": "p1", "predicate": "x://has"})),
             link_status: Some("shared".into()),
+            include_unverified: Some(true),
         };
         assert_eq!(
             q.to_wire(),
@@ -1930,6 +1935,7 @@ mod tests {
                 "links": ["name"],
                 "parent": {"id": "p1", "predicate": "x://has"},
                 "linkStatus": "shared",
+                "includeUnverified": true,
             })
         );
         assert_eq!(ModelQuery::default().to_wire(), json!({}));

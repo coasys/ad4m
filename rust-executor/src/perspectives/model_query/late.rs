@@ -163,6 +163,7 @@ fn clause_names(clause: &BTreeMap<String, WhereCondition>) -> HashSet<String> {
 /// property with a non-`None` `resolve_language` falls in this bucket:
 ///   - `Some("literal")` → signed-envelope literal (per-value provenance).
 ///   - `Some(<addr>)`    → expression on that custom language.
+///
 /// Values stored as deterministic `literal:` IRIs (i.e. `resolve_language ==
 /// None`) are left untouched by the per-value check below.
 ///
@@ -562,15 +563,14 @@ pub(super) fn matches_ops(val: &Value, ops: &WhereOps) -> bool {
             }
         }
         // If value is null and we have numeric conditions, don't match
-        if val.is_null() {
-            if ops.lt.is_some()
+        if val.is_null()
+            && (ops.lt.is_some()
                 || ops.lte.is_some()
                 || ops.gt.is_some()
                 || ops.gte.is_some()
-                || ops.between.is_some()
-            {
-                return false;
-            }
+                || ops.between.is_some())
+        {
+            return false;
         }
     }
 
@@ -1173,10 +1173,10 @@ mod tests {
         let mut where_clause = BTreeMap::new();
         where_clause.insert(
             "id".to_string(),
-            WhereCondition::Ops(WhereOps {
+            WhereCondition::Ops(Box::new(WhereOps {
                 contains: Some(Value::String("test".to_string())),
                 ..Default::default()
-            }),
+            })),
         );
         assert!(matches_where(&instance, &where_clause, &s));
     }

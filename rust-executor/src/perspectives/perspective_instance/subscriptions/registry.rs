@@ -109,6 +109,10 @@ pub(super) struct SubscribedQuery {
     /// links and the agent's own `Local` links. `None` reads the shared links
     /// alone.
     pub(super) viewer: Option<String>,
+    /// The subscriber's `includeUnverified`: `Some(true)` adds the links that are
+    /// not admitted to the dataset, `Some(false)` reads the admitted links alone,
+    /// and `None` follows `includeUnverifiedByDefault` on every run.
+    pub(super) include_unverified: Option<bool>,
     /// Moves when the query is replaced: a run of the old query is dropped.
     pub(super) generation: u64,
     /// The last replacement asked for; an earlier one that finishes later is
@@ -138,12 +142,29 @@ impl SubscribedQuery {
             connection,
             subscriber,
             viewer,
+            include_unverified: None,
             generation: 0,
             replacement: 0,
             parts: None,
             due: None,
             pending: Some(Vec::new()),
             during_run: None,
+        }
+    }
+
+    /// Whether the query reads the links that are not admitted too, given the
+    /// perspective's `includeUnverifiedByDefault`.
+    pub(super) fn widened(&self, default: bool) -> bool {
+        self.include_unverified.unwrap_or(default)
+    }
+
+    /// The dataset the query reads, as `store` serves it.
+    pub(super) fn view(&self, store: &SparqlStore, default: bool) -> SparqlStore {
+        let view = store.viewed_as(self.viewer.as_deref());
+        if self.widened(default) {
+            view.with_unadmitted()
+        } else {
+            view
         }
     }
 
@@ -161,6 +182,7 @@ pub(super) struct Due {
     pub(super) generation: u64,
     pub(super) target: Target,
     pub(super) viewer: Option<String>,
+    pub(super) include_unverified: Option<bool>,
     /// For a [`Target::Copy`]: the writes to send. `None` runs the query.
     pub(super) writes: Option<Vec<Written>>,
 }
@@ -230,11 +252,12 @@ impl Registry {
     /// the `store`. Returns whether any is due that was not.
     pub(super) fn wake(&mut self, writes: &[Written], store: &SparqlStore, now: Instant) -> bool {
         let Registry { queries, index } = self;
-        let mut views: HashMap<Option<String>, SparqlStore> = HashMap::new();
+        let default = store.include_unverified_by_default();
+        let mut views: HashMap<(Option<String>, bool), SparqlStore> = HashMap::new();
         for query in queries.values() {
             views
-                .entry(query.viewer.clone())
-                .or_insert_with(|| store.viewed_as(query.viewer.as_deref()));
+                .entry((query.viewer.clone(), query.widened(default)))
+                .or_insert_with(|| query.view(store, default));
         }
         let mut woke = false;
         let mut hit: HashSet<String> = HashSet::new();
@@ -264,7 +287,10 @@ impl Registry {
                         // write it reads.
                         (query.due.is_none() || matches!(query.target, Target::Copy { .. }))
                             && write.seen_by(query.viewer.as_deref())
-                            && pattern.admits(quad, &views[&query.viewer])
+                            && pattern.admits(
+                                quad,
+                                &views[&(query.viewer.clone(), query.widened(default))],
+                            )
                     },
                     &mut hit,
                 );
@@ -322,6 +348,7 @@ impl Registry {
                 generation: query.generation,
                 target: query.target.clone(),
                 viewer: query.viewer.clone(),
+                include_unverified: query.include_unverified,
                 writes: writes.filter(|_| matches!(query.target, Target::Copy { .. })),
             });
         }
@@ -335,7 +362,7 @@ impl Registry {
             return;
         };
         if let Some(during) = query.during_run.take() {
-            let view = store.viewed_as(query.viewer.as_deref());
+            let view = query.view(store, store.include_unverified_by_default());
             if during
                 .iter()
                 .flat_map(|w| &w.quads)

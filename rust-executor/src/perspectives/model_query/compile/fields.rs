@@ -15,7 +15,7 @@ impl Compiler<'_> {
         // includes is not made. The filter and the order read it in the page query, not here.
         let wanted = |f: &ReadField| {
             !(f.relation || f.getter.is_some() || f.reverse)
-                || select.is_none_or(|names| names.iter().any(|n| *n == f.name))
+                || select.is_none_or(|names| names.contains(&f.name))
                 || include
                     .iter()
                     .any(|(key, spec)| *key == f.name || spec.over.as_deref() == Some(&f.name))
