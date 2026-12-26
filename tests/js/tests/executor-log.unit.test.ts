@@ -73,9 +73,14 @@ describe("spawnExecutor output", () => {
 });
 
 describe("executor log writer", () => {
-  it("says on the console when a write to the log fails", () => {
+  it("when a write to the log fails, says so once and prints the rest of the output", () => {
     const dir = mkdtempSync(join(tmpdir(), "executor-log-"));
     const warn = sinon.stub(console, "warn");
+    const printed: string[] = [];
+    const stdoutWrite = sinon.stub(process.stdout, "write").callsFake((chunk: any) => {
+      printed.push(String(chunk));
+      return true;
+    });
     try {
       const file = join(dir, "executor.log");
       writeFileSync(file, "");
@@ -84,11 +89,14 @@ describe("executor log writer", () => {
       const proc = Object.assign(new EventEmitter(), { pid: 4242, stdout: new EventEmitter(), stderr: new EventEmitter() });
       attachExecutorLogFd(proc as unknown as ChildProcess, fd);
       proc.stdout.emit("data", Buffer.from("first"));
-      proc.stdout.emit("data", Buffer.from("second"));
+      proc.stderr.emit("data", Buffer.from("second"));
+      stdoutWrite.restore();
       expect(warn.callCount).to.equal(1);
       expect(String(warn.firstCall.args[0])).to.include("executor 4242: its log stopped");
+      expect(printed.join("")).to.equal("firstsecond");
       expect(() => closeSync(fd)).to.throw(); // the writer closed it
     } finally {
+      stdoutWrite.restore();
       warn.restore();
       rmSync(dir, { recursive: true, force: true });
     }
