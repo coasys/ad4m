@@ -367,7 +367,12 @@ they can always revoke it. Who may join is the host's sign-up policy
 (`host.info`, `host.setPolicy`). An account holder gets a user agent of
 their own, not operator access. For a public executor, set the policy to
 `ByInvite` or `NoOne`, or put the executor behind something that limits who
-can reach it.
+can reach it. With `ByInvite`, make one link per person on the executor's
+machine, with the admin credential from setup step 4:
+`ad4m --admin-credential "$(cat ~/.config/ad4m/secrets/admin-credential)" host invite create --public-url https://<your public origin>`
+(`host invite list` and `host invite revoke <id>`, with the same option, manage them). A
+person opens the link at the universe's identity site and the host joins their
+list; set `public_origins` in the config file to leave out `--public-url`.
 
 ## Behind a reverse proxy
 

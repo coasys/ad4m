@@ -149,19 +149,54 @@ pub fn unreachable_host(e: &RpcError) -> String {
     UNREACHABLE.into()
 }
 
-/// The invite's secret, from an invite link (`https://…#secret`) or the secret pasted alone.
-/// `None` when what was typed is not one: the secret is base64url.
-pub fn invite_secret(typed: &str) -> Option<String> {
+/// The text after the last `#` of what was typed, or all of it with no `#`.
+fn invite_fragment(typed: &str) -> &str {
     let typed = typed.trim();
-    let secret = typed
+    typed
         .rsplit_once('#')
-        .map_or(typed, |(_, fragment)| fragment);
+        .map_or(typed, |(_, fragment)| fragment)
+}
+
+/// The value of `name` in the `name=value&…` fragment of an invite link, percent-decoded.
+fn fragment_value(fragment: &str, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(fragment.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+/// The invite's secret, from the link (`https://<site>/invite#host=<origin>&secret=<secret>`),
+/// the older link (`https://…#<secret>`) or the secret alone. `None` when what was typed holds
+/// none: the secret is base64url. The host the link names is not checked here
+/// ([`invite_secret_for`] does).
+pub fn invite_secret(typed: &str) -> Option<String> {
+    let fragment = invite_fragment(typed);
+    let secret = fragment_value(fragment, "secret").unwrap_or_else(|| fragment.to_string());
     let well_formed = !secret.is_empty()
         && secret.len() <= 256
         && secret
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    well_formed.then(|| secret.to_string())
+    well_formed.then_some(secret)
+}
+
+/// What the person reads when a pasted invite link names another host than the one being joined.
+pub const INVITE_FOR_ANOTHER_HOST: &str = "This invite link is for another host.";
+
+/// What the person reads when what was pasted holds no invite.
+pub const NOT_AN_INVITE: &str = "That is not an invite. Check it and try again.";
+
+/// [`invite_secret`] of `typed` for the host at `host` (an origin as [`host_url`] gives it). A
+/// link that names a host (`host=`) must name this one; a secret alone or an older link names
+/// none. The error is what the person reads.
+pub fn invite_secret_for(typed: &str, host: &str) -> Result<String, &'static str> {
+    let secret = invite_secret(typed).ok_or(NOT_AN_INVITE)?;
+    if let Some(named) = fragment_value(invite_fragment(typed), "host") {
+        let same = matches!((host_url(&named), host_url(host)), (Ok(a), Ok(b)) if a == b);
+        if !same {
+            return Err(INVITE_FOR_ANOTHER_HOST);
+        }
+    }
+    Ok(secret)
 }
 
 /// What `host.join` answers.
@@ -489,9 +524,74 @@ mod tests {
             invite_secret("  abc-DEF_123 ").as_deref(),
             Some("abc-DEF_123")
         );
-        for typed in ["", " ", "https://coasys.id/i#", "has space", "a+b", "#"] {
+        for typed in [
+            "",
+            " ",
+            "https://coasys.id/i#",
+            "has space",
+            "a+b",
+            "#",
+            "https://coasys.id/invite#host=https%3A%2F%2Fh.example",
+            "https://coasys.id/invite#host=https%3A%2F%2Fh.example&secret=",
+            "https://coasys.id/invite#secret=has%20space",
+        ] {
             assert_eq!(invite_secret(typed), None, "{typed:?}");
         }
+    }
+
+    #[test]
+    fn an_invite_link_with_a_host_gives_its_secret() {
+        let link = "https://coasys.id/invite#host=https%3A%2F%2Fh.example&secret=abc-DEF_123";
+        assert_eq!(invite_secret(link).as_deref(), Some("abc-DEF_123"));
+        // Order does not matter, and a percent-encoded secret is decoded.
+        assert_eq!(
+            invite_secret(
+                "https://coasys.id/invite#secret=abc%2DDEF%5F1&host=https%3A%2F%2Fh.example"
+            )
+            .as_deref(),
+            Some("abc-DEF_1")
+        );
+    }
+
+    #[test]
+    fn an_invite_for_another_host_is_refused() {
+        let link = "https://coasys.id/invite#host=https%3A%2F%2Fh.example&secret=abc-DEF_123";
+        assert_eq!(
+            invite_secret_for(link, "https://h.example").as_deref(),
+            Ok("abc-DEF_123")
+        );
+        // The origin is compared as `host_url` reads it: a port, a path and a scheme spelling.
+        let spelled = "https://x/invite#host=wss%3A%2F%2FH.example%2Fpath&secret=s1";
+        assert_eq!(
+            invite_secret_for(spelled, "https://h.example").as_deref(),
+            Ok("s1")
+        );
+        assert_eq!(
+            invite_secret_for(link, "https://other.example"),
+            Err(INVITE_FOR_ANOTHER_HOST)
+        );
+        assert_eq!(
+            invite_secret_for(link, "https://h.example:8443"),
+            Err(INVITE_FOR_ANOTHER_HOST)
+        );
+        let unreadable = "https://x/invite#host=ftp%3A%2F%2Fh&secret=s1";
+        assert_eq!(
+            invite_secret_for(unreadable, "https://h.example"),
+            Err(INVITE_FOR_ANOTHER_HOST)
+        );
+        // No host named: the old link and the bare secret are for whichever host asks.
+        assert_eq!(
+            invite_secret_for("https://coasys.id/i#abc", "https://h.example").as_deref(),
+            Ok("abc")
+        );
+        assert_eq!(
+            invite_secret_for("abc", "https://h.example").as_deref(),
+            Ok("abc")
+        );
+        assert_eq!(
+            invite_secret_for("has space", "https://h.example"),
+            Err(NOT_AN_INVITE)
+        );
     }
 
     #[tokio::test]
