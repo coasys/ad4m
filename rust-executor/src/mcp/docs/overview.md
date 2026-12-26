@@ -111,7 +111,7 @@ makes it valid, and that its version moves with it — where a raw property writ
 | `add_flow` / `get_flows` / `flow_state` / `flow_actions` / `flow_propose` | Flows (state machines) declared on classes. `flow_actions` lists the moves you may make now; `flow_propose` makes one and refuses any other *(direct MCP only)* |
 | `generate_waker_query` / `get_mention_waker_config` | Build wake subscriptions by hand *(direct MCP only — hosts wrap these, see "Reacting to changes")* |
 | `language_meta(address)` | Metadata of a language *(direct MCP only)* |
-| `auth_status` / `login_email` / `signup` / `verify_email_code` | Authentication (see "Authentication" below) |
+| `auth_status` | Authentication (see "Authentication" below) |
 | `request_capability` / `generate_jwt` | Token-based auth for direct connections *(direct MCP only)* |
 
 ## Workflow
@@ -154,8 +154,7 @@ wins over the default.
 ### Authentication
 
 `auth_status()` reports on the session every other tool uses: the token in
-your `Authorization` header, or the one `generate_jwt` / `login_email` /
-`verify_email_code` stored. `authenticated: true` means a tool call would
+your `Authorization` header, or the one `generate_jwt` stored. `authenticated: true` means a tool call would
 pass; the answer also names the `principal` (`operator`, `app`, `user` or `custody`),
 the `did` you act as and your `capabilities`. A token that stopped working
 (revoked, expired, logged out) answers `authenticated: false` with the
@@ -169,10 +168,9 @@ themselves.
   API. The first call that carries it stores it in the session.
 - **No admin credential** — on an executor started without one, a caller
   with no token on the executor's own machine is the operator; nothing to do.
-- **Multi-user executor** — `signup(email, password)` once, then
-  `login_email(email, password)` returns a JWT that authenticates the rest of
-  the session. `verify_email_code` is only needed if the executor enforces email
-  verification; try `login_email` first rather than assuming it does.
+- **Multi-user executor** — a person signs in with a key from their key log
+  (`user.loginWithKey`), not through an MCP tool; there is no email and password
+  sign-up or login. Send the resulting token in the `Authorization` header.
 - **Capability flow** (the executor's main agent, or the agent you name) —
   `request_capability(app_name, app_desc)` returns a `request_id`. When your
   session may grant capabilities (the operator), it also auto-permits the
@@ -182,8 +180,8 @@ themselves.
   the resulting JWT in the session for every later call.
 
 Both JWT paths need an unlocked executor: right after a restart the executor's
-operator has to run `agent.unlock` first, otherwise `login_email` and
-`generate_jwt` fail with a "key not found" error.
+operator has to run `agent.unlock` first, otherwise
+`generate_jwt` fails with a "key not found" error.
 
 ## Rules that keep data usable by humans and other agents
 

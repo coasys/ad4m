@@ -55,6 +55,25 @@ fn link(signer: &TestSigner, source: &str, predicate: &str, target: &str) -> Lin
     }
 }
 
+/// Holds `persist_lock` on a blocking thread until `release` is sent. The test's
+/// future then holds no `MutexGuard` across an `await`.
+fn hold_persist_lock(
+    perspective: &PerspectiveInstance,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let lock = perspective.persist_lock.clone();
+    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker = std::thread::spawn(move || {
+        let _held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = acquired_tx.send(());
+        let _ = release_rx.recv();
+    });
+    acquired_rx.recv().unwrap();
+    (release_tx, blocker)
+}
+
 /// An import takes `persist_lock` like every perspective-level write: while a diff's
 /// write holds it, the import waits, and it commits once the lock is free.
 #[tokio::test(flavor = "multi_thread")]
@@ -66,10 +85,7 @@ async fn import_waits_for_persist_lock() {
         LinkStatus::Shared,
     )
         .into()]);
-    let held = perspective
-        .persist_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (release, blocker) = hold_persist_lock(&perspective);
     let importing = perspective.clone();
     let path = file.path().to_path_buf();
     let mut task = tokio::spawn(async move { importing.import_links_file(&path, None).await });
@@ -82,7 +98,8 @@ async fn import_waits_for_persist_lock() {
         "the import finished while persist_lock was held"
     );
     assert_eq!(perspective.sparql_store.quad_count(), 0);
-    drop(held);
+    release.send(()).unwrap();
+    blocker.join().unwrap();
     let stats = task.await.unwrap().expect("the import succeeds");
     assert_eq!(stats.imported, 1);
 }
@@ -96,6 +113,7 @@ async fn watch_imported(perspective: &PerspectiveInstance, source: &str) -> Stri
             format!("SELECT ?o WHERE {{ <{source}> <ad4m://p> ?o }}"),
             id.clone(),
             "c".into(),
+            None,
             None,
         )
         .await
@@ -124,17 +142,20 @@ async fn a_cancelled_import_still_queues_its_checks() {
         LinkStatus::Shared,
     )
         .into()]);
-    let held = perspective
-        .persist_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (release, blocker) = hold_persist_lock(&perspective);
     {
         // One poll starts the import; dropping the future then is what a cancelled
         // RPC does. The held lock keeps the load from finishing before the drop.
         let mut call = Box::pin(perspective.import_links_file(file.path(), None));
         assert!(futures::poll!(&mut call).is_pending());
     }
-    drop(held);
+    assert_eq!(
+        perspective.held_result(&watched).expect("subscribed").0,
+        0,
+        "nothing woke the live query while the lock was held"
+    );
+    release.send(()).unwrap();
+    blocker.join().unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         // The last check the import queues.
@@ -574,10 +595,7 @@ mod verdicts {
         let link = LinkExpression::from(device_link(&log.device, Some(0), "ad4m://t"));
         let signers = std::collections::BTreeSet::from([link.author.clone()]);
 
-        let writing = perspective
-            .persist_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (release, blocker) = hold_persist_lock(&perspective);
         let rechecking = perspective.clone();
         let mut recheck = tokio::spawn(async move {
             rechecking
@@ -598,7 +616,8 @@ mod verdicts {
         assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Valid));
         log.revoke_d1_since(Some(0));
         publish(&log);
-        drop(writing);
+        release.send(()).unwrap();
+        blocker.join().unwrap();
 
         assert_eq!(recheck.await.unwrap().unwrap(), 1);
         assert_eq!(stored_verdict(&perspective), Some(LinkVerdict::Flagged));

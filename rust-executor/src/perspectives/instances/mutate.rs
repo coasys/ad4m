@@ -21,7 +21,7 @@
 //!   twice.
 //! - The links a call signs and the ones it was given signed are one store write. Each link
 //!   result is the link its op wrote.
-
+//!
 //! Shape language interactions execute as the writer after each op stages, except
 //! constructors whose ids are needed to stage. They execute outside link staging. Their
 //! language effects cannot be rolled back on a later failure. Caller-owned batches refuse

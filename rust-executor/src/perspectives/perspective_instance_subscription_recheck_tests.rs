@@ -75,6 +75,7 @@ async fn subscribe(p: &PerspectiveInstance, query: &str, count: usize) -> Vec<St
             id.clone(),
             "c".into(),
             None,
+            None,
         )
         .await
         .expect("subscribe");

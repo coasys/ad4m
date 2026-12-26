@@ -19,7 +19,7 @@ use ts_rs::TS;
 
 use crate::agent::capabilities::pending::PendingRequests;
 use crate::agent::capabilities::{
-    anonymous_capabilities_when, capability_matches, capability_matches_any_pointer,
+    anonymous_capabilities, capability_matches, capability_matches_any_pointer,
     perspective_query_capability, AuthInfo, Capability, AGENT_AUTH_CAPABILITY,
     AGENT_READ_CAPABILITY, AGENT_UPDATE_CAPABILITY, AI_PROMPT_CAPABILITY,
 };
@@ -93,9 +93,9 @@ pub(super) fn unrelated_capability() -> Capability {
     perspective_query_capability(vec!["matrix-unrelated-perspective".to_string()])
 }
 
-/// Whether a caller without a token holds `cap` (multi-user mode on: the widest set).
+/// Whether a caller without a token holds `cap`.
 fn anonymous_holds(cap: &Capability) -> bool {
-    capability_matches(&anonymous_capabilities_when(true), cap)
+    capability_matches(&anonymous_capabilities(), cap)
 }
 
 /// Guards that name no resource: who passes each. `Guard::Owns` has its own rows
@@ -157,7 +157,7 @@ pub(super) fn resource_rows(guard: &Guard) -> Vec<(Caller, Expect)> {
             ),
             (
                 Anonymous,
-                if capability_matches_any_pointer(&anonymous_capabilities_when(true), cap) {
+                if capability_matches_any_pointer(&anonymous_capabilities(), cap) {
                     Granted
                 } else {
                     Forbidden
@@ -439,24 +439,7 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "id": "n1", "granted": true }),
     ),
     ("runtime.deleteNotification", || json!({ "id": "n1" })),
-    (
-        "user.create",
-        || json!({ "email": "new@example.org", "password": "p" }),
-    ),
-    (
-        "user.login",
-        || json!({ "email": "new@example.org", "password": "p" }),
-    ),
-    (
-        "user.verifyEmail",
-        || json!({ "email": "new@example.org", "code": "123456" }),
-    ),
-    (
-        "user.requestVerification",
-        || json!({ "email": "new@example.org" }),
-    ),
-    ("user.wallet", || json!({ "email": "new@example.org" })),
-    ("user.emailTest", || json!({ "action": "clear" })),
+    ("user.wallet", || json!({ "did": "did:key:new" })),
     (
         "neighbourhood.join",
         || json!({ "url": "neighbourhood://Qm" }),
@@ -514,22 +497,28 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         || json!({ "filter": "ws_rpc=debug" }),
     ),
     ("runtime.setUnytMembraneProof", || json!({ "proof": "p" })),
+    ("runtime.unytReset", || json!({})),
     ("runtime.unytJoin", || json!({ "provision": {} })),
     (
         "runtime.unytSendHot",
         || json!({ "recipient": "r", "amount": "1" }),
     ),
+    ("runtime.unytCommit", || json!({ "proposal": "p" })),
     ("user.setMultiUserEnabled", || json!({ "enabled": true })),
     (
         "user.freeAccess",
-        || json!({ "email": "new@example.org", "enabled": true }),
+        || json!({ "did": "did:key:new", "enabled": true }),
     ),
     (
         "user.credits",
-        || json!({ "email": "new@example.org", "amount": 1.0 }),
+        || json!({ "did": "did:key:new", "amount": 1.0 }),
     ),
     ("perspective.create", || json!({ "name": "n" })),
     // Guard::Owns on a perspective: the params beside `uuid`.
+    (
+        "perspective.setIncludeUnverifiedByDefault",
+        || json!({"enabled":true}),
+    ),
     ("perspective.queryProlog", || json!({ "query": "true." })),
     ("perspective.querySparql", || json!({ "query": "ASK {}" })),
     (
@@ -699,6 +688,30 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
+    // The host.
+    (
+        "host.join",
+        || json!({ "didScid": "did:scid:coasys:1:Qm", "offer": "coasys:offer:1:x", "inviteSecret": null }),
+    ),
+    ("host.joinStatus", || json!({ "joinHandle": "h" })),
+    ("host.leave", || json!({ "keepData": true })),
+    (
+        "data.exportChunk",
+        || json!({ "exportId": "e", "index": 0 }),
+    ),
+    ("data.importBegin", || json!({ "size": 1, "sha256": "00" })),
+    (
+        "data.importChunk",
+        || json!({ "importId": "i", "index": 0, "data": "" }),
+    ),
+    ("data.importCommit", || json!({ "importId": "i" })),
+    ("host.setPolicy", || json!({ "signup": "no_one" })),
+    (
+        "host.createInvite",
+        || json!({ "expiresInDays": 7, "note": null }),
+    ),
+    ("host.revokeInvite", || json!({ "inviteId": "i" })),
+    ("host.removeTenant", || json!({ "tenantId": "t" })),
     (
         "identity.signHolderFact",
         || json!({ "masterIndex": 0, "vault": "1111111111111111", "n": 1 }),
@@ -707,6 +720,10 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     (
         "user.loginWithKey",
         || json!({ "proof": signed_key_statement("login"), "app": { "appName": "a", "appDesc": "", "appDomain": "" } }),
+    ),
+    (
+        "user.redeemCode",
+        || json!({ "code": "c", "codeVerifier": "v".repeat(43) }),
     ),
     (
         "user.renewSession",
@@ -823,7 +840,7 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         ),
         Caller::OperatorFromKeyLogin => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login(),
+                .with_key_login(),
         ),
         Caller::AppWithout => RequestContext::app_for_test(vec![]),
         Caller::AppWith => RequestContext::app_for_test(caps()),
@@ -832,11 +849,10 @@ fn context(caller: Caller, capability: Option<Capability>) -> RequestContext {
         Caller::UserAppWithout => {
             RequestContext::user_for_test(USER_DID, vec![unrelated_capability()])
         }
-        // The most a caller without a token holds: multi-user mode on adds signing up,
-        // logging in and verifying an email.
+        // The most a caller without a token holds.
         Caller::Anonymous => RequestContext::for_session(
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Anonymous)
-                .with_caps(anonymous_capabilities_when(true)),
+                .with_caps(anonymous_capabilities()),
         ),
     }
 }
@@ -870,8 +886,10 @@ impl World {
         }
         // The two users' accounts: an email names its user's agent only through `users`.
         for (email, did) in [(USER_EMAIL, USER_DID), (OTHER_USER_EMAIL, OTHER_USER_DID)] {
-            crate::db::Ad4mDb::with_global_instance(|db| db.add_user_prehashed(email, did, ""))
-                .expect("a user account");
+            crate::db::Ad4mDb::with_global_instance(|db| {
+                db.add_user_prehashed(did, Some(email), None)
+            })
+            .expect("a user account");
         }
         let main_did = AgentService::with_global_instance(|a| a.did.clone()).expect("main DID");
         let run = uuid::Uuid::new_v4();
@@ -1160,7 +1178,7 @@ async fn no_local_only_method_admits_an_operator_from_a_key_login() {
     let map = build_handler_map();
     let key = RequestContext::for_session(
         crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-            .from_key_login(),
+            .with_key_login(),
     );
     let local_only = map.local_only_methods();
     assert!(!local_only.is_empty());
@@ -1201,8 +1219,11 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "runtime.quit",
             "runtime.restart",
             "runtime.setUnytMembraneProof",
+            "runtime.unytCommit",
+            "runtime.unytInitializeNetwork",
             "runtime.unytJoin",
             "runtime.unytReinstallDna",
+            "runtime.unytReset",
             "runtime.unytSendHot",
         ]
     );
@@ -1227,7 +1248,7 @@ async fn an_operator_from_a_key_login_moves_the_data_folder_but_stays_off_this_m
     let key_login = |on_network: bool| {
         let session =
             crate::agent::session::Session::for_test(crate::agent::session::Principal::Operator)
-                .from_key_login();
+                .with_key_login();
         RequestContext::for_session(if on_network {
             session.on_network()
         } else {
@@ -1343,6 +1364,8 @@ async fn every_method_admits_exactly_the_callers_its_guard_names() {
 /// with an unrelated narrow capability cannot end the user's logins and apps.
 #[tokio::test]
 async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = context(Caller::UserAppWithout, None);
     let refused = map
@@ -1363,6 +1386,8 @@ async fn a_users_app_without_agent_update_cannot_revoke_the_users_sessions() {
 /// the admin credential does. A user does each for their own agent (a login, for `identity.unlinkSelf`).
 #[tokio::test]
 async fn only_the_operator_binds_the_main_agent_to_an_identity() {
+    // Admitting a user's call reads the tenant table (a user may be a `Held` tenant).
+    crate::perspectives::interpretation_test_support::ensure_db_init();
     let map = build_handler_map();
     let app = RequestContext::app_for_test(vec![
         crate::agent::capabilities::AGENT_SIGN_CAPABILITY.clone(),
@@ -1435,12 +1460,9 @@ fn anonymous_callers_reach_only_the_anonymous_capabilitys_methods() {
         vec![
             "agent.generateJwt",
             "agent.requestCapability",
-            "user.create",
-            "user.login",
             "user.loginWithKey",
             "user.multiUserEnabled",
-            "user.requestVerification",
-            "user.verifyEmail",
+            "user.redeemCode",
         ]
     );
 }
@@ -1463,6 +1485,13 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "ai.localRemove",
             "ai.localStart",
             "ai.localStop",
+            "host.createInvite",
+            "host.listInvites",
+            "host.policy",
+            "host.removeTenant",
+            "host.revokeInvite",
+            "host.setPolicy",
+            "host.tenants",
             "identity.acceptJoin",
             "identity.cancelJoin",
             "identity.custodyStatus",
@@ -1488,9 +1517,13 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "runtime.setLogFilter",
             "runtime.setUnytMembraneProof",
             "runtime.unytAgentKey",
+            "runtime.unytCommit",
             "runtime.unytHotAgentPubkey",
+            "runtime.unytIncomingProposals",
+            "runtime.unytInitializeNetwork",
             "runtime.unytJoin",
             "runtime.unytReinstallDna",
+            "runtime.unytReset",
             "runtime.unytSendHot",
             "runtime.unytStatus",
             "runtime.unytWalletBalance",
@@ -1929,6 +1962,9 @@ fn only_methods_whose_guard_checks_no_capability_are_open() {
         open,
         vec![
             "agent.isLocked",
+            "host.info",
+            "host.join",
+            "host.joinStatus",
             "runtime.freeHostingEnabled",
             "runtime.info",
             "runtime.tlsDomain",

@@ -34,6 +34,14 @@ use super::model_query::types::ModelShape;
 use super::perspective_instance::PerspectiveInstance;
 use crate::types::Link;
 
+/// The last retry attempt's (perspective, shapes, (label, links) groups), kept
+/// for the failure-path assertion after the retry loop.
+type LastAttempt = Option<(
+    PerspectiveInstance,
+    Vec<ModelShape>,
+    Vec<(String, Vec<Link>)>,
+)>;
+
 // ---- create_subject write path (no LLM call — runs without the server) ------
 
 /// The interpretation write path goes through `create_subject`. This proves the
@@ -325,11 +333,7 @@ async fn e2e_selector_over_prepopulated_graph() {
     // message. Bumped from 3→5: on a bad night, 3 samples is not enough head-
     // room for a small-model flake to clear.
     const MAX_ATTEMPTS: usize = 5;
-    let mut last: Option<(
-        PerspectiveInstance,
-        Vec<ModelShape>,
-        Vec<(String, Vec<Link>)>,
-    )> = None;
+    let mut last: LastAttempt = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let (mut perspective, shapes, ctx) =
             setup_interpretation_e2e(&[("Task", TASK_SDNA), ("Belief", BELIEF_SDNA)]).await;
@@ -467,11 +471,7 @@ async fn e2e_does_not_recreate_existing_task() {
         ),
     ];
 
-    let mut last: Option<(
-        PerspectiveInstance,
-        Vec<ModelShape>,
-        Vec<(String, Vec<Link>)>,
-    )> = None;
+    let mut last: LastAttempt = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let (mut perspective, shapes, ctx) = setup_interpretation_e2e(&[("Task", TASK_SDNA)]).await;
         seed_instance(
@@ -575,11 +575,7 @@ async fn e2e_updates_existing_instance_via_id() {
         ),
     ];
 
-    let mut last: Option<(
-        PerspectiveInstance,
-        Vec<ModelShape>,
-        Vec<(String, Vec<Link>)>,
-    )> = None;
+    let mut last: LastAttempt = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let (mut perspective, shapes, ctx) = setup_interpretation_e2e(&[("Task", TASK_SDNA)]).await;
         seed_instance(

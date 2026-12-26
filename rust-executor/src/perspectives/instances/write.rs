@@ -714,7 +714,6 @@ pub(crate) async fn remove_with(
 /// Add an item to a collection property of an instance. Adding an item that is already in the
 /// collection writes nothing (`linksAdded: 0`); membership is read on the batch's effective
 /// graph, so a member the same batch dropped reads as out and one it added reads as in.
-
 /// Add to a collection, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn add_to_collection_with(
     perspective: &mut PerspectiveInstance,
@@ -1021,7 +1020,6 @@ pub(super) async fn require_members_left(
 /// itself is untouched. Removing an item that is not in the collection writes nothing
 /// (`linksRemoved: 0`); membership is read on the batch's effective graph, and a member that
 /// exists only inside the batch leaves by cancelling its staged addition.
-
 /// Remove from a collection, with what the earlier ops of the same `mutate` call did.
 pub(crate) async fn remove_from_collection_with(
     perspective: &mut PerspectiveInstance,

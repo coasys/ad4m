@@ -531,6 +531,7 @@ fn class_option() -> SubjectClassOption {
 pub async fn load_processors(
     perspective: &PerspectiveInstance,
 ) -> anyhow::Result<Vec<AutoProcessorConfig>> {
+    let perspective = &perspective.processing_view();
     // The watcher polls this on every perspective, most of which never declare
     // a processor: no registered class ⇒ no shape to query ⇒ nothing to load.
     if !subject_class_registered(perspective, AUTO_PROCESSOR_CLASS).await? {

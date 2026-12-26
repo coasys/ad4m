@@ -9,8 +9,8 @@
 //!   each of its names has in the dataset: the earlier of the two stores' records of the member.
 //!   A name of the private part is left out of the shared list, so it counts once.
 //!
-//! The private part holds the names that no shared list can give. A member with a `Local` flag
-//! is in the dataset's class though no shared entry lists it. The link `<X> <R> <m>` may be in
+//! The private part holds the names that no shared list can give. A member by a `Local`
+//! constraint link is in the dataset's class though no shared entry lists it. The link `<X> <R> <m>` may be in
 //! one store and the class of `m` in the other, and neither store's `Under` list has `m` then.
 //! So the private part of an `Under` scope is every private member of the class and every
 //! target of a private `<X> <R>` link, each checked against the links of both stores and the
@@ -416,16 +416,15 @@ fn with_ties(
     Ok(Some((out, None)))
 }
 
-/// The probe of `class`'s rule: the flag whose links give a member its time.
-pub(crate) fn probe_of<'a>(rules: &'a TypeRules, class: &str) -> Option<&'a (String, String)> {
+/// Whether `class` has a rule with a constraint: the type index lists its members, with a `since`.
+pub(crate) fn is_indexed(rules: &TypeRules, class: &str) -> bool {
     rules
         .classes
         .iter()
-        .find(|rule| rule.class == class)
-        .and_then(|rule| rule.probe())
+        .any(|rule| rule.class == class && rule.constrains())
 }
 
-/// The concrete classes whose members are the members of `class`, when each has a probe (so the
+/// The concrete classes whose members are the members of `class`, when each is indexed (so the
 /// index lists all its members): `class` itself when it is a concrete class, else the classes
 /// that conform to it.
 pub(crate) fn concrete_classes(rules: &TypeRules, class: &str) -> Option<Vec<String>> {
@@ -435,6 +434,6 @@ pub(crate) fn concrete_classes(rules: &TypeRules, class: &str) -> Option<Vec<Str
     };
     concrete
         .iter()
-        .all(|c| probe_of(rules, c).is_some())
+        .all(|c| is_indexed(rules, c))
         .then_some(concrete)
 }

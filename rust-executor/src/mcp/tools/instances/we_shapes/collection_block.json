@@ -54,7 +54,7 @@
       "name": "editorState",
       "max_count": 1,
       "writable": true,
-      "resolve_language": "QmzSYwdFileStorageLanguagePlaceholder"
+      "resolve_language": "file-storage"
     },
     {
       "path": "we://text_content",

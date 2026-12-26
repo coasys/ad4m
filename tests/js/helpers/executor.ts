@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { Ad4mClient } from "@coasys/ad4m";
 import { startExecutor, baseUrl, quitExecutor, seedHasLanguageLanguage } from "../utils/utils.js";
 import { getFreePorts, registerPorts, deregisterPorts } from "./ports.js";
+import { TenantFactory, type Tenant } from "./tenants.js";
 import path from "path";
 import { fileURLToPath } from "url";
 
@@ -50,6 +51,12 @@ export type AgentHandle = {
   /** The executor's admin credential: a second client needs it, since a tokenless client is
    *  anonymous once the executor has one. */
   adminCredential: string;
+  /**
+   * A new tenant of this executor, made by a key from a key log (`helpers/tenants.ts`): the
+   * way to have users on it, as it has no email and password sign-up. Needs `startAgent`'s
+   * `tenants` option.
+   */
+  mintTenant(label: string): Promise<Tenant>;
   /** Kills the executor process; safe to call multiple times */
   stop(): Promise<void>;
 };
@@ -81,6 +88,9 @@ export async function startAgent(
      *  committed seed): it names no agent language this suite could install,
      *  so the executor runs with none, and so with no key index. */
     languageLanguageOnly?: boolean;
+    /** Make the executor a host that can mint tenants (`AgentHandle.mintTenant`): it starts an
+     *  identity-store and the executor claims offers through it. */
+    tenants?: boolean;
   } = {},
 ): Promise<AgentHandle> {
   const [apiPort, hcAdminPort, hcAppPort] = await getFreePorts(3);
@@ -94,10 +104,12 @@ export async function startAgent(
   // and the self-hosted CI runner retains tst-tmp/ across jobs.
   fs.rmSync(appDataPath, { recursive: true, force: true });
 
-  const bootstrapSeedPath = opts.bootstrapSeedPath ?? BOOTSTRAP_SEED;
   const runHolochain = opts.runHolochain ?? (process.env.LOCAL_MODE !== 'true');
   const adminCredential = opts.adminCredential ?? `${agentName}-test-admin`;
 
+  const factory = opts.tenants ? await TenantFactory.start(agentName) : null;
+  // A host of tenants publishes through the centralized agent language, as the factory's seed names it.
+  const bootstrapSeedPath = opts.bootstrapSeedPath ?? factory?.seedPath ?? BOOTSTRAP_SEED;
   const executorProcess = await startExecutor(
     appDataPath,
     bootstrapSeedPath,
@@ -113,6 +125,8 @@ export async function startAgent(
     undefined,   // mcpPort
     undefined,   // dynamicClassTools
     runHolochain,
+    true,        // sharedStores
+    factory?.executorEnv(),
   );
   _activeExecutors.add(executorProcess);
 
@@ -132,8 +146,9 @@ export async function startAgent(
     try {
       client.close();
     } catch {}
+    await factory?.stop();
 
-    // Prefer the REST `/runtime/quit` endpoint over a raw SIGTERM here.
+    // Prefer the `runtime.quit` WS-RPC method over a raw SIGTERM here.
     // `quitExecutor` matches the shutdown pattern that the other passing
     // suites (prolog-and-literals, app, etc.) already use and falls back
     // to SIGTERM → SIGKILL on its own.
@@ -148,7 +163,12 @@ export async function startAgent(
     }
   }
 
-  return { client, apiPort, adminCredential, stop };
+  async function mintTenant(label: string): Promise<Tenant> {
+    if (!factory) throw new Error("start the agent with { tenants: true } to mint tenants");
+    return factory.mint({ admin: client, port: apiPort }, label);
+  }
+
+  return { client, apiPort, adminCredential, mintTenant, stop };
 }
 
 /**

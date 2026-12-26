@@ -11,6 +11,7 @@
 pub mod backend;
 pub mod cache;
 pub mod claim;
+pub mod connect;
 pub mod custody;
 pub mod device;
 pub mod head;
@@ -23,6 +24,7 @@ pub mod rekey;
 pub mod resolver;
 pub mod service;
 pub mod src_fetch;
+pub mod store_protocol;
 pub mod types;
 pub mod unlink;
 pub mod verdict;
@@ -65,7 +67,7 @@ pub fn check_store_keys(keys: &[String], source: StoreSource) -> Result<(), Stri
              bare multikey (z6Mk…), without did:key: and without spaces"
         ),
         StoreSource::Seed => format!(
-            "the network's bootstrap seed (identityStore.keys): {bad:?} is not an Ed25519 \
+            "the universe's bootstrap seed (identityStore.keys): {bad:?} is not an Ed25519 \
              multikey; the seed must give the store's key as the bare multikey (z6Mk…). Fix the \
              seed, or set identity.storeUrl and identity.storeKeys to use another store"
         ),
@@ -80,9 +82,9 @@ pub fn check_store_url(url: Option<&str>, source: StoreSource) -> Result<(), Str
     match url {
         Some(url) if url.trim().is_empty() => Err(match source {
             StoreSource::Config => "identity.storeUrl is empty; give the store's base URL, or \
-                                    leave it out for the network's store"
+                                    leave it out for the universe's store"
                 .into(),
-            StoreSource::Seed => "the network's bootstrap seed names an empty identity store URL \
+            StoreSource::Seed => "the universe's bootstrap seed names an empty identity store URL \
                                   (identityStore.url); fix the seed, or set identity.storeUrl \
                                   and identity.storeKeys to use another store"
                 .into(),
@@ -104,12 +106,12 @@ pub enum StoreSource {
 }
 
 /// The identity store this executor uses and the keys it trusts for it, built by
-/// [`IdentitySettings::from_config`] from the config and the network's seed (`Default` is the
+/// [`IdentitySettings::from_config`] from the config and the universe's seed (`Default` is the
 /// empty value, no store and no key: for tests).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdentitySettings {
     /// The store's base URL; the agent language's `storeUrl` setting. `None`: no store (the
-    /// network has none), so the language answers every identity call `invalid` (`store-url`).
+    /// universe has none), so the language answers every identity call `invalid` (`store-url`).
     pub store_url: Option<String>,
     /// The store keys (multikeys) a head must be signed by. Empty: no head is accepted.
     pub store_keys: Vec<String>,
@@ -117,6 +119,9 @@ pub struct IdentitySettings {
     pub store_url_source: StoreSource,
     /// Where `store_keys` came from (`Config` when they are unset).
     pub store_keys_source: StoreSource,
+    /// Whether the config set `identity.storeKeys`, even to an empty list. A production build
+    /// refuses it ([`IdentitySettings::check_for`]): an empty list would replace the seed's keys.
+    pub store_keys_set: bool,
     /// `identity.allowPrivateSrc`: let a DID URL's `src` reach loopback and private addresses.
     /// Off by default; for tests and local development only.
     pub allow_private_src: bool,
@@ -133,9 +138,9 @@ pub struct IdentitySettings {
 }
 
 impl IdentitySettings {
-    /// The settings of `config` on the network whose seed names `seed_store` (its
+    /// The settings of `config` on the universe whose seed names `seed_store` (its
     /// `identityStore`; `RuntimeService::identity_store` gives a seed without one the store of
-    /// the network this executor was built for). The one place that decides the store and its
+    /// the universe this executor was built for). The one place that decides the store and its
     /// keys; the config (`identity.storeUrl`, `identity.storeKeys`: config file, CLI or env) wins
     /// over the seed:
     /// - the URL: `identity.storeUrl`, else the seed's store, else none (no store);
@@ -170,6 +175,7 @@ impl IdentitySettings {
             store_keys,
             store_url_source,
             store_keys_source,
+            store_keys_set: config.identity_store_keys.is_some(),
             allow_private_src: config.identity_allow_private_src.unwrap_or(false),
             public_origins: config.public_origins.clone().unwrap_or_default(),
             api_port: config.port,
@@ -180,6 +186,31 @@ impl IdentitySettings {
     /// The store keys and URL as the executor can use them ([`check_store_keys`],
     /// [`check_store_url`]), the error naming where each came from. Checked at start.
     pub fn check(&self) -> Result<(), String> {
+        self.check_for(crate::runtime_service::selected_universe())
+    }
+
+    /// [`IdentitySettings::check`] for a build of `universe`. A production build takes its store
+    /// from its seed only: a store URL or keys from the config, the command line or the
+    /// environment would point it at another universe's store, so it refuses to start with one.
+    /// A staging build keeps them for tests and local stores.
+    pub fn check_for(&self, universe: ad4m_ldk::universe::Universe) -> Result<(), String> {
+        if universe == ad4m_ldk::universe::Universe::Production {
+            let set = [
+                (self.store_url.is_some() && self.store_url_source == StoreSource::Config)
+                    .then_some("storeUrl (AD4M_IDENTITY_STORE_URL)"),
+                (self.store_keys_set
+                    || (!self.store_keys.is_empty()
+                        && self.store_keys_source == StoreSource::Config))
+                    .then_some("storeKeys (AD4M_IDENTITY_STORE_KEYS)"),
+            ];
+            if let Some(setting) = set.into_iter().flatten().next() {
+                return Err(format!(
+                    "identity.{setting} is set, and this is a production build: it speaks only to \
+                     the production identity store its seed names, and no setting changes that. \
+                     Remove the setting."
+                ));
+            }
+        }
         check_store_keys(&self.store_keys, self.store_keys_source)?;
         check_store_url(self.store_url.as_deref(), self.store_url_source)?;
         self.audiences().map(|_| ())
@@ -228,7 +259,7 @@ pub fn no_store_keys_cause(store_url: Option<&str>, keys_source: StoreSource) ->
              unset or empty)"
         ),
         (Some(url), StoreSource::Seed) => format!(
-            "the network's bootstrap seed names the identity store at {url} without its keys \
+            "the universe's bootstrap seed names the identity store at {url} without its keys \
              (identityStore.keys is empty)"
         ),
     }
@@ -273,6 +304,7 @@ pub fn init(db_path: &Path, settings: &IdentitySettings) -> Result<(), CacheErro
         challenges: Default::default(),
         inbox: Default::default(),
         audiences,
+        connect: connect::Connect::default(),
         main_identity: Default::default(),
     };
     let service = Arc::new(service);
@@ -553,7 +585,7 @@ pub(crate) fn is_local_agent(did: &str) -> bool {
         .and_then(|agent| agent.as_ref().and_then(|agent| agent.did.clone()));
     main.as_deref() == Some(did)
         || crate::db_backend::db_backend()
-            .get_username_by_did(did)
+            .get_user_by_did(did)
             .ok()
             .flatten()
             .is_some()
@@ -583,8 +615,14 @@ pub async fn read_logs_of(people: &[&str]) -> Result<(), String> {
 /// answer for is pending ([`cache::KeyMap::hold`]), so its link is `CantCheck`, however long
 /// the prepare took.
 pub async fn prepare_link_signers(links: &[LinkExpression]) -> cache::PendingHold {
+    prepare_signers(&signers_to_prepare(links)).await
+}
+
+/// [`prepare_link_signers`] for `(did:key, anchor)` pairs the caller already selected (the
+/// signers of a telepresence signal and its links).
+pub async fn prepare_signers(signers: &[(String, Option<u64>)]) -> cache::PendingHold {
     match current_resolver() {
-        Some(resolver) => resolver.prepare(&signers_to_prepare(links)).await,
+        Some(resolver) => resolver.prepare(signers).await,
         None => cache::PendingHold::none(),
     }
 }
@@ -789,7 +827,7 @@ fn publish_fork(did: &str, fork: &ad4m_identity_core::ForkEvidence) {
 }
 
 /// Writes the agent language's `storeUrl` and `storeKeys` settings from [`IdentitySettings`]
-/// (the config's store, else the network seed's) before the language loads (it reads
+/// (the config's store, else the universe seed's) before the language loads (it reads
 /// `languages/<address>/settings.json` at load). Called on every start: no store removes
 /// `storeUrl` (the language has no default, so every identity call answers `invalid`
 /// `store-url`), and empty `IdentitySettings::store_keys` removes `storeKeys` (the language
@@ -856,7 +894,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// The identity settings from the executor's global config and the loaded network seed
+/// The identity settings from the executor's global config and the loaded universe seed
 /// ([`IdentitySettings::from_config`]).
 pub fn settings_from_config() -> IdentitySettings {
     let seed_store = crate::runtime_service::RuntimeService::seed_identity_store();
@@ -1104,7 +1142,7 @@ mod tests {
     }
 
     /// Without store keys the executor warns at start: with a store URL, naming the store and
-    /// `identity.storeKeys`; without a store, saying the network has none. With keys it says
+    /// `identity.storeKeys`; without a store, saying the universe has none. With keys it says
     /// nothing.
     #[test]
     fn empty_store_keys_warn_naming_the_cause_and_the_consequence() {
@@ -1193,6 +1231,49 @@ mod tests {
         assert_eq!(overridden.check(), Ok(()));
     }
 
+    /// A production build takes its store from its seed only; a staging build keeps the settings.
+    #[test]
+    fn a_production_build_refuses_a_configured_store_and_a_staging_build_keeps_it() {
+        use ad4m_ldk::universe::Universe;
+        let seed = crate::runtime_service::IdentityStoreSeed {
+            url: "https://seed.store".into(),
+            keys: vec!["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj".into()],
+        };
+        let seeded = IdentitySettings::from_config(&config(None, None), Some(&seed));
+        assert_eq!(seeded.check_for(Universe::Production), Ok(()));
+        assert_eq!(seeded.check_for(Universe::Staging), Ok(()));
+
+        let url =
+            IdentitySettings::from_config(&config(Some("https://other.store"), None), Some(&seed));
+        let err = url.check_for(Universe::Production).unwrap_err();
+        assert!(
+            err.contains("storeUrl") && err.contains("production build"),
+            "{err}"
+        );
+        assert_eq!(url.check_for(Universe::Staging), Ok(()));
+
+        let keys = IdentitySettings::from_config(
+            &config(
+                None,
+                Some(&["z6MkhPbF9K34GSKpCo9n7XVdAoCctP2Kw7SNJeRWLx7bu9Fj"]),
+            ),
+            Some(&seed),
+        );
+        let err = keys.check_for(Universe::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+
+        // An explicit empty list would replace the seed's keys with none: refused too, while a
+        // staging build keeps it.
+        let empty = IdentitySettings::from_config(&config(None, Some(&[])), Some(&seed));
+        assert!(empty.store_keys.is_empty() && empty.store_keys_set);
+        let err = empty.check_for(Universe::Production).unwrap_err();
+        assert!(err.contains("storeKeys"), "{err}");
+        assert_eq!(empty.check_for(Universe::Staging), Ok(()));
+        // Absent, the seed's keys stay.
+        assert!(!seeded.store_keys_set);
+        assert_eq!(seeded.store_keys, seed.keys);
+    }
+
     fn config(url: Option<&str>, keys: Option<&[&str]>) -> crate::config::Ad4mConfig {
         let mut config = crate::config::Ad4mConfig::unprepared();
         config.identity_store_url = url.map(String::from);
@@ -1231,8 +1312,8 @@ mod tests {
         assert_eq!(written["storeKeys"], serde_json::json!(["z6MkSeed"]));
     }
 
-    /// Neither configured nor in the seed (a network without a store): no store. The warning says
-    /// the network has none, and the agent language gets no `storeUrl` and no `storeKeys`, even
+    /// Neither configured nor in the seed (a universe without a store): no store. The warning says
+    /// the universe has none, and the agent language gets no `storeUrl` and no `storeKeys`, even
     /// where an earlier run wrote them.
     #[test]
     fn without_a_configured_store_or_one_in_the_seed_there_is_no_store() {
@@ -1423,7 +1504,7 @@ mod tests {
         let key = crate::identity::head::test_store_key::TestStoreKey::new(1).multikey();
         for source in [StoreSource::Config, StoreSource::Seed] {
             assert_eq!(check_store_keys(&[], source), Ok(()));
-            assert_eq!(check_store_keys(&[key.clone()], source), Ok(()));
+            assert_eq!(check_store_keys(std::slice::from_ref(&key), source), Ok(()));
             for bad in [
                 format!(" {key}"),
                 format!("did:key:{key}"),

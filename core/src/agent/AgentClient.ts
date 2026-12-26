@@ -6,7 +6,6 @@ import {
   AuthInfoInput,
   EntanglementProof,
   EntanglementProofInput,
-  UserCreationResult,
 } from "./Agent";
 import { HostingUserInfo, PaymentRequestResult, ComputeLogEntry } from "../runtime/RuntimeTypes";
 import { AgentStatus } from "./AgentStatus";
@@ -15,7 +14,6 @@ import type { Live } from "../mirror/Mirror";
 import type { Entry } from "../mirror/Entry";
 import { AGENT_KIND } from "./AgentKind";
 import { LinkMutations, LinkExpression, LinkInput, linkEqual } from "../links/Links";
-import { VerificationRequestResult } from "../runtime/RuntimeTypes";
 import type { KeyedCache, StoredEntry } from "../cache/KeyedCache";
 import type { PersistentCache } from "../cache/PersistentCache";
 import type { Agent as AgentData } from "../generated/api/Agent";
@@ -26,6 +24,7 @@ import type { AuthInfoInput as AuthInfoWire } from "../generated/api/AuthInfoInp
 import type { EndedSessions } from "../generated/api/EndedSessions";
 import type { KeySessionResult } from "../generated/api/KeySessionResult";
 import type { RenewedSession } from "../generated/api/RenewedSession";
+import type { WebLoginCode } from "../generated/api/WebLoginCode";
 import type { SessionChallenge } from "../generated/api/SessionChallenge";
 import type { SessionInfo } from "../generated/api/SessionInfo";
 import type { SignedKeyStatement } from "../generated/api/SignedKeyStatement";
@@ -360,22 +359,6 @@ export class AgentClient {
   }
 
   // Multi-user methods
-  async createUser(email: string, password: string): Promise<UserCreationResult> {
-    return this.#apiClient.call('user.create', { email, password });
-  }
-
-  async loginUser(email: string, password: string): Promise<string> {
-    return this.#apiClient.call('user.login', { email, password });
-  }
-
-  async requestLoginVerification(email: string, appInfo?: AuthInfoInput): Promise<VerificationRequestResult> {
-    return this.#apiClient.call('user.requestVerification', { email, appInfo });
-  }
-
-  async verifyEmailCode(email: string, code: string, verificationType: string): Promise<string> {
-    return this.#apiClient.call('user.verifyEmail', { email, code, verificationType });
-  }
-
   /**
    * Revokes this client's token: a user's login, an app's, or a key session's. The executor
    * then closes the client's sockets. A key session's device key stays valid.
@@ -418,7 +401,38 @@ export class AgentClient {
    * token lives one hour.
    */
   async loginWithKey(proof: SignedKeyStatement, app: AuthInfoWire): Promise<KeySessionResult> {
-    return this.#apiClient.call('user.loginWithKey', { proof, app });
+    const answer = await this.#apiClient.call('user.loginWithKey', { proof, app });
+    if (!('token' in answer)) {
+      throw new Error('loginWithKey: the executor answered a code; a web statement goes through loginWithKeyForWeb');
+    }
+    return answer;
+  }
+
+  /**
+   * The web form of `loginWithKey`: the statement names `client: {kind: 'web', origin}`, the
+   * PKCE `codeChallenge` of a verifier the app's page holds, and `app: {appId, capabilities}`.
+   * The executor reads no registry: it grants exactly the signed capabilities (so `app` here
+   * has none, and a call that adds some is refused), keeps the signed origin with the grant
+   * (`app_url`) and the signed `appId`, the app's own name for itself, checked for shape only.
+   * It answers a one-time code (60 s), never a token: the app's page turns it into the session
+   * with `redeemCode` and the verifier. Used by an app's signer; an app goes through
+   * `@coasys/connect`.
+   */
+  async loginWithKeyForWeb(proof: SignedKeyStatement, app: Omit<AuthInfoWire, 'capabilities'>): Promise<WebLoginCode> {
+    const answer = await this.#apiClient.call('user.loginWithKey', { proof, app });
+    if ('token' in answer) {
+      throw new Error('loginWithKeyForWeb: the executor answered a session; the statement was not a web one');
+    }
+    return answer;
+  }
+
+  /**
+   * Turns the code of a web login into its session, once, within 60 s, when `codeVerifier` is the
+   * PKCE verifier whose S256 the login's statement named. A refusal (`code`) spends the code and
+   * ends the grant. The token lives one hour; renew it with `renewSession`.
+   */
+  async redeemCode(code: string, codeVerifier: string): Promise<KeySessionResult> {
+    return this.#apiClient.call('user.redeemCode', { code, codeVerifier });
   }
 
   /**
@@ -475,10 +489,11 @@ export class AgentClient {
       method: 'hosting.info',
       load: async () => {
         const info = (await this.#apiClient.call('hosting.info', {})).userInfo ?? {
-          email: '', credits: null, hotWalletAddress: null, freeAccess: false,
+          did: '', email: null, credits: null, hotWalletAddress: null, freeAccess: false,
         };
         return new HostingUserInfo(
-          info.email,
+          info.did,
+          info.email ?? undefined,
           info.freeAccess ? 'unlimited' : String(info.credits ?? 0),
           info.hotWalletAddress || undefined,
           !!info.freeAccess,
@@ -488,8 +503,8 @@ export class AgentClient {
       // this entry holds replaces it; any other event says the entry may be old.
       on: {
         'hosting-user-info-changed': (event: HostingUserInfoData, entry) => {
-          if (entry.getSnapshot().value?.email === event.email) {
-            entry.push(new HostingUserInfo(event.email, event.remainingCredits, event.hotWalletAddress || undefined, event.freeAccess));
+          if (entry.getSnapshot().value?.did === event.did) {
+            entry.push(new HostingUserInfo(event.did, event.email ?? undefined, event.remainingCredits, event.hotWalletAddress || undefined, event.freeAccess));
           } else {
             entry.invalidate();
           }
@@ -499,8 +514,8 @@ export class AgentClient {
     return this.#hosting;
   }
 
-  async computeLog(since?: string, limit?: number, userEmail?: string): Promise<ComputeLogEntry[]> {
-    return this.#apiClient.call('runtime.computeLog', { since, limit, userEmail });
+  async computeLog(since?: string, limit?: number, userDid?: string): Promise<ComputeLogEntry[]> {
+    return this.#apiClient.call('runtime.computeLog', { since, limit, userDid });
   }
 
   async setHotWalletAddress(address: string): Promise<boolean> {

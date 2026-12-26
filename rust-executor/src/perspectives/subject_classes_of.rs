@@ -220,7 +220,7 @@ pub(crate) fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option
     triples
         .iter()
         .all(|(predicate, value)| {
-            looks_like_absolute_iri(predicate) && value.as_ref().map_or(true, |v| !v.is_empty())
+            looks_like_absolute_iri(predicate) && value.as_ref().is_none_or(|v| !v.is_empty())
         })
         .then_some(triples)
 }
@@ -241,7 +241,7 @@ pub(crate) fn required_triples(shape: &ModelShape) -> Option<Vec<(String, Option
 ///
 /// This is only an ordering. It ranks the members of a set without removing any
 /// of them — the caller decides whether the tail matters.
-fn order_by_specificity(matches: &mut Vec<(String, usize)>) -> Vec<String> {
+fn order_by_specificity(matches: &mut [(String, usize)]) -> Vec<String> {
     matches.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then_with(|| class_name_of(&a.0).cmp(&class_name_of(&b.0)))
@@ -385,7 +385,8 @@ fn structural_classes(
     // Load every class's shape once, by its IRI. Shapes are cached per
     // perspective, so this is a map lookup after the first call.
     let classes = concrete_subject_classes(stop, store)?;
-    let mut shapes: Vec<(String, Vec<(String, Option<String>)>)> = Vec::new();
+    type ClassTriples = (String, Vec<(String, Option<String>)>);
+    let mut shapes: Vec<ClassTriples> = Vec::new();
     for class in classes {
         match resolver.get_shape(&class) {
             // A class with no required triples at all matches literally every

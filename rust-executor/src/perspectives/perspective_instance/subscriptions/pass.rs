@@ -21,8 +21,9 @@ use crate::types::{DecoratedLinkExpression, DecoratedPerspectiveDiff, LinkExpres
 pub(super) type Ran = (Held, ReadSet);
 
 /// The due queries that one run serves: their ids with the generation each was
-/// taken at, what to run, and as whom.
-type Group = (Vec<(String, u64)>, Target, Option<String>);
+/// taken at, what to run, as whom, and whether on the dataset that adds the
+/// links that are not admitted.
+type Group = (Vec<(String, u64)>, Target, Option<String>, bool);
 
 impl PerspectiveInstance {
     /// Wake the live queries that read a link of `diff`, which the store has
@@ -59,6 +60,12 @@ impl PerspectiveInstance {
     /// A dataset copy holds links alone.
     pub(in crate::perspectives::perspective_instance) fn wake_shape_subscriptions(&self) {
         self.wake_where(|_, query| !matches!(query.target, Target::Copy { .. }));
+    }
+
+    /// Run again the live queries that follow `includeUnverifiedByDefault`, which
+    /// changed: their dataset is another one.
+    pub(in crate::perspectives::perspective_instance) fn wake_default_followers(&self) {
+        self.wake_where(|_, query| query.include_unverified.is_none());
     }
 
     pub(super) fn wake_where(&self, which: impl Fn(&str, &SubscribedQuery) -> bool) {
@@ -117,8 +124,9 @@ impl PerspectiveInstance {
         let mut updates = Vec::new();
         // Identical queries on one view have identical results, so each runs
         // once and its result goes to every subscription holding it.
+        let default = self.sparql_store.include_unverified_by_default();
         let mut groups: Vec<Group> = Vec::new();
-        let mut keys: HashMap<(Option<String>, String), usize> = HashMap::new();
+        let mut keys: HashMap<(Option<String>, bool, String), usize> = HashMap::new();
         for job in due {
             #[cfg(test)]
             reruns::note(&job.id);
@@ -126,13 +134,14 @@ impl PerspectiveInstance {
                 updates.extend(self.send_writes(job));
                 continue;
             }
-            let key = (job.viewer.clone(), job.target.evaluation_key());
+            let widened = job.include_unverified.unwrap_or(default);
+            let key = (job.viewer.clone(), widened, job.target.evaluation_key());
             let ids = (job.id, job.generation);
             match keys.get(&key) {
                 Some(&i) => groups[i].0.push(ids),
                 None => {
                     keys.insert(key, groups.len());
-                    groups.push((vec![ids], job.target, job.viewer));
+                    groups.push((vec![ids], job.target, job.viewer, widened));
                 }
             }
         }
@@ -144,8 +153,8 @@ impl PerspectiveInstance {
         // SPARQL runs take a re-check slot here; the model runner takes one itself.
         let mut sparql: Vec<BoxFuture<'static, Outcome>> = Vec::new();
         let mut model: Vec<BoxFuture<'static, Outcome>> = Vec::new();
-        for (ids, target, viewer) in groups {
-            let perspective = self.viewed_as(viewer.as_deref());
+        for (ids, target, viewer, widened) in groups {
+            let perspective = self.viewed_as(viewer.as_deref()).admitting(Some(widened));
             let is_model = target.is_model();
             let run = Box::pin(async move {
                 #[cfg(test)]
@@ -218,11 +227,14 @@ impl PerspectiveInstance {
         let (Target::Copy { local, .. }, Some(writes)) = (&job.target, &job.writes) else {
             return None;
         };
-        let view = self.sparql_store.viewed_as(job.viewer.as_deref());
         let mut registry = self.registry();
         let query = registry
             .get_mut(&job.id)
             .filter(|q| q.generation == job.generation)?;
+        let view = query.view(
+            &self.sparql_store,
+            self.sparql_store.include_unverified_by_default(),
+        );
         match super::copy::delta(&view, *local, writes) {
             Ok(delta) => Some(Update::next(&job.id, query, delta)),
             Err(e) => {

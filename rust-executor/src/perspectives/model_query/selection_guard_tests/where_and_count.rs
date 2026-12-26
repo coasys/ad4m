@@ -130,8 +130,8 @@ async fn selection_a_forged_flag_does_not_make_a_node_conform() {
         let got = run(&store.with_unadmitted(), query.clone()).await;
         assert_eq!(
             got.total_count.unwrap(),
-            1,
-            "{query} with the unadmitted handle: class membership counts admitted flags only"
+            2,
+            "{query} with the unadmitted handle: both flags count"
         );
     }
     let count = run(&store, json!({ "limit": 0 })).await;
@@ -139,8 +139,8 @@ async fn selection_a_forged_flag_does_not_make_a_node_conform() {
     let count = run(&store.with_unadmitted(), json!({ "limit": 0 })).await;
     assert_eq!(
         count.total_count.unwrap(),
-        1,
-        "the unadmitted handle does not add a forged flag to the class"
+        2,
+        "the widened count includes the forged flag"
     );
 }
 
@@ -417,8 +417,8 @@ async fn selection_a_forged_link_does_not_pass_a_quantifier_or_structural_confor
     );
     assert_eq!(
         sorted(run_unadmitted("Grant", approved).await),
-        vec!["sg://g/1", "sg://g/2", "sg://g/3"],
-        "with the unadmitted handle: g/4's vote has only a forged Vote flag, and class membership counts admitted flags only"
+        vec!["sg://g/1", "sg://g/2", "sg://g/3", "sg://g/4"],
+        "the widened handle includes the forged Vote flag"
     );
 
     // A node matched only by a forged link hydrates no rows, so the leak

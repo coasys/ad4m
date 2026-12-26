@@ -10,7 +10,7 @@ The **ordered index** answers a SPARQL query that asks for a page or a count in 
 
 1. `SparqlStore` offers every `SELECT` and `CONSTRUCT` without a `FROM` clause to `ordered::answer` before it evaluates it, so a live `CONSTRUCT` with a page sub-select is served too. A query that is not one of the shapes below runs as written. A compiled model query holds its page as a sub-select beside the branches that read its fields; `answer` finds it there (`sites_of`), and finds the counts too.
 2. **Shapes** are recognised in the algebra of the parsed query, not in its text:
-   - the newest or oldest N of a class (`ORDER BY` the `MIN` of the class's probe-flag timestamp, `LIMIT`, `OFFSET`), alone or under one parent (`<parent> <relation> ?member`, or a `UNION` of parents);
+   - the newest or oldest N of a class (`ORDER BY` the `MIN` of the class's [`since`](type-index.md), `LIMIT`, `OFFSET`), alone or under one parent (`<parent> <relation> ?member`, or a `UNION` of parents);
    - the links of one source and predicate by timestamp (`?r rdf:reifies <<( <source> <predicate> ?o )>>`, `?r ad4m:timestamp ?t`);
    - `COUNT(DISTINCT ?member)` of a class, alone or under a parent, and `COUNT` of the links of a source and predicate.
 

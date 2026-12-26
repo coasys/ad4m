@@ -97,7 +97,7 @@ fn file_expression(script: &str) -> String {
 }
 
 pub(super) fn file_type(i: usize) -> &'static str {
-    if i % 3 == 0 {
+    if i.is_multiple_of(3) {
         "image/png"
     } else {
         "text/plain"

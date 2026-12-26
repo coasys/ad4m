@@ -558,6 +558,7 @@ impl Sub {
                 id.clone(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect("subscribe");
@@ -654,6 +655,7 @@ async fn a_failed_resolution_is_tried_again_on_the_next_pass() {
         wire(ALL),
         uuid::Uuid::new_v4().to_string(),
         "c".into(),
+        None,
         None,
     )
     .await

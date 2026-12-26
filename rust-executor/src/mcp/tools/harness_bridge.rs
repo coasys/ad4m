@@ -26,7 +26,7 @@
 //! because rmcp's router entrypoint requires a `Peer` we cannot construct.
 //!
 //! The dispatch match below has one arm per static tool an in-process caller may
-//! use: every tool but the ones that open or widen a session (login, signup, the
+//! use: every tool but the ones that open or widen a session (the
 //! capability request, the token mint). What a caller is offered is narrowed further
 //! by its own provider (the interpretation pass and `perspective.runAgent` take a
 //! named subset; an AI session takes all of the static surface).
@@ -186,8 +186,7 @@ impl Ad4mMcpHandler {
                     })
                     .await);
             }
-            // The tools that open or widen a session (`login_email`, `signup`,
-            // `request_login_verification`, `verify_email_code`, `request_capability`,
+            // The tools that open or widen a session (`request_capability`,
             // `generate_jwt`) have no arm: work the executor runs in-process holds the
             // session it was given and never trades it for another.
             // ── fallback: per-class dynamic tools ───────────────────────

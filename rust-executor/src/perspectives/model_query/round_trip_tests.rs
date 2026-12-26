@@ -698,10 +698,10 @@ async fn e2e_shacl_shape_with_where_ops() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "viewCount".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             gt: Some(30.0),
             ..Default::default()
-        }),
+        })),
     );
     let result = read_fixture(
         &store,
@@ -726,10 +726,10 @@ async fn e2e_shacl_shape_with_where_ops() {
     let mut wc = BTreeMap::new();
     wc.insert(
         "title".to_string(),
-        WhereCondition::Ops(WhereOps {
+        WhereCondition::Ops(Box::new(WhereOps {
             not: Some(serde_json::Value::String("Alpha".to_string())),
             ..Default::default()
-        }),
+        })),
     );
     let result = read_fixture(
         &store,

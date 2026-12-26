@@ -4,8 +4,7 @@
 //! It is an index of the type index
 //! ([`crate::perspectives::sparql_store::type_index`]). A class's member list is
 //! the set of subjects the type index holds for the class's IRI, each at the
-//! time of its earliest admitted evidence of the class's probe triple (its
-//! first flag). The type index and this index are written in one transaction,
+//! `since` of the class that the type index derives for it. The type index and this index are written in one transaction,
 //! so they always agree. Each store keeps its own index: the shared store's,
 //! and one per private store.
 //!

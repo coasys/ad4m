@@ -84,6 +84,7 @@ export const t3SfuCascade2Node: Scenario = {
       // redirects don't fail with "Caller DID not resolved" — the user
       // must exist locally on whatever node accepts the join.
       clusterSessions = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.did,
           admin: n.client,

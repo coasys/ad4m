@@ -632,7 +632,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} property must exist"))
                 .clone()
         };
-        for (name, predicate) in [("acceptedBy", ACCEPTED_BY_PREDICATE)] {
+        {
+            let (name, predicate) = ("acceptedBy", ACCEPTED_BY_PREDICATE);
             let p = property(name);
             assert_eq!(p["path"].as_str(), Some(predicate), "{name} path");
             assert_eq!(p["writable"].as_bool(), Some(false), "{name} is read-only");
@@ -726,7 +727,7 @@ mod tests {
             .expect("FlowInstance.findAll must return Ok after add_flow (#1007)");
         let fi: Value = serde_json::from_str(&fi_json).expect("FlowInstance result must be JSON");
         assert!(
-            fi["instances"].as_array().map_or(false, |a| a.is_empty()),
+            fi["instances"].as_array().is_some_and(|a| a.is_empty()),
             "fresh perspective must return empty FlowInstance list"
         );
     }

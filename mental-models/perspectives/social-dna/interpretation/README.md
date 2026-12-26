@@ -1,5 +1,7 @@
 # Interpretation
 
+Interpretation and auto-processing read shared evidence only. With `includeUnverifiedByDefault` off, only admitted links contribute. Turning it on lets even invalid signatures affect transcripts, prompt context and processor inputs through the all-evidence dataset and its derived graphs. A caller’s query override cannot change these reads. Outputs remain shared links.
+
 **Interpretation** is an executor pass that sends a transcript (a list of text turns) and the perspective's subject classes to an LLM. It writes what the LLM extracts as instances: it creates new ones, updates known ones and links relations. An **interpretation run** (`InterpretationRun`) records each pass. Each instance written gets an **interpretation overlay** that records what the LLM inferred, so a person can accept or reject it.
 
 **Why:** Apps such as group chat and calls produce text, while the perspective holds typed data. Extraction in the executor uses the same subject classes and write path as app code, so its output is ordinary data that every app can read. It runs next to the data, so it can read existing instances and avoid duplicates.
@@ -16,7 +18,7 @@
 
 1. Read existing instances per class (`existing_instance_context`), keyed by each class's identity property.
 2. Build one prompt from those, each class's `interpretationHint`, fields and relations, any active flow context, and the transcript (`build_interpretation_input`).
-3. Call the LLM through the AI service's interpretation task (`ensure_interpretation_task_for_model`; see [AI service](../../../agents/executor/services/ai.md)). Make up to 5 attempts when the JSON does not parse (`retry_interpretation_parse`). A parsed answer with nothing in it, on a pass that had transcript items, is asked once more.
+3. Call the LLM through the AI service's interpretation task (`ensure_interpretation_task_for_model`; see [AI service](../../../agents/executor/services/ai.md)). Make up to 5 attempts when the JSON does not parse (`retry_interpretation_parse`). A parsed answer with nothing in it, on a pass that had transcript items, is asked once more. If thinking is already off, that ask adds one line that the transcript contains items to classify. An answer that named instances and then lost them as already present or as no-op updates is not asked again.
 4. Drop proposals already present, then plan the writes: an `id` means update, no `id` means create; relation values resolve to existing ids or `new:<Class>:<n>` refs (`plan_interpretation_ops_with_context`).
 5. Drop no-op updates; apply all writes in one batch with overlays (`apply_with_overlay`). Each `Raw` entry of `mintScopes` adds a `parent --predicate--> base` link for every base the pass creates, in that same batch.
 6. Run flow spawn and the flow evaluator ([Flow spawn and transition guards](../flows/spawn-and-guards.md)).

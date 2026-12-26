@@ -21,15 +21,14 @@ import { baseUrl, executorDataPath, gracefulShutdown, pollUntil, startExecutor }
 import { deregisterPorts, getFreePorts, registerPorts } from "../helpers/ports.js";
 import { startLinkServer, type LinkServerHandle } from "../utils/linkServer";
 import { serverLinkLang, type LinkLangConfig } from "../utils/linkLangConfig";
+import { TenantFactory } from "../helpers/tenants";
 
 chai.use(chaiAsPromised);
 const expect = chai.expect;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const BOOTSTRAP_SEED = path.join(__dirname, "..", "bootstrapSeed.json");
 const SERVER_LINK_HASH_PATH = path.join(__dirname, "..", "scripts", "server-link-language-hash");
 const ADMIN_CREDENTIAL = "perspective-status-admin";
-const PASSWORD = "perspective-status-password";
 const NOT_FOUND = /not found/i;
 
 interface Executor {
@@ -45,6 +44,7 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
 
     const executors: Executor[] = [];
     let server: LinkServerHandle | null = null;
+    let tenants: TenantFactory | null = null;
     let config: LinkLangConfig;
     /** The managed agents on the first executor. */
     let ann: Ad4mClient;
@@ -60,10 +60,11 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
         const executor: Executor = { name, ports, dataPath, process: null, clients: [] };
         executors.push(executor);
         executor.process = await startExecutor(
-            dataPath, BOOTSTRAP_SEED, ports[0], ports[1], ports[2],
+            dataPath, tenants!.seedPath, ports[0], ports[1], ports[2],
             false, ADMIN_CREDENTIAL, undefined, undefined, undefined, false, undefined, undefined,
             false, // runHolochain
             true, // sharedStores: the second executor finds the language the first published
+            tenants!.executorEnv(), // both executors read the tenants' key logs
         );
         const admin = new Ad4mClient(baseUrl(ports[0]), ADMIN_CREDENTIAL);
         executor.clients.push(admin);
@@ -73,15 +74,9 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
     }
 
     async function user(admin: Ad4mClient, port: number, name: string): Promise<Ad4mClient> {
-        const email = `${name}@example.com`;
-        const created = await admin.agent.createUser(email, PASSWORD);
-        expect(created.success, `createUser ${email}: ${created.error}`).to.equal(true);
-        await admin.runtime.setUserFreeAccess(email, true);
-        const token = await admin.agent.loginUser(email, PASSWORD);
-        expect(token, `loginUser ${email}`).to.be.a("string").and.not.equal("");
-        const client = new Ad4mClient(baseUrl(port), token);
-        executors[0].clients.push(client);
-        return client;
+        const tenant = await tenants!.mint({ admin, port }, name);
+        await admin.runtime.setUserFreeAccess(tenant.did, true);
+        return tenant.client;
     }
 
     /** A new perspective of `client`, published as a neighbourhood with a link language of its own. */
@@ -108,6 +103,7 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
         expect(languageHash, `${SERVER_LINK_HASH_PATH}: run pnpm run prepare-test-local`).to.not.equal("");
         server = await startLinkServer();
         config = serverLinkLang(languageHash, server.url);
+        tenants = await TenantFactory.start("perspective-status");
         const admin = await start("multi", true);
         ann = await user(admin, executors[0].ports[0], "ann");
         ben = await user(admin, executors[0].ports[0], "ben");
@@ -122,6 +118,7 @@ describe("perspective.status and perspective.languageLog [multi-user, server-lin
             rmSync(executorDataPath(executor.dataPath), { recursive: true, force: true });
             rmSync(executor.dataPath, { recursive: true, force: true });
         }
+        await tenants?.stop();
         await server?.kill();
     });
 

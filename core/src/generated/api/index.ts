@@ -132,6 +132,7 @@ export type { JoinCancelled } from "./JoinCancelled";
 export type { JoinStatus } from "./JoinStatus";
 export type { JoinStatusParams } from "./JoinStatusParams";
 export type { LogParams } from "./LogParams";
+export type { NewerFormat } from "./NewerFormat";
 export type { Offer } from "./Offer";
 export type { OfferKind } from "./OfferKind";
 export type { OfferListing } from "./OfferListing";

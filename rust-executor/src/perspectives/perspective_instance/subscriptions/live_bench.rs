@@ -130,6 +130,7 @@ async fn twenty_live_views_of_a_large_space() {
                 id.clone(),
                 "c".into(),
                 None,
+                None,
             )
             .await
             .expect("model subscribe");
@@ -159,7 +160,7 @@ async fn twenty_live_views_of_a_large_space() {
         );
         let started = Instant::now();
         let first = p
-            .subscribe_and_query(&EvalStop::none(), query, id.clone(), "c".into(), None)
+            .subscribe_and_query(&EvalStop::none(), query, id.clone(), "c".into(), None, None)
             .await
             .expect("subscribe");
         if channel == 0 {
@@ -188,6 +189,7 @@ async fn twenty_live_views_of_a_large_space() {
             "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }".into(),
             "bench-copy".into(),
             "c".into(),
+            None,
             None,
         )
         .await

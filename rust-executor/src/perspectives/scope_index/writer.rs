@@ -55,8 +55,8 @@ pub struct ScopeDelta {
 /// What the index stores about one member of one class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    /// The time of the member's earliest admitted evidence of the class's
-    /// probe triple, in nanoseconds since the epoch; 0 when it is not exact.
+    /// The member's `since` of the class, in nanoseconds since the epoch; 0 when it is
+    /// not exact.
     pub time_ns: u64,
     /// Whether the stored timestamp is an instant the key holds.
     pub exact: bool,
@@ -389,14 +389,37 @@ fn parents_of(tx: &Transaction<'_>, member: &NamedNode) -> Result<Vec<(String, S
 /// writes again. The layout version stays.
 pub(crate) fn wipe(store: &Store, tx: &mut Transaction<'_>) -> Result<(), Error> {
     for item in store.aux_scan(&[], &[], false) {
-        let (key, _) = item?;
-        match key.first() {
-            Some(&ENTRY) => tx.aux_single_delete(&key),
-            Some(&RECORD) | Some(&COUNT) => tx.aux_delete(&key),
-            _ => {}
-        }
+        wipe_key(tx, &item?.0);
     }
     Ok(())
+}
+
+/// [`wipe`] in committed transactions of at most `chunk` keys each, for a store whose index is
+/// too large for one.
+pub(crate) fn wipe_committed(store: &Store, chunk: usize) -> Result<(), Error> {
+    let mut tx = store.start_transaction()?;
+    let mut pending = 0;
+    for item in store.aux_scan(&[], &[], false) {
+        wipe_key(&mut tx, &item?.0);
+        pending += 1;
+        if pending == chunk {
+            tx.commit()?;
+            tx = store.start_transaction()?;
+            pending = 0;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Remove `key` from `tx` if it is an entry, a record or a counter, each with the delete its
+/// kind needs.
+fn wipe_key(tx: &mut Transaction<'_>, key: &[u8]) {
+    match key.first() {
+        Some(&ENTRY) => tx.aux_single_delete(key),
+        Some(&RECORD) | Some(&COUNT) => tx.aux_delete(key),
+        _ => {}
+    }
 }
 
 /// Remove every key of the previous layout from `tx`, each with the delete its

@@ -513,7 +513,15 @@ export class PerspectiveProxy {
      * @param options - Optional call options (e.g. AbortSignal for cancellation)
      * @returns Query results as parsed JSON
      */
-    async querySparql<T = any>(query: string, options?: CallOptions): Promise<T> {
+    async getIncludeUnverifiedByDefault(): Promise<boolean> {
+        return this.#client.getIncludeUnverifiedByDefault(this.#handle.uuid);
+    }
+
+    async setIncludeUnverifiedByDefault(enabled: boolean): Promise<boolean> {
+        return this.#client.setIncludeUnverifiedByDefault(this.#handle.uuid, enabled);
+    }
+
+    async querySparql<T = any>(query: string, options?: CallOptions & { includeUnverified?: boolean }): Promise<T> {
         return this.#client.querySparql<T>(this.#handle.uuid, query, options);
     }
 
@@ -1257,9 +1265,9 @@ export class PerspectiveProxy {
      *  live.dispose();
      *  ```
      */
-    liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions = {}): LiveQuery<T> {
+    liveSparql<T = SparqlRows>(sparql: string, options: LiveOptions & { includeUnverified?: boolean } = {}): LiveQuery<T> {
         return this.#client.liveQuery<T>(
-            this.uuid, { sparql },
+            this.uuid, { sparql, includeUnverified: options.includeUnverified },
             // A copy: the subscription keeps the raw result to apply later diffs to.
             rows => structuredClone(rows),
             options,

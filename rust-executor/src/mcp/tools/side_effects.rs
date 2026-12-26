@@ -124,14 +124,10 @@ pub(crate) const STATIC_TOOL_SIDE_EFFECTS: &[(&str, SideEffect)] = &[
     ("neighbourhood_publish_from_perspective", SideEffect::Write),
     ("neighbourhood_join_from_url", SideEffect::Write),
     // ── auth.rs ─────────────────────────────────────────────────────
-    // Every auth mutation creates or rotates a session / capability /
-    // account — all writes. `auth_status` is the only pure read.
-    ("login_email", SideEffect::Write),
+    // Every auth mutation creates or rotates a session / capability —
+    // all writes. `auth_status` is the only pure read.
     ("request_capability", SideEffect::Write),
     ("generate_jwt", SideEffect::Write),
-    ("signup", SideEffect::Write),
-    ("request_login_verification", SideEffect::Write),
-    ("verify_email_code", SideEffect::Write),
     ("auth_status", SideEffect::Read),
     // ── languages.rs ────────────────────────────────────────────────
     ("language_meta", SideEffect::Read),

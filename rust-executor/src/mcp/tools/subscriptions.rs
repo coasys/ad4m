@@ -328,7 +328,7 @@ pub fn build_mention_query(names: &[String], did: &str) -> ModelQueryInput {
                 author: Some(Box::new(anyone_but(did))),
                 ..Default::default()
             };
-            BTreeMap::from([("text".to_string(), WhereCondition::Ops(text))])
+            BTreeMap::from([("text".to_string(), WhereCondition::Ops(Box::new(text)))])
         })
         .collect();
     newest_mentions("OR", WhereCondition::SubClauses(any_term), "text")
@@ -336,10 +336,10 @@ pub fn build_mention_query(names: &[String], did: &str) -> ModelQueryInput {
 
 /// The condition "not `did`", for the per-link `author` of a mention.
 fn anyone_but(did: &str) -> WhereCondition {
-    WhereCondition::Ops(WhereOps {
+    WhereCondition::Ops(Box::new(WhereOps {
         not: Some(did.into()),
         ..Default::default()
-    })
+    }))
 }
 
 /// The newest [`MENTION_WINDOW`] records meeting one condition, with the
@@ -384,7 +384,11 @@ pub fn build_mentioning_query(did: &str) -> ModelQueryInput {
         author: Some(Box::new(anyone_but(did))),
         ..Default::default()
     };
-    newest_mentions("mentions", WhereCondition::Ops(mentions), "mentions")
+    newest_mentions(
+        "mentions",
+        WhereCondition::Ops(Box::new(mentions)),
+        "mentions",
+    )
 }
 
 /// Build a mention-subscription id keyed on the perspective.
