@@ -103,6 +103,9 @@ uses, as below. After the credential line it speaks lines of JSON on stdin and s
 | ---------------- | --------- | --------------------------------------------- |
 | `publicState`    |           | `CustodyPublic`                               |
 | `forgetUnlinked` |           | `null` ("Unlinking this computer", below)     |
+| `credentials`    |           | the identity's credentials ("Guardians and recovery", below) |
+| `keepCredential` | `{sealed}` | `{vrc, reply}`: writes one credential into the record; `reply` is the sealed accept for a proposal, else `null` |
+| `acceptShare`    | `{code}`  | `null`: keeps a guardian's share of an owner  |
 | `start`          | `{step}`  | `{screen, outcome}` — the step's first screen |
 | `step`           | `{input}` | `{screen, outcome}` — the next screen         |
 | `cancel`         |           | `null`, or `{screen, outcome}` (below)        |
@@ -319,6 +322,42 @@ inbox, so a master key that waits there, or arrives during the read, is not take
 and an item that does not open or says no index is still kept. This needs the computer's enc key
 still kept: without it the record cannot be read.
 
+## Guardians and recovery
+
+The guardian paths of format 2 run in `src/service/guardian_steps.rs`; the window drives them with
+`IdentityStep`s and draws the `Screen`s they return, and the secrets (the 12 words, the share key,
+the new words of a recovery) stay in this process. The store's delays come from the store: `GET
+/v1/health` names `changeDelayS`, `minRecoverDelayS` and `maxRecoverDelayS`, and a store that does not
+is refused (no delay is guessed). The identity-client flows (`guardians`, `approve`, `recover`,
+`cancel`, `vouch`) do the work; custody adds the steps and the unlock.
+
+| Step                     | Where                          | Screens and inputs |
+| ------------------------ | ------------------------------ | ------------------ |
+| `choose-guardians`       | a computer with the master key | `choose-guardians` (people with a credential, `eligible`/`daysLeft`, the delays) → input `guardians {guardians, threshold, delayS?}` → `enter-words` (`guard`) → `twelve-words` → `guardians-queued` (`dueAtMs`, a `handovers[].code` for each guardian, the recovery `card`) |
+| `approve-recovery`       | a guardian's computer          | `enter-ask` → input `ask {code}` → `approve-recovery` (whose recovery, the context) → `confirm` → `recovery-approved` (`code`, `qrSvg`) |
+| `recover-with-guardians` | a computer of no identity      | `enter-identity` → `identity {did}` → `enter-policy` (when the record cannot be read) → `policy {card}` → `show-words` (the new words) → `recovery-asks` (one ask per guardian) → `approval {code}` each → `confirm` → `recovery-waiting` → `check` → `guardian-recovered` |
+| `cancel-pending`         | a computer with the master key | `enter-words` (`cancel`) → `twelve-words` → `pending-cancelled` |
+
+Only a person with a credential at least `changeDelayS` old can be chosen (`CredentialTooYoung`; the
+screen says the days left). Each approval answers its own ask, and a `recover` waits the delay the
+owner chose. The share a guardian keeps arrives as the `handovers[].code` text through
+`acceptShare`; the approval goes back to the recovering computer as text (`recovery-approved.code`).
+The words and share key of a recovery live in memory while the delay waits: quitting the app ends it,
+and a new recovery starts again. `cancel-pending` takes the 12 words, as `cancel` derives the master
+from them.
+
+`credentials` lists `[{did, context, madeAtMs, credential}]` (`credential` is the `Vrc` object
+`neighbourhood.requestAdmission` takes in `vrcs`). `keepCredential` takes the sealed text of a
+vouch proposal or accept, writes it with `vouch::receive`, and answers `{vrc, reply}`: for a
+proposal, `reply` is the sealed accept to carry back to the proposer (the executor opens a message
+once, so nothing else can give it); `acceptShare` writes a handed-over
+share into the guardian's record. All three run with no step open and are `busy` while one is.
+
+The feature `format-2` builds the format-2 events; the steps' tests need it. The test against a real
+store (`identity_store::router`, in process) covers the choice, the shares, the approvals and the
+posted `recover` landing after its delay; it stops there because the test executor (`ViaStore`)
+cannot read a log that holds a landed `recover`, which the executor can.
+
 ## Devices and the master key
 
 The steps the main window may open (`IdentityStep`) besides `create`, `unlink` and `revoke`
@@ -339,6 +378,9 @@ The steps the main window may open (`IdentityStep`) besides `create`, `unlink` a
 | `rotate-master`    | a device of the identity       | "Rotate master key": takes the 12 words and publishes a `rotate`; this computer keeps the new key                                                                                                                                                                                 |
 | `restore`          | a computer of no identity yet  | "Restore with recovery phrase": finds the identity, ticks its devices to lock out (with the "Missing since" time), rotates, revokes them and adds this computer                                                                                                                   |
 | `remove-master`    | a computer with the master key | on sign out: forgets this computer's copy of the master key; refused when it is the only copy                                                                                                                                                                                     |
+
+The guardian steps (`choose-guardians`, `approve-recovery`, `recover-with-guardians`,
+`cancel-pending`) are in "Guardians and recovery" below.
 
 `restore` asks the executor whether this computer speaks for an identity twice: when the step starts,
 and again once the devices to lock out are chosen, right before the rotation. A computer that joined

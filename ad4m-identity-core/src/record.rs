@@ -39,6 +39,14 @@
 //! or replaces it, a device writer copies it with its attestation ([`recovery_of`]), and the
 //! store refuses a write whose recovery key the current master has not attested.
 //!
+//! The guardians key (key log format 2) is the recovery key's twin: the record is also sealed
+//! to a key whose secret exists only as Shamir shares held by the guardians
+//! ([`crate::guardian_shares`]), so a threshold of them can open the record after a social
+//! recovery. It uses the same [`RecoveryAttestation`] under its own domain
+//! (`coasys:guardians-key`) and counter ([`Seen::guardian_attestations`]), so an attestation of
+//! one key never counts for the other, and every rule above holds for it ([`guardians_key_of`]).
+//! A record without a guardians key has the same bytes as before.
+//!
 //! The store picks the `seq` it signs, and every version is a whole envelope it can serve back. So
 //! a reader keeps one [`Seen`] per identity and passes it to [`open_record`] (or
 //! [`decrypt_record`], for a record key unwrapped elsewhere): the highest version
@@ -92,8 +100,14 @@ pub const RECOVERY_DOMAIN: &str = "coasys:recovery-key";
 pub const RECEIPT_DOMAIN: &str = "coasys:record-receipt";
 /// The signing domain of a device's own [`HolderFact`].
 pub const HOLDER_FACT_DOMAIN: &str = "coasys:holder-fact";
+/// The signing domain of a guardians key's attestation by the current master.
+pub const GUARDIANS_KEY_DOMAIN: &str = "coasys:guardians-key";
 /// The entry of `wrapped` for the recovery key.
 pub const RECOVERY_ENTRY: &str = "recovery";
+/// The entry of `wrapped` for the guardians key: the key whose secret the guardians hold in
+/// shares ([`crate::guardian_shares`]), so a threshold of them can open the record after a
+/// recovery.
+pub const GUARDIANS_ENTRY: &str = "guardians";
 /// Bytes of the record key.
 pub const RECORD_KEY_LEN: usize = 32;
 /// Bytes of the XChaCha20-Poly1305 nonce.
@@ -121,6 +135,15 @@ pub struct SealedRecord {
     /// The current master's attestation of `recovery_key`; present exactly when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_attestation: Option<RecoveryAttestation>,
+    /// The X25519 public key of the guardians key, made at guardian setup; `None` for a record
+    /// without one. It counts only with `guardians_attestation` by the current master
+    /// ([`guardians_key_of`]), as the recovery key does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardians_key: Option<Multikey>,
+    /// The current master's attestation of `guardians_key` (domain `coasys:guardians-key`);
+    /// present exactly when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardians_attestation: Option<RecoveryAttestation>,
     /// 24 bytes, base58btc.
     pub nonce: String,
     /// base64url of XChaCha20-Poly1305(recordKey, nonce, JCS(PrivateRecord), aad = [`record_aad`]).
@@ -133,7 +156,10 @@ pub struct SealedRecord {
 }
 
 /// A master key's word that `recoveryKey` is the identity's recovery key: `sig` is master
-/// `keyId` over `signing_bytes("coasys:recovery-key", {scid, recoveryKey, keyId, n})`. Only the
+/// `keyId` over `signing_bytes("coasys:recovery-key", {scid, recoveryKey, keyId, n})`. The
+/// guardians key takes the same form with the domain `coasys:guardians-key` and the member
+/// `guardiansKey` ([`SpecialKey`]): one shape for both, since the two differ only in which
+/// entry they name, and the domain keeps one from passing as the other. Only the
 /// holder of the master key (who holds the words the recovery key comes from) can install or
 /// replace a recovery key; a device writer copies the attestation unchanged. It counts while
 /// `keyId` is the log's current master: after a rotation the new master attests again, and
@@ -163,6 +189,9 @@ pub struct Seen {
     pub seq: u64,
     /// Master key id → the highest attestation counter `n` of that master.
     pub attestations: BTreeMap<KeyId, u64>,
+    /// Master key id → the highest counter `n` of that master's attestation of a guardians key.
+    #[serde(default)]
+    pub guardian_attestations: BTreeMap<KeyId, u64>,
     /// Device key id → the highest counter `n` of a verified [`HolderFact`] of that device.
     pub holder_facts: BTreeMap<KeyId, u64>,
 }
@@ -179,6 +208,11 @@ impl Seen {
             seq: receipt.seq,
             attestations: sealed
                 .recovery_attestation
+                .iter()
+                .map(|a| (a.key_id.clone(), a.n))
+                .collect(),
+            guardian_attestations: sealed
+                .guardians_attestation
                 .iter()
                 .map(|a| (a.key_id.clone(), a.n))
                 .collect(),
@@ -205,6 +239,10 @@ impl Seen {
         self.seq = self.seq.max(other.seq);
         for (marks, others) in [
             (&mut self.attestations, &other.attestations),
+            (
+                &mut self.guardian_attestations,
+                &other.guardian_attestations,
+            ),
             (&mut self.holder_facts, &other.holder_facts),
         ] {
             for (key, &n) in others {
@@ -240,9 +278,14 @@ impl Seen {
                 min: self.seq,
             });
         }
-        if let Some(a) = &sealed.recovery_attestation {
-            if let Some(&min) = self.attestations.get(&a.key_id).filter(|&&min| a.n < min) {
-                return Err(RecordError::StaleAttestation { n: a.n, min });
+        for (attestation, marks) in [
+            (&sealed.recovery_attestation, &self.attestations),
+            (&sealed.guardians_attestation, &self.guardian_attestations),
+        ] {
+            if let Some(a) = attestation {
+                if let Some(&min) = marks.get(&a.key_id).filter(|&&min| a.n < min) {
+                    return Err(RecordError::StaleAttestation { n: a.n, min });
+                }
             }
         }
         Ok(())
@@ -329,12 +372,65 @@ impl RecordReceipt {
     }
 }
 
-/// A recovery key with its attestation, as a writer passes it to [`seal_record`].
+/// A recovery key, or a guardians key, with its attestation, as a writer passes it to
+/// [`seal_record`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recovery {
     pub key: Multikey,
     pub attestation: RecoveryAttestation,
+}
+
+/// Which of the two entries beside the device keys a master-attested key is: the recovery key
+/// the words derive, or the guardians key whose secret the guardians hold in shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialKey {
+    Recovery,
+    Guardians,
+}
+
+impl SpecialKey {
+    /// The signing domain of the attestation.
+    pub fn domain(self) -> &'static str {
+        match self {
+            SpecialKey::Recovery => RECOVERY_DOMAIN,
+            SpecialKey::Guardians => GUARDIANS_KEY_DOMAIN,
+        }
+    }
+
+    /// The member of the attested value, and of the envelope, that holds the key.
+    fn member(self) -> &'static str {
+        match self {
+            SpecialKey::Recovery => "recoveryKey",
+            SpecialKey::Guardians => "guardiansKey",
+        }
+    }
+
+    /// The entry of `wrapped` for the key.
+    pub fn entry(self) -> &'static str {
+        match self {
+            SpecialKey::Recovery => RECOVERY_ENTRY,
+            SpecialKey::Guardians => GUARDIANS_ENTRY,
+        }
+    }
+}
+
+/// The master-attested keys a writer passes to [`seal_record`]: the recovery key and the
+/// guardians key, each with its attestation, or none. A device writer passes both as
+/// [`recovery_of`] and [`guardians_key_of`] answered for the record it read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Specials {
+    pub recovery: Option<Recovery>,
+    pub guardians: Option<Recovery>,
+}
+
+impl From<Option<Recovery>> for Specials {
+    fn from(recovery: Option<Recovery>) -> Self {
+        Specials {
+            recovery,
+            guardians: None,
+        }
+    }
 }
 
 /// Who wrote a record whose signature verified ([`verify_envelope`]).
@@ -360,6 +456,16 @@ pub struct PrivateRecord {
     /// Reserved; empty.
     #[serde(default)]
     pub safeguards: serde_json::Map<String, serde_json::Value>,
+    /// The relationship credentials this person made, each as both ends signed it
+    /// ([`crate::vrc::Vrc`]), no two with one `id`. A reader checks one against both logs
+    /// ([`crate::vrc::check_vrc`]) before it counts it. Left out of the JSON while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<crate::vrc::Vrc>,
+    /// The shares of other identities' guardians keys that this identity holds as a guardian
+    /// (spec: social recovery). Left out of the JSON while empty, so a record written before
+    /// them parses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardian_shares: Vec<crate::guardian_shares::HeldShare>,
 }
 
 /// One device of the record.
@@ -762,20 +868,37 @@ pub fn record_aad(
     recovery_key: Option<&str>,
     key_hash: &str,
 ) -> Result<Vec<u8>, RecordError> {
-    canonical_json(&json!({
+    record_aad_with(scid, version, recovery_key, None, key_hash)
+}
+
+/// [`record_aad`] with the guardians key: `JCS({"scid", "version", "recoveryKey", "keyHash"})` and,
+/// only when the record has a guardians key, `"guardiansKey"`, so a record with none has the AAD
+/// it had before guardians keys.
+pub fn record_aad_with(
+    scid: &str,
+    version: u64,
+    recovery_key: Option<&str>,
+    guardians_key: Option<&str>,
+    key_hash: &str,
+) -> Result<Vec<u8>, RecordError> {
+    let mut value = json!({
         "scid": scid,
         "version": version,
         "recoveryKey": recovery_key,
         "keyHash": key_hash,
-    }))
-    .map(String::into_bytes)
-    .map_err(|_| malformed("version is not a safe integer"))
+    });
+    if let Some(key) = guardians_key {
+        value["guardiansKey"] = Value::String(key.to_string());
+    }
+    canonical_json(&value)
+        .map(String::into_bytes)
+        .map_err(|_| malformed("version is not a safe integer"))
 }
 
 /// The value the writer signs for `sealed` of identity `scid`: every field of the envelope but
 /// `sig`, an absent one as `null`.
 fn envelope_value(scid: &str, sealed: &SealedRecord) -> Value {
-    json!({
+    let mut value = json!({
         "scid": scid,
         "version": sealed.version,
         "wrapped": sealed.wrapped,
@@ -789,7 +912,14 @@ fn envelope_value(scid: &str, sealed: &SealedRecord) -> Value {
         "nonce": sealed.nonce,
         "ciphertext": sealed.ciphertext,
         "signer": sealed.signer,
-    })
+    });
+    // Present only when set, so the envelope of a record with no guardians key signs as it did
+    // before guardians keys.
+    if let (Some(key), Some(a)) = (&sealed.guardians_key, &sealed.guardians_attestation) {
+        value["guardiansKey"] = Value::String(key.clone());
+        value["guardiansAttestation"] = json!({ "keyId": a.key_id, "n": a.n, "sig": a.sig });
+    }
+    value
 }
 
 /// The bytes the writer signs: `signing_bytes("coasys:private-record", {scid, version, wrapped,
@@ -836,6 +966,11 @@ fn check_envelope_shape(sealed: &SealedRecord) -> Result<(), RecordError> {
     if sealed.recovery_key.is_some() != sealed.recovery_attestation.is_some() {
         return Err(malformed(
             "recoveryAttestation is present exactly when recoveryKey is",
+        ));
+    }
+    if sealed.guardians_key.is_some() != sealed.guardians_attestation.is_some() {
+        return Err(malformed(
+            "guardiansAttestation is present exactly when guardiansKey is",
         ));
     }
     Ok(())
@@ -943,8 +1078,8 @@ fn writer_at<'a>(
     }
 }
 
-fn attestation_value(scid: &str, key: &str, key_id: &str, n: u64) -> Value {
-    json!({ "scid": scid, "recoveryKey": key, "keyId": key_id, "n": n })
+fn attestation_value(kind: SpecialKey, scid: &str, key: &str, key_id: &str, n: u64) -> Value {
+    json!({ "scid": scid, kind.member(): key, "keyId": key_id, "n": n })
 }
 
 /// The bytes a master signs to attest `key` as the recovery key of `scid` with the counter `n`:
@@ -955,13 +1090,38 @@ pub fn attestation_signing_bytes(
     key_id: &str,
     n: u64,
 ) -> Result<Vec<u8>, RecordError> {
-    signing_bytes(RECOVERY_DOMAIN, &attestation_value(scid, key, key_id, n))
-        .map_err(|e| malformed(e.to_string()))
+    special_signing_bytes(SpecialKey::Recovery, scid, key, key_id, n)
+}
+
+/// [`attestation_signing_bytes`] for `kind`: the guardians key signs
+/// `signing_bytes("coasys:guardians-key", {scid, guardiansKey, keyId, n})`.
+pub fn special_signing_bytes(
+    kind: SpecialKey,
+    scid: &str,
+    key: &str,
+    key_id: &str,
+    n: u64,
+) -> Result<Vec<u8>, RecordError> {
+    signing_bytes(
+        kind.domain(),
+        &attestation_value(kind, scid, key, key_id, n),
+    )
+    .map_err(|e| malformed(e.to_string()))
 }
 
 /// Checks that `attestation` is the log's current master over `key` for the identity of
 /// `chain`. An attestation by a rotated-out master no longer counts.
 pub fn verify_attestation(
+    key: &str,
+    attestation: &RecoveryAttestation,
+    chain: &KelChain,
+) -> Result<(), RecordError> {
+    verify_special(SpecialKey::Recovery, key, attestation, chain)
+}
+
+/// [`verify_attestation`] for `kind`.
+pub fn verify_special(
+    kind: SpecialKey,
     key: &str,
     attestation: &RecoveryAttestation,
     chain: &KelChain,
@@ -976,10 +1136,11 @@ pub fn verify_attestation(
                 attestation.key_id
             ))
         })?;
-    attestation_by(key, attestation, chain.id(), &master.sign)
+    attestation_by(kind, key, attestation, chain.id(), &master.sign)
 }
 
 fn attestation_by(
+    kind: SpecialKey,
     key: &str,
     attestation: &RecoveryAttestation,
     scid: &str,
@@ -988,16 +1149,20 @@ fn attestation_by(
     let sig = decode_proof_value(&attestation.sig)
         .ok_or_else(|| RecordError::Attestation("sig is not base58btc".into()))?;
     if verify_signed(
-        RECOVERY_DOMAIN,
-        &attestation_value(scid, key, &attestation.key_id, attestation.n),
+        kind.domain(),
+        &attestation_value(kind, scid, key, &attestation.key_id, attestation.n),
         master,
         &sig,
     ) {
         Ok(())
     } else {
         Err(RecordError::Attestation(format!(
-            "{} did not sign this recovery key",
-            attestation.key_id
+            "{} did not sign this {}",
+            attestation.key_id,
+            match kind {
+                SpecialKey::Recovery => "recovery key",
+                SpecialKey::Guardians => "guardians key",
+            }
         )))
     }
 }
@@ -1013,25 +1178,38 @@ fn check_attested_by_master_at(
     chain: &KelChain,
     seq: u64,
 ) -> Result<(), RecordError> {
-    let (Some(key), Some(attestation)) = (&sealed.recovery_key, &sealed.recovery_attestation)
-    else {
-        return Ok(());
-    };
-    let state = chain.state();
-    let master = state
-        .masters
-        .iter()
-        .find(|m| m.id == attestation.key_id)
-        .ok_or_else(|| {
-            RecordError::Attestation(format!("{} is not a master key", attestation.key_id))
-        })?;
-    if !state.key_valid_at(&attestation.key_id, seq) {
-        return Err(RecordError::Attestation(format!(
-            "{} was not the master key at seq {seq}, when the store took this record",
-            attestation.key_id
-        )));
+    for (kind, key, attestation) in [
+        (
+            SpecialKey::Recovery,
+            &sealed.recovery_key,
+            &sealed.recovery_attestation,
+        ),
+        (
+            SpecialKey::Guardians,
+            &sealed.guardians_key,
+            &sealed.guardians_attestation,
+        ),
+    ] {
+        let (Some(key), Some(attestation)) = (key, attestation) else {
+            continue;
+        };
+        let state = chain.state();
+        let master = state
+            .masters
+            .iter()
+            .find(|m| m.id == attestation.key_id)
+            .ok_or_else(|| {
+                RecordError::Attestation(format!("{} is not a master key", attestation.key_id))
+            })?;
+        if !state.key_valid_at(&attestation.key_id, seq) {
+            return Err(RecordError::Attestation(format!(
+                "{} was not the master key at seq {seq}, when the store took this record",
+                attestation.key_id
+            )));
+        }
+        attestation_by(kind, key, attestation, chain.id(), &master.sign)?;
     }
-    attestation_by(key, attestation, chain.id(), &master.sign)
+    Ok(())
 }
 
 /// The recovery key of `sealed` that counts: present only with a valid attestation by the log's
@@ -1042,6 +1220,23 @@ pub fn recovery_of(sealed: &SealedRecord, chain: &KelChain) -> Option<Recovery> 
     let attestation = sealed.recovery_attestation.clone()?;
     verify_attestation(&key, &attestation, chain).ok()?;
     Some(Recovery { key, attestation })
+}
+
+/// The guardians key of `sealed` that counts: present only with a valid attestation by the
+/// log's current master, as [`recovery_of`] says of the recovery key.
+pub fn guardians_key_of(sealed: &SealedRecord, chain: &KelChain) -> Option<Recovery> {
+    let key = sealed.guardians_key.clone()?;
+    let attestation = sealed.guardians_attestation.clone()?;
+    verify_special(SpecialKey::Guardians, &key, &attestation, chain).ok()?;
+    Some(Recovery { key, attestation })
+}
+
+/// Both keys of `sealed` that count, as a device writer passes them on to [`seal_record`].
+pub fn specials_of(sealed: &SealedRecord, chain: &KelChain) -> Specials {
+    Specials {
+        recovery: recovery_of(sealed, chain),
+        guardians: guardians_key_of(sealed, chain),
+    }
 }
 
 /// The current master `master` attests `key` as the recovery key of the identity of `chain`. A
@@ -1055,8 +1250,34 @@ pub fn attest_recovery_key(
     seen: &Seen,
     master: &dyn crate::build::Signer,
 ) -> Result<Recovery, RecordError> {
+    attest_special(SpecialKey::Recovery, chain, key, seen, master)
+}
+
+/// The current master `master` attests `key` as the guardians key of the identity of `chain`:
+/// [`attest_recovery_key`] for the guardians entry, with its own counter.
+#[cfg(feature = "build")]
+pub fn attest_guardians_key(
+    chain: &KelChain,
+    key: Multikey,
+    seen: &Seen,
+    master: &dyn crate::build::Signer,
+) -> Result<Recovery, RecordError> {
+    attest_special(SpecialKey::Guardians, chain, key, seen, master)
+}
+
+#[cfg(feature = "build")]
+fn attest_special(
+    kind: SpecialKey,
+    chain: &KelChain,
+    key: Multikey,
+    seen: &Seen,
+    master: &dyn crate::build::Signer,
+) -> Result<Recovery, RecordError> {
     if !is_usable_x25519_multikey(&key) {
-        return Err(malformed("recoveryKey is a usable X25519 multikey"));
+        return Err(malformed(format!(
+            "{} is a usable X25519 multikey",
+            kind.member()
+        )));
     }
     let signer = master.key();
     let key_id = chain
@@ -1067,11 +1288,12 @@ pub fn attest_recovery_key(
         .ok_or_else(|| {
             RecordError::Attestation(format!("{signer} is not the current master key"))
         })?;
-    let n = seen
-        .attestations
-        .get(&key_id)
-        .map_or(1, |n| n.saturating_add(1));
-    let bytes = attestation_signing_bytes(chain.id(), &key, &key_id, n)?;
+    let marks = match kind {
+        SpecialKey::Recovery => &seen.attestations,
+        SpecialKey::Guardians => &seen.guardian_attestations,
+    };
+    let n = marks.get(&key_id).map_or(1, |n| n.saturating_add(1));
+    let bytes = special_signing_bytes(kind, chain.id(), &key, &key_id, n)?;
     let attestation = RecoveryAttestation {
         key_id,
         n,
@@ -1110,6 +1332,7 @@ pub fn readers(
     state: &KeyState,
     head_seq: u64,
     recovery_key: Option<&Multikey>,
+    guardians_key: Option<&Multikey>,
 ) -> BTreeMap<String, Multikey> {
     let mut out: BTreeMap<String, Multikey> = state
         .keys
@@ -1119,6 +1342,9 @@ pub fn readers(
         .collect();
     if let Some(key) = recovery_key {
         out.insert(RECOVERY_ENTRY.to_string(), key.clone());
+    }
+    if let Some(key) = guardians_key {
+        out.insert(GUARDIANS_ENTRY.to_string(), key.clone());
     }
     out
 }
@@ -1134,8 +1360,9 @@ fn writable_readers(
     state: &KeyState,
     head_seq: u64,
     recovery_key: Option<&Multikey>,
+    guardians_key: Option<&Multikey>,
 ) -> Result<BTreeMap<String, Multikey>, RecordError> {
-    let out = readers(state, head_seq, recovery_key);
+    let out = readers(state, head_seq, recovery_key, guardians_key);
     if out.is_empty() {
         return Err(RecordError::Wrapped(
             "the log has no reader: no standing device key and no recovery key".into(),
@@ -1158,6 +1385,15 @@ fn writable_readers(
             )));
         }
     }
+    // One key cannot be two entries: the words' key and the guardians' key open different
+    // groups of people.
+    if let (Some(r), Some(g)) = (recovery_key, guardians_key) {
+        if r == g {
+            return Err(RecordError::Wrapped(
+                "recovery and guardians share one enc key".into(),
+            ));
+        }
+    }
     Ok(out)
 }
 
@@ -1171,7 +1407,7 @@ pub fn seal_record<R: CryptoRng + RngCore>(
     chain: &KelChain,
     version: u64,
     record: &PrivateRecord,
-    recovery: Option<Recovery>,
+    specials: impl Into<Specials>,
     signer: &dyn crate::build::Signer,
     rng: &mut R,
 ) -> Result<SealedRecord, RecordError> {
@@ -1181,7 +1417,7 @@ pub fn seal_record<R: CryptoRng + RngCore>(
         .key_id_of(&signer_key)
         .cloned()
         .ok_or_else(|| RecordError::Signer(signer_key.to_string()))?;
-    let mut sealed = seal_unsigned(chain, version, record, recovery, signer_id, rng)?;
+    let mut sealed = seal_unsigned(chain, version, record, specials, signer_id, rng)?;
     sign_envelope(chain, &mut sealed, signer)?;
     Ok(sealed)
 }
@@ -1195,20 +1431,36 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
     chain: &KelChain,
     version: u64,
     record: &PrivateRecord,
-    recovery: Option<Recovery>,
+    specials: impl Into<Specials>,
     signer: KeyId,
     rng: &mut R,
 ) -> Result<SealedRecord, RecordError> {
     use base64::Engine;
     let scid = chain.id();
+    let Specials {
+        recovery,
+        guardians,
+    } = specials.into();
     writer_at(&signer, chain, chain.head().seq)?;
-    if let Some(r) = &recovery {
-        if !is_usable_x25519_multikey(&r.key) {
-            return Err(malformed("recoveryKey is a usable X25519 multikey"));
+    for (kind, special) in [
+        (SpecialKey::Recovery, &recovery),
+        (SpecialKey::Guardians, &guardians),
+    ] {
+        if let Some(r) = special {
+            if !is_usable_x25519_multikey(&r.key) {
+                return Err(malformed(format!(
+                    "{} is a usable X25519 multikey",
+                    kind.member()
+                )));
+            }
+            verify_special(kind, &r.key, &r.attestation, chain)?;
         }
-        verify_attestation(&r.key, &r.attestation, chain)?;
     }
     let (recovery_key, recovery_attestation) = match recovery {
+        Some(r) => (Some(r.key), Some(r.attestation)),
+        None => (None, None),
+    };
+    let (guardians_key, guardians_attestation) = match guardians {
         Some(r) => (Some(r.key), Some(r.attestation)),
         None => (None, None),
     };
@@ -1225,7 +1477,13 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut nonce);
     let key_hash = ad4m_hash_chain::hash_bytes(key.as_ref());
-    let aad = record_aad(scid, version, recovery_key.as_deref(), &key_hash)?;
+    let aad = record_aad_with(
+        scid,
+        version,
+        recovery_key.as_deref(),
+        guardians_key.as_deref(),
+        &key_hash,
+    )?;
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let ciphertext = cipher
         .encrypt(
@@ -1238,7 +1496,12 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
         .map_err(|_| malformed("the record does not encrypt"))?;
     let info = wrap_info(scid);
     let mut wrapped = BTreeMap::new();
-    for (entry, enc) in writable_readers(state, chain.head().seq, recovery_key.as_ref())? {
+    for (entry, enc) in writable_readers(
+        state,
+        chain.head().seq,
+        recovery_key.as_ref(),
+        guardians_key.as_ref(),
+    )? {
         let sealed = seal::seal(&enc, &info, key.as_ref(), rng)
             .map_err(|_| malformed(format!("the enc key of {entry} is not X25519")))?;
         wrapped.insert(entry, sealed);
@@ -1249,6 +1512,8 @@ pub fn seal_unsigned<R: CryptoRng + RngCore>(
         key_hash,
         recovery_key,
         recovery_attestation,
+        guardians_key,
+        guardians_attestation,
         nonce: bs58::encode(nonce).into_string(),
         ciphertext: b64().encode(ciphertext),
         signer,
@@ -1382,10 +1647,11 @@ fn decrypt_verified(
     if ad4m_hash_chain::hash_bytes(key) != sealed.key_hash {
         return Err(RecordError::Open);
     }
-    let aad = record_aad(
+    let aad = record_aad_with(
         chain.id(),
         sealed.version,
         sealed.recovery_key.as_deref(),
+        sealed.guardians_key.as_deref(),
         &sealed.key_hash,
     )?;
     let nonce = decode_nonce(&sealed.nonce)?;
@@ -1443,6 +1709,13 @@ pub fn check_sealed(sealed: &SealedRecord, chain: &KelChain) -> Result<Writer, R
     {
         return Err(malformed("recoveryKey is an X25519 multikey"));
     }
+    if sealed
+        .guardians_key
+        .as_deref()
+        .is_some_and(|k| !is_x25519_multikey(k))
+    {
+        return Err(malformed("guardiansKey is an X25519 multikey"));
+    }
     decode_nonce(&sealed.nonce)?;
     ad4m_hash_chain::decode_hash(&sealed.key_hash)
         .map_err(|_| malformed("keyHash is a sha2-256 multihash"))?;
@@ -1469,10 +1742,17 @@ pub fn check_sealed(sealed: &SealedRecord, chain: &KelChain) -> Result<Writer, R
         }
         verify_attestation(key, attestation, chain)?;
     }
+    if let (Some(key), Some(attestation)) = (&sealed.guardians_key, &sealed.guardians_attestation) {
+        if !is_usable_x25519_multikey(key) {
+            return Err(malformed("guardiansKey is a usable X25519 multikey"));
+        }
+        verify_special(SpecialKey::Guardians, key, attestation, chain)?;
+    }
     let want = writable_readers(
         chain.state(),
         chain.head().seq,
         sealed.recovery_key.as_ref(),
+        sealed.guardians_key.as_ref(),
     )?;
     let have: Vec<&String> = sealed.wrapped.keys().collect();
     let want: Vec<&String> = want.keys().collect();

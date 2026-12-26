@@ -17,7 +17,7 @@
 //! [`KelCache::reset`] (`identity.resetLog`) is the one way a held log leaves: the operator
 //! drops this executor's copy, and the next read takes the store's branch.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 use ad4m_hash_chain::store::{ChainStore, SqliteChainStore, StoredEntry};
 use ad4m_hash_chain::ChainType;
 use ad4m_identity_core::{
-    ChainError, Event, FoldError, ForkEvidence, Head, ImportOutcome, KelChain, KeyState, Op,
+    ChainError, ChainLookup, Event, FoldError, ForkEvidence, Head, ImportOutcome, KelChain,
+    KelPolicy, KeyState, Op,
 };
 use ad4m_ldk::identity::SignedHead;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -659,6 +660,11 @@ pub struct KelCache {
     /// The logs the configured store answers behind the cache ([`CacheError::Behind`]), in
     /// memory only, until a refresh succeeds ([`KelCache::store_behind`]).
     behind: StdMutex<HashMap<String, StoreBehind>>,
+    /// The logs of the guardians whose approvals a `recover` in a fetched page carries (key log
+    /// format 2), read from the store before the page is accepted: what `fold_with` and
+    /// `import_with` check the approvals against. A `recover` whose guardian log is not here
+    /// is refused, never accepted unchecked.
+    guardian_logs: StdMutex<BTreeMap<String, KelChain>>,
     store_keys: Vec<String>,
     on_fork: Option<ForkListener>,
     on_change: Option<ChangeListener>,
@@ -705,6 +711,26 @@ pub fn scid_from(did: &str) -> &str {
 /// The log that `events` start (from seq 0, in any order, repeats dropped), checked to be
 /// `scid`'s; with the events in seq order.
 pub fn fold_log(scid: &str, events: &[Event]) -> Result<(KelChain, Vec<Event>), CacheError> {
+    fold_log_by(scid, events, ad4m_identity_core::fold)
+}
+
+/// [`fold_log`] for a log that may hold a `recover`: its approvals are checked against
+/// `guardians`, the guardians' logs by DID.
+pub fn fold_log_with(
+    scid: &str,
+    events: &[Event],
+    guardians: &BTreeMap<String, KelChain>,
+) -> Result<(KelChain, Vec<Event>), CacheError> {
+    fold_log_by(scid, events, |sorted| {
+        ad4m_identity_core::fold_with(sorted, &ChainLookup::over(guardians))
+    })
+}
+
+fn fold_log_by(
+    scid: &str,
+    events: &[Event],
+    fold: impl FnOnce(&[Event]) -> Result<KelChain, ChainError<FoldError>>,
+) -> Result<(KelChain, Vec<Event>), CacheError> {
     #[cfg(test)]
     tests::FOLDS.with(|folds| folds.set(folds.get() + 1));
     let mut sorted: Vec<Event> = events.to_vec();
@@ -720,7 +746,7 @@ pub fn fold_log(scid: &str, events: &[Event]) -> Result<(KelChain, Vec<Event>), 
         }
         Some(_) => {}
     }
-    let chain = ad4m_identity_core::fold(&sorted).map_err(CacheError::Fold)?;
+    let chain = fold(&sorted).map_err(CacheError::Fold)?;
     if chain.id() != scid {
         return Err(CacheError::Fold(ChainError::WrongChain {
             want: scid.to_string(),
@@ -752,7 +778,7 @@ fn rival_steps(below: KelChain, rival: &Event) -> Result<(), CacheError> {
 
 /// The master of `chain` (a log holding `rival.seq`) that signed `rival`, as the identity store
 /// charges a fork: the master current before `rival.seq`, or for a `rotate` the key it names
-/// (the log's successor there, or the committed next key). `None` for an `incept`, or unless
+/// (the log's successor there, or the committed next key). `None` for an `incept` or a `recover`, or unless
 /// `rival` carries exactly one proof and it verifies under that key. One proof check, no fold: a
 /// body no master of the log signed alone is refused before the prefix is read, and a fork is
 /// charged to one master.
@@ -769,8 +795,11 @@ pub fn rival_signer(chain: &KelChain, rival: &Event) -> Option<String> {
                 == Some(&ad4m_identity_core::commitment(master, salt)))
             .then(|| master.clone())?,
         },
-        Op::Incept { .. } => return None,
-        _ => masters[at].sign.clone(),
+        // A `recover` is signed by the master it adds, which no master of the log held yet.
+        Op::Incept { .. } | Op::Recover { .. } => return None,
+        Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => {
+            masters[at].sign.clone()
+        }
     };
     // A later event has one signer, so `KelPolicy` takes exactly one proof, and it must verify
     // (K4, K10): a copy with any other proof fails there and is refused here, before it costs a
@@ -906,6 +935,7 @@ impl KelCache {
             refreshed: StdMutex::new(HashMap::new()),
             read_ok: StdMutex::new(HashMap::new()),
             behind: StdMutex::new(HashMap::new()),
+            guardian_logs: StdMutex::new(BTreeMap::new()),
             store_keys,
             on_fork: None,
             on_change: None,
@@ -1101,7 +1131,10 @@ impl KelCache {
         if events.is_empty() {
             return Ok(None);
         }
-        let chain = ad4m_identity_core::fold(&events).map_err(CacheError::Fold)?;
+        // The stored events passed `fold_with` or `import_with` (a `recover`'s approvals
+        // included) before they were stored, so a rebuild checks the structure only: the
+        // guardians' logs may not be in memory after a restart.
+        let chain = ad4m_hash_chain::fold(&KelPolicy, &events).map_err(CacheError::Fold)?;
         chains.insert(scid.to_string(), chain.clone());
         Ok(Some(chain))
     }
@@ -1386,7 +1419,13 @@ impl KelCache {
         };
         let mut next = cached.clone();
         let before = cached.head();
-        match ad4m_identity_core::import(&mut next, events).map_err(CacheError::Fold)? {
+        let imported = if events.iter().any(|e| matches!(e.op, Op::Recover { .. })) {
+            let guardians = self.guardian_snapshot();
+            ad4m_identity_core::import_with(&mut next, events, &ChainLookup::over(&guardians))
+        } else {
+            ad4m_identity_core::import(&mut next, events)
+        };
+        match imported.map_err(CacheError::Fold)? {
             ImportOutcome::AlreadyHave => Ok(Ingested::AlreadyHave),
             ImportOutcome::Gap { have, first } => Err(CacheError::Gap {
                 have: Some(have),
@@ -1435,13 +1474,49 @@ impl KelCache {
         scid: &str,
         events: &[Event],
     ) -> Result<Ingested, CacheError> {
-        let (chain, sorted) = fold_log(scid, events)?;
+        let guardians = self.guardian_snapshot();
+        let (chain, sorted) = fold_log_with(scid, events, &guardians)?;
         let head = chain.head();
         let refs: Vec<&Event> = sorted.iter().collect();
         self.persist(scid, None, &refs).await?;
         chains.insert(scid.to_string(), chain);
         self.changed(scid);
         Ok(Ingested::Appended(head))
+    }
+
+    /// A copy of the guardians' logs read so far, for a fold that checks approvals.
+    fn guardian_snapshot(&self) -> BTreeMap<String, KelChain> {
+        self.guardian_logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Reads the log of each guardian that approves a `recover` in `events` from the store, so
+    /// the fold that follows can check the approvals against it. Outside the chains lock: it
+    /// asks the store. A guardian's log that does not fold (it holds a `recover` of its own, or
+    /// the store serves nothing) is an error, and the `recover` is not accepted.
+    async fn load_guardians(
+        &self,
+        backend: &dyn IdentityBackend,
+        events: &[Event],
+    ) -> Result<(), CacheError> {
+        let mut dids = BTreeSet::new();
+        for event in events {
+            if let Op::Recover { approvals, .. } = &event.op {
+                dids.extend(approvals.iter().map(|a| a.guardian.clone()));
+            }
+        }
+        for did in dids {
+            let log =
+                Self::store_events_to(backend, &did, u64::MAX, &self.store_keys, None).await?;
+            let chain = ad4m_identity_core::fold(&log).map_err(CacheError::Fold)?;
+            self.guardian_logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(did, chain);
+        }
+        Ok(())
     }
 
     async fn persist(
@@ -1791,6 +1866,7 @@ impl KelCache {
             };
             let cached_seq = cached.as_ref().map(|c| c.head().seq);
             let events = Self::page_events(&page, &self.store_keys, cached_seq)?;
+            self.load_guardians(backend, &events).await?;
             let reached = match self.accept(scid, &page.head, &events).await {
                 // The head disagrees with the cached log below this page: read the store's log
                 // from seq 0 up to the head's seq once, so a rival event of its that holds is
@@ -1804,6 +1880,7 @@ impl KelCache {
                         cached_seq,
                     )
                     .await?;
+                    self.load_guardians(backend, &events).await?;
                     answered = now();
                     self.accept(scid, &page.head, &events).await?
                 }
@@ -3185,6 +3262,33 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_rival_recover_is_charged_to_no_master_of_the_log() {
+        let log = TestLog::new(1);
+        let chain = log.chain();
+        let mut rival = log.events[0].clone();
+        rival.seq = 1;
+        rival.proof.clear();
+        rival.op = ad4m_identity_core::Op::Recover {
+            policy: ad4m_identity_core::GuardianPolicy {
+                guardians: Vec::new(),
+                threshold: 1,
+                delay_s: 0,
+                salt: "s".into(),
+            },
+            new_master: log.next_master.key(),
+            next: "Qmnext".into(),
+            nonces: Vec::new(),
+            approvals: Vec::new(),
+            unlink: vec!["d1".into()],
+        };
+        // The master of the log signs the body, as a forger would: the answer is still none,
+        // because a `recover` is signed by the master it adds, not by one the log held.
+        ad4m_identity_core::build::cosign(&mut rival, "m0", &log.master).unwrap();
+        assert_eq!(rival.proof.len(), 1);
+        assert_eq!(rival_signer(&chain, &rival), None);
+    }
+
     #[tokio::test]
     async fn a_signed_competing_event_at_a_held_seq_raises_one_fork() {
         let mut log = TestLog::new(1);
@@ -3378,9 +3482,9 @@ pub(crate) mod tests {
         cache.refresh(&store, &log.scid()).await.unwrap();
         // The store now serves event 1 in a format this build does not read.
         *store.raw_tail.lock().unwrap() =
-            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+            Some(serde_json::json!({"format": "coasys/3", "seq": 1, "kind": "unknown"}));
         let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
-        assert_eq!(err.later_format(), Some((1, "coasys/2".to_string())));
+        assert_eq!(err.later_format(), Some((1, "coasys/3".to_string())));
         // The log it holds is unchanged and still readable.
         assert_eq!(cache.stored_events(&log.scid(), 0).await.unwrap().len(), 1);
         assert_eq!(
@@ -3410,19 +3514,19 @@ pub(crate) mod tests {
         );
         // Seq 1 is held as a valid coasys/1 event: no later format there.
         *store.raw_tail.lock().unwrap() =
-            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+            Some(serde_json::json!({"format": "coasys/3", "seq": 1, "kind": "unknown"}));
         let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
         assert!(matches!(err, CacheError::Fold(_)), "{err:?}");
         assert_eq!(err.later_format(), None);
         // A page whose head no store key signed names nothing.
         *store.raw_tail.lock().unwrap() =
-            Some(serde_json::json!({"format": "coasys/2", "seq": 2, "kind": "unknown"}));
+            Some(serde_json::json!({"format": "coasys/3", "seq": 2, "kind": "unknown"}));
         let other = in_memory(vec![TestStoreKey::new(3).multikey()]);
         let err = other.refresh(&store, &log.scid()).await.unwrap_err();
         assert!(matches!(err, CacheError::BadHeadSignature), "{err:?}");
         // Signed and above the head: the later format is named.
         let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
-        assert_eq!(err.later_format(), Some((2, "coasys/2".to_string())));
+        assert_eq!(err.later_format(), Some((2, "coasys/3".to_string())));
         assert_eq!(
             cache.chain(&log.scid()).await.unwrap().unwrap().head().seq,
             1
@@ -3449,7 +3553,7 @@ pub(crate) mod tests {
         let cache = in_memory(vec![store.key.multikey()]);
         accept_signed(&cache, &log.events).await;
         *store.raw_tail.lock().unwrap() =
-            Some(serde_json::json!({"format": "coasys/2", "seq": 1, "kind": "unknown"}));
+            Some(serde_json::json!({"format": "coasys/3", "seq": 1, "kind": "unknown"}));
 
         let err = cache.refresh(&store, &scid).await.unwrap_err();
         assert_eq!(err.later_format(), None, "{err:?}");
@@ -3484,14 +3588,14 @@ pub(crate) mod tests {
         let store = FakeStore::new(log.events.clone());
         *store.page_limit.lock().unwrap() = Some(PAGE as usize);
         *store.raw_tail.lock().unwrap() =
-            Some(serde_json::json!({"format": "coasys/2", "seq": accepted, "kind": "unknown"}));
+            Some(serde_json::json!({"format": "coasys/3", "seq": accepted, "kind": "unknown"}));
         let cache = in_memory(vec![store.key.multikey()]);
 
         let err = cache.refresh(&store, &log.scid()).await.unwrap_err();
 
         assert_eq!(
             err.later_format(),
-            Some((accepted, "coasys/2".to_string())),
+            Some((accepted, "coasys/3".to_string())),
             "{err:?}"
         );
         assert!(

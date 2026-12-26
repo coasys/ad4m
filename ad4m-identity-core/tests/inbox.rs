@@ -552,3 +552,110 @@ fn a_pre_join_read_does_not_carry_r() {
     old["r"] = serde_json::json!(device_r());
     assert!(serde_json::from_value::<PreInboxAuth>(old).is_err());
 }
+
+// ----- the store's pending notice -----
+
+/// A notice for `d1`, signed by the store key `sk("store")` at the head of `log`.
+fn notice_to_d1(log: &Log) -> InboxPayload {
+    let mut by = signed_by(log);
+    by.key_id = mk(&sk("store"));
+    let body = InboxBody::PendingNotice {
+        scid: log.chain.id().clone(),
+        id: "QmPendingEvent".into(),
+        kind: "guard".into(),
+        state: "pending".into(),
+        due_at_ms: 1_000,
+    };
+    sign_payload(mk(&dev(1)), body, LINK_NOW, by, &sk("store")).unwrap()
+}
+
+fn store_keys() -> Vec<String> {
+    vec![mk(&sk("store"))]
+}
+
+#[test]
+fn a_pending_notice_opens_and_passes_the_notice_check_against_a_trusted_store_key() {
+    let log = devices_log();
+    let notice = notice_to_d1(&log);
+    let sealed = sealed_to_d1(&log, &notice);
+    let opened = open(&enc_secret(1), &joined(&log, 1), None, &sealed).unwrap();
+    assert_eq!(opened, notice);
+    assert_eq!(
+        check_notice(&opened, &mk(&dev(1)), &store_keys(), LINK_NOW),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_pending_notice_is_refused_without_a_trusted_store_key_or_with_a_bad_signature() {
+    let log = devices_log();
+    let notice = notice_to_d1(&log);
+    let me = mk(&dev(1));
+    // No trusted store key: refused.
+    assert_eq!(
+        check_notice(&notice, &me, &[], LINK_NOW),
+        Err(InboxError::Signer)
+    );
+    // Another store's key: refused.
+    assert_eq!(
+        check_notice(&notice, &me, &[mk(&sk("other store"))], LINK_NOW),
+        Err(InboxError::Signer)
+    );
+    // A notice nobody signed, or one changed after signing: refused.
+    let unsigned = InboxPayload {
+        sig: String::new(),
+        ..notice.clone()
+    };
+    assert_eq!(
+        check_notice(&unsigned, &me, &store_keys(), LINK_NOW),
+        Err(InboxError::Signature)
+    );
+    let mut changed = notice.clone();
+    if let InboxBody::PendingNotice { state, .. } = &mut changed.body {
+        *state = "cancelled".into();
+    }
+    assert_eq!(
+        check_notice(&changed, &me, &store_keys(), LINK_NOW),
+        Err(InboxError::Signature)
+    );
+    // A master key's signature is not a store's.
+    let mut by_master = notice.clone();
+    by_master.by.key_id = mk(&master(0));
+    assert_eq!(
+        check_notice(&by_master, &me, &store_keys(), LINK_NOW),
+        Err(InboxError::Signer)
+    );
+}
+
+#[test]
+fn a_pending_notice_for_another_device_or_past_its_ttl_is_refused() {
+    let log = devices_log();
+    let notice = notice_to_d1(&log);
+    assert_eq!(
+        check_notice(&notice, &mk(&dev(2)), &store_keys(), LINK_NOW),
+        Err(InboxError::Recipient)
+    );
+    assert_eq!(
+        check_notice(
+            &notice,
+            &mk(&dev(1)),
+            &store_keys(),
+            notice.sent_at + JOINED_TTL_S + 1
+        ),
+        Err(InboxError::Expired)
+    );
+}
+
+#[test]
+fn the_notice_check_takes_only_a_notice_and_the_payload_check_never_takes_one() {
+    let log = devices_log();
+    let master = master_payload(&log, 1, 0);
+    assert!(matches!(
+        check_notice(&master, &mk(&dev(1)), &store_keys(), LINK_NOW),
+        Err(InboxError::Malformed(_))
+    ));
+    assert_eq!(
+        check_payload(&notice_to_d1(&log), &mk(&dev(1)), &log.chain, LINK_NOW),
+        Err(InboxError::Notice)
+    );
+}

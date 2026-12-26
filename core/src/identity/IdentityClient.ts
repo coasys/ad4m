@@ -28,6 +28,15 @@ import type { RequestPosted } from "../generated/api/RequestPosted";
 import type { SealedInboxMessage } from "../generated/api/SealedInboxMessage";
 import type { SealedRecord } from "../generated/api/SealedRecord";
 import type { StoredRecord } from "../generated/api/StoredRecord";
+import type { DiscoveryAsked } from "../generated/api/DiscoveryAsked";
+import type { DiscoveryConsent } from "../generated/api/DiscoveryConsent";
+import type { DiscoveryOpenAsk } from "../generated/api/DiscoveryOpenAsk";
+import type { DiscoveryReceived } from "../generated/api/DiscoveryReceived";
+import type { Vrc } from "../generated/api/Vrc";
+import type { VrcOffer } from "../generated/api/VrcOffer";
+import type { VrcReceived } from "../generated/api/VrcReceived";
+import type { VrcSealed } from "../generated/api/VrcSealed";
+import type { VrcVerdict } from "../generated/api/VrcVerdict";
 
 /**
  * The executor's `did:scid:coasys:1` calls.
@@ -206,6 +215,83 @@ export class IdentityClient {
      */
     async devices(): Promise<DeviceView[]> {
         return this.#apiClient.call("identity.devices", {});
+    }
+
+    /**
+     * Opens an offer for a relationship credential (VRC) with this device key; show it as a QR
+     * code. It stays open for 5 minutes and takes one proposal.
+     */
+    async vrcOffer(): Promise<VrcOffer> {
+        return this.#apiClient.call("identity.vrcOffer", {});
+    }
+
+    /**
+     * Answers the offer of another person with a proposal for `context` (1 to 128 bytes), sealed
+     * to the device of the offer. Hand `sealed` to that person by QR code or NFC.
+     */
+    async vrcPropose(offer: VrcOffer, context: string): Promise<VrcSealed> {
+        return this.#apiClient.call("identity.vrcPropose", { offer, context });
+    }
+
+    /**
+     * Opens a sealed proposal or accept. A proposal gives the credential (signed by both) and the
+     * sealed `reply` to hand back; an accept gives the same credential to the proposer. The
+     * executor keeps neither: the app writes the credential to the identity's private record.
+     */
+    async vrcReceive(sealed: string): Promise<VrcReceived> {
+        return this.#apiClient.call("identity.vrcReceive", { sealed });
+    }
+
+    /**
+     * Checks a credential of any two people against both key logs. `valid: false` names the
+     * refusal in `code` and the end (`a` or `b`) in `end`.
+     */
+    async vrcCheck(vrc: Vrc): Promise<VrcVerdict> {
+        return this.#apiClient.call("identity.vrcCheck", { vrc });
+    }
+
+    /**
+     * What this person lets contacts' discovery asks do, for each context that has a setting.
+     * Both are off until set.
+     */
+    async discoveryConsent(): Promise<DiscoveryConsent[]> {
+        return this.#apiClient.call("identity.discoveryConsent", {});
+    }
+
+    /**
+     * Sets, for one context, whether this person's executor passes contacts' asks on to their
+     * other contacts (`relay`) and whether it offers a relationship to the far end of an ask
+     * (`introduce`). A flag set to `false` is off again.
+     */
+    async discoverySetConsent(consent: DiscoveryConsent): Promise<DiscoveryConsent> {
+        return this.#apiClient.call("identity.discoverySetConsent", consent);
+    }
+
+    /**
+     * Asks each contact in `context` who they know: `hops` is 1 for the contacts' contacts, at
+     * most 3. The result holds a sealed message for each contact; the app delivers `sealed` to
+     * the contact's executor (`discoveryReceive`), and every `out` that comes back likewise.
+     * `vrcs` are this person's own credentials, as the app reads them from the identity's
+     * private record: the executor keeps none, picks the contacts of `context` from them and
+     * checks each one it uses.
+     */
+    async discoveryAsk(context: string, hops: number, vrcs: Vrc[]): Promise<DiscoveryAsked> {
+        return this.#apiClient.call("identity.discoveryAsk", { context, hops, vrcs });
+    }
+
+    /**
+     * Opens a sealed discovery message. `out` holds what to deliver next; `intros` holds the
+     * offers of people who agreed to be introduced, for the asker to pass to `vrcPropose`.
+     * A contact that refuses, or holds no credential with the sender, answers with neither.
+     * `vrcs` are this person's own credentials, as for `discoveryAsk`.
+     */
+    async discoveryReceive(sealed: string, vrcs: Vrc[]): Promise<DiscoveryReceived> {
+        return this.#apiClient.call("identity.discoveryReceive", { sealed, vrcs });
+    }
+
+    /** The asks of this agent that still wait for answers (an hour at most). */
+    async discoveryAsks(): Promise<DiscoveryOpenAsk[]> {
+        return this.#apiClient.call("identity.discoveryAsks", {});
     }
 
     /**

@@ -1617,6 +1617,8 @@ pub fn record_fixture() -> PrivateRecord {
             at: LINK_NOW,
         }],
         safeguards: Default::default(),
+        credentials: Vec::new(),
+        guardian_shares: Vec::new(),
     }
 }
 

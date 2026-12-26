@@ -116,6 +116,7 @@ fn rotation_log(n: usize) -> Vec<Event> {
                 &salt(i + 1),
             )),
             unlink: Vec::new(),
+            recovery: None,
         };
         let event = next_event(events.last().unwrap(), op, &format!("m{i}"), &master);
         events.push(event);

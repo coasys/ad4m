@@ -259,6 +259,106 @@ Example: `{"format":"coasys/2","seq":5,...}` names format 2 at seq 5; `{"format"
 Nothing else is frozen across formats. The rules of format 1 (P1–P7, K1–K15) apply to the
 events of format 1; a later format defines its own for its events.
 
+#### Format 2: `guard` and `recover` (spike)
+
+Format 2 adds two ops, for social recovery by guardians. A build accepts format 2 only when it
+is built with the cargo feature `format-2`; every other build refuses a format-2 event with
+`Version`, and names it as a later format (above). Format 2 is not released.
+
+- **Hash.** The same as format 1: `multihash(SHA-256(JCS(event without proof)))`. The first
+  format-2 event has `prev` = the format-1 hash of the event before it. No earlier hash changes.
+- **Format.** The first event (`incept`) is format 1. Later events use the format of the log
+  or a higher one; a lower number is refused (`FormatDecrease`). `guard` and `recover` are
+  format-2 ops; under `coasys/1` they are unknown ops. The other ops (`add`, `revoke`,
+  `unlink`, `rotate`) keep their members and rules in format 2.
+- **`guard`.** `{"op":"guard","recovery":<hash>}`, signed by the current master. `recovery` is
+  `multihash(SHA-256(JCS(policy)))` of a guardian policy `{guardians, threshold, delayS, salt}`:
+  `guardians` are DIDs, sorted, without duplicates and without the owner's DID; `threshold` is
+  from 1 to the number of guardians; `delayS` is a number that the fold carries and does not
+  read; `salt` is 16 random bytes in base58btc. The policy stays private. A later `guard`
+  replaces the commitment.
+- **`recover`.** `{"op":"recover","policy":<policy>,"newMaster":<key>,"next":<hash>,
+  "nonces":[<nonce>],"approvals":[{"guardian":<DID>,"keyId":<id>,"head":{"seq":<n>,"hash":<hash>},
+  "nonce":<nonce>,"vrc":<Vrc>,"sig":<base58btc>}],"unlink":[<key id>]}`. It has
+  no proof by a key of this log. Its one proof is by `newMaster`, with id `m<n>` of the master
+  that it adds. The fold checks, in this order: a `guard` is in force; the hash of `policy`
+  equals the latest `recovery`; the policy is valid; the approvals are by distinct guardians of
+  the policy, sorted by DID, none by the owner, and at least `threshold`; the nonces (each
+  approval has one, listed in `nonces`, and none repeats; `nonces` lists no other); the
+  credential of each approval (it links the guardian and the owner, and it checks); `newMaster`
+  is a new Ed25519 key; `unlink` lists exactly the device keys that are active before the event; the proof.
+  The event ends every device key (at its seq, as `unlink`), ends the master, adds `newMaster`
+  with commitment `next`, and clears the `guard`. The DID stays.
+- **Approval.** A guardian signs
+  `JCS({scid, prev, newMaster, next, guardian, guardianHead, nonce, vrc})` in the domain
+  `coasys:recover-approval` (section 16) with a device key. The statement names the identity,
+  the head that the recover follows, the new keys, the guardian, the guardian's own log head
+  (`guardianHead`, `{seq, hash}`; the approval carries the same `head`), the in-person `nonce`
+  that the recovering device showed this guardian, and `vrc`, the id of the guardian's
+  relationship credential with the owner (the approval carries the credential itself). So an
+  approval does not carry to another identity, another head, another new master, another
+  guardian, another nonce or another credential. The `nonce` is 16 random bytes in base58btc;
+  the recovering device issues one for each guardian and lists them in the `recover`.
+  The credential must link exactly the guardian and the owner (else `CredentialNotBetween`) and
+  must check as a relationship credential (else `CredentialInvalid`); the owner's own log up to
+  the event before the `recover` answers for the owner's end. A guardian without a credential
+  gives `ApprovalNoCredential`; a missing or malformed nonce gives `ApprovalNonceMissing`; a
+  nonce that `nonces` does not list gives `ApprovalNonceNotIssued`; a nonce that two approvals
+  or two list entries share gives `NonceReused`; a listed nonce that no approval uses gives
+  `NoncesUnused`. The age of the credential is not a fold rule (the fold reads no clock): the
+  store refuses a credential that is younger than its change delay at the time of the accept
+  and of the sweep (`CredentialTooYoung`; `check_credentials_old_enough`). A verifier
+  gets the guardian's log (a `LogLookup`) and asks `key_listed(guardian, keyId, head.hash)`. The log
+  must contain `head` at its `seq` (else `GuardianHeadNotInLog`; a head of a fork is not in the
+  log). The key must be a device key that the log listed at `head.seq` (added at or before it,
+  not a bot key, not a sign-in key). A key that the guardian revoked or unlinked at a seq up to
+  `head.seq` is refused (`GuardianKeyRevoked`). A key revoked after `head.seq` stays valid for
+  this approval. The guardian's log must be of kind person (the `Kind` of its `incept` is
+  `Human`), else `GuardianNotAPerson`; the policy is a hash until a `recover` reveals it, so the
+  rule cannot be checked at `guard`. The fold checks the structure only; the guardians' logs are checked by
+  `verify_recover` (every `recover` of a log) or `verify_recovers_from` (those from a seq on;
+  see `format-2-guardian-check.md`).
+- **`rotate`.** A `rotate` by the committed next key stays valid at any seq, also after a
+  `guard`: the 12 words win every race. A format-1 `rotate` does not change a `guard`. A
+  format-2 `rotate` may have the member `recovery` (a hash, as in `guard`): then the policy
+  hash is replaced at once by that value, and the former `guard` is void; without the member
+  the hash stays. A `rotate` with `recovery` is a format-2 event: a `coasys/1` event with the member
+  is refused as an unknown member, and a fold of it under format 1 gives `OpNotInFormat`. A holder of the 12 words so replaces a thief's `guard` in the same event
+  that takes the identity back.
+- **The store holds a `guard` and a `recover`.** The shared identity store does not append them
+  when it gets them. It accepts them on `POST /v1/logs/{scid}/pending` (the event as the body),
+  holds a `guard` for its change delay (7 days by default) and a `recover` for the `delayS` of the
+  policy cut to its own range (24 hours to 30 days by default), and appends the event at that
+  time, in one transaction, after replaying it and checking the approvals of that `recover` again (`verify_recovers_from`:
+  it needs the logs of its own guardians only). The master
+  key cancels a waiting event; any other event that appends first makes it fail. For an
+  approval of the `recover` it checks, the store also asks that the guardian's key is valid at
+  the head of the guardian's log that it holds now, so a thief cannot name a head from before
+  the guardian revoked the key. It also asks that the credential of each approval is at least
+  the change delay old (`issuedMs` to its own clock). The store tells the devices of the identity about each change of
+  a waiting event with a `PendingNotice` in their inbox. The store signs it with its store key
+  (`by.keyId` is that key; a reader checks it against the store keys it trusts and refuses it
+  without one) and lists it with the writer kind `store`. A notice is a hint: `GET /pending`
+  gives the truth. The store's import and export carry the waiting events with their times. The fold reads no clock: the delay is the store's rule
+  (`identity-store/AGENTS.md`, "Pending events").
+- **The executor and the client.** An executor built with the feature `format-2` folds a log
+  that holds a `recover` with the logs of the approving guardians, read from the store; a
+  guardian log that it cannot read, or that holds a `recover` itself, makes the fold fail.
+  The policy is not in the log, only its hash: the owner keeps it in the private record
+  (`safeguards.guardians`) and passes it to the `recover`. The client's flows are
+  `GuardiansFlow` (a `guard`; it names only people with whom the owner holds a relationship
+  credential, and splits the guardians key among them), `approve` (a guardian's device key,
+  through the executor call `identity.approveRecovery`, which signs only a `recover` that
+  extends the head the executor reads, with the nonce of the ask and the guardian's credential
+  with the owner; it also gives back the guardian's share, sealed to the share key of the
+  ask), `recover` (signed by the new master key from new 12 words; it lists the nonces it
+  issued and refuses an approval with another; the store holds it), `recover_record` (after the
+  `recover` landed: it combines the shares and restores the old record) and
+  `cancel` (the current master key). The recovering device shows each guardian one ask: the
+  head, the new master key, the nonce and the share key, in one handover. `identity.pending` and `identity.status` list the waiting
+  events (`PendingChange`: `id`, `kind`, `dueAtMs`, `state`). After the `recover` every device
+  key is unlinked, and a new device enrols with `RestoreFlow::start_of`.
+
 ## 6. Key validity
 
 `fold` gives the state after the head: every master and device key with the seq that added it
@@ -811,11 +911,27 @@ Ed25519 (the value is an object without a `domain` member). The registry is
 `coasys:kel`, `coasys:link`, `coasys:agent-record`, `coasys:store-request`, `coasys:head`,
 `coasys:vouch`, `coasys:offer`, `coasys:claim`, `coasys:inbox`, `coasys:inbox-read`,
 `coasys:private-record`, `coasys:holder-fact`, `coasys:recovery-key`, `coasys:record-receipt`,
-`coasys:session`, `coasys:account`, `coasys:room-key`. These labels enter a hash or a key
+`coasys:session`, `coasys:account`, `coasys:room-key`, `coasys:vrc`, `coasys:recover-approval`
+(format 2, section 5: the approval of a guardian), `coasys:guardians-key` (format 2: the
+attestation of the record's guardians key). These labels enter a hash or a key
 derivation and are never signing domains; every signing API refuses them: `coasys:pow`,
 `coasys:pair-id:1`, `coasys:pair-key:1`, `coasys:match`, `coasys:code-step`, `coasys:wrap:1`, `coasys:auth:1`,
 `coasys:record`, `coasys:inbox-address`. Two signing domains also serve as a hash or `info`
 prefix: `coasys:offer` (the offer commit) and `coasys:inbox` (the inbox seal, section 17).
+
+**Relationship credential (`coasys:vrc`).** A relationship credential (VRC) says that two
+identities, each by one device key, agreed on a context. The signed value is
+`{a, b, context, issuedMs, nonce, keyA, keyB, kelA, kelB}`: `a` is the lower of the two DIDs (by
+byte order), `context` is 1 to 128 bytes, `nonce` is 16 random bytes in base58btc, `keyA` and
+`keyB` are device key ids, and `kelA` and `kelB` are event hashes of the heads of the two logs
+that each end signed at (a log has no clock; the head is the anchor). Both ends sign the same
+value and the same nonce. The VRC is the value, the two proofs and `id`, the hash of the signing
+bytes. A checker reads both logs and refuses unless, for each end: the anchor is an event of the
+log; the key is listed at the anchor and neither unlinked nor revoked there; the key is not revoked
+later, except by a revoke whose `since` (ms) is after `issuedMs`; and the signature is valid. A
+revoke without `since` ends every VRC of the key. `issuedMs` is set by the signers, so a key that
+an attacker holds can date a VRC before the `since` of its revoke, but only with an anchor from
+before that revoke. `issuedMs` may be at most five minutes after the checker's time.
 
 ## 17. The device inbox, the private record and the request box
 
@@ -908,8 +1024,10 @@ addresses. An identity holds at most 5 open offers, so it holds at most 10 pre-j
 bound to its key.
 
 **The private details record.** `SealedRecord { version, wrapped, keyHash, recoveryKey?,
-recoveryAttestation?, nonce, ciphertext, signer, sig }`. The record (`PrivateRecord { devices, wordsCheckedAt, pendingRevocations,
-safeguards }`, no other field: person settings stay per device) is encrypted with
+recoveryAttestation?, guardiansKey?, guardiansAttestation?, nonce, ciphertext, signer, sig }`
+(`guardiansKey` and `guardiansAttestation`: format 2, below). The record (`PrivateRecord { devices, wordsCheckedAt, pendingRevocations,
+safeguards, credentials?, guardianShares? }`, no other field: person settings stay per device; `credentials` is the
+list of the person's relationship credentials, each as `domain "coasys:vrc"` defines it, with no two of one `id`; `guardianShares` is the shares of other identities' guardians keys that this identity holds as a guardian; each is left out while empty) is encrypted with
 XChaCha20-Poly1305 under a fresh 32-byte record key for every version, nonce 24 bytes
 (base58btc), `aad = JCS({"scid": scid, "version": version, "recoveryKey": recoveryKey or
 null, "keyHash": keyHash})`, ciphertext in base64url. `keyHash` is the hash (section 4) of the
@@ -985,8 +1103,8 @@ outlives the kept slot it was taken from, so a mark written from it could re-adv
 a removal on the shared vault already took. The record
 key is sealed (above) with `info = "coasys:record" ‖ 0x00 ‖ scid` to the `enc` key of every
 device key valid at the head without the bot mark, a linked browser's among them: it reads the
-record and never writes it (`wrapped[keyId]`), and to `recoveryKey` when
-set (`wrapped["recovery"]`). A writer reads the `enc` keys from the log. A later version is not
+record and never writes it (`wrapped[keyId]`), to `recoveryKey` when
+set (`wrapped["recovery"]`) and to `guardiansKey` when set (`wrapped["guardians"]`). A writer reads the `enc` keys from the log. A later version is not
 sealed to a device key the log has revoked. It is still sealed to the recovery key when one
 counts. `version` rises by one with each write (a host refuses any
 other than the stored version plus one; with no record stored the version is 0, so the first write
@@ -1026,6 +1144,42 @@ device. A device key that has no id in the log gets no entry. When the refused v
 recovery pair is also stale after a rotation, only the distrusted writer vouches for its key: no
 writer attests it, and the writer follows that version only with a master-signed write that
 brings the recovery key from the words.
+
+**The guardians key (format 2).** A person with guardians (section 5) can have the whole record
+back after a social recovery, not only the log. For this the owner makes a fresh X25519 key pair
+when it sets the guardians. The public half is the record's `guardiansKey`, and the record key is
+also sealed to it (`wrapped["guardians"]`). The secret half is never stored whole: it is split
+with Shamir's secret sharing over GF(2^8) into one share for each guardian, of which the
+policy's `threshold` rebuild it. A share is 33 bytes (the share's index, then 32 value bytes). The
+owner seals each share to the `enc` keys of the guardian's device keys: a random 32-byte key
+sealed as an HPKE record key (label: the guardian's scid), and the share under that key with
+XChaCha20-Poly1305, with the header `{owner, guardian, label, policyHash, threshold}` as
+associated data. The header binds the share to the policy hash the log commits to: a share for
+another policy is refused. The guardian keeps its share in its own private record
+(`guardianShares`). A policy that changes makes a new key and new shares.
+
+`guardiansAttestation` has the form of `recoveryAttestation` with the signing domain
+`coasys:guardians-key` over `{scid, guardiansKey, keyId, n}`, and a counter of its own, so an
+attestation of one key never counts for the other. All the rules of the recovery key apply to
+the guardians key: it counts only with the current master's attestation (`400 attestation`); a
+device-signed write copies the stored pair unchanged (`400 guardians-key`); only a master-signed
+write installs, replaces or drops it; after a rotation the old attestation no longer counts, and
+the next master-signed write attests the key again. A host checks that `wrapped` holds `"guardians"`
+exactly when `guardiansKey` is set. A record with no guardians key has the same bytes (and the
+same associated data and signing bytes) as in format 1: the two members are present only when
+set.
+
+After a `recover` has landed, the new device uses the shares that the guardians that approved
+gave with their approvals (each guardian seals its share to a fresh share key that the new
+device made for the recovery, showed in the ask next to the nonce, and keeps in memory),
+rebuilds the guardians key from the threshold of them and opens the old
+record through it. The old attestation of the guardians key is stale by then, which the opening
+does not need. The new device then writes the record again, signed by the new master: sealed
+to the log's readers and to the recovery key of the new 12 words, with no guardians key. The
+`recover` has revealed the policy and cleared the log's `guard`, so the old key and its shares
+serve no later recovery; the owner sets guardians again for a new key. This write comes before
+any restore or enrolment write, which would replace the stored record. Guardians of a threshold
+who complete a `recover` can read the record: this is the cost of recovering the record.
 
 A device entry's `holdsMaster` is `false`, `"offered"` or `true`; with `true` it carries
 `masterIndex`, the index *n* of the master key the device's

@@ -235,6 +235,101 @@ impl KelChainJs {
     }
 }
 
+/// Format 2 (feature `format-2`): the recovery checks of a log, with the guardians' logs given
+/// by the caller as `{ [did]: events[] }`. The caller names the guardian logs it trusts; each is
+/// folded here (`fold`, which refuses a log that holds a `recover`).
+///
+/// ```ts
+/// KelChain.foldWith(events: object[], guardianLogs: GuardianLogs): KelHandle;
+/// KelChain.importWith(handle: KelHandle, events: object[], guardianLogs: GuardianLogs): ImportOutcome;
+/// KelHandle.verifyRecover(guardianLogs: GuardianLogs): void;      // throws ChainErrorCode
+/// policyHash(policy: GuardianPolicy): string;
+/// approvalBytes(statement: RecoverStatement): Uint8Array;           // what a guardian's key signs
+/// ```
+///
+/// A `RecoverStatement` is `{ scid, prev, newMaster, next, guardian, guardianHead: { seq, hash }, nonce, vrc }`
+/// (`vrc` is the id of the guardian's credential with the identity): each guardian signs the
+/// statement with its own DID, the head of its own log, the in-person nonce and its credential.
+/// An `Approval` is `{ guardian, keyId, head: { seq, hash }, nonce, vrc: Vrc, sig }`. `ChainErrorCode` of a head that the
+/// guardian's log does not hold is `GuardianHeadNotInLog`.
+#[cfg(feature = "format-2")]
+mod recovery_exports {
+    use super::*;
+    use crate::{ChainLookup, GuardianPolicy, RecoverStatement};
+    use std::collections::BTreeMap;
+
+    fn guardian_logs(logs: &JsValue) -> Result<BTreeMap<String, Chain>, JsValue> {
+        let Value::Object(map) = value_of(logs)? else {
+            return Err(malformed("guardian logs must be an object of event arrays"));
+        };
+        let mut chains = BTreeMap::new();
+        for (did, events) in map {
+            let Value::Array(events) = events else {
+                return Err(malformed("a guardian log must be an array of events"));
+            };
+            let chain = crate::fold_json(&events).map_err(|e| thrown(error_code(&e)))?;
+            chains.insert(did, chain);
+        }
+        Ok(chains)
+    }
+
+    #[wasm_bindgen(js_class = KelChain)]
+    impl KelChainJs {
+        /// [`crate::fold_json_with`] over the guardians' logs.
+        #[wasm_bindgen(js_name = foldWith)]
+        pub fn fold_with(events: JsValue, guardians: JsValue) -> Result<KelHandle, JsValue> {
+            let events = events_of(&events)?;
+            let logs = guardian_logs(&guardians)?;
+            crate::fold_json_with(&events, &ChainLookup::over(&logs))
+                .map(|chain| KelHandle { chain })
+                .map_err(|e| thrown(error_code(&e)))
+        }
+
+        /// [`crate::import_json_with`] over the guardians' logs.
+        #[wasm_bindgen(js_name = importWith)]
+        pub fn import_with(
+            handle: &mut KelHandle,
+            events: JsValue,
+            guardians: JsValue,
+        ) -> Result<JsValue, JsValue> {
+            let events = events_of(&events)?;
+            let logs = guardian_logs(&guardians)?;
+            let outcome =
+                crate::import_json_with(&mut handle.chain, &events, &ChainLookup::over(&logs))
+                    .map_err(|e| thrown(error_code(&e)))?;
+            json_of(&outcome)
+        }
+    }
+
+    #[wasm_bindgen]
+    impl KelHandle {
+        /// [`crate::verify_recover`] over the guardians' logs.
+        #[wasm_bindgen(js_name = verifyRecover)]
+        pub fn verify_recover(&self, guardians: JsValue) -> Result<(), JsValue> {
+            let logs = guardian_logs(&guardians)?;
+            crate::verify_recover(&self.chain, &ChainLookup::over(&logs))
+                .map_err(|e| thrown(error_code(&crate::ChainError::Policy(e))))
+        }
+    }
+
+    /// The hash a `guard` carries for `policy`.
+    #[wasm_bindgen(js_name = policyHash)]
+    pub fn policy_hash(policy: JsValue) -> Result<String, JsValue> {
+        let policy: GuardianPolicy = typed(&policy)?;
+        crate::policy_hash(&policy).map_err(|e| malformed(&e.to_string()))
+    }
+
+    /// The bytes a guardian's device key signs to approve a `recover`.
+    #[wasm_bindgen(js_name = approvalBytes)]
+    pub fn approval_bytes(statement: JsValue) -> Result<Vec<u8>, JsValue> {
+        let statement: RecoverStatement = typed(&statement)?;
+        crate::approval_bytes(&statement).map_err(|e| malformed(&e.to_string()))
+    }
+}
+
+#[cfg(feature = "format-2")]
+pub use recovery_exports::{approval_bytes, policy_hash};
+
 fn failed(f: Failure) -> JsValue {
     thrown(json!({"code": f.code, "reason": f.reason, "detail": f.detail}))
 }

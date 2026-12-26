@@ -33,6 +33,7 @@ export * from "./perspectives/LinkQuery";
 export * from "./SmartLiteral";
 export * from "./model";
 export * from "./neighbourhood/Neighbourhood";
+export * from "./neighbourhood/AdmissionRule";
 export * from "./neighbourhood/NeighbourhoodProxy";
 export * from "./neighbourhood/SfuTypes";
 export type { SfuNeighbourhoodApi, CallEnded } from "./neighbourhood/SfuManager";

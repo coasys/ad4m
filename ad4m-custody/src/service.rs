@@ -172,6 +172,17 @@ pub enum IdentityStep {
     /// The holder adds a bot: [`IdentityStep::AddDevice`] with a bot offer, which the bot's
     /// executor claims. Its key joins the log with the bot mark.
     AddBot,
+    /// The holder names guardians among the people they hold a credential with, and the store
+    /// queues the `guard` for its change delay ([`guardian_steps`]).
+    ChooseGuardians,
+    /// On a guardian's device: approves the recovery of the identity whose ask the person gives.
+    ApproveRecovery,
+    /// On a computer of no identity: takes an identity back with the approvals of its guardians.
+    RecoverWithGuardians,
+    /// The holder cancels pending event `id` (a `guard` or a `recover`), signed by the master key.
+    CancelPending {
+        id: String,
+    },
 }
 
 /// A key a `confirm-revoke` request asks to revoke, as the key log lists it: the key id and its
@@ -442,6 +453,84 @@ pub enum Screen {
     },
     /// What removing the master key from this computer does, before it is done.
     RemoveMaster { error: Option<String> },
+    /// The people to choose guardians from, with the days left until each may be one. The
+    /// delays are the store's: a credential must be `changeDelayS` old, and a recovery waits
+    /// between `minDelayS` and `maxDelayS` (`defaultDelayS` unless the person chooses).
+    #[serde(rename_all = "camelCase")]
+    ChooseGuardians {
+        did: String,
+        people: Vec<guardian_steps::Person>,
+        change_delay_s: u64,
+        min_delay_s: u64,
+        max_delay_s: u64,
+        default_delay_s: u64,
+        error: Option<String>,
+    },
+    /// The `guard` is queued at the store and takes effect at `dueAtMs` (unix ms, the store's
+    /// clock). `handovers` are the sealed shares for each guardian (their `acceptShare`), and
+    /// `card` is the recovery card to keep: the policy a recovery on a new computer needs.
+    #[serde(rename_all = "camelCase")]
+    GuardiansQueued {
+        id: String,
+        due_at_ms: u64,
+        guardians: Vec<String>,
+        threshold: u32,
+        delay_s: u64,
+        handovers: Vec<guardian_steps::ShareHandover>,
+        card: String,
+    },
+    /// On a guardian's device: asks for the code the recovering device shows.
+    EnterAsk { error: Option<String> },
+    /// Whose recovery this is, and what the relationship with them is. `confirm` approves.
+    ApproveRecovery {
+        owner: String,
+        context: String,
+        error: Option<String>,
+    },
+    /// Approved: the code goes back to the person recovering (`qrSvg` draws it).
+    #[serde(rename_all = "camelCase")]
+    RecoveryApproved {
+        owner: String,
+        code: String,
+        qr_svg: String,
+    },
+    /// On a computer of no identity: asks which identity to recover.
+    EnterIdentity { error: Option<String> },
+    /// Asks for the recovery card when this computer cannot read the guardians from the record.
+    EnterPolicy { error: Option<String> },
+    /// One ask for each guardian, and how many approvals came back of the `threshold`. `confirm`
+    /// posts the `recover` once `approved` reaches it.
+    RecoveryAsks {
+        did: String,
+        threshold: u32,
+        approved: u32,
+        asks: Vec<guardian_steps::AskCode>,
+        error: Option<String>,
+    },
+    /// The `recover` waits at the store until `dueAtMs`; a device with the master key can cancel
+    /// it before then. `check` looks again.
+    #[serde(rename_all = "camelCase")]
+    RecoveryWaiting {
+        did: String,
+        id: String,
+        due_at_ms: u64,
+    },
+    /// The identity is back on this computer, with `people` the person holds credentials with and
+    /// `guardians` named in the record again.
+    #[serde(rename_all = "camelCase")]
+    GuardianRecovered {
+        did: String,
+        name: String,
+        key_id: String,
+        people: usize,
+        guardians: usize,
+    },
+    /// The pending event is cancelled.
+    PendingCancelled {
+        id: String,
+        kind: String,
+        state: String,
+    },
     /// This computer no longer keeps the master key.
     MasterRemoved,
     /// The key was revoked (`revoke` published).
@@ -484,6 +573,10 @@ impl Screen {
             | Screen::MasterRotated { .. }
             | Screen::Restored { .. }
             | Screen::MasterRemoved
+            | Screen::GuardiansQueued { .. }
+            | Screen::RecoveryApproved { .. }
+            | Screen::GuardianRecovered { .. }
+            | Screen::PendingCancelled { .. }
             | Screen::CloudAdded { .. } => Some(StepOutcome::Done),
             Screen::Failed { .. } => Some(StepOutcome::Failed),
             _ => None,
@@ -634,6 +727,32 @@ pub enum StepInput {
     },
     /// Yes on `RemoveMaster`.
     Remove,
+    /// On `ChooseGuardians`: the guardians (their DIDs), how many must approve, and how long a
+    /// recovery waits (none: seven days, within what the store allows).
+    Guardians {
+        guardians: Vec<String>,
+        threshold: u32,
+        #[serde(default, rename = "delayS")]
+        delay_s: Option<u64>,
+    },
+    /// On `EnterAsk`: the text the recovering device shows (its QR or Copy code).
+    Ask {
+        code: String,
+    },
+    /// On `EnterIdentity`: the DID of the identity to recover.
+    Identity {
+        did: String,
+    },
+    /// On `EnterPolicy`: the recovery card the owner saved when they chose their guardians.
+    Policy {
+        card: String,
+    },
+    /// On `RecoveryAsks`: the text one guardian gave back (an approval and its share).
+    Approval {
+        code: String,
+    },
+    /// On `RecoveryWaiting`: look at the store again.
+    Check,
     /// Forget the identity on `PendingRefused`, which can never be published.
     Discard,
     /// On `MasterNotKept` (type the 12 words again) or `RestoreNotLinked` (link this computer
@@ -658,6 +777,12 @@ impl std::fmt::Debug for StepInput {
         // Never prints a word or a passphrase.
         let name = match self {
             StepInput::WordsWritten => "words-written",
+            StepInput::Guardians { .. } => "guardians",
+            StepInput::Ask { .. } => "ask",
+            StepInput::Identity { .. } => "identity",
+            StepInput::Policy { .. } => "policy",
+            StepInput::Approval { .. } => "approval",
+            StepInput::Check => "check",
             StepInput::Words { .. } => "words",
             StepInput::Passphrase { .. } => "passphrase",
             StepInput::WaitClaim => "wait-claim",
@@ -828,8 +953,10 @@ enum Request {
     Step(StepInput, oneshot::Sender<Result<Screen, CustodyError>>),
     Cancel(CancelReply),
     Public(PublicReply),
-    Forget(ForgetReply),
+    Idle(guardian_steps::Idle),
 }
+
+mod guardian_steps;
 
 /// Where [`CustodyHandle::forget_unlinked`] is answered.
 type ForgetReply = oneshot::Sender<Result<(), CustodyError>>;
@@ -879,7 +1006,36 @@ impl CustodyHandle {
     /// leaving while the executor still says whose it is; after it, which deletes; and again for
     /// a delete that failed ([`forget_unlinked_on`]). Opens no window; refused with a step open.
     pub async fn forget_unlinked(&self) -> Result<(), CustodyError> {
-        self.ask(Request::Forget).await?
+        self.ask(|tx| Request::Idle(guardian_steps::Idle::Forget(tx)))
+            .await?
+    }
+
+    /// The credentials the private record holds, each with the other person's DID, what the
+    /// relationship is, when it was made, and the credential itself (what the app hands to
+    /// `neighbourhood.requestAdmission`). Opens no window; refused with a step open.
+    pub async fn credentials(&self) -> Result<Value, CustodyError> {
+        self.record(guardian_steps::RecordCall::Credentials).await
+    }
+
+    /// Keeps the credential in the sealed text of a proposal or an accept (what `vouch::receive`
+    /// opens: the executor spends it once, so the made credential is not given again). Checked
+    /// against both logs, written to the record, and answered as the credential.
+    pub async fn keep_credential(&self, sealed: String) -> Result<Value, CustodyError> {
+        self.record(guardian_steps::RecordCall::KeepCredential { sealed })
+            .await
+    }
+
+    /// On a guardian's device: keeps the share an owner handed over (`handovers[].code` of
+    /// `GuardiansQueued`) in this identity's own record.
+    pub async fn accept_share(&self, code: String) -> Result<(), CustodyError> {
+        self.record(guardian_steps::RecordCall::AcceptShare { code })
+            .await
+            .map(|_| ())
+    }
+
+    async fn record(&self, call: guardian_steps::RecordCall) -> Result<Value, CustodyError> {
+        self.ask(|tx| Request::Idle(guardian_steps::Idle::Record(call, tx)))
+            .await?
     }
 }
 
@@ -1163,7 +1319,12 @@ async fn serve(vault: Arc<DesktopVault>, address: ExecutorAddress, mut rx: Rx) {
     while let Some(next) = idle(&mut reads, &mut rx).await {
         match next {
             Next::Step(step, reply) => run_step(step, &mut reads, &mut rx, &mut Some(reply)).await,
-            Next::Forget(reply) => run_forget(&mut reads, &mut rx, reply).await,
+            Next::Idle(guardian_steps::Idle::Forget(reply)) => {
+                run_forget(&mut reads, &mut rx, reply).await
+            }
+            Next::Idle(guardian_steps::Idle::Record(call, reply)) => {
+                guardian_steps::run_record(&mut reads, &mut rx, call, reply).await
+            }
         }
     }
     reads.finish().await;
@@ -1172,7 +1333,7 @@ async fn serve(vault: Arc<DesktopVault>, address: ExecutorAddress, mut rx: Rx) {
 /// What the idle service does next.
 enum Next {
     Step(IdentityStep, oneshot::Sender<Result<Screen, CustodyError>>),
-    Forget(ForgetReply),
+    Idle(guardian_steps::Idle),
 }
 
 /// [`CustodyHandle::forget_unlinked`], with the state read going on beside it and, as with a step
@@ -1354,6 +1515,23 @@ async fn run_step(step: IdentityStep, reads: &mut StateReads<'_>, rx: &mut Rx, r
             let flow = run_link(vault, address, &mut flow_rx, reply, OfferKind::Bot);
             beside(reads, rx, to_flow, flow).await
         }
+        IdentityStep::ChooseGuardians => {
+            let flow = guardian_steps::run_choose_guardians(vault, address, &mut flow_rx, reply);
+            beside(reads, rx, to_flow, flow).await
+        }
+        IdentityStep::ApproveRecovery => {
+            let flow = guardian_steps::run_approve_recovery(vault, address, &mut flow_rx, reply);
+            beside(reads, rx, to_flow, flow).await
+        }
+        IdentityStep::RecoverWithGuardians => {
+            let flow =
+                guardian_steps::run_recover_with_guardians(vault, address, &mut flow_rx, reply);
+            beside(reads, rx, to_flow, flow).await
+        }
+        IdentityStep::CancelPending { id } => {
+            let flow = guardian_steps::run_cancel_pending(vault, address, &mut flow_rx, reply, id);
+            beside(reads, rx, to_flow, flow).await
+        }
     }
     refuse_late(reads, &mut flow_rx);
 }
@@ -1373,8 +1551,8 @@ fn refuse_late(reads: &mut StateReads<'_>, flow_rx: &mut Rx) {
                 let _ = r.send(None);
             }
             Request::Public(r) => reads.ask(r),
-            Request::Forget(r) => {
-                let _ = r.send(Err(CustodyError::Busy));
+            Request::Idle(r) => {
+                r.busy();
             }
         }
     }
@@ -1419,7 +1597,7 @@ async fn idle(reads: &mut StateReads<'_>, rx: &mut Rx) -> Option<Next> {
     loop {
         match reads.recv(rx).await? {
             Request::Start(step, reply) => return Some(Next::Step(step, reply)),
-            Request::Forget(reply) => return Some(Next::Forget(reply)),
+            Request::Idle(call) => return Some(Next::Idle(call)),
             Request::Step(_, reply) => {
                 let _ = reply.send(Err(CustodyError::NoStep));
             }
@@ -2026,8 +2204,8 @@ async fn next_input_or_cancel(
             Some(Request::Start(_, r)) => {
                 let _ = r.send(Err(CustodyError::Busy));
             }
-            Some(Request::Forget(r)) => {
-                let _ = r.send(Err(CustodyError::Busy));
+            Some(Request::Idle(r)) => {
+                r.busy();
             }
             Some(Request::Public(r)) => {
                 let _ = r.send(public_state(vault, address).await);
@@ -3083,8 +3261,8 @@ async fn finish_cloud_add<H: ExecutorRpc>(
             Request::Public(r) => {
                 let _ = r.send(public_state(vault, address).await);
             }
-            Request::Forget(r) => {
-                let _ = r.send(Err(CustodyError::Busy));
+            Request::Idle(r) => {
+                r.busy();
             }
             Request::Start(_, r) | Request::Step(_, r) => {
                 let _ = r.send(Err(CustodyError::Busy));
@@ -3915,8 +4093,8 @@ async fn follow_claim<R: ExecutorRpc>(
                         })
                     }
                     Some(Request::Public(r)) => reads.ask(r),
-                    Some(Request::Forget(r)) => {
-                        let _ = r.send(Err(CustodyError::Busy));
+                    Some(Request::Idle(r)) => {
+                        r.busy();
                     }
                     Some(Request::Start(_, r)) => {
                         let _ = r.send(Err(CustodyError::Busy));
@@ -4049,8 +4227,8 @@ async fn accept_or_cancel<R: ExecutorRpc>(
                 None => return Err(None),
                 Some(Request::Cancel(r)) => return Err(Some(r)),
                 Some(Request::Public(r)) => reads.ask(r),
-                Some(Request::Forget(r)) => {
-                    let _ = r.send(Err(CustodyError::Busy));
+                Some(Request::Idle(r)) => {
+                    r.busy();
                 }
                 Some(Request::Start(_, r) | Request::Step(_, r)) => {
                     let _ = r.send(Err(CustodyError::Busy));
@@ -4211,8 +4389,8 @@ async fn cancel_claim<R: ExecutorRpc>(
     let mut taken = |request, reads: &mut StateReads<'_>| match request {
         Request::Cancel(r) => cancels.push(r),
         Request::Public(r) => reads.ask(r),
-        Request::Forget(r) => {
-            let _ = r.send(Err(CustodyError::Busy));
+        Request::Idle(r) => {
+            r.busy();
         }
         Request::Start(_, r) | Request::Step(_, r) => {
             let _ = r.send(Err(CustodyError::Busy));
@@ -4354,8 +4532,8 @@ async fn next_input_beside(
                 let _ = r.send(Err(CustodyError::Busy));
             }
             Some(Request::Public(r)) => reads.ask(r),
-            Some(Request::Forget(r)) => {
-                let _ = r.send(Err(CustodyError::Busy));
+            Some(Request::Idle(r)) => {
+                r.busy();
             }
         }
     }
@@ -4369,8 +4547,8 @@ async fn next_cancel_beside(reads: &mut StateReads<'_>, rx: &mut Rx) -> Option<C
             None => return None,
             Some(Request::Cancel(r)) => return Some(r),
             Some(Request::Public(r)) => reads.ask(r),
-            Some(Request::Forget(r)) => {
-                let _ = r.send(Err(CustodyError::Busy));
+            Some(Request::Idle(r)) => {
+                r.busy();
             }
             Some(Request::Start(_, r) | Request::Step(_, r)) => {
                 let _ = r.send(Err(CustodyError::Busy));
@@ -5491,8 +5669,8 @@ async fn next_cancel(
         match rx.recv().await {
             None => return None,
             Some(Request::Cancel(r)) => return Some(r),
-            Some(Request::Forget(r)) => {
-                let _ = r.send(Err(CustodyError::Busy));
+            Some(Request::Idle(r)) => {
+                r.busy();
             }
             Some(Request::Public(r)) => {
                 let _ = r.send(public_state(vault, address).await);

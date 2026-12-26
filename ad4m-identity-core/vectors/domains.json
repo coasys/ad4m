@@ -86,6 +86,23 @@
       }
     },
     {
+      "domain": "coasys:recover-approval",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "2fa2b8b58e33119037e9b7ae26b58a1fec195ffb3b3eeb16033abcc3bf0a19f7cb47470f375d19e1826ffd553db24841b54c6e94ad0ccb0712d0cca69dbe3108",
+      "signingBytes": "{\"domain\":\"coasys:recover-approval\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:recover-approval\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:recover-approval"
+      }
+    },
+    {
       "domain": "coasys:offer",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "49b81f6df5f9058f5fdeb8a7a2c3a1ed269052c93b7190c47b3b778b61e3e779fa7f04b8eff94de360e871ff05095d366664968f918a7f917222c38caf53700a",
@@ -188,6 +205,23 @@
       }
     },
     {
+      "domain": "coasys:guardians-key",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "0896aad7290c3d634052b28d73789c2c375237d6920228688500302eb92f0876042b65023e5b8a04ba481224718e179d21b0a6f5c7f038d9424bcd81151bda0e",
+      "signingBytes": "{\"domain\":\"coasys:guardians-key\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:guardians-key\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:guardians-key"
+      }
+    },
+    {
       "domain": "coasys:record-receipt",
       "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
       "signature": "0c387fc85ee519a843e5074f6c23b8ba380b7dbd87c67bacf8bdd1f9412bc679a39e9f61ee641f1edd22cc2456f8f9a6c1c2cf749009b32bed44de5e7d03b608",
@@ -271,6 +305,23 @@
         "seq": 3,
         "subject": "coasys:room-key"
       }
+    },
+    {
+      "domain": "coasys:vrc",
+      "key": "z6MkwUYaRhFCBV8fPNmdZbyPne9p8oX9eD5toHpWSHqnUdTZ",
+      "signature": "7c00e3bc67b6b6e620108b1a68480a0c4f7d67c1f20a3d7df3cf10aa4fc9d7df015924dec21ea4dc65538355942b6bae8ba354be9d49cb63f170b9778a0c2106",
+      "signingBytes": "{\"domain\":\"coasys:vrc\",\"nested\":{\"a\":\"ü\",\"b\":[1,2]},\"seq\":3,\"subject\":\"coasys:vrc\"}",
+      "value": {
+        "nested": {
+          "a": "ü",
+          "b": [
+            1,
+            2
+          ]
+        },
+        "seq": 3,
+        "subject": "coasys:vrc"
+      }
     }
   ],
   "description": "The domain-field scheme: Ed25519 over JCS(value + {\"domain\": d}). A signature verifies only under its own domain; labels and coasys:kel are refused.",
@@ -306,6 +357,11 @@
       "scheme": "domain-field"
     },
     {
+      "name": "coasys:recover-approval",
+      "owner": "identity",
+      "scheme": "domain-field"
+    },
+    {
       "name": "coasys:offer",
       "owner": "device linking",
       "scheme": "domain-field"
@@ -336,6 +392,11 @@
       "scheme": "domain-field"
     },
     {
+      "name": "coasys:guardians-key",
+      "owner": "device linking",
+      "scheme": "domain-field"
+    },
+    {
       "name": "coasys:record-receipt",
       "owner": "device linking",
       "scheme": "domain-field"
@@ -358,6 +419,11 @@
     {
       "name": "coasys:room-key",
       "owner": "server link language",
+      "scheme": "domain-field"
+    },
+    {
+      "name": "coasys:vrc",
+      "owner": "relationship credentials",
       "scheme": "domain-field"
     }
   ],

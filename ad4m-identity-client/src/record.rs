@@ -69,13 +69,16 @@
 //! requests (the store lets the current master key read and write the record). A master-signed write is also what a rotation's record rewrite is, since it
 //! re-attests the recovery key with the new master.
 
+use ad4m_identity_core::guardian_shares::HeldShare;
 use ad4m_identity_core::record::{
-    attest_recovery_key, decrypt_record, held_master, next_fact_n, open_record, own_fact,
-    recovery_of, seal_record, seal_unsigned, verify_receipt, DeviceEntry, DeviceKind, HolderFact,
-    HoldsMaster, PendingRevocation, PrivateRecord, RecordError, RecordReceipt, Recovery,
-    SealedRecord, Seen, VaultId, RECOVERY_ENTRY,
+    attest_guardians_key, attest_recovery_key, decrypt_record, guardians_key_of, held_master,
+    next_fact_n, open_record, own_fact, recovery_of, seal_record, seal_unsigned, verify_receipt,
+    DeviceEntry, DeviceKind, HolderFact, HoldsMaster, PendingRevocation, PrivateRecord,
+    RecordError, RecordReceipt, Recovery, SealedRecord, Seen, Specials, VaultId, GUARDIANS_ENTRY,
+    RECOVERY_ENTRY,
 };
-use ad4m_identity_core::{KelChain, KeyId, Multikey, X25519Secret};
+use ad4m_identity_core::vrc::Vrc;
+use ad4m_identity_core::{GuardianPolicy, KelChain, KeyId, Multikey, X25519Secret};
 use ad4m_ldk::identity::SignedRequest;
 
 use crate::executor::{ExecutorRpc, RecordStored, RpcError, ViaExecutor};
@@ -111,6 +114,16 @@ pub enum Reader<'a> {
         master: &'a dyn MasterSigner,
         clock: &'a dyn Clock,
     },
+    /// A guardian recovery's record step: the guardians key's secret, which the guardians'
+    /// shares rebuilt, opens the `"guardians"` entry, and `master` (the new current master key)
+    /// signs the envelope and the store requests. The record has no device fallback: a record
+    /// with no such entry is [`RecordError::NoEntry`]. A write of this reader drops or replaces
+    /// the guardians key only as [`GuardiansWrite`] says.
+    Guardians {
+        secret: &'a X25519Secret,
+        master: &'a dyn MasterSigner,
+        clock: &'a dyn Clock,
+    },
 }
 
 impl<'a> Reader<'a> {
@@ -120,9 +133,22 @@ impl<'a> Reader<'a> {
         match *self {
             Reader::Executor => None,
             Reader::Master { master, clock } => Some((Sealer::Unlocked(master), clock)),
-            Reader::Recovery { master, clock, .. } => Some((Sealer::Words(master), clock)),
+            Reader::Recovery { master, clock, .. } | Reader::Guardians { master, clock, .. } => {
+                Some((Sealer::Words(master), clock))
+            }
         }
     }
+}
+
+/// The member of the record's `safeguards` that holds the guardian policy.
+pub const GUARDIANS_MEMBER: &str = "guardians";
+
+/// The guardian policy `record` holds, if any.
+pub fn guardians_of(record: &PrivateRecord) -> Option<GuardianPolicy> {
+    record
+        .safeguards
+        .get(GUARDIANS_MEMBER)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
 /// Writes tried before [`ClientError::RecordBusy`].
@@ -189,6 +215,16 @@ pub enum Change {
     HolderFact { kept: Option<u32> },
     /// A revocation no reachable master key could sign yet; one per key.
     PendingRevocation(PendingRevocation),
+    /// The guardian policy the identity's `guard` commits to, kept so the owner can reveal it
+    /// in a `recover`. It lives in the record's `safeguards` under [`GUARDIANS_MEMBER`]; the log
+    /// holds only its hash.
+    Guardians(GuardianPolicy),
+    /// A relationship credential, as both ends signed it. One with the same `id` stands as it
+    /// is: no writer changes a credential, and two devices that put the same one in leave one.
+    Credential(Vrc),
+    /// A share of another identity's guardians key that this identity keeps as a guardian: it
+    /// replaces the held share for the same owner, else it is added.
+    HeldShare(HeldShare),
 }
 
 /// The record as this app opened it.
@@ -205,6 +241,10 @@ pub struct Opened {
     /// refused [`ClientError::RecoveryNeedsReattest`], and a master-signed write attests this
     /// key again.
     pub recovery_key: Option<Multikey>,
+    /// The guardians key that counts ([`guardians_key_of`]), as `recovery` for the recovery key.
+    pub guardians: Option<Recovery>,
+    /// The guardians key the stored envelope names, counting or not, as `recovery_key`.
+    pub guardians_key: Option<Multikey>,
 }
 
 /// The store's newest record, as a [`Reader`] found it.
@@ -220,6 +260,9 @@ enum Newest {
         version: u64,
         recovery: Option<Recovery>,
         stale: bool,
+        /// As `recovery` and `stale`, for the guardians key.
+        guardians: Option<Recovery>,
+        guardians_stale: bool,
     },
 }
 
@@ -348,6 +391,23 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
             }
             // Put in by the write, on what this builds ([`sign_facts`]).
             Change::HolderFact { .. } => {}
+            Change::Guardians(policy) => {
+                if let Ok(value) = serde_json::to_value(policy) {
+                    record
+                        .safeguards
+                        .insert(GUARDIANS_MEMBER.to_string(), value);
+                }
+            }
+            Change::HeldShare(share) => {
+                match record
+                    .guardian_shares
+                    .iter_mut()
+                    .find(|held| held.for_did == share.for_did)
+                {
+                    Some(held) => *held = share.clone(),
+                    None => record.guardian_shares.push(share.clone()),
+                }
+            }
             Change::PendingRevocation(pending) => {
                 if !record
                     .pending_revocations
@@ -355,6 +415,11 @@ fn merge(record: &mut PrivateRecord, chain: &KelChain, changes: &[Change]) {
                     .any(|p| p.key_id == pending.key_id)
                 {
                     record.pending_revocations.push(pending.clone());
+                }
+            }
+            Change::Credential(vrc) => {
+                if !record.credentials.iter().any(|held| held.id == vrc.id) {
+                    record.credentials.push(vrc.clone());
                 }
             }
         }
@@ -569,11 +634,14 @@ fn distrusted_writer(
     // version and keeps its recovery key.
     seen.check(sealed, receipt, chain).map_err(refused)?;
     let recovery = recovery_of(sealed, chain);
+    let guardians = guardians_key_of(sealed, chain);
     Ok(Some(Newest::Distrusted {
         writer,
         version: sealed.version,
         stale: sealed.recovery_key.is_some() && recovery.is_none(),
         recovery,
+        guardians_stale: sealed.guardians_key.is_some() && guardians.is_none(),
+        guardians,
     }))
 }
 
@@ -613,6 +681,8 @@ fn opened_of(
         record,
         recovery: recovery_of(sealed, chain),
         recovery_key: sealed.recovery_key.clone(),
+        guardians: guardians_key_of(sealed, chain),
+        guardians_key: sealed.guardians_key.clone(),
     })
 }
 
@@ -680,7 +750,12 @@ async fn newest<R: ExecutorRpc>(
     reader: &Reader<'_>,
     random: &dyn Random,
 ) -> Result<Newest, ClientError> {
-    let (Reader::Recovery { secret, .. }, Some((sealer, clock))) = (reader, reader.sealer()) else {
+    let (secret, only_entry) = match reader {
+        Reader::Recovery { secret, .. } => (*secret, false),
+        Reader::Guardians { secret, .. } => (*secret, true),
+        _ => return read_at(executor, vault, did, chain).await,
+    };
+    let Some((sealer, clock)) = reader.sealer() else {
         return read_at(executor, vault, did, chain).await;
     };
     // The read is a store request the master key signs.
@@ -709,7 +784,19 @@ async fn newest<R: ExecutorRpc>(
     if let Some(distrusted) = distrusted_writer(sealed, &stored.receipt, chain, &stores, &seen)? {
         return Ok(distrusted);
     }
-    let record = if sealed.wrapped.contains_key(RECOVERY_ENTRY) {
+    let record = if only_entry {
+        // The guardians' key opens only its own entry: no device wrap stands in for it.
+        open_record(
+            sealed,
+            &stored.receipt,
+            chain,
+            &stores,
+            &mut seen,
+            GUARDIANS_ENTRY,
+            secret,
+        )
+        .map_err(refused)?
+    } else if sealed.wrapped.contains_key(RECOVERY_ENTRY) {
         open_record(
             sealed,
             &stored.receipt,
@@ -737,6 +824,38 @@ async fn newest<R: ExecutorRpc>(
         }
     };
     opened_of(vault, chain, sealed, record, &seen).map(Newest::Opened)
+}
+
+/// The guardians key the stored record of `did` names, read as a store request that the master
+/// key `master` signs: the key the rebuilt secret must match before it opens the record. The
+/// record is not opened here, and the key is not trusted until the secret opens the entry
+/// ([`Reader::Guardians`]). [`RecordError::NoEntry`] when the record has no guardians key.
+pub(crate) async fn stored_guardians_key<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    chain: &KelChain,
+    master: &dyn MasterSigner,
+    clock: &dyn Clock,
+    random: &dyn Random,
+) -> Result<Multikey, ClientError> {
+    let request = master_record_request(
+        executor,
+        vault,
+        did,
+        chain,
+        Sealer::Words(master),
+        "GET",
+        b"",
+        clock,
+        random,
+    )
+    .await?;
+    executor
+        .record_with(&request)
+        .await?
+        .and_then(|stored| stored.record.guardians_key)
+        .ok_or_else(|| RecordError::NoEntry(GUARDIANS_ENTRY.into()).into())
 }
 
 /// A refused record as the client's error: a version under the mark is a rolled back record.
@@ -870,6 +989,17 @@ pub async fn write_if<R: ExecutorRpc>(
     .map(|written| written.version)
 }
 
+/// The guardians key a master-signed write of [`write_inner`] asks for.
+#[derive(Clone, Copy)]
+pub(crate) enum GuardiansWrite<'a> {
+    /// The one the record names; a stale one is attested again.
+    Keep,
+    /// This one, over any other: the key a guardian setup just made.
+    Replace(&'a Multikey),
+    /// None: a recovery clears it, since its secret is known to the guardians.
+    Drop,
+}
+
 /// The recovery key a master-signed write of [`write_checked`] asks for. Each attempt decides on
 /// the version it builds on. A stale pair is attested again whichever it is.
 #[derive(Clone, Copy)]
@@ -913,21 +1043,53 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
     check: Precondition<'_>,
     random: &dyn Random,
 ) -> Result<Written, ClientError> {
+    write_inner(
+        executor,
+        vault,
+        did,
+        reader,
+        changes,
+        wanted,
+        GuardiansWrite::Keep,
+        check,
+        random,
+    )
+    .await
+}
+
+/// [`write_checked`] with `guardians` for the record's guardians key: a master-signed write
+/// installs, replaces or drops it, as it does the recovery key.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_inner<R: ExecutorRpc>(
+    executor: &ViaExecutor<R>,
+    vault: &dyn Vault,
+    did: &str,
+    reader: &Reader<'_>,
+    changes: &[Change],
+    wanted: RecoveryWrite<'_>,
+    guardians: GuardiansWrite<'_>,
+    check: Precondition<'_>,
+    random: &dyn Random,
+) -> Result<Written, ClientError> {
     for _ in 0..MAX_WRITES {
         let mut chain = write_log(executor, vault, did, reader).await?;
         let found = newest(executor, vault, did, &mut chain, reader, random).await?;
-        let (version, base, carried, stored_key) = match found {
+        let (version, base, carried, stored_key, carried_g, stored_g) = match found {
             Newest::Opened(opened) => (
                 opened.version + 1,
                 Some(opened.record),
                 opened.recovery,
                 opened.recovery_key,
+                opened.guardians,
+                opened.guardians_key,
             ),
             // Nothing of a refused version is used: no record to build on.
             Newest::Distrusted {
                 version,
                 recovery,
                 stale,
+                guardians: distrusted_g,
+                guardians_stale,
                 ..
             } => {
                 // A stale pair's key is only the distrusted writer's word: it is never
@@ -937,9 +1099,15 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
                 {
                     return Err(ClientError::RecoveryNeedsReattest);
                 }
-                (version + 1, None, recovery, None)
+                if guardians_stale
+                    && (matches!(reader, Reader::Executor)
+                        || matches!(guardians, GuardiansWrite::Keep))
+                {
+                    return Err(ClientError::GuardiansNeedReattest);
+                }
+                (version + 1, None, recovery, None, distrusted_g, None)
             }
-            Newest::Missing => (1, None, None, None),
+            Newest::Missing => (1, None, None, None, None, None),
         };
         check(base.as_ref(), &chain)?;
         // With no record to build on, the next one starts with this device. A write of a
@@ -992,6 +1160,10 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
                 if stored_key.is_some() && carried.is_none() {
                     return Err(ClientError::RecoveryNeedsReattest);
                 }
+                // The guardians key waits the same way.
+                if stored_g.is_some() && carried_g.is_none() {
+                    return Err(ClientError::GuardiansNeedReattest);
+                }
                 // The executor's device key signs it (`identity.recordPut` with an empty
                 // `sig`); a device write carries the still attested recovery key unchanged,
                 // or none.
@@ -1002,7 +1174,10 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
                     &chain,
                     version,
                     &record,
-                    carried,
+                    Specials {
+                        recovery: carried,
+                        guardians: carried_g,
+                    },
                     key_id,
                     &mut RandomRng(random),
                 )?;
@@ -1041,11 +1216,31 @@ pub(crate) async fn write_checked<R: ExecutorRpc>(
                     }
                     None => carried,
                 };
+                // The guardians key goes the same way under its own attestation; a drop
+                // leaves none.
+                let attest_g = match (&carried_g, guardians) {
+                    (_, GuardiansWrite::Drop) => None,
+                    (Some(kept), GuardiansWrite::Replace(key)) if *key != kept.key => Some(key),
+                    (Some(_), _) => None,
+                    (None, GuardiansWrite::Replace(key)) => Some(key),
+                    (None, GuardiansWrite::Keep) => stored_g.as_ref(),
+                };
+                let guardians_pair = match (guardians, attest_g) {
+                    (GuardiansWrite::Drop, _) => None,
+                    (_, Some(key)) => {
+                        let seen = vault.record_seen(chain.id())?;
+                        Some(attest_guardians_key(&chain, key.clone(), &seen, master)?)
+                    }
+                    (_, None) => carried_g,
+                };
                 let sealed = seal_record(
                     &chain,
                     version,
                     &record,
-                    recovery,
+                    Specials {
+                        recovery,
+                        guardians: guardians_pair,
+                    },
                     master,
                     &mut RandomRng(random),
                 )?;

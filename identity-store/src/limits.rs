@@ -36,6 +36,26 @@ pub(crate) fn take_identity_write(
     take(conn, &format!("identity:{scid}"), burst, refill, now)
 }
 
+/// Takes one post of a pending event (`guard` or `recover`) of `scid` at `now` from the
+/// identity's pending bucket: its own, the size and rate of the identity bucket, so a flood of
+/// pending posts does not use the tokens of the identity's other writes. Format 2 only.
+#[cfg(feature = "format-2")]
+pub(crate) fn take_pending_post(
+    conn: &Connection,
+    settings: &Settings,
+    scid: &str,
+    now: u64,
+) -> Result<(), ApiError> {
+    let burst = u64::from(settings.identity_burst).max(1);
+    take(
+        conn,
+        &format!("pending:{scid}"),
+        burst,
+        settings.identity_refill_s.max(1),
+        now,
+    )
+}
+
 /// Takes one token of `bucket`, which holds `burst` and gains one per `refill` seconds.
 fn take(
     conn: &Connection,

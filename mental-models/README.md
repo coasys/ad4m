@@ -80,6 +80,7 @@ Beside agents, languages and perspectives, the executor holds AI, SFU, Holochain
         - [Master key](agents/identity/person-identity/master-key/README.md)
           - [Rotation](agents/identity/person-identity/master-key/rotation.md)
           - [Restore](agents/identity/person-identity/master-key/restore.md)
+          - [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
           - [Copies](agents/identity/person-identity/master-key/copies.md)
       - [Key login](agents/identity/key-login.md)
     - [Executor](agents/executor/README.md)

@@ -165,8 +165,14 @@ impl Drop for Opened {
     fn drop(&mut self) {
         match &mut self.0.body {
             // A `MasterSecret` wipes itself when it drops.
-            InboxBody::Master { .. } => {}
+            InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
+            // Signed terms and a credential: nothing secret.
+            InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {}
         }
     }
 }
@@ -708,11 +714,35 @@ impl IdentityService {
         };
         let scid = match &opened.0.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
+            InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {
+                drop(opened);
+                log::error!(
+                    "identity: a relationship or discovery message arrived in the pre-join inbox ({}); \
+                     it is dropped",
+                    message.id
+                );
+                self.ack_pre(read, &message.id).await;
+                return Taken::Nothing;
+            }
             InboxBody::Master { .. } => {
                 drop(opened);
                 log::error!(
                     "identity: a master key arrived in the pre-join inbox ({}); a master key \
                      never travels before a device joins, so it is dropped",
+                    message.id
+                );
+                self.ack_pre(read, &message.id).await;
+                return Taken::Nothing;
+            }
+            InboxBody::PendingNotice { .. } => {
+                drop(opened);
+                log::error!(
+                    "identity: a pending notice arrived in the pre-join inbox ({}); the store \
+                     writes notices to joined inboxes only, so it is dropped",
                     message.id
                 );
                 self.ack_pre(read, &message.id).await;

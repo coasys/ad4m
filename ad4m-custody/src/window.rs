@@ -16,6 +16,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("identity_open", MAIN),
     ("identity_public_state", MAIN),
     ("identity_forget_unlinked", MAIN),
+    // The credentials of the private record, and the two calls that write one or a guardian's
+    // share to it. They carry no secret: the record is opened in the custody host.
+    ("identity_credentials", MAIN),
+    ("identity_keep_credential", MAIN),
+    ("identity_accept_share", MAIN),
     // Only the identity window runs a flow.
     ("identity_flow_start", IDENTITY),
     ("identity_flow_step", IDENTITY),
@@ -188,6 +193,14 @@ mod tests {
         assert!(require("identity_public_state", MAIN).is_ok());
         assert!(require("identity_forget_unlinked", MAIN).is_ok());
         assert!(require("identity_forget_unlinked", IDENTITY).is_err());
+        for command in [
+            "identity_credentials",
+            "identity_keep_credential",
+            "identity_accept_share",
+        ] {
+            assert!(require(command, MAIN).is_ok());
+            assert!(require(command, IDENTITY).is_err());
+        }
         assert!(require("identity_flow_start", IDENTITY).is_ok());
         // The chrome cannot run a flow, and the identity window cannot open another one.
         for command in [

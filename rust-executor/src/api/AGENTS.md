@@ -212,7 +212,7 @@ the guard checked:
 
 <!-- guard-table:start (generated from the handler map) -->
 
-272 methods: Cap 88, CapAnyPointer 3, Executor 42, Open 12, Operator 52, Owns 66, UserLoginOrOperator 1, UserOrOperator 8. Local only (the operator on this machine): 22.
+288 methods: Cap 89, CapAnyPointer 3, Executor 42, Open 12, Operator 53, Owns 69, UserLoginOrOperator 1, UserOrOperator 19. Local only (the operator on this machine): 23.
 
 | Method | Guard |
 |---|---|
@@ -307,12 +307,19 @@ the guard checked:
 | `hosting.wallet` | `Executor(runtime.hosting:READ)` |
 | `hosting.walletHistory` | `Executor(runtime.hosting:READ)` |
 | `identity.acceptJoin` | `Operator`, local only |
+| `identity.approveRecovery` | `Operator`, local only |
 | `identity.cancelJoin` | `Operator`, local only |
+| `identity.cancelPending` | `UserOrOperator(agent:UPDATE)` |
 | `identity.claimOffer` | `UserOrOperator(agent:UPDATE)` |
 | `identity.cosignIncept` | `UserOrOperator(agent:SIGN)` |
 | `identity.custodyStatus` | `Operator`, local only |
 | `identity.deleteRequest` | `UserOrOperator(agent:UPDATE)` |
 | `identity.devices` | `Cap(agent:READ)` |
+| `identity.discoveryAsk` | `UserOrOperator(agent:UPDATE)` |
+| `identity.discoveryAsks` | `UserOrOperator(agent:READ)` |
+| `identity.discoveryConsent` | `UserOrOperator(agent:READ)` |
+| `identity.discoveryReceive` | `UserOrOperator(agent:UPDATE)` |
+| `identity.discoverySetConsent` | `UserOrOperator(agent:UPDATE)` |
 | `identity.endPrepared` | `Operator`, local only |
 | `identity.inbox` | `Operator`, local only |
 | `identity.inboxAck` | `Operator`, local only |
@@ -323,6 +330,8 @@ the guard checked:
 | `identity.log` | `Cap(agent:READ)` |
 | `identity.offers` | `Cap(agent:READ)` |
 | `identity.openOffer` | `Cap(agent:UPDATE)` |
+| `identity.pending` | `UserOrOperator(agent:READ)` |
+| `identity.postPending` | `UserOrOperator(agent:UPDATE)` |
 | `identity.postRequest` | `UserOrOperator(agent:UPDATE)` |
 | `identity.prepareDevice` | `Operator`, local only |
 | `identity.publish` | `UserOrOperator(agent:UPDATE)` |
@@ -336,6 +345,10 @@ the guard checked:
 | `identity.status` | `Cap(agent:READ)` |
 | `identity.unlinkSelf` | `UserLoginOrOperator(agent:UPDATE)` |
 | `identity.unwrapRecordKey` | `Operator`, local only |
+| `identity.vrcCheck` | `Cap(agent:READ)` |
+| `identity.vrcOffer` | `UserOrOperator(agent:UPDATE)` |
+| `identity.vrcPropose` | `UserOrOperator(agent:UPDATE)` |
+| `identity.vrcReceive` | `UserOrOperator(agent:UPDATE)` |
 | `language.all` | `Cap(language:READ)` |
 | `language.applyTemplate` | `Cap(language:CREATE)` |
 | `language.applyTemplateLocal` | `Cap(language:CREATE)` |
@@ -345,14 +358,17 @@ the guard checked:
 | `language.remove` | `Executor(language:DELETE)` |
 | `language.source` | `Cap(language:READ)` |
 | `language.writeSettings` | `Executor(language:UPDATE)` |
+| `neighbourhood.admissionRule` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.hasTelepresence` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.join` | `Cap(neighbourhood:READ)` |
 | `neighbourhood.onlineAgents` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.otherAgents` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.ownOnlineStatus` | `Owns(Perspective uuid, neighbourhood:READ)` |
 | `neighbourhood.publish` | `Owns(Perspective perspectiveUuid or perspectiveUUID, neighbourhood:CREATE)` |
+| `neighbourhood.requestAdmission` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `neighbourhood.sendBroadcast` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `neighbourhood.sendSignal` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
+| `neighbourhood.setAdmissionRule` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `neighbourhood.setOnlineStatus` | `Owns(Perspective uuid, neighbourhood:UPDATE)` |
 | `perspective.acceptFlowProposal` | `Owns(Perspective uuid, perspective:UPDATE)` |
 | `perspective.acceptInterpretation` | `Owns(Perspective uuid, perspective:UPDATE)` |

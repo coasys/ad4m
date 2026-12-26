@@ -34,6 +34,10 @@ required-features = ["generate_snapshot"]
 [features]
 default = []
 generate_snapshot = []  # Feature flag for snapshot generation mode
+# Key log format `coasys/2` (social recovery; spike): the executor folds and accepts logs with
+# `guard` and `recover`. Without it such a log is a later format (`newerFormat` in
+# `identity.status`).
+format-2 = ["ad4m-identity-core/format-2"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

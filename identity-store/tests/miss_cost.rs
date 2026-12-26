@@ -85,6 +85,7 @@ async fn a_miss_on_a_full_rotation_log() {
             salt: alice.salt(i),
             next: Some(alice.next(i + 1)),
             unlink: Vec::new(),
+            recovery: None,
         };
         let event = next_event(
             events.last().unwrap(),
@@ -149,6 +150,7 @@ async fn a_rival_at_the_head_of_a_held_full_rotation_log_that_does_not_replay() 
             salt: alice.salt(i),
             next: Some(alice.next(i + 1)),
             unlink: Vec::new(),
+            recovery: None,
         };
         let event = next_event(
             events.last().unwrap(),

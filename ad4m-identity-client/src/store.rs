@@ -91,8 +91,8 @@ use std::rc::Rc;
 use ad4m_hash_chain::{canonical_json, encode_proof_value, hash_bytes, Multikey};
 use ad4m_identity_core::build::{cosign, Signer};
 use ad4m_identity_core::inbox::{
-    check_payload, pre_address, sign_pre_auth, Accept, InboxAddress, InboxBody, InboxError,
-    InboxPayload, PreInboxAuth,
+    check_notice, check_payload, pre_address, sign_pre_auth, Accept, InboxAddress, InboxBody,
+    InboxError, InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
     decode_secret, make_claim, match_code, CodeChain, DeviceString, OfferString, Scanned, ShownBy,
@@ -139,7 +139,10 @@ const MAX_INBOX_ROUND_BYTES: usize =
     INBOX_PAGES_PER_ROUND * ad4m_ldk::identity::MAX_INBOX_PAGE_BYTES;
 /// The calls that sign with this device's keys or write at the store, a caller's signed
 /// request passed on included.
-const SIGNS_OR_COMMITS: [&str; 11] = [
+const SIGNS_OR_COMMITS: [&str; 14] = [
+    "identity.approveRecovery",
+    "identity.postPending",
+    "identity.cancelPending",
     "identity.cosignIncept",
     "identity.publish",
     "identity.openOffer",
@@ -1644,6 +1647,25 @@ impl ViaStore {
                         let kind = match &payload.body {
                             InboxBody::Master { .. } => "master",
                             InboxBody::OfferTicket { .. } => "offer-ticket",
+                            // A notice reaches the user only when a store key this phone
+                            // trusts signed it; with no such key it is not listed.
+                            InboxBody::PendingNotice { .. } => {
+                                let noticed = check_notice(
+                                    &payload,
+                                    &self.device.key(),
+                                    &self.endpoint.keys,
+                                    self.clock.now(),
+                                );
+                                if noticed.is_err() {
+                                    continue;
+                                }
+                                "pending-notice"
+                            }
+                            InboxBody::VrcProposal(_) => "vrc-proposal",
+                            InboxBody::VrcAccept { .. } => "vrc-accept",
+                            InboxBody::DiscoveryAsk { .. } => "discovery-ask",
+                            InboxBody::DiscoveryAnswer { .. } => "discovery-answer",
+                            InboxBody::DiscoveryRoute { .. } => "discovery-route",
                         };
                         entries.push(json!({
                             "id": id,
@@ -1742,7 +1764,15 @@ impl ViaStore {
         };
         let scid = match &payload.body {
             InboxBody::OfferTicket(ticket) => ticket.scid.clone(),
-            InboxBody::Master { .. } => {
+            // A pre-join address holds linking messages only: a master key never travels
+            // before a device joins, and the store writes its notices to joined inboxes only.
+            InboxBody::Master { .. }
+            | InboxBody::PendingNotice { .. }
+            | InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {
                 self.ack_pre(pre, &id).await;
                 return Ok(None);
             }
@@ -2078,6 +2108,93 @@ impl ViaStore {
         }
     }
 
+    /// `identity.pending`: `GET /v1/logs/{scid}/pending` signed by `device`.
+    async fn pending(&self) -> Result<Value, RpcError> {
+        let position = self.position().await?;
+        let path = format!("/v1/logs/{}/pending", position.scid);
+        let (status, body) = self.as_device(&position, "GET", &path, None).await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &body));
+        }
+        serde_json::from_slice(&body).map_err(|e| bad_reply(format!("the store served {e}")))
+    }
+
+    /// `identity.postPending`: `POST /v1/logs/{scid}/pending` with the raw event. The store
+    /// takes it with no signature and checks the event itself.
+    async fn post_pending(&self, params: &Value) -> Result<Value, RpcError> {
+        let event = event_of(&params["event"])?;
+        let scid = event.scid.clone();
+        let bytes = body_bytes(&params["event"])?;
+        let (status, body) = self
+            .send(
+                "POST",
+                &format!("/v1/logs/{scid}/pending"),
+                Some(bytes),
+                Auth::None,
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &body));
+        }
+        serde_json::from_slice(&body).map_err(|e| bad_reply(format!("the store served {e}")))
+    }
+
+    /// `identity.cancelPending`: `POST` to the caller request's own signed `path`, which the
+    /// current master key signed.
+    async fn cancel_pending(&self, params: &Value) -> Result<Value, RpcError> {
+        let request = signed_request_of(&params["request"])?;
+        let (status, body) = self
+            .send("POST", &request.req.path, None, Auth::Request(&request))
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &body));
+        }
+        serde_json::from_slice(&body).map_err(|e| bad_reply(format!("the store served {e}")))
+    }
+
+    /// `identity.approveRecovery`: this device approves the `recover` of `owner`, signed by
+    /// its device key at the head of its own identity's log.
+    async fn approve_recovery(&self, params: &Value) -> Result<Value, RpcError> {
+        let ask: crate::executor::ApprovalRequest = serde_json::from_value(params.clone())
+            .map_err(|e| bad_request(format!("the approval request: {e}")))?;
+        let position = self.position().await?;
+        let owner = scid_of(&ask.owner)
+            .ok_or_else(|| bad_request(format!("{} is not a did:scid:coasys:1", ask.owner)))?;
+        let (owner_chain, _) = self.chain(owner).await?;
+        if owner_chain.head().hash != ask.prev {
+            return Err(error(409, "the log of the owner is at another head"));
+        }
+        if ask.vrc.partner_of(&position.did) != Some(ask.owner.as_str()) {
+            return Err(bad_request(
+                "the credential does not link this identity and the owner",
+            ));
+        }
+        if !ad4m_identity_core::vrc::is_nonce(&ask.nonce) {
+            return Err(bad_request("the nonce is not 16 bytes of base58btc"));
+        }
+        let guardian_head = ad4m_identity_core::GuardianHead {
+            seq: position.head.seq,
+            hash: position.head.hash.clone(),
+        };
+        let statement = ad4m_identity_core::recovery::approval_statement(
+            &owner_chain,
+            &position.did,
+            &guardian_head,
+            &ask.new_master,
+            &ask.next,
+            &ask.nonce,
+            &ask.vrc,
+        );
+        let approval = ad4m_identity_core::recovery::sign_approval(
+            &statement,
+            &position.key_id,
+            ask.vrc.clone(),
+            &*self.device,
+        )
+        .map_err(|e| internal(e.to_string()))?;
+        serde_json::to_value(approval).map_err(|e| internal(e.to_string()))
+    }
+
     /// `identity.keyOwner`: `GET /v1/keys/{key}` — the key index's identity of a key.
     async fn key_owner(&self, params: &Value) -> Result<Value, RpcError> {
         let key = params["key"].as_str().unwrap_or_default();
@@ -2115,8 +2232,14 @@ impl Drop for Opened {
     fn drop(&mut self) {
         match &mut self.0.body {
             // A `MasterSecret` wipes itself when it drops.
-            InboxBody::Master { .. } => {}
+            InboxBody::Master { .. } | InboxBody::PendingNotice { .. } => {}
             InboxBody::OfferTicket(ticket) => ticket.s.zeroize(),
+            // Signed terms and a credential: nothing secret.
+            InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => {}
         }
     }
 }
@@ -2188,6 +2311,10 @@ impl ExecutorRpc for ViaStore {
             "identity.postRequest" => self.post_request(&params).await,
             "identity.deleteRequest" => self.delete_request(&params).await,
             "identity.keyOwner" => self.key_owner(&params).await,
+            "identity.pending" => self.pending().await,
+            "identity.postPending" => self.post_pending(&params).await,
+            "identity.cancelPending" => self.cancel_pending(&params).await,
+            "identity.approveRecovery" => self.approve_recovery(&params).await,
             // The phone keeps no log cache to drop; it forgets the head it accepted for the
             // one identity named, as the executor drops that identity's accepted head.
             "identity.resetLog" => {

@@ -20,6 +20,10 @@ default = []
 # Lets a sealed item name an Argon2id cost below the floor `seal::open` otherwise refuses, so the
 # end-to-end test (tests/live.rs) does not spend seconds per unlock. Never in an app build.
 cheap-kdf = []
+# Key log format 2: guardians and `recover`. The guardian steps (`service/guardian_steps.rs`) build
+# events of that format; a log folded without this feature refuses them, so the end-to-end test
+# of those steps needs it.
+format-2 = ["ad4m-identity-client/format-2", "ad4m-identity-core/format-2"]
 
 [dependencies]
 # The master-key flows (create, link, revoke), the Vault trait and the executor's identity calls.
@@ -74,6 +78,14 @@ async-trait = "0.1"
 # `net`: the fake vouching service the email-check tests serve on a local port.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util", "net"] }
 sha2 = "0.10"
+# The guardian steps' tests run a real identity store in process, as `ad4m-identity-client`'s
+# recovery tests do. The store links no executor (`tests/boundary.rs` checks).
+ad4m-identity-client = { path = "../ad4m-identity-client", features = ["ws", "store", "test-vault"] }
+identity-store = { path = "../identity-store", features = ["format-2", "test-clock"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1.5"
+ed25519-dalek = "2.2.0"
 
 [lints]
 workspace = true
