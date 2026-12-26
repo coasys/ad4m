@@ -17,4 +17,11 @@ inviteSecret: string | null,
  * attempt that got the handle may replace a pending record before it expires, so an
  * offer replayed by someone else cannot cancel a join in progress.
  */
-joinHandle?: string, };
+joinHandle?: string, 
+/**
+ * The platform's entitlement token for the person's account (`GET /v1/entitlement`). A host
+ * that is configured with the platform's keys and no billing service refuses a join
+ * without a valid one (`entitlement-required`); a host that asks the platform itself, or
+ * asks for none, ignores it.
+ */
+entitlement?: string, };

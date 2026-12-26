@@ -267,6 +267,18 @@ pub struct Ad4mConfig {
     /// The config file's `host` section, seeded into the host policy at start.
     #[serde(default)]
     pub host: Option<crate::hosting::policy::HostConfigSection>,
+    /// The platform's public keys for entitlement tokens, as a JWK Set (RFC 7517): the object
+    /// itself, or its JSON text (what `ENTITLEMENT_JWKS` gives). Set, `host.join` admits only
+    /// a person whose account has a current entitlement (`hosting::entitlement_gate`); unset,
+    /// the executor asks for none. Public keys, so no secret.
+    #[serde(default)]
+    pub entitlement_jwks: Option<serde_json::Value>,
+    /// Base URL of the platform's billing service (env `BILLING_URL`). With `entitlement_jwks`
+    /// and `internal_api_token` set, this executor is one hosted account's instance: it fetches
+    /// that account's entitlement from `<billing_url>/v1/internal/entitlement` and
+    /// `host.join` uses it instead of a presented token.
+    #[serde(default)]
+    pub billing_url: Option<String>,
     /// Seconds one request-driven SPARQL evaluation may run before it is
     /// stopped (default 30). Covers `perspective.querySparql`,
     /// `perspective.modelQuery`, live-query opening and their re-checks.
@@ -333,6 +345,18 @@ impl Ad4mConfig {
             self.snapshot_interval_secs = std::env::var("SNAPSHOT_INTERVAL_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok());
+        }
+        if self.entitlement_jwks.is_none() {
+            // Kept as text when it is not JSON: the gate refuses to start on it, loudly.
+            self.entitlement_jwks = std::env::var("ENTITLEMENT_JWKS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(serde_json::Value::String);
+        }
+        if self.billing_url.is_none() {
+            self.billing_url = std::env::var("BILLING_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty());
         }
         if self.internal_api_token.is_none() {
             self.internal_api_token = Secret::non_empty(std::env::var("INTERNAL_API_TOKEN").ok());
@@ -853,6 +877,8 @@ impl Ad4mConfig {
             snapshot_interval_secs: None,
             internal_api_token: None,
             host: None,
+            entitlement_jwks: None,
+            billing_url: None,
         }
     }
 }

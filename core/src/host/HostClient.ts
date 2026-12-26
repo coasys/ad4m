@@ -67,18 +67,24 @@ export class HostClient {
      * Answers at once with a handle: poll `joinStatus` until `active`. To retry a join that is
      * still pending, pass the handle the earlier attempt got as `joinHandle`: the host replaces a
      * pending join before it expires only for the attempt that holds its handle.
+     * `entitlement` is the platform's entitlement token of the person's account (`GET
+     * /v1/entitlement`): a host that is configured with the platform's keys refuses a join
+     * without a valid one (`entitlement-required`, `entitlement-invalid`, `entitlement-refused`);
+     * other hosts ignore it.
      */
     async join(
         didScid: string,
         offer: string,
         inviteSecret?: string,
         joinHandle?: string,
+        entitlement?: string,
     ): Promise<JoinResult> {
         return this.#api().call("host.join", {
             didScid,
             offer,
             inviteSecret: inviteSecret ?? null,
             joinHandle: joinHandle ?? null,
+            entitlement: entitlement ?? null,
         });
     }
 
