@@ -35,6 +35,7 @@ use crate::types::RequestContext;
 use super::auth::AppState;
 use super::event_interest;
 use super::ws_handler::{HandlerMap, WsRpcError};
+use super::ws_limits::{AnonymousSlot, SocketLimits, PRE_AUTH_MAX_MESSAGE_BYTES};
 
 /// Per-connection registry of in-flight request ids → cancellation
 /// tokens.  A client cancels an in-flight request by sending
@@ -68,6 +69,7 @@ pub async fn ws_rpc(
     State(state): State<AppState>,
     Query(query): Query<WsAuthQuery>,
     axum::extract::Extension(handler_map): axum::extract::Extension<Arc<HandlerMap>>,
+    axum::extract::Extension(limits): axum::extract::Extension<Arc<SocketLimits>>,
     reach: ListenerReach,
     headers: axum::http::HeaderMap,
     connect: Option<PeerExtension>,
@@ -94,13 +96,29 @@ pub async fn ws_rpc(
         None => "-".to_string(),
     };
     let client = (remote != "-").then(|| remote.clone());
+    // A socket without a token may send small frames only, whatever else it does: the size
+    // is checked by the WebSocket library before the frame is parsed.
+    let before_auth = |ws: WebSocketUpgrade| {
+        ws.max_message_size(PRE_AUTH_MAX_MESSAGE_BYTES)
+            .max_frame_size(PRE_AUTH_MAX_MESSAGE_BYTES)
+    };
     match connection_context(&token, &state.admin_credential, reach, peer, client)
         .map(|ctx| with_origin(ctx, header_origin))
     {
-        Ok(ctx) => ws.on_upgrade(move |socket| handle_ws(socket, handler_map, ctx, remote, origin)),
+        Ok(ctx) if ctx.session.is_authenticated() => ws.on_upgrade(move |socket| {
+            handle_ws(socket, handler_map, ctx, remote, origin, limits, None)
+        }),
+        Ok(ctx) => match limits.admit_anonymous(&remote) {
+            Ok(slot) => before_auth(ws).on_upgrade(move |socket| {
+                handle_ws(socket, handler_map, ctx, remote, origin, limits, Some(slot))
+            }),
+            Err(refusal) => before_auth(ws).on_upgrade(move |socket| {
+                close_refused(socket, CLOSE_TRY_AGAIN_LATER, refusal.reason().to_string())
+            }),
+        },
         Err(e) => {
             let code = e.close_code();
-            ws.on_upgrade(move |socket| close_refused(socket, code, e.to_string()))
+            before_auth(ws).on_upgrade(move |socket| close_refused(socket, code, e.to_string()))
         }
     }
 }
@@ -357,6 +375,9 @@ async fn handle_ws(
     ctx: Arc<RequestContext>,
     remote: String,
     origin: String,
+    limits: Arc<SocketLimits>,
+    // Held until the socket ends: the socket's place among those without a token.
+    _slot: Option<AnonymousSlot>,
 ) {
     let opened = Instant::now();
     crate::call_diag!(
@@ -377,6 +398,7 @@ async fn handle_ws(
 
     let mut conn = Connection::new(handler_map, ctx.clone(), tx);
     conn.origin = origin;
+    conn.parse_budget = Some(limits.parse_budget());
     let stats = conn.stats.clone();
     // An anonymous socket (no token, for example on an executor that has an admin credential)
     // gets no events: a stream that never yields. The stream carries the updates of the live
@@ -395,6 +417,7 @@ async fn handle_ws(
     // ── Writer task ─────────────────────────────────────────────────────
     let liveness = Arc::new(std::sync::Mutex::new(Liveness::new(Instant::now())));
     let session_over = conn.session_over.clone();
+    let too_big = CancellationToken::new();
     let mut write_handle = tokio::spawn(write_to(
         ws_sink,
         rx,
@@ -403,6 +426,7 @@ async fn handle_ws(
         WriterDiag {
             stats: stats.clone(),
             ctx: Some(ctx.clone()),
+            too_big: too_big.clone(),
         },
     ));
 
@@ -411,6 +435,7 @@ async fn handle_ws(
     let ended = Arc::new(std::sync::Mutex::new(None::<(String, String, String)>));
     let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let note_end = ended.clone();
+    let note_too_big = too_big.clone();
     // Text frames until the socket closes, errors or goes silent; pongs, pings
     // and binary frames count as heard and are skipped.
     let incoming = until_silent(ws_stream, liveness, silent.clone())
@@ -425,7 +450,14 @@ async fn handle_ws(
                         .as_ref()
                         .map_or(String::new(), |f| f.reason.to_string()),
                 )),
-                Err(e) => Some(("error".to_string(), "1006".to_string(), e.to_string())),
+                Err(e) => {
+                    // The library refuses a frame above the socket's limit before it
+                    // reads the frame's payload.
+                    if e.to_string().contains("Message too long") {
+                        note_too_big.cancel();
+                    }
+                    Some(("error".to_string(), "1006".to_string(), e.to_string()))
+                }
                 Ok(_) => None,
             };
             let more = end.is_none();
@@ -493,11 +525,20 @@ async fn handle_ws(
     );
 }
 
-/// What the writer needs for the connection's log lines.
+/// What the writer needs for the connection's log lines, and the signal that the reader
+/// refused a frame for its size.
+#[derive(Default)]
 pub(crate) struct WriterDiag {
     pub(crate) stats: Arc<ConnStats>,
     pub(crate) ctx: Option<Arc<RequestContext>>,
+    /// Fires when the reader met a frame above the socket's size limit: the writer then
+    /// closes the socket with [`CLOSE_TOO_BIG`].
+    pub(crate) too_big: CancellationToken,
 }
+
+/// Close code for a socket whose client sent a frame above the size limit of the socket
+/// (RFC 6455 "message too big").
+pub(crate) const CLOSE_TOO_BIG: u16 = 1009;
 
 /// How often the executor sends its client a WebSocket ping. Every client answers
 /// one by itself, so a live client is heard from at least this often, once what
@@ -617,6 +658,15 @@ async fn write_to<S>(
                 let _ = sink.send(Message::Close(Some(token_ended_frame()))).await;
                 return;
             }
+            _ = diag.too_big.cancelled() => {
+                let _ = sink
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CLOSE_TOO_BIG,
+                        reason: "A frame is larger than this socket may send".into(),
+                    })))
+                    .await;
+                return;
+            }
             // Before the queue: with replies or events always waiting, a ping
             // would otherwise never go out. It fires at most once an interval.
             _ = ping.tick() => {
@@ -718,6 +768,9 @@ pub(crate) struct Connection {
     /// the slot frees only when the blocking evaluation has actually ended,
     /// not when the call's future ends.
     queries: Arc<tokio::sync::Semaphore>,
+    /// The listener's budget of bytes being parsed: a frame takes its size from it before it
+    /// becomes a JSON value. `None` for a connection built without a listener.
+    parse_budget: Option<Arc<tokio::sync::Semaphore>>,
     /// What the connection's log lines count (`[call-diag]`).
     pub(crate) stats: Arc<ConnStats>,
 }
@@ -757,6 +810,7 @@ impl Connection {
             queries: Arc::new(tokio::sync::Semaphore::new(
                 MAX_RUNNING_QUERIES_PER_CONNECTION,
             )),
+            parse_budget: None,
             stats: Default::default(),
         }
     }
@@ -770,6 +824,12 @@ impl Connection {
     pub(crate) async fn handle_text(&self, text: &str) {
         let tx = &self.tx;
         let received = Instant::now();
+
+        // Room for the frame's bytes among all frames being parsed.
+        let _room = match &self.parse_budget {
+            Some(budget) => Some(super::ws_limits::reserve_parse(budget, text.len()).await),
+            None => None,
+        };
 
         // Parse JSON
         let parsed: Value = match serde_json::from_str(text) {
@@ -1963,6 +2023,82 @@ mod socket_tests {
             "a socket without a token got an event"
         );
     }
+
+    /// A socket without a token may send frames up to a small size; a larger frame closes it
+    /// with 1009 (message too big) and the executor keeps answering other sockets.
+    #[tokio::test]
+    async fn a_socket_without_a_token_is_closed_by_a_frame_above_the_pre_auth_limit() {
+        let addr = start_server().await;
+        let mut anonymous = connect(addr, "").await;
+        // Under the limit: answered like any other request.
+        let small = call(&mut anonymous, "small", "agent.status").await;
+        assert_eq!(small["id"], "small");
+        // Above the limit, far below the size an authenticated socket may send.
+        let big =
+            json!({"id": "big", "type": "agent.status", "params": {"pad": "x".repeat(100 * 1024)}})
+                .to_string();
+        anonymous.send(WsMessage::Text(big.into())).await.unwrap();
+        let closed = close_within(&mut anonymous, Duration::from_secs(5)).await;
+        assert_eq!(closed.map(|(code, _)| code), Some(1009));
+
+        let mut probe = connect(addr, ADMIN).await;
+        let reply = call(&mut probe, "probe", "agent.status").await;
+        assert!(reply.get("result").is_some(), "{reply}");
+    }
+
+    /// An authenticated socket keeps the frame size it had: a frame above the pre-auth limit
+    /// is answered.
+    #[tokio::test]
+    async fn an_authenticated_socket_may_send_a_frame_above_the_pre_auth_limit() {
+        let addr = start_server().await;
+        let mut ws = connect(addr, ADMIN).await;
+        let reply = call_with(
+            &mut ws,
+            "big",
+            "agent.status",
+            json!({"pad": "x".repeat(100 * 1024)}),
+        )
+        .await;
+        assert!(reply.get("result").is_some(), "{reply}");
+    }
+
+    /// The sockets without a token that one client address may hold open at once. A socket
+    /// past it is closed with 1013 and a reason; sockets with a token are not counted.
+    #[tokio::test]
+    async fn a_socket_without_a_token_past_the_per_address_cap_is_refused() {
+        const PER_ADDRESS: usize = super::super::ws_limits::MAX_ANONYMOUS_SOCKETS_PER_ADDRESS;
+        let addr = start_server().await;
+        let mut held = Vec::new();
+        for _ in 0..PER_ADDRESS {
+            held.push(connect(addr, "").await);
+        }
+        let mut refused = connect(addr, "").await;
+        let closed = close_within(&mut refused, Duration::from_secs(5)).await;
+        let (code, reason) = closed.expect("a close frame for the socket past the cap");
+        assert_eq!(code, 1013);
+        assert!(reason.contains("without a token"), "{reason}");
+
+        let mut authenticated = connect(addr, ADMIN).await;
+        let reply = call(&mut authenticated, "a", "agent.status").await;
+        assert!(reply.get("result").is_some(), "{reply}");
+
+        // A slot freed by a close is usable again: a new socket stays open.
+        let first = held.remove(0);
+        drop(first);
+        let mut again = None;
+        for _ in 0..100 {
+            let mut ws = connect(addr, "").await;
+            if close_within(&mut ws, Duration::from_millis(100))
+                .await
+                .is_none()
+            {
+                again = Some(ws);
+                break;
+            }
+        }
+        let mut again = again.expect("a socket opens once a slot is free");
+        assert_eq!(call(&mut again, "x", "agent.status").await["id"], "x");
+    }
 }
 
 #[cfg(test)]
@@ -1982,6 +2118,7 @@ mod liveness_tests {
         WriterDiag {
             stats: Default::default(),
             ctx: None,
+            ..Default::default()
         }
     }
 
@@ -2195,6 +2332,7 @@ mod liveness_tests {
             WriterDiag {
                 stats: stats.clone(),
                 ctx: None,
+                ..Default::default()
             },
         ));
         // A large live-query result is queued, then the client's ping arrives.
@@ -2258,6 +2396,7 @@ mod liveness_tests {
             WriterDiag {
                 stats: stats.clone(),
                 ctx: None,
+                ..Default::default()
             },
         )
         .await;
@@ -2279,6 +2418,7 @@ mod liveness_tests {
             WriterDiag {
                 stats: stats.clone(),
                 ctx: None,
+                ..Default::default()
             },
         )
         .await;
