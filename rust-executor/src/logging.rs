@@ -170,8 +170,8 @@ pub fn init_cli_logging(log_config: Option<&std::collections::HashMap<String, St
 }
 
 /// Logging for an executor started with `--log-dir`: this run's lines go to
-/// `<dir>/executor-0.log` (`log_files`: the runs before rotate up, five kept, each file
-/// capped), one plain line per record: UTC time, level, target, message.
+/// `<dir>/executor-0.log` (`log_files`: when the file fills the kept files rotate up,
+/// five kept, each capped), one plain line per record: UTC time, level, target, message.
 pub fn init_file_logging(
     dir: &std::path::Path,
     log_config: Option<&std::collections::HashMap<String, String>>,

@@ -1,11 +1,13 @@
-//! The executor's own log files (`--log-dir`): one file per run, the newest runs kept, each
-//! file capped in size, and the newest lines read back for `runtime.logTail`.
+//! The executor's own log files (`--log-dir`): each file is capped in size, the
+//! newest files stay, and the newest lines are read back for `runtime.logTail`.
+//! A run whose file fills goes on in a new one — the index is the file's age,
+//! not the run's, so the parts of a run and whole runs age out alike:
 //!
 //! ```text
-//! <log_dir>/executor-0.log   this run
-//! <log_dir>/executor-1.log   the run before
+//! <log_dir>/executor-0.log   the file being written
+//! <log_dir>/executor-1.log   the file before it
 //! ...
-//! <log_dir>/executor-4.log   the oldest run kept
+//! <log_dir>/executor-4.log   the oldest file kept
 //! ```
 
 use std::fs::File;
@@ -13,22 +15,25 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The runs whose files stay: this one and the four before it.
-pub const KEPT_RUNS: usize = 5;
-/// A run's file stops growing here: a loop that logs without end cannot fill the disk.
+/// The files that stay: the one being written and the four before it.
+pub const KEPT_FILES: usize = 5;
+/// A file stops growing here; the lines past it open a new file. A loop that
+/// logs without end cannot fill the disk: the folder stays within
+/// [`KEPT_FILES`] × this.
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// The most lines `runtime.logTail` returns.
 pub const MAX_TAIL_LINES: usize = 2000;
-/// How far back from the end a tail reads: enough for [`MAX_TAIL_LINES`] long lines.
+/// How far back from the end a tail reads over all the files it spans: enough
+/// for [`MAX_TAIL_LINES`] long lines.
 const MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The file of the run `index` runs ago (0: this run).
+/// The file `index` files ago (0: the one being written).
 pub fn log_file(dir: &Path, index: usize) -> PathBuf {
     dir.join(format!("executor-{index}.log"))
 }
 
-/// Moves each kept run's file one index up and drops the oldest, so `executor-0.log` is free
-/// for a new run.
+/// Moves each kept file one index up and drops the oldest, so `executor-0.log`
+/// is free for a new file — at a run's start and each time the file fills.
 pub fn rotate(dir: &Path, keep: usize) -> io::Result<()> {
     if keep == 0 {
         return Ok(());
@@ -46,56 +51,80 @@ pub fn rotate(dir: &Path, keep: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// A run's log file: appends until [`MAX_FILE_BYTES`], then writes one line that says so and
-/// drops the rest of the run's lines.
+/// What a `LogFile` opens for every file. The log names users, DIDs and
+/// profiles: what this makes, only its owner reads.
+fn options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// The executor's log: appends to `executor-0.log` until [`MAX_FILE_BYTES`],
+/// then rotates the kept files one index up and goes on in a new one. A line is
+/// never split between files; a line longer than the limit alone fills its file
+/// past the limit.
 pub struct LogFile {
     file: File,
+    dir: PathBuf,
+    keep: usize,
     written: u64,
     max_bytes: u64,
-    capped: bool,
 }
 
 impl LogFile {
-    /// Makes `dir` if missing, rotates the runs before, and opens this run's file.
+    /// Makes `dir` if missing, rotates the files of before, and opens the new
+    /// file.
     pub fn open(dir: &Path) -> io::Result<LogFile> {
-        Self::open_with(dir, KEPT_RUNS, MAX_FILE_BYTES)
+        Self::open_with(dir, KEPT_FILES, MAX_FILE_BYTES)
     }
 
     fn open_with(dir: &Path, keep: usize, max_bytes: u64) -> io::Result<LogFile> {
         let mut folder = std::fs::DirBuilder::new();
         folder.recursive(true);
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        // The log names users, DIDs and profiles: what this makes, only its owner reads.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            use std::os::unix::fs::DirBuilderExt;
             folder.mode(0o700);
-            options.mode(0o600);
         }
         folder.create(dir)?;
         rotate(dir, keep)?;
-        let file = options.open(log_file(dir, 0))?;
+        let file = options().open(log_file(dir, 0))?;
         Ok(LogFile {
             file,
+            dir: dir.to_path_buf(),
+            keep,
             written: 0,
             max_bytes,
-            capped: false,
         })
+    }
+
+    /// Ends the current file and opens a new `executor-0.log`. The file being
+    /// written is renamed while held, which both unix and Windows allow on a
+    /// file this process opened, so a failed rotation leaves it in place for
+    /// the lines to come.
+    fn rotate(&mut self) -> io::Result<()> {
+        rotate(&self.dir, self.keep)?;
+        self.file = options().open(log_file(&self.dir, 0))?;
+        self.written = 0;
+        Ok(())
     }
 }
 
 impl Write for LogFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.capped {
-            return Ok(buf.len());
-        }
-        if self.written + buf.len() as u64 > self.max_bytes {
-            self.capped = true;
-            self.file.write_all(
-                b"[log size limit reached: the rest of this run is not written to this file]\n",
-            )?;
-            return Ok(buf.len());
+        // `buf` is one record — a line. A line that does not fit the rest of
+        // the file goes whole to a new one.
+        if self.written > 0 && self.written + buf.len() as u64 > self.max_bytes {
+            // A failed rotation (a full disk, a read-only folder) is not the
+            // end of the log: the line goes to the file as it is — it grows
+            // past the limit rather than lose the line — and the next write
+            // tries again.
+            let _ = self.rotate();
         }
         self.file.write_all(buf)?;
         self.written += buf.len() as u64;
@@ -120,27 +149,50 @@ pub fn log_dir() -> Option<&'static Path> {
     LOG_DIR.get().map(PathBuf::as_path)
 }
 
-/// The newest `lines` lines (at most [`MAX_TAIL_LINES`]) of this run's file in `dir`, oldest
-/// first. Reads at most the last 4 MiB of the file.
+/// The newest `lines` lines (at most [`MAX_TAIL_LINES`]) of the kept files in
+/// `dir`, oldest first. Reads at most the last [`MAX_TAIL_BYTES`] over them
+/// all: when the newest file is smaller, the window reaches into the files
+/// before it.
 pub fn tail(dir: &Path, lines: usize) -> io::Result<Vec<String>> {
     let lines = lines.min(MAX_TAIL_LINES);
     if lines == 0 {
         return Ok(Vec::new());
     }
-    let mut file = File::open(log_file(dir, 0))?;
-    let size = file.metadata()?.len();
-    let start = size.saturating_sub(MAX_TAIL_BYTES);
-    // From the byte before the window, so a first line that starts at the window is whole.
-    file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    // A read that starts inside the file may start inside a line: drop up to its end.
-    let window = match (start > 0, bytes.iter().position(|b| *b == b'\n')) {
-        (false, _) => &bytes[..],
-        (true, Some(end)) => &bytes[end + 1..],
-        (true, None) => &[][..],
-    };
-    let text = String::from_utf8_lossy(window);
+    // Newest file first: the budget fills towards the older ones.
+    let mut remaining = MAX_TAIL_BYTES;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    for index in 0..KEPT_FILES {
+        if remaining == 0 {
+            break;
+        }
+        // A missing file is skipped: a gap between rotations, or fewer files.
+        let mut file = match File::open(log_file(dir, index)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let size = file.metadata()?.len();
+        let start = size.saturating_sub(remaining);
+        // From the byte before the window, so a first line that starts at the
+        // window is whole.
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        remaining = remaining.saturating_sub(bytes.len() as u64);
+        // A read that starts inside the file may start inside a line: drop up
+        // to its end. Every file after the oldest one read starts at a line's
+        // start: a line is never split between files.
+        if start > 0 {
+            bytes = match bytes.iter().position(|b| *b == b'\n') {
+                Some(end) => bytes[end + 1..].to_vec(),
+                None => Vec::new(),
+            };
+        }
+        chunks.push(bytes);
+    }
+    chunks.reverse();
+    let window = chunks.concat();
+    let text = String::from_utf8_lossy(&window);
     let all: Vec<&str> = text.lines().collect();
     let from = all.len().saturating_sub(lines);
     Ok(all[from..].iter().map(|line| line.to_string()).collect())
@@ -155,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn each_run_gets_a_new_file_and_the_five_newest_runs_stay() {
+    fn each_run_gets_a_new_file_and_the_five_newest_files_stay() {
         let dir = tempfile::tempdir().unwrap();
         for run in 0..7 {
             let mut file = LogFile::open(dir.path()).unwrap();
@@ -166,27 +218,12 @@ mod tests {
         assert!(!log_file(dir.path(), 5).exists());
     }
 
-    #[test]
-    fn a_file_stops_at_its_size_limit_and_says_so_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut file = LogFile::open_with(dir.path(), KEPT_RUNS, 16).unwrap();
-        file.write_all(b"0123456789\n").unwrap();
-        file.write_all(b"0123456789\n").unwrap();
-        file.write_all(b"0123456789\n").unwrap();
-        let text = read(dir.path(), 0);
-        assert!(
-            text.starts_with("0123456789\n[log size limit reached"),
-            "{text}"
-        );
-        assert_eq!(text.matches("limit reached").count(), 1);
-    }
-
-    /// A file at its size limit does not end the run's log: the lines past it go to a
-    /// new file, and the tail still returns the newest.
+    /// A file at its size limit does not end the run's log: the lines past it
+    /// go to a new file, and the tail still returns the newest.
     #[test]
     fn a_file_at_its_limit_rotates_and_the_run_goes_on() {
         let dir = tempfile::tempdir().unwrap();
-        let mut file = LogFile::open_with(dir.path(), KEPT_RUNS, 16).unwrap();
+        let mut file = LogFile::open_with(dir.path(), KEPT_FILES, 16).unwrap();
         file.write_all(b"0123456789\n").unwrap();
         file.write_all(b"the newest line\n").unwrap();
         assert_eq!(read(dir.path(), 0), "the newest line\n");
@@ -194,6 +231,129 @@ mod tests {
         assert_eq!(
             tail(dir.path(), 2).unwrap(),
             vec!["0123456789", "the newest line"]
+        );
+    }
+
+    /// The folder stays at `keep` files: the oldest are dropped, parts of this
+    /// very run too.
+    #[test]
+    fn the_folder_keeps_only_the_newest_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = LogFile::open_with(dir.path(), 2, 8).unwrap();
+        for n in 0..6 {
+            writeln!(file, "part {n}").unwrap();
+        }
+        // Six lines of seven bytes under an 8-byte limit: one file each; parts
+        // 0 to 3 are gone.
+        assert_eq!(read(dir.path(), 0), "part 5\n");
+        assert_eq!(read(dir.path(), 1), "part 4\n");
+        assert!(!log_file(dir.path(), 2).exists());
+        assert_eq!(tail(dir.path(), 6).unwrap(), vec!["part 4", "part 5"]);
+    }
+
+    /// The tail joins the files: the newest lines come back in order when the
+    /// window spans a boundary.
+    #[test]
+    fn the_tail_reads_across_a_file_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = LogFile::open_with(dir.path(), KEPT_FILES, 30).unwrap();
+        for n in 0..9 {
+            writeln!(file, "line {n}").unwrap();
+        }
+        // Nine lines of seven bytes, 30 a file: lines 0-3, 4-7, then 8 alone.
+        assert_eq!(read(dir.path(), 2), "line 0\nline 1\nline 2\nline 3\n");
+        assert_eq!(read(dir.path(), 1), "line 4\nline 5\nline 6\nline 7\n");
+        assert_eq!(read(dir.path(), 0), "line 8\n");
+        assert_eq!(
+            tail(dir.path(), 5).unwrap(),
+            vec!["line 4", "line 5", "line 6", "line 7", "line 8"]
+        );
+    }
+
+    /// A line that does not fit the rest of the file is whole in the next one —
+    /// also when it is longer than a whole file.
+    #[test]
+    fn a_line_longer_than_the_space_left_goes_whole_to_the_next_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = LogFile::open_with(dir.path(), KEPT_FILES, 16).unwrap();
+        file.write_all(b"0123456789\n").unwrap();
+        file.write_all(b"a line longer than the space left\n")
+            .unwrap();
+        assert_eq!(read(dir.path(), 1), "0123456789\n");
+        assert_eq!(read(dir.path(), 0), "a line longer than the space left\n");
+        file.write_all(b"end\n").unwrap();
+        assert_eq!(read(dir.path(), 0), "end\n");
+        assert_eq!(
+            tail(dir.path(), 3).unwrap(),
+            vec!["0123456789", "a line longer than the space left", "end"]
+        );
+    }
+
+    /// Files a run of the old naming left (`executor-<n>.log`, one per run) are
+    /// read and rotated out like parts.
+    #[test]
+    fn files_of_the_old_naming_are_read_and_rotated_out() {
+        let dir = tempfile::tempdir().unwrap();
+        // executor-0.log held the newest run's file, executor-4.log the oldest.
+        for index in 0..KEPT_FILES {
+            std::fs::write(
+                log_file(dir.path(), index),
+                format!("old run {}\n", KEPT_FILES - 1 - index),
+            )
+            .unwrap();
+        }
+        let mut file = LogFile::open_with(dir.path(), KEPT_FILES, 16).unwrap();
+        file.write_all(b"this run\n").unwrap();
+        file.write_all(b"this run too\n").unwrap();
+        assert_eq!(read(dir.path(), 0), "this run too\n");
+        assert_eq!(read(dir.path(), 1), "this run\n");
+        assert_eq!(read(dir.path(), 2), "old run 4\n");
+        assert_eq!(read(dir.path(), 4), "old run 2\n");
+        assert!(!log_file(dir.path(), 5).exists());
+        assert_eq!(
+            tail(dir.path(), 4).unwrap(),
+            vec!["old run 3", "old run 4", "this run", "this run too"]
+        );
+    }
+
+    /// A file the executor did not write is never rotated or removed.
+    #[test]
+    fn files_the_executor_did_not_write_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "mine\n").unwrap();
+        std::fs::write(log_file(dir.path(), 9), "stray\n").unwrap();
+        let mut file = LogFile::open_with(dir.path(), 2, 8).unwrap();
+        for n in 0..4 {
+            writeln!(file, "part {n}").unwrap();
+        }
+        assert_eq!(read(dir.path(), 0), "part 3\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "mine\n"
+        );
+        assert_eq!(read(dir.path(), 9), "stray\n");
+    }
+
+    /// A rotation that fails drops no line: the file grows past the limit until
+    /// a rotation works.
+    #[test]
+    fn a_failed_rotation_drops_no_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = LogFile::open_with(dir.path(), 2, 8).unwrap();
+        file.write_all(b"part 0\n").unwrap();
+        // A directory at the next file's name fails both its removal and the
+        // rename onto it.
+        std::fs::create_dir(log_file(dir.path(), 1)).unwrap();
+        file.write_all(b"part 1\n").unwrap();
+        assert_eq!(read(dir.path(), 0), "part 0\npart 1\n");
+        // Once it can, the next write rotates and nothing is lost.
+        std::fs::remove_dir(log_file(dir.path(), 1)).unwrap();
+        file.write_all(b"part 2\n").unwrap();
+        assert_eq!(read(dir.path(), 0), "part 2\n");
+        assert_eq!(read(dir.path(), 1), "part 0\npart 1\n");
+        assert_eq!(
+            tail(dir.path(), 3).unwrap(),
+            vec!["part 0", "part 1", "part 2"]
         );
     }
 
@@ -214,13 +374,15 @@ mod tests {
         assert!(tail(dir.path(), 0).unwrap().is_empty());
     }
 
-    /// A read window that starts right after a line's end keeps that whole first line.
+    /// A read window that starts right after a line's end keeps that whole
+    /// first line.
     #[test]
     fn the_tail_keeps_a_whole_first_line() {
         let dir = tempfile::tempdir().unwrap();
-        let mut file = LogFile::open_with(dir.path(), KEPT_RUNS, u64::MAX).unwrap();
+        let mut file = LogFile::open_with(dir.path(), KEPT_FILES, u64::MAX).unwrap();
         file.write_all(b"before the window\n").unwrap();
-        // 1024 lines of 4096 bytes: exactly the window, so it starts after a newline.
+        // 1024 lines of 4096 bytes: exactly the window, so it starts after a
+        // newline.
         let line = "x".repeat(4095) + "\n";
         for _ in 0..(MAX_TAIL_BYTES as usize / line.len()) {
             file.write_all(line.as_bytes()).unwrap();
