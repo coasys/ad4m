@@ -34,7 +34,7 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
-const BACKEND_TOKEN: &str = "throwaway-backend-token";
+const EXECUTOR_TOKEN_KEY: &str = "throwaway-backend-token";
 const NODE_SECRET: &str = "throwaway-node-secret";
 const CONTROL_TOKEN: &str = "throwaway-control-token";
 const NODE_TOKEN: &str = "throwaway-directory-node-token";
@@ -163,7 +163,7 @@ impl Backend {
             .arg(root.path().join("store"))
             .arg("--port-file")
             .arg(&port_file)
-            .env("INTERNAL_API_TOKEN", BACKEND_TOKEN)
+            .env("EXECUTOR_TOKEN_KEY", EXECUTOR_TOKEN_KEY)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -340,7 +340,7 @@ impl Node {
             .arg(&ports)
             .args(["--directory-url", &dir.url(), "--node-id", id])
             .args(["--directory-renew-ms", "500"])
-            .env("INTERNAL_API_TOKEN", BACKEND_TOKEN)
+            .env("EXECUTOR_TOKEN_KEY", EXECUTOR_TOKEN_KEY)
             .env("AD4M_NODE_SECRET", NODE_SECRET)
             .env("AD4M_NODE_CONTROL_TOKEN", CONTROL_TOKEN)
             .env("AD4M_DIRECTORY_NODE_TOKEN", NODE_TOKEN)

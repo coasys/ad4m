@@ -1,5 +1,6 @@
 //! `ad4m-executor node`: the node agent of `rust_executor::node`. Off unless this command
-//! runs. The secrets come from the environment: `INTERNAL_API_TOKEN` (the hosting backend's),
+//! runs. The secrets come from the environment: `EXECUTOR_TOKEN_KEY` (derives each tenant's token
+//! for the hosting backend),
 //! `AD4M_NODE_SECRET` (derives each tenant's admin credential) and `AD4M_NODE_CONTROL_TOKEN`
 //! (the bearer of the control socket).
 
@@ -21,7 +22,9 @@ use std::time::Duration;
     long_about = "Starts, stops, restarts and limits one executor process per instance, unlocks \
 each one's agent itself, and proxies client connections to the running ones \
 (/t/<instance>/<path>). An instance never suspends. Requests come in on the control socket \
-(POST /node). Needs INTERNAL_API_TOKEN, AD4M_NODE_SECRET (derives each instance's admin \
+(POST /node). Needs EXECUTOR_TOKEN_KEY (derives each instance's bearer token for the hosting \
+backend; the backend holds the same key, and whoever holds it can mint every instance's token), \
+AD4M_NODE_SECRET (derives each instance's admin \
 credential and unlock passphrase) and AD4M_NODE_CONTROL_TOKEN in the environment. With \
 PLATFORM_TENANT_STATE_URL set (and PLATFORM_SERVICE_TOKEN and PLATFORM_SERVICE_HMAC_SECRET), \
 it tells the platform when a person joins or leaves an instance."
@@ -203,7 +206,7 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
         executor_bin,
         data_root,
         hosting_backend_base: hosting_backend_base.trim_end_matches('/').to_string(),
-        internal_api_token: secret("INTERNAL_API_TOKEN")?,
+        executor_token_key: secret("EXECUTOR_TOKEN_KEY")?,
         tenant_secret: secret("AD4M_NODE_SECRET")?,
         control_token: secret("AD4M_NODE_CONTROL_TOKEN")?,
         control_listen: loopback(args.control_listen, section.control_listen)?,

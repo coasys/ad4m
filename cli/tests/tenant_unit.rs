@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BACKEND_TOKEN: &str = "throwaway-backend-token";
+const EXECUTOR_TOKEN_KEY: &str = "throwaway-backend-token";
 const ADMIN: &str = "throwaway-admin-credential";
 const PASSPHRASE: &str = "throwaway-passphrase";
 const EXECUTOR: &str = env!("CARGO_BIN_EXE_ad4m-executor");
@@ -37,7 +37,7 @@ impl Backend {
             .arg(root.path().join("store"))
             .arg("--port-file")
             .arg(&port_file)
-            .env("INTERNAL_API_TOKEN", BACKEND_TOKEN)
+            .env("EXECUTOR_TOKEN_KEY", EXECUTOR_TOKEN_KEY)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -68,8 +68,8 @@ impl Backend {
         }
     }
 
-    fn url_for(&self, tenant: &str) -> String {
-        format!("http://127.0.0.1:{}/t/{tenant}", self.port)
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
     }
 }
 
@@ -85,11 +85,14 @@ fn config(backend: &Backend, tenant: &str, data_path: &Path) -> TenantUnitConfig
         tenant: tenant.to_string(),
         data_path: data_path.to_path_buf(),
         run_holochain: false,
-        hosting_backend_url: backend.url_for(tenant),
+        hosting_backend_url: backend.url(),
         snapshot_interval_secs: 0,
         live_snapshot: None,
         executor_bin: PathBuf::from(EXECUTOR),
-        internal_api_token: BACKEND_TOKEN.to_string(),
+        internal_api_token: rust_executor::node::supervisor::tenant_instance_token(
+            EXECUTOR_TOKEN_KEY,
+            tenant,
+        ),
         admin_credential: ADMIN.to_string(),
         launcher: Vec::new(),
         unlock_passphrase_file: None,

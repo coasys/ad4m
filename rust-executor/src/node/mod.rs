@@ -190,13 +190,10 @@ impl NodeError {
     }
 }
 
-/// A tenant name is a path segment, a folder name and a backend key: no other characters.
+/// A tenant name is a path segment, a folder name, a host label and the instance name in the
+/// hosting backend's token: 1 to 63 characters of `a-z`, `0-9` and `-`.
 pub fn valid_tenant_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    crate::hosting_backend::instance_token::valid_instance(name)
 }
 
 /// What a node runs with. No `Debug`: it holds credentials.
@@ -206,9 +203,12 @@ pub struct NodeConfig {
     pub executor_bin: PathBuf,
     /// Holds `<tenant>/` data folders and `node-state.json`.
     pub data_root: PathBuf,
-    /// The hosting backend, e.g. `http://127.0.0.1:4000`; a tenant's base is `<this>/t/<tenant>`.
+    /// The hosting backend, e.g. `http://127.0.0.1:4000`; every tenant gets this base.
     pub hosting_backend_base: String,
-    pub internal_api_token: String,
+    /// `EXECUTOR_TOKEN_KEY`: derives each tenant's bearer token for the hosting backend
+    /// ([`supervisor::tenant_instance_token`]). The operator sets the same key on the backend;
+    /// whoever holds it can mint the token of every instance.
+    pub executor_token_key: String,
     /// Derives each tenant's admin credential and the passphrase of its agent. Never leaves
     /// the node: whoever holds it can unlock every instance this node can run.
     pub tenant_secret: String,
@@ -249,7 +249,7 @@ pub fn tenant_public_origin(base_domain: &str, tenant: &str) -> String {
     format!("{scheme}://{tenant}.{}", base_domain.to_ascii_lowercase())
 }
 
-/// The `node` group of the config file. Secrets are not in it: `INTERNAL_API_TOKEN`,
+/// The `node` group of the config file. Secrets are not in it: `EXECUTOR_TOKEN_KEY`,
 /// `AD4M_NODE_SECRET` and `AD4M_NODE_CONTROL_TOKEN` come from the environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -453,8 +453,9 @@ mod tests {
 
     #[test]
     fn a_tenant_name_is_a_safe_path_segment() {
-        assert!(valid_tenant_name("acme-1_x"));
-        for bad in ["", "A", "a/b", "..", "a b", &"x".repeat(65)] {
+        assert!(valid_tenant_name("acme-1"));
+        assert!(valid_tenant_name(&"x".repeat(63)));
+        for bad in ["", "A", "a/b", "..", "a b", "a_b", &"x".repeat(64)] {
             assert!(!valid_tenant_name(bad), "{bad:?}");
         }
     }

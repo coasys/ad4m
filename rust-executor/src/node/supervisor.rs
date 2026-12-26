@@ -63,6 +63,16 @@ pub fn instance_unlock_passphrase(node_secret: &str, tenant: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// The bearer token one tenant executor sends the hosting backend as its `INTERNAL_API_TOKEN`,
+/// in the format of the Coasys platform Worker: `<tenant>.<hex HMAC-SHA256 keyed with
+/// EXECUTOR_TOKEN_KEY over `ad4m-instance-token:<tenant>`>`. The backend takes the instance from
+/// the token, so a tenant reaches its own data only; whoever holds the key can mint the token
+/// of every tenant. The tenant name is a valid instance name ([`valid_tenant_name`]).
+pub fn tenant_instance_token(executor_token_key: &str, tenant: &str) -> String {
+    crate::hosting_backend::instance_token::mint_instance_token(executor_token_key, tenant)
+        .expect("a tenant name is a valid instance name")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Stopped,
@@ -332,11 +342,11 @@ impl Supervisor {
             tenant: t.name.clone(),
             data_path: self.data_path(&t.name),
             run_holochain: false,
-            hosting_backend_url: format!("{}/t/{}", self.cfg.hosting_backend_base, t.name),
+            hosting_backend_url: self.cfg.hosting_backend_base.clone(),
             snapshot_interval_secs: self.cfg.snapshot_interval_secs,
             live_snapshot: (self.cfg.snapshot_interval_secs > 0).then(|| self.live_path(&t.name)),
             executor_bin: self.cfg.executor_bin.clone(),
-            internal_api_token: self.cfg.internal_api_token.clone(),
+            internal_api_token: tenant_instance_token(&self.cfg.executor_token_key, &t.name),
             admin_credential: t.admin_credential.clone(),
             unlock_passphrase_file: None,
             public_origin: self
