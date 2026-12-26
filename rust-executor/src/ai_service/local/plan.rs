@@ -309,6 +309,14 @@ type Candidate = (String, Recommendation);
 /// A service, its candidates largest first, and the one the plan is at.
 type Pick = (Service, Vec<Candidate>, usize);
 
+/// A manifest model's `memory_bytes`; `None` or an unknown id counts as none.
+fn model_memory(data: &Data, model_id: Option<&str>) -> u64 {
+    model_id
+        .and_then(|id| data.manifest.models.get(id))
+        .map(|m| m.memory_bytes)
+        .unwrap_or(0)
+}
+
 /// The plan for `hardware`. `installed(sha256)` says whether a file with that digest is
 /// in the store already.
 pub fn plan(data: &Data, hardware: &LocalHardware, installed: &dyn Fn(&str) -> bool) -> LocalPlan {
@@ -347,13 +355,7 @@ pub fn plan_services(
             // it is smaller than every measured candidate: a measured model over the budget
             // must not refuse the install while a smaller one fits.
             let mut measured = measured;
-            let memory = |c: &Candidate| {
-                c.1.model_id
-                    .as_ref()
-                    .and_then(|id| data.manifest.models.get(id))
-                    .map(|m| m.memory_bytes)
-                    .unwrap_or(0)
-            };
+            let memory = |c: &Candidate| model_memory(data, c.1.model_id.as_deref());
             let smallest = measured.iter().map(memory).min().unwrap_or(0);
             if let Some(default) = default_candidate(data, hardware, service).filter(|d| {
                 memory(d) < smallest && !measured.iter().any(|c| c.1.model_id == d.1.model_id)
@@ -384,14 +386,7 @@ pub fn plan_services(
     let memory_of = |picks: &[Pick]| -> u64 {
         picks
             .iter()
-            .map(|(_, found, at)| {
-                let id = found[*at].1.model_id.as_deref().unwrap_or_default();
-                data.manifest
-                    .models
-                    .get(id)
-                    .map(|m| m.memory_bytes)
-                    .unwrap_or(0)
-            })
+            .map(|(_, found, at)| model_memory(data, found[*at].1.model_id.as_deref()))
             .sum()
     };
     let budget = hardware.memory_budget_bytes;
@@ -401,14 +396,7 @@ pub fn plan_services(
             .iter()
             .enumerate()
             .filter(|(_, (_, found, at))| at + 1 < found.len())
-            .max_by_key(|(_, (_, found, at))| {
-                let id = found[*at].1.model_id.as_deref().unwrap_or_default();
-                data.manifest
-                    .models
-                    .get(id)
-                    .map(|m| m.memory_bytes)
-                    .unwrap_or(0)
-            })
+            .max_by_key(|(_, (_, found, at))| model_memory(data, found[*at].1.model_id.as_deref()))
             .map(|(i, _)| i);
         let Some(i) = step else { break };
         let (service, found, at) = &mut picks[i];
