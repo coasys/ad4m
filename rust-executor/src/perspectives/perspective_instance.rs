@@ -682,6 +682,8 @@ struct LoopWakes {
     link_language: Notify,
     sync: Notify,
     notification: Notify,
+    /// Wakes the auto-processor supervisor out of its tick, so it ends with the teardown.
+    teardown: Notify,
 }
 
 impl LoopWakes {
@@ -689,6 +691,9 @@ impl LoopWakes {
         self.link_language.notify_one();
         self.sync.notify_one();
         self.notification.notify_one();
+        // A permit for a waiter that is not waiting yet, and a wake for the ones that are.
+        self.teardown.notify_one();
+        self.teardown.notify_waiters();
     }
 }
 
@@ -947,7 +952,19 @@ impl<'a> ShapeResolver for PerspectiveShapeResolver<'a> {
 }
 
 impl PerspectiveInstance {
+    /// [`Self::try_new`] for callers that cannot go on without the perspective: a store that
+    /// does not open panics.
     pub fn new(handle: PerspectiveHandle, created_from_join: Option<bool>) -> Self {
+        Self::try_new(handle, created_from_join)
+            .expect("Failed to create per-perspective SPARQL service")
+    }
+
+    /// A perspective instance, or the error of its store not opening. A caller that answers a
+    /// request (`add_perspective`, a shard import) uses this one.
+    pub fn try_new(
+        handle: PerspectiveHandle,
+        created_from_join: Option<bool>,
+    ) -> Result<Self, String> {
         // Build per-perspective data path for persistent SPARQL store
         let sparql_data_path = crate::perspectives::get_app_data_path().map(|base| {
             let p = std::path::PathBuf::from(&base)
@@ -956,7 +973,17 @@ impl PerspectiveInstance {
             p.to_string_lossy().to_string()
         });
 
-        PerspectiveInstance {
+        let sparql_store = Arc::new(
+            crate::perspectives::sparql_store::SparqlStore::new(sparql_data_path.as_deref())
+                .map_err(|e| {
+                    format!(
+                        "the store of perspective {} does not open: {e}",
+                        handle.uuid
+                    )
+                })?,
+        );
+
+        Ok(PerspectiveInstance {
             persisted: Arc::new(PersistedHandle::new(handle.clone())),
             uuid: handle.uuid.clone(),
 
@@ -983,10 +1010,7 @@ impl PerspectiveInstance {
             batch_store: Arc::new(RwLock::new(HashMap::new())),
             last_successful_fallback_sync: Arc::new(Mutex::new(None)),
             fallback_sync_interval: Arc::new(Mutex::new(Duration::from_secs(30))),
-            sparql_store: Arc::new(
-                crate::perspectives::sparql_store::SparqlStore::new(sparql_data_path.as_deref())
-                    .expect("Failed to create per-perspective SPARQL service"),
-            ),
+            sparql_store,
             persist_lock: Arc::new(std::sync::Mutex::new(())),
             shape_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             receipt_verdict_memo: Arc::new(Default::default()),
@@ -1009,7 +1033,7 @@ impl PerspectiveInstance {
             fail_next_commit: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             force_shape_sync_wait: Arc::new(AtomicBool::new(false)),
-        }
+        })
     }
 
     /// Test seam (#981): make the *next* [`Self::add_link_expression`] call
@@ -1192,7 +1216,7 @@ impl PerspectiveInstance {
             let now_s = match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(d) => d.as_secs() as i64,
                 Err(_) => {
-                    sleep(Duration::from_millis(SUPERVISOR_TICK_MS)).await;
+                    self.supervisor_tick(SUPERVISOR_TICK_MS).await;
                     continue;
                 }
             };
@@ -1212,7 +1236,7 @@ impl PerspectiveInstance {
                         "auto_processor supervisor `{uuid}`: could not list users ({e}); \
                          retrying in {SUPERVISOR_TICK_MS}ms"
                     );
-                    sleep(Duration::from_millis(SUPERVISOR_TICK_MS)).await;
+                    self.supervisor_tick(SUPERVISOR_TICK_MS).await;
                     continue;
                 }
             };
@@ -1264,7 +1288,7 @@ impl PerspectiveInstance {
                 per_user_loops.insert(did, handle);
             }
 
-            sleep(Duration::from_millis(SUPERVISOR_TICK_MS)).await;
+            self.supervisor_tick(SUPERVISOR_TICK_MS).await;
         }
 
         // Teardown: abort every per-user loop deliberately. `is_teardown` is
@@ -1282,6 +1306,17 @@ impl PerspectiveInstance {
         self.is_teardown.store(true, Ordering::Release);
         self.wakes.all();
         self.language_broadcasts.lock().unwrap().abort();
+        // A live query of a perspective that is gone has no one to answer to. Its entry holds
+        // the last result, and a check that is running ends at the flag.
+        self.subscribed_queries.lock().await.clear();
+    }
+
+    /// Waits one tick of the auto-processor supervisor, or until the teardown.
+    async fn supervisor_tick(&self, ms: u64) {
+        tokio::select! {
+            _ = sleep(Duration::from_millis(ms)) => {}
+            _ = self.wakes.teardown.notified() => {}
+        }
     }
 
     /// Return diagnostic stats for this perspective's memory-relevant data structures.

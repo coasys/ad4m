@@ -87,6 +87,7 @@ fn resolve(args: &GatewayArgs) -> Result<GatewayConfig> {
         metrics_token: std::env::var("AD4M_GATEWAY_METRICS_TOKEN")
             .ok()
             .filter(|v| !v.is_empty()),
+        shard: None,
     })
 }
 

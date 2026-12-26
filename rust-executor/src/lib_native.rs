@@ -30,6 +30,7 @@ pub mod rt;
 pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
+pub mod shard;
 pub mod svc_kit;
 pub mod unyt_join;
 pub mod unyt_service;
@@ -554,10 +555,10 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     .expect("INTERNAL_API_TOKEN required for shared backends");
                 info!("Initialising shared wallet backend at {}", url);
                 // The Worker's bearer token: the shared wallet sends it on every call.
-                Arc::new(crate::wallet::SharedWallet::new(
-                    url.clone(),
-                    token.expose().to_string(),
-                ))
+                // Its blocking HTTP client must be built where blocking is allowed.
+                Arc::new(tokio::task::block_in_place(|| {
+                    crate::wallet::SharedWallet::new(url.clone(), token.expose().to_string())
+                }))
             }
             _ => {
                 info!("Initialising local wallet backend");
@@ -584,10 +585,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
                     .expect("INTERNAL_API_TOKEN required for shared backends");
                 info!("Initialising shared database backend at {}", url);
                 // The Worker's bearer token: the shared database sends it on every call.
-                Arc::new(crate::db_backend::SharedDb::new(
-                    url.clone(),
-                    token.expose().to_string(),
-                ))
+                Arc::new(tokio::task::block_in_place(|| {
+                    crate::db_backend::SharedDb::new(url.clone(), token.expose().to_string())
+                }))
             }
             _ => {
                 info!("Initialising local database backend");
@@ -601,7 +601,9 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     // Downloads the tar.gz snapshot and extracts to the data directory
     // before perspectives initialise (so OxiGraph opens with restored data).
     if config.wallet_backend.as_deref() == Some("shared") {
-        match crate::perspective_snapshot::restore_perspectives(&config) {
+        match tokio::task::block_in_place(|| {
+            crate::perspective_snapshot::restore_perspectives(&config)
+        }) {
             Ok(true) => info!("Restored perspectives from remote snapshot"),
             Ok(false) => info!("No remote snapshot found — starting with fresh perspectives"),
             Err(e) => log::warn!("Perspective restore failed (continuing without): {}", e),
@@ -903,6 +905,8 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
 
     // Set app data path for perspectives module
     perspectives::set_app_data_path(config.app_data_path.clone().unwrap());
+    // A shard move that a crash cut short leaves its staging files.
+    shard::transfer::sweep_staging(config.app_data_path.as_ref().unwrap());
 
     perspectives::open_at_start();
 

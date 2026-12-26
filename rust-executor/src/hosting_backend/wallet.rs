@@ -1,5 +1,5 @@
-//! The wallet routes `SharedWallet` calls (`wallet.rs`): the keys of one tenant, in
-//! `tenants/<tenant>/keys/<name>.json`.
+//! The wallet routes `SharedWallet` calls (`wallet.rs`): the keys of the instance the bearer
+//! token names, in `tenants/<instance>/keys/<name>.json`.
 //!
 //! | Request | Reply |
 //! |---|---|
@@ -14,12 +14,13 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
 
-use super::{file_part, io_error, tenant_of, write_atomic, Shared};
+use super::{file_part, io_error, write_atomic, Instance, Shared};
 
 fn key_dir(state: &Shared, tenant: &str) -> std::path::PathBuf {
     state.root.join("tenants").join(tenant).join("keys")
@@ -31,9 +32,8 @@ fn key_file(state: &Shared, tenant: &str, name: &str) -> Result<std::path::PathB
 
 pub(super) async fn list_keys(
     State(state): State<Shared>,
-    Path(params): Path<HashMap<String, String>>,
+    Extension(Instance(tenant)): Extension<Instance>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let tenant = tenant_of(&params)?;
     let _files = state.files.lock().await;
     let mut names = Vec::new();
     if let Ok(entries) = std::fs::read_dir(key_dir(&state, &tenant)) {
@@ -52,9 +52,9 @@ pub(super) async fn list_keys(
 
 pub(super) async fn get_key(
     State(state): State<Shared>,
+    Extension(Instance(tenant)): Extension<Instance>,
     Path(params): Path<HashMap<String, String>>,
 ) -> Result<Response, Response> {
-    let tenant = tenant_of(&params)?;
     let name = params.get("name").cloned().unwrap_or_default();
     let path = key_file(&state, &tenant, &name)?;
     let _files = state.files.lock().await;
@@ -74,9 +74,9 @@ pub(super) async fn get_key(
 
 pub(super) async fn generate_key(
     State(state): State<Shared>,
+    Extension(Instance(tenant)): Extension<Instance>,
     Path(params): Path<HashMap<String, String>>,
 ) -> Result<Response, Response> {
-    let tenant = tenant_of(&params)?;
     let name = params.get("name").cloned().unwrap_or_default();
     let path = key_file(&state, &tenant, &name)?;
     let _files = state.files.lock().await;
@@ -95,9 +95,9 @@ pub(super) async fn generate_key(
 
 pub(super) async fn key_exists(
     State(state): State<Shared>,
+    Extension(Instance(tenant)): Extension<Instance>,
     Path(params): Path<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let tenant = tenant_of(&params)?;
     let name = params.get("name").cloned().unwrap_or_default();
     let path = key_file(&state, &tenant, &name)?;
     let _files = state.files.lock().await;

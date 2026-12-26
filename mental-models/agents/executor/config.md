@@ -31,7 +31,7 @@ Settings that decide who the operator is and who can connect:
 | `enable_mcp` (file: `mcp_enabled`), `mcp_port` | `false`, `3001` | MCP server |
 | `port` | `12000` | RPC port |
 | `wallet_backend`, `db_backend` (only the environment variables `WALLET_BACKEND`, `DB_BACKEND`, read in `prepare()`; no file key or flag) | local | `shared` for hosted mode |
-| `internal_api_token` (only the environment variable `INTERNAL_API_TOKEN`) | none | executor → hosting service; in hosted mode it must differ from `admin_credential` |
+| `internal_api_token` (only the environment variable `INTERNAL_API_TOKEN`) | none | executor → hosting service; in hosted mode it must differ from `admin_credential`. A [node](node-agent.md) sets it to the instance's token derived from `EXECUTOR_TOKEN_KEY` |
 
 The multi-user flag lives in a `settings` row of SQLite. `run()` sets it when `enable_multi_user` is true; `user.setMultiUserEnabled` changes it at runtime. A restart with `enable_multi_user` off leaves the row as it is ([lib.rs](../../../rust-executor/src/lib.rs)).
 

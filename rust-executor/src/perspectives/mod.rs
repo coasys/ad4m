@@ -125,6 +125,12 @@ pub fn set_app_data_path(path: String) {
     *data_path = Some(path);
 }
 
+/// Puts the data path back to `previous`, `None` included.
+#[cfg(test)]
+pub(crate) fn restore_app_data_path(previous: Option<String>) {
+    *APP_DATA_PATH.write().unwrap() = previous;
+}
+
 /// Get the configured application data path
 ///
 /// # Returns
@@ -324,6 +330,13 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     tasks
 }
 
+/// Whether this executor is a hosted tenant unit: one executor and one folder of a fleet, which
+/// places perspectives by the directory ([space shards](mental-models/agents/executor/space-shards.md)).
+/// The node agent sets the variable (`hosting::tenant_unit::TENANT_UNIT_ENV`).
+pub(crate) fn is_tenant_unit() -> bool {
+    std::env::var("AD4M_TENANT_UNIT").as_deref() == Ok("1")
+}
+
 pub async fn add_perspective(
     handle: PerspectiveHandle,
     created_from_join: Option<bool>,
@@ -358,7 +371,24 @@ pub async fn add_perspective(
         }
     }
 
-    let p = PerspectiveInstance::new(handle.clone(), created_from_join);
+    // A store that does not open is the caller's error, not a panic: what was written for the
+    // perspective goes again.
+    let p = match PerspectiveInstance::try_new(handle.clone(), created_from_join) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Err(undo) = crate::db_backend::db_backend().remove_perspective(&handle.uuid) {
+                log::error!("Error removing perspective {} from db: {undo}", handle.uuid);
+            }
+            if config.db_backend.as_deref() == Some("shared") {
+                let _ = crate::db_backend::db_backend().delete(
+                    "shared:platform",
+                    "perspectives",
+                    &handle.uuid,
+                );
+            }
+            return Err(e);
+        }
+    };
     crate::rt::spawn(p.clone().start_background_tasks());
 
     {

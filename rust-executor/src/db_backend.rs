@@ -959,40 +959,42 @@ impl DbBackend for SharedDb {
             }
         }
 
-        let url = format!("{}/{}/{}/{}", self.base_url, did, table, row_id);
-        let resp = self
-            .client
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-            .map_err(|e| anyhow!("SharedDb get failed: {}", e))?;
+        crate::rt::allow_blocking(|| {
+            let url = format!("{}/{}/{}/{}", self.base_url, did, table, row_id);
+            let resp = self
+                .client
+                .get(&url)
+                .header("Authorization", self.auth_header())
+                .send()
+                .map_err(|e| anyhow!("SharedDb get failed: {}", e))?;
 
-        if resp.status().as_u16() == 404 {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            return Err(anyhow!("SharedDb get returned {}", resp.status()));
-        }
+            if resp.status().as_u16() == 404 {
+                return Ok(None);
+            }
+            if !resp.status().is_success() {
+                return Err(anyhow!("SharedDb get returned {}", resp.status()));
+            }
 
-        let body: Value = resp.json().map_err(|e| anyhow!("SharedDb parse: {}", e))?;
-        let data_str = body
-            .get("data")
-            .and_then(|d| d.as_str())
-            .ok_or_else(|| anyhow!("SharedDb: missing data field"))?;
-        let data: Value = serde_json::from_str(data_str)?;
+            let body: Value = resp.json().map_err(|e| anyhow!("SharedDb parse: {}", e))?;
+            let data_str = body
+                .get("data")
+                .and_then(|d| d.as_str())
+                .ok_or_else(|| anyhow!("SharedDb: missing data field"))?;
+            let data: Value = serde_json::from_str(data_str)?;
 
-        // Cache
-        if let Ok(mut cache) = self.cache.write() {
-            cache.insert(
-                key,
-                CachedRow {
-                    data: data.clone(),
-                    fetched_at: crate::rt::time::Instant::now(),
-                },
-            );
-        }
+            // Cache
+            if let Ok(mut cache) = self.cache.write() {
+                cache.insert(
+                    key,
+                    CachedRow {
+                        data: data.clone(),
+                        fetched_at: crate::rt::time::Instant::now(),
+                    },
+                );
+            }
 
-        Ok(Some(data))
+            Ok(Some(data))
+        })
     }
 
     fn list(&self, did: &str, table: &str) -> Result<Vec<Value>, AnyError> {
@@ -1009,98 +1011,104 @@ impl DbBackend for SharedDb {
         /// the Worker to add cursor pagination so a full read is possible.
         const MAX_ROWS: usize = 10_000;
 
-        let url = format!("{}/{}/{}", self.base_url, did, table);
-        let resp = self
-            .client
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-            .map_err(|e| anyhow!("SharedDb list failed: {}", e))?;
+        crate::rt::allow_blocking(|| {
+            let url = format!("{}/{}/{}", self.base_url, did, table);
+            let resp = self
+                .client
+                .get(&url)
+                .header("Authorization", self.auth_header())
+                .send()
+                .map_err(|e| anyhow!("SharedDb list failed: {}", e))?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("SharedDb list returned {}", resp.status()));
-        }
+            if !resp.status().is_success() {
+                return Err(anyhow!("SharedDb list returned {}", resp.status()));
+            }
 
-        let body: Value = resp.json().map_err(|e| anyhow!("SharedDb parse: {}", e))?;
-        let rows = body
-            .get("rows")
-            .and_then(|r| r.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let total = rows.len();
+            let body: Value = resp.json().map_err(|e| anyhow!("SharedDb parse: {}", e))?;
+            let rows = body
+                .get("rows")
+                .and_then(|r| r.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let total = rows.len();
 
-        if total > MAX_ROWS {
-            // Keep at warn: silent truncation of a user-scoped table read
-            // is the shape of bug that shows up months later as "my
-            // notification list is missing entries."
-            log::warn!(
+            if total > MAX_ROWS {
+                // Keep at warn: silent truncation of a user-scoped table read
+                // is the shape of bug that shows up months later as "my
+                // notification list is missing entries."
+                log::warn!(
                 "SharedDb::list: table '{}/{}' returned {} rows, truncating to {} (increase MAX_ROWS or add cursor pagination on the Worker)",
                 did,
                 table,
                 total,
                 MAX_ROWS
             );
-        }
+            }
 
-        Ok(rows
-            .into_iter()
-            .take(MAX_ROWS)
-            .filter_map(|row| {
-                row.get("data")
-                    .and_then(|d| d.as_str())
-                    .and_then(|s| serde_json::from_str(s).ok())
-            })
-            .collect())
+            Ok(rows
+                .into_iter()
+                .take(MAX_ROWS)
+                .filter_map(|row| {
+                    row.get("data")
+                        .and_then(|d| d.as_str())
+                        .and_then(|s| serde_json::from_str(s).ok())
+                })
+                .collect())
+        })
     }
 
     fn upsert(&self, did: &str, table: &str, row_id: &str, data: Value) -> Result<(), AnyError> {
-        let url = format!("{}/{}/{}", self.base_url, did, table);
-        let body = serde_json::json!({
-            "rowId": row_id,
-            "data": serde_json::to_string(&data)?,
-        });
+        crate::rt::allow_blocking(|| {
+            let url = format!("{}/{}/{}", self.base_url, did, table);
+            let body = serde_json::json!({
+                "rowId": row_id,
+                "data": serde_json::to_string(&data)?,
+            });
 
-        let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .json(&body)
-            .send()
-            .map_err(|e| anyhow!("SharedDb upsert failed: {}", e))?;
+            let resp = self
+                .client
+                .post(&url)
+                .header("Authorization", self.auth_header())
+                .json(&body)
+                .send()
+                .map_err(|e| anyhow!("SharedDb upsert failed: {}", e))?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("SharedDb upsert returned {}", resp.status()));
-        }
+            if !resp.status().is_success() {
+                return Err(anyhow!("SharedDb upsert returned {}", resp.status()));
+            }
 
-        // Invalidate cache
-        let key = Self::cache_key(did, table, row_id);
-        if let Ok(mut cache) = self.cache.write() {
-            cache.remove(&key);
-        }
+            // Invalidate cache
+            let key = Self::cache_key(did, table, row_id);
+            if let Ok(mut cache) = self.cache.write() {
+                cache.remove(&key);
+            }
 
-        Ok(())
+            Ok(())
+        })
     }
 
     fn delete(&self, did: &str, table: &str, row_id: &str) -> Result<(), AnyError> {
-        let url = format!("{}/{}/{}/{}", self.base_url, did, table, row_id);
-        let resp = self
-            .client
-            .delete(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-            .map_err(|e| anyhow!("SharedDb delete failed: {}", e))?;
+        crate::rt::allow_blocking(|| {
+            let url = format!("{}/{}/{}/{}", self.base_url, did, table, row_id);
+            let resp = self
+                .client
+                .delete(&url)
+                .header("Authorization", self.auth_header())
+                .send()
+                .map_err(|e| anyhow!("SharedDb delete failed: {}", e))?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("SharedDb delete returned {}", resp.status()));
-        }
+            if !resp.status().is_success() {
+                return Err(anyhow!("SharedDb delete returned {}", resp.status()));
+            }
 
-        // Invalidate cache
-        let key = Self::cache_key(did, table, row_id);
-        if let Ok(mut cache) = self.cache.write() {
-            cache.remove(&key);
-        }
+            // Invalidate cache
+            let key = Self::cache_key(did, table, row_id);
+            if let Ok(mut cache) = self.cache.write() {
+                cache.remove(&key);
+            }
 
-        Ok(())
+            Ok(())
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
