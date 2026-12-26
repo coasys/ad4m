@@ -257,6 +257,28 @@ pub fn live_tenants() -> Result<Vec<Tenant>, HostRefusal> {
         .collect()
 }
 
+/// The user the platform's credits go to: the device DID of the one `Active` tenant record
+/// (`host.join` makes that user, and a rejoin moves it). A tenant executor serves one person,
+/// so any other count is a refusal, not a guess: no `Active` record, or more than one.
+pub fn hosted_user() -> Result<String, String> {
+    let tenants =
+        live_tenants().map_err(|e| format!("the tenant records cannot be read: {e:?}"))?;
+    hosted_user_of(&tenants)
+}
+
+/// [`hosted_user`] over the records `tenants`.
+pub fn hosted_user_of(tenants: &[Tenant]) -> Result<String, String> {
+    let mut users = tenants
+        .iter()
+        .filter(|t| t.state == TenantState::Active)
+        .filter_map(|t| t.row.device_did.as_deref().filter(|did| !did.is_empty()));
+    match (users.next(), users.next()) {
+        (Some(did), None) => Ok(did.to_string()),
+        (None, _) => Err("this executor has no active hosted user to credit".into()),
+        (Some(_), Some(_)) => Err("this executor has more than one active hosted user, so a platform credit has no single user to go to".into()),
+    }
+}
+
 // ---- Rate limit -----------------------------------------------------------------------
 
 /// A sliding window of calls per key.

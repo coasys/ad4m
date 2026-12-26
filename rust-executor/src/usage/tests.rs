@@ -61,6 +61,7 @@ struct Worker {
     port: u16,
     control: u16,
     token: String,
+    /// Only the harness script's own Worker binding wants it; the sync neither sends nor signs.
     hmac: String,
     child: Option<Child>,
     http: reqwest::Client,
@@ -199,6 +200,7 @@ impl Executor {
             let guard = guard.lock().unwrap();
             let db = guard.as_ref().unwrap();
             db.add_user(DID, None, None).unwrap();
+            db.insert_tenant(&active_tenant("tenant-1", DID)).unwrap();
             db.set_agent_credits(DID, 10.0).unwrap();
             db.set_free_hosting_enabled(false).unwrap();
         }
@@ -256,13 +258,11 @@ impl Executor {
     }
 }
 
-fn syncer(service_url: &str, token: &str, hmac: &str) -> Syncer {
+fn syncer(service_url: &str, token: &str) -> Syncer {
     Syncer::new(UsageSettings {
         service_url: service_url.to_string(),
-        account_did: DID.to_string(),
         interval: Duration::from_millis(200),
         token: token.into(),
-        hmac_secret: hmac.into(),
     })
     .unwrap()
     .with_backoff(Backoff {
@@ -271,8 +271,25 @@ fn syncer(service_url: &str, token: &str, hmac: &str) -> Syncer {
     })
 }
 
+/// A tenant record in the state `active`, with `device_did` as its device key.
+fn active_tenant(id: &str, device_did: &str) -> crate::db::TenantRow {
+    crate::db::TenantRow {
+        id: id.into(),
+        did_scid: format!("did:scid:coasys:1:{id}"),
+        device_key_name: Some(format!("key-{id}")),
+        device_did: Some(device_did.into()),
+        state: "active".into(),
+        joined_via: r#"{"kind":"anyone"}"#.into(),
+        created_at: 1,
+        activated_at: Some(2),
+        detached_at: None,
+        pending_expires_at: None,
+        moving_to: None,
+    }
+}
+
 fn worker_syncer(worker: &Worker) -> Syncer {
-    syncer(&worker.url(), &worker.token, &worker.hmac)
+    syncer(&worker.url(), &worker.token)
 }
 
 /// A TCP relay in front of the Worker. With `drop_replies` set it passes a request to the
@@ -371,37 +388,6 @@ fn row(id: i64, timestamp: &str, operation: &str, summary: Option<&str>) -> Comp
 }
 
 #[test]
-fn the_signature_covers_timestamp_method_path_and_body() {
-    let signature = sign("key", 1_700_000_000_000, "post", "/v1/internal/usage", "{}");
-    assert!(signature.starts_with("v1="));
-    assert_eq!(signature.len(), 3 + 64);
-    assert_eq!(
-        signature,
-        sign("key", 1_700_000_000_000, "POST", "/v1/internal/usage", "{}")
-    );
-    for other in [
-        sign("key", 1_700_000_000_001, "post", "/v1/internal/usage", "{}"),
-        sign("key", 1_700_000_000_000, "post", "/v1/internal/other", "{}"),
-        sign(
-            "key",
-            1_700_000_000_000,
-            "post",
-            "/v1/internal/usage",
-            "{ }",
-        ),
-        sign(
-            "other",
-            1_700_000_000_000,
-            "post",
-            "/v1/internal/usage",
-            "{}",
-        ),
-    ] {
-        assert_ne!(signature, other);
-    }
-}
-
-#[test]
 fn credits_become_the_nearest_micro_and_back() {
     assert_eq!(micro_of(0.0), 0);
     assert_eq!(micro_of(1.0), 1_000_000);
@@ -456,17 +442,16 @@ fn with_no_url_nothing_runs() {
 }
 
 #[test]
-fn a_url_without_the_account_or_a_secret_is_an_error_that_names_it() {
+fn a_url_without_the_executors_token_is_an_error_that_names_it() {
     let mut config = Ad4mConfig::unprepared();
     config.usage_service_url = Some("http://billing.test".into());
-    let missing = |c: &Ad4mConfig| UsageSettings::from_config(c).err().unwrap();
-    assert!(missing(&config).contains("account_did"));
-    config.usage_account_did = Some(DID.into());
-    assert!(missing(&config).contains("token"));
-    config.usage_service_token = Some("t".into());
-    assert!(missing(&config).contains("HMAC"));
-    config.usage_hmac_secret = Some("h".into());
+    let error = UsageSettings::from_config(&config).err().unwrap();
+    assert!(error.contains("internal_api_token"), "{error}");
+    // `start` logs it and runs nothing: it would panic on `rt::spawn` if it tried to run.
+    start(&config);
+    config.internal_api_token = Some("instance-token".into());
     let settings = UsageSettings::from_config(&config).unwrap().unwrap();
+    assert_eq!(settings.token.expose(), "instance-token");
     assert_eq!(
         settings.interval,
         Duration::from_secs(DEFAULT_INTERVAL_SECS)
@@ -508,7 +493,7 @@ async fn a_resend_after_a_crash_between_send_and_reply_counts_once() {
     // The Worker counts the sync, the executor never sees the reply.
     let relay = Relay::start(worker.port).await;
     relay.drop_replies.store(true, Ordering::SeqCst);
-    assert!(syncer(&relay.url(), &worker.token, &worker.hmac)
+    assert!(syncer(&relay.url(), &worker.token)
         .sync_once()
         .await
         .is_err());
@@ -616,20 +601,18 @@ async fn usage_above_the_balance_is_counted_in_full() {
 
 #[tokio::test]
 #[ignore = "needs PLATFORM_V2_DIR: run with --ignored"]
-async fn a_bad_signature_counts_nothing_and_loses_nothing() {
+async fn a_bad_token_counts_nothing_and_loses_nothing() {
     let worker = Worker::start().await;
     let executor = Executor::new();
     executor.bill("link.write", 0.25, "one");
 
-    let wrong_hmac = syncer(&worker.url(), &worker.token, &secret());
-    let error = wrong_hmac.sync_once().await.unwrap_err().to_string();
+    let wrong_token = syncer(&worker.url(), &secret());
+    let error = wrong_token.sync_once().await.unwrap_err().to_string();
     assert!(error.contains("401"), "{error}");
-    let wrong_token = syncer(&worker.url(), &secret(), &worker.hmac);
-    assert!(wrong_token.sync_once().await.is_err());
     assert_eq!(worker.counted().await.0, 0);
     assert_eq!(executor.last_id(), None);
 
-    // The right secrets send what waited.
+    // The right token sends what waited.
     let synced = worker_syncer(&worker).sync_once().await.unwrap();
     assert_eq!(synced.counted, 1);
 }
@@ -663,4 +646,136 @@ async fn the_service_down_loses_nothing() {
     })
     .await;
     assert_eq!(executor.last_id().as_deref(), Some("3"));
+}
+
+/// A one-request platform: answers the first request it gets with `reply` and returns what
+/// the executor sent, as the raw request text (head and body).
+async fn answer_once(reply: Value) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            request.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&request).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    break;
+                }
+            }
+            assert!(n > 0, "the request ended before its body");
+        }
+        let body = reply.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        String::from_utf8_lossy(&request).to_string()
+    });
+    (url, served)
+}
+
+fn ok_reply(grants: Value) -> Value {
+    json!({"status": "ok", "counted": 0, "duplicates": 0, "balance_micro": 0, "grants": grants})
+}
+
+#[tokio::test]
+async fn a_grant_credits_the_hosted_user_and_not_a_did_from_config() {
+    let executor = Executor::new();
+    // A second user, as a config-named account DID would have been: it gets nothing.
+    db_backend()
+        .add_user("did:test:person", None, None)
+        .unwrap();
+    db_backend()
+        .set_agent_credits("did:test:person", 1.0)
+        .unwrap();
+    let (url, served) = answer_once(ok_reply(json!([{"id": 7, "micro": 5_000_000}]))).await;
+
+    let synced = syncer(&url, "instance-token").sync_once().await.unwrap();
+
+    assert_eq!(synced.grants_applied, 1);
+    assert_eq!(executor.credits(), 15.0);
+    assert_eq!(
+        db_backend().get_agent_credits("did:test:person").unwrap(),
+        1.0
+    );
+    let _ = served.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_request_carries_the_instance_token_and_no_account_or_signature() {
+    let executor = Executor::new();
+    executor.bill("link.write", 0.25, "a link");
+    let (url, served) = answer_once(ok_reply(json!([]))).await;
+
+    syncer(&url, "instance-token").sync_once().await.unwrap();
+
+    let request = served.await.unwrap();
+    let lower = request.to_ascii_lowercase();
+    assert!(request.starts_with("POST /v1/internal/usage "), "{request}");
+    assert!(
+        lower.contains("authorization: bearer instance-token\r\n"),
+        "{request}"
+    );
+    assert!(!lower.contains("x-coasys-"), "{request}");
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        body.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["entries"]
+    );
+    let entry = &body["entries"][0];
+    assert_eq!(entry["cost_micro"], 250_000);
+    // The key holds the row and a hash: no DID.
+    assert!(!entry["key"].as_str().unwrap().contains("did:"));
+}
+
+#[tokio::test]
+async fn a_grant_with_no_single_hosted_user_fails_and_credits_nobody() {
+    let executor = Executor::new();
+    let grant = json!([{"id": 8, "micro": 1_000_000}]);
+
+    // Two active tenants: no single user.
+    db_backend()
+        .add_user("did:test:second", None, None)
+        .unwrap();
+    db_backend()
+        .insert_tenant(&active_tenant("tenant-2", "did:test:second"))
+        .unwrap();
+    let (url, served) = answer_once(ok_reply(grant.clone())).await;
+    let error = syncer(&url, "t").sync_once().await.unwrap_err().to_string();
+    served.await.unwrap();
+    assert!(error.contains("more than one"), "{error}");
+    assert_eq!(executor.credits(), 10.0);
+    assert_eq!(
+        db_backend().get_agent_credits("did:test:second").unwrap(),
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn a_grant_with_no_hosted_user_fails_and_credits_nobody() {
+    let executor = Executor::new();
+    let mut gone = active_tenant("tenant-1", DID);
+    gone.state = "detached".into();
+    let transitioned = db_backend()
+        .transition_tenant("tenant-1", &["active"], &gone)
+        .unwrap();
+    assert!(transitioned);
+    let (url, served) = answer_once(ok_reply(json!([{"id": 9, "micro": 1_000_000}]))).await;
+    let error = syncer(&url, "t").sync_once().await.unwrap_err().to_string();
+    served.await.unwrap();
+    assert!(error.contains("no active hosted user"), "{error}");
+    assert_eq!(executor.credits(), 10.0);
 }

@@ -213,16 +213,8 @@ pub struct Ad4mConfig {
     /// `usage.service_url`: the platform billing service this executor syncs its compute log
     /// with. Unset: no sync, the executor as it was.
     pub usage_service_url: Option<String>,
-    /// `usage.account_did`: the tenant the usage is for.
-    pub usage_account_did: Option<String>,
     /// `usage.interval_secs`: seconds between syncs. Unset: 60.
     pub usage_interval_secs: Option<u64>,
-    /// The bearer token of the billing service (`AD4M_USAGE_SERVICE_TOKEN[_FILE]`).
-    #[serde(serialize_with = "crate::secret::serialize_redacted")]
-    pub usage_service_token: Option<Secret>,
-    /// The HMAC key of the calls to the billing service (`AD4M_USAGE_HMAC_SECRET[_FILE]`).
-    #[serde(serialize_with = "crate::secret::serialize_redacted")]
-    pub usage_hmac_secret: Option<Secret>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
     /// `storeUrl` setting. Unset: the universe seed's `identityStore`, else no store.
     pub identity_store_url: Option<String>,
@@ -851,10 +843,7 @@ impl Ad4mConfig {
             sfu_public_addr: None,
             sfu_preferred_node: None,
             usage_service_url: None,
-            usage_account_did: None,
             usage_interval_secs: None,
-            usage_service_token: None,
-            usage_hmac_secret: None,
             identity_store_url: None,
             identity_store_keys: None,
             identity_allow_private_src: None,

@@ -25,23 +25,24 @@
 //! **Grants.** A platform top-up is one more settlement source, on the path a Unyt payment
 //! takes: [`apply_grant`] records `unyt_settlements` row `platform:<grant id>` (network id
 //! [`GRANT_NETWORK`]) and settles it, which credits the member once and marks the row `settled`.
-//! A repeat finds the row and credits nothing. The member of the sync pays for their own use,
-//! so the grant credits that member's DID, as a Unyt payment credits its payee.
+//! A repeat finds the row and credits nothing. The hosted user pays for their own use, so the
+//! grant credits that user ([`crate::hosting::tenants::hosted_user`], resolved at each grant),
+//! as a Unyt payment credits its payee. With none or several such users the sync fails and the
+//! grant stays on the platform.
 //!
 //! **Credits.** The executor counts credits as `f64`, the ledger as whole micro-credits. The one
 //! conversion is [`micro_of`] and [`credits_of`]: nearest micro, 1 credit = 1 000 000 micro.
 //!
-//! **Signature.** Every call carries `Authorization: Bearer <service token>`,
-//! `X-Coasys-Timestamp: <ms>` and `X-Coasys-Signature: v1=<hex HMAC-SHA256>`. The HMAC covers
-//! `timestamp \n METHOD \n path \n raw body` (the platform's `service-auth.ts`).
+//! **Auth.** Every call carries `Authorization: Bearer <internal_api_token>`: the executor's own
+//! per-instance token, which the node's supervisor gave it. The platform takes the account from
+//! the instance, so the body names none.
 //!
-//! With `usage.service_url` unset nothing here runs.
+//! With `usage.service_url` or the token unset nothing here runs.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -79,7 +80,6 @@ pub struct UsageEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UsageRequest {
-    pub account_did: String,
     pub entries: Vec<UsageEntry>,
     /// The grants applied since the last request. The service stops sending them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -108,17 +108,13 @@ pub enum UsageReply {
     },
 }
 
-/// The `usage` group of the config file. The service token and the HMAC secret are not in it:
-/// `AD4M_USAGE_SERVICE_TOKEN` and `AD4M_USAGE_HMAC_SECRET` (each with a `_FILE` variant) carry
-/// them.
+/// The `usage` group of the config file. The bearer token is not in it: it is the executor's
+/// `internal_api_token`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct UsageConfigSection {
     /// The billing service's base URL. Unset: no sync.
     pub service_url: Option<String>,
-    /// The tenant: the executor user the platform's credits go to, and the account the service
-    /// bills.
-    pub account_did: Option<String>,
     /// Seconds between syncs; default [`DEFAULT_INTERVAL_SECS`].
     pub interval_secs: Option<u64>,
 }
@@ -127,55 +123,31 @@ pub struct UsageConfigSection {
 #[derive(Clone)]
 pub struct UsageSettings {
     pub service_url: String,
-    pub account_did: String,
     pub interval: Duration,
+    /// The executor's `internal_api_token`.
     pub token: Secret,
-    pub hmac_secret: Secret,
 }
 
 impl UsageSettings {
-    /// `Ok(None)` when `usage_service_url` is unset. `Err` names what is missing when it is set
-    /// without the rest.
+    /// `Ok(None)` when `usage_service_url` is unset. `Err` says so when it is set without the
+    /// executor's `internal_api_token`.
     pub fn from_config(config: &Ad4mConfig) -> Result<Option<Self>, String> {
         let Some(url) = config.usage_service_url.clone() else {
             return Ok(None);
         };
         Ok(Some(UsageSettings {
             service_url: url,
-            account_did: config
-                .usage_account_did
-                .clone()
-                .ok_or("usage.account_did is not set")?,
             interval: Duration::from_secs(
                 config
                     .usage_interval_secs
                     .unwrap_or(DEFAULT_INTERVAL_SECS)
                     .max(1),
             ),
-            token: config
-                .usage_service_token
-                .clone()
-                .ok_or("the usage service token is not set (AD4M_USAGE_SERVICE_TOKEN[_FILE])")?,
-            hmac_secret: config
-                .usage_hmac_secret
-                .clone()
-                .ok_or("the usage HMAC secret is not set (AD4M_USAGE_HMAC_SECRET[_FILE])")?,
+            token: config.internal_api_token.clone().ok_or(
+                "the executor has no internal_api_token (INTERNAL_API_TOKEN) to sync with",
+            )?,
         }))
     }
-}
-
-/// The text of the `X-Coasys-Signature` header for one request.
-pub fn sign(secret: &str, timestamp_ms: u64, method: &str, path: &str, body: &str) -> String {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes a key of any length");
-    mac.update(
-        format!(
-            "{timestamp_ms}\n{}\n{path}\n{body}",
-            method.to_ascii_uppercase()
-        )
-        .as_bytes(),
-    );
-    format!("v1={}", hex::encode(mac.finalize().into_bytes()))
 }
 
 /// Credits to whole micro-credits: rounded to the nearest micro. A negative, NaN or infinite
@@ -288,23 +260,12 @@ impl Syncer {
             "{}{USAGE_PATH}",
             self.settings.service_url.trim_end_matches('/')
         );
-        let signed_path = reqwest::Url::parse(&url)?.path().to_string();
-        let timestamp = crate::metrics::now_unix_ms();
-        let signature = sign(
-            self.settings.hmac_secret.expose(),
-            timestamp,
-            "POST",
-            &signed_path,
-            &body,
-        );
         let response = self
             .http
             .post(&url)
             .timeout(REQUEST_TIMEOUT)
             // The token must reach the service in the header: this is its one use.
             .bearer_auth(self.settings.token.expose())
-            .header("X-Coasys-Timestamp", timestamp.to_string())
-            .header("X-Coasys-Signature", signature)
             .header("Content-Type", "application/json")
             .body(body)
             .send()
@@ -329,7 +290,6 @@ impl Syncer {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let request = UsageRequest {
-            account_did: self.settings.account_did.clone(),
             entries: rows.iter().map(entry_of).collect(),
             applied_grants: acked.clone(),
         };
@@ -355,7 +315,9 @@ impl Syncer {
         applied.retain(|id| !acked.contains(id));
         let mut grants_applied = 0;
         for grant in grants {
-            if apply_grant(&self.settings.account_did, &grant)? {
+            // Resolved per grant, so a rejoin's new key is the one credited.
+            let user = crate::hosting::tenants::hosted_user().map_err(|e| anyhow!(e))?;
+            if apply_grant(&user, &grant)? {
                 grants_applied += 1;
             }
             // The service sends a grant until it is acked, applied now or before.
@@ -397,8 +359,8 @@ impl Syncer {
 }
 
 /// Starts the sync loop when `usage_service_url` is set. Without it, does nothing. A config that
-/// sets the URL without the account or a secret is logged as an error and leaves the executor
-/// without sync.
+/// sets the URL without the executor's `internal_api_token` is logged once as an error and
+/// leaves the executor without sync.
 pub fn start(config: &Ad4mConfig) {
     let settings = match UsageSettings::from_config(config) {
         Ok(None) => return,

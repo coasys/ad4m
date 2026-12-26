@@ -2739,3 +2739,46 @@ async fn a_rejoin_that_finds_the_mark_taken_is_retryable_and_undone_at_expiry() 
     );
     assert_eq!(row_of(&first.tenant_id).state, TenantState::Detached);
 }
+
+fn record(id: &str, state: TenantState, device_did: Option<&str>) -> Tenant {
+    Tenant {
+        row: TenantRow {
+            id: id.into(),
+            did_scid: format!("did:scid:coasys:1:{id}"),
+            device_key_name: None,
+            device_did: device_did.map(String::from),
+            state: state.as_str().into(),
+            joined_via: JoinRoute::Anyone.json(),
+            created_at: 1,
+            activated_at: None,
+            detached_at: None,
+            pending_expires_at: None,
+            moving_to: None,
+        },
+        state,
+    }
+}
+
+#[test]
+fn the_hosted_user_is_the_device_of_the_one_active_record() {
+    let records = [
+        record("gone", TenantState::Detached, Some("did:key:old")),
+        record("wait", TenantState::Pending, Some("did:key:pending")),
+        record("me", TenantState::Active, Some("did:key:me")),
+    ];
+    assert_eq!(hosted_user_of(&records).unwrap(), "did:key:me");
+}
+
+#[test]
+fn no_or_several_active_records_have_no_hosted_user() {
+    let none = hosted_user_of(&[record("a", TenantState::Held, Some("did:key:a"))]);
+    assert!(none.unwrap_err().contains("no active hosted user"));
+    // An active record without a device key names nobody.
+    let keyless = hosted_user_of(&[record("a", TenantState::Active, None)]);
+    assert!(keyless.is_err());
+    let two = hosted_user_of(&[
+        record("a", TenantState::Active, Some("did:key:a")),
+        record("b", TenantState::Active, Some("did:key:b")),
+    ]);
+    assert!(two.unwrap_err().contains("more than one"));
+}
