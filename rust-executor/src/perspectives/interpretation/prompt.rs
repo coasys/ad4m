@@ -478,6 +478,7 @@ You receive a JSON object with these fields:
 Emit a JSON array. Each element is `{\"class\": <class name>, ...fields, ...relations}`,
 where fields carry strings drawn from what participants actually said or
 committed to, and relations carry *references* to other instances (see below).
+`class` is required on every element, also when only one class is listed.
 
 When `active_flows` is present you may instead emit an object:
   `{\"instances\": [ ...the same elements... ], \"flow_proposals\": [ ... ]}`
