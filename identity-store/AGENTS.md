@@ -17,6 +17,7 @@ workspace's `Cargo.lock`); rusqlite 0.40 on the system `libsqlite3`.
 | File | What |
 |---|---|
 | `src/main.rs` | `identity-store [serve]`, `keygen`, `export`, `import`; configuration from the environment |
+| `src/test_clock.rs` | feature `test-clock` only: the clock tests move forward, `--clock-offset` and `/v1/test/clock` |
 | `src/transfer.rs` | `export` (NDJSON, one line per identity) and `import` (replay through `Store::import_log`, `import_agent`, `import_record`) |
 | `src/lib.rs` | `Store` (database, head key, clock, settings, the change signal for waits), `Settings`, `Clock`, `Fault` |
 | `src/db.rs` | the schema (the module's `chain_*` tables, type `coasys:kel`, and `logs`, `heads`, `keys`, `agents`, `nonces`, `feed`, `offers`, `claims`, `fork_signers`, `inbox`, `records`, `requests`, `buckets`, `notes`), log replay, the key index (key rows with each master marked, the next-key commitment in `logs.next`) and its lookups |
@@ -537,10 +538,22 @@ tests name them by these names.
 
 `serve` prints `identity-store listening on http://<addr> store-key <multikey>` once it listens.
 
+### Test clock (feature `test-clock`)
+
+Off by default. A build with `--features test-clock` (the `tests/js` social harness builds it) adds
+`serve --clock-offset <seconds>` (the clock starts that far ahead of the system clock) and one route,
+`GET /v1/test/clock` (`{now, offsetS}`) and `POST /v1/test/clock` (`{seconds}`; moves the clock
+forward, answers the same). The offset lives in memory and only grows: a restarted store starts
+again at the `--clock-offset` it is given, so a harness passes the offset it knows. The routes sit
+in `src/test_clock.rs` and are merged in `main.rs` only with the feature; a default build takes no
+option (`serve takes no option`) and answers `404` on the route (`tests/test_clock.rs`). Never put
+the feature in an image: `Dockerfile` builds without it.
+
 ## Tests
 
 ```bash
 cargo test -p identity-store
+cargo test -p identity-store --features test-clock --test test_clock   # the clock; the default run proves it absent
 cargo clippy -p identity-store --all-targets -- -D warnings
 cargo fmt -p identity-store --check
 # the agent language suites start this store and drive examples/test_agent.rs:

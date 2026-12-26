@@ -15,6 +15,21 @@ The integration tests are in `tests/js`. Four suites, one CI job each:
 | `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`); then `perspective.status` and `perspective.languageLog` with two managed agents on one multi-user executor and a third on a second executor (`tests/js/tests/perspective-status.test.ts`, `pnpm run test-perspective-status`) |
 | `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
 
+## Social harness (`Cast`)
+
+`pnpm run test-main-identity-social` (suite script `test-identity-social`) runs the social test files
+that share `Cast` (`helpers/identity.ts`). It is not in a CI job yet. `Cast.start(names)` starts one
+identity-store and, for every name, a holder (`Holder`) connected to an executor of that name
+(`startIdentityNode`: multi-user mode, no Holochain, the centralized agent language). It starts the
+executors together, so a cast of six takes about as long as one executor. Methods: `holder(name)`,
+`node(name)`, `restartStore()` (same database, port, key and clock), `fastForward(ms)` and `stop()`.
+
+The store is built with the `test-clock` feature (`build-identity-social`, and `Cast.start` asks cargo
+again). `fastForward(store, ms)` and `IdentityStore.clock()` use that build's `/v1/test/clock` route;
+the clock only goes forward, whole seconds. Against a default store they fail with a message that
+names the missing feature. `scripts/social-demo.ts` runs the cast for a human and prints each step
+(`pnpm run social-demo`; same prerequisites as the suite).
+
 Where a two-executor test belongs: if it only needs one executor to see
 languages, neighbourhoods or agent profiles the other published, the local
 suite — `startExecutor` points the local language-language, neighbourhood store
