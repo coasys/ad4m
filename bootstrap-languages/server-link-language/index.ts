@@ -411,7 +411,7 @@ const language = defineLanguage({
         });
 
         try {
-            await auth.authenticate();
+            await auth.getValidToken();
 
             // Determine admin status — only the admin rotates the room key.
             roomRole = await readRoomRole();
