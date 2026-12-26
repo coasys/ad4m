@@ -57,10 +57,16 @@ async fn test_commit_announces_only_flushed_revisions() {
             }
         }
 
-        // Collect what Bob is told about until his signal stream is quiet.
-        while let Ok(Ok(signal)) =
-            tokio::time::timeout(Duration::from_secs(3), bob_signals.recv()).await
-        {
+        // Collect what Bob is told about until his signal stream is quiet. Every signal of a
+        // round is sent before its call returns, so one that arrives late still lands in a later
+        // round's collection.
+        loop {
+            let signal =
+                match tokio::time::timeout(Duration::from_secs(3), bob_signals.recv()).await {
+                    Err(_) => break,
+                    Ok(Err(e)) => panic!("Bob's signal stream failed: {e}"),
+                    Ok(Ok(signal)) => signal,
+                };
             if let Signal::App { signal, .. } = signal {
                 let io: ExternIO = signal.into_inner();
                 if let Ok(broadcast) = io.decode::<HashBroadcast>() {
@@ -77,6 +83,11 @@ async fn test_commit_announces_only_flushed_revisions() {
         );
     }
 
+    // The test needs the case it is about: commits that lost the race for the chain head.
+    assert!(
+        failed_commits > 0,
+        "no commit failed, so no flush was dropped"
+    );
     assert!(!announced.is_empty(), "Bob received no revision broadcast");
     let ghosts: Vec<&ActionHash> = announced.difference(&committed).collect();
     assert!(
