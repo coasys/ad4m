@@ -51,32 +51,29 @@ pub(crate) fn ensure_db_init() {
 pub(crate) const BELIEF_SDNA: &str = r#"{
   "target_class":"ns://Belief",
   "interpretation_hint":"A claim a participant holds to be true — about the world, the work, or the group. Includes opinions, assessments, and judgments asserted as true, such as 'X is the right approach' or 'Y should be enough'. Not a task or a question.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://belief"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://belief","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"One-sentence statement in the claimant's framing.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"One-sentence statement in the claimant's framing."}
   ]
 }"#;
 
 pub(crate) const INTENTION_SDNA: &str = r#"{
   "target_class":"ns://Intention",
   "interpretation_hint":"A first-person commitment to do something - the speaker themselves saying they will act (e.g., 'I'll write X', 'I plan to do Y'). If work is being assigned to someone else, that is a Task, not an Intention.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://intention"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://intention","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the work.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
-    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Who committed to it, if stated.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the work."},
+    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Who committed to it, if stated."}
   ]
 }"#;
 
 pub(crate) const TASK_SDNA: &str = r#"{
   "target_class":"ns://Task",
   "interpretation_hint":"A concrete unit of work assigned to a person, typically by someone else (e.g., 'X, can you do Y by Z?', 'we need X to happen'). If the speaker is themselves committing to it in first person, that is an Intention. Not a belief or a vague aspiration.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the task.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
-    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Person responsible for the task, if stated.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the task."},
+    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Person responsible for the task, if stated."}
   ]
 }"#;
 
@@ -86,10 +83,9 @@ pub(crate) const TASK_SDNA: &str = r#"{
 pub(crate) const TASK_WITH_RELATION_SDNA: &str = r#"{
   "target_class":"ns://Task",
   "interpretation_hint":"A concrete, actionable unit of work to be done.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the task.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the task."},
     {"path":"ns://blocks","name":"blocks","relation_kind":"hasMany","target_class_name":"Task","class":"ns://TaskShape","interpretation_hint":"Other tasks this one blocks."}
   ]
 }"#;
@@ -106,11 +102,10 @@ pub(crate) const TASK_WITH_RELATION_SDNA: &str = r#"{
 pub(crate) const INTENTION_WITH_BASED_ON_SDNA: &str = r#"{
   "target_class":"ns://Intention",
   "interpretation_hint":"A first-person commitment to do something the speaker themselves will act on (e.g., 'I'll write X', 'I plan to do Y'). CRITICAL WORKFLOW: if the intention rests on existing beliefs already in the graph, you MUST first call belief_query to discover their URIs, then link the new intention via basedOn to those URIs using intention_propose_link_child. Never invent belief URIs and never recreate a belief that already exists.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://intention"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://intention","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the commitment.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
-    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Who committed to it, if stated.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]},
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Imperative summary of the commitment."},
+    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Who committed to it, if stated."},
     {"path":"ns://basedOn","name":"basedOn","relation_kind":"hasMany","target_class_name":"Belief","class":"ns://BeliefShape","interpretation_hint":"Beliefs this intention rests on — link to existing belief URIs discovered via belief_query. Do not invent URIs and do not recreate beliefs that already exist."}
   ]
 }"#;
@@ -118,41 +113,37 @@ pub(crate) const INTENTION_WITH_BASED_ON_SDNA: &str = r#"{
 pub(crate) const OBSERVATION_SDNA: &str = r#"{
   "target_class":"ns://Observation",
   "interpretation_hint":"A factual observation or reported state of the world or system - something seen, measured or reported, not an opinion, plan or task.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://observation"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://observation","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"The observed fact, stated plainly.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"The observed fact, stated plainly."}
   ]
 }"#;
 
 pub(crate) const QUESTION_SDNA: &str = r#"{
   "target_class":"ns://Question",
   "interpretation_hint":"An open question raised in the conversation that still needs an answer.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://question"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://question","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"The question, phrased as a question.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"The question, phrased as a question."}
   ]
 }"#;
 
 pub(crate) const VISION_SDNA: &str = r#"{
   "target_class":"ns://Vision",
   "interpretation_hint":"A long-term aspiration or desired future state - directional and motivating, not a concrete task or plan.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://vision"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://vision","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"The aspiration, stated concisely.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"The aspiration, stated concisely."}
   ]
 }"#;
 
 pub(crate) const PLAN_SDNA: &str = r#"{
   "target_class":"ns://Plan",
   "interpretation_hint":"A concrete approach or sequence of steps intended to achieve a goal.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://plan"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://plan","min_count":1,"max_count":1},
-    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Summary of the plan or approach.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://title","target":"value"}]},
-    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Who owns the plan, if stated.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://owner","target":"value"}]}
+    {"path":"ns://title","name":"title","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Summary of the plan or approach."},
+    {"path":"ns://owner","name":"owner","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"Who owns the plan, if stated."}
   ]
 }"#;
 
@@ -164,11 +155,10 @@ pub(crate) const PLAN_SDNA: &str = r#"{
 pub(crate) const CONVERSATION_SUBGROUP_SDNA: &str = r#"{
   "target_class":"ns://ConversationSubgroup",
   "interpretation_hint":"A coherent conversational thread — a set of turns focused on the same topic. Group turns discussing the same subject under one subgroup; a clear shift in subject starts a new subgroup. When an existing subgroup already covers the topic being discussed, REUSE its id (via the `id` field on the proposed instance) instead of creating a duplicate. CRITICAL DECISION RULE: read each `existing` entry's `title` (its topic name) BEFORE deciding whether to reuse an id. Only reuse an existing subgroup's id when the current turns are clearly on the SAME topic as that subgroup's title. If the current turns are on a different topic — even if there is only one existing subgroup — leave `id` unset and mint a NEW subgroup. Reusing an id for a genuinely unrelated topic silently overwrites the existing subgroup and destroys data.",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://conversationsubgroup"}],
   "properties":[
     {"path":"ns://type","name":"type","has_value":"ns://conversationsubgroup","min_count":1,"max_count":1},
-    {"path":"ns://name","name":"name","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Short label for the topic (2-5 words).","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://name","target":"value"}]},
-    {"path":"ns://summary","name":"summary","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"1-2 sentence rolling summary of what has been discussed in THIS subgroup specifically — its own topic only. When updating an existing subgroup, incorporate ONLY the new turns that belong to this subgroup's topic, extending the existing summary rather than replacing it. NEVER fold in turns about a different topic: if the current turns are on a new topic they belong to a NEW subgroup, so leave this one's `id` and `summary` out of your output entirely and let it stay exactly as it is.","setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://summary","target":"value"}]}
+    {"path":"ns://name","name":"name","identity":true,"min_count":1,"max_count":1,"resolve_language":"literal","interpretation_hint":"Short label for the topic (2-5 words)."},
+    {"path":"ns://summary","name":"summary","min_count":0,"max_count":1,"resolve_language":"literal","interpretation_hint":"1-2 sentence rolling summary of what has been discussed in THIS subgroup specifically — its own topic only. When updating an existing subgroup, incorporate ONLY the new turns that belong to this subgroup's topic, extending the existing summary rather than replacing it. NEVER fold in turns about a different topic: if the current turns are on a new topic they belong to a NEW subgroup, so leave this one's `id` and `summary` out of your output entirely and let it stay exactly as it is."}
   ]
 }"#;
 
@@ -211,9 +201,8 @@ pub(crate) fn shape_from_sdna(class: &str, sdna: &str) -> ModelShape {
 /// never call a model.
 ///
 /// The `register_shapes` registration is what makes `create_subject` / `update_subject`
-/// work: they read each class's `ad4m://constructor` + per-property
-/// `ad4m://setter` actions from the perspective's store, not from the in-memory
-/// `ModelShape`. Without it they error with "No SHACL constructor found".
+/// work: they derive the links from the shape in the perspective's store, not
+/// from the in-memory `ModelShape`.
 pub(crate) async fn setup_perspective_no_llm(
     class_sdnas: &[(&str, &str)],
 ) -> (PerspectiveInstance, Vec<ModelShape>, AgentContext) {

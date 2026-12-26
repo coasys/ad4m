@@ -968,6 +968,8 @@ pub async fn import_perspective(
     let perspective = get_perspective(&instance.handle.uuid)
         .ok_or_else(|| "Perspective not found after creation".to_string())?;
 
+    // The proofs arrive with the file: the links are judged as a peer's are,
+    // not as this executor's own write.
     for (owner, mut additions) in std::iter::once((None, instance.links)).chain(
         instance
             .private_links
@@ -984,7 +986,7 @@ pub async fn import_perspective(
                         additions,
                         removals: vec![],
                     },
-                    false,
+                    &|_| false,
                 )
                 .await
                 .map_err(|e| e.to_string())?;

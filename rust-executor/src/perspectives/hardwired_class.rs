@@ -175,10 +175,8 @@ mod tests {
     const SDNA: &str = r#"{
       "target_class": "ad4m://Hardwired",
       "properties": [
-        {"path": "ad4m://hw/a", "name": "a", "max_count": 1,
-         "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://hw/a", "target": "value"}]},
-        {"path": "ad4m://hw/b", "name": "b", "max_count": 1,
-         "setter": [{"action": "setSingleTarget", "source": "this", "predicate": "ad4m://hw/b", "target": "value"}]}
+        {"path": "ad4m://hw/a", "name": "a", "max_count": 1},
+        {"path": "ad4m://hw/b", "name": "b", "max_count": 1}
       ]
     }"#;
 
@@ -515,8 +513,6 @@ mod tests {
                 let name = class_name_of(target_class);
                 serde_json::from_value(serde_json::json!({
                     "target_class": format!("app://{name}"),
-                    "constructor_actions": [{"action": "addLink", "source": "this",
-                        "predicate": "app://step", "target": "app://start"}],
                     "properties": [{"path": "app://step", "name": "step",
                         "has_value": "app://start", "min_count": 1, "max_count": 1}]
                 }))

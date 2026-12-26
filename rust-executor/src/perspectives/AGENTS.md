@@ -68,13 +68,20 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   only (what it built from them is stored; see "Built-from fingerprint" below). A start-up that keeps the stored data calls it itself (`initialize_from_db`), after the
   sweep and the migrations and before the perspective is registered.
   `get_shape(class)` → `Arc<ModelShape>`, `class` a target class IRI or a name.
+- A shape holds no link-write program: the executor derives the links from its declarations
+  (`perspective_instance/derived_writes.rs`). A create writes each flag (`sh:hasValue` with
+  `sh:minCount` 1) and each default (`sh:defaultValue`; left out when the caller gives that
+  writable property a value), a set replaces a property's link or a collection's members, and a
+  delete removes the links on every declared predicate that is not a reverse relation. The only
+  action a shape may hold is `interact` (alias `call`: a language interaction); registration
+  refuses any other (`refuse_write_programs`).
 - An action link (`ad4m://constructor` and `ad4m://destructor` on the shape, `ad4m://setter`,
   `ad4m://adder` and `ad4m://remover` on a property shape) targets a literal that holds a JSON
-  array of `Command` (`perspective_instance.rs`, read by `parse_actions_from_literal`):
-  `action` (`addLink`, `removeLink`, `setSingleTarget`, `collectionSetter`, `interact`), `source`,
-  `predicate`, `target`, optional `local`. `execute_commands` puts the instance address in
+  array of `interact` `Command`s (read by `parse_actions_from_literal`): `action`, `source`,
+  `predicate`, `target`, optional `local`. A declared list takes the place of the derived write:
+  no link is derived for that operation. `execute_commands` puts the instance address in
   place of `this` and each parameter's value in place of its name (`value`).
-  `interact` commands run through `interaction_commands.rs` as the writer; a write that can
+  They run through `interaction_commands.rs` as the writer; a write that can
   invoke one needs the caller's `expression:update` capability, required at the API boundary
   (`perspective.mutate`, the MCP write tools) when `write_runs_interactions` says the write
   reaches an `interact` command — executor-internal writes are never refused. Constructor

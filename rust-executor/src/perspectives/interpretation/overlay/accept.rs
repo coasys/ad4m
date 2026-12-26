@@ -596,7 +596,6 @@ mod tests {
     async fn accept_refuses_a_suggestion_for_a_local_property() {
         const SDNA: &str = r#"{
           "target_class":"ns://Task",
-          "constructor_actions":[{"action":"addLink","source":"this","predicate":"ns://type","target":"ns://task"}],
           "properties":[
             {"path":"ns://type","name":"type","has_value":"ns://task","min_count":1,"max_count":1},
             {"path":"ns://title","name":"title","min_count":0,"max_count":1},

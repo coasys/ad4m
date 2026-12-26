@@ -1,15 +1,14 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::instances::{self, MutateOp};
 use crate::query_subscription::QuerySubscription;
 use crate::{
     subject_proxy::SubjectProxy,
-    types::{LinkExpression, LinkExpressionInput, LinkInput},
+    types::{LinkExpression, LinkInput},
     ws_rpc::WsRpcClient,
 };
 use anyhow::{anyhow, Result};
 use chrono::naive::NaiveDateTime;
-use regex::Regex;
 use serde_json::Value;
 type DateTime = NaiveDateTime;
 
@@ -31,22 +30,14 @@ impl PerspectiveProxy {
         source: String,
         target: String,
         predicate: Option<String>,
-        _status: Option<String>,
+        status: Option<String>,
     ) -> Result<LinkExpression> {
         let link = LinkInput {
             source,
             target,
             predicate,
         };
-        self.ws
-            .call(
-                "perspective.addLink",
-                serde_json::json!({
-                    "uuid": self.perspective_uuid,
-                    "link": link,
-                }),
-            )
-            .await
+        instances::add_link(&self.ws, &self.perspective_uuid, link, status).await
     }
 
     pub async fn get(
@@ -98,16 +89,8 @@ impl PerspectiveProxy {
         QuerySubscription::open(self.ws.clone(), &self.perspective_uuid, query).await
     }
 
-    pub async fn remove_link(&self, link: LinkExpression) -> Result<bool> {
-        let link_input: LinkExpressionInput = link.into();
-        self.ws
-            .call(
-                "perspective.removeLink",
-                serde_json::json!({
-                    "uuid": self.perspective_uuid,
-                    "link": link_input,
-                }),
-            )
+    pub async fn remove_link(&self, link: LinkExpression) -> Result<()> {
+        self.mutate(MutateOp::RemoveLink { link: link.into() })
             .await
     }
 
@@ -136,6 +119,18 @@ impl PerspectiveProxy {
         self.ws.call("perspective.shapes", params).await
     }
 
+    /// The perspective's shapes and flows as RDF (`perspective.getShacl`): one
+    /// `{ subject, predicate, object }` of typed terms per link of a definition,
+    /// the terms a `CONSTRUCT` answers.
+    pub async fn get_shacl(&self) -> Result<Vec<Value>> {
+        self.ws
+            .call(
+                "perspective.getShacl",
+                serde_json::json!({ "uuid": self.perspective_uuid }),
+            )
+            .await
+    }
+
     pub async fn get_single_target(&self, source: String, predicate: String) -> Result<String> {
         let links = self
             .get(Some(source), None, Some(predicate), None, None, None)
@@ -149,6 +144,7 @@ impl PerspectiveProxy {
         Ok(links[0].data.target.clone())
     }
 
+    /// Replace every `source --predicate-->` link by one to `target`, in one commit.
     pub async fn set_single_target(
         &self,
         source: String,
@@ -166,24 +162,19 @@ impl PerspectiveProxy {
             )
             .await?;
 
-        for link in links {
-            self.remove_link(link).await?;
-        }
-
-        let link_input = LinkInput {
-            source,
-            target,
-            predicate: Some(predicate),
-        };
-        self.ws
-            .call::<LinkExpression>(
-                "perspective.addLink",
-                serde_json::json!({
-                    "uuid": self.perspective_uuid,
-                    "link": link_input,
-                }),
-            )
-            .await?;
+        let mut ops: Vec<MutateOp> = links
+            .into_iter()
+            .map(|link| MutateOp::RemoveLink { link: link.into() })
+            .collect();
+        ops.push(MutateOp::AddLink {
+            link: LinkInput {
+                source,
+                target,
+                predicate: Some(predicate),
+            },
+            status: None,
+        });
+        instances::mutate(&self.ws, &self.perspective_uuid, ops, None, None).await?;
         Ok(())
     }
 
@@ -223,25 +214,21 @@ impl PerspectiveProxy {
         Ok(collections)
     }
 
-    pub async fn create_subject(&self, class: &String, base: &str) -> Result<()> {
-        if let Ok(Value::Array(results)) = self
-            .infer(format!(
-                "subject_class(\"{}\", C), constructor(C, Action)",
-                class
-            ))
-            .await
-        {
-            if let Some(Value::Object(action)) = results.first() {
-                if let Value::String(action_string) = action
-                    .get("Action")
-                    .ok_or(anyhow::anyhow!("Unbound variable Action is not set"))?
-                {
-                    self.execute_action(action_string, base, None).await?;
-                    return Ok(());
-                }
-            }
-        }
-        Err(anyhow::anyhow!("No constructor found for class: {}", class))
+    /// Create an instance of `class` at `base`, with no values.
+    pub async fn create_subject(&self, class: &str, base: &str) -> Result<()> {
+        self.mutate(MutateOp::Create {
+            class: class.to_string(),
+            id: Some(base.to_string()),
+            values: Default::default(),
+            parent: None,
+        })
+        .await
+    }
+
+    /// One `perspective.mutate` op, committed on its own.
+    pub(crate) async fn mutate(&self, op: MutateOp) -> Result<()> {
+        instances::mutate(&self.ws, &self.perspective_uuid, vec![op], None, None).await?;
+        Ok(())
     }
 
     pub async fn is_subject_instance(&self, class: &String, base: &String) -> Result<bool> {
@@ -294,51 +281,6 @@ impl PerspectiveProxy {
         Ok(classes)
     }
 
-    pub async fn execute_action(
-        &self,
-        action: &str,
-        base: &str,
-        params: Option<BTreeMap<&str, &String>>,
-    ) -> Result<()> {
-        let commands = parse_action(action)?;
-        for command in commands {
-            let mut command = command.replace("this", base);
-            if let Some(ref params) = params {
-                for (key, value) in params.iter() {
-                    command = command.replace(key, value);
-                }
-            }
-            match command.action.as_str() {
-                "addLink" => {
-                    self.add_link(
-                        command.source,
-                        command.target,
-                        command.predicate,
-                        command.status,
-                    )
-                    .await?;
-                }
-                "removeLink" => {
-                    unimplemented!();
-                }
-                "setSingleTarget" => {
-                    self.set_single_target(
-                        command.source,
-                        command
-                            .predicate
-                            .ok_or(anyhow::anyhow!("No predicate in set_single_target action"))?,
-                        command.target,
-                    )
-                    .await?;
-                }
-                _ => {
-                    return Err(anyhow::anyhow!("Unknown action: {}", command.action));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub async fn get_neighbourhood_author(&self) -> Result<Option<String>> {
         Ok(None)
     }
@@ -346,69 +288,6 @@ impl PerspectiveProxy {
     pub async fn get_local_agent_did(&self) -> Result<String> {
         Ok("local_agent".to_string())
     }
-}
-
-#[derive(Debug)]
-struct Command {
-    pub action: String,
-    pub source: String,
-    pub predicate: Option<String>,
-    pub target: String,
-    pub status: Option<String>,
-}
-
-impl Command {
-    pub fn replace(&self, pattern: &str, replacement: &str) -> Command {
-        Command {
-            action: self.action.replace(pattern, replacement),
-            source: self.source.replace(pattern, replacement),
-            predicate: self
-                .predicate
-                .as_ref()
-                .map(|f| f.replace(pattern, replacement)),
-            target: self.target.replace(pattern, replacement),
-            status: self
-                .status
-                .as_ref()
-                .map(|f| f.replace(pattern, replacement)),
-        }
-    }
-}
-
-fn parse_action(action: &str) -> Result<Vec<Command>> {
-    let action_regex = Regex::new(r"\[(?P<command>\{.*})*\]")?;
-
-    let command_regex = Regex::new(
-        r#"\{(action:\s*"(?P<action>[\S--,]+)",?\s*)|(source:\s*"(?P<source>[\S--,]+)",?\s*)|(predicate:\s*"(?P<predicate>[\S--,]+)",?\s*)|(target:\s*"(?P<target>[\S--,]+)",?\s*)|(status:\s*"(?P<status>[\S--,]+)",?\s*)\}"#,
-    )?;
-
-    let mut commands = Vec::new();
-    for capture in action_regex.captures_iter(action) {
-        let mut action = None;
-        let mut source = None;
-        let mut predicate = None;
-        let mut target = None;
-        let mut status = None;
-        command_regex
-            .captures_iter(capture.name("command").unwrap().as_str())
-            .for_each(|capture| {
-                action = action.or(capture.name("action").map(|e| e.as_str()));
-                source = source.or(capture.name("source").map(|e| e.as_str()));
-                predicate = predicate.or(capture.name("predicate").map(|e| e.as_str()));
-                target = target.or(capture.name("target").map(|e| e.as_str()));
-                status = status.or(capture.name("status").map(|e| e.as_str()));
-            });
-
-        commands.push(Command {
-            action: action.ok_or(anyhow!("Comman without action"))?.into(),
-            source: source.ok_or(anyhow!("Comman without source"))?.into(),
-            predicate: predicate.map(|e| e.into()),
-            target: target.ok_or(anyhow!("Comman without target"))?.into(),
-            status: status.map(|e| e.into()),
-        });
-    }
-
-    Ok(commands)
 }
 
 /// Each class of `shapes` (`perspective.shapes` entries, sorted by name then

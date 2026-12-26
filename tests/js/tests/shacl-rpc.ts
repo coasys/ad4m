@@ -405,7 +405,6 @@ export default function shaclRpcTests(testContext: TestContext) {
                         const shape = new SHACLShape(shapeUri, "memo://Memo");
                         shape.addProperty({
                             name: "body", path: "memo://body", maxCount: 1,
-                            setter: [{ action: "setSingleTarget", source: "this", predicate: "memo://body", target: "value" }],
                         });
                         return shape;
                     };
@@ -430,7 +429,6 @@ export default function shaclRpcTests(testContext: TestContext) {
                         const shape = new SHACLShape(`${ns}Note`);
                         shape.addProperty({
                             name: field, path: `${ns}${field}`, maxCount: 1,
-                            setter: [{ action: "setSingleTarget", source: "this", predicate: `${ns}${field}`, target: "value" }],
                         });
                         return shape;
                     };

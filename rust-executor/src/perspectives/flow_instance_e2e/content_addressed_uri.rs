@@ -130,17 +130,15 @@ async fn an_honest_run_through_the_real_co_sign_path_mints_a_verifying_receipt()
     );
 }
 
-/// The TS SDK registers its own `FlowTransitionProposal` shape
-/// (`FlowInstance.start` → `Ad4mModel.registerAll`), and there `evidence` and
-/// `outputs` are `@HasMany` relations: an `ad4m://adder`, no `ad4m://setter`.
-/// That shape carries the `nonce` path, so `ensure_flow_model_classes` keeps
-/// it — and `create_subject` writes values only through setters. The
-/// engine's own proposal write must not depend on which shape a client
-/// registered: the outputs commitment it signs has to land as links, or the
-/// run completes with nothing to mint (the #1127 SDK test's CI failure).
+/// A client may register its own `FlowTransitionProposal` shape (the TS SDK
+/// does: `FlowInstance.start` → `Ad4mModel.registerAll`). One that carries the
+/// `nonce` path is kept by `ensure_flow_model_classes`, whatever it says about
+/// `evidence` and `outputs`. The engine's own proposal write must not depend on
+/// it: the outputs commitment it signs has to land as links, or the run
+/// completes with nothing to mint.
 ///
-/// Red if the writer hands the collections to `create_subject` — the
-/// relation-shaped class drops both with a "declares no setter" warning.
+/// Red if the writer hands the collections to `create_subject`, which writes
+/// nothing to a read-only property.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_registered_relation_shape_does_not_drop_the_proposal_collections() {
     use crate::perspectives::flow_classes::FLOW_TRANSITION_PROPOSAL_SDNA;
@@ -149,26 +147,19 @@ async fn a_client_registered_relation_shape_does_not_drop_the_proposal_collectio
 
     let mut f = seed_satisfied_fixture(None).await;
 
-    // The relation-style shape: same class, same paths, but the two
-    // collections carry an adder instead of a setter — what the TS SDK's
-    // `@HasMany` generates.
+    // The client's shape: same class, same paths, the two collections read-only.
     let mut shape: serde_json::Value =
         serde_json::from_str(FLOW_TRANSITION_PROPOSAL_SDNA).expect("hardwired SDNA parses");
     for property in shape["properties"].as_array_mut().expect("properties") {
         if matches!(property["name"].as_str(), Some("evidence" | "outputs")) {
-            let setter = property
-                .as_object_mut()
-                .expect("property object")
-                .remove("setter")
-                .expect("the hardwired collection has a setter");
-            property["adder"] = setter;
+            property["writable"] = serde_json::json!(false);
         }
     }
     let ctx = f.ctx.clone();
     f.perspective
         .register_shape_json(&shape.to_string(), &ctx)
         .await
-        .expect("register the relation-style proposal shape");
+        .expect("register the client's proposal shape");
 
     let instance = f.instance_uri.clone();
     let outcome = propose_flow_transition(

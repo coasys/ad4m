@@ -965,8 +965,8 @@ describe("readOnly relations", () => {
   });
 
   it("leave an ordinary relation writable", () => {
-    expect(prop("tags").adder).toBeDefined();
     expect(prop("tags").writable).not.toBe(false);
+    expect(prop("tags").adder).toBeUndefined();
   });
 });
 

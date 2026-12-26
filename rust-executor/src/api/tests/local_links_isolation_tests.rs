@@ -22,9 +22,6 @@ use crate::types::{Link, LinkExpression};
 /// A Memo: flagged by `rdf:type`, with a `title` and a `note`, each optional.
 pub(crate) const MEMO_SHACL: &str = r#"{
   "target_class": "ns://Memo",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Memo"}
-  ],
   "properties": [
     {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"kind","has_value":"ns://Memo","min_count":1,"max_count":1},
     {"path":"ns://memo_title","name":"title","datatype":"xsd:string","min_count":0,"max_count":1},
@@ -101,11 +98,14 @@ impl Scenario {
             scenario
                 .ex
                 .call(
-                    "perspective.addLink",
+                    "perspective.mutate",
                     json!({
                         "uuid": scenario.uuid,
-                        "link": { "source": source, "predicate": predicate, "target": target },
-                        "status": status,
+                        "ops": [{
+                            "op": "addLink",
+                            "link": { "source": source, "predicate": predicate, "target": target },
+                            "status": status,
+                        }],
                     }),
                     &scenario.alice.session,
                 )
@@ -339,12 +339,8 @@ async fn a_local_link_signed_elsewhere_is_the_storing_agents() {
     };
 
     let mut events = get_global_pubsub().await.subscribe_events();
-    s.call(
-        &s.alice,
-        "perspective.addLinkExpression",
-        json!({ "link": link, "status": "local" }),
-    )
-    .await;
+    let import = json!({ "ops": [{ "op": "addLinkExpression", "link": link, "status": "local" }] });
+    s.call(&s.alice, "perspective.mutate", import.clone()).await;
     assert_eq!(
         next_audience(&mut events, Topic::LinkAdded, &s.uuid).await,
         vec![s.alice.did.clone()]
@@ -360,15 +356,16 @@ async fn a_local_link_signed_elsewhere_is_the_storing_agents() {
 
     s.call(
         &s.alice,
-        "perspective.updateLink",
-        json!({
+        "perspective.mutate",
+        json!({ "ops": [{
+            "op": "updateLink",
             "oldLink": alices[0],
             "newLink": {
                 "source": "ns://memo/3",
                 "predicate": "ns://memo_note",
                 "target": "literal://string:replacement",
             },
-        }),
+        }] }),
     )
     .await;
     assert_eq!(
@@ -381,14 +378,13 @@ async fn a_local_link_signed_elsewhere_is_the_storing_agents() {
     assert_eq!(targets(&alices), ["literal://string:replacement"]);
 
     // Remove a link another key signed: store it again, then take it out.
+    s.call(&s.alice, "perspective.mutate", import).await;
     s.call(
         &s.alice,
-        "perspective.addLinkExpression",
-        json!({ "link": link, "status": "local" }),
+        "perspective.mutate",
+        json!({ "ops": [{ "op": "removeLink", "link": link }] }),
     )
     .await;
-    s.call(&s.alice, "perspective.removeLink", json!({ "link": link }))
-        .await;
     assert_eq!(
         next_audience(&mut events, Topic::LinkRemoved, &s.uuid).await,
         vec![s.alice.did.clone()]

@@ -214,10 +214,10 @@ pub(crate) fn record_minted_state(
 /// **directly**, not through `create_subject`: the class may be registered
 /// under a client's shape rather than the hardwired one — the TS SDK's
 /// `FlowInstance.start` registers `FlowTransitionProposal` itself, with both
-/// as `@HasMany` relations (an `ad4m://adder`, no `ad4m://setter`) — and
-/// `create_subject` writes values only through setters. The engine's own
-/// commitment must not depend on which shape a client registered. Each
-/// target is resolved exactly as the hardwired setter would (#1127).
+/// as `@HasMany` relations — and `create_subject` writes what the registered
+/// shape allows. The engine's own commitment must not depend on which shape a
+/// client registered. Each target is resolved exactly as the hardwired
+/// property would (#1127).
 /// `rationale` is written only when `Some` and non-empty. `runUri` is not
 /// written; engine-emitted proposals do not track back to a run today.
 ///
@@ -562,18 +562,11 @@ mod tests {
     }
 
     #[test]
-    fn evidence_and_outputs_properties_are_collections_with_add_link_setters() {
-        // The engine writes these as one link per element itself (#1127),
-        // but any other writer — a client calling `create_subject` with an
-        // array — relies on `create_subject` expanding it into per-element
-        // `addLink`s, which it does only when every setter action is
-        // `addLink`; on a `setSingleTarget` setter the array would be stored
-        // as one `literal:json:` blob instead. Locking the shape here so a
-        // well-meaning SDNA edit that switches to `setSingleTarget`
-        // (which would type-check) breaks this test instead of silently
-        // changing the on-graph representation at runtime. For `outputs`
-        // that would also break the atom reader, which reads one
-        // `ad4m://flow/output` link per named output.
+    fn evidence_and_outputs_properties_are_collections() {
+        // The engine writes these as one link per element itself, and any other writer gets
+        // the same from `collection: true`; a single-valued declaration would store an array
+        // as one `literal:json:` blob, which the atom reader (one `ad4m://flow/output` link
+        // per named output) cannot read.
         let v = parse(FLOW_TRANSITION_PROPOSAL_SDNA);
         for name in ["evidence", "outputs"] {
             let property = v["properties"]
@@ -586,17 +579,6 @@ mod tests {
                 property["collection"].as_bool(),
                 Some(true),
                 "{name} must be declared `collection: true`",
-            );
-            let setter_actions: Vec<&str> = property["setter"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{name} must declare a setter array"))
-                .iter()
-                .filter_map(|s| s["action"].as_str())
-                .collect();
-            assert_eq!(
-                setter_actions,
-                vec!["addLink"],
-                "{name} collection setter must be `addLink` — `setSingleTarget` would clobber",
             );
         }
     }

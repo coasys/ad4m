@@ -97,6 +97,7 @@ pub const SESSION_WRITES: &[&str] = &[
     "execute_commands",
     "template_update",
     "add_flow",
+    "flow_propose",
     "flow_proposal_accept",
     "flow_proposal_reject",
 ];

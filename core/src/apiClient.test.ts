@@ -184,10 +184,10 @@ describe('ApiClient calls that open something on the executor (OPENS_METHODS)', 
 
     it('sends no request.cancel when a call without it times out', async () => {
         // A write that timed out still runs to its end on the executor.
-        const promise = call('perspective.addLink', { uuid: 'u' }, { timeoutMs: 50 })
+        const promise = call('perspective.mutate', { uuid: 'u' }, { timeoutMs: 50 })
         await flush()
         await expect(promise).rejects.toMatchObject({ status: 408 })
-        expect(socket(0).sent.map((m) => m.type)).toEqual(['perspective.addLink'])
+        expect(socket(0).sent.map((m) => m.type)).toEqual(['perspective.mutate'])
     })
 
     it('drops a reply that crossed the cancel: the caller owns the id it sent', async () => {
@@ -353,7 +353,7 @@ describe('ApiClient retries idempotent reads once after a reconnect', () => {
     })
 
     it('rejects a write that was in flight with 503', async () => {
-        const write = call('perspective.addLink', { uuid: 'u' })
+        const write = call('perspective.mutate', { uuid: 'u' })
         socket(0).open()
         socket(0).drop()
         await expect(write).rejects.toMatchObject({ name: 'RpcError', status: 503 })
@@ -383,9 +383,9 @@ describe('ApiClient notices a socket that went silent', () => {
     it('drops a socket whose ping goes unanswered and redials; a pending write fails, a pending read is resent', async () => {
         open()
         socket(0).open()
-        const write = outcomeOf(call('perspective.addLink', { uuid: 'u' }, { timeoutMs: 120_000 }))
+        const write = outcomeOf(call('perspective.mutate', { uuid: 'u' }, { timeoutMs: 120_000 }))
         const read = call<string[]>('perspective.all', {}, { timeoutMs: 120_000 })
-        expect(socket(0).sent.map(m => m.type)).toEqual(['events.watch', 'perspective.addLink', 'perspective.all'])
+        expect(socket(0).sent.map(m => m.type)).toEqual(['events.watch', 'perspective.mutate', 'perspective.all'])
 
         // Silent from here on: no pong, no reply, no close event.
         await jest.advanceTimersByTimeAsync(20_000)
@@ -420,11 +420,11 @@ describe('ApiClient notices a socket that went silent', () => {
         open()
         socket(0).open()
         socket(0).reply({ id: socket(0).sent[0].id, result: {} }) // the events.watch reply
-        const write = call<string>('perspective.addLink', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 })
+        const write = call<string>('perspective.mutate', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 })
         await jest.advanceTimersByTimeAsync(30_000)
         expect(TestSocket.instances).toHaveLength(1)
         expect(socket(0).readyState).toBe(1)
-        socket(0).reply({ id: socket(0).sent.find(m => m.type === 'perspective.addLink')!.id, result: 'done' })
+        socket(0).reply({ id: socket(0).sent.find(m => m.type === 'perspective.mutate')!.id, result: 'done' })
         await expect(write).resolves.toBe('done')
         // Once heard from, the socket is held to the usual deadline again.
         await jest.advanceTimersByTimeAsync(20_000)
@@ -435,7 +435,7 @@ describe('ApiClient notices a socket that went silent', () => {
         // 300 000 two-byte characters go out as 600 kB.
         open()
         socket(0).open()
-        void call('perspective.addLink', { uuid: 'u', blob: 'é'.repeat(300_000) }, { timeoutMs: 120_000 }).catch(() => {})
+        void call('perspective.mutate', { uuid: 'u', blob: 'é'.repeat(300_000) }, { timeoutMs: 120_000 }).catch(() => {})
         await jest.advanceTimersByTimeAsync(30_000)
         expect(socket(0).readyState).toBe(1)
     })
@@ -446,7 +446,7 @@ describe('ApiClient notices a socket that went silent', () => {
         open()
         socket(0).open()
         socket(0).reply({ id: socket(0).sent[0].id, result: {} }) // the events.watch reply
-        const write = outcomeOf(call('perspective.addLink', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 }))
+        const write = outcomeOf(call('perspective.mutate', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 }))
         await jest.advanceTimersByTimeAsync(1_000)
         socket(0).reply({ type: 'agent-updated' })
         await jest.advanceTimersByTimeAsync(14_000)
@@ -468,7 +468,7 @@ describe('ApiClient notices a socket that went silent', () => {
         // The ping after it is read then, and its pong comes back 100 ms later.
         open()
         socket(0).open()
-        const write = outcomeOf(call('perspective.addLink', { uuid: 'u', blob: 'x'.repeat(638_900) }, { timeoutMs: 120_000 }))
+        const write = outcomeOf(call('perspective.mutate', { uuid: 'u', blob: 'x'.repeat(638_900) }, { timeoutMs: 120_000 }))
         await jest.advanceTimersByTimeAsync(40_040)
         expect(socket(0).readyState).toBe(1)
         socket(0).reply({ type: 'pong' })
@@ -482,7 +482,7 @@ describe('ApiClient notices a socket that went silent', () => {
         open()
         socket(0).open()
         for (let t = 0; t < 20_000; t += 2_000) {
-            call('perspective.addLink', { uuid: 'u', blob: 'x'.repeat(20_000) }, { timeoutMs: 120_000 })
+            call('perspective.mutate', { uuid: 'u', blob: 'x'.repeat(20_000) }, { timeoutMs: 120_000 })
             await jest.advanceTimersByTimeAsync(2_000)
         }
         expect(socket(0).readyState).toBe(2)
@@ -608,7 +608,7 @@ describe('ApiClient checkConnection', () => {
         // The write could have crossed at about 37.5 s; the pong comes back 100 ms later.
         open()
         socket(0).open()
-        const write = outcomeOf(call('perspective.addLink', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 }))
+        const write = outcomeOf(call('perspective.mutate', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 }))
         await jest.advanceTimersByTimeAsync(1_000)
         client.checkConnection()
         await jest.advanceTimersByTimeAsync(36_600)
@@ -969,7 +969,7 @@ describe('ApiClient urgent pending-request probe', () => {
         open()
         socket(0).open()
         // About 37.5 s of drain on the slowest link ahead of the urgent request.
-        call('perspective.addLink', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 })
+        call('perspective.mutate', { uuid: 'u', blob: 'x'.repeat(600_000) }, { timeoutMs: 120_000 })
         call('perspective.all', {}, { timeoutMs: 120_000, urgent: true })
 
         // The urgent wait still fires at +1 s; the ping queues behind the write.
@@ -1134,7 +1134,7 @@ describe('ApiClient on a network change', () => {
         client.onNetworkChange(changed)
         open()
         socket(0).open()
-        const write = outcomeOf(call('perspective.addLink', { uuid: 'u' }, { timeoutMs: 120_000 }))
+        const write = outcomeOf(call('perspective.mutate', { uuid: 'u' }, { timeoutMs: 120_000 }))
         const read = call<string[]>('perspective.all', {}, { timeoutMs: 120_000 })
 
         online()
@@ -1326,7 +1326,7 @@ describe('ApiClient on a network change', () => {
         client.onNetworkChange(changed)
         open()
         socket(0).open()
-        const write = outcomeOf(call('perspective.addLink', { uuid: 'u' }, { timeoutMs: 120_000 }))
+        const write = outcomeOf(call('perspective.mutate', { uuid: 'u' }, { timeoutMs: 120_000 }))
         await jest.advanceTimersByTimeAsync(0)
         client.setToken('new')
         // The write stays in flight on the replaced socket; the new one is dialled.
@@ -1987,7 +1987,7 @@ describe('ApiClient when the executor refuses the token', () => {
     it('rejects sent calls with 401 on close code 1008, and does not reconnect', async () => {
         open()
         socket(0).open()
-        const write = call('perspective.addLink', { uuid: 'u' })
+        const write = call('perspective.mutate', { uuid: 'u' })
         const read = call('perspective.all')
         socket(0).drop(1008, REASON)
         await expect(write).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
@@ -2076,7 +2076,7 @@ describe('ApiClient when the executor refuses the token', () => {
         open()
         socket(0).open()
         const first = call('agent.get')
-        const second = call('perspective.addLink', { uuid: 'u' })
+        const second = call('perspective.mutate', { uuid: 'u' })
         socket(0).reply({ id: socket(0).sent.find((m) => m.type === 'agent.get')!.id, error: { code: 401, message: REASON } })
         await expect(first).rejects.toMatchObject({ name: 'RpcError', status: 401, body: REASON })
         const secondOutcome = outcomeOf(second)
@@ -2219,7 +2219,7 @@ describe('ApiClient when the executor refuses the token', () => {
     it('still reconnects after an ordinary close, with 503 for an unsent write', async () => {
         open()
         socket(0).open()
-        const write = call('perspective.addLink', { uuid: 'u' })
+        const write = call('perspective.mutate', { uuid: 'u' })
         socket(0).drop()
         await expect(write).rejects.toMatchObject({ status: 503 })
         jest.advanceTimersByTime(500)
@@ -2232,7 +2232,7 @@ describe('ApiClient when the executor refuses the token', () => {
         const LOCKED = 'Executor is locked: ask the operator to unlock it, then reconnect'
         open()
         socket(0).open()
-        const write = call('perspective.addLink', { uuid: 'u' })
+        const write = call('perspective.mutate', { uuid: 'u' })
         socket(0).drop(1013, LOCKED)
         await expect(write).rejects.toMatchObject({ name: 'RpcError', status: 503, body: LOCKED })
         expect(authFailed).not.toHaveBeenCalled()

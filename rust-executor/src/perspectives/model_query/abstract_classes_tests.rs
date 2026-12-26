@@ -33,7 +33,6 @@ const CONTAINER: &str = r#"{"target_class":"app://Container","abstract":true,"pr
 /// Flux-like: `body`, aliased `text` for TextContent.
 const MESSAGE: &str = r#"{
   "target_class":"flux://Message",
-  "constructor_actions":[{"action":"addLink","source":"this","predicate":"flux://entry_type","target":"flux://has_message"}],
   "properties":[
     {"path":"flux://entry_type","name":"type","has_value":"flux://has_message","min_count":1,"max_count":1},
     {"path":"flux://body","name":"body","max_count":1,"alias":{"TextContent":"text"}},
@@ -46,7 +45,6 @@ fn concrete_shacl(class: &str, property: &str) -> String {
     let kind = format!("app://{}", class.to_lowercase());
     format!(
         r#"{{"target_class":"app://{class}",
-        "constructor_actions":[{{"action":"addLink","source":"this","predicate":"app://kind","target":"{kind}"}}],
         "properties":[{{"path":"app://kind","name":"kind","has_value":"{kind}","min_count":1,"max_count":1}},{property}]}}"#
     )
 }

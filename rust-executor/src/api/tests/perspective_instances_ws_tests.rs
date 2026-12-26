@@ -18,20 +18,13 @@ use std::sync::Arc;
 /// `labels` (a collection of URIs).
 const TASK_SHACL: &str = r#"{
   "target_class": "ns://Task",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Task"}
-  ],
   "properties": [
-    {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://task_title","target":"value"}]},
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Task","max_count":1,"writable":false},
+    {"path":"ns://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
     {"path":"ns://task_status","name":"status","datatype":"xsd:string","min_count":0,"max_count":1,"writable":true,
-     "in":[{"value":"todo"},{"value":"doing","label":"Doing"}],
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://task_status","target":"value"}]},
-    {"path":"ns://task_rank","name":"rank","datatype":"xsd:integer","min_count":0,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://task_rank","target":"value"}]},
-    {"path":"ns://task_label","name":"labels","collection":true,"writable":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://task_label","target":"value"}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://task_label","target":"value"}]}
+     "in":[{"value":"todo"},{"value":"doing","label":"Doing"}]},
+    {"path":"ns://task_rank","name":"rank","datatype":"xsd:integer","min_count":0,"max_count":1,"writable":true},
+    {"path":"ns://task_label","name":"labels","collection":true,"writable":true}
   ]
 }"#;
 
@@ -39,12 +32,9 @@ const TASK_SHACL: &str = r#"{
 /// registered classes may share a name when their shapes sync in from peers.
 const OTHER_TASK_SHACL: &str = r#"{
   "target_class": "other://Task",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"other://Task"}
-  ],
   "properties": [
-    {"path":"other://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"other://task_title","target":"value"}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"other://Task","max_count":1,"writable":false},
+    {"path":"other://task_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true}
   ]
 }"#;
 
@@ -453,10 +443,10 @@ async fn a_delete_removes_the_instance_and_every_link_of_it() {
         .await;
     // A link that points at the instance goes too.
     world
-        .ok(
-            "perspective.addLink",
-            json!({ "link": { "source": "ad4m://other", "predicate": "ns://refers", "target": id } }),
-        )
+        .mutate_ok(vec![json!({
+            "op": "addLink",
+            "link": { "source": "ad4m://other", "predicate": "ns://refers", "target": id },
+        })])
         .await;
     assert!(world.link_count().await > before);
 
@@ -838,7 +828,7 @@ async fn an_update_then_a_delete_in_one_call_leaves_no_links() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restaged_committed_link_still_goes_with_the_instance() {
-    // `perspective.addLinkExpression` can stage the exact signed expression the store
+    // An `addLinkExpression` op can stage the exact signed expression the store
     // already holds. The batch then carries a copy of a committed link; deleting the
     // instance must still stage the committed one's removal, not just drop the copy.
     let world = World::new().await;
@@ -859,11 +849,12 @@ async fn a_restaged_committed_link_still_goes_with_the_instance() {
 
     let batch = world.create_batch().await;
     world
-        .ok(
-            "perspective.addLinkExpression",
-            json!({ "link": type_link, "batchId": batch }),
+        .mutate_in(
+            &batch,
+            vec![json!({ "op": "addLinkExpression", "link": type_link })],
         )
-        .await;
+        .await
+        .expect("the copy stages");
     world
         .mutate_in(&batch, vec![delete_op(&id)])
         .await
@@ -880,26 +871,31 @@ async fn a_restaged_committed_link_still_goes_with_the_instance() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_staged_copies_of_one_membership_link_remove_once() {
-    // The same signed membership link staged twice (through `perspective.addLink`
-    // for the signature, then `perspective.addLinkExpression` for the duplicate) is
+    // The same signed membership link staged twice (an `addLink` op for the
+    // signature, then an `addLinkExpression` op for the duplicate) is
     // one link on the batch's effective graph: removing the item cancels it once and
     // must not fall through to a store removal that finds nothing.
     let world = World::new().await;
     let id = world.create(json!({ "title": "t" })).await;
 
     let batch = world.create_batch().await;
-    let signed = world
-        .ok(
-            "perspective.addLink",
-            json!({ "link": { "source": id, "predicate": "ns://task_label", "target": ITEM }, "batchId": batch }),
+    let staged = world
+        .mutate_in(
+            &batch,
+            vec![json!({
+                "op": "addLink",
+                "link": { "source": id, "predicate": "ns://task_label", "target": ITEM },
+            })],
         )
-        .await;
+        .await
+        .expect("the link stages");
     world
-        .ok(
-            "perspective.addLinkExpression",
-            json!({ "link": signed, "batchId": batch }),
+        .mutate_in(
+            &batch,
+            vec![json!({ "op": "addLinkExpression", "link": staged["links"][0] })],
         )
-        .await;
+        .await
+        .expect("the duplicate stages");
 
     world
         .mutate_in(
@@ -1225,17 +1221,11 @@ async fn a_user_cannot_write_instances_into_another_users_perspective() {
 /// A Cache: `title` is shared; `state` (required) and `marks` are `local`.
 const CACHE_SHACL: &str = r#"{
   "target_class": "ns://Cache",
-  "constructor_actions": [
-    {"action":"addLink","source":"this","predicate":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","target":"ns://Cache"}
-  ],
   "properties": [
-    {"path":"ns://cache_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://cache_title","target":"value"}]},
-    {"path":"ns://cache_state","name":"state","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true,
-     "setter":[{"action":"setSingleTarget","source":"this","predicate":"ns://cache_state","target":"value","local":true}]},
-    {"path":"ns://cache_mark","name":"marks","collection":true,"writable":true,"local":true,
-     "adder":[{"action":"addLink","source":"this","predicate":"ns://cache_mark","target":"value","local":true}],
-     "remover":[{"action":"removeLink","source":"this","predicate":"ns://cache_mark","target":"value","local":true}]}
+    {"path":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type","name":"rdfType","default_value":"ns://Cache","max_count":1,"writable":false},
+    {"path":"ns://cache_title","name":"title","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true},
+    {"path":"ns://cache_state","name":"state","datatype":"xsd:string","min_count":1,"max_count":1,"writable":true,"local":true},
+    {"path":"ns://cache_mark","name":"marks","collection":true,"writable":true,"local":true}
   ]
 }"#;
 

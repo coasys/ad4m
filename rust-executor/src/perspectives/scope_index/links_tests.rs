@@ -77,7 +77,7 @@ fn writing_a_link_again_keeps_one_entry() {
     store.add_link(&x).unwrap();
     store.add_link(&x).unwrap();
     store
-        .apply_diff(&[], std::slice::from_ref(&x), true)
+        .apply_diff(&[], std::slice::from_ref(&x), &|_| true)
         .unwrap();
     assert_eq!(
         store
