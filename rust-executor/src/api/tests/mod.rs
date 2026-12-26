@@ -53,6 +53,8 @@ pub mod runtime_ws_tests;
 #[cfg(test)]
 pub mod secret_leak_tests;
 #[cfg(test)]
+pub mod shared_perspective_owner_tests;
+#[cfg(test)]
 pub mod start_server_tests;
 #[cfg(test)]
 pub mod support;

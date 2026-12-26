@@ -422,14 +422,24 @@ async fn create_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<V
     Ok(serde_json::to_value(handle)?)
 }
 
+/// `perspective.update`: the name is stored once on the shared instance, so only its first owner
+/// (the creator) and the operator may rename it; another owner gets 403.
 async fn update_perspective_handler(
     params: Value,
-    _ctx: Arc<RequestContext>,
+    ctx: Arc<RequestContext>,
 ) -> Result<Value, WsRpcError> {
     let body: UpdatePerspectiveRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let perspective = guarded_perspective(&params).await?;
+    if let Some(did) = ctx.user_did() {
+        let creator = perspective.persisted.snapshot().get_primary_owner();
+        if creator.is_some_and(|creator| creator != did) {
+            return Err(WsRpcError::forbidden(
+                "Only the first owner of a shared perspective may rename it",
+            ));
+        }
+    }
     let handle = update_perspective_with(&perspective.uuid, |h| h.name = Some(body.name))
         .await
         .map_err(WsRpcError::internal)?;
@@ -437,9 +447,18 @@ async fn update_perspective_handler(
     Ok(serde_json::to_value(handle)?)
 }
 
-async fn delete_perspective(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+/// `perspective.remove`: a user's call drops the user as an owner, and deletes the shared
+/// instance only when the user is its last owner. The operator deletes it for everyone.
+async fn delete_perspective(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let uuid = crate::api::guards::UUID_PARAM.require(&params)?;
-    remove_perspective(&uuid).await;
+    match ctx.user_did() {
+        Some(did) => crate::perspectives::remove_perspective_for_owner(&uuid, did)
+            .await
+            .map_err(WsRpcError::internal)?,
+        None => {
+            remove_perspective(&uuid).await;
+        }
+    }
     Ok(Value::Bool(true))
 }
 

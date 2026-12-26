@@ -22,6 +22,8 @@ Join (`neighbourhood.join(url)`):
 2. Otherwise fetch the `Neighbourhood` and create a new perspective with name and `shared_url` = the URL, `owners` = [caller], state `NeighbourhoodJoinInitiated`. The join returns here. `ensure_link_language` installs the link language in the background. The state then moves to `LinkLanguageInstalledButNotSynced` and `Synced`, or to `LinkLanguageFailedToInstall`.
 3. The background loops take over ([Neighbourhood sync](sync.md)).
 
+Co-owners of one perspective share its one instance, and its name is stored once on it. A user's `perspective.remove` drops that user from the `owners` (`perspectives::leave_owner`, the path `host.leave` takes); the instance, with its files, is deleted only when the last owner removes it, and the operator's remove deletes it for everyone. A user's `perspective.update` (rename) is refused with 403 unless the user is the first owner in `owners`; the operator may rename.
+
 </details>
 
 <details><summary>Where in the code</summary>

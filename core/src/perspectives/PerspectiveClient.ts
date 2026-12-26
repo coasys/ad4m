@@ -327,6 +327,11 @@ export class PerspectiveClient {
         return this.#proxy(handle)
     }
 
+    /**
+     * Rename a perspective. A neighbourhood shared by several agents of one host keeps one
+     * name: only its first owner (and the host's operator) may rename it; another owner's
+     * call is refused with 403.
+     */
     async update(uuid: string, name: string): Promise<PerspectiveProxy> {
         const was = heldPerspective(this.#apiClient, uuid)
         const handle = PerspectiveHandle.fromWire(await this.#apiClient.call('perspective.update', { uuid, name }))
@@ -334,6 +339,11 @@ export class PerspectiveClient {
         return this.#proxy(handle)
     }
 
+    /**
+     * Remove a perspective. When other agents of the same host own it too (a neighbourhood
+     * they joined), this only drops the caller as an owner; the perspective is deleted when
+     * its last owner removes it.
+     */
     async remove(uuid: string): Promise<{perspectiveRemove: boolean}> {
         const result = await this.#apiClient.call('perspective.remove', { uuid })
         if (result) forgetPerspective(this.#apiClient, uuid)
