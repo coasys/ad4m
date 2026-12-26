@@ -562,3 +562,215 @@ async fn the_operator_sets_a_log_filter_for_a_while_and_nobody_else_may() {
         assert_eq!(refused.code, 400, "{bad}");
     }
 }
+
+// The index-PoW calls sit in the same A1 class as unytJoin: start/cancel spend the
+// machine's CPU for the wallet's key behind the admin credential, and status is
+// operator-only. A grant holding every capability is refused on all three before the
+// handler runs.
+#[tokio::test]
+async fn unyt_pow_calls_are_operator_only() {
+    use crate::agent::capabilities::ALL_CAPABILITY;
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let app = RequestContext::app_for_test(vec![ALL_CAPABILITY.clone()]);
+    let challenge = json!({
+        "algorithm": "argon2id-v1", "challenge": "c1", "subject": "s1",
+        "agent_key": "uhCAkT", "difficulty": 4, "solutions": 1,
+        "memory_kib": 8, "passes": 1, "expires_at": "2999-01-01T00:00:00Z"
+    });
+    for (method, params) in [
+        ("runtime.unytPowStart", json!({ "challenge": challenge })),
+        ("runtime.unytPowStatus", json!({})),
+        ("runtime.unytPowCancel", json!({})),
+    ] {
+        let err = map
+            .dispatch(method, params, Arc::new(app.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            (403, crate::api::guards::OPERATOR_ONLY),
+            "{method}"
+        );
+    }
+}
+
+// A1 again: the tokenless loopback operator, the admin credential on a network
+// listener and a key-login operator are all refused on start/cancel before the
+// handler runs, exactly like unytJoin.
+#[tokio::test]
+async fn unyt_pow_start_and_cancel_need_the_admin_credential_on_this_machine() {
+    use crate::agent::capabilities::ListenerReach;
+    use crate::agent::session::{Principal, Session};
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let tokenless = Session::open("", &None, ListenerReach::Loopback).unwrap();
+    assert!(tokenless.is_operator());
+    let challenge = json!({
+        "algorithm": "argon2id-v1", "challenge": "c1", "subject": "s1",
+        "agent_key": "uhCAkT", "difficulty": 4, "solutions": 1,
+        "memory_kib": 8, "passes": 1, "expires_at": "2999-01-01T00:00:00Z"
+    });
+    for (who, session) in [
+        ("tokenless loopback", tokenless),
+        (
+            "credential on network",
+            Session::for_test(Principal::Operator).on_network(),
+        ),
+        (
+            "key login",
+            Session::for_test(Principal::Operator).with_key_login(),
+        ),
+    ] {
+        for (method, params) in [
+            ("runtime.unytPowStart", json!({ "challenge": challenge })),
+            ("runtime.unytPowCancel", json!({})),
+        ] {
+            let err = map
+                .dispatch(
+                    method,
+                    params,
+                    Arc::new(RequestContext::for_session(session.clone())),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 403, "{who}: {method}: {}", err.message);
+        }
+    }
+}
+
+// A malformed, expired or over-limit challenge is refused with 400 before the
+// wallet/agent-key lookup — these cases never reach Holochain or the shared DB.
+#[tokio::test]
+async fn unyt_pow_start_refuses_bad_challenges_first() {
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let ctx = Arc::new(RequestContext::operator_for_test());
+    let base = json!({
+        "algorithm": "argon2id-v1", "challenge": "c1", "subject": "s1",
+        "agent_key": "uhCAkT", "difficulty": 4, "solutions": 1,
+        "memory_kib": 8, "passes": 1, "expires_at": "2999-01-01T00:00:00Z"
+    });
+    for (name, mut c) in [
+        ("algorithm", {
+            let mut c = base.clone();
+            c["algorithm"] = json!("argon2i");
+            c
+        }),
+        ("expired", {
+            let mut c = base.clone();
+            c["expires_at"] = json!("2020-01-01T00:00:00Z");
+            c
+        }),
+        ("over-limit memory", {
+            let mut c = base.clone();
+            c["memory_kib"] = json!(crate::unyt_pow::MAX_POW_MEMORY_KIB + 1);
+            c
+        }),
+        ("over-limit difficulty", {
+            let mut c = base.clone();
+            c["difficulty"] = json!(crate::unyt_pow::MAX_POW_DIFFICULTY + 1);
+            c
+        }),
+        ("over-limit solutions", {
+            let mut c = base.clone();
+            c["solutions"] = json!(crate::unyt_pow::MAX_POW_SOLUTIONS + 1);
+            c
+        }),
+        ("over-limit passes", {
+            let mut c = base.clone();
+            c["passes"] = json!(crate::unyt_pow::MAX_POW_PASSES + 1);
+            c
+        }),
+    ] {
+        let _ = &mut c;
+        let err = map
+            .dispatch(
+                "runtime.unytPowStart",
+                json!({ "challenge": c }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 400, "{name}: {}", err.message);
+    }
+    // Params that do not even deserialize are refused the same way.
+    for params in [json!({}), json!({ "challenge": {} })] {
+        let err = map
+            .dispatch("runtime.unytPowStart", params.clone(), ctx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 400, "{params}");
+    }
+    // No run was registered: the status of the challenge's key stays null.
+    let reply = map
+        .dispatch(
+            "runtime.unytPowStatus",
+            json!({ "agentKey": "uhCAkT" }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, serde_json::Value::Null);
+}
+
+// Status with an explicit agentKey answers null without touching the DB; a
+// cancel of a never-started key is 404; params that do not deserialize are 400.
+#[tokio::test]
+async fn unyt_pow_status_and_cancel_edge_cases() {
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let ctx = Arc::new(RequestContext::operator_for_test());
+    let reply = map
+        .dispatch(
+            "runtime.unytPowStatus",
+            json!({ "agentKey": "uhCAkNoRun" }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, serde_json::Value::Null);
+    for params in [json!({ "agentKey": 42 }), json!({ "agentKey": ["x"] })] {
+        let err = map
+            .dispatch("runtime.unytPowStatus", params.clone(), ctx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 400, "{params}");
+    }
+    let err = map
+        .dispatch(
+            "runtime.unytPowCancel",
+            json!({ "agentKey": "uhCAkNoRun" }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, 404, "{}", err.message);
+}
+
+// The pow methods register the same flag shape as unytJoin: start is long +
+// local_only, cancel is local_only, status is a plain read, all Operator.
+#[test]
+fn unyt_pow_methods_have_the_join_flags() {
+    let mut map = HandlerMap::new();
+    register_ws_handlers(&mut map);
+    let local: Vec<&str> = map.local_only_methods();
+    for m in ["runtime.unytPowStart", "runtime.unytPowCancel"] {
+        assert!(local.contains(&m), "{m} must be local_only");
+    }
+    assert!(!local.contains(&"runtime.unytPowStatus"));
+    for spec in map.specs() {
+        match spec.name.as_str() {
+            "runtime.unytPowStart" => {
+                assert!(spec.long && !spec.read);
+            }
+            "runtime.unytPowStatus" => {
+                assert!(spec.read && !spec.long);
+            }
+            "runtime.unytPowCancel" => {
+                assert!(!spec.read && !spec.long);
+            }
+            _ => {}
+        }
+    }
+}

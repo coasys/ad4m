@@ -27,6 +27,7 @@ pub mod runtime_service;
 pub mod secret;
 pub mod sfu;
 pub mod unyt_join;
+pub mod unyt_pow;
 pub mod unyt_service;
 pub mod unyt_testnet;
 pub mod user_management;
