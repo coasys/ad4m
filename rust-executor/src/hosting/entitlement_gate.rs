@@ -15,13 +15,16 @@
 //!
 //! A join is admitted when the entitlement verifies, has not expired, names the joiner (`sub` is
 //! the person's identity DID, the `didScid` of the join), and its status is `active` or
-//! `past_due`. `past_due` is a card that failed and is retried: the platform blocks nothing for
-//! it (no rule exists there to hold such an account), so the host does not either. `held` and
-//! `closed` are the platform saying the account may not be served.
+//! `past_due`, with an executor tier other than `free`. `past_due` is a card that failed and is
+//! retried: the platform blocks nothing for it (no rule exists there to hold such an account), so
+//! the host does not either. `held` and `closed` are the platform saying the account may not be
+//! served. Tier `free` is the platform's plan with no hosted executor (`planAllowsExecutor`): a
+//! cancel sets the plan to `free` and leaves the account `active`.
 //!
 //! Refusals ([`HostRefusal`]): `entitlement-required` (no token presented, or the fleet holds
 //! no valid one), `entitlement-invalid` (the token does not verify, expired, or names another
-//! person; the reason follows the code) and `entitlement-refused` (`held` or `closed`).
+//! person; the reason follows the code) and `entitlement-refused` (`held`, `closed` or
+//! `free-tier`).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,6 +55,10 @@ fn system_clock() -> Clock {
     Arc::new(|| chrono::Utc::now().timestamp().max(0) as u64)
 }
 
+/// The executor tier of a plan with no hosted executor (the platform's `FREE_PLAN`; its
+/// `planAllowsExecutor` gives no executor to it).
+pub const FREE_TIER: &str = "free";
+
 /// Whether `entitlement` admits `did_scid` to join at `now`. The same for both shapes.
 pub fn check(entitlement: &Entitlement, did_scid: &str, now: u64) -> Result<(), HostRefusal> {
     if entitlement.exp <= now {
@@ -59,6 +66,9 @@ pub fn check(entitlement: &Entitlement, did_scid: &str, now: u64) -> Result<(), 
     }
     if entitlement.sub != did_scid {
         return Err(HostRefusal::EntitlementInvalid("sub".into()));
+    }
+    if entitlement.executor_tier == FREE_TIER {
+        return Err(HostRefusal::EntitlementRefused("free-tier"));
     }
     match entitlement.status {
         EntitlementStatus::Active | EntitlementStatus::PastDue => Ok(()),
@@ -449,6 +459,17 @@ mod tests {
         assert_eq!(
             check(&entitlement(EntitlementStatus::Closed, NOW + 1), SUB, NOW),
             Err(HostRefusal::EntitlementRefused("closed"))
+        );
+    }
+
+    #[test]
+    fn the_free_tier_is_refused_because_it_has_no_hosted_executor() {
+        let mut ent = entitlement(EntitlementStatus::Active, NOW + 1);
+        ent.plan = "free".into();
+        ent.executor_tier = FREE_TIER.into();
+        assert_eq!(
+            check(&ent, SUB, NOW),
+            Err(HostRefusal::EntitlementRefused("free-tier"))
         );
     }
 

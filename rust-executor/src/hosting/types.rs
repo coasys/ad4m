@@ -31,8 +31,8 @@ pub enum HostRefusal {
     /// The entitlement does not verify, has expired, or names another person: the reason is
     /// the platform's error kind, `expired` or `sub`.
     EntitlementInvalid(String),
-    /// The entitlement is valid and the platform's status for the account is `held` or
-    /// `closed`.
+    /// The entitlement is valid, and the platform's status for the account is `held` or
+    /// `closed`, or its executor tier is `free` (`free-tier`).
     EntitlementRefused(&'static str),
     Internal(String),
 }
