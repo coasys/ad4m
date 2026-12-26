@@ -220,6 +220,23 @@ fn run_error_line(written: &std::sync::atomic::AtomicU32) -> Option<bool> {
     Some(n + 1 == RPC_ERROR_LINES_PER_RUN)
 }
 
+/// Whether a failed call at `now` writes its `rpc.error` line: `shown` (the log filter writes
+/// it), then the connection's budget ([`ConnStats::error_line`]), then the run's
+/// ([`run_error_line`]). `Some((suppressed, last))`: yes. A line the filter hides spends no
+/// budget and keeps the count of suppressed lines for the next line that is written.
+fn error_budget(
+    stats: &ConnStats,
+    written: &std::sync::atomic::AtomicU32,
+    shown: bool,
+    now: Instant,
+) -> Option<(u64, bool)> {
+    if !shown {
+        return None;
+    }
+    let suppressed = stats.error_line(now)?;
+    Some((suppressed, run_error_line(written)?))
+}
+
 /// One connection's `rpc.error` lines: when the current minute started, the lines written in
 /// it, and the lines suppressed since the last line written.
 #[derive(Debug, Default)]
@@ -1063,12 +1080,8 @@ impl Connection {
             let total = done.saturating_duration_since(received);
             let line = rpc_event(total, response.len(), &outcome).and_then(|(level, event, reason)| {
                 let (suppressed, last) = if event == "rpc.error" {
-                    // A line the filter hides spends no budget and keeps the count.
-                    if !crate::call_diag::enabled(level, module_path!()) {
-                        return None;
-                    }
-                    let suppressed = stats.error_line(done)?;
-                    (suppressed, run_error_line(&RPC_ERROR_LINES_WRITTEN)?)
+                    let shown = crate::call_diag::enabled(level, module_path!());
+                    error_budget(&stats, &RPC_ERROR_LINES_WRITTEN, shown, done)?
                 } else {
                     (0, false)
                 };
@@ -1183,6 +1196,66 @@ mod size_trigger_tests {
         // The next minute's first line carries the count, and the count starts again.
         assert_eq!(stats.error_line(start + Duration::from_secs(60)), Some(2));
         assert_eq!(stats.error_line(start + Duration::from_secs(61)), Some(0));
+    }
+
+    #[test]
+    fn a_line_the_filter_hides_spends_no_budget() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let stats = ConnStats::default();
+        let written = AtomicU32::new(0);
+        let start = Instant::now();
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(error_budget(&stats, &written, false, start), None);
+        }
+        assert_eq!(written.load(Relaxed), 0);
+        // The hidden lines left the connection's whole minute.
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(
+                error_budget(&stats, &written, true, start),
+                Some((0, false))
+            );
+        }
+        assert_eq!(error_budget(&stats, &written, true, start), None);
+        // A hidden line in the next minute keeps that count for the next line written.
+        let next = start + Duration::from_secs(60);
+        assert_eq!(error_budget(&stats, &written, false, next), None);
+        assert_eq!(error_budget(&stats, &written, true, next), Some((1, false)));
+        assert_eq!(written.load(Relaxed), RPC_ERROR_LINES_PER_MINUTE + 1);
+    }
+
+    /// Every field `rpc.error` holds at its bound, in the characters that escaping makes
+    /// longest: a run's lines stay far inside its log file.
+    #[test]
+    fn the_runs_rpc_error_lines_stay_well_inside_the_log_file() {
+        use crate::call_diag::model::bounded;
+        // A frame's `type` can hold control characters (6 bytes each, escaped); an Origin
+        // header only visible ASCII, of which `"` doubles.
+        let method = bounded(&"\u{1}".repeat(500), 64);
+        let origin = bounded(&"\"".repeat(1000), 512);
+        let number = u128::MAX.to_string();
+        let fields: Vec<(&str, String)> = vec![
+            ("method", method),
+            ("did", format!("did:key:z6Mk{}", "x".repeat(44))),
+            ("conn", uuid::Uuid::new_v4().to_string()),
+            ("origin", origin),
+            ("reason", "error".into()),
+            ("kind", "response".into()),
+            ("queued_ms", number.clone()),
+            ("handler_ms", number.clone()),
+            ("total_ms", number.clone()),
+            ("response_bytes", number.clone()),
+            ("outcome", format!("error:{}", i64::MIN)),
+            ("suppressed", number.clone()),
+            ("run_limit", RPC_ERROR_LINES_PER_RUN.to_string()),
+            ("sparql_ms", number.clone()),
+            ("sparql_n", number),
+        ];
+        let longest = crate::call_diag::line("rpc.error", &fields).len() as u64 + 1;
+        assert!(longest <= 2048, "{longest} bytes");
+        assert!(
+            u64::from(RPC_ERROR_LINES_PER_RUN) * longest <= crate::log_files::MAX_FILE_BYTES / 2,
+            "{longest} bytes a line"
+        );
     }
 
     #[test]
