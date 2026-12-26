@@ -104,9 +104,9 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // The ordering entry for members just appended to a collection.
 mod order_appended;
-// `addLink` on an ordered relation records the new member, and any raw
-// member before it, on the chain from the head.
-mod ordering_append;
+// Tests of ordered relations written one member at a time through the model API.
+#[cfg(test)]
+mod ordering_tests;
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
@@ -790,10 +790,9 @@ pub struct PerspectiveInstance {
     /// stale answer — see `flow_instance::verify::memo` (#1177).
     pub(crate) receipt_verdict_memo:
         Arc<crate::perspectives::flow_instance::verify::memo::VerdictMemo>,
-    /// The abstract classes and aliases installed here, the classes each
-    /// abstract class reads (#1435), and the predicates some class orders.
-    /// Derived from every class's shape, so dropped whenever any shape is
-    /// (see `forget_derived_shapes`).
+    /// The abstract classes and aliases installed here, and the classes each
+    /// abstract class reads (#1435). Derived from every class's shape, so
+    /// dropped whenever any shape is (see `forget_derived_shapes`).
     abstract_cache: Arc<std::sync::RwLock<abstract_classes::AbstractCache>>,
     /// The one debounced flow consensus pass this perspective may have
     /// queued for inbound neighbourhood links — see
@@ -3851,23 +3850,6 @@ impl PerspectiveInstance {
         predicate: &str,
         batch_id: Option<&str>,
     ) -> Option<String> {
-        // Most links are not ordered. Classifying the source and loading its
-        // shapes to discover that is the expensive part, and it used to run
-        // on every `addLink`. A predicate no installed class orders can be
-        // answered from the cached set. A predicate some class orders still
-        // classifies: the declaration may belong to a class this source is
-        // not. A set that could not be built is not treated as "nothing is
-        // ordered" — that would skip a write.
-        match self.ordered_predicate_set() {
-            Ok(Some(set)) if !set.contains(predicate) => return None,
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                log::warn!("ordering: ordered-predicate set was not kept; classifying anyway");
-            }
-            Err(e) => {
-                log::warn!("ordering: could not list ordered predicates, classifying anyway: {e}");
-            }
-        }
         let pending = self.staged_triples_for(source, batch_id).await;
         let resolver = self.shape_resolver();
         let classes = super::subject_classes_of::subject_classes_of_with_pending(
@@ -3960,12 +3942,8 @@ impl PerspectiveInstance {
                 }
         };
 
-        // A target this batch has removed is gone, even though the store still
-        // has it. A target it has also staged again is not: the new expression
-        // replaces the one in `removals`. Remove A, add A, add D — D's append
-        // has to see A. Skipping every addition whose target was removed drops
-        // that replacement, D lands after C, and the read comes back
-        // `[b, c, d, a]`. A target that was only removed stays out.
+        // A target this batch has already removed is gone as far as the batch is
+        // concerned, even though the store still has it.
         let removed: std::collections::HashSet<&str> = batch
             .diff
             .removals
@@ -3991,7 +3969,8 @@ impl PerspectiveInstance {
             .collect();
 
         for expr in batch.diff.additions.iter().filter(|e| relevant(&e.data)) {
-            if !seen.insert(expr.data.target.clone()) {
+            if removed.contains(expr.data.target.as_str()) || !seen.insert(expr.data.target.clone())
+            {
                 continue;
             }
             let status = expr.status.clone().unwrap_or_default();
@@ -4066,9 +4045,9 @@ impl PerspectiveInstance {
             crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
 
         let agent_did = crate::agent::did();
-        // Same stamp as `collection_append_link`. An append that lands on an
-        // existing millisecond writes `t+1`; a setter that still stamps `t`
-        // loses to that entry, and reversing two members cycles.
+        // Newer than every entry already stored. An append or a save that landed
+        // on the same millisecond would otherwise tie with this one, and the
+        // tie is broken on `after`, not on the write that came last.
         let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
             chrono::Utc::now().timestamp_millis().max(0) as u64,
             &current_entries,
@@ -5556,61 +5535,17 @@ impl PerspectiveInstance {
                     ));
                 }
                 Action::AddLink => {
-                    // Expand once, before the ordering entry is built. `add_link`
-                    // expands again when it signs, and a short spelling
-                    // (`rdfs:Class`) would otherwise be a different item from
-                    // the member that gets stored.
-                    let Link {
-                        source,
-                        predicate,
-                        target,
-                    } = prefixes::expand_link(Link {
-                        source,
-                        predicate,
-                        target,
-                    });
-                    // `addLink` is how `addChild` writes one member. It has no
-                    // array to diff, so without an entry here the member is
-                    // unpositioned and a getter-backed read keeps SPARQL order.
-                    // The entries are computed before any of these links are
-                    // stored, from members already committed or staged in this
-                    // batch, and the member link goes in with every ordering
-                    // entry, under one status.
-                    let order_links = match predicate.as_deref() {
-                        Some(pred) => {
-                            self.collection_append_link(
-                                &source,
-                                pred,
-                                &target,
-                                batch_id.as_deref(),
-                                &status,
-                            )
-                            .await?
-                        }
-                        None => Vec::new(),
-                    };
-                    if order_links.is_empty() {
-                        self.add_link(
-                            Link {
-                                source,
-                                predicate,
-                                target,
-                            },
-                            status,
-                            batch_id.clone(),
-                            context,
-                        )
-                        .await?;
-                    } else {
-                        let mut links = vec![Link {
+                    self.add_link(
+                        Link {
                             source,
                             predicate,
                             target,
-                        }];
-                        links.extend(order_links);
-                        self.add_links(links, status, batch_id.clone(), context)
-                            .await?;
-                    }
+                        },
+                        status,
+                        batch_id.clone(),
+                        context,
+                    )
+                    .await?;
                 }
                 Action::RemoveLink => {
                     let remove_source = source.clone();
@@ -5804,29 +5739,17 @@ impl PerspectiveInstance {
 
                     // What the collection holds now, with each member's earliest
                     // link timestamp — the ordering module's membership input.
-                    // One pass records whether any counting link of a target is
-                    // not Local. The chain check below is then O(members), and
-                    // a target that has both a Local and a Shared link stays in
-                    // a Shared chain. The first link still supplies the timestamp.
-                    let not_local = ordering_append::member_not_local(&existing, true);
                     let mut current_members: Vec<(String, String)> = Vec::new();
                     let mut existing_targets: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
                     for link in &existing {
                         // Membership is what a model read counts: a link whose
                         // stored verdict does not count cannot keep a member
-                        // from being set. A Local link still counts here, so
-                        // the setter does not write it again as Shared.
+                        // from being set.
                         if link.proof.valid != Some(true) {
                             continue;
                         }
-                        if !existing_targets.insert(link.data.target.clone()) {
-                            continue;
-                        }
-                        if ordering_append::ordering_target_in_chain(
-                            &status,
-                            not_local.get(&link.data.target).copied(),
-                        ) {
+                        if existing_targets.insert(link.data.target.clone()) {
                             current_members
                                 .push((link.data.target.clone(), link.timestamp.clone()));
                         }
@@ -5847,26 +5770,11 @@ impl PerspectiveInstance {
                     }
 
                     if let Some(ref pred) = predicate {
-                        // The entries carry `status`. Drop a target whose links
-                        // are all Local from a Shared desired order, or the
-                        // diff names it as `after`. A target with any Shared
-                        // link stays. A target this write is adding is absent
-                        // from the map and stays too.
-                        let order_desired: Vec<String> = desired
-                            .iter()
-                            .filter(|target| {
-                                ordering_append::ordering_target_in_chain(
-                                    &status,
-                                    not_local.get(target.as_str()).copied(),
-                                )
-                            })
-                            .cloned()
-                            .collect();
                         self.apply_collection_ordering(
                             &source,
                             pred,
                             &current_members,
-                            &order_desired,
+                            &desired,
                             false,
                             status,
                             batch_id.clone(),

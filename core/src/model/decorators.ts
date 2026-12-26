@@ -1169,15 +1169,16 @@ export interface RelationOptions {
      * records a position on `set*` and on `add*`, and reads that chain back.
      * Assign the array in the order you want, or append one member at a time;
      * both come back in that order. An `add*` whose relation declares an
-     * interaction `adder` runs that interaction instead of `addLink`, and
-     * records no position for that call. A member written with no entry — raw
-     * `perspective.add`, or a peer that does not record the strategy — is still
-     * returned, after the positioned members.
+     * interaction `adder` runs that interaction instead of writing the member
+     * link, and records no position for that call. A member written with no
+     * entry — raw `perspective.add`, an `addLink` command, or a peer that does
+     * not record the strategy — is still returned, after the positioned
+     * members.
      *
      * Ordering is declared on the relation, rather than passed per query, so
      * `set*` and `add*` record it for every caller of those actions. A raw link
-     * write does not: there is no array and no class in that call to order
-     * against.
+     * write, including an `addLink` command, gives no order guarantee: order
+     * comes from the model API.
      *
      * @example
      * ```typescript
