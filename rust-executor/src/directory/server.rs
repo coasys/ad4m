@@ -650,8 +650,18 @@ fn allowed(caller: Caller, request: &DirectoryRequest) -> bool {
         DirectoryRequest::NodeHeartbeat { .. } | DirectoryRequest::NodeLeaving { .. }
     );
     match caller {
-        // A node also asks where a shard is, to drop a copy that moved away while it was down.
-        Caller::Node => node_request || matches!(request, DirectoryRequest::ResolveShard { .. }),
+        // A node also asks where a shard is, to drop a copy that moved away while it was down,
+        // and which shards the directory places on an instance it restored, to mark the ones
+        // the snapshot lacks as lost.
+        Caller::Node => {
+            node_request
+                || matches!(
+                    request,
+                    DirectoryRequest::ResolveShard { .. }
+                        | DirectoryRequest::ShardsOn { .. }
+                        | DirectoryRequest::LoseShard { .. }
+                )
+        }
         Caller::Gateway => !node_request,
     }
 }

@@ -842,7 +842,8 @@ impl Client {
             .frame("perspective.queryLinks", json!({"uuid": uuid}))
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        if frame["error"]["code"] == 404 {
+        // 404: not on the instance; 410: the directory records it as lost.
+        if frame["error"]["code"] == 404 || frame["error"]["code"] == 410 {
             return None;
         }
         assert!(
@@ -1955,7 +1956,10 @@ async fn shards_move_at_random_under_load() {
         let placed = fleet.dir.shard(uuid).await;
         let held = held_on.get(uuid).cloned().unwrap_or_default();
         let want = placed["value"]["instance"].as_str().unwrap_or("acme");
-        if placed["value"]["state"] != "placed" || held != [want.to_string()] {
+        // A shard a failover restored without is `lost`: the directory says so and no instance
+        // holds it, which is consistent.
+        let lost = placed["value"]["state"] == "lost" && held.is_empty();
+        if !lost && (placed["value"]["state"] != "placed" || held != [want.to_string()]) {
             inconsistent += 1;
             println!(
                 "stress: INCONSISTENT {uuid}: directory {} , held on {held:?}",
@@ -2080,10 +2084,17 @@ async fn shards_move_at_random_under_load() {
     }
     let _ = PathBuf::new();
     assert_eq!(inconsistent, 0, "the directory and the instances disagree");
-    assert_eq!(lost, 0, "acknowledged writes are gone");
+    // A node away past the directory's lease (3000 ms) is failed over to its last snapshot:
+    // the writes after it, and the shards that moved in after it, are gone by design.
+    let failed_over = node_down > Duration::from_millis(3000);
+    if !failed_over {
+        assert_eq!(lost, 0, "acknowledged writes are gone");
+    }
     assert_eq!(doubled, 0, "writes are on a perspective twice");
     if env_count("STRESS_KILL", 0) == 0 {
-        assert_eq!(uncovered, 0, "a subscription missed acknowledged writes");
+        if !failed_over {
+            assert_eq!(uncovered, 0, "a subscription missed acknowledged writes");
+        }
         assert_eq!(gaps, 0, "a subscription has a gap in its revisions");
     }
 }
@@ -2479,4 +2490,93 @@ async fn the_balancer_ends_a_move_whose_mover_died() {
         .write(&p, 1)
         .await
         .expect("a write after the recovery");
+}
+
+/// A node that stays away past its lease has its instances failed over, each restored from its
+/// newest snapshot. A shard that moved onto the instance after that snapshot is on no node: the
+/// restored instance's start tells the directory, which marks the shard `lost`, and calls to it
+/// answer `410` instead of a not-found that never ends. The perspective the snapshot holds is
+/// served, and removing the lost one clears its record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shard_that_moved_in_after_the_snapshot_is_lost_when_its_instance_fails_over() {
+    let fleet = Fleet::start(&["acme", "acme-b"]).await;
+    let gateway = fleet.gateway(true).await;
+    let url = format!(
+        "ws://127.0.0.1:{}/api/v1/ws?token=member",
+        gateway.addr.port()
+    );
+    let member = Client::open(&url, Some(format!("acme.{BASE_DOMAIN}")))
+        .await
+        .unwrap();
+    let member_b = Client::open(&url, Some(format!("acme-b.{BASE_DOMAIN}")))
+        .await
+        .unwrap();
+    let kept = member.create_perspective("in-the-snapshot").await;
+    member.write(&kept, 0).await.unwrap();
+    let arrived = member_b.create_perspective("after-the-snapshot").await;
+    member_b.write(&arrived, 0).await.unwrap();
+
+    // The move of the instance to the other node drains it: that snapshot holds `kept` only.
+    let home = fleet.node_of("acme").await.id.clone();
+    let other = if home == "n0" { "n1" } else { "n0" };
+    let moved = fleet
+        .dir
+        .gateway(json!({"type": "moveTenant", "tenant": "acme", "to": other}))
+        .await;
+    assert_eq!(moved["type"], "moved", "{moved}");
+    fleet.mover().move_shard(&arrived, "acme").await.unwrap();
+    let placed = fleet.dir.shard(&arrived).await;
+    assert_eq!(placed["value"]["instance"], "acme", "{placed}");
+    assert_eq!(placed["value"]["state"], "placed", "{placed}");
+
+    // The node of the instance goes away for good: past the lease the instance fails over to
+    // the other node and is restored from the snapshot, which does not hold `arrived`.
+    {
+        let node = fleet.nodes.iter().find(|n| n.id == other).unwrap();
+        let mut child = node.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    wait_for("the shard to be marked lost", DEADLINE, || async {
+        let shard = fleet.dir.shard(&arrived).await;
+        (shard["value"]["state"] == "lost").then_some(())
+    })
+    .await;
+
+    let frame = member_b
+        .frame("perspective.queryLinks", json!({"uuid": arrived}))
+        .await
+        .unwrap();
+    assert_eq!(frame["error"]["code"], 410, "{frame}");
+    wait_for(
+        "the snapshot's perspective to be served",
+        DEADLINE,
+        || async {
+            let frame = member
+                .frame("perspective.queryLinks", json!({"uuid": kept}))
+                .await
+                .ok()?;
+            frame.get("error").is_none().then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        member
+            .written(&kept)
+            .await
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+
+    // Removing the lost perspective clears the record.
+    assert_eq!(
+        member_b
+            .ok("perspective.remove", json!({"uuid": arrived}))
+            .await,
+        json!(true)
+    );
+    let gone = fleet.dir.shard(&arrived).await;
+    assert_eq!(gone["type"], "notFound", "{gone}");
 }

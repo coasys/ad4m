@@ -156,6 +156,27 @@ impl DirectoryStore {
         rows.into_iter().map(shard_view).collect()
     }
 
+    /// Every shard recorded on `instance`, in any state.
+    pub fn shards_on(&self, instance: &str) -> Result<Vec<ShardView>, String> {
+        let rows = self
+            .db()
+            .directory_shards_on(instance)
+            .map_err(|e| e.to_string())?;
+        rows.into_iter().map(shard_view).collect()
+    }
+
+    /// `true` when the shard, placed on `instance` at `epoch`, was marked lost.
+    pub fn lose_shard(
+        &self,
+        perspective: &str,
+        instance: &str,
+        epoch: u64,
+    ) -> Result<bool, String> {
+        self.db()
+            .directory_lose_shard(perspective, instance, epoch)
+            .map_err(|e| e.to_string())
+    }
+
     /// `true` when the shard was added, `false` when the perspective has a shard already.
     pub fn add_shard(&self, perspective: &str, home: &str, instance: &str) -> Result<bool, String> {
         self.db()
@@ -209,6 +230,7 @@ fn shard_view(row: DirectoryShardRow) -> Result<ShardView, String> {
     let state = match row.state.as_str() {
         "placed" => ShardState::Placed,
         "moving" => ShardState::Moving,
+        "lost" => ShardState::Lost,
         other => {
             return Err(format!(
                 "shard {}: unknown state {other:?}",
@@ -275,6 +297,32 @@ mod tests {
         );
         assert!(store.remove_shard("p1").unwrap());
         assert_eq!(store.shard("p1").unwrap(), None);
+    }
+
+    #[test]
+    fn a_shard_is_lost_only_where_and_when_it_was_placed() {
+        let store = DirectoryStore::open(":memory:").unwrap();
+        assert!(store.add_shard("p1", "acme", "acme").unwrap());
+        let placed = store.shard("p1").unwrap().unwrap();
+        assert!(
+            !store.lose_shard("p1", "b", placed.epoch).unwrap(),
+            "another instance"
+        );
+        assert!(
+            !store.lose_shard("p1", "acme", placed.epoch + 1).unwrap(),
+            "another epoch"
+        );
+        assert_eq!(store.shards_on("acme").unwrap().len(), 1);
+        assert!(store.shards_on("b").unwrap().is_empty());
+        assert!(store.lose_shard("p1", "acme", placed.epoch).unwrap());
+        let lost = store.shard("p1").unwrap().unwrap();
+        assert_eq!(lost.state, ShardState::Lost);
+        assert!(lost.epoch > placed.epoch);
+        assert!(
+            !store.begin_shard_move("p1", "b").unwrap(),
+            "a lost shard does not move"
+        );
+        assert!(store.remove_shard("p1").unwrap());
     }
 
     #[test]

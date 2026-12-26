@@ -29,7 +29,7 @@ pub struct DirectoryShardRow {
     pub home: String,
     /// The instance that holds the perspective.
     pub instance: String,
-    /// `placed` or `moving`.
+    /// `placed`, `moving` or `lost`.
     pub state: String,
     pub epoch: u64,
     /// The instance a move goes to, from its begin to its end.
@@ -62,7 +62,7 @@ pub(crate) fn create_directory_tables(conn: &Connection) -> rusqlite::Result<()>
             perspective TEXT PRIMARY KEY,
             home TEXT NOT NULL,
             instance TEXT NOT NULL,
-            state TEXT NOT NULL CHECK (state IN ('placed','moving')),
+            state TEXT NOT NULL CHECK (state IN ('placed','moving','lost')),
             epoch INTEGER NOT NULL,
             moving_to TEXT
         );",
@@ -200,6 +200,31 @@ impl Ad4mDb {
         ))?;
         let rows = statement.query_map(params![home], shard_row_of)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// The shards recorded on `instance` (any state), by perspective.
+    pub fn directory_shards_on(&self, instance: &str) -> Ad4mDbResult<Vec<DirectoryShardRow>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {SHARD_COLUMNS} FROM directory_shards WHERE instance = ?1 ORDER BY perspective"
+        ))?;
+        let rows = statement.query_map(params![instance], shard_row_of)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// A shard placed on `instance` at `epoch` turns `lost`, at the next epoch. `false` when it
+    /// is not placed there at that epoch.
+    pub fn directory_lose_shard(
+        &self,
+        perspective: &str,
+        instance: &str,
+        epoch: u64,
+    ) -> Ad4mDbResult<bool> {
+        let changed = self.conn.execute(
+            "UPDATE directory_shards SET state = 'lost', epoch = epoch + 1
+             WHERE perspective = ?1 AND state = 'placed' AND instance = ?2 AND epoch = ?3",
+            params![perspective, instance, epoch as i64],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Adds the row unless the perspective has one. `true` when it was added.

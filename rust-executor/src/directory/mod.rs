@@ -196,6 +196,16 @@ pub enum DirectoryRequest {
     FinishShardMove { perspective: String, epoch: u64 },
     /// The move failed: the shard is placed where it was, at the next epoch.
     AbandonShardMove { perspective: String, epoch: u64 },
+    /// The shards the directory records on `instance`, in any state: [`DirectoryReply::Shards`].
+    ShardsOn { instance: String },
+    /// A restored instance does not hold the shard the directory places on it at `epoch` (it
+    /// was made after the snapshot): the shard is `lost`, at the next epoch. Refused when the
+    /// shard is not placed on `instance` at `epoch` any more.
+    LoseShard {
+        perspective: String,
+        instance: String,
+        epoch: u64,
+    },
     /// The perspective was removed: its record goes.
     RemoveShard { perspective: String },
 }
@@ -206,6 +216,9 @@ pub enum DirectoryRequest {
 pub enum ShardState {
     Placed,
     Moving,
+    /// No instance holds the shard (its instance was restored from a snapshot older than the
+    /// shard's arrival). Calls to it answer `410`; removing the perspective clears the record.
+    Lost,
 }
 
 /// What a caller sees of a shard (one perspective).

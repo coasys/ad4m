@@ -59,6 +59,9 @@ pub enum GatewayError {
     /// stopped and no call reaches it until the directory releases it. Waiting does not help.
     #[error("held: the instance is on hold")]
     Held,
+    /// The directory records the shard as lost: no instance holds it any more.
+    #[error("gone: the perspective's data was lost when its instance was restored from an older snapshot")]
+    Gone,
     #[error("failed: {0}")]
     Failed(String),
 }
@@ -70,6 +73,7 @@ impl GatewayError {
             GatewayError::NotFound => StatusCode::NOT_FOUND,
             GatewayError::Refused(_) => StatusCode::FORBIDDEN,
             GatewayError::Held => StatusCode::LOCKED,
+            GatewayError::Gone => StatusCode::GONE,
             GatewayError::Failed(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -80,6 +84,7 @@ impl GatewayError {
             GatewayError::NotFound => "not_found",
             GatewayError::Refused(_) => "refused",
             GatewayError::Held => "held",
+            GatewayError::Gone => "gone",
             GatewayError::Failed(_) => "failed",
         }
     }

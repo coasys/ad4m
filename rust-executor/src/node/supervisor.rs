@@ -531,27 +531,41 @@ impl Supervisor {
     }
 
     /// A tenant executor that starts may hold perspectives that moved to another instance while
-    /// it was down: asks the directory and drops them. The start does not fail when this does;
-    /// the next start tries again.
-    async fn drop_moved_away(&self, t: &Arc<Tenant>, api_port: u16) {
+    /// it was down: asks the directory and drops them. One restored from a snapshot may lack
+    /// shards the directory places on it: those are marked lost. The start does not fail when
+    /// this does; the next start tries again.
+    async fn reconcile_shards(&self, t: &Arc<Tenant>, api_port: u16, restored: bool) {
         let Some(link) = self.cfg.directory.as_ref() else {
             return;
         };
         let directory = crate::directory::client::DirectoryClient::new(&link.url, &link.token);
-        match crate::shard::reconcile::drop_moved_away(
+        match crate::shard::reconcile::reconcile(
             &directory,
             &t.name,
             api_port,
             &t.admin_credential,
+            restored,
         )
         .await
         {
-            Ok(dropped) if dropped.is_empty() => {}
-            Ok(dropped) => log::info!(
-                "node: tenant {} dropped {} perspective(s) the directory placed elsewhere: {dropped:?}",
-                t.name,
-                dropped.len()
-            ),
+            Ok(done) => {
+                if !done.dropped.is_empty() {
+                    log::info!(
+                        "node: tenant {} dropped {} perspective(s) the directory placed elsewhere: {:?}",
+                        t.name,
+                        done.dropped.len(),
+                        done.dropped
+                    );
+                }
+                if !done.lost.is_empty() {
+                    log::warn!(
+                        "node: tenant {} was restored without {} shard(s) the directory placed on it, now lost: {:?}",
+                        t.name,
+                        done.lost.len(),
+                        done.lost
+                    );
+                }
+            }
             Err(e) => log::warn!("node: tenant {}: shard reconcile failed: {e}", t.name),
         }
     }
@@ -688,7 +702,7 @@ impl Supervisor {
                     .await
                 {
                     Ok(()) => {
-                        self.drop_moved_away(t, handle.api_port).await;
+                        self.reconcile_shards(t, handle.api_port, !has_state).await;
                         Ok(handle)
                     }
                     Err(e) => {

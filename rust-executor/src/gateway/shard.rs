@@ -644,6 +644,9 @@ impl Sess {
                     return Ok(instance);
                 }
                 Ok(DirectoryReply::NotFound) => return Ok(self.home.clone()),
+                Ok(DirectoryReply::Shard(view)) if view.state == ShardState::Lost => {
+                    return Err(GatewayError::Gone)
+                }
                 Ok(DirectoryReply::Shard(_)) => {}
                 Ok(other) => {
                     return Err(GatewayError::Failed(format!(
@@ -713,6 +716,13 @@ impl Sess {
             let instance = match &uuid {
                 Some(uuid) => match self.instance_of(uuid, deadline).await {
                     Ok(instance) => instance,
+                    // Removing a lost perspective clears its record; any other call is told.
+                    Err(GatewayError::Gone) if kind == "perspective.remove" => {
+                        self.after(kind, params, &json!({"result": true}), &self.home)
+                            .await;
+                        return json!({"id": id, "result": true});
+                    }
+                    Err(e @ GatewayError::Gone) => return error_reply(id, 410, &e.to_string()),
                     Err(e) => return error_reply(id, 429, &e.to_string()),
                 },
                 None => self.home.clone(),
@@ -936,6 +946,7 @@ impl Sess {
         loop {
             let instance = match self.instance_of(&uuid, deadline).await {
                 Ok(instance) => instance,
+                Err(e @ GatewayError::Gone) => return Some(error_reply(id, 410, &e.to_string())),
                 Err(e) => return Some(error_reply(id, 429, &e.to_string())),
             };
             {

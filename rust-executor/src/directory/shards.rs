@@ -50,6 +50,21 @@ impl Directory {
                     Err(e) => Self::refused(e),
                 }
             }
+            DirectoryRequest::ShardsOn { instance } => match self.store.shards_on(&instance) {
+                Ok(shards) => DirectoryReply::Shards(shards),
+                Err(e) => Self::refused(e),
+            },
+            DirectoryRequest::LoseShard {
+                perspective,
+                instance,
+                epoch,
+            } => match self.store.lose_shard(&perspective, &instance, epoch) {
+                Ok(true) => self.resolve_shard(&perspective),
+                Ok(false) => Self::refused(format!(
+                    "shard {perspective}: not placed on {instance} at epoch {epoch}"
+                )),
+                Err(e) => Self::refused(e),
+            },
             DirectoryRequest::RemoveShard { perspective } => {
                 match self.store.remove_shard(&perspective) {
                     Ok(_) => DirectoryReply::Ok,
