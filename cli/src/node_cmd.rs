@@ -58,7 +58,8 @@ pub struct NodeArgs {
     #[arg(long)]
     pub fds: Option<u64>,
     /// Seconds between the snapshots of a running tenant, which a failover restores from
-    /// (default: the config file's `snapshot_interval_secs`, else none).
+    /// (default: the config file's `snapshot_interval_secs`, else
+    /// [`DEFAULT_SNAPSHOT_INTERVAL_SECS`]; 0 turns them off).
     #[arg(long)]
     pub snapshot_interval_secs: Option<u64>,
     /// The domain the gateway serves instances under (the gateway's --base-domain). Each tenant
@@ -100,9 +101,29 @@ fn platform_link(env: impl Fn(&str) -> Option<String>) -> Result<Option<Platform
     }))
 }
 
+/// The interval of a node's live snapshots when neither the flag nor the config file sets one. A
+/// failover restores the newest snapshot, so a tenant loses at most this much of its writes.
+pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 300;
+
+/// The flag, else the config file, else [`DEFAULT_SNAPSHOT_INTERVAL_SECS`]. 0 means none.
+fn snapshot_interval(flag: Option<u64>, file: Option<u64>) -> u64 {
+    flag.or(file).unwrap_or(DEFAULT_SNAPSHOT_INTERVAL_SECS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_snapshots_by_default_and_0_turns_it_off() {
+        assert_eq!(
+            snapshot_interval(None, None),
+            DEFAULT_SNAPSHOT_INTERVAL_SECS
+        );
+        assert_eq!(snapshot_interval(None, Some(60)), 60);
+        assert_eq!(snapshot_interval(Some(10), Some(60)), 10);
+        assert_eq!(snapshot_interval(Some(0), Some(60)), 0);
+    }
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |name| {
@@ -225,10 +246,10 @@ fn resolve(args: NodeArgs) -> Result<(NodeConfig, Option<PathBuf>)> {
             .filter(|d| !d.is_empty()),
         platform: platform_link(|name| std::env::var(name).ok())?,
         max_failures: 5,
-        snapshot_interval_secs: args
-            .snapshot_interval_secs
-            .or(section.snapshot_interval_secs)
-            .unwrap_or(0),
+        snapshot_interval_secs: snapshot_interval(
+            args.snapshot_interval_secs,
+            section.snapshot_interval_secs,
+        ),
     };
     Ok((config, args.ports_file))
 }
