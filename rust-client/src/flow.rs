@@ -47,12 +47,28 @@ pub struct Ad4mAction {
 pub type FlowModelQuery = Value;
 
 /// How many distinct DIDs must sign a proposal before a transition fires
-/// (`ConsensusRule`; `fromRole` restricts which agents count).
+/// (`ConsensusRule`; `fromRole` restricts which agents count). Exactly one of
+/// `n` (a fixed count) and `ratio` (a fraction of the `fromRole` population)
+/// is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsensusRule {
-    pub n: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<ConsensusRatio>,
     #[serde(rename = "fromRole", default, skip_serializing_if = "Option::is_none")]
     pub from_role: Option<FlowModelQuery>,
+}
+
+/// A `consensusRule` threshold relative to the size of the role the rule
+/// gates on (`fromRole`): `num`/`den` of its holders must sign (`every` =
+/// `1/1`; a strict majority = `{ num: 1, den: 2, strict: true }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsensusRatio {
+    pub num: u32,
+    pub den: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
 }
 
 /// One state of a flow — TS `FlowState`, executor `FlowState`.
@@ -1575,7 +1591,8 @@ mod tests {
                 name: "S2".into(),
                 value: 2.0,
                 consensus_rule: Some(ConsensusRule {
-                    n: 2,
+                    n: Some(2),
+                    ratio: None,
                     from_role: None,
                 }),
                 ..Default::default()

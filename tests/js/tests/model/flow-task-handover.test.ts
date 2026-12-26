@@ -73,6 +73,14 @@
  *     at a link whose signature verifies, from an author the rule accepts;
  *     an earlier link from anyone else does not move it (Part 5).
  *
+ *     `n` is a fixed count. The rule can instead ask for a share of the
+ *     role's holders — `ratio: { num, den, strict? }` in place of `n`:
+ *     `1/2` with `strict: true` is a majority, `1/1` is `every`. The
+ *     holders are counted as of the proposal's time, or of the run's arrival
+ *     in the state if that is later. A grant written after both does not move
+ *     the bar of that proposal; the next press makes a new one, counted anew (Part 6). A rule that sets both `n` and
+ *     `ratio`, or neither, is malformed and refused the same way (Part 7).
+ *
  *  7. GRANTING A ROLE IS ITSELF A FLOW  (the fractal stretch)
  *     A `ReviewerRoleGrant` flow runs over a `HandoverReviewerRole` instance
  *     as its base. Completing that flow is *not* what `fromRole` reads —
@@ -289,7 +297,7 @@ describe("flow task handover — WE-facing API with roles", function () {
   let agent: AgentHandle;
   let admin: Ad4mClient;
   let alice: Ad4mClient, bob: Ad4mClient;
-  let aliceDid: string, bobDid: string;
+  let aliceDid: string, aliceKey: string, bobDid: string;
 
   before(async () => {
     agent = await startAgent("flow-task-handover", { tenants: true });
@@ -301,6 +309,7 @@ describe("flow task handover — WE-facing API with roles", function () {
     alice = aliceTenant.client;
     // A tenant signs as its identity (did:scid), which the key it joined with is listed in.
     aliceDid = aliceTenant.didScid;
+    aliceKey = aliceTenant.did;
 
     // Admin is the second signer: ALL_CAPABILITY lets it read Alice's
     // perspective, and it has a distinct DID. Two managed users cannot
@@ -781,5 +790,150 @@ describe("flow task handover — WE-facing API with roles", function () {
     ).to.have.lengthOf(0);
     expect(alicePress.derivedState).to.equal("InReview");
     // Part 2 is the positive half: a vote cast after a genuine grant counts.
+  });
+
+  // ── Part 6: ratio — a threshold relative to the holders of the role ────
+
+  it("Part 6 — 'every' holder must sign; a changed electorate needs a fresh proposal", async () => {
+    const { aliceP, bobP } = await sharedPerspective("handover-ratio");
+    // Done settles only when EVERY frontend reviewer signed: `ratio` in
+    // place of `n` asks for num/den of the role's holders, measured as of
+    // each proposal's time. `1/1` is `every`; nothing stricter exists, so
+    // `strict` is left off. A role names Alice by her key: role rules compare
+    // the key a link is signed with, not the person behind it.
+    // Fail-on-old-code: an engine that does not know `ratio` refuses this
+    // definition at addFlow — `ratio` is an unknown rule key there.
+    await aliceP.addFlow(
+      "RatioTaskFlow",
+      makeTaskFlow(
+        {
+          ratio: { num: 1, den: 1 },
+          fromRole: {
+            className: "HandoverReviewerRole",
+            where: { domain: "frontend", author: aliceKey },
+            didProperty: "agent",
+          },
+        },
+        "RatioTaskFlow",
+      ),
+    );
+
+    // Bob is the only holder for now — an electorate of one. Role instances
+    // are perspective-wide (Part 3): not linked to any task.
+    await (ReviewerRole as any).create(aliceP, { agent: bobDid, domain: "frontend" });
+
+    const first = (await (Task as any).create(aliceP, { title: "Electorate of one" })) as Task;
+    await FlowInstance.start(aliceP, "RatioTaskFlow", first.id);
+    await advanceToInReview(aliceP, bobP, first.id);
+    await createUnder<ReviewNote>(ReviewNote, aliceP, first.id, { body: "ok" });
+
+    // Alice holds no role: her click writes a vote the fold cannot count,
+    // and 1/1 of one holder is still one vote short.
+    const aliceClick = await (await instanceOn(aliceP, first.id)).proposeTransition("Done");
+    expect(
+      aliceClick.outcomes,
+      "a non-holder's click must not settle a ratio edge — if this fires, the electorate is ignored",
+    ).to.have.lengthOf(0);
+    expect(aliceClick.recordedVote, "the click still wrote; the fold did not count it").to.be.true;
+    expect(aliceClick.minted, "Alice's click opened the proposal").to.be.true;
+
+    const bobClick = await (await instanceOn(bobP, first.id)).proposeTransition("Done");
+    expect(bobClick.outcomes, "the only holder settles 1/1 alone").to.have.lengthOf(1);
+    expect(bobClick.outcomes[0].toState).to.equal("Done");
+    expect(bobClick.outcomes[0].voters).to.have.members([bobDid]);
+    expect(bobClick.derivedState).to.equal("Done");
+
+    // ── A holder who joins after the proposal ────────────────────────────
+    // A second task while Bob is still the only holder. Alice opens the
+    // proposal FIRST (not a holder yet: her vote does not count), and only
+    // then is granted the role. The open proposal counts {bob}, but the role
+    // is {alice, bob} now, so Bob's press makes a fresh proposal, and `every`
+    // needs both. Alice's early click does not lock her out: she joins it.
+    const second = (await (Task as any).create(aliceP, { title: "A holder who came later" })) as Task;
+    await FlowInstance.start(aliceP, "RatioTaskFlow", second.id);
+    await advanceToInReview(aliceP, bobP, second.id);
+    await createUnder<ReviewNote>(ReviewNote, aliceP, second.id, { body: "ok" });
+
+    const opens = await (await instanceOn(aliceP, second.id)).proposeTransition("Done");
+    expect(opens.outcomes).to.have.lengthOf(0);
+    expect(opens.minted).to.be.true;
+    expect(opens.proposalUri).to.be.a("string").and.not.be.empty;
+
+    // The grant lands AFTER the proposal's mint.
+    await (ReviewerRole as any).create(aliceP, { agent: aliceKey, domain: "frontend" });
+
+    const fresh = await (await instanceOn(bobP, second.id)).proposeTransition("Done");
+    expect(fresh.minted, "the holders changed: a fresh proposal, not Alice's old one").to.be.true;
+    expect(fresh.proposalUri).to.not.equal(opens.proposalUri);
+    expect(fresh.outcomes, "one of two holders").to.have.lengthOf(0);
+
+    const joins = await (await instanceOn(aliceP, second.id)).proposeTransition("Done");
+    expect(joins.proposalUri, "Alice co-signs Bob's proposal").to.equal(fresh.proposalUri);
+    expect(joins.recordedVote).to.be.true;
+    expect(joins.outcomes, "both holders at 1/1 settle").to.have.lengthOf(1);
+    expect(joins.outcomes[0].voters).to.have.members([aliceDid, bobDid]);
+    expect(joins.derivedState).to.equal("Done");
+
+    // ── An electorate of two needs both votes ────────────────────────────
+    // New proposals now measure {alice, bob}: `every` is two votes.
+    const third = (await (Task as any).create(aliceP, { title: "Electorate of two" })) as Task;
+    await FlowInstance.start(aliceP, "RatioTaskFlow", third.id);
+    await advanceToInReview(aliceP, bobP, third.id);
+    await createUnder<ReviewNote>(ReviewNote, aliceP, third.id, { body: "ok" });
+
+    const aliceHolder = await (await instanceOn(aliceP, third.id)).proposeTransition("Done");
+    expect(
+      aliceHolder.outcomes,
+      "a holder's click counts now but `every` of two is two — if this fires, the electorate did not grow",
+    ).to.have.lengthOf(0);
+    expect(aliceHolder.recordedVote).to.be.true;
+    expect(aliceHolder.derivedState).to.equal("InReview");
+
+    const bothSign = await (await instanceOn(bobP, third.id)).proposeTransition("Done");
+    expect(bothSign.outcomes, "both holders at 1/1 settle").to.have.lengthOf(1);
+    expect(bothSign.outcomes[0].voters).to.have.members([aliceDid, bobDid]);
+    expect(bothSign.derivedState).to.equal("Done");
+  });
+
+  // ── Part 7: a malformed ratio is refused by addFlow ────────────────────
+
+  it("Part 7 — a rule that sets both `n` and `ratio`, or `ratio` without `fromRole`, is refused by addFlow; nothing is stored", async () => {
+    const { aliceP } = await sharedPerspective("handover-ratio-malformed");
+    // From JSON, like a stored definition or an untyped client's literal:
+    // the ConsensusRule type permits the fields together; the shape's
+    // semantics (exactly one threshold) live in the engine's read.
+    const malformed: Array<[string, ConsensusRule]> = [
+      [
+        "both `n` and `ratio`",
+        JSON.parse(`{
+          "n": 1, "ratio": { "num": 1, "den": 2 },
+          "fromRole": { "className": "HandoverReviewerRole", "didProperty": "agent" }
+        }`),
+      ],
+      [
+        "`ratio` without `fromRole`",
+        JSON.parse(`{ "ratio": { "num": 1, "den": 2 } }`),
+      ],
+      [
+        "`den` of zero",
+        JSON.parse(`{
+          "ratio": { "num": 1, "den": 0 },
+          "fromRole": { "className": "HandoverReviewerRole", "didProperty": "agent" }
+        }`),
+      ],
+    ];
+
+    for (const [name, rule] of malformed) {
+      let refusal: Error | undefined;
+      try {
+        await aliceP.addFlow("TaskFlow", makeTaskFlow(rule));
+      } catch (e) {
+        refusal = e as Error;
+      }
+      expect(refusal, `addFlow refuses a rule with ${name}`).to.not.be.undefined;
+      expect(refusal!.message, `${name}: names the state`).to.include("handover://TaskFlow.Done");
+      expect(await aliceP.getFlow("TaskFlow"), `${name}: nothing of the definition is stored`).to.be
+        .null;
+    }
   });
 });

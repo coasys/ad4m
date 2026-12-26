@@ -655,3 +655,375 @@ async fn carried_role_evidence_has_no_status() {
         "carried role evidence has no status: {carried:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Ratio thresholds
+// ---------------------------------------------------------------------------
+
+/// `every` — a `1/1` ratio — over the task's owners, where `admin` alone
+/// may grant the role: a `ratio` rule refuses a role that names no granter.
+fn every_owner(admin: &str) -> String {
+    format!(
+        r#"{{"ratio":{{"num":1,"den":1}},"fromRole":{{"className":"ns://Task","didProperty":"owner","where":{{"author":"{admin}"}}}}}}"#
+    )
+}
+
+/// A `ratio` rule divides by the `fromRole` electorate the read-set carries,
+/// including members who never vote. Over one holder, `every` settles on the
+/// holder's own vote; over two, the second member's vote must arrive. And
+/// the carried evidence folds to the same answer off-perspective.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_member_of_the_role_must_sign() {
+    // One holder: `every` is their own vote.
+    let mut f = seed_satisfied_fixture(None).await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
+    grant_owner_role(&mut f).await;
+    tick().await;
+    f.mint_one().await;
+    consensus_pass(&mut f).await;
+    assert_eq!(f.derived().await.state, "scoped", "`every` of 1 = 1 vote");
+
+    // The read-set carries the electorate — an off-perspective verifier
+    // recounts it from the carried evidence and folds the same way.
+    let read_set = f.read_set().await;
+    assert!(
+        read_set
+            .role_populations
+            .iter()
+            .any(|e| e.did == acting_did(&f)),
+        "the ratio rule's electorate is carried: {read_set:?}"
+    );
+    let flows = load_shacl_flows(&EvalStop::none(), &f.perspective)
+        .await
+        .expect("flows");
+    assert_eq!(
+        fold_read_set(&flows[&f.flow_uri], &read_set).expect("carried evidence folds"),
+        f.derived().await,
+        "the same links fold to the same state"
+    );
+
+    // Two holders: this agent's vote is not `every` — the other member's
+    // synced vote settles it.
+    let mut g = seed_satisfied_fixture(None).await;
+    let me = acting_did(&g);
+    set_consensus_rule(&mut g, "delivery://Delivery.scoped", &every_owner(&me)).await;
+    grant_owner_role(&mut g).await;
+    let peer = TestSigner::generate();
+    g.link(TASK, "ns://owner", &literal(&peer.did), LinkStatus::Local)
+        .await;
+    tick().await;
+    let proposal = g.mint_one().await;
+    consensus_pass(&mut g).await;
+    assert_eq!(
+        g.derived().await.state,
+        "identified",
+        "1 of 2 is short of `every`"
+    );
+    tick().await;
+    sync_vote_from(&mut g, &peer, &proposal).await;
+    consensus_pass(&mut g).await;
+    assert_eq!(g.derived().await.state, "scoped", "2 of 2 is `every`");
+}
+
+/// The electorate is counted as of the proposal's own timestamp: a grant
+/// written after it changed the role, not the proposal's bar. `every` over
+/// the one holder of then settles on their vote even though two hold the
+/// role now — the same anchoring that keeps a later revocation from moving
+/// an edge that already settled.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_electorate_is_counted_as_of_the_proposal() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
+    grant_owner_role(&mut f).await;
+    tick().await;
+    f.mint_one().await;
+    tick().await;
+    // The second member's grant postdates the proposal.
+    let peer = TestSigner::generate();
+    f.link(TASK, "ns://owner", &literal(&peer.did), LinkStatus::Local)
+        .await;
+    consensus_pass(&mut f).await;
+    assert_eq!(
+        f.derived().await.state,
+        "scoped",
+        "population as of the proposal was 1 — the late grant changed the role, not the bar"
+    );
+}
+
+/// A `ratio` proposal measured the electorate when it was written, and the
+/// fold anchors its threshold there. When the role changed since — here a
+/// revocation — joining that proposal can never settle: its bar still
+/// counts the ex-member, whose vote will never arrive. The manual path
+/// steps past such a proposal and mints a fresh one, whose later
+/// `proposed_at` makes the fold re-measure — and the votes already pooled
+/// settle under the smaller electorate. While nothing changed, a press on
+/// the same edge still co-signs or no-ops instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_electorate_admits_a_fresh_proposal_and_an_unchanged_one_does_not() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
+    grant_owner_role(&mut f).await;
+    let peer = TestSigner::generate();
+    f.link(TASK, "ns://owner", &literal(&peer.did), LinkStatus::Local)
+        .await;
+    let instance = f.instance_uri.clone();
+
+    // Me and the peer: `every` is two votes. The mint carries mine.
+    let first = propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+        .await
+        .expect("the first press mints");
+    assert!(first.minted);
+    assert_eq!(
+        f.derived().await.state,
+        "identified",
+        "1 of 2 holders is short of `every`"
+    );
+
+    // Nothing changed: pressing again stays a no-op, not a twin.
+    let repress =
+        propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+            .await
+            .expect("a re-press while the electorate stands is a no-op");
+    assert!(
+        !repress.minted,
+        "the electorate is unmoved — join, not mint"
+    );
+    assert_eq!(repress.proposal_uri, first.proposal_uri);
+
+    // Revoke the peer: the electorate the open proposal measured is gone.
+    // The tombstone must postdate the proposal or it changes nothing there.
+    tick().await;
+    f.link(
+        TASK,
+        ROLE_GRANT_REVOKED_PREDICATE,
+        &literal(&peer.did),
+        LinkStatus::Shared,
+    )
+    .await;
+
+    let fresh = propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+        .await
+        .expect("a moved electorate admits a fresh proposal");
+    assert!(
+        fresh.minted,
+        "the open proposal measured a role that no longer exists — a fresh one must be minted"
+    );
+    assert_ne!(fresh.proposal_uri, first.proposal_uri);
+    assert_eq!(
+        fresh.derived_state, "scoped",
+        "re-measured at the fresh proposal, `every` is my vote alone — the edge settles"
+    );
+}
+
+/// A flow that cites only [`TASK`], under [`every_owner`], with the role held
+/// on other Tasks: a grant then leaves the evidence seal, and so the open
+/// proposals a press finds, as they were.
+async fn seed_every_owner_with_separate_roles() -> Fixture {
+    let mut f = seed_fixture_with_requires(
+        serde_json::json!([{ "className": "ns://Task", "where": { "title": "Onboard Ana" } }]),
+        None,
+    )
+    .await;
+    f.seed_task(TASK, "Onboard Ana").await;
+    let me = acting_did(&f);
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &every_owner(&me)).await;
+    f
+}
+
+/// Grant the role to `did` on its own Task, `role`.
+async fn grant_on(f: &mut Fixture, role: &str, did: &str) {
+    f.seed_task(role, "A role").await;
+    f.link(role, "ns://owner", &literal(did), LinkStatus::Shared)
+        .await;
+    tick().await;
+}
+
+async fn press(f: &mut Fixture) -> ProposeOutcome {
+    let instance = f.instance_uri.clone();
+    let out = propose_flow_transition(&mut f.perspective, &instance, "scoped", &[], None, &f.ctx)
+        .await
+        .expect("a press");
+    tick().await;
+    out
+}
+
+/// The holders change and change back: {me, B}, then {me, C}, then {me, B}.
+/// The first proposal was measured with today's holders again, but the fold
+/// measures at the second one, where C counts and B does not. A press must
+/// therefore mint again: my own vote on the first is not "already voted", and
+/// B's vote settles the edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_electorate_that_came_back_is_measured_at_the_latest_proposal() {
+    let mut f = seed_every_owner_with_separate_roles().await;
+    let me = acting_did(&f);
+    let (b, c) = (TestSigner::generate(), TestSigner::generate());
+    grant_on(&mut f, "ad4m://role/me", &me).await;
+
+    let mut minted = Vec::new();
+    // A revoked grant stays closed on its instance: B comes back on another.
+    for (role, joins, leaves) in [
+        ("ad4m://role/1", &b, None),
+        ("ad4m://role/2", &c, Some(("ad4m://role/1", &b))),
+        ("ad4m://role/3", &b, Some(("ad4m://role/2", &c))),
+    ] {
+        if let Some((left, who)) = leaves {
+            let did = literal(&who.did);
+            f.link(left, ROLE_GRANT_REVOKED_PREDICATE, &did, LinkStatus::Shared)
+                .await;
+        }
+        grant_on(&mut f, role, &joins.did).await;
+        let pressed = press(&mut f).await;
+        assert!(pressed.minted, "press {} must mint", minted.len() + 1);
+        assert_eq!(pressed.derived_state, "identified", "1 of 2 holders");
+        minted.push(pressed.proposal_uri);
+    }
+
+    let again = press(&mut f).await;
+    assert!(!again.minted && !again.recorded_vote, "nothing changed");
+
+    sync_vote_from(&mut f, &b, &minted[2]).await;
+    assert_eq!(
+        f.derived().await.state,
+        "scoped",
+        "me and B are every holder"
+    );
+}
+
+/// I press before I hold the role, so that vote never counts. Once I am
+/// granted and another holder's proposal is open, my press must join it; as
+/// "already voted" it would write nothing and `every` could not settle.
+/// Without the role, a second press stays a no-op.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_cast_before_the_grant_does_not_lock_the_new_holder_out() {
+    let mut f = seed_every_owner_with_separate_roles().await;
+    let b = TestSigner::generate();
+    grant_on(&mut f, "ad4m://role/1", &b.did).await;
+    assert!(press(&mut f).await.minted);
+    let again = press(&mut f).await;
+    assert!(!again.minted && !again.recorded_vote, "no role: a no-op");
+
+    let me = acting_did(&f);
+    grant_on(&mut f, "ad4m://role/me", &me).await;
+    let seal = seal_for(&f, "scoped").await;
+    let theirs = sync_proposal_from(&mut f, &b, "b-1", "identified", "scoped", &seal).await;
+    tick().await;
+    assert_eq!(f.derived().await.state, "identified", "1 of 2 holders");
+
+    let joined = press(&mut f).await;
+    assert!(!joined.minted && joined.recorded_vote);
+    assert_eq!(joined.proposal_uri, theirs);
+    assert_eq!(joined.derived_state, "scoped");
+}
+
+/// The electorate counts the grants the rule's `author` wrote, also on an
+/// instance somebody else created. Here a peer's older link makes the peer
+/// the instance's author, and the admin grants the role to two agents on it.
+/// `every` needs both votes; read as the instance's author, `author: admin`
+/// would find no holder at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_on_another_agents_instance_counts_in_the_electorate() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let admin = acting_did(&f);
+    let creator = TestSigner::generate();
+    let oldest = creator.sign_at(
+        Link {
+            source: TASK.to_string(),
+            predicate: Some("ns://owner".to_string()),
+            target: literal(&creator.did),
+        }
+        .normalize(),
+        chrono::DateTime::UNIX_EPOCH,
+    );
+    f.perspective
+        .add_link_expression(LinkExpression::from(oldest), LinkStatus::Shared, None)
+        .await
+        .expect("sync the creator's link");
+    let rule = format!(
+        r#"{{"ratio":{{"num":1,"den":1}},"fromRole":{{"className":"ns://Task","didProperty":"owner","where":{{"author":"{admin}"}}}}}}"#
+    );
+    set_consensus_rule(&mut f, "delivery://Delivery.scoped", &rule).await;
+    let (voter, other) = (TestSigner::generate(), TestSigner::generate());
+    for did in [&voter.did, &other.did] {
+        f.link(TASK, "ns://owner", &literal(did), LinkStatus::Shared)
+            .await;
+    }
+    tick().await;
+    let seal = seal_for(&f, "scoped").await;
+    let proposal =
+        sync_proposal_from(&mut f, &voter, "voter-1", "identified", "scoped", &seal).await;
+    assert_eq!(f.derived().await.state, "identified", "1 of 2 holders");
+    let holders: std::collections::BTreeSet<String> = f
+        .read_set()
+        .await
+        .role_populations
+        .iter()
+        .map(|e| e.did.clone())
+        .collect();
+    assert_eq!(
+        holders,
+        [voter.did.clone(), other.did.clone()].into(),
+        "the two agents the admin granted, and not the creator's own claim"
+    );
+    tick().await;
+    sync_vote_from(&mut f, &other, &proposal).await;
+    assert_eq!(f.derived().await.state, "scoped", "2 of 2 holders");
+}
+
+/// `didProperty: "author"`: a holder wrote the instance and the links the
+/// rule filters on. An instance whose filtered link somebody else wrote gives
+/// its author no vote, so it must not count its author in the electorate:
+/// else anybody could raise the threshold with one link.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instances_author_counts_only_when_their_own_vote_would() {
+    let mut f = seed_satisfied_fixture(None).await;
+    let me = acting_did(&f);
+    let (alice, bob) = (TestSigner::generate(), TestSigner::generate());
+    let mut at = chrono::DateTime::UNIX_EPOCH;
+    let title = "ns://title";
+    // Alice wrote her whole instance. Bob's title was written by this agent.
+    f.seed_task("ns://t-mine", "lead").await;
+    for (id, creator, title_by) in [("ns://t-alice", &alice, true), ("ns://t-bob", &bob, false)] {
+        at += chrono::Duration::seconds(1);
+        let mut links = vec![("ns://type".to_string(), "ns://task".to_string())];
+        if title_by {
+            links.push((title.to_string(), literal("lead")));
+        } else {
+            f.link(id, title, &literal("lead"), LinkStatus::Shared)
+                .await;
+        }
+        for (predicate, target) in links {
+            let signed = creator.sign_at(
+                Link {
+                    source: id.to_string(),
+                    predicate: Some(predicate),
+                    target,
+                }
+                .normalize(),
+                at,
+            );
+            f.perspective
+                .add_link_expression(LinkExpression::from(signed), LinkStatus::Shared, None)
+                .await
+                .expect("sync a link");
+        }
+    }
+    set_consensus_rule(
+        &mut f,
+        "delivery://Delivery.scoped",
+        r#"{"ratio":{"num":1,"den":1},"fromRole":{"className":"ns://Task","didProperty":"author","where":{"title":"lead"}}}"#,
+    )
+    .await;
+    tick().await;
+    f.mint_one().await;
+    let holders: std::collections::BTreeSet<String> = f
+        .read_set()
+        .await
+        .role_populations
+        .iter()
+        .map(|e| e.did.clone())
+        .collect();
+    assert_eq!(holders, [me, alice.did.clone()].into(), "not Bob");
+}

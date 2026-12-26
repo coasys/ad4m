@@ -239,6 +239,7 @@ fn a_genesis_planted_at_the_terminal_state_is_not_a_completion() {
         genesis: "done".to_string(),
         proposals: Vec::new(),
         role_grants: Vec::new(),
+        role_populations: Vec::new(),
     };
 
     let verdict = verify_receipt(&reader, &forged);
@@ -308,6 +309,7 @@ fn a_genesis_planted_mid_flow_cannot_skip_the_quorums_before_it() {
             final_edge(),
         ],
         role_grants: Vec::new(),
+        role_populations: Vec::new(),
     };
     let receipt = mint(&flow, full);
     let reader = catalogue(vec![flow]);

@@ -172,7 +172,7 @@ Facts about this shape:
 - `value` is an ordering key, not a progress percentage. `0, 1, 2` and `0, 10, 20` behave the same. **Every run begins in the lowest-valued state.** Give the entry state a `value` no other state shares. If two states do share the lowest `value`, the run begins in the one whose name sorts first (plain code-point order, the same in TypeScript and Rust), and the parser logs a warning. Both runtimes read the stored `value` with the same grammar: a plain decimal (`-0`, `1.5`, `1e21`) or `inf`/`infinity` with an optional sign. A `value` that fits neither (`NaN`, an empty or garbled literal) sorts last in both runtimes and never becomes the initial state; a state with no `value` at all counts as `0`.
 - The flow's canonical identity is its `flowUri`: `${namespace}${name}Flow`, here `handover://TaskFlowFlow`. Instances store that URI, because bare names collide when two communities share Social DNA.
 - Each state's `interpretationHint` is one English sentence. It is rendered into the prompt an interpreting LLM sees for that state, so an agent reasoning about a transition reads what the group meant, not a guess from the name.
-- A per-state `consensusRule` overrides the flow-level default. Cheap early edges can take one signature while the final one takes two, or a reviewer.
+- A per-state `consensusRule` overrides the flow-level default. Cheap early edges can take one signature while the final one takes two, or a reviewer. The threshold is a fixed `n`, or a [`ratio` of the role's holders](#a-threshold-relative-to-the-role-ratio) (a majority, `2/3`, `every`).
 - `FlowTransition.actions` exists on the type and nothing executes it yet.
 
 Starting a run and rendering it:
@@ -416,6 +416,35 @@ One convention follows for Social DNA authors: **role instances are add-only, an
   [`producedByFlow` to the role query](#producedbyflow-on-a-role-a-role-granted-by-another-flow).
 </Callout>
 
+## A threshold relative to the role: `ratio`
+
+A fixed `n` says "this many signatures". A `ratio` rule says "this fraction **of the role's holders**" — the electorate, not the votes that happen to exist:
+
+```typescript
+consensusRule: {
+  ratio: { num: 1, den: 2, strict: true },   // a strict majority
+  fromRole: {
+    className: "HandoverReviewerRole",
+    where: { domain: "frontend", author: "did:key:zAdmin" },
+    didProperty: "agent",
+  },
+}
+```
+
+`num`/`den` of the holders of `fromRole` must sign. `strict: true` asks for strictly more than the fraction rather than at least it, so `{ num: 1, den: 2, strict: true }` is a majority (three of four, not two) and `{ num: 1, den: 2 }` is a half (two of four). `every` is `{ num: 1, den: 1 }`. Exactly one of `n` and `ratio` is set; a rule with both, or neither, is refused.
+
+The population the fraction applies to is the count of distinct DIDs holding the role **as of the proposal's time, but not before the run reached the state the transition leaves**, with the same grant dating and revocation rules that decide which votes count. Only the votes of these holders count: somebody who gets the role later cannot sign in place of a holder who did not, and a holder tombstoned before that time is not counted. When several proposals ask for the same transition, the holders as of the latest one voted on, up to the settling vote, count. So after a holder loses the role, a new proposal is measured on the role as it is then. `proposeTransition` makes that new proposal when the holders have changed since the latest open one, and otherwise joins the open one. Holders are counted per DID and voters per person: a person who holds the role under two DIDs raises the threshold but signs once, so an `every` rule cannot pass while one person holds the role twice. A population of zero — or one the evidence cannot determine — never passes, the same fail-closed answer an undecodable rule gets.
+
+`ratio` needs a `fromRole` whose members a single query can enumerate: `didProperty` must be present at the top level, no `or` arm may replace it with another field, and the per-candidate `$did` form is refused — a rule that cannot count its electorate cannot gate on a fraction of it. A `count` that zero grants satisfy (`max: 0`, `min: 0`, or a `max` without a `min`) is refused for the same reason: agents without a grant could vote, and no query finds them. A role with more than 1,000 DIDs under an authorised grant, former holders included, is too large for a `ratio`: the rule then never passes. The role must also say who may grant it — a `where.author` on the role (it then binds every `or` arm) or on every `or` arm, or `didProperty: "author"` for a self-grant — or the rule is refused. The `where.author` must list the granters (a DID, or `in` with DIDs), not exclude some: with no granter anybody can write the member field and keep adding the holders the fraction divides by. An `n`-only rule keeps working with either `fromRole` shape.
+
+```typescript
+// "2/3 of reviewers" and "all reviewers" — the two plain spellings:
+ratio: { num: 2, den: 3 }                  // at least two thirds of holders
+ratio: { num: 1, den: 1 }                  // every holder
+```
+
+*Rust e2e `every_member_of_the_role_must_sign`, `the_electorate_is_counted_as_of_the_proposal`.*
+
 ## Outputs: what a final step names
 
 A run's outputs are the instances the group agrees the run produced — the deliverable a review accepted, the role a grant ceremony granted. The proposer of the final transition names them as `(className, id)` pairs:
@@ -609,6 +638,7 @@ The refusals a developer will meet, what each one means, and what to do:
 | a `fromRole` with `producedByFlow` and a `count` satisfied by zero (e.g. `{ max: 0 }`) | error: refusing to gate | a receipt that fails to verify would make the voter eligible, not ineligible | drop the `count`, or gate on a positive count |
 | a `fromRole` with `producedByFlow` but no `state` | the rule does not decode; the edge is refused | a grant without a named state would also be granted by a run that settled into "rejected" | name the state the granting run must settle into |
 | a `consensusRule` with a key the engine does not know (e.g. `grantedByFlow`, `formRole`, `count: { mxa }`), or a key written twice | `addFlow` rejects and stores nothing, naming the state and the key; a definition that arrived by sync is refused when read: the edge fires for nobody and the executor log names the key | a dropped key would widen the gate or remove it | fix the key named in the error |
+| a `consensusRule` with both `n` and `ratio`, or neither; a `ratio` with `den: 0`, `num: 0`, or `num > den`; a `ratio` without `fromRole`, or with a `fromRole` that names no `didProperty`, uses `$did`, has a `count` satisfied by zero, or names no granter | the rule does not decode: `addFlow` rejects, and a synced one is refused when read — the edge fires for nobody | a threshold that cannot be read must not default to "one signature from anybody" | exactly one of `n`/`ratio`; a `ratio` needs an enumerable role with a granter (see [A threshold relative to the role](#a-threshold-relative-to-the-role-ratio)) |
 | a malformed `producedByFlow` filter (wrong shape, or nested inside OR/AND/NOT) | error | a filter that cannot be read must not admit everything | fix the filter shape: `{ flow, state? }` at the top level of `where` |
 
 Limits that are absences, not errors — do not go looking for these:
@@ -627,7 +657,7 @@ Each claim below is enforced by a named code branch in `rust-executor/src/perspe
 - **Determinism.** Two replicas holding the same links derive the same state. Every choice in the fold is made by an explicit sort key (`fold.rs`; the fold is a pure function with no I/O).
 - **Only self-signed facts count.** Every field of a proposal is read only from links the proposer signed, with the executor's signature verdict valid (`atom.rs`, `signed_by`, `unique_field`). A synced link claiming to be part of a proposal but signed by someone else is invisible. A proposer who published two values for one field invalidates their own proposal. There is no last-write-wins on this path.
 - **A vote binds the proposal's content.** The proposal URI is the content address of its signed fields — instance, edge, evidence seal, outputs commitment — recomputed on every read (`atom.rs`, `proposal_uri`). A vote signs that URI, so neither a peer nor the proposer can re-point a voted proposal's fields afterwards.
-- **Quorum cannot be manufactured by timestamps.** Quorum is a count of distinct eligible DIDs (`fold.rs`, `settle_edge`). Back-dating a vote can shift *when* an edge settled, never *whether* it settled.
+- **Quorum cannot be manufactured by timestamps.** Quorum is a count of distinct eligible DIDs (`fold.rs`, `settle_edge`). Back-dating a vote can shift *when* an edge settled, never *whether* it settled. The exception is a `ratio` rule, whose threshold depends on a claimed time (see below).
 - **Eligibility is judged as of each vote's own timestamp** (`roles.rs`; tested by `flow-task-handover.test.ts` Part 2). Revocation stops future votes and never un-settles history.
 - **A co-sign re-checks the evidence and the outputs on the voter's own graph** before signing, and refuses on any mismatch (`accept.rs`, `check_outputs_commitment`; Rust e2e `a_co_signer_refuses_an_output_edited_since_the_proposal`).
 - **A receipt's outputs are what the quorum committed to.** Mint refuses outputs that do not hash to the final edge's signed commitment, and verification re-hashes the carried preimages against it (`receipt.rs`, `final_edge_commitment`; `verify.rs` step 7; tested by the tampered-receipt case in `flow-produced-by.test.ts`, and Rust e2e `a_forged_receipt_in_the_graph_neither_lists_nor_passes_the_filter`).
@@ -641,6 +671,7 @@ Each claim below is enforced by a named code branch in `rust-executor/src/perspe
 - **That the voters on a gated flow were eligible, to a reader outside the neighbourhood.** A `producedByFlow` gate is decided by each replica against its own graph, and the read-set carries only the resulting grant date, not the granting receipt. A receipt for a gated flow is verified with those carried dates taken on trust (`grant.rs`, § *What a receipt of a gated flow proves*; carrying the granting receipt is [#1140](https://github.com/coasys/ad4m/issues/1140)).
 - **Who authored the evidence or the instance.** Instance authorship is never checked and never carried. Guard evidence is hashed, not author-verified.
 - **A trustworthy settlement time for the first edge.** Later edges settle no earlier than the walk's arrival at their from-state, but nothing bounds the *first* edge's timestamp backward: a genesis vote back-dated to 1970 settles at 1970 (`fold.rs`, § Ordering and time). Quorum is unaffected. Do not build anything that pays out on the settlement *time* of a flow's first edge.
+- **The size of the role behind a `ratio` rule, in two cases.** On the first edge, an early role holder can date a proposal back to when the role had fewer holders, and so need fewer votes. Later edges count the role no earlier than the walk's arrival, so they are protected only as far as the edge before them: if one dishonest voter alone can settle that edge, for example under `n: 1`, that voter can date the arrival back too. In a receipt, the minter can leave out role holders, and a reader outside the neighbourhood cannot see that. Do not use a `ratio` rule on a first edge, or after an edge that one untrusted voter can settle, or accept receipts of such a flow, when the role holders do not trust each other. A fixed `n` has neither problem.
 - **Delivery or liveness.** The engine derives over the links a replica holds. It does not guarantee that links sync, or when.
 
 <Callout type="info" emoji="📄">

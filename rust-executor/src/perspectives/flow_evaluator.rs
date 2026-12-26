@@ -323,7 +323,7 @@ pub(crate) fn requires_query_input(
     record: &FlowInstanceRecord,
     acting_did: &str,
 ) -> Result<Value> {
-    let where_clause = requires_where(query, record, acting_did, None, None, false)?;
+    let where_clause = requires_where(query, record, acting_did, None, None, false, false)?;
     let mut out = Map::new();
     if !where_clause.is_empty() {
         out.insert("where".into(), Value::Object(where_clause));
@@ -343,6 +343,51 @@ pub(crate) fn requires_query_input(
             "translated query still contains an unresolved token — it would be identical for \
              every candidate and cannot discriminate between DIDs: {out}"
         );
+    }
+    Ok(out)
+}
+
+/// The enumerating form of [`requires_query_input`]: the role's own
+/// conditions translated identically, but WITHOUT the `didProperty` member
+/// equality — it matches every instance of the role, not the instances of
+/// one member. A rule `author` stays on the `didProperty` link. [`roles::resolve_role_population`](crate::perspectives::flow_instance::roles::resolve_role_population)
+/// runs it once and reads the member DIDs back off the instances' grant
+/// links, where the per-candidate form runs once per member.
+///
+/// Only a rule whose members a query can enumerate reaches this — a
+/// `ratio` rule's `fromRole` carries `didProperty` and names no `$did`
+/// (`consensus_rule_semantics_ok`); the guard below repeats that check so a
+/// rule built in code fails closed here too. Everything else about the
+/// translation — `where`, `or` arms, `linkedTo`, the `author` scoping on
+/// every field — is identical to the per-candidate form, so the instances
+/// it returns are exactly the union of what every member's own query would
+/// match.
+pub(crate) fn population_query_input(
+    query: &ModelQuery,
+    record: &FlowInstanceRecord,
+) -> Result<Value> {
+    if crate::perspectives::shacl_parser::role_names_did_token(query)
+        || !crate::perspectives::shacl_parser::role_names_member_field(query)
+    {
+        bail!(
+            "a population query needs a `fromRole` whose members it can enumerate — `didProperty` \
+             present, no `$did` — and the `{}` role is not one",
+            query.class_name
+        );
+    }
+    let where_clause = requires_where(query, record, "", None, None, false, true)?;
+    let mut out = Map::new();
+    if !where_clause.is_empty() {
+        out.insert("where".into(), Value::Object(where_clause));
+    }
+    if let Some(linked) = &query.linked_to {
+        out.insert("parent".into(), linked_to_parent(linked, record)?);
+    }
+    let out = Value::Object(out);
+    serde_json::from_value::<ModelQueryInput>(out.clone())
+        .map_err(|e| anyhow!("translated population query is not a valid ModelQueryInput: {e}"))?;
+    if has_unresolved_token(&out) {
+        bail!("translated population query still contains an unresolved token: {out}");
     }
     Ok(out)
 }
@@ -392,6 +437,12 @@ pub(crate) fn requires_query_input(
 /// `author` covers the `where` fields only. The `linkedTo` link (the `parent`
 /// scope) is matched from any author: `model_query` has no author condition
 /// on it yet (#1139).
+///
+/// `enumerate` drops the member equality only ([`population_query_input`]).
+/// Under a rule `author` the DID property then carries that author alone,
+/// `{ agent: { author: A } }`: A wrote some `agent` link. Without it a rule
+/// with no other field would keep a bare `author`, which is the instance's
+/// author, and lose every grant A wrote on somebody else's instance.
 fn requires_where(
     query: &ModelQuery,
     record: &FlowInstanceRecord,
@@ -399,6 +450,7 @@ fn requires_where(
     inherited_did_property: Option<&str>,
     inherited_author: Option<&Value>,
     nested: bool,
+    enumerate: bool,
 ) -> Result<Map<String, Value>> {
     if nested && query.linked_to.is_some() {
         bail!("`linkedTo` on an `or` branch is not supported by model_query");
@@ -470,7 +522,9 @@ fn requires_where(
         if out.contains_key(prop) {
             bail!("`didProperty` `{prop}` collides with an existing `where` field");
         }
-        out.insert(prop.to_string(), Value::String(acting_did.to_string()));
+        if !enumerate {
+            out.insert(prop.to_string(), Value::String(acting_did.to_string()));
+        }
     }
 
     // The level's own `author`, else the one its enclosing level passed down.
@@ -478,6 +532,9 @@ fn requires_where(
     if let Some(scope) = scope {
         for (field, value) in out.iter_mut() {
             *value = with_author(field, value.take(), scope)?;
+        }
+        if let Some(prop) = did_here.filter(|_| enumerate) {
+            out.insert(prop.to_string(), json!({ "author": scope }));
         }
     }
     if out.is_empty() {
@@ -490,8 +547,16 @@ fn requires_where(
         let branches = alts
             .iter()
             .map(|alt| {
-                requires_where(alt, record, acting_did, did_property, scope, true)
-                    .map(Value::Object)
+                requires_where(
+                    alt,
+                    record,
+                    acting_did,
+                    did_property,
+                    scope,
+                    true,
+                    enumerate,
+                )
+                .map(Value::Object)
             })
             .collect::<Result<Vec<_>>>()?;
         out.insert("OR".to_string(), Value::Array(branches));

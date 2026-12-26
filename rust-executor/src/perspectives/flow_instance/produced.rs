@@ -928,6 +928,7 @@ mod tests {
             genesis: "open".to_string(),
             proposals: vec![ProposalLinks { uri, links }],
             role_grants: Vec::new(),
+            role_populations: Vec::new(),
         }
     }
 

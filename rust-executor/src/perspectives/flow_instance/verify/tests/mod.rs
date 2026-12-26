@@ -96,6 +96,7 @@ fn read_set(proposals: Vec<ProposalLinks>, role_grants: Vec<RoleGrantEvidence>) 
         genesis: "open".to_string(),
         proposals,
         role_grants,
+        role_populations: Vec::new(),
     }
 }
 

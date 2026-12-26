@@ -174,12 +174,16 @@ use super::atom::{TransitionAtom, Vote};
 use crate::perspectives::flow_context::FlowInstanceRecord;
 pub use crate::perspectives::flow_evaluator::RoleRevocation;
 use crate::perspectives::flow_evaluator::{
-    requires_query_input, run_query, RequiresQueryable, RoleGrantLinks,
+    cardinality_satisfied, population_query_input, requires_query_input, run_query,
+    RequiresQueryable, RoleGrantLinks,
 };
-use crate::perspectives::shacl_parser::{ConsensusRule, ModelQuery};
-use dating::GrantDating;
+use crate::perspectives::model_query::{links_rows, utils::parse_literal_value};
+use crate::perspectives::shacl_parser::{role_names_member_field, ConsensusRule, ModelQuery};
+use crate::types::LinkExpression;
+use dating::{names_a_fixed_did, GrantDating};
 pub use evidence::{RoleGrantEvidence, RoleInstanceHistory};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 pub use window::{RoleGrant, RoleGrantWindow};
 
 /// Ask a `fromRole` gate about each candidate and collect the links behind
@@ -288,6 +292,201 @@ pub async fn resolve_role_grants<Q: RequiresQueryable + ?Sized>(
         });
     }
     Ok(evidence)
+}
+
+/// The DID a grant link's target names, in either spelling the SDNA writes —
+/// the bare `did:…` or the `literal:string:`-encoded one. `None` for a
+/// target that names no DID: it cannot make anyone a member.
+fn did_named_by_target(target: &str) -> Option<String> {
+    // The legacy `literal://` spelling first: `parse_literal_value` reads
+    // only the current `literal:` form.
+    let target = crate::utils::normalize_legacy_literal(target);
+    let decoded = parse_literal_value(&target).as_str()?.to_string();
+    decoded.starts_with("did:").then_some(decoded)
+}
+
+/// The most members a `ratio` rule's role may hold, former holders included.
+/// Each one's grant history is in the read set. Only a DID an *authorised*
+/// grant link names is counted, so a member who cannot grant cannot push the
+/// count over the bound with links of its own.
+pub(crate) const MAX_ELECTORATE: usize = 1_000;
+
+/// Every member of a `ratio` rule's `fromRole`, as the same per-member
+/// [`RoleGrantEvidence`] [`resolve_role_grants`] collects — the electorate
+/// the ratio is a fraction of. A ratio threshold divides by the
+/// population's size, so it needs evidence for holders who never vote.
+///
+/// One [`population_query_input`] finds the role's instances, and their links
+/// name the candidates. For a role that is a `didProperty` and plain
+/// conditions, being named by a grant link on a matched instance is all a
+/// member's own query asks, so the evidence is read off the same result.
+/// Other roles ([`one_query_decides_members`]) say more about the member, and
+/// each candidate is put to [`resolve_role_grants`], which costs one query
+/// per candidate. Someone the voter gate would refuse is never a member:
+/// counting them would let anybody raise the threshold.
+///
+/// The [`MAX_ELECTORATE`] bound counts only DIDs an authorised grant link
+/// names (see the scan below): a link nobody's rule accepts names nobody, so
+/// it cannot inflate the electorate. A role with more members than that has
+/// no population, so its `ratio` never passes, and the other edges of the
+/// flow still settle.
+///
+/// Fail-closed like its sibling: a role whose member set cannot be
+/// enumerated (the shapes `consensus_ratio_ok` already refuses) is an `Err`,
+/// and every store error propagates.
+pub async fn resolve_role_population<Q: RequiresQueryable + ?Sized>(
+    perspective: &Q,
+    to_state: &str,
+    role: &ModelQuery,
+    record: &FlowInstanceRecord,
+) -> anyhow::Result<Vec<RoleGrantEvidence>> {
+    if !role_names_member_field(role) || cardinality_satisfied(role.count.as_ref(), 0) {
+        anyhow::bail!(
+            "resolve_role_population: fromRole on `{}` names no enumerable member field, or its `count` is satisfied by zero — it cannot be counted, so its population is undeterminable; refusing (fail-closed)",
+            role.class_name
+        );
+    }
+    // One field for the whole role (`role_names_member_field`); `author`: the
+    // member is the instance's author.
+    let field = role.did_property.as_deref().filter(|p| *p != "author");
+
+    let mut input = population_query_input(role, record)?;
+    let one_query = one_query_decides_members(role, &input);
+    let mut link_keys: Vec<String> = field.map(str::to_string).into_iter().collect();
+    link_keys.push(super::atom::ROLE_GRANT_REVOKED_PREDICATE.to_string());
+    input["links"] = Value::from(link_keys);
+    let matched = run_query(perspective, &role.class_name, &input).await?;
+
+    // `BTreeMap`/`BTreeSet`: the carried evidence must not depend on the
+    // order the store returns anything in.
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let mut instances: Vec<(&str, Value, BTreeSet<String>)> = Vec::with_capacity(matched.len());
+    for item in &matched {
+        let content: Value = serde_json::from_str(&item.content)?;
+        let candidates: BTreeSet<String> = match field {
+            Some(field) => links_rows::<LinkExpression>(&content, field)?
+                .iter()
+                .filter_map(|link| did_named_by_target(&link.data.target))
+                .collect(),
+            None => content
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
+        };
+        named.extend(candidates.iter().cloned());
+        instances.push((&item.id, content, candidates));
+    }
+
+    // The DIDs the electorate bound counts: a DID counts only when a grant
+    // link carrying the rule's `author` authority names it on a matched
+    // instance — the same [`GrantDating::is_grant_link`] the member check
+    // itself applies, signature included. Counting every target a member
+    // field happens to name would let any agent write self-signed grant
+    // links for DIDs it may not grant, push the electorate past the bound,
+    // and so empty the population of a role it has no authority over.
+    // An author-scoped member field is immune by construction: the named
+    // DID is the instance's own author — a signature fact no added link can
+    // multiply.
+    let members: BTreeSet<String> = match field {
+        None => named,
+        Some(field) => {
+            let mut members = BTreeSet::new();
+            // One translated query per distinct DID, so the authority check
+            // runs `granter_authorised` exactly as the member check does.
+            let mut dating_by_did: BTreeMap<String, GrantDating> = BTreeMap::new();
+            for (id, content, _) in &instances {
+                for link in links_rows::<LinkExpression>(content, field)? {
+                    let Some(did) = did_named_by_target(&link.data.target) else {
+                        continue;
+                    };
+                    let dating = match dating_by_did.get(&did) {
+                        Some(dating) => dating,
+                        None => {
+                            let input = requires_query_input(role, record, &did)?;
+                            dating_by_did
+                                .insert(did.clone(), GrantDating::new(role, &input, &did)?);
+                            &dating_by_did[did.as_str()]
+                        }
+                    };
+                    if dating.is_grant_link(&link, id) {
+                        members.insert(did);
+                    }
+                }
+            }
+            members
+        }
+    };
+    if members.len() > MAX_ELECTORATE {
+        log::warn!(
+            "the `{}` role has {} members under an authorised grant, more than the {MAX_ELECTORATE} \
+             a `ratio` rule counts, so no transition into `{to_state}` passes",
+            role.class_name,
+            members.len()
+        );
+        return Ok(Vec::new());
+    }
+    if !one_query {
+        let candidates: Vec<String> = members.into_iter().collect();
+        let mut evidence =
+            resolve_role_grants(perspective, to_state, role, record, &candidates).await?;
+        evidence.retain(|e| !e.instances.is_empty());
+        return Ok(evidence);
+    }
+
+    let mut by_did: BTreeMap<String, Vec<RoleInstanceHistory>> = BTreeMap::new();
+    for (id, content, candidates) in &instances {
+        for did in candidates {
+            if !members.contains(did) {
+                continue;
+            }
+            // The candidate's own translated query and dating rule, so
+            // `from_instance` carries exactly the links that would ride for
+            // this member under `resolve_role_grants`.
+            let dating = GrantDating::new(role, &requires_query_input(role, record, did)?, did)?;
+            let links = RoleGrantLinks::from_instance(content, &dating, &[])?;
+            if dating
+                .granted_at(id, &links.grant_links, &links.grantees_own_links)
+                .is_some()
+            {
+                by_did
+                    .entry(did.clone())
+                    .or_default()
+                    .push(RoleInstanceHistory {
+                        instance_id: id.to_string(),
+                        grant_links: links.grant_links,
+                        grantees_own_links: links.grantees_own_links,
+                        revocation_links: links.revocation_links,
+                        produced_at: None,
+                    });
+            }
+        }
+    }
+    Ok(by_did
+        .into_iter()
+        .map(|(did, mut instances)| {
+            instances.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+            RoleGrantEvidence {
+                to_state: to_state.to_string(),
+                role_class: role.class_name.clone(),
+                did,
+                instances,
+            }
+        })
+        .collect())
+}
+
+/// Whether the instances of [`population_query_input`] and their grant links
+/// settle who a member is. Not when a condition depends on the member: the
+/// member is the instance's author, an `or` arm may ask something else of
+/// each member, a fixed DID in the `where` is a grant field for the member who
+/// is that DID, and a `producedByFlow` date is not tied to a grant link.
+fn one_query_decides_members(role: &ModelQuery, population_query: &Value) -> bool {
+    role.did_property.as_deref() != Some("author")
+        && role.or.as_ref().is_none_or(Vec::is_empty)
+        && role.produced_by_flow.is_none()
+        && !names_a_fixed_did(population_query)
 }
 
 /// The votes on `atom` that its rule admits — pure, so the fold's inputs can
@@ -420,6 +619,251 @@ mod tests {
         assert!(stub.calls.lock().unwrap().is_empty(), "no query may run for an undeterminable rule");
     }
 
+    /// `resolve_role_population` enumerates the electorate one query could
+    /// reach: each instance's DID fields name its member, and the member's
+    /// evidence resolves to the same windows `resolve_role_grants` would
+    /// collect for that DID. This is what a `ratio` threshold divides by —
+    /// including holders who never cast a vote.
+    #[tokio::test]
+    async fn the_population_enumerates_every_member_from_the_grant_links() {
+        // Three role instances: Alice's and Bob's stand, Lead's ended at
+        // T1 — a member the windows still describe as a holder until then.
+        let stub = RoleStub {
+            unconditional_instances: Some(3),
+            histories: [
+                ("r0".to_string(), history(ALICE(), Some(T0), &[])),
+                ("r1".to_string(), history(BOB(), Some(T0), &[])),
+                (
+                    "r2".to_string(),
+                    history(LEAD(), Some(T0), &[(ADMIN(), T1)]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let role = role(json!({ "className": "ns://Reviewer", "didProperty": "agent" }));
+
+        let evidence = resolve_role_population(&stub, "approved", &role, &record())
+            .await
+            .expect("an enumerable role resolves");
+        let mut member_dids: Vec<&str> = evidence.iter().map(|e| e.did.as_str()).collect();
+        member_dids.sort();
+        let mut expected = vec![ALICE(), BOB(), LEAD()];
+        expected.sort_unstable();
+        assert_eq!(member_dids, expected, "every holder is evidence");
+
+        // The same `views` the fold consumes: all three held the role at
+        // T0; after Lead's T1 tombstone the electorate is two.
+        let grants = views(&evidence, &role);
+        assert_eq!(grants.iter().filter(|g| g.eligible_at(T0, None)).count(), 3);
+        let mut standing = eligible_now(&grants, None);
+        standing.sort_unstable();
+        let mut two = vec![ALICE(), BOB()];
+        two.sort_unstable();
+        assert_eq!(standing.to_vec(), two, "Lead's grant ended at T1");
+
+        // One membership query, not one per member.
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "a single population query ran: {calls:?}");
+        assert!(
+            !member_dids.iter().any(|d| calls[0].contains(d)),
+            "the population query names no member DID: {}",
+            calls[0]
+        );
+    }
+
+    /// Where the member's own query says more than "a grant link names me",
+    /// each candidate is put to it: the fixed sponsor, and an instance's author.
+    #[tokio::test]
+    async fn the_population_asks_each_candidate_where_one_query_cannot_decide() {
+        for role_json in [
+            json!({ "className": "ns://Reviewer", "didProperty": "agent",
+                    "where": { "sponsor": ALICE() } }),
+            json!({ "className": "ns://Reviewer", "didProperty": "agent",
+                    "or": [{ "className": "ns://Reviewer", "where": { "rank": "lead" } }] }),
+        ] {
+            let stub = RoleStub {
+                unconditional_instances: Some(2),
+                histories: [
+                    ("r0".to_string(), history(ALICE(), Some(T0), &[])),
+                    ("r1".to_string(), history(BOB(), Some(T0), &[])),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let role = role(role_json);
+            let evidence = resolve_role_population(&stub, "approved", &role, &record())
+                .await
+                .expect("the population resolves");
+            let asked = resolve_role_grants(
+                &stub,
+                "approved",
+                &role,
+                &record(),
+                &evidence.iter().map(|e| e.did.clone()).collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(evidence.len(), 2);
+            assert_eq!(
+                json!(evidence),
+                json!(asked),
+                "the voter gate's own evidence"
+            );
+        }
+    }
+
+    /// Above the bound there is no population, so a `ratio` never passes.
+    #[tokio::test]
+    async fn a_role_with_too_many_dids_has_no_population() {
+        for (holders, expected) in [(MAX_ELECTORATE, MAX_ELECTORATE), (MAX_ELECTORATE + 1, 0)] {
+            let stub = RoleStub {
+                unconditional_instances: Some(holders),
+                histories: (0..holders)
+                    .map(|i| {
+                        let did = format!("did:key:holder{i}");
+                        (format!("r{i}"), history(&did, Some(T0), &[]))
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let role = role(json!({ "className": "ns://Reviewer", "didProperty": "agent" }));
+            let evidence = resolve_role_population(&stub, "approved", &role, &record())
+                .await
+                .expect("the bound is not an error: other edges still settle");
+            assert_eq!(evidence.len(), expected);
+        }
+    }
+
+    /// Naming new holders is grant authority. A member without it cannot
+    /// empty the population of an admin-scoped role by stuffing its member
+    /// field with self-signed grant links: the electorate bound counts only
+    /// DIDs an authorised link names, so Alice stays the population no
+    /// matter how many links Mallory writes.
+    #[tokio::test]
+    async fn self_signed_grants_do_not_count_toward_the_electorate_bound() {
+        let histories = |grant_links: Vec<LinkExpression>| {
+            [(
+                "r0".to_string(),
+                RoleGrantLinks {
+                    grant_links,
+                    grantees_own_links: Vec::new(),
+                    revocation_links: Vec::new(),
+                },
+            )]
+            .into_iter()
+            .collect()
+        };
+        let mut grant_links = vec![grant_link_by(ADMIN(), ALICE(), T0)];
+        for i in 0..MAX_ELECTORATE + 1 {
+            grant_links.push(grant_link_by(MALLORY(), &format!("did:key:fake{i}"), T0));
+        }
+
+        // The plain didProperty role: one query decides its members, so the
+        // population and member evidence share the same links.
+        let stub = RoleStub {
+            unconditional_instances: Some(1),
+            histories: histories(grant_links.clone()),
+            ..Default::default()
+        };
+        let admin_role = role(json!({
+            "className": "ns://Reviewer",
+            "didProperty": "agent",
+            "where": { "author": ADMIN() }
+        }));
+        let evidence = resolve_role_population(&stub, "approved", &admin_role, &record())
+            .await
+            .expect("an enumerable role resolves");
+        assert_eq!(
+            evidence.iter().map(|e| e.did.as_str()).collect::<Vec<_>>(),
+            vec![ALICE()]
+        );
+
+        // A role that asks more of a member than being named — a fixed DID
+        // on a second field — resolves each member with a query of its own.
+        // The bound must keep that loop bounded too: one population query,
+        // then one member query for Alice alone.
+        let stub = RoleStub {
+            unconditional_instances: Some(1),
+            histories: histories(grant_links),
+            ..Default::default()
+        };
+        let sponsored_role = role(json!({
+            "className": "ns://Reviewer",
+            "didProperty": "agent",
+            "where": { "author": ADMIN(), "sponsor": ALICE() }
+        }));
+        let evidence = resolve_role_population(&stub, "approved", &sponsored_role, &record())
+            .await
+            .expect("an enumerable role resolves");
+        assert_eq!(
+            evidence.iter().map(|e| e.did.as_str()).collect::<Vec<_>>(),
+            vec![ALICE()]
+        );
+        assert_eq!(
+            stub.calls.lock().unwrap().len(),
+            2,
+            "one population query, then one member query — the fakes never became candidates"
+        );
+    }
+
+    /// `did_named_by_target` reads the two spellings a member DID reaches a
+    /// grant link's target in — bare `did:` and `literal:string:`-encoded,
+    /// the legacy `literal://` form included — and nothing else.
+    #[test]
+    fn did_named_by_target_reads_both_did_spellings_and_no_other_target() {
+        let did = "did:key:zAlice";
+        let encoded = format!("literal:string:{}", urlencoding::encode(did));
+        let legacy = format!("literal://string:{}", urlencoding::encode(did));
+        for target in [did, encoded.as_str(), legacy.as_str()] {
+            assert_eq!(
+                did_named_by_target(target).as_deref(),
+                Some(did),
+                "{target}"
+            );
+        }
+        for target in [
+            "",
+            "ad4m://subject/x",
+            "literal://",
+            "literal:string:not-a-did",
+            "literal:number:1",
+            "literal:boolean:true",
+        ] {
+            assert_eq!(did_named_by_target(target), None, "{target}");
+        }
+    }
+
+    /// A role whose members cannot be enumerated — the shapes
+    /// `consensus_ratio_ok` refuses on the way in — still fails closed here:
+    /// no `didProperty` and no `author`-scoped member means nothing to count.
+    #[tokio::test]
+    async fn a_role_with_no_enumerable_member_field_refuses_the_population() {
+        for role_json in [
+            json!({ "className": "ns://Quorum" }),
+            json!({ "className": "ns://Quorum", "didProperty": "agent", "count": { "min": 0 } }),
+            json!({ "className": "ns://Quorum", "where": { "agent": "$did" } }),
+        ] {
+            let stub = RoleStub {
+                unconditional_instances: Some(1),
+                ..Default::default()
+            };
+            let err = resolve_role_population(&stub, "approved", &role(role_json), &record())
+                .await
+                .expect_err("a member set that cannot be enumerated refuses");
+            assert!(
+                err.to_string().contains("enumerable member field"),
+                "got {err:#}"
+            );
+            assert!(
+                stub.calls.lock().unwrap().is_empty(),
+                "no query runs for a population that cannot be determined"
+            );
+        }
+    }
+
     fn atom_with_votes(votes: &[(&str, &str)]) -> TransitionAtom {
         let votes: Vec<Vote> = votes
             .iter()
@@ -448,7 +892,8 @@ mod tests {
             q["count"] = c;
         }
         ConsensusRule {
-            n: 1,
+            n: Some(1),
+            ratio: None,
             from_role: Some(role(q)),
         }
     }
@@ -482,7 +927,8 @@ mod tests {
     fn a_rule_without_a_role_admits_every_vote_and_one_with_a_role_admits_only_grantees() {
         let atom = atom_with_votes(&[(ALICE(), T1), (BOB(), T2)]);
         let open = ConsensusRule {
-            n: 1,
+            n: Some(1),
+            ratio: None,
             from_role: None,
         };
         assert_eq!(eligible_votes(&atom, &open, &[]).len(), 2);
