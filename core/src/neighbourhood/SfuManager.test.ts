@@ -899,6 +899,206 @@ test("a roster that arrives before the join completes applies after it", async (
     expect(joined).toEqual([ALICE])
 })
 
+test("an older roster held for the join does not remove someone the join's mapping added (#2109 job 114487)", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, joined, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+
+    // Published before Bob joined, delivered while this join is in flight.
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    await flush()
+    // The executor's current roster, asked after the join, has Bob.
+    api.sfuCallResume.mockResolvedValue({
+        listed: true,
+        roster: { revision: nextRevision++, participants: [...held.participants, { participantId: "pb", agentDid: BOB }] },
+    })
+    // The join landed after Bob: its mapping names him.
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+
+    expect(left).toEqual([])
+    expect(joined.sort()).toEqual([ALICE, BOB].sort())
+    await manager.leave()
+})
+
+test("a roster after the join that leaves someone out still removes them", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    // The post-join reconcile still sees Bob; he leaves only afterwards.
+    api.sfuCallResume.mockResolvedValue({
+        listed: true,
+        roster: { revision: nextRevision++, participants: [...held.participants, { participantId: "pb", agentDid: BOB }] },
+    })
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+
+    api.emitRoster(roster([["pa", ALICE]]))
+    await flush()
+    expect(left).toEqual([BOB])
+    await manager.leave()
+})
+
+test("someone who leaves during the join is removed by the post-join reconcile, with no later roster (Lal on #2156)", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, joined, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+
+    // Bob left after the executor snapshotted the join's mapping; the roster says so.
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    api.sfuCallResume.mockResolvedValue({ listed: true, roster: { revision: nextRevision++, participants: held.participants } })
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+    await flush()
+
+    expect(joined.sort()).toEqual([ALICE, BOB].sort())
+    expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+    expect(left).toEqual([BOB])
+    await manager.leave()
+})
+
+async function reconcileSetup(api: ReturnType<typeof fakeApi>) {
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const rec = recordedManager(api)
+    const joining = rec.manager.join(fakeStream())
+    await flush()
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    return { ...rec, held, finish: async () => {
+        join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+        await joining
+        await flush()
+        await flush()
+    } }
+}
+
+test("a failed post-join reconcile is retried with backoff and then removes the ghost once", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    try {
+        const api = fakeApi()
+        const { manager, held, left, finish } = await reconcileSetup(api)
+        api.sfuCallResume
+            .mockRejectedValueOnce(new RpcError(408, "timeout"))
+            .mockResolvedValue({ listed: true, roster: { revision: nextRevision++, participants: held.participants } })
+        await finish()
+        expect(left).toEqual([])
+        await jest.advanceTimersByTimeAsync(500)
+        await flush()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        expect(left).toEqual([BOB])
+        await jest.advanceTimersByTimeAsync(10000)
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        expect(left).toEqual([BOB])
+        await manager.leave()
+    } finally {
+        jest.useRealTimers()
+    }
+})
+
+test("a retry timer firing while a resume is already in flight queues no third RPC", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    try {
+        const api = fakeApi()
+        const { manager, held, left, finish } = await reconcileSetup(api)
+        const held2 = deferred<any>()
+        api.sfuCallResume
+            .mockRejectedValueOnce(new RpcError(408, "timeout"))
+            .mockImplementationOnce(() => held2.promise)
+        await finish()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+        // Socket comes back: a deferred resume goes out and is held.
+        api.emitReconnect()
+        await flush()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        // The retry timer fires while it is in flight.
+        await jest.advanceTimersByTimeAsync(500)
+        await flush()
+        held2.resolve({ listed: true, roster: { revision: nextRevision++, participants: held.participants } })
+        await flush()
+        await flush()
+        await jest.advanceTimersByTimeAsync(10000)
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(2)
+        expect(left).toEqual([BOB])
+        await manager.leave()
+    } finally {
+        jest.useRealTimers()
+    }
+})
+
+test("the post-join reconcile retry is bounded and warns after the last failure", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+        const api = fakeApi()
+        const { manager, finish } = await reconcileSetup(api)
+        api.sfuCallResume.mockRejectedValue(new RpcError(408, "timeout"))
+        await finish()
+        await jest.advanceTimersByTimeAsync(30000)
+        await flush()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(4)
+        expect(warn.mock.calls.some((c) => String(c[0]).includes("post-join reconcile kept failing"))).toBe(true)
+        await manager.leave()
+    } finally {
+        warn.mockRestore()
+        jest.useRealTimers()
+    }
+})
+
+test("leaving during a pending reconcile retry makes no further calls", async () => {
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask", "nextTick", "setImmediate"] })
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+        const api = fakeApi()
+        const { manager, finish } = await reconcileSetup(api)
+        api.sfuCallResume.mockRejectedValue(new RpcError(408, "timeout"))
+        await finish()
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+        await manager.leave()
+        await jest.advanceTimersByTimeAsync(30000)
+        expect(api.sfuCallResume).toHaveBeenCalledTimes(1)
+    } finally {
+        warn.mockRestore()
+        jest.useRealTimers()
+    }
+})
+
+test("the post-join reconcile applies a roster of the same revision as the held one", async () => {
+    const api = fakeApi()
+    const join = deferred<CallSessionInfo>()
+    api.sfuCallJoin.mockImplementation(() => join.promise)
+    const { manager, left } = recordedManager(api)
+    const joining = manager.join(fakeStream())
+    await flush()
+
+    const held = roster([["pa", ALICE]])
+    api.emitRoster(held)
+    api.sfuCallResume.mockResolvedValue({ listed: true, roster: { revision: held.revision, participants: held.participants } })
+    join.resolve(session({ streamMapping: [`pa:${ALICE}`, `pb:${BOB}`] }))
+    await joining
+    await flush()
+    await flush()
+
+    expect(left).toEqual([BOB])
+    await manager.leave()
+})
+
 test("a roster for another room is ignored", async () => {
     const api = fakeApi()
     const { manager, joined } = recordedManager(api)
