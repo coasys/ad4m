@@ -139,6 +139,8 @@ export class TenantFactory {
         fs.mkdirSync(path.dirname(dataPath), { recursive: true });
         let process: ChildProcess | null = null;
         let holder: Holder | null = null;
+        let person: Ad4mClient | null = null;
+        let anonymous: Ad4mClient | null = null;
         try {
             process = await startExecutor(
                 dataPath, this.seedPath, ports[0], ports[1], ports[2],
@@ -147,14 +149,14 @@ export class TenantFactory {
                 true, // sharedStores
                 this.executorEnv(),
             );
-            const person = new Ad4mClient(baseUrl(ports[0]));
+            person = new Ad4mClient(baseUrl(ports[0]));
             await person.agent.generate(PASSPHRASE);
             holder = new Holder();
             await holder.send({ cmd: "connect", url: baseUrl(ports[0]), token: "" });
             const didScid: string = (await holder.send({ cmd: "create" })).did;
 
             const opened = await holder.send({ cmd: "open", did: didScid, store: this.store.url });
-            const anonymous = new Ad4mClient(baseUrl(host.port));
+            anonymous = new Ad4mClient(baseUrl(host.port));
             const joined = await anonymous.host.join(didScid, opened.offerString);
             await holder.send({ cmd: "waitClaim" });
             await holder.send({ cmd: "confirm", name: label, kind: "server", keepMaster: false });
@@ -168,6 +170,9 @@ export class TenantFactory {
             const did = (await client.agent.status()).did!;
             return { label, did, didScid, token, client };
         } finally {
+            // Before the executor stops: a client left open redials the dead port for the rest of the run.
+            person?.close();
+            anonymous?.close();
             await holder?.stop();
             if (process) await quitExecutor(process, ports[0]);
             deregisterPorts(ports);
