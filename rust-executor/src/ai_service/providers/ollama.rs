@@ -1912,17 +1912,29 @@ mod wire_tests {
     async fn a_pull_with_no_answer_times_out() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (connected, mut is_connected) = tokio::sync::oneshot::channel();
         let silent = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
+            let _ = connected.send(());
             // Hold the connection open, unanswered.
             std::future::pending::<()>().await;
             drop(socket);
+        });
+        // On the paused clock an idle runtime skips to the next timer — here the
+        // connect timeout — while a real connect is still in flight. Keep a task
+        // runnable until the server has the socket so the clock runs only once
+        // the answer timeout is all that is left.
+        let hold = tokio::spawn(async move {
+            while is_connected.try_recv().is_err() {
+                tokio::task::yield_now().await;
+            }
         });
 
         let error = pull_model(&url, "m", |_| {}).await.unwrap_err();
 
         assert!(error.to_string().contains("did not answer"), "{error}");
         silent.abort();
+        hold.abort();
     }
 
     #[tokio::test]
