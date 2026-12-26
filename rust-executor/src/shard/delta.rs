@@ -1,13 +1,16 @@
 //! The second checkpoint of a move, as the files it adds to the first.
 //!
-//! A move copies the store twice. While writes go on, the source checkpoints it and the target
-//! unpacks that base (`shard.prepare`, `shard.stage`). Only then does the write gate close, and
-//! the source checkpoints again and sends what the base does not hold ([`link_delta`]); the
-//! target lays it over the base ([`overlay`]) and opens the store. The gate is closed for the
-//! delta, not for the store. The delta holds the new tables of the store; when RocksDB compacts
-//! between the two checkpoints (it does so on its own, after a late small flush) it rewrites the
-//! tables under new names, and the delta then holds all of them, up to the size of the base. The
-//! move is correct then, only longer.
+//! A move copies the store in rounds. While writes go on, the source checkpoints it and the
+//! target unpacks that base (`shard.prepare`, `shard.stage`); then catch-ups (`shard.prepare` and
+//! `shard.stage` with `catchUp`), each the files the previous checkpoint lacks, until one is
+//! small. Only then does the write gate close, and the source checkpoints once more and sends
+//! what the last checkpoint does not hold ([`link_delta`]); the target lays each over its base
+//! ([`overlay`]) and opens the store. The gate is closed for the last delta, not for the store.
+//! A delta holds the new tables of the store; when RocksDB compacts between two checkpoints (it
+//! does so on its own, after a late small flush) it rewrites the tables under new names, and the
+//! delta then holds all of them, up to the size of the base. That happens with the gate open, in
+//! a catch-up, when the compaction falls while the base travels; only a compaction after the
+//! last catch-up reaches the gate-closed delta, and the move is correct then, only longer.
 //!
 //! RocksDB writes a table file (`NNNNNN.sst`) once and never changes it, and numbers files
 //! upward: a file of the second checkpoint with the name and size of one of the first is the

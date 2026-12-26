@@ -2,6 +2,11 @@
 //!
 //! 0. `shard.prepare` on the source and `shard.stage` on the target, with writes going on and no
 //!    call held: the source checkpoints the store (the base), the target pulls and unpacks it.
+//!    Then catch-ups, the same two calls with `catchUp`: the source checkpoints again without
+//!    compacting and archives only the files the previous checkpoint lacks, the target lays them
+//!    over its base. They repeat until one is under 1 MiB (at most 4). When RocksDB compacts
+//!    while the base travels, the first catch-up carries the rewritten tables, with the gate
+//!    open, and the one after it is small.
 //! 1. `BeginShardMove` (directory): the shard is `moving`, at the next epoch. Gateways hold the
 //!    perspective's calls from here on.
 //! 2. `shard.export` (delta) on the source: the perspective's write gate closes, the writes in
@@ -9,7 +14,7 @@
 //!    archived.
 //! 3. `shard.import` on the target: it pulls that archive in chunks, checks its hash, lays it
 //!    over the base and opens the perspective. The hold follows the size of the delta, not of the
-//!    store, unless RocksDB compacted between the two checkpoints (see `delta`).
+//!    store, unless RocksDB compacted after the last catch-up (see `delta`).
 //! 4. `FinishShardMove` (directory): the shard is on the target. Held calls go there.
 //! 5. `shard.release` on the source: the perspective is removed there.
 //!
@@ -44,6 +49,11 @@ const DIRECTORY_BACKOFF: Backoff = Backoff {
     max_ms: 1_000,
     stable_run_ms: 5_000,
 };
+/// A catch-up round of phase one smaller than this ends the rounds.
+const CATCH_UP_GOAL: u64 = 1024 * 1024;
+/// The most catch-up rounds of one move. A store that compacts without end still moves: the
+/// delta of phase two is then larger, and nothing else is wrong.
+const MAX_CATCH_UPS: u64 = 4;
 /// How long the release on the source is tried again after the finish.
 const RELEASE_RETRY: Duration = Duration::from_secs(120);
 
@@ -62,11 +72,16 @@ pub struct ShardMoveReport {
     pub perspective: String,
     pub from: String,
     pub to: String,
-    /// The first phase: the base copied to the target while the perspective took writes. Not
-    /// part of `held_ms`.
+    /// The first phase: the base and the catch-ups copied to the target while the perspective
+    /// took writes. Not part of `held_ms`.
     pub prepare_ms: u64,
     /// The size of the base archive, moved in phase one.
     pub base_bytes: u64,
+    /// How many catch-up rounds followed the base, with the gate open.
+    pub catch_ups: u64,
+    /// The size of the catch-up archives together, moved with the gate open: the files RocksDB
+    /// wrote or rewrote since the base.
+    pub catch_up_bytes: u64,
     /// The source waited for writes in flight, with its gate closed.
     pub drain_ms: u64,
     /// The source checkpointed and archived the store.
@@ -210,8 +225,8 @@ impl Mover {
 
         // Phase one, with writes going on and nobody held: the target gets a base.
         let prepare = Instant::now();
-        let base_bytes = match self.base(&from, &source_url, to, perspective).await {
-            Ok(bytes) => bytes,
+        let base = match self.base(&from, &source_url, to, perspective).await {
+            Ok(base) => base,
             Err(e) => {
                 let reopened = self.reopen(&from, perspective).await;
                 let cleaned = self.abandon_on(to, perspective).await;
@@ -258,7 +273,7 @@ impl Mover {
         let held = Instant::now();
 
         let transfer = match self
-            .transfer(&from, &source_url, to, perspective, prepare_ms, base_bytes)
+            .transfer(&from, &source_url, to, perspective, prepare_ms, base)
             .await
         {
             Ok(done) => done,
@@ -365,7 +380,9 @@ impl Mover {
             from: from.to_string(),
             to: to.to_string(),
             prepare_ms: transfer.prepare_ms,
-            base_bytes: transfer.base_bytes,
+            base_bytes: transfer.base.bytes,
+            catch_ups: transfer.base.catch_ups,
+            catch_up_bytes: transfer.base.catch_up_bytes,
             drain_ms: transfer.drain_ms,
             checkpoint_ms: transfer.checkpoint_ms,
             export_ms: transfer.export_ms,
@@ -378,19 +395,52 @@ impl Mover {
     }
 
     /// Phase one: `from` checkpoints the perspective (the base) and `to` pulls and unpacks it.
-    /// The perspective takes writes meanwhile.
+    /// The perspective takes writes meanwhile. Then catch-ups: each one sends what the store
+    /// gained since the previous checkpoint (all of it, when RocksDB compacted while the base
+    /// travelled) until a round is smaller than [`CATCH_UP_GOAL`], so the delta of phase two,
+    /// with the gate closed, is what one short round leaves.
     async fn base(
         &self,
         from: &str,
         source_url: &str,
         to: &str,
         perspective: &str,
+    ) -> Result<Base, String> {
+        let mut base = Base {
+            bytes: self
+                .checkpoint_round(from, source_url, to, perspective, false)
+                .await?,
+            catch_ups: 0,
+            catch_up_bytes: 0,
+        };
+        while base.catch_ups < MAX_CATCH_UPS {
+            let bytes = self
+                .checkpoint_round(from, source_url, to, perspective, true)
+                .await?;
+            base.catch_ups += 1;
+            base.catch_up_bytes += bytes;
+            if bytes <= CATCH_UP_GOAL {
+                break;
+            }
+        }
+        Ok(base)
+    }
+
+    /// One checkpoint of phase one: `from` takes it (`shard.prepare`), `to` pulls it
+    /// (`shard.stage`). Returns the size of the archive.
+    async fn checkpoint_round(
+        &self,
+        from: &str,
+        source_url: &str,
+        to: &str,
+        perspective: &str,
+        catch_up: bool,
     ) -> Result<u64, String> {
         let prepared = self
             .call_on(
                 from,
                 "shard.prepare",
-                json!({"uuid": perspective}),
+                json!({"uuid": perspective, "catchUp": catch_up}),
                 EXPORT_LIMIT,
             )
             .await?;
@@ -403,6 +453,7 @@ impl Mover {
                 "token": prepared["token"],
                 "bytes": prepared["bytes"],
                 "sha256": prepared["sha256"],
+                "keep": prepared["keep"],
             }),
             IMPORT_LIMIT,
         )
@@ -419,7 +470,7 @@ impl Mover {
         to: &str,
         perspective: &str,
         prepare_ms: u64,
-        base_bytes: u64,
+        base: Base,
     ) -> Result<Transfer, String> {
         let began = Instant::now();
         let exported = self
@@ -448,7 +499,7 @@ impl Mover {
         .await?;
         Ok(Transfer {
             prepare_ms,
-            base_bytes,
+            base,
             drain_ms: ms(&exported, "drainMs"),
             checkpoint_ms: ms(&exported, "checkpointMs"),
             archive_bytes: ms(&exported, "bytes"),
@@ -458,9 +509,18 @@ impl Mover {
     }
 }
 
+/// What phase one copied.
+struct Base {
+    /// The size of the base archive.
+    bytes: u64,
+    catch_ups: u64,
+    /// The sizes of the catch-up archives together.
+    catch_up_bytes: u64,
+}
+
 struct Transfer {
     prepare_ms: u64,
-    base_bytes: u64,
+    base: Base,
     drain_ms: u64,
     checkpoint_ms: u64,
     archive_bytes: u64,

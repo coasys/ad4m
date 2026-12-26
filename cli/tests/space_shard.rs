@@ -1990,9 +1990,13 @@ async fn a_shard_larger_than_one_frame_moves_in_chunks() {
         report.base_bytes > 16 * 1024 * 1024,
         "the base must pass one frame to prove the chunks: {report:?}"
     );
-    // The size of the delta is not asserted: when RocksDB compacts between the two checkpoints
-    // it rewrites every table under a new name, and the delta then holds them (17.4 MB of a
-    // base of 27.1 MB, in 3 runs of 25). What the move must keep is the content.
+    // When RocksDB compacts while the base travels it rewrites every table under a new name
+    // (a delta of 17.4 MB for a base of 27.1 MB, in 3 runs of 25 before the catch-ups); the
+    // catch-up carries them with the gate open, so the delta with the gate closed stays small.
+    assert!(
+        report.archive_bytes < report.base_bytes / 4,
+        "the gate-closed delta is not the store: {report:?}"
+    );
     let total = member
         .ok("perspective.queryLinks", json!({"uuid": p}))
         .await

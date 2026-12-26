@@ -4,4 +4,8 @@ export type ShardPrepared = {
 /**
  * Names the staged base archive to `shard.chunk`.
  */
-token: string, bytes: number, sha256: string, };
+token: string, bytes: number, sha256: string, 
+/**
+ * Of a catch-up: the name of every file of the store.
+ */
+keep?: Array<string> | null, };

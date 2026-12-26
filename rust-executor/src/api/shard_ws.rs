@@ -1,11 +1,14 @@
 //! `shard.*`: moving one perspective between executors (the operator's calls; see
 //! [`crate::shard`]).
 //!
-//! - `shard.prepare { uuid }` checkpoints the store while writes go on and answers a token, the
-//!   size and the SHA-256 of that base archive (served by `shard.chunk`); the checkpoint stays on
-//!   the source until the move ends.
-//! - `shard.stage { uuid, source, token, bytes, sha256 }` on the target pulls the base and
-//!   unpacks it into a staging folder; the perspective is not opened.
+//! - `shard.prepare { uuid, catchUp? }` checkpoints the store while writes go on and answers a
+//!   token, the size and the SHA-256 of that base archive (served by `shard.chunk`); the
+//!   checkpoint stays on the source until the move ends. With `catchUp` (after a base) it takes a
+//!   new checkpoint without compacting, archives only the files the base lacks, names every file
+//!   of the store (`keep`) and makes the new checkpoint the base.
+//! - `shard.stage { uuid, source, token, bytes, sha256, keep? }` on the target pulls the base and
+//!   unpacks it into a staging folder; the perspective is not opened. With `keep` the archive is
+//!   a catch-up laid over the staged base.
 //! - `shard.export { uuid, delta? }` closes the write gate of the perspective, waits for the writes in
 //!   flight, checkpoints its store into a staging file and answers its handle, a token, the
 //!   size of the archive and its SHA-256.
@@ -64,6 +67,16 @@ pub struct ShardUuidParams {
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
+pub struct ShardPrepareParams {
+    pub uuid: String,
+    /// Not the first checkpoint: send only what the base lacks, and make this checkpoint the base.
+    #[serde(default)]
+    pub catch_up: bool,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
 pub struct ShardExportParams {
     pub uuid: String,
     /// Send only what the base of `shard.prepare` does not hold.
@@ -80,6 +93,9 @@ pub struct ShardPrepared {
     #[ts(type = "number")]
     pub bytes: u64,
     pub sha256: String,
+    /// Of a catch-up: the name of every file of the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, TS)]
@@ -93,6 +109,10 @@ pub struct ShardStageParams {
     #[ts(type = "number")]
     pub bytes: u64,
     pub sha256: String,
+    /// Set when the archive is a catch-up over the base an earlier `shard.stage` unpacked: the
+    /// name of every file of the store.
+    #[serde(default)]
+    pub keep: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, TS)]
@@ -207,12 +227,15 @@ async fn import(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpc
 }
 
 async fn prepare(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let body: ShardUuidParams = parse(params)?;
-    let prepared = transfer::prepare(&body.uuid).await.map_err(refusal)?;
+    let body: ShardPrepareParams = parse(params)?;
+    let prepared = transfer::prepare(&body.uuid, body.catch_up)
+        .await
+        .map_err(refusal)?;
     Ok(serde_json::to_value(ShardPrepared {
         token: prepared.token,
         bytes: prepared.bytes,
         sha256: prepared.sha256,
+        keep: prepared.keep,
     })?)
 }
 
@@ -226,6 +249,7 @@ async fn stage(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
             bytes: body.bytes,
             sha256: body.sha256,
         },
+        body.keep,
     )
     .await
     .map_err(refusal)?;
@@ -258,7 +282,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<NoParams, Vec<ShardStat>>("shard.stats", stats)
         .read()
         .guard(Guard::Operator);
-    map.method::<ShardUuidParams, ShardPrepared>("shard.prepare", prepare)
+    map.method::<ShardPrepareParams, ShardPrepared>("shard.prepare", prepare)
         .guard(Guard::Operator);
     map.method::<ShardStageParams, bool>("shard.stage", stage)
         .guard(Guard::Operator);

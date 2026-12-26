@@ -17,9 +17,10 @@
 //! perspective with a neighbourhood is refused: its link language, its pending diffs and its
 //! flow bookkeeping are rows and a running language that this move does not carry.
 //!
-//! A move copies the store twice ([`prepare`], [`stage`]: the base, with the gate open; then
-//! [`export`] with `delta`, [`import`]: the files the base lacks, with the gate closed; see
-//! [`super::delta`]), so the gate is closed for the delta, not for the store.
+//! A move copies the store in rounds ([`prepare`], [`stage`]: the base, with the gate open, then
+//! catch-ups with the gate open: the files the previous checkpoint lacks; then [`export`] with
+//! `delta`, [`import`]: the files the last checkpoint lacks, with the gate closed; see
+//! [`super::delta`]), so the gate is closed for a small delta, not for the store.
 //!
 //! A staging file lives from the export (or the prepare) to the release of its perspective, or to
 //! the abandon of the move ([`discard`]). Whatever a crash leaves is removed when the executor
@@ -142,33 +143,8 @@ pub async fn export(uuid: &str, drain_limit: Duration, delta: bool) -> Result<Ex
     let id = uuid.to_string();
     let (checkpoint_dir, archive_file) = (checkpoint.clone(), archive.clone());
     let made = tokio::task::spawn_blocking(move || {
-        let result = (|| -> anyhow::Result<(u64, String, Option<Vec<String>>)> {
-            std::fs::create_dir_all(&checkpoint_dir)?;
-            let stores = crate::perspective_snapshot::checkpoint_stores(
-                &[(id.clone(), store)],
-                &checkpoint_dir,
-            )?;
-            match base {
-                None => {
-                    let (bytes, sha256) =
-                        crate::perspective_snapshot::create_snapshot_file(&stores, &archive_file)?;
-                    Ok((bytes, sha256, None))
-                }
-                Some(base) => {
-                    let out = checkpoint_dir.join("delta");
-                    let keep = super::delta::link_delta(
-                        &base,
-                        &stores.join(&id).join("sparql_store"),
-                        &out.join("perspectives").join(&id).join("sparql_store"),
-                    )?;
-                    let (bytes, sha256) = crate::perspective_snapshot::create_snapshot_file(
-                        &out.join("perspectives"),
-                        &archive_file,
-                    )?;
-                    Ok((bytes, sha256, Some(keep)))
-                }
-            }
-        })();
+        let result = checkpoint_archive(&id, store, &checkpoint_dir, &archive_file, base.as_ref())
+            .map(|a| (a.bytes, a.sha256, a.keep));
         let _ = std::fs::remove_dir_all(&checkpoint_dir);
         if result.is_err() {
             let _ = std::fs::remove_file(&archive_file);
@@ -213,6 +189,68 @@ pub struct Prepared {
     pub token: String,
     pub bytes: u64,
     pub sha256: String,
+    /// Of a catch-up: the name of every file of the store, as with a delta export. The archive
+    /// holds only the files the previous base lacks.
+    pub keep: Option<Vec<String>>,
+}
+
+/// A checkpoint archived: the whole store, or with a base only the files it lacks.
+struct Archived {
+    bytes: u64,
+    sha256: String,
+    /// The names and sizes of the files of the checkpoint's store.
+    files: BTreeMap<String, u64>,
+    /// With a base: the name of every file of the store.
+    keep: Option<Vec<String>>,
+}
+
+/// Checkpoints `store` into `checkpoint_dir` and archives it into `archive`: the whole store, or
+/// with `base` the files it lacks ([`super::delta::link_delta`]). Does not close the gate and
+/// does not compact.
+fn checkpoint_archive(
+    id: &str,
+    store: Arc<crate::perspectives::sparql_store::SparqlStore>,
+    checkpoint_dir: &Path,
+    archive: &Path,
+    base: Option<&BTreeMap<String, u64>>,
+) -> anyhow::Result<Archived> {
+    std::fs::create_dir_all(checkpoint_dir)?;
+    let stores =
+        crate::perspective_snapshot::checkpoint_stores(&[(id.to_string(), store)], checkpoint_dir)?;
+    let store_dir = stores.join(id).join("sparql_store");
+    let files = super::delta::files_of(&store_dir)?;
+    match base {
+        None => {
+            let (bytes, sha256) =
+                crate::perspective_snapshot::create_snapshot_file(&stores, archive)?;
+            Ok(Archived {
+                bytes,
+                sha256,
+                files,
+                keep: None,
+            })
+        }
+        Some(base) => {
+            let out = checkpoint_dir.join("delta");
+            let keep = super::delta::link_delta(
+                base,
+                &store_dir,
+                &out.join("perspectives").join(id).join("sparql_store"),
+            )?;
+            let archived = crate::perspective_snapshot::create_snapshot_file(
+                &out.join("perspectives"),
+                archive,
+            );
+            let _ = std::fs::remove_dir_all(&out);
+            let (bytes, sha256) = archived?;
+            Ok(Archived {
+                bytes,
+                sha256,
+                files,
+                keep: Some(keep),
+            })
+        }
+    }
 }
 
 /// A checkpoint of the store that stays on the source until the move ends: the base the delta of
@@ -232,11 +270,16 @@ fn with_bases<T>(f: impl FnOnce(&mut HashMap<String, Base>) -> T) -> T {
     f(guard.get_or_insert_with(HashMap::new))
 }
 
-/// The first checkpoint of a move, taken while writes go on (the gate is not closed): archives
-/// it into a staging file the target pulls, and keeps it as the base of the delta. One base per
-/// perspective: a second `prepare` is refused until [`discard`] (the move ended or was
-/// abandoned) removes it.
-pub async fn prepare(uuid: &str) -> Result<Prepared, String> {
+/// A checkpoint of the store taken while writes go on (the gate is not closed): archives it into
+/// a staging file the target pulls, and keeps it as the base of the next delta.
+///
+/// The first call (`catch_up` false) compacts the store and archives it whole. One base per
+/// perspective: a second such call is refused until [`discard`] (the move ended or was
+/// abandoned) removes it. With `catch_up` the call takes a new checkpoint without compacting,
+/// archives only the files the base lacks, and makes the new checkpoint the base: the mover
+/// repeats it until little is left to send, so that the delta of [`export`], with the gate
+/// closed, is small even when RocksDB compacted while the base travelled.
+pub async fn prepare(uuid: &str, catch_up: bool) -> Result<Prepared, String> {
     if !valid_uuid(uuid) {
         return Err(format!("{uuid:?} is not a perspective uuid"));
     }
@@ -249,9 +292,17 @@ pub async fn prepare(uuid: &str) -> Result<Prepared, String> {
     }
     let data_path = perspectives::get_app_data_path()
         .ok_or_else(|| "this executor keeps its perspectives in memory".to_string())?;
-    if with_bases(|bases| bases.contains_key(uuid)) {
-        return Err(format!("a base of {uuid} is staged already: a move runs"));
-    }
+    let previous = with_bases(|bases| bases.get(uuid).map(|b| b.files.clone()));
+    let base = match (catch_up, previous) {
+        (false, None) => None,
+        (false, Some(_)) => {
+            return Err(format!("a base of {uuid} is staged already: a move runs"));
+        }
+        (true, Some(files)) => Some(files),
+        (true, None) => {
+            return Err(format!("no base of {uuid} is staged: prepare it first"));
+        }
+    };
     let store = instance.sparql_store.clone();
     let token = uuid::Uuid::new_v4().to_string();
     let dir = staging_dir(&data_path);
@@ -260,23 +311,17 @@ pub async fn prepare(uuid: &str) -> Result<Prepared, String> {
     let id = uuid.to_string();
     let (checkpoint_dir, archive_file) = (checkpoint.clone(), archive.clone());
     let made = tokio::task::spawn_blocking(move || {
-        let result = (|| -> anyhow::Result<(u64, String, BTreeMap<String, u64>)> {
-            std::fs::create_dir_all(&checkpoint_dir)?;
-            // Flush and compact first, while writes go on. Then the base holds every write in
-            // bottom-level tables, and not in the write-ahead log, which every delta sends
-            // whole. RocksDB may still compact on its own after this (a small flush that lands
-            // late adds a level-0 table, and the compaction it triggers rewrites every table
-            // under a new name with the same content), so the size of a delta is not bounded:
-            // it is what the store rewrote between the two checkpoints.
-            store.optimize()?;
-            let stores = crate::perspective_snapshot::checkpoint_stores(
-                &[(id.clone(), store)],
-                &checkpoint_dir,
-            )?;
-            let files = super::delta::files_of(&stores.join(&id).join("sparql_store"))?;
-            let (bytes, sha256) =
-                crate::perspective_snapshot::create_snapshot_file(&stores, &archive_file)?;
-            Ok((bytes, sha256, files))
+        let result = (|| -> anyhow::Result<Archived> {
+            if base.is_none() {
+                // Flush and compact first, while writes go on. Then the base holds every write
+                // in bottom-level tables, and not in the write-ahead log, which every delta
+                // sends whole. RocksDB may still compact on its own after this (a small flush
+                // that lands late adds a level-0 table, and the compaction it triggers rewrites
+                // every table under a new name with the same content): the catch-ups of the
+                // mover take that out of the gate-closed delta.
+                store.optimize()?;
+            }
+            checkpoint_archive(&id, store, &checkpoint_dir, &archive_file, base.as_ref())
         })();
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&checkpoint_dir);
@@ -287,24 +332,35 @@ pub async fn prepare(uuid: &str) -> Result<Prepared, String> {
     .await
     .map_err(|e| e.to_string())
     .and_then(|r| r.map_err(|e| e.to_string()))?;
-    let (bytes, sha256, files) = made;
-    let kept = with_bases(|bases| {
-        if bases.contains_key(uuid) {
-            return false;
+    let Archived {
+        bytes,
+        sha256,
+        files,
+        keep,
+    } = made;
+    let replaced = with_bases(|bases| {
+        if bases.contains_key(uuid) != catch_up {
+            // Another prepare of this perspective won the race (or the move was discarded).
+            return Err(());
         }
-        bases.insert(
+        Ok(bases.insert(
             uuid.to_string(),
             Base {
                 files,
                 checkpoint: checkpoint.clone(),
             },
-        );
-        true
+        ))
     });
-    if !kept {
-        let _ = std::fs::remove_dir_all(&checkpoint);
-        let _ = std::fs::remove_file(&archive);
-        return Err(format!("a base of {uuid} is staged already: a move runs"));
+    match replaced {
+        Err(()) => {
+            let _ = std::fs::remove_dir_all(&checkpoint);
+            let _ = std::fs::remove_file(&archive);
+            return Err(format!("a base of {uuid} is staged already: a move runs"));
+        }
+        Ok(Some(old)) => {
+            let _ = std::fs::remove_dir_all(old.checkpoint);
+        }
+        Ok(None) => {}
     }
     with_staged(|staged| {
         staged.insert(
@@ -320,6 +376,7 @@ pub async fn prepare(uuid: &str) -> Result<Prepared, String> {
         token,
         bytes,
         sha256,
+        keep,
     })
 }
 
@@ -557,15 +614,15 @@ where
 /// The first half of an import: pulls the base archive that [`prepare`] made on the source and
 /// unpacks it into a staging folder, while the source still takes writes. The perspective is
 /// not opened. [`import`] with a `keep` list completes it; [`abandon`] removes it.
-pub async fn stage(uuid: &str, source: Source) -> Result<(), String> {
-    stage_with(uuid, |file, cancel| async move {
+pub async fn stage(uuid: &str, source: Source, keep: Option<Vec<String>>) -> Result<(), String> {
+    stage_with(uuid, keep, |file, cancel| async move {
         pull(&source, &file, &cancel).await
     })
     .await
 }
 
 /// [`stage`] with the way the archive reaches the staging file left to `fetch`.
-async fn stage_with<F, Fut>(uuid: &str, fetch: F) -> Result<(), String>
+async fn stage_with<F, Fut>(uuid: &str, keep: Option<Vec<String>>, fetch: F) -> Result<(), String>
 where
     F: FnOnce(PathBuf, CancellationToken) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
@@ -586,7 +643,9 @@ where
     let registered = register(uuid)?;
     let dir = staging_dir(&data_path);
     let base = base_dir(&data_path, uuid);
-    let _ = std::fs::remove_dir_all(&base);
+    if keep.is_none() {
+        let _ = std::fs::remove_dir_all(&base);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir:?}: {e}"))?;
     let file = dir.join(format!("in-{}.tar.gz", uuid::Uuid::new_v4()));
     let _staged = RemoveOnDrop(file.clone());
@@ -595,17 +654,23 @@ where
         return Err(ABANDONED.to_string());
     }
     let (unpack_to, archive, id) = (base.clone(), file.clone(), uuid.to_string());
+    let delta = delta_dir(&data_path, uuid);
     let unpacked = tokio::task::spawn_blocking(move || {
-        crate::perspective_snapshot::restore_snapshot_file(&unpack_to, &archive)?;
-        if unpack_to
+        let store = unpack_to
             .join("perspectives")
             .join(&id)
-            .join("sparql_store")
-            .is_dir()
-        {
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!("the archive holds no store of {id}"))
+            .join("sparql_store");
+        match keep {
+            // A catch-up: the archive holds what the staged base lacks.
+            Some(keep) => lay_delta(&store, &delta, &archive, &id, &keep),
+            None => {
+                crate::perspective_snapshot::restore_snapshot_file(&unpack_to, &archive)?;
+                if store.is_dir() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("the archive holds no store of {id}"))
+                }
+            }
         }
     })
     .await
@@ -615,6 +680,34 @@ where
         let _ = std::fs::remove_dir_all(&base);
     }
     unpacked
+}
+
+/// Unpacks the delta `archive` into `delta` and lays it over the staged base store `store`: the
+/// files of `keep` are what the store consists of. The folder `delta` is removed after.
+fn lay_delta(
+    store: &Path,
+    delta: &Path,
+    archive: &Path,
+    id: &str,
+    keep: &[String],
+) -> anyhow::Result<()> {
+    if !store.is_dir() {
+        anyhow::bail!(
+            "no base of {id} is staged here: the stage did not run, or the executor restarted"
+        );
+    }
+    let _ = std::fs::remove_dir_all(delta);
+    let laid = (|| -> anyhow::Result<()> {
+        crate::perspective_snapshot::restore_snapshot_file(delta, archive)?;
+        super::delta::overlay(
+            store,
+            &delta.join("perspectives").join(id).join("sparql_store"),
+            keep,
+        )?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(delta);
+    laid
 }
 
 /// The second half of an import: unpacks the delta archive, lays it over the staged base (the
@@ -641,18 +734,13 @@ async fn import_delta(
         folder.clone(),
     );
     let placed = tokio::task::spawn_blocking(move || {
-        let result = (|| -> anyhow::Result<()> {
+        (|| -> anyhow::Result<()> {
             let store = base_one.join("perspectives").join(&id);
-            if !store.join("sparql_store").is_dir() {
-                anyhow::bail!(
-                    "no base of {id} is staged here: the stage did not run, or the executor restarted"
-                );
-            }
-            let _ = std::fs::remove_dir_all(&delta_one);
-            crate::perspective_snapshot::restore_snapshot_file(&delta_one, &archive)?;
-            super::delta::overlay(
+            lay_delta(
                 &store.join("sparql_store"),
-                &delta_one.join("perspectives").join(&id).join("sparql_store"),
+                &delta_one,
+                &archive,
+                &id,
                 &keep,
             )?;
             if let Some(parent) = to.parent() {
@@ -660,9 +748,7 @@ async fn import_delta(
             }
             std::fs::rename(&store, &to)?;
             Ok(())
-        })();
-        let _ = std::fs::remove_dir_all(&delta_one);
-        result
+        })()
     })
     .await
     .map_err(|e| e.to_string())
@@ -1138,12 +1224,15 @@ mod tests {
         }
 
         // Phase one: the base, with the gate open.
-        let base = prepare(uuid).await.unwrap();
+        let base = prepare(uuid, false).await.unwrap();
         assert!(
             !gate::is_closed(uuid),
             "the base is taken with writes going on"
         );
-        assert!(prepare(uuid).await.is_err(), "one base per perspective");
+        assert!(
+            prepare(uuid, false).await.is_err(),
+            "one base per perspective"
+        );
         let base_archive = data.dir.path().join("base.tar.gz");
         let staged = with_staged(|s| s.get(&base.token).unwrap().path.clone());
         std::fs::copy(staged, &base_archive).unwrap();
@@ -1175,7 +1264,7 @@ mod tests {
 
         // The target: stage the base, then complete the import with the delta.
         let target_base = base_archive.clone();
-        stage_with(uuid, move |file, _| async move {
+        stage_with(uuid, None, move |file, _| async move {
             std::fs::copy(target_base, file)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -1193,6 +1282,120 @@ mod tests {
         let landed = get_perspective(uuid).unwrap();
         assert_eq!(all(&landed.sparql_store), latest);
         assert!(!base_dir(data.dir.path().to_str().unwrap(), uuid).exists());
+        drop(landed);
+        assert!(perspectives::remove_perspective(uuid).await.is_some());
+    }
+
+    /// RocksDB compacts while the base travels (forced here: `optimize` rewrites every table
+    /// under a new name). The catch-up, with the gate open, carries the rewritten tables, and
+    /// the delta of the export, with the gate closed, holds only what was written after the
+    /// catch-up. The target ends with the source's links.
+    #[tokio::test]
+    async fn a_compaction_while_the_base_travels_is_caught_up_before_the_gate_closes() {
+        use crate::agent::signatures::TestSigner;
+        use crate::types::{Link, LinkExpression, LinkStatus};
+        let _owns = DATA_PATH.lock().await;
+        let data = Data::new();
+        crate::agent::AgentService::init_global_test_instance();
+        let uuid = "caught-up";
+        perspectives::add_perspective(handle(uuid), None)
+            .await
+            .unwrap();
+        let signer = TestSigner::generate();
+        let link = |i: usize| {
+            let signed = signer.sign(
+                Link {
+                    source: format!("ad4m://s/{i}"),
+                    predicate: Some("ad4m://p".to_string()),
+                    target: format!("ad4m://t/{i}"),
+                }
+                .normalize(),
+            );
+            LinkExpression {
+                author: signed.author,
+                timestamp: signed.timestamp,
+                data: signed.data,
+                proof: signed.proof,
+                status: Some(LinkStatus::Shared),
+            }
+        };
+        let store = get_perspective(uuid).unwrap().sparql_store.clone();
+        let sources = |store: &crate::perspectives::sparql_store::SparqlStore| {
+            let mut sources: Vec<String> = store
+                .get_all_links(&crate::perspectives::sparql_store::EvalStop::none())
+                .unwrap()
+                .iter()
+                .map(|l| l.data.source.clone())
+                .collect();
+            sources.sort();
+            sources
+        };
+        for i in 0..4000 {
+            store.add_link(&link(i)).unwrap();
+        }
+        let copy = |token: &str, name: &str| {
+            let to = data.dir.path().join(name);
+            let from = with_staged(|s| s.get(token).unwrap().path.clone());
+            std::fs::copy(from, &to).unwrap();
+            to
+        };
+
+        let base = prepare(uuid, false).await.unwrap();
+        assert!(base.keep.is_none(), "the first checkpoint is whole");
+        let base_archive = copy(&base.token, "base.tar.gz");
+
+        // A write, then the compaction that rewrote the tables meanwhile.
+        store.add_link(&link(4000)).unwrap();
+        store.optimize().unwrap();
+        let catch_up = prepare(uuid, true).await.unwrap();
+        let keep = catch_up
+            .keep
+            .clone()
+            .expect("a catch-up names the store's files");
+        assert!(
+            catch_up.bytes * 2 > base.bytes,
+            "the compaction moved the tables to new names, so the catch-up holds them: {} of {}",
+            catch_up.bytes,
+            base.bytes
+        );
+        let catch_up_archive = copy(&catch_up.token, "catch-up.tar.gz");
+        assert!(!gate::is_closed(uuid), "a catch-up leaves the gate open");
+
+        // Writes after the catch-up, then the gate-closed delta.
+        for i in 4001..4020 {
+            store.add_link(&link(i)).unwrap();
+        }
+        let latest = sources(&store);
+        assert_eq!(latest.len(), 4020);
+        drop(store);
+        let exported = export(uuid, Duration::from_secs(5), true).await.unwrap();
+        assert!(
+            exported.bytes * 4 < catch_up.bytes,
+            "the gate-closed delta is what was written since the catch-up, not the store: {} against {}",
+            exported.bytes,
+            catch_up.bytes
+        );
+        let delta_archive = copy(&exported.token, "delta.tar.gz");
+        let delta_keep = exported.keep.clone().unwrap();
+        release(uuid).await.unwrap();
+
+        // The target: the base, the catch-up over it, the delta over that.
+        let from = |archive: PathBuf| {
+            move |file: PathBuf, _| async move {
+                std::fs::copy(archive, file)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        };
+        stage_with(uuid, None, from(base_archive)).await.unwrap();
+        stage_with(uuid, Some(keep), from(catch_up_archive))
+            .await
+            .unwrap();
+        import_with(exported.handle, Some(delta_keep), from(delta_archive))
+            .await
+            .unwrap();
+        let landed = get_perspective(uuid).unwrap();
+        assert_eq!(sources(&landed.sparql_store), latest);
         drop(landed);
         assert!(perspectives::remove_perspective(uuid).await.is_some());
     }

@@ -283,6 +283,7 @@ import type { ShardChunkParams } from "./ShardChunkParams";
 import type { ShardExport } from "./ShardExport";
 import type { ShardExportParams } from "./ShardExportParams";
 import type { ShardImportParams } from "./ShardImportParams";
+import type { ShardPrepareParams } from "./ShardPrepareParams";
 import type { ShardPrepared } from "./ShardPrepared";
 import type { ShardStageParams } from "./ShardStageParams";
 import type { ShardStat } from "./ShardStat";
@@ -576,7 +577,7 @@ export interface RpcMethods {
   "shard.chunk": { params: ShardChunkParams; result: ShardChunk };
   "shard.export": { params: ShardExportParams; result: ShardExport };
   "shard.import": { params: ShardImportParams; result: PerspectiveHandle };
-  "shard.prepare": { params: ShardUuidParams; result: ShardPrepared };
+  "shard.prepare": { params: ShardPrepareParams; result: ShardPrepared };
   "shard.release": { params: ShardUuidParams; result: boolean };
   "shard.reopen": { params: ShardUuidParams; result: boolean };
   "shard.stage": { params: ShardStageParams; result: boolean };
