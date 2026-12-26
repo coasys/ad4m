@@ -154,6 +154,10 @@ mod broadcast_diag_tests;
 #[path = "perspective_instance_pending_diffs_tests.rs"]
 mod pending_diffs_tests;
 
+#[cfg(test)]
+#[path = "perspective_instance_idle_loops_tests.rs"]
+mod idle_loops_tests;
+
 /// The most links one re-check of verdicts judges in one perspective.
 const RECHECK_BATCH: usize = 10_000;
 
@@ -682,6 +686,14 @@ struct LoopWakes {
     link_language: Notify,
     sync: Notify,
     notification: Notify,
+    /// A diff entered the pending queue, or the link language attached.
+    pending_diffs: Notify,
+    /// A write set `trigger_subscription_check`.
+    subscription: Notify,
+    /// The perspective became a neighbourhood (a publish) or a shared link was added.
+    fallback_sync: Notify,
+    /// Teardown only: the auto-processor supervisor otherwise waits on the store's writes.
+    auto_processor: Notify,
 }
 
 impl LoopWakes {
@@ -689,6 +701,10 @@ impl LoopWakes {
         self.link_language.notify_one();
         self.sync.notify_one();
         self.notification.notify_one();
+        self.pending_diffs.notify_one();
+        self.subscription.notify_one();
+        self.fallback_sync.notify_one();
+        self.auto_processor.notify_one();
     }
 }
 
@@ -1148,6 +1164,11 @@ impl PerspectiveInstance {
     /// `auto-processor.test.ts` (multi-user mode set, but no managed users
     /// created) working without regressing the Marvin per-user attribution.
     async fn auto_processor_supervisor(&self) {
+        // A perspective that declares no processor has nothing to watch or
+        // supervise: its loops start when the class arrives.
+        if !self.wait_for_auto_processor_class().await {
+            return;
+        }
         if crate::user_management::is_multi_user_enabled() {
             let _ = join!(
                 self.auto_processor_watch_loop(AgentContext::main_agent()),
@@ -1157,6 +1178,40 @@ impl PerspectiveInstance {
             self.auto_processor_watch_loop(AgentContext::main_agent())
                 .await;
         }
+    }
+
+    /// Waits, without a timer, until the perspective's store holds the
+    /// `AutoProcessor` class (a processor is declared here, or arrived from a
+    /// peer): it re-checks after the store's writes, a burst of them once.
+    /// Returns false when the perspective is torn down first.
+    async fn wait_for_auto_processor_class(&self) -> bool {
+        use crate::perspectives::auto_processor::config::AUTO_PROCESSOR_CLASS;
+        /// A burst of writes is looked at once.
+        const SETTLE: Duration = Duration::from_secs(1);
+
+        let mut writes = self.sparql_store.watch_writes();
+        while !self.is_teardown.load(Ordering::Acquire) {
+            if crate::perspectives::hardwired_class::subject_class_registered(
+                self,
+                AUTO_PROCESSOR_CLASS,
+            )
+            .await
+            .unwrap_or(false)
+            {
+                return true;
+            }
+            tokio::select! {
+                changed = writes.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                    sleep(SETTLE).await;
+                    writes.borrow_and_update();
+                }
+                _ = self.wakes.auto_processor.notified() => {}
+            }
+        }
+        false
     }
 
     /// Multi-user auto-processor spawn loop. Every supervisor tick it
@@ -1175,7 +1230,9 @@ impl PerspectiveInstance {
     ///   forever and no pass ever runs — the exact symptom we hit on Marvin
     ///   with James in a live call.
     async fn managed_user_auto_processor_supervisor(&self) {
-        use crate::perspectives::auto_processor::watcher::select_online_managed_users;
+        use crate::perspectives::auto_processor::watcher::{
+            owners_among, select_online_managed_users,
+        };
         use crate::rt::time::{SystemTime, UNIX_EPOCH};
         use crate::rt::JoinHandle;
         use std::collections::HashMap;
@@ -1201,12 +1258,8 @@ impl PerspectiveInstance {
                 .list_users()
                 .map_err(|e| e.to_string());
             let user_tuples: Vec<(String, Option<i64>)> = match users_result {
-                // Keyed by agent DID: a user without an agent has no loop to run.
-                Ok(users) => users
-                    .into_iter()
-                    .filter(|u| !u.did.is_empty())
-                    .map(|u| (u.did, u.last_seen))
-                    .collect(),
+                // Owners are read each tick: they change when a member joins or leaves.
+                Ok(users) => owners_among(users, &self.persisted.snapshot()),
                 Err(e) => {
                     log::warn!(
                         "auto_processor supervisor `{uuid}`: could not list users ({e}); \
@@ -1493,6 +1546,7 @@ impl PerspectiveInstance {
             log::error!("Error updating perspective state: {:?}", e);
         }
         self.wakes.sync.notify_one();
+        self.wakes.pending_diffs.notify_one();
     }
 
     async fn nh_sync_loop(&self) {
@@ -1512,6 +1566,7 @@ impl PerspectiveInstance {
                 link_language_guard.clone()
             };
 
+            let attached = link_language_clone.is_some();
             if let Some(mut link_language) = link_language_clone {
                 // If the loaded link language does not export a
                 // perspective-sync capability, the sync loop has nothing
@@ -1549,25 +1604,57 @@ impl PerspectiveInstance {
                 }
             }
             // The first sync follows the link language attaching, not the
-            // interval; teardown wakes this too.
-            tokio::select! {
-                _ = sleep(current_interval) => {}
-                _ = self.wakes.sync.notified() => {}
+            // interval; teardown wakes this too. With no link language there
+            // is nothing to sync on a timer.
+            if attached {
+                tokio::select! {
+                    _ = sleep(current_interval) => {}
+                    _ = self.wakes.sync.notified() => {}
+                }
+            } else {
+                self.wakes.sync.notified().await;
             }
         }
     }
 
+    /// Commits the queue of diffs a failed or deferred `commit` left. It waits
+    /// for `wakes.pending_diffs` (a diff was queued, the link language attached,
+    /// teardown) and runs a 100 ms timer only while a burst is being collected
+    /// or after a failed commit: a perspective with nothing queued does not wake.
     async fn pending_diffs_loop(&self) {
+        const POLL: Duration = Duration::from_millis(100);
         let uuid = self.uuid.clone();
-        let mut interval = crate::rt::time::interval(Duration::from_millis(100));
         let mut last_diff_time = None;
         // A failed commit waits 100 ms × 2^failures (at most 30 s) before
         // the next attempt, instead of retrying on every tick.
         let mut failures: u32 = 0;
         let mut retry_at = Instant::now();
+        // Whether the last look at the queue found a diff the loop is still
+        // collecting or retrying; otherwise it waits for a wake without a timer.
+        // The first look finds what a restart left in the queue.
+        let mut pending = true;
 
         while !self.is_teardown.load(Ordering::Acquire) {
-            interval.tick().await;
+            let now = Instant::now();
+            if now < retry_at {
+                tokio::select! {
+                    _ = sleep(retry_at - now) => {}
+                    _ = self.wakes.pending_diffs.notified() => {}
+                }
+                continue;
+            }
+            if pending {
+                tokio::select! {
+                    _ = sleep(POLL) => {}
+                    _ = self.wakes.pending_diffs.notified() => {}
+                }
+            } else {
+                self.wakes.pending_diffs.notified().await;
+            }
+            if self.is_teardown.load(Ordering::Acquire) {
+                return;
+            }
+            pending = false;
 
             if Instant::now() >= retry_at && self.has_link_language().await {
                 let ids = crate::db_backend::db_backend()
@@ -1577,6 +1664,7 @@ impl PerspectiveInstance {
                 if ids.is_empty() {
                     continue;
                 }
+                pending = true;
 
                 if last_diff_time.is_none() {
                     // First diff in a burst - start timer
@@ -1604,6 +1692,8 @@ impl PerspectiveInstance {
                         last_diff_time = None;
                         failures = 0;
                         log::debug!("💾 committed diffs {}", reason);
+                        // Diffs left past the batch size, or queued meanwhile.
+                        pending = true;
                     }
                     Err(e) => {
                         let wait = Duration::from_millis((100 << failures.min(9)).min(30_000));
@@ -1613,6 +1703,7 @@ impl PerspectiveInstance {
                             "💾 perspective {}: committing pending diffs failed, retrying in {:?}: {:#}",
                             uuid, wait, e
                         );
+                        pending = true;
                     }
                 }
             }
@@ -1801,6 +1892,13 @@ impl PerspectiveInstance {
         self.wakes.notification.notify_one();
     }
 
+    /// Asks the subscription loop for a check of the live queries, and wakes it.
+    fn request_subscription_check(&self) {
+        self.trigger_subscription_check
+            .store(true, Ordering::Release);
+        self.wakes.subscription.notify_one();
+    }
+
     /// Fire notifications for links that start matching. Woken by a link
     /// change; one check covers a burst, and checks run at most once per
     /// `NOTIFICATION_MIN_SPACING`, since each one runs every query.
@@ -1880,6 +1978,7 @@ impl PerspectiveInstance {
     /// loop writes its own state through there and must not cut its backoff short.
     pub(crate) fn link_language_changed(&self) {
         self.wakes.link_language.notify_one();
+        self.wakes.fallback_sync.notify_one();
     }
 
     pub async fn commit(&self, diff: &PerspectiveDiff) -> Result<(), AnyError> {
@@ -2002,6 +2101,7 @@ impl PerspectiveInstance {
             // Update or start timer
             let mut timer = self.commit_debounce_timer.lock().await;
             *timer = Some(crate::rt::time::TimerInstant::now());
+            self.wakes.pending_diffs.notify_one();
         }
 
         Ok(())
@@ -2021,6 +2121,7 @@ impl PerspectiveInstance {
                 log::error!("PerspectiveInstance::commit() returned error: {:?}\nStoring in pending diffs for later", e);
                 let handle_clone = self_clone.persisted.snapshot();
                 crate::db_backend::db_backend().add_pending_diff(&handle_clone.uuid, &diff_clone).expect("Couldn't write pending diff. DB should be initialized and usable at this point");
+                self_clone.wakes.pending_diffs.notify_one();
             }
         });
     }
@@ -4758,9 +4859,7 @@ impl PerspectiveInstance {
                 // Trigger notification and subscription checks
                 self_clone.request_notification_check();
                 self_clone.record_changed_predicates(&diff).await;
-                self_clone
-                    .trigger_subscription_check
-                    .store(true, Ordering::Release);
+                self_clone.request_subscription_check();
 
                 // NOTE: pubsub_publish_diff is NOT called here.
                 // The synchronous caller (add_link_expression / link_mutations /
@@ -4892,9 +4991,7 @@ impl PerspectiveInstance {
 
                 // Trigger notification and subscription checks after prolog facts are updated
                 self_clone.request_notification_check();
-                self_clone
-                    .trigger_subscription_check
-                    .store(true, Ordering::Release);
+                self_clone.request_subscription_check();
             }
 
             //log::info!("🔧 PROLOG UPDATE: Total prolog update task took {:?}", spawn_start.elapsed());
@@ -7038,9 +7135,6 @@ impl PerspectiveInstance {
         // Live queries are SPARQL or model queries: the loop runs whatever
         // the Prolog mode, since none of them use a Prolog engine.
 
-        let mut log_counter = 0;
-        const LOG_INTERVAL: u32 = 300; // Log every ~60 seconds (300 * 200ms)
-
         // Debounce window for batching rapid link changes into a single
         // subscription dispatch. A single Ad4mModel.save() can produce
         // multiple link inserts (one per property/flag); without a wide
@@ -7055,6 +7149,9 @@ impl PerspectiveInstance {
         const BATCH_WINDOW_MS: u64 = 250;
 
         while !self.is_teardown.load(Ordering::Acquire) {
+            // Waits for `request_subscription_check` (or teardown): an idle
+            // perspective has no timer here.
+            self.wakes.subscription.notified().await;
             // Check trigger without holding lock during the operation
             let should_check = self.trigger_subscription_check.load(Ordering::Acquire);
 
@@ -7077,32 +7174,10 @@ impl PerspectiveInstance {
                     changed_preds
                 );
                 self.check_subscribed_queries(changed_preds).await;
+
+                // The spacing between two passes, after a pass only.
+                sleep(Duration::from_millis(QUERY_SUBSCRIPTION_CHECK_INTERVAL)).await;
             }
-
-            // Periodic subscription logging
-            log_counter += 1;
-            if log_counter >= LOG_INTERVAL {
-                log_counter = 0;
-                let queries = self.subscribed_queries.lock().await;
-
-                if !queries.is_empty() {
-                    // Heartbeat only — every ~60s per perspective. Kept at
-                    // debug to avoid steady-state noise; a subscription
-                    // register/dispose event is emitted at info instead.
-                    log::debug!(
-                        "📊 🔗 subscriptions [{}]: {} active",
-                        self.uuid,
-                        queries.len()
-                    );
-                    // Ids only: a model subscription's query is its JSON, whose `where`
-                    // values may be private.
-                    for id in queries.keys() {
-                        log::debug!("   - 🔗 [{}]", id);
-                    }
-                }
-            }
-
-            sleep(Duration::from_millis(QUERY_SUBSCRIPTION_CHECK_INTERVAL)).await;
         }
     }
 
@@ -7111,6 +7186,12 @@ impl PerspectiveInstance {
         log::debug!("Starting fallback sync loop for perspective {}", uuid);
 
         while !self.is_teardown.load(Ordering::Acquire) {
+            // A perspective that is no neighbourhood has no peers to share with; a
+            // publish wakes this (`link_language_changed`), and so does teardown.
+            if self.persisted.snapshot().neighbourhood.is_none() {
+                self.wakes.fallback_sync.notified().await;
+                continue;
+            }
             // Check if we should run the fallback sync (avoid holding multiple locks)
             let should_run = {
                 // Check perspective state first
@@ -7180,19 +7261,12 @@ impl PerspectiveInstance {
                 }
             }
 
-            // Sleep in short slices so teardown is observed promptly even
-            // when the backoff interval is several minutes.
+            // Teardown wakes the sleep, even when the backoff interval is
+            // several minutes.
             let sleep_interval = *self.fallback_sync_interval.lock().await;
-            let mut remaining = sleep_interval;
-            let slice = Duration::from_secs(1);
-            while remaining > Duration::from_millis(0) {
-                if self.is_teardown.load(Ordering::Acquire) {
-                    log::debug!("Fallback sync loop ended for perspective {}", uuid);
-                    return;
-                }
-                let step = std::cmp::min(slice, remaining);
-                sleep(step).await;
-                remaining = remaining.saturating_sub(step);
+            tokio::select! {
+                _ = sleep(sleep_interval) => {}
+                _ = self.wakes.fallback_sync.notified() => {}
             }
         }
 
