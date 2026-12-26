@@ -11342,7 +11342,7 @@ mod expression_data_tests {
     #[test]
     fn a_node_passes_through() {
         let node: Term = NamedNode::new_unchecked("ad4m://x").into();
-        assert_eq!(expression_data_fn(&[node.clone()]), Some(node));
+        assert_eq!(expression_data_fn(std::slice::from_ref(&node)), Some(node));
     }
 }
 fn explicit_status(link: &LinkExpression) -> Result<&LinkStatus, Error> {
