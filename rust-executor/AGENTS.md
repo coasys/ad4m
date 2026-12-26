@@ -192,7 +192,8 @@ Some tests in `perspectives/*_e2e.rs` and `flow_context/real_llm_e2e.rs` call re
 - **Managed agents' wallet keys** are named by the DID (`KEY_NAME_MAIN` for the main agent):
   `AgentService::create_managed_agent_key` creates one under its DID,
   `AgentService::wallet_key_for_did` finds it (cached). A shared wallet cannot name keys, so there
-  the key sits under the user's email and counts only if it derives the DID. No migration from
+  the key sits under the user's email, or, for a hosted tenant (no email), under the tenant's id
+  that the tenant record keeps as `device_key_name`; it counts only if it derives the DID. No migration from
   email-named keys exists: data from before D16 is not supported.
 - **Billing** is per agent: `billing::bill_compute(agent_did, ..)`, `compute_log.agent_did`,
   `payment_requests.agent_did`. Credits stay on the user's `users` row, reached by
