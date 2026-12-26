@@ -894,7 +894,7 @@ mod tests {
             )
             .guard(Guard::Cap(RUNTIME_HOSTING_UPDATE_CAPABILITY.clone()));
             let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
-            let conn = super::super::ws_rpc::Connection::new(Arc::new(map), ctx, tx);
+            let conn = super::super::rpc_session::Connection::new(Arc::new(map), ctx, tx);
             conn.handle_text(
                 &json!({"id":"payment","type":"hosting.requestPayment","params":{"amountHOT":"4"}})
                     .to_string(),
