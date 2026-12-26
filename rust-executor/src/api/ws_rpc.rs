@@ -1094,7 +1094,12 @@ impl Connection {
                 if last {
                     fields.push(("run_limit", RPC_ERROR_LINES_PER_RUN.to_string()));
                 }
-                fields.extend(model_fields);
+                // A model call's shape and class names can run to kilobytes: only `rpc.slow`
+                // carries them. Every field of `rpc.error` is bounded (the longest, `origin`, at
+                // 512 bytes), so its run budget bounds its bytes too.
+                if event == "rpc.slow" {
+                    fields.extend(model_fields);
+                }
                 // Where the store's share went: the SPARQL queries the call awaited (the
                 // `query_timing` debug log has their text).
                 let sparql_n = phases.iter().filter(|(n, _)| *n == "sparql").count();

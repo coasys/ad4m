@@ -880,3 +880,37 @@ async fn failed_calls_log_short_rpc_error_lines_up_to_the_limit() {
     assert!(field("outcome").starts_with("error:"), "{}", line.line);
     socket.close().await;
 }
+
+/// A failed model call's `rpc.error` line leaves out the query's shape and class names, which
+/// can run to kilobytes: every field it keeps is bounded, so the run's line budget bounds its
+/// bytes too. A slow call keeps them in `rpc.slow`.
+#[tokio::test]
+async fn a_failed_model_call_logs_no_model_fields() {
+    use crate::call_diag::capture;
+    let mut handlers = HandlerMap::new();
+    handlers
+        .method::<Value, bool>("test.failedModelCall", |_, _| async {
+            crate::call_diag::model::query("p", &["Task".to_string()], r#"{"limit": 1}"#);
+            Err(crate::api::ws_handler::WsRpcError::not_found(
+                "no such cursor",
+            ))
+        })
+        .guard(crate::api::guards::Guard::Open);
+    let mut socket = Socket::open_with_handlers(handlers).await;
+    let conn = format!("conn={}", socket.connection_id);
+
+    socket.send(json!({ "id": "m", "type": "test.failedModelCall" }));
+    assert!(socket.reply("m").await["error"]["code"].is_number());
+
+    let lines = capture::lines("rpc.error", &[&conn, "method=test.failedModelCall"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for key in ["perspective", "classes", "shape", "shape_hash"] {
+        assert_eq!(
+            capture::field(&lines[0].line, key),
+            None,
+            "{}",
+            lines[0].line
+        );
+    }
+    socket.close().await;
+}
