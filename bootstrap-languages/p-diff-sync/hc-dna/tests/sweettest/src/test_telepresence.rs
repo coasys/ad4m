@@ -161,3 +161,52 @@ async fn test_get_others() {
         conductor.shutdown().await;
     }
 }
+
+fn status_by(author: &str) -> PerspectiveExpression {
+    PerspectiveExpression {
+        author: author.to_string(),
+        timestamp: Utc::now().to_rfc3339(),
+        data: Perspective { links: vec![] },
+        proof: ExpressionProof {
+            signature: "test_sig".to_string(),
+            key: "test_key".to_string(),
+            anchor: None,
+        },
+    }
+}
+
+/// Several members share one cell, so the agent key holds a DID link for each. The status the
+/// cell reports names the member who set it, not the first DID linked to the agent key.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_online_status_names_the_member_who_set_it() {
+    use perspective_diff_sync_integrity::OnlineAgentAndAction;
+
+    let (mut conductor, cell) = setup_1_conductor().await;
+
+    create_did_link(&conductor, &cell, "did:test:alice").await;
+    create_did_link(&conductor, &cell, "did:test:bob").await;
+
+    // No status yet: the DID is the fallback, and there is no status to report.
+    let before: OnlineAgentAndAction =
+        call_zome(&conductor, &cell, "get_online_status", ()).await;
+    assert!(before.status.is_none());
+    assert!(
+        before.did == "did:test:alice" || before.did == "did:test:bob",
+        "fallback DID must be a linked DID, got {}",
+        before.did
+    );
+
+    call_zome::<_, ()>(&conductor, &cell, "set_online_status", status_by("did:test:bob")).await;
+    let after_bob: OnlineAgentAndAction =
+        call_zome(&conductor, &cell, "get_online_status", ()).await;
+    assert_eq!(after_bob.did, "did:test:bob");
+    assert_eq!(after_bob.status.unwrap().author, "did:test:bob");
+
+    call_zome::<_, ()>(&conductor, &cell, "set_online_status", status_by("did:test:alice")).await;
+    let after_alice: OnlineAgentAndAction =
+        call_zome(&conductor, &cell, "get_online_status", ()).await;
+    assert_eq!(after_alice.did, "did:test:alice");
+    assert_eq!(after_alice.status.unwrap().author, "did:test:alice");
+
+    conductor.shutdown().await;
+}

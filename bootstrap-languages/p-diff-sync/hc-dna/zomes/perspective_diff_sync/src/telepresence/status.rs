@@ -14,10 +14,14 @@ pub fn set_online_status(status: PerspectiveExpression) -> SocialContextResult<(
     Ok(())
 }
 
+/// The online status of this node: the newest status set on this cell, and the DID it speaks for.
+///
+/// Every member of a multi-user executor writes through this one cell, and the cell holds one
+/// status for the node (the executor bundles the statuses of all members into it). The DID that
+/// goes with the status is the author of that status, because the author is the member who set
+/// it. The DID of the first `DidLink` of the agent key is only a fallback for a node that has no
+/// status yet: it may belong to any member.
 pub fn get_online_status() -> SocialContextResult<OnlineAgentAndAction> {
-    //Try and get my did
-    let my_did = get_my_did()?.ok_or(SocialContextError::NoDidFound)?;
-
     //Try and get my online status
     let query = newest_private_record(6);
 
@@ -33,15 +37,20 @@ pub fn get_online_status() -> SocialContextResult<OnlineAgentAndAction> {
         }
         Err(e) => {
             debug!(
-                "PerspectiveDiffSync.current_revision(): Error when getting current revision: {:?}",
+                "PerspectiveDiffSync.get_online_status(): Error when getting online status: {:?}",
                 e
             );
             None
         }
     };
 
+    let did = match &status {
+        Some((status, _)) if !status.author.is_empty() => status.author.clone(),
+        _ => get_my_did()?.ok_or(SocialContextError::NoDidFound)?,
+    };
+
     let online_status = OnlineAgentAndAction {
-        did: my_did,
+        did,
         status: status.clone().map(|status| status.0),
         status_action: status.map(|status| status.1),
     };
