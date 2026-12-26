@@ -5,6 +5,7 @@ use super::*;
 use crate::agent::signatures::TestSigner;
 use crate::perspectives::interpretation_test_support::setup_perspective_no_llm;
 use crate::perspectives::perspective_instance::SubjectClassOption;
+use crate::perspectives::sparql_store::type_index;
 use crate::types::{LinkExpression, PerspectiveDiff};
 use std::collections::BTreeSet;
 
@@ -1893,4 +1894,80 @@ async fn register_shapes_unchanged_benchmark() {
         assert!(result.written.is_empty());
     }
     println!("12 concurrent identical registrations: {:?}", t.elapsed());
+}
+
+/// [`NOTE`] with `title` required: its type rule gains `ns://title` as a
+/// required predicate, so installing it is a scoped rebuild, not the first
+/// full one.
+fn note_requiring_title() -> SHACLShape {
+    let mut shape = note();
+    let title = shape
+        .properties
+        .iter_mut()
+        .find(|p| p.name.as_deref() == Some("title"))
+        .unwrap();
+    title.min_count = Some(1);
+    shape
+}
+
+/// An unchanged registration runs no shape write, so `refresh_type_index`
+/// never ran: a rebuild a failed install still owes is retried by the
+/// unchanged call rather than left for the next real change.
+#[tokio::test]
+async fn an_unchanged_registration_retries_an_owed_type_rebuild() {
+    let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+    perspective
+        .register_shapes(vec![note()], &ctx)
+        .await
+        .unwrap();
+    // `ns://kind` alone makes the subject a member under the flag-only rule.
+    let signer = TestSigner::generate();
+    let signed = signer.sign(
+        Link {
+            source: "ns://s1".to_string(),
+            predicate: Some("ns://kind".to_string()),
+            target: "ns://note".to_string(),
+        }
+        .normalize(),
+    );
+    perspective
+        .sparql_store
+        .add_link(&LinkExpression {
+            author: signed.author,
+            timestamp: signed.timestamp,
+            data: signed.data,
+            proof: signed.proof,
+            status: Some(LinkStatus::Shared),
+        })
+        .unwrap();
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s1"),
+        vec!["ns://Note"]
+    );
+
+    // The rule change's scoped rebuild is made to fail after it staged its
+    // rows: the registration writes the shape, but the rebuild is owed.
+    type_index::FAIL_TYPE_REBUILD.with(|f| f.set(true));
+    let changed = perspective
+        .register_shapes(vec![note_requiring_title()], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(changed.written, vec!["ns://Note".to_string()]);
+    assert!(perspective.sparql_store.type_index_owed());
+
+    // Registering the same shape again writes nothing — and runs the owed
+    // rebuild instead of leaving it for the next real change.
+    let again = perspective
+        .register_shapes(vec![note_requiring_title()], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(again.unchanged, vec!["ns://Note".to_string()]);
+    assert!(again.written.is_empty());
+    assert!(!perspective.sparql_store.types_dirty());
+    assert!(!perspective.sparql_store.type_index_owed());
+    // The owed rebuild ran: `ns://s1` lost its row under the new rule.
+    assert_eq!(
+        type_index::types_of(&perspective.sparql_store, type_index::ALL_GRAPH, "ns://s1"),
+        Vec::<String>::new()
+    );
 }
