@@ -195,6 +195,25 @@ describe("thresholds.json", () => {
     assert.deepEqual(limitsFor({ job: "feed-scale", metric: "agent_scale.read.query_ms.median" }, rules), { factor: 1.5, min_delta: 0 });
   });
 
+  test("the rpc rules: counts at 2 times and 50 calls, the peak at 3 times and 60, errors capped at 5, times by job", () => {
+    const rules = loadThresholds();
+    for (const job of ["feed-scale", "coasys-spaces"]) {
+      const limits = (metric) => limitsFor({ job, metric }, rules);
+      assert.deepEqual(limits("rpc.calls"), { factor: 2, min_delta: 50 });
+      assert.deepEqual(limits("rpc.peak_in_flight"), { factor: 3, min_delta: 60 });
+      // A median of 0 never trips the factor: the ceiling is what fails a broken path.
+      assert.deepEqual(limits("rpc.errors"), { factor: 2, min_delta: 5, ceiling: 5 });
+    }
+    const feed = (metric) => limitsFor({ job: "feed-scale", metric }, rules);
+    assert.deepEqual(feed("rpc.p95_ms"), { factor: 3, min_delta: 5000 });
+    assert.deepEqual(feed("rpc.max_ms"), { factor: 5, min_delta: 30000 });
+    assert.deepEqual(feed("rpc.wall_ms"), { factor: 3, min_delta: 60000 });
+    // A call that waits for the model slot takes minutes, so every time has the same limit.
+    for (const metric of ["rpc.p95_ms", "rpc.max_ms", "rpc.wall_ms"]) {
+      assert.deepEqual(limitsFor({ job: "coasys-spaces", metric }, rules), { factor: 3, min_delta: 60000 });
+    }
+  });
+
   test("the s2 cascade's download per peer depends on where the peers land: 3x for its mean and median, 100x for its minimum", () => {
     const rules = loadThresholds();
     const limits = (metric) => limitsFor({ job: "integration-tests-sfu", metric }, rules);
