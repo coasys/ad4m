@@ -22,7 +22,7 @@ Writes: `perspective.mutate` is the one model write RPC (`instances::mutate`). I
 
 | Op | Runs |
 |---|---|
-| `create` (`class`, `id?`, `values`, `parent?`) | constructor actions; an interaction command receives all values, otherwise initial properties and collections are written; required properties must be present; `parent` adds it to a parent's relation or links it under a predicate |
+| `create` (`class`, `id?`, `values`, `parent?`) | constructor actions; an interaction command receives all values, otherwise initial properties and collections are written; required properties must be present; `parent: { id }` uses the parent's `children` relation when that relation has an adder, else `ad4m://has_child` ([containment reads](../querying/model-queries.md)); `{ id, relation, model? }` selects a relation, and `{ id, predicate }` writes a plain link |
 | `update` (`class`, `id`, `set`, `add`, `remove`) | setters for `set` (`null` or `""` clears; an array on a relation sets its members), then the remover and adder of each collection item |
 | `delete` (`class`, `id`) | destructor actions, else the links of the class's declared predicates; then every link that points at the instance |
 
