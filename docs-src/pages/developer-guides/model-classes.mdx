@@ -514,7 +514,7 @@ with no entry is still returned, after every positioned member. A member has no 
 written:
 
 - by raw `perspective.add` / `addLink` on the link API, which stores the member link and nothing else
-- by an MCP tool or a peer whose executor does not record the strategy
+- by the MCP `execute_commands` tool (an MCP instance write goes through `mutate` and does record entries) or by a peer whose executor does not record the strategy
 - before the relation had `ordering`
 
 Where those members go depends on how the relation is read:
