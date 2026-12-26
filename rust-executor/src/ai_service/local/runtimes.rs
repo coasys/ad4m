@@ -1430,24 +1430,7 @@ mod tests {
         let _serial = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let (_held, port) = supervisor::silent_port();
-        let supervised = Supervised::start(
-            ChildSpec {
-                name: "fake".into(),
-                program: PathBuf::from("/bin/sh"),
-                args: vec!["-c".into(), "exec sleep 60".into()],
-                env: vec![],
-                cwd: dir.path().to_path_buf(),
-                port,
-                readiness: Readiness::Tcp,
-                log_file: dir.path().join("fake.log"),
-            },
-            Timing {
-                start_timeout: Duration::from_secs(30),
-                probe_interval: Duration::from_millis(100),
-                backoff: Duration::from_millis(20),
-            },
-            RestartBudget::standard(),
-        );
+        let supervised = supervisor::fake_runtime(dir.path(), port, Duration::from_secs(30));
         let mut status = supervised.watch();
         let first = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1498,24 +1481,7 @@ mod tests {
         // A runtime that answers: the port of a listener this test holds.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let supervised = Supervised::start(
-            ChildSpec {
-                name: "fake".into(),
-                program: PathBuf::from("/bin/sh"),
-                args: vec!["-c".into(), "exec sleep 60".into()],
-                env: vec![],
-                cwd: dir.path().to_path_buf(),
-                port,
-                readiness: Readiness::Tcp,
-                log_file: dir.path().join("fake.log"),
-            },
-            Timing {
-                start_timeout: Duration::from_secs(5),
-                probe_interval: Duration::from_millis(100),
-                backoff: Duration::from_millis(20),
-            },
-            RestartBudget::standard(),
-        );
+        let supervised = supervisor::fake_runtime(dir.path(), port, Duration::from_secs(5));
         assert_eq!(
             supervised
                 .wait_until_settled(Duration::from_secs(10))
@@ -1630,24 +1596,7 @@ mod tests {
         // The runtime as the old selection started it: it serves `old-chat`.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let old = Supervised::start(
-            ChildSpec {
-                name: "fake".into(),
-                program: PathBuf::from("/bin/sh"),
-                args: vec!["-c".into(), "exec sleep 60".into()],
-                env: vec![],
-                cwd: dir.path().to_path_buf(),
-                port,
-                readiness: Readiness::Tcp,
-                log_file: dir.path().join("fake.log"),
-            },
-            Timing {
-                start_timeout: Duration::from_secs(5),
-                probe_interval: Duration::from_millis(100),
-                backoff: Duration::from_millis(20),
-            },
-            RestartBudget::standard(),
-        );
+        let old = supervisor::fake_runtime(dir.path(), port, Duration::from_secs(5));
         let settled = old.wait_until_settled(Duration::from_secs(10)).await;
         assert_eq!(settled.phase, Phase::Running);
         let old_pid = settled.pid.expect("the old runtime has a pid");

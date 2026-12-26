@@ -68,6 +68,32 @@ pub fn silent_port() -> (tokio::net::TcpSocket, u16) {
     (socket, port)
 }
 
+/// A `Supervised` for tests: `/bin/sh -c "exec sleep 60"` on `port`, probing by TCP with
+/// a fast timing and the standard restart budget. The child does not listen itself: the
+/// caller holds `port` (a listener it binds, or [`silent_port`]) so the probe answers as
+/// the test needs.
+#[cfg(test)]
+pub fn fake_runtime(dir: &std::path::Path, port: u16, start_timeout: Duration) -> Supervised {
+    Supervised::start(
+        ChildSpec {
+            name: "fake".into(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "exec sleep 60".into()],
+            env: vec![],
+            cwd: dir.to_path_buf(),
+            port,
+            readiness: Readiness::Tcp,
+            log_file: dir.join("fake.log"),
+        },
+        Timing {
+            start_timeout,
+            probe_interval: Duration::from_millis(100),
+            backoff: Duration::from_millis(20),
+        },
+        RestartBudget::standard(),
+    )
+}
+
 /// How many restarts a child gets, and when they are given back.
 #[derive(Debug, Clone)]
 pub struct RestartBudget {

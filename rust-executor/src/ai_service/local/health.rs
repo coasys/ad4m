@@ -343,9 +343,7 @@ mod tests {
     use super::*;
     use crate::ai_service::local::registration::NEMO_SPEECH_ENDPOINT;
     use crate::ai_service::local::runtimes::{pid_file, write_pids};
-    use crate::ai_service::local::supervisor::{
-        ChildSpec, Readiness, RestartBudget, StopHandle, Supervised, Timing,
-    };
+    use crate::ai_service::local::supervisor::{Readiness, StopHandle};
     use crate::ai_service::local::test_support::{status_in, TEST_LOCK};
     use crate::ai_service::local::{ManagedPort, Running, RUNNING};
     use crate::secret::Secret;
@@ -559,24 +557,7 @@ mod tests {
         // The fake runtime does not listen itself: the test holds the port, so it answers.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let supervised = Supervised::start(
-            ChildSpec {
-                name: "fake".into(),
-                program: PathBuf::from("/bin/sh"),
-                args: vec!["-c".into(), "exec sleep 60".into()],
-                env: vec![],
-                cwd: dir.path().to_path_buf(),
-                port,
-                readiness: Readiness::Tcp,
-                log_file: dir.path().join("fake.log"),
-            },
-            Timing {
-                start_timeout: Duration::from_secs(5),
-                probe_interval: Duration::from_millis(100),
-                backoff: Duration::from_millis(20),
-            },
-            RestartBudget::standard(),
-        );
+        let supervised = supervisor::fake_runtime(dir.path(), port, Duration::from_secs(5));
         let first = supervised
             .wait_until_settled(Duration::from_secs(10))
             .await
