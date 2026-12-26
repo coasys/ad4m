@@ -844,3 +844,39 @@ async fn a_large_reply_logs_one_rpc_slow_warning_with_its_timings() {
     );
     socket.close().await;
 }
+
+/// A fast failed call gets one `rpc.error` line at info. Its method is the caller's own text,
+/// also for a method that does not exist, so the line holds at most 64 bytes of it. One
+/// connection writes at most 60 such lines a minute; the window and the `suppressed` count
+/// are pinned by `ws_rpc::size_trigger_tests::rpc_error_lines_per_minute`.
+#[tokio::test]
+async fn failed_calls_log_short_rpc_error_lines_up_to_the_limit() {
+    use crate::call_diag::capture;
+    let mut socket = Socket::open_with_handlers(HandlerMap::new()).await;
+    let conn = format!("conn={}", socket.connection_id);
+
+    let method = format!("test.{}", "x".repeat(500));
+    for i in 0..61 {
+        socket.send(json!({ "id": format!("e{i}"), "type": method }));
+    }
+    for i in 0..61 {
+        let reply = socket.reply(&format!("e{i}")).await;
+        assert!(reply["error"]["code"].is_number(), "{reply}");
+    }
+
+    let lines = capture::lines("rpc.error", &[&conn]);
+    assert_eq!(lines.len(), 60, "call 61 of the minute writes no line");
+    let line = &lines[0];
+    assert_eq!(line.level, log::Level::Info);
+    capture::assert_format(&line.line);
+    let field = |key| capture::field(&line.line, key).unwrap_or_else(|| panic!("no {key}"));
+    let logged = field("method");
+    assert_eq!(logged.len(), 64, "{logged}");
+    assert!(
+        logged.starts_with("test.xxx") && logged.ends_with("..."),
+        "{logged}"
+    );
+    assert_eq!(field("reason"), "error");
+    assert!(field("outcome").starts_with("error:"), "{}", line.line);
+    socket.close().await;
+}

@@ -157,7 +157,10 @@ same fields as **`rpc.error`** at **info**, with `reason=error` and `outcome=err
 (499 cancelled, 504 past the query deadline, and so on), so a fast cancelled or refused
 read leaves a trace. A slow failed call stays one `rpc.slow` line; its `outcome` shows
 the error. The line holds no error message, query text or values. No info line is
-written for a call that succeeds. `kind=response` is an ordinary
+written for a call that succeeds. A caller can make a call fail at will, so one
+connection writes at most 60 `rpc.error` lines a minute. The rest are counted, and the
+next line written carries the count as `suppressed=<n>`. The `method` field of both
+lines holds at most 64 bytes, because a caller can send any name. `kind=response` is an ordinary
 reply; `kind=initial` is a live-query opening reply. Sizes are serialized UTF-8
 wire-envelope bytes, not just the embedded result JSON.
 

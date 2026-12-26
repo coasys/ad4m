@@ -190,6 +190,21 @@ pub(crate) struct ConnStats {
     /// Arrival time of each ping whose pong is still queued, and the bytes written by then.
     /// Pongs leave in the order their pings came: the queue is one FIFO.
     pings: std::sync::Mutex<std::collections::VecDeque<(Instant, u64)>>,
+    /// The connection's `rpc.error` lines in the current minute (see [`ConnStats::error_line`]).
+    errors: std::sync::Mutex<ErrorLines>,
+}
+
+/// How many `rpc.error` lines one connection writes in a minute. A caller can make a call
+/// fail at will, so a client in a retry loop would otherwise fill the host's log.
+const RPC_ERROR_LINES_PER_MINUTE: u32 = 60;
+
+/// One connection's `rpc.error` lines: when the current minute started, the lines written in
+/// it, and the lines suppressed since the last line written.
+#[derive(Debug, Default)]
+struct ErrorLines {
+    minute: Option<Instant>,
+    written: u32,
+    suppressed: u64,
 }
 
 /// The reply to an app-level ping, as the reader queues it.
@@ -222,6 +237,26 @@ impl ConnStats {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back((at, bytes));
+    }
+
+    /// Whether a failed call at `now` may write its `rpc.error` line: at most
+    /// [`RPC_ERROR_LINES_PER_MINUTE`] in each minute. `Some(n)`: yes, and `n` lines were
+    /// suppressed since the last one written. `None`: the line is suppressed and counted.
+    fn error_line(&self, now: Instant) -> Option<u64> {
+        let mut lines = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        let new_minute = lines
+            .minute
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(60));
+        if new_minute {
+            lines.minute = Some(now);
+            lines.written = 0;
+        }
+        if lines.written >= RPC_ERROR_LINES_PER_MINUTE {
+            lines.suppressed += 1;
+            return None;
+        }
+        lines.written += 1;
+        Some(std::mem::take(&mut lines.suppressed))
     }
 
     /// The pong of the oldest ping left the writer now: log it when it was late, with the
@@ -898,6 +933,7 @@ impl Connection {
         let origin = self.origin.clone();
         let inflight = self.inflight.clone();
         let session_over = self.session_over.clone();
+        let stats = self.stats.clone();
         let tx = tx.clone();
         let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
         while calls.try_join_next().is_some() {}
@@ -1003,11 +1039,17 @@ impl Connection {
             let response = response.to_string();
             let done = Instant::now();
             let total = done.saturating_duration_since(received);
-            if let Some((level, event, reason)) = rpc_event(total, response.len(), &outcome) {
+            let line = rpc_event(total, response.len(), &outcome).and_then(|(level, event, reason)| {
+                let suppressed = if event == "rpc.error" { stats.error_line(done)? } else { 0 };
+                Some((level, event, reason, suppressed))
+            });
+            if let Some((level, event, reason, suppressed)) = line {
                 let (queued_ms, handler_ms, total_ms) =
                     rpc_timing(received, handler_started.get().copied(), done);
                 let mut fields = vec![
-                    ("method", msg_type), ("did", caller_label(&base_ctx)),
+                    // The caller's own text, also for a method that does not exist.
+                    ("method", crate::call_diag::model::bounded(&msg_type, 64)),
+                    ("did", caller_label(&base_ctx)),
                     ("conn", base_ctx.connection_id.clone().unwrap_or_default()),
                     ("origin", origin), ("reason", reason.to_string()),
                     ("kind", if opens_live_query { "initial" } else { "response" }.into()),
@@ -1015,6 +1057,9 @@ impl Connection {
                     ("total_ms", total_ms.to_string()), ("response_bytes", response.len().to_string()),
                     ("outcome", outcome),
                 ];
+                if suppressed > 0 {
+                    fields.push(("suppressed", suppressed.to_string()));
+                }
                 fields.extend(model_fields);
                 // Where the store's share went: the SPARQL queries the call awaited (the
                 // `query_timing` debug log has their text).
@@ -1084,6 +1129,21 @@ mod size_trigger_tests {
             rpc_event(SLOW_RPC + Duration::from_nanos(1), 10, "error:504"),
             Some((log::Level::Warn, "rpc.slow", "slow"))
         );
+    }
+
+    #[test]
+    fn rpc_error_lines_per_minute() {
+        let stats = ConnStats::default();
+        let start = Instant::now();
+        for _ in 0..RPC_ERROR_LINES_PER_MINUTE {
+            assert_eq!(stats.error_line(start), Some(0));
+        }
+        // The rest of the minute is counted, not written.
+        assert_eq!(stats.error_line(start + Duration::from_secs(30)), None);
+        assert_eq!(stats.error_line(start + Duration::from_secs(59)), None);
+        // The next minute's first line carries the count, and the count starts again.
+        assert_eq!(stats.error_line(start + Duration::from_secs(60)), Some(2));
+        assert_eq!(stats.error_line(start + Duration::from_secs(61)), Some(0));
     }
 }
 
