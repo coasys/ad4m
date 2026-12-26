@@ -597,6 +597,81 @@ async fn apply_template_publishes_as_the_calling_session() {
         .await;
 }
 
+/// The key order of `templateData` must not matter: the map is sorted before it
+/// is applied and before it lands in `templateAppliedParams`, so the same
+/// entries in another order publish the same bundle, address and meta.
+#[tokio::test]
+async fn apply_template_sorts_the_template_data_keys() {
+    crate::test_utils::setup_wallet();
+    crate::test_utils::setup_agent();
+    let languages = TestLanguageLanguage::install().await;
+    let apply = |template_data: Value| {
+        json!({
+            "sourceLanguageHash": languages.template_address,
+            "templateData": template_data.to_string(),
+        })
+    };
+
+    let in_order = call(
+        "language.applyTemplate",
+        apply(json!({ "name": "templated", "uid": "u" })),
+        operator_session(),
+    )
+    .await
+    .expect("applyTemplate accepts template data in key order");
+    let in_order_meta = call(
+        "language.meta",
+        json!({ "address": in_order["address"] }),
+        operator_session(),
+    )
+    .await
+    .expect("the in-order copy was published");
+
+    let reversed = call(
+        "language.applyTemplate",
+        apply(json!({ "uid": "u", "name": "templated" })),
+        operator_session(),
+    )
+    .await
+    .expect("applyTemplate accepts the same keys in reverse order");
+    let reversed_meta = call(
+        "language.meta",
+        json!({ "address": reversed["address"] }),
+        operator_session(),
+    )
+    .await
+    .expect("the reversed copy was published");
+
+    assert_eq!(
+        in_order["address"], reversed["address"],
+        "the key order of the template data changed the templated bundle"
+    );
+    assert_eq!(
+        in_order_meta["templateAppliedParams"],
+        json!("{\"name\":\"templated\",\"uid\":\"u\"}")
+    );
+    assert_eq!(
+        in_order_meta["templateAppliedParams"], reversed_meta["templateAppliedParams"],
+        "the key order of the template data changed templateAppliedParams"
+    );
+
+    let source = call(
+        "language.source",
+        json!({ "address": reversed["address"] }),
+        operator_session(),
+    )
+    .await
+    .expect("the published source is readable");
+    assert!(
+        source.as_str().unwrap().contains("const uid = \"u\""),
+        "{source}"
+    );
+
+    languages
+        .uninstall(&[reversed["address"].as_str().unwrap()])
+        .await;
+}
+
 /// `language.applyTemplateLocal` templates on this machine only: the templated
 /// language saves and loads, but nothing reaches the language language — the
 /// template data may hold a secret (an Acorn project passphrase).

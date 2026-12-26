@@ -1690,18 +1690,7 @@ impl LanguageController {
         let mut source_lines: Vec<String> = source_language.split('\n').map(String::from).collect();
 
         // Sort template_data keys (equivalent to JS orderObject)
-        let sorted_data: serde_json::Map<String, JsonValue> = {
-            let mut keys: Vec<String> = template_data.keys().cloned().collect();
-            keys.sort();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                if let Some(val) = template_data.remove(&key) {
-                    sorted.insert(key, val);
-                }
-            }
-            sorted
-        };
-        template_data = sorted_data;
+        template_data.sort_keys();
 
         // Read and template Holochain DNA
         let templating = span("applyTemplate.dna");
@@ -1716,18 +1705,7 @@ impl LanguageController {
         }
 
         // Re-sort after potentially adding "happ"
-        let sorted_data: serde_json::Map<String, JsonValue> = {
-            let mut keys: Vec<String> = template_data.keys().cloned().collect();
-            keys.sort();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                if let Some(val) = template_data.remove(&key) {
-                    sorted.insert(key, val);
-                }
-            }
-            sorted
-        };
-        template_data = sorted_data;
+        template_data.sort_keys();
 
         // Apply template data to source lines
         Self::apply_template_data(&mut source_lines, &template_data);
@@ -1848,18 +1826,7 @@ impl LanguageController {
         }
 
         // Sort template_data keys (equivalent to JS orderObject)
-        let sorted_data: serde_json::Map<String, JsonValue> = {
-            let mut keys: Vec<String> = template_data.keys().cloned().collect();
-            keys.sort();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                if let Some(val) = template_data.remove(&key) {
-                    sorted.insert(key, val);
-                }
-            }
-            sorted
-        };
-        template_data = sorted_data;
+        template_data.sort_keys();
 
         Self::apply_template_data(&mut source_lines, &template_data);
 
