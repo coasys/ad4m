@@ -25,6 +25,8 @@ use crate::db::Ad4mDb;
 
 const DID: &str = "did:test:tenant-1";
 const ACCOUNT: &str = "acc-1";
+/// The executor instance of [`ACCOUNT`] in the Worker's `hosted_executors` table.
+const INSTANCE: &str = "acme-1";
 
 fn kill_group(child: &Child) {
     if let Some(pid) = child.id() {
@@ -60,9 +62,11 @@ struct Worker {
     state: tempfile::TempDir,
     port: u16,
     control: u16,
+    /// The Worker's `EXECUTOR_TOKEN_KEY`: a throwaway, the same for every start of one ledger.
+    token_key: String,
+    /// The instance token of [`INSTANCE`], minted by the harness script at the seed: the
+    /// executor's `internal_api_token`.
     token: String,
-    /// Only the harness script's own Worker binding wants it; the sync neither sends nor signs.
-    hmac: String,
     child: Option<Child>,
     http: reqwest::Client,
 }
@@ -74,15 +78,19 @@ impl Worker {
             state: tempfile::tempdir().unwrap(),
             port: free_port(),
             control: free_port(),
-            token: secret(),
-            hmac: secret(),
+            token_key: secret(),
+            token: String::new(),
             child: None,
             http: reqwest::Client::new(),
         };
         worker.spawn().await;
-        worker
-            .control_post("seed", json!({"did": DID, "accountId": ACCOUNT}))
+        let seeded = worker
+            .control_post(
+                "seed",
+                json!({"did": DID, "accountId": ACCOUNT, "instance": INSTANCE}),
+            )
             .await;
+        worker.token = seeded["token"].as_str().unwrap().to_string();
         worker
     }
 
@@ -99,8 +107,7 @@ impl Worker {
             .arg(self.state.path())
             .args(["--port", &self.port.to_string()])
             .args(["--control-port", &self.control.to_string()])
-            .env("SERVICE_TOKEN", &self.token)
-            .env("SERVICE_HMAC_SECRET", &self.hmac)
+            .env("EXECUTOR_TOKEN_KEY", &self.token_key)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             // Its own process group: Miniflare starts workerd as a child, and the whole group
@@ -139,7 +146,7 @@ impl Worker {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    async fn control_post(&self, path: &str, body: Value) {
+    async fn control_post(&self, path: &str, body: Value) -> Value {
         let reply = self
             .http
             .post(format!("http://127.0.0.1:{}/{path}", self.control))
@@ -148,6 +155,7 @@ impl Worker {
             .await
             .unwrap();
         assert!(reply.status().is_success(), "{:?}", reply.text().await);
+        reply.json().await.unwrap()
     }
 
     /// A top-up the platform made for the account.

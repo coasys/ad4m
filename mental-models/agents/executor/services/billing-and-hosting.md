@@ -85,7 +85,7 @@ Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled
 - [cli/src/unyt.rs](../../../../cli/src/unyt.rs): `ad4m unyt …`, the hosting-index client.
 - [rust-executor/src/api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): `check_credits`, `reserve_credits`; [rust-executor/src/api/ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs): `ai_prompt` and `ai_embed` call `check_credits` before they run a model.
 - [rust-executor/src/usage/mod.rs](../../../../rust-executor/src/usage/mod.rs): the sync loop, the wire types, the key, the micro conversion, the signature and the retries.
-- [scripts/usage-billing/billing-worker.mjs](../../../../scripts/usage-billing/billing-worker.mjs): runs the platform's real billing Worker locally for the usage tests.
+- [scripts/usage-billing/billing-worker.mjs](../../../../scripts/usage-billing/billing-worker.mjs): runs the platform's real billing Worker locally for the usage tests, with a throwaway `EXECUTOR_TOKEN_KEY`; its seed adds the account's `hosted_executors` row and returns the instance token the tests use as the executor's `internal_api_token`.
 - [rust-executor/src/api/hosting_ws.rs](../../../../rust-executor/src/api/hosting_ws.rs): `hosting.*` RPC.
 - [rust-executor/src/api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): free hosting and host-rate RPC.
 - [rust-executor/src/perspectives/perspective_instance.rs](../../../../rust-executor/src/perspectives/perspective_instance.rs): billing on link writes.

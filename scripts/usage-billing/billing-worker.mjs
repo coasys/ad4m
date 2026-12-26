@@ -6,18 +6,20 @@
 //
 //   node billing-worker.mjs --platform <repo> --state <dir> --port <n> --control-port <n>
 //
-// The secrets come from the environment (the test makes throwaway values):
-//   SERVICE_TOKEN, SERVICE_HMAC_SECRET  (each at least 32 characters)
+// The secret comes from the environment (the test makes a throwaway value):
+//   EXECUTOR_TOKEN_KEY  (at least 32 characters; the Worker's key for instance tokens)
 //
 // D1 is persisted under <state> (`resourcePersistencePath`), so a stopped and restarted Worker keeps its ledger.
 // When the Worker listens, the script prints `READY` on stdout. A second, loopback-only
 // control server (the test's way to seed and to read the ledger) takes:
-//   POST /seed    {did, accountId}                    -> {ok: true}   (an active account)
+//   POST /seed    {did, accountId, instance}          -> {ok: true, token}   (an active account and its
+//                  `hosted_executors` row; `token` is the instance token, the executor's `internal_api_token`.
+//                  This script is the one place that mints it: `<instance>.<hex HMAC-SHA256(key, "ad4m-instance-token:" + instance)>`)
 //   POST /grant   {accountId, micro, key}             -> {ok: true}   (a top up, once per key)
 //   GET  /ledger  -> {usage: [...], usageEntries: [...], grants: [...], balances: [...]}
 //   POST /stop    -> stops Workers and exits
 
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -39,9 +41,15 @@ const platform = resolve(args.platform);
 const state = resolve(args.state);
 // Miniflare writes a `.wrangler` cache into the working folder; keep it in the state folder.
 process.chdir(state);
-const serviceToken = process.env.SERVICE_TOKEN;
-const hmacSecret = process.env.SERVICE_HMAC_SECRET;
-if (!serviceToken || !hmacSecret) throw new Error("SERVICE_TOKEN and SERVICE_HMAC_SECRET must be set");
+const tokenKey = process.env.EXECUTOR_TOKEN_KEY;
+// The Worker's MIN_SECRET_LENGTH (apps/api/src/service-auth.ts).
+if (!tokenKey || tokenKey.length < 32) throw new Error("EXECUTOR_TOKEN_KEY must be set (at least 32 characters)");
+
+/** The instance token the Worker accepts (apps/api/src/services/instance-token.ts). */
+function mintInstanceToken(instance) {
+  const mac = createHmac("sha256", tokenKey).update(`ad4m-instance-token:${instance}`).digest("hex");
+  return `${instance}.${mac}`;
+}
 
 const fromApi = createRequire(join(platform, "apps/api/package.json"));
 const fromLedger = createRequire(join(platform, "packages/ledger-core/package.json"));
@@ -124,8 +132,7 @@ const worker = {
     VOUCH_KEYS: throwawayDidKey(),
     SESSION_SIGNING_JWK: JSON.stringify(signingJwk),
     LEDGER_UNIT: "credit",
-    SERVICE_TOKEN: serviceToken,
-    SERVICE_HMAC_SECRET: hmacSecret,
+    EXECUTOR_TOKEN_KEY: tokenKey,
   },
 };
 
@@ -142,11 +149,13 @@ await mf.ready;
 
 const db = await mf.getD1Database("DB", "coasys-api");
 await db.batch(
-  statements(join(platform, "apps/api/migrations/0001_init.sql")).map((sql) => db.prepare(sql)),
+  ["0001_init.sql", "0002_executor_hosting.sql", "0003_billing.sql", "0004_executors.sql"].flatMap((file) =>
+    statements(join(platform, "apps/api/migrations", file)).map((sql) => db.prepare(sql)),
+  ),
 );
 
-/** Seeds an active account; safe to call twice. */
-async function seed({ did, accountId }) {
+/** Seeds an active account and its executor instance; safe to call twice. Returns the instance token. */
+async function seed({ did, accountId, instance }) {
   await db
     .prepare(
       `INSERT OR IGNORE INTO accounts (id, did, status, plan_id, terms_version, terms_accepted_at, created_at, updated_at)
@@ -154,6 +163,14 @@ async function seed({ did, accountId }) {
     )
     .bind(accountId, did)
     .run();
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO hosted_executors (account_id, instance, host, state, created_at, updated_at)
+       VALUES (?, ?, 'local', 'active', 1, 1)`,
+    )
+    .bind(accountId, instance)
+    .run();
+  return mintInstanceToken(instance);
 }
 
 /** A top up the platform made. The ledger counts a key once. */
@@ -198,7 +215,7 @@ const control = createServer(async (req, res) => {
     const url = new URL(req.url, "http://control");
     let reply = { ok: true };
     if (req.method === "POST" && url.pathname === "/seed") {
-      await seed(JSON.parse(await body(req)));
+      reply = { ok: true, token: await seed(JSON.parse(await body(req))) };
     } else if (req.method === "POST" && url.pathname === "/grant") {
       await grant(JSON.parse(await body(req)));
     } else if (req.method === "GET" && url.pathname === "/ledger") {
