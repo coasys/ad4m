@@ -44,7 +44,11 @@ mod classes;
 mod gate;
 mod write;
 
-pub(crate) use accept::{accept_interpretation, list_overlays, reject_interpretation, OverlayView};
+#[cfg(test)]
+pub(crate) use accept::OVERLAY_ADOPTED_PRED;
+pub(crate) use accept::{
+    accept_interpretation, adopt_interpretation, list_overlays, reject_interpretation, OverlayView,
+};
 pub use classes::InterpretationRunCursor;
 pub(crate) use classes::{
     ensure_interpretation_overlay_classes, mint_interpretation_run, InterpretationRunMeta,
@@ -302,6 +306,16 @@ pub(crate) async fn apply_with_overlay(
     }
 
     // Phase 2: apply the gated real ops (own batch, atomic).
+    // The class is named by its registered IRI: the pass's short label resolves
+    // by local name over every registered class.
+    for op in &mut real_ops {
+        match op {
+            InterpretationOp::Create { class, .. } | InterpretationOp::Update { class, .. } => {
+                *class = super::registered_class(class, shapes);
+            }
+            InterpretationOp::AddLinks { .. } => {}
+        }
+    }
     super::apply_interpretation_ops(perspective, &real_ops, context).await?;
 
     // Phase 3: mint the run + write the overlays.

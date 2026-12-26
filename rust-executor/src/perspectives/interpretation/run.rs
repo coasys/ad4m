@@ -1,12 +1,13 @@
 use super::dedup::semantic_embedding_model;
 use super::existing_budget::{existing_for_prompt, Compact};
 use super::{
-    apply_with_overlay, build_interpretation_input_showing, build_speaker_name_map, class_label,
+    adopt_interpretation, apply_with_overlay, auto_created_bases,
+    build_interpretation_input_showing, build_speaker_name_map, class_label,
     ensure_interpretation_task_for_model, existing_instance_context, existing_relation_links,
     identity_property, mint_scope_parents, normalize_identity, parse_interpretation_output,
-    plan_interpretation_ops_resolved, resolve_already_present_with_strategy, DedupStrategy,
-    ExistingInstances, ExistingLinks, InterpretationOp, InterpretationOutput,
-    InterpretationRunCursor, TranscriptTurn,
+    plan_interpretation_ops_resolved, registered_class, resolve_already_present_with_strategy,
+    retain_offered_ops, AdoptionPlan, DedupStrategy, ExistingInstances, ExistingLinks,
+    InterpretationOp, InterpretationOutput, InterpretationRunCursor, TranscriptTurn,
 };
 use crate::agent::AgentContext;
 use crate::ai_service::harness::flow_propose::{FlowProposalBuffer, FlowTransitionProposeProvider};
@@ -21,7 +22,7 @@ use crate::perspectives::model_query::types::{ModelShape, Scope};
 use crate::perspectives::perspective_instance::{PerspectiveInstance, SubjectClassOption};
 use crate::types::LinkStatus;
 use anyhow::Context;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Max attempts for [`retry_interpretation_parse`]. Mirrors Flux's `LLMutils`
@@ -205,9 +206,12 @@ pub async fn strip_noop_updates(
         // row for this base.
         let props: Vec<&str> = values.keys().map(String::as_str).collect();
         let query = serde_json::json!({ "properties": props }).to_string();
-        let result_json = perspective.model_query(class, &query).await.map_err(|e| {
-            anyhow::anyhow!("strip_noop_updates: model_query({class}) failed: {e:#}")
-        })?;
+        let result_json = perspective
+            .model_query(&registered_class(class, shapes), &query)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("strip_noop_updates: model_query({class}) failed: {e:#}")
+            })?;
         let result: serde_json::Value = serde_json::from_str(&result_json).map_err(|e| {
             anyhow::anyhow!("strip_noop_updates: bad model_query result for {class}: {e:#}")
         })?;
@@ -774,6 +778,13 @@ pub(super) async fn run_interpretation_once(
     mint_scope_parents(mint_scopes)?;
     // The task row `prompt` reads (see `ensure_interpretation_task_for_model`).
     let task = ensure_interpretation_task_for_model(model_override)?;
+    // The adoption rules: a `never` kind is not offered, an `auto` kind is adopted.
+    let adoption = AdoptionPlan::resolve(perspective, shapes).await;
+    if adoption.shapes.is_empty() && !shapes.is_empty() {
+        return finish_without_offered_kinds(perspective, &task, context, cursor, mint_scopes)
+            .await;
+    }
+    let shapes = adoption.shapes.as_slice();
     let interpretation_started = std::time::Instant::now();
     let class_names: Vec<String> = shapes
         .iter()
@@ -1066,6 +1077,7 @@ pub(super) async fn run_interpretation_once(
             perspective,
             shapes,
             ops,
+            &adoption.auto_classes,
             &task,
             run_id,
             ran_at,
@@ -1114,6 +1126,37 @@ pub(super) async fn run_interpretation_once(
             Err(e)
         }
     }
+}
+
+/// The end of a pass whose every kind is `never`: nothing is offered, so the
+/// model is not asked. The pass still consumes its turns when an
+/// auto-processor cursor names them.
+async fn finish_without_offered_kinds(
+    perspective: &mut PerspectiveInstance,
+    task: &crate::types::AITask,
+    context: &AgentContext,
+    cursor: Option<&InterpretationRunCursor>,
+    mint_scopes: &[Scope],
+) -> anyhow::Result<InterpretationOutcome> {
+    log::info!("interpretation: every class is `never`, the model is not asked");
+    let bases = apply_with_overlay(
+        perspective,
+        &[],
+        Vec::new(),
+        task,
+        uuid::Uuid::new_v4().to_string(),
+        chrono::Utc::now().timestamp_millis().to_string(),
+        context,
+        cursor,
+        None,
+        mint_scopes,
+    )
+    .await?;
+    Ok(InterpretationOutcome {
+        bases,
+        debug: None,
+        flow_proposals: Vec::new(),
+    })
 }
 
 /// The subjects whose live flows go into an interpretation prompt: the ids of
@@ -1171,6 +1214,7 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     perspective: &mut PerspectiveInstance,
     shapes: &[ModelShape],
     ops: Vec<InterpretationOp>,
+    auto_classes: &HashSet<String>,
     task: &crate::types::AITask,
     run_id: String,
     ran_at: String,
@@ -1186,6 +1230,9 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
     // scoped to *created* instances (design §10 v1), and the returned
     // `bases` mix created and updated indistinguishably.
     let created = crate::perspectives::flow_spawn::created_bases_of(&ops);
+    let adopted = auto_created_bases(&ops, auto_classes);
+    // The `run` link of every overlay this pass staged (`mint_interpretation_run`).
+    let run_uri = format!("ad4m://interp/run/{run_id}");
     let bases = apply_with_overlay(
         perspective,
         shapes,
@@ -1199,6 +1246,15 @@ pub(crate) async fn apply_ops_and_run_flow_passes(
         mint_scopes,
     )
     .await?;
+
+    // An `auto` kind's new records are kept at once, before the flow passes read them.
+    for base in &adopted {
+        // The batch and cursor are written already: a failure leaves the record a
+        // normal suggestion and must not end the pass before the flow passes.
+        if let Err(e) = adopt_interpretation(perspective, base, &run_uri, context).await {
+            log::warn!("interpretation: '{base}' stays a suggestion, adopting it failed: {e:#}");
+        }
+    }
 
     let spawned = crate::perspectives::flow_spawn::run_flow_spawn_pass(
         perspective,
@@ -1358,6 +1414,13 @@ pub async fn run_interpretation_with_harness_and_model(
     // configured — the harness pass is just a different loop, not a
     // different LLM identity.
     let task = ensure_interpretation_task_for_model(model_override)?;
+    // Same adoption rules as the single-shot path.
+    let adoption = AdoptionPlan::resolve(perspective, shapes).await;
+    if adoption.shapes.is_empty() && !shapes.is_empty() {
+        return finish_without_offered_kinds(perspective, &task, context, cursor, mint_scopes)
+            .await;
+    }
+    let shapes = adoption.shapes.as_slice();
 
     // Same existing-instance snapshot as the single-shot path: goes into the
     // prompt so the LLM has context (and can name existing `id`s in
@@ -1405,19 +1468,9 @@ pub async fn run_interpretation_with_harness_and_model(
         Some(shown.counts(dedup_on_drain)),
     );
 
-    // Build per-class propose shapes from the perspective's SHACL classes,
-    // filtered to the class-name set the caller passed as `shapes`. Any
-    // class in `shapes` that isn't a registered SHACL subject class is
-    // skipped — the propose-write surface only makes sense for classes
-    // with constructors + setters.
-    let all_shacl_classes = crate::mcp::shacl::load_classes(perspective).await;
-    let requested_class_names: HashMap<String, ()> = shapes
+    let offered_classes = offered_shacl_classes(perspective, shapes).await;
+    let propose_shapes: Vec<_> = offered_classes
         .iter()
-        .map(|s| (class_label(&s.target_class, shapes), ()))
-        .collect();
-    let propose_shapes: Vec<_> = all_shacl_classes
-        .iter()
-        .filter(|c| requested_class_names.contains_key(&c.name))
         .map(class_propose_shape_from_shacl)
         .collect();
 
@@ -1456,11 +1509,6 @@ pub async fn run_interpretation_with_harness_and_model(
     // overlay) and never touched `extintention_propose_create`. Filtering
     // down to the ~2 classes × ~3 read verbs the pass actually needs
     // forces the LLM through the propose-write wrappers below.
-    let offered_classes: Vec<_> = all_shacl_classes
-        .iter()
-        .filter(|c| requested_class_names.contains_key(&c.name))
-        .cloned()
-        .collect();
     let ad4m_filtered: Arc<dyn ToolProvider> = Arc::new(FilteredProvider::new(
         ad4m_bound,
         offered_class_tools(&offered_classes),
@@ -1540,7 +1588,8 @@ pub async fn run_interpretation_with_harness_and_model(
     // Drain the buffered ops. When `dedup_on_drain` is active (auto-processor
     // path), collapse duplicate Creates and filter stale AddLinks before
     // handing off to the overlay gate.
-    let ops = buffer.drain();
+    // The tools offer only the kinds in `shapes`; an op of any other kind is dropped.
+    let ops = retain_offered_ops(buffer.drain(), shapes);
     let ops = if dedup_on_drain {
         dedup_ops_against_existing(ops, &existing_ctx, shapes, &existing_links)
     } else {
@@ -1570,6 +1619,7 @@ pub async fn run_interpretation_with_harness_and_model(
         perspective,
         shapes,
         ops,
+        &adoption.auto_classes,
         &task,
         run_id,
         ran_at,
@@ -1598,6 +1648,33 @@ pub async fn run_interpretation_with_harness_and_model(
         debug: None,
         flow_proposals,
     })
+}
+
+/// The SHACL classes a harness pass offers for `shapes`: each loaded by its
+/// own target class IRI and named by its pass label. A bare name reads the
+/// class with the least IRI, which can be a namesake the adoption rules
+/// removed. A class whose label is its IRI (two offered classes share the
+/// name) is not offered, since an IRI is no tool name. A class in `shapes`
+/// with no stored SHACL shape is skipped.
+async fn offered_shacl_classes(
+    perspective: &PerspectiveInstance,
+    shapes: &[ModelShape],
+) -> Vec<crate::mcp::shacl::ShaclClass> {
+    let mut offered = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let label = class_label(&shape.target_class, shapes);
+        if label != super::graph::class_local_name(&shape.target_class) {
+            continue;
+        }
+        if let Some(mut class) =
+            crate::mcp::shacl::load_class(perspective, &shape.target_class).await
+        {
+            class.name_lower = label.to_lowercase();
+            class.name = label;
+            offered.push(class);
+        }
+    }
+    offered
 }
 
 /// Which AD4M tools a pass sees: the read tools generated for `offered` classes, by exact
@@ -2112,6 +2189,49 @@ mod tests {
     use crate::perspectives::interpretation::*;
     use crate::perspectives::interpretation_test_support::*;
     use crate::types::{AITask, Link};
+
+    /// With `a://Task` removed by its `never` rule and `b://Task` offered, the
+    /// harness offers `b://Task`'s schema under the label `Task`, not the
+    /// namesake's that the bare name reads.
+    #[tokio::test]
+    async fn the_harness_offers_the_kept_class_not_its_namesake() {
+        let (mut perspective, _, ctx) = setup_perspective_no_llm(&[]).await;
+        let task = |ns: &str, extra: &[&str]| -> crate::perspectives::shacl_parser::SHACLShape {
+            let mut properties = vec![serde_json::json!(
+                {"path": format!("{ns}title"), "name": "title", "max_count": 1}
+            )];
+            for name in extra {
+                properties.push(serde_json::json!(
+                    {"path": format!("{ns}{name}"), "name": name, "max_count": 1}
+                ));
+            }
+            serde_json::from_value(serde_json::json!({
+                "target_class": format!("{ns}Task"),
+                "constructor_actions": [
+                    {"action": "addLink", "source": "this", "predicate": format!("{ns}kind"),
+                     "target": format!("{ns}task")}
+                ],
+                "properties": properties,
+            }))
+            .unwrap()
+        };
+        perspective
+            .register_shapes(vec![task("a://", &[]), task("b://", &["done"])], &ctx)
+            .await
+            .unwrap();
+        let kept = (*perspective.get_shape("b://Task").unwrap()).clone();
+
+        let offered = offered_shacl_classes(&perspective, &[kept]).await;
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "Task");
+        let mut names: Vec<_> = offered[0]
+            .properties
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["done", "title"]);
+    }
 
     #[tokio::test]
     async fn strip_noop_updates_drops_same_value_upsert_keeps_real_change() {
@@ -2732,6 +2852,7 @@ mod tests {
             p,
             shapes,
             ops,
+            &HashSet::new(),
             &tail_task(),
             uuid::Uuid::new_v4().to_string(),
             "1700000000000".to_string(),
