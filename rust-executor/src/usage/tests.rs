@@ -452,7 +452,7 @@ fn with_no_url_nothing_runs() {
 #[test]
 fn a_url_without_the_executors_token_is_an_error_that_names_it() {
     let mut config = Ad4mConfig::unprepared();
-    config.usage_service_url = Some("http://billing.test".into());
+    config.billing_url = Some("http://billing.test".into());
     let error = UsageSettings::from_config(&config).err().unwrap();
     assert!(error.contains("internal_api_token"), "{error}");
     // `start` logs it and runs nothing: it would panic on `rt::spawn` if it tried to run.

@@ -37,7 +37,7 @@
 //! per-instance token, which the node's supervisor gave it. The platform takes the account from
 //! the instance, so the body names none.
 //!
-//! With `usage.service_url` or the token unset nothing here runs.
+//! With `billing_url` or the token unset nothing here runs.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -113,8 +113,6 @@ pub enum UsageReply {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct UsageConfigSection {
-    /// The billing service's base URL. Unset: no sync.
-    pub service_url: Option<String>,
     /// Seconds between syncs; default [`DEFAULT_INTERVAL_SECS`].
     pub interval_secs: Option<u64>,
 }
@@ -129,10 +127,10 @@ pub struct UsageSettings {
 }
 
 impl UsageSettings {
-    /// `Ok(None)` when `usage_service_url` is unset. `Err` says so when it is set without the
+    /// `Ok(None)` when `billing_url` is unset. `Err` says so when it is set without the
     /// executor's `internal_api_token`.
     pub fn from_config(config: &Ad4mConfig) -> Result<Option<Self>, String> {
-        let Some(url) = config.usage_service_url.clone() else {
+        let Some(url) = config.billing_url.clone() else {
             return Ok(None);
         };
         Ok(Some(UsageSettings {
@@ -358,7 +356,7 @@ impl Syncer {
     }
 }
 
-/// Starts the sync loop when `usage_service_url` is set. Without it, does nothing. A config that
+/// Starts the sync loop when `billing_url` is set. Without it, does nothing. A config that
 /// sets the URL without the executor's `internal_api_token` is logged once as an error and
 /// leaves the executor without sync.
 pub fn start(config: &Ad4mConfig) {

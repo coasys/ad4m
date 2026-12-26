@@ -535,7 +535,7 @@ pub async fn run(mut config: Ad4mConfig) -> JoinHandle<Result<(), AnyError>> {
     crate::config::set_global_config(config.clone());
 
     // Sync the compute log with the platform's billing service, when the config names one.
-    // Without `usage_service_url` this does nothing.
+    // Without `billing_url` this does nothing.
     crate::usage::start(&config);
 
     // Initialise the wallet backend based on config.

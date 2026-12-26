@@ -210,9 +210,10 @@ pub struct Ad4mConfig {
     /// DID of the cascade node that takes redirected joins first. Unset:
     /// the least-loaded node.
     pub sfu_preferred_node: Option<String>,
-    /// `usage.service_url`: the platform billing service this executor syncs its compute log
-    /// with. Unset: no sync, the executor as it was.
-    pub usage_service_url: Option<String>,
+    /// Base URL of the platform's billing service (env `BILLING_URL`, config file `billing_url`):
+    /// where this executor syncs its compute log, with `internal_api_token` as bearer. Unset: no
+    /// sync, the executor as it was.
+    pub billing_url: Option<String>,
     /// `usage.interval_secs`: seconds between syncs. Unset: 60.
     pub usage_interval_secs: Option<u64>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
@@ -341,6 +342,11 @@ impl Ad4mConfig {
         }
         if self.internal_api_token.is_none() {
             self.internal_api_token = Secret::non_empty(std::env::var("INTERNAL_API_TOKEN").ok());
+        }
+        if self.billing_url.is_none() {
+            self.billing_url = std::env::var("BILLING_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
         }
 
         // Validate shared-backend URLs use HTTPS (or approved local addresses)
@@ -842,7 +848,7 @@ impl Ad4mConfig {
             sfu_udp_port: None,
             sfu_public_addr: None,
             sfu_preferred_node: None,
-            usage_service_url: None,
+            billing_url: None,
             usage_interval_secs: None,
             identity_store_url: None,
             identity_store_keys: None,
