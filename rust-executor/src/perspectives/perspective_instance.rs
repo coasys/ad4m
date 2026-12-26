@@ -104,6 +104,9 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // The ordering entry for members just appended to a collection.
 mod order_appended;
+// Tests of ordered relations written one member at a time through the model API.
+#[cfg(test)]
+mod ordering_tests;
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
@@ -4070,7 +4073,13 @@ impl PerspectiveInstance {
             crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
 
         let agent_did = crate::agent::did();
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        // Newer than every entry already stored. An append or a save that landed
+        // on the same millisecond would otherwise tie with this one, and the
+        // tie is broken on `after`, not on the write that came last.
+        let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+            &current_entries,
+        );
 
         let entries = if current_entries.is_empty() {
             // No prior ordering: the first save on an ordered collection, or one
@@ -7854,7 +7863,7 @@ mod tests {
         );
     }
 
-    async fn setup() -> PerspectiveInstance {
+    pub(super) async fn setup() -> PerspectiveInstance {
         setup_wallet();
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
