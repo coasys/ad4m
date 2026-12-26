@@ -1074,6 +1074,7 @@ export class MeshManager {
      * fanout-only transport filter on receipt.
      */
     private sendFrom(peerId: string, slot: PeerSlot, message: CallBody): void {
+        this.log("→", this.describe(message), "→", peerId)
         this.publish(
             { v: CALL_PROTOCOL_VERSION, call: this.callId, to: peerId, ...message, ...this.stamp(slot) },
             { agentId: peerId },

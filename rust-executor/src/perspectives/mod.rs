@@ -212,6 +212,7 @@ pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     // wasm32: the boot bar's "restoring <space> (n of m)" — each task's index in the plan.
     #[cfg(target_arch = "wasm32")]
     let total = handles.len() as u32;
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     for (index, handle) in handles.into_iter().enumerate() {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = index;

@@ -141,6 +141,15 @@ fn register_owners_in_background(
     crate::rt::spawn(async move { perspective.update_local_agents().await });
 }
 
+/// The neighbourhood expression's address in a join URL. Join and recovery
+/// both read it here, so every URL form one accepts the other does too: the
+/// `neighbourhood://` scheme and the neighbourhood language's own address as
+/// scheme. A URL that does not parse is permanently invalid, unlike a fetch
+/// failure, which is transient.
+pub(crate) fn neighbourhood_address(url: &str) -> Result<String, AnyError> {
+    Ok(ExpressionRef::try_from(url.to_string())?.expression)
+}
+
 pub async fn install_neighbourhood_with_context(
     url: String,
     context: &crate::agent::AgentContext,
@@ -203,9 +212,8 @@ pub async fn install_neighbourhood_with_context(
         }
     }
 
-    let expression_ref = ExpressionRef::try_from(url.to_string())?;
     let neighbourhood_exp =
-        LanguageController::get_neighbourhood(expression_ref.expression).await?;
+        LanguageController::get_neighbourhood(neighbourhood_address(&url)?).await?;
     if neighbourhood_exp.is_none() {
         return Err(anyhow!("Could not find neighbourhood with URL {}", url));
     }
@@ -257,6 +265,23 @@ mod tests {
     use super::*;
     use crate::agent::AgentService;
     use crate::db::Ad4mDb;
+
+    /// Join and recovery read the address through one helper: the literal
+    /// `neighbourhood://` scheme and a language-address scheme both yield the
+    /// expression address; a URL with no scheme is permanently invalid.
+    #[test]
+    fn neighbourhood_address_accepts_both_scheme_forms_and_rejects_garbage() {
+        assert_eq!(
+            neighbourhood_address("neighbourhood://QmExpr").unwrap(),
+            "QmExpr"
+        );
+        assert_eq!(
+            neighbourhood_address("QmNhLanguageAddr://QmExpr").unwrap(),
+            "QmExpr"
+        );
+        assert!(neighbourhood_address("QmExpr").is_err());
+        assert!(neighbourhood_address("").is_err());
+    }
 
     /// Users joining one neighbourhood at the same moment each add an owner;
     /// none may be lost, in memory or in the database (staging, 16 Oct: one
