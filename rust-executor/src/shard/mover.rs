@@ -23,6 +23,7 @@ use super::rpc::ShardRpc;
 use crate::api::shard_ws::ShardStat;
 use crate::directory::client::DirectoryClient;
 use crate::directory::{DirectoryReply, DirectoryRequest, ShardState, ShardView};
+use crate::svc_kit::Backoff;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -34,7 +35,15 @@ const CALL_LIMIT: Duration = Duration::from_secs(60);
 const EXPORT_LIMIT: Duration = Duration::from_secs(600);
 /// The import pulls the archive, unpacks it and opens the store.
 const IMPORT_LIMIT: Duration = Duration::from_secs(1800);
-const DIRECTORY_DEADLINE_MS: u32 = 10_000;
+/// How long a call to the directory is sent again while the directory is not reachable (it was
+/// killed and starts again). The cleanup of a failed move must get through: a move left `moving`
+/// holds every call of the perspective, and nothing else ends it.
+const DIRECTORY_DEADLINE_MS: u32 = 30_000;
+const DIRECTORY_BACKOFF: Backoff = Backoff {
+    first_ms: 100,
+    max_ms: 1_000,
+    stable_run_ms: 5_000,
+};
 /// How long the release on the source is tried again after the finish.
 const RELEASE_RETRY: Duration = Duration::from_secs(120);
 
@@ -77,7 +86,7 @@ pub struct ShardMoveReport {
 impl Mover {
     async fn ask(&self, request: DirectoryRequest) -> Result<DirectoryReply, String> {
         self.directory
-            .send(request, DIRECTORY_DEADLINE_MS)
+            .send_retrying(request, DIRECTORY_DEADLINE_MS, &DIRECTORY_BACKOFF)
             .await
             .map_err(|e| e.to_string())
     }
@@ -213,18 +222,37 @@ impl Mover {
         };
         let prepare_ms = prepare.elapsed().as_millis() as u64;
 
-        let epoch = match self
+        let begun = self
             .ask(DirectoryRequest::BeginShardMove {
                 perspective: perspective.to_string(),
                 to: to.to_string(),
             })
-            .await?
-        {
-            DirectoryReply::Shard(view) => view.epoch,
+            .await;
+        let epoch = match begun {
+            Ok(DirectoryReply::Shard(view)) => view.epoch,
             other => {
-                let _ = self.reopen(&from, perspective).await;
-                let _ = self.abandon_on(to, perspective).await;
-                return Err(format!("begin the move of {perspective}: {other:?}"));
+                // Only a lost reply can hide a begun move (the directory was killed after it
+                // wrote the row): when the shard is then moving to `to`, this move began, and
+                // the epoch is the row's. A row left `moving` that nobody ends would hold the
+                // perspective's calls for good. A refusal began nothing: a shard moving to
+                // `to` then is another mover's.
+                let ours = match (&other, self.shard_of(perspective).await) {
+                    (Err(_), Ok(view))
+                        if view.state == ShardState::Moving
+                            && view.moving_to.as_deref() == Some(to) =>
+                    {
+                        Some(view.epoch)
+                    }
+                    _ => None,
+                };
+                match ours {
+                    Some(epoch) => epoch,
+                    None => {
+                        let _ = self.reopen(&from, perspective).await;
+                        let _ = self.abandon_on(to, perspective).await;
+                        return Err(format!("begin the move of {perspective}: {other:?}"));
+                    }
+                }
             }
         };
         let held = Instant::now();
@@ -286,6 +314,33 @@ impl Mover {
         }
         self.released(began, held, transfer, perspective, &from, to)
             .await
+    }
+
+    /// Ends a move that nobody runs any more (its mover died: the directory process with the
+    /// balancer in it, an operator's CLI): the source opens its gate, the target drops what it
+    /// holds, and the directory takes the shard back as `placed` on the source. Does nothing
+    /// when the shard is not `moving` at `epoch` any more. On an error the directory row is
+    /// left as it is, so that the next try runs the whole cleanup again.
+    pub async fn end_stale_move(&self, perspective: &str, epoch: u64) -> Result<bool, String> {
+        let view = self.shard_of(perspective).await?;
+        if view.state != ShardState::Moving || view.epoch != epoch {
+            return Ok(false);
+        }
+        self.reopen(&view.instance, perspective).await?;
+        if let Some(target) = &view.moving_to {
+            self.abandon_on(target, perspective).await?;
+        }
+        match self
+            .ask(DirectoryRequest::AbandonShardMove {
+                perspective: perspective.to_string(),
+                epoch,
+            })
+            .await?
+        {
+            DirectoryReply::Shard(_) => Ok(true),
+            // A move that finished meanwhile is not undone.
+            _ => Ok(false),
+        }
     }
 
     /// The last step of a move the directory has finished: the source lets go of the shard.
@@ -415,4 +470,43 @@ struct Transfer {
 
 fn ms(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+
+    /// The cleanup of a failed move asks the directory to abandon it. A directory that was
+    /// killed and starts again a moment later must still get that call: a move left `moving`
+    /// holds every call of the perspective for good.
+    #[tokio::test]
+    async fn a_call_to_a_directory_that_starts_again_gets_through() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let back = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let listener = TcpListener::bind(addr).await.unwrap();
+            let router = Router::new().route(
+                "/directory",
+                post(|| async { Json(serde_json::to_value(DirectoryReply::Ok).unwrap()) }),
+            );
+            let _ = axum::serve(listener, router).await;
+        });
+        let mover = Mover {
+            directory: DirectoryClient::new(&format!("http://{addr}"), "t"),
+            credentials: Arc::new(|_| String::new()),
+        };
+        let reply = mover
+            .ask(DirectoryRequest::AbandonShardMove {
+                perspective: "p".into(),
+                epoch: 1,
+            })
+            .await;
+        assert_eq!(reply, Ok(DirectoryReply::Ok));
+        back.abort();
+    }
 }

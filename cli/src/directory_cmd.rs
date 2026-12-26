@@ -57,6 +57,10 @@ pub struct DirectoryArgs {
     /// Milliseconds a moved perspective stays where it is.
     #[arg(long, default_value_t = 600_000)]
     pub balancer_cooldown_ms: u64,
+    /// Milliseconds a shard may stay `moving` before the balancer ends the move: its mover died
+    /// (this directory was killed while the balancer moved it). Longer than any move.
+    #[arg(long, default_value_t = 2_700_000)]
+    pub balancer_stale_move_ms: u64,
 }
 
 /// The balancer's config, or `None` when the balancer is off.
@@ -82,6 +86,7 @@ fn balancer_config(args: &DirectoryArgs) -> Result<Option<BalancerConfig>> {
             low: args.balancer_low,
         },
         cooldown: Duration::from_millis(args.balancer_cooldown_ms),
+        stale_move: Duration::from_millis(args.balancer_stale_move_ms),
     }))
 }
 

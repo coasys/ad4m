@@ -200,24 +200,47 @@ impl Drop for Backend {
 }
 
 struct Dir {
-    child: Child,
+    child: Mutex<Child>,
     port: u16,
     http: reqwest::Client,
     /// The lines the directory printed, when it was started with a balancer.
     lines: Arc<Mutex<Vec<String>>>,
-    _work: tempfile::TempDir,
+    extra: Vec<String>,
+    work: tempfile::TempDir,
 }
 
 impl Dir {
     /// A directory with `extra` arguments (the balancer's). Its output is kept in `lines`.
     fn start_with(extra: &[&str]) -> Dir {
         let work = tempfile::tempdir().unwrap();
-        let ports = work.path().join("ports.json");
+        let lines: Arc<Mutex<Vec<String>>> = Default::default();
+        let extra: Vec<String> = extra.iter().map(|a| a.to_string()).collect();
+        let (child, port) = Dir::spawn(work.path(), "127.0.0.1:0", &extra, &lines);
+        Dir {
+            child: Mutex::new(child),
+            port,
+            http: reqwest::Client::new(),
+            lines,
+            extra,
+            work,
+        }
+    }
+
+    /// Starts the directory process on `listen` over the database in `work`.
+    fn spawn(
+        work: &Path,
+        listen: &str,
+        extra: &[String],
+        lines: &Arc<Mutex<Vec<String>>>,
+    ) -> (Child, u16) {
+        let ports = work.join("ports.json");
+        let _ = std::fs::remove_file(&ports);
         let mut child = Command::new(EXECUTOR)
             .arg("directory")
             .arg("--db-path")
-            .arg(work.path().join("directory.sqlite"))
+            .arg(work.join("directory.sqlite"))
             .args(["--lease-ms", "3000"])
+            .args(["--listen", listen])
             .arg("--ports-file")
             .arg(&ports)
             .args(extra)
@@ -234,7 +257,6 @@ impl Dir {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("start the directory");
-        let lines: Arc<Mutex<Vec<String>>> = Default::default();
         if let Some(out) = child.stdout.take() {
             let sink = lines.clone();
             std::thread::spawn(move || {
@@ -247,13 +269,36 @@ impl Dir {
         let port = wait_for_file(&ports, "the directory", &mut child)["directory"]
             .as_u64()
             .unwrap() as u16;
-        Dir {
-            child,
-            port,
-            http: reqwest::Client::new(),
-            lines,
-            _work: work,
+        (child, port)
+    }
+
+    /// SIGKILLs the directory process and starts it again on the same port over the same
+    /// database; returns how long it was away.
+    fn kill_and_restart(&self) -> Duration {
+        let began = Instant::now();
+        {
+            let mut child = self.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        let listen = format!("127.0.0.1:{}", self.port);
+        let end = Instant::now() + Duration::from_secs(20);
+        // The port may take a moment to be free again.
+        let child = loop {
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Dir::spawn(self.work.path(), &listen, &self.extra, &self.lines)
+            }));
+            match attempt {
+                Ok((child, port)) => {
+                    assert_eq!(port, self.port, "the directory came back on another port");
+                    break child;
+                }
+                Err(e) if Instant::now() >= end => std::panic::resume_unwind(e),
+                Err(_) => std::thread::sleep(POLL),
+            }
+        };
+        *self.child.lock().unwrap() = child;
+        began.elapsed()
     }
 
     /// The balancer's decisions so far, oldest first.
@@ -272,15 +317,23 @@ impl Dir {
     }
 
     async fn gateway(&self, request: Value) -> Value {
-        let response = self
-            .http
-            .post(format!("{}/directory", self.url()))
-            .bearer_auth(GATEWAY_TOKEN)
-            .json(&request)
-            .timeout(DEADLINE)
-            .send()
-            .await
-            .expect("the directory answers");
+        // A directory that was killed and is started again does not answer for a moment.
+        let end = Instant::now() + DEADLINE;
+        let response = loop {
+            match self
+                .http
+                .post(format!("{}/directory", self.url()))
+                .bearer_auth(GATEWAY_TOKEN)
+                .json(&request)
+                .timeout(DEADLINE)
+                .send()
+                .await
+            {
+                Ok(response) => break response,
+                Err(e) if Instant::now() >= end => panic!("the directory answers: {e}"),
+                Err(_) => tokio::time::sleep(POLL).await,
+            }
+        };
         assert_eq!(response.status().as_u16(), 200);
         response.json().await.unwrap_or(Value::Null)
     }
@@ -314,8 +367,9 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -530,6 +584,10 @@ struct Client {
     seq: AtomicU64,
     events: Arc<Mutex<Vec<Value>>>,
     closed: Arc<Mutex<Option<String>>>,
+    /// When set, a `query-subscription-update` is kept without its rows (a long run would keep
+    /// every whole result of every move) and the write numbers it told of go to `told`.
+    compact: Arc<AtomicBool>,
+    told: Arc<Mutex<HashMap<String, BTreeSet<usize>>>>,
 }
 
 impl Client {
@@ -563,14 +621,34 @@ impl Client {
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Default::default();
         let events: Arc<Mutex<Vec<Value>>> = Default::default();
         let closed: Arc<Mutex<Option<String>>> = Default::default();
+        let compact: Arc<AtomicBool> = Default::default();
+        let told: Arc<Mutex<HashMap<String, BTreeSet<usize>>>> = Default::default();
         let (p, e, c) = (pending.clone(), events.clone(), closed.clone());
+        let (compact_flag, told_sink) = (compact.clone(), told.clone());
         tokio::spawn(async move {
             while let Some(frame) = stream.next().await {
                 match frame {
                     Ok(Message::Text(text)) => {
-                        let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else {
+                        let Ok(mut v) = serde_json::from_str::<Value>(text.as_str()) else {
                             continue;
                         };
+                        if compact_flag.load(Ordering::Relaxed)
+                            && v["type"] == "query-subscription-update"
+                        {
+                            if let Some(id) = v["subscriptionId"].as_str() {
+                                told_sink
+                                    .lock()
+                                    .unwrap()
+                                    .entry(id.to_string())
+                                    .or_default()
+                                    .extend(written_in(std::slice::from_ref(&v)));
+                            }
+                            if let Some(frame) = v.as_object_mut() {
+                                for rows in ["result", "added", "removed"] {
+                                    frame.remove(rows);
+                                }
+                            }
+                        }
                         if v.get("type").is_some() {
                             e.lock().unwrap().push(v);
                         } else if let Some(id) = v["id"].as_str() {
@@ -601,6 +679,8 @@ impl Client {
             seq: AtomicU64::new(0),
             events,
             closed,
+            compact,
+            told,
         })
     }
 
@@ -699,6 +779,21 @@ impl Client {
             json!({"uuid": uuid, "subscriptionId": id, "sparql": QUERY}),
         )
         .await
+    }
+
+    /// Keeps the updates of live queries without their rows from now on; see `told`.
+    fn compact_updates(&self) {
+        self.compact.store(true, Ordering::Relaxed);
+    }
+
+    /// The write numbers the updates of `id` told of since `compact_updates`.
+    fn told(&self, id: &str) -> BTreeSet<usize> {
+        self.told
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The updates of subscription `id` so far.
@@ -1343,7 +1438,30 @@ async fn a_shard_moves_away_and_back_with_a_subscription_open() {
 #[ignore = "a measurement: STRESS_SECS, STRESS_MOVERS, STRESS_PERSPECTIVES; run by name"]
 async fn shards_move_at_random_under_load() {
     let instances = ["acme", "acme-b", "acme-c"];
-    let fleet = Fleet::start(&instances).await;
+    // STRESS_BALANCER=<ms>: the directory runs the balancer with that interval, capacity
+    // STRESS_BAL_CAP writes/s, marks STRESS_BAL_HIGH / STRESS_BAL_LOW (percent) and a cooldown of
+    // STRESS_BAL_COOLDOWN ms. STRESS_MOVERS=0 then leaves every move to the balancer.
+    let balancer_ms = env_count("STRESS_BALANCER", 0);
+    let directory_args: Vec<String> = if balancer_ms > 0 {
+        vec![
+            "--balancer-interval-ms".into(),
+            balancer_ms.to_string(),
+            "--balancer-capacity".into(),
+            env_count("STRESS_BAL_CAP", 200).to_string(),
+            "--balancer-high".into(),
+            (env_count("STRESS_BAL_HIGH", 50) as f64 / 100.0).to_string(),
+            "--balancer-low".into(),
+            (env_count("STRESS_BAL_LOW", 30) as f64 / 100.0).to_string(),
+            "--balancer-cooldown-ms".into(),
+            env_count("STRESS_BAL_COOLDOWN", 2000).to_string(),
+            "--balancer-stale-move-ms".into(),
+            env_count("STRESS_BAL_STALE", 3000).to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
+    let directory_args: Vec<&str> = directory_args.iter().map(String::as_str).collect();
+    let fleet = Fleet::start_with(&instances, &directory_args).await;
     let gateway = fleet.gateway(true).await;
     let member = Arc::new(
         Client::open(
@@ -1356,6 +1474,7 @@ async fn shards_move_at_random_under_load() {
         .await
         .unwrap(),
     );
+    member.compact_updates();
     member
         .ok(
             "events.watch",
@@ -1401,33 +1520,106 @@ async fn shards_move_at_random_under_load() {
     let end = Instant::now() + Duration::from_secs(secs);
     // STRESS_KILL=1: one instance's executor is killed (SIGKILL) halfway and the node agent
     // starts it again.
-    let killer = (env_count("STRESS_KILL", 0) > 0).then(|| {
+    // STRESS_KILLS=n: n SIGKILLs, evenly spread over the run, each of a random instance's
+    // executor (STRESS_KILL_MOVING=1: of the source or target of a move in flight, when one is).
+    let kills = env_count("STRESS_KILLS", 0).max(env_count("STRESS_KILL", 0));
+    let kill_moving = env_count("STRESS_KILL_MOVING", 0) > 0;
+    let killer = (kills > 0).then(|| {
         let fleet = fleet.clone();
+        let uuids = uuids.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(secs / 2)).await;
-            let victim = "acme-b";
-            let old = fleet
-                .executor_pid(victim)
-                .expect("the executor of acme-b runs");
-            let killed = Instant::now();
-            let cmdline = std::fs::read(format!("/proc/{old}/cmdline")).unwrap_or_default();
-            let shown = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-            println!(
-                "stress: kills {}",
-                shown
-                    .split("--app-data-path")
-                    .nth(1)
-                    .unwrap_or("?")
-                    .split(' ')
-                    .nth(1)
-                    .unwrap_or("?")
-            );
-            kill_pid(old);
-            let back = wait_for("the executor of acme-b to run again", DEADLINE, || async {
-                fleet.executor_pid(victim).filter(|pid| *pid != old)
-            })
-            .await;
-            (old, back, killed.elapsed())
+            let mut done = Vec::new();
+            let mut state = 0x1234_5678_9abc_def1u64;
+            for k in 0..kills {
+                let until = Instant::now()
+                    + Duration::from_secs(secs) * (k as u32 + 1) / (kills as u32 + 1);
+                tokio::time::sleep_until(until.into()).await;
+                let mut victim = if env_count("STRESS_KILLS", 0) == 0 {
+                    "acme-b"
+                } else {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    instances[(state % 3) as usize]
+                };
+                if kill_moving {
+                    let end = Instant::now() + Duration::from_secs(10);
+                    'seek: while Instant::now() < end {
+                        for u in &uuids {
+                            let s = fleet.dir.shard(u).await;
+                            if s["value"]["state"] == "moving" {
+                                state ^= state << 13;
+                                state ^= state >> 7;
+                                state ^= state << 17;
+                                let side = if state % 2 == 0 {
+                                    "instance"
+                                } else {
+                                    "movingTo"
+                                };
+                                println!("stress: move in flight {}", s["value"]);
+                                if let Some(name) = s["value"][side].as_str() {
+                                    victim = instances
+                                        .iter()
+                                        .find(|i| **i == name)
+                                        .copied()
+                                        .unwrap_or(victim);
+                                }
+                                break 'seek;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                let Some(old) = fleet.executor_pid(victim) else {
+                    println!("stress: {victim} has no executor to kill");
+                    continue;
+                };
+                let killed = Instant::now();
+                println!("stress: kill {k}: {victim} pid {old}");
+                kill_pid(old);
+                let back = wait_for("the killed executor to run again", DEADLINE, || async {
+                    fleet.executor_pid(victim).filter(|pid| *pid != old)
+                })
+                .await;
+                done.push((old, back, killed.elapsed()));
+            }
+            done
+        })
+    });
+    // STRESS_DIR_KILLS=n: the directory process (and with it the balancer) is SIGKILLed n times
+    // and started again on its port.
+    let dir_kills = env_count("STRESS_DIR_KILLS", 0);
+    let dir_killer = (dir_kills > 0).then(|| {
+        let fleet = fleet.clone();
+        let uuids = uuids.clone();
+        tokio::spawn(async move {
+            let mut away = Vec::new();
+            for k in 0..dir_kills {
+                let until = Instant::now()
+                    + Duration::from_secs(secs) * (k as u32 + 1) / (dir_kills as u32 + 1)
+                    + Duration::from_millis(777);
+                tokio::time::sleep_until(until.into()).await;
+                if kill_moving {
+                    // Kill it while a shard is moving: after the begin, before the finish.
+                    let end = Instant::now() + Duration::from_secs(10);
+                    'seek: while Instant::now() < end {
+                        for u in &uuids {
+                            let s = fleet.dir.shard(u).await;
+                            if s["value"]["state"] == "moving" {
+                                println!("stress: directory killed with {} moving", s["value"]);
+                                break 'seek;
+                            }
+                        }
+                    }
+                }
+                let fleet = fleet.clone();
+                let took = tokio::task::spawn_blocking(move || fleet.dir.kill_and_restart())
+                    .await
+                    .unwrap();
+                println!("stress: directory kill {k}: back after {took:?}");
+                away.push(took);
+            }
+            away
         })
     });
     let tasks: Vec<_> = (0..movers)
@@ -1491,9 +1683,15 @@ async fn shards_move_at_random_under_load() {
     for task in tasks {
         task.await.unwrap();
     }
+    // With no movers the run lasts as long as the writers and the balancer are left to go.
+    tokio::time::sleep_until(end.into()).await;
+    if let Some(dir_killer) = dir_killer {
+        dir_killer.await.unwrap();
+    }
     if let Some(killer) = killer {
-        let (old, new, took) = killer.await.unwrap();
-        println!("stress: killed pid {old} (SIGKILL); pid {new} ran again after {took:?}");
+        for (old, new, took) in killer.await.unwrap() {
+            println!("stress: killed pid {old} (SIGKILL); pid {new} ran again after {took:?}");
+        }
     }
     let mut all = Vec::new();
     for writer in writers {
@@ -1504,6 +1702,83 @@ async fn shards_move_at_random_under_load() {
         moves.load(Ordering::Relaxed),
         failures.lock().unwrap()
     );
+    // The fleet after the run: the balancer's decisions, then every perspective placed (not
+    // moving) and held by exactly the instance the directory names, on no other.
+    if balancer_ms > 0 {
+        let mut by_result: BTreeMap<String, usize> = BTreeMap::new();
+        for d in fleet.dir.decisions() {
+            let r = d["result"].as_str().unwrap_or("?");
+            let r = r.split(':').next().unwrap_or(r).to_string();
+            *by_result.entry(r).or_default() += 1;
+        }
+        println!("stress: balancer decisions {by_result:?}");
+        for d in fleet
+            .dir
+            .decisions()
+            .iter()
+            .filter(|d| d["result"] != "none")
+        {
+            println!("stress: balancer {d}");
+        }
+    }
+    // A move the last directory kill orphaned is ended by the balancer after its stale time:
+    // the check waits for that, and for a move of the balancer's that is still under way.
+    if balancer_ms > 0 {
+        let until = Instant::now()
+            + Duration::from_millis(env_count("STRESS_BAL_STALE", 3000) as u64 + 20_000);
+        'settle: loop {
+            let mut moving = false;
+            for uuid in &uuids {
+                moving |= fleet.dir.shard(uuid).await["value"]["state"] == "moving";
+            }
+            if !moving || Instant::now() > until {
+                break 'settle;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let mover = fleet.mover();
+    let mut held_on: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for instance in instances {
+        match mover.stats_of(instance).await {
+            Ok(stats) => {
+                for s in stats {
+                    held_on
+                        .entry(s.uuid)
+                        .or_default()
+                        .push(instance.to_string());
+                }
+            }
+            Err(e) => println!("stress: INCONSISTENT: stats of {instance}: {e}"),
+        }
+    }
+    {
+        let events = member.events.lock().unwrap();
+        let bytes: usize = events.iter().map(|e| e.to_string().len()).sum();
+        let whole = events
+            .iter()
+            .filter(|e| e["type"] == "query-subscription-update" && e.get("result").is_some())
+            .count();
+        println!(
+            "stress: the client kept {} events, {} MB as JSON, {whole} updates carry a whole result",
+            events.len(),
+            bytes / 1_000_000
+        );
+    }
+    let mut inconsistent = 0;
+    for uuid in &uuids {
+        let placed = fleet.dir.shard(uuid).await;
+        let held = held_on.get(uuid).cloned().unwrap_or_default();
+        let want = placed["value"]["instance"].as_str().unwrap_or("acme");
+        if placed["value"]["state"] != "placed" || held != [want.to_string()] {
+            inconsistent += 1;
+            println!(
+                "stress: INCONSISTENT {uuid}: directory {} , held on {held:?}",
+                placed["value"]
+            );
+        }
+    }
+    println!("stress: {inconsistent} perspectives unplaced, moving or held on the wrong instances");
     for (uuid, writes) in uuids.iter().zip(&all) {
         let placed = fleet.dir.shard(uuid).await;
         if !writes.failed.is_empty() || placed["value"]["state"] != "placed" {
@@ -1561,9 +1836,8 @@ async fn shards_move_at_random_under_load() {
         let id = format!("sub-{n}");
         let until = Instant::now() + Duration::from_secs(20);
         loop {
-            let mut frames = vec![first.clone()];
-            frames.extend(member.updates(&id));
-            let told = written_in(&frames);
+            let mut told = written_in(std::slice::from_ref(first));
+            told.extend(member.told(&id));
             if writes.acked.iter().all(|(w, _, _)| told.contains(w)) {
                 break;
             }
@@ -1612,6 +1886,7 @@ async fn shards_move_at_random_under_load() {
         println!("move failure: {failure}");
     }
     let _ = PathBuf::new();
+    assert_eq!(inconsistent, 0, "the directory and the instances disagree");
     assert_eq!(lost, 0, "acknowledged writes are gone");
     assert_eq!(doubled, 0, "writes are on a perspective twice");
     if env_count("STRESS_KILL", 0) == 0 {
@@ -1931,4 +2206,59 @@ async fn a_query_of_every_link_of_a_large_perspective_replies() {
             ),
         }
     }
+}
+
+/// A shard left `moving` by a mover that died (the directory with its balancer killed in the
+/// middle of a move) is taken back by the balancer once it has been `moving` for the stale
+/// time; before, the row stayed `moving` for good and the balancer skipped every look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_balancer_ends_a_move_whose_mover_died() {
+    // A capacity this large keeps the balancer from moving anything itself.
+    let fleet = Fleet::start_with(
+        &["acme", "acme-b"],
+        &[
+            "--balancer-interval-ms",
+            "200",
+            "--balancer-capacity",
+            "1000000000",
+            "--balancer-stale-move-ms",
+            "1500",
+        ],
+    )
+    .await;
+    let gateway = fleet.gateway(true).await;
+    let member = Client::open(
+        &format!(
+            "ws://127.0.0.1:{}/api/v1/ws?token=member",
+            gateway.addr.port()
+        ),
+        Some(format!("acme.{BASE_DOMAIN}")),
+    )
+    .await
+    .unwrap();
+    let p = member.create_perspective("orphan").await;
+    // A mover begins the move and dies: only the directory row knows of it.
+    let begun = fleet
+        .dir
+        .gateway(json!({"type": "beginShardMove", "perspective": p, "to": "acme-b"}))
+        .await;
+    assert_eq!(begun["value"]["state"], "moving", "{begun}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let shard = fleet.dir.shard(&p).await;
+        if shard["value"]["state"] == "placed" {
+            assert_eq!(shard["value"]["instance"], "acme", "{shard}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shard stayed moving: {shard}; decisions {:?}",
+            fleet.dir.decisions()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    member
+        .write(&p, 1)
+        .await
+        .expect("a write after the recovery");
 }

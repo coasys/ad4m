@@ -165,6 +165,9 @@ pub struct BalancerConfig {
     pub marks: Marks,
     /// How long a moved perspective stays where it is.
     pub cooldown: Duration,
+    /// How long a shard may stay `moving` before the balancer takes it that its mover is gone
+    /// and ends the move. A move of a large shard takes minutes, so this is long.
+    pub stale_move: Duration,
 }
 
 /// One instance, as a decision reports it.
@@ -220,6 +223,10 @@ pub struct Balancer {
     seen: HashMap<(String, String), (u64, Instant)>,
     /// When this balancer last moved each perspective, also when the move failed.
     moved: HashMap<String, Instant>,
+    /// The shards that were `moving` at the last look: the epoch and when the balancer first saw
+    /// it. The balancer's own move runs inside its loop, so a shard still `moving` at the next
+    /// look belongs to another mover, or to one that died with a directory that was killed.
+    moving_seen: HashMap<String, (u64, Instant)>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -243,6 +250,7 @@ impl Balancer {
             on_decision,
             seen: HashMap::new(),
             moved: HashMap::new(),
+            moving_seen: HashMap::new(),
         }
     }
 
@@ -313,7 +321,31 @@ impl Balancer {
             })
             .collect();
         let mut decision = self.decision(began, reports, "none".to_string());
-        if shards.iter().any(|s| s.state == ShardState::Moving) {
+        let now = Instant::now();
+        self.moving_seen.retain(|perspective, (epoch, _)| {
+            shards.iter().any(|s| {
+                s.state == ShardState::Moving && s.perspective == *perspective && s.epoch == *epoch
+            })
+        });
+        for shard in shards.iter().filter(|s| s.state == ShardState::Moving) {
+            self.moving_seen
+                .entry(shard.perspective.clone())
+                .or_insert((shard.epoch, now));
+        }
+        if let Some((perspective, epoch)) = self
+            .moving_seen
+            .iter()
+            .find(|(_, (_, since))| now.duration_since(*since) >= self.config.stale_move)
+            .map(|(p, (epoch, _))| (p.clone(), *epoch))
+        {
+            decision.result = match self.mover.end_stale_move(&perspective, epoch).await {
+                Ok(true) => format!("recovered: the move of {perspective} had no mover; it stays"),
+                Ok(false) => format!("skipped: the move of {perspective} ended by itself"),
+                Err(e) => format!("skipped: the stale move of {perspective}: {e}"),
+            };
+            return decision;
+        }
+        if !self.moving_seen.is_empty() {
             decision.result = "skipped: a move is under way".to_string();
             return decision;
         }

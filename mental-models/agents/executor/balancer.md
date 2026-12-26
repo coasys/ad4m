@@ -22,11 +22,11 @@ The **balancer** moves one perspective off an instance that is too hot, by itsel
 
 The low mark is below the high mark. A shard that moved leaves its source under the high mark and sits on a target under the low mark, so neither is a source at the next look and the shard does not move back. The cooldown (kept in the balancer's memory, so it starts again on a restart) covers a shard whose heat changes by itself.
 
-**The loop.** `Balancer::run` looks at the fleet every interval. A look reads the running instances and the shards from the directory (`Directory::fleet`), asks every instance for `shard.stats` through the node's proxy, computes the heat, calls `choose_move` and runs `Mover::move_shard` for the move. The move runs inside the loop, so the next look follows it. A look where any instance cannot be read decides nothing. The first look at a perspective has no earlier count, so its heat is zero.
+**The loop.** `Balancer::run` looks at the fleet every interval. A look reads the running instances and the shards from the directory (`Directory::fleet`), asks every instance for `shard.stats` through the node's proxy, computes the heat, calls `choose_move` and runs `Mover::move_shard` for the move. The move runs inside the loop, so the next look follows it. A look where any instance cannot be read decides nothing. A shard that stays `moving` at the same epoch for the **stale time** has no mover any more (the directory with the balancer in it died during the move): the look then calls `Mover::end_stale_move`, which opens the source's gate, drops the target's copy and abandons the move in the directory, and the shard stays where it was (result `recovered: …`). The first look at a perspective has no earlier count, so its heat is zero.
 
-Each look is one `Decision`: the load of each instance, the chosen shard with its bytes and heat, the result (`none`, `moved`, `failed: …` or `skipped: …`), the time to read the stats and the time of the move, and the `ShardMoveReport`. The directory logs it as one line and prints it as `balancer <json>` on its output.
+Each look is one `Decision`: the load of each instance, the chosen shard with its bytes and heat, the result (`none`, `moved`, `recovered: …`, `failed: …` or `skipped: …`), the time to read the stats and the time of the move, and the `ShardMoveReport`. The directory logs it as one line and prints it as `balancer <json>` on its output.
 
-**Configuration.** `ad4m-executor directory --balancer-interval-ms N --balancer-capacity W` turns it on; `--balancer-high` (0.8), `--balancer-low` (0.5) and `--balancer-cooldown-ms` (600000) set the rest. A setting that is absent does nothing. It needs `AD4M_NODE_SECRET`: the balancer calls an instance as its operator with the credential derived from it.
+**Configuration.** `ad4m-executor directory --balancer-interval-ms N --balancer-capacity W` turns it on; `--balancer-high` (0.8), `--balancer-low` (0.5) `--balancer-cooldown-ms` (600000) and `--balancer-stale-move-ms` (2700000, longer than any move) set the rest. A setting that is absent does nothing. It needs `AD4M_NODE_SECRET`: the balancer calls an instance as its operator with the credential derived from it.
 
 **Gaps.**
 - The balancer assumes that each owner of a perspective has an account on every instance. It does not check; a move to an instance without the account would leave the member without the perspective ([what a member needs](space-shards.md)).
@@ -34,6 +34,7 @@ Each look is one `Decision`: the load of each instance, the chosen shard with it
 - One move at a time in the whole fleet, and only local perspectives.
 - It never moves instances between nodes; the placer and `MoveTenant` do that.
 - The cooldown is not stored: a restart of the directory forgets it.
+- A move by an operator that runs longer than the stale time is ended by the balancer.
 
 </details>
 
@@ -44,6 +45,6 @@ Each look is one `Decision`: the load of each instance, the chosen shard with it
 - [directory/shards.rs](../../../rust-executor/src/directory/shards.rs): `Directory::fleet`.
 - [shard/mover.rs](../../../rust-executor/src/shard/mover.rs): `Mover::stats_of` and `Mover::move_shard`.
 - [cli/src/directory_cmd.rs](../../../cli/src/directory_cmd.rs): the flags and the start of the loop.
-- [cli/tests/space_shard.rs](../../../cli/tests/space_shard.rs): `the_balancer_moves_a_shard_off_a_hot_instance_and_does_not_move_it_back`.
+- [cli/tests/space_shard.rs](../../../cli/tests/space_shard.rs): `the_balancer_moves_a_shard_off_a_hot_instance_and_does_not_move_it_back`, `the_balancer_ends_a_move_whose_mover_died`.
 
 </details>
