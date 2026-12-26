@@ -459,18 +459,6 @@ async fn add_link(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRp
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
-    if let Err(e) = reserve_credits(ctx.user_did(), DEFAULT_LINK_WRITE) {
-        // KEEP AT warn (Nico + CodeRabbit, PR #942 round 2): money-losing
-        // credit-ledger failures at debug hide ledger inconsistency. The
-        // link write already committed, so this is not fatal to the
-        // request — but the missed deduction is a real accounting drift
-        // that ops needs to see. Do not downgrade in future cleanups.
-        // See rust-executor/LOGGING.md.
-        log::warn!(
-            "⚠️ 💳 credit deduction failed (link write already committed): {}",
-            e
-        );
-    }
     Ok(serde_json::to_value(result)?)
 }
 
@@ -494,16 +482,6 @@ async fn add_links_bulk(params: Value, ctx: Arc<RequestContext>) -> Result<Value
         .link_mutations(mutations, status, &agent_context)
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
-
-    let count = diff.additions.len();
-    if count > 0 {
-        if let Err(e) = reserve_credits(ctx.user_did(), count as f64 * DEFAULT_LINK_WRITE) {
-            log::warn!(
-                "Credit deduction failed for bulk add (operation already committed): {}",
-                e
-            );
-        }
-    }
 
     Ok(serde_json::to_value(diff.additions)?)
 }
@@ -559,16 +537,6 @@ async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
-    let total = diff.additions.len() + diff.removals.len();
-    if total > 0 {
-        if let Err(e) = reserve_credits(ctx.user_did(), total as f64 * DEFAULT_LINK_WRITE) {
-            log::warn!(
-                "Credit deduction failed for mutations (operation already committed): {}",
-                e
-            );
-        }
-    }
-
     Ok(serde_json::to_value(PerspectiveLinkDiff {
         additions: diff.additions,
         removals: diff.removals,
@@ -578,6 +546,7 @@ async fn link_mutations(params: Value, ctx: Arc<RequestContext>) -> Result<Value
 
 async fn add_link_expression(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     check_credits(ctx.user_did())?;
+    let uuid = crate::api::guards::UUID_PARAM.require(&params)?;
 
     let body: AddLinkExpressionRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -591,11 +560,23 @@ async fn add_link_expression(params: Value, ctx: Arc<RequestContext>) -> Result<
         .await
         .map_err(|e| WsRpcError::internal(e.to_string()))?;
 
-    if let Err(e) = reserve_credits(ctx.user_did(), DEFAULT_LINK_WRITE) {
-        log::warn!(
-            "Credit deduction failed (operation already committed): {}",
-            e
-        );
+    // `add_link_expression` takes no `AgentContext` (link languages and imports write
+    // through it, and nobody pays for those), so this entry bills its own caller, and logs
+    // the charge as the instance's writers do.
+    if let Some(agent_did) = ctx.user_did() {
+        if let Err(e) = crate::billing::bill_compute(
+            agent_did,
+            crate::billing::get_link_write_rate(),
+            "link_write",
+            Some(&format!("1 link expression in perspective {}", uuid)),
+        ) {
+            // KEEP AT warn (Nico + CodeRabbit, PR #942 round 2): a missed deduction is
+            // accounting drift ops needs to see. See rust-executor/LOGGING.md.
+            log::warn!(
+                "⚠️ 💳 credit deduction failed (link expression already committed): {}",
+                e
+            );
+        }
     }
     Ok(serde_json::to_value(result)?)
 }
@@ -1261,15 +1242,6 @@ async fn run_interpretation_handler(
         }
     };
 
-    if !bases.is_empty() {
-        if let Err(e) = reserve_credits(ctx.user_did(), bases.len() as f64 * DEFAULT_LINK_WRITE) {
-            log::warn!(
-                "Credit deduction failed for runInterpretation (operation already committed): {}",
-                e
-            );
-        }
-    }
-
     // `Processed` carries the bases; the mint-scope links are in the commit that wrote them.
     if let Some((id, did)) = observe {
         emit_one_shot_bases(&uuid, id, did, &bases).await;
@@ -1458,15 +1430,6 @@ async fn run_interpretation_with_harness_handler(
             });
         }
     };
-
-    if !bases.is_empty() {
-        if let Err(e) = reserve_credits(ctx.user_did(), bases.len() as f64 * DEFAULT_LINK_WRITE) {
-            log::warn!(
-                "Credit deduction failed for runInterpretationWithHarness (operation already committed): {}",
-                e
-            );
-        }
-    }
 
     Ok(serde_json::to_value(bases)?)
 }

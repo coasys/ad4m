@@ -2464,6 +2464,10 @@ impl PerspectiveInstance {
                     .push(DecoratedLinkExpression::from((link_expr, status.clone())));
             }
 
+            // A batched link is billed when it is queued, as `add_link` does: the commit
+            // bills nothing.
+            self.bill_added_links(context, decorated_expressions.len());
+
             Ok(decorated_expressions)
         } else {
             let decorated_link_expressions = link_expressions
@@ -2501,25 +2505,32 @@ impl PerspectiveInstance {
                 self.spawn_commit_and_handle_error(&perspective_diff);
             }
 
-            // Bill for link writes
-            if let Some(agent_did) = context.managed_did() {
-                let uuid = self.uuid.clone();
-                let link_count = decorated_link_expressions.len();
-                if let Err(e) = crate::billing::bill_compute(
-                    agent_did,
-                    link_count as f64 * crate::billing::get_link_write_rate(),
-                    "link_write",
-                    Some(&format!("{} links in perspective {}", link_count, uuid)),
-                ) {
-                    log::warn!(
-                        "Call exceeded compute credits (add_links, count={}): {:?}",
-                        link_count,
-                        e
-                    );
-                }
-            }
+            self.bill_added_links(context, decorated_link_expressions.len());
 
             Ok(decorated_link_expressions)
+        }
+    }
+
+    /// Bills the managed agent `context` acts as for the `link_count` links `add_links` took
+    /// in. A failed deduction is logged: the links are written already.
+    fn bill_added_links(&self, context: &AgentContext, link_count: usize) {
+        let Some(agent_did) = context.managed_did() else {
+            return;
+        };
+        if let Err(e) = crate::billing::bill_compute(
+            agent_did,
+            link_count as f64 * crate::billing::get_link_write_rate(),
+            "link_write",
+            Some(&format!(
+                "{} links in perspective {}",
+                link_count, self.uuid
+            )),
+        ) {
+            log::warn!(
+                "Call exceeded compute credits (add_links, count={}): {:?}",
+                link_count,
+                e
+            );
         }
     }
 
@@ -8229,6 +8240,46 @@ mod tests {
 
         assert!(result.is_err(), "the refused link must fail the commit");
         assert_only_the_next_write_is_stored_and_sent(&mut perspective, &sent).await;
+    }
+
+    /// A managed agent's batched `add_links` (an interpretation pass writes this way) is billed
+    /// once, when the links are queued; the commit bills nothing more.
+    #[tokio::test]
+    async fn batched_add_links_are_billed_once_when_queued() {
+        let mut perspective = setup().await;
+        let did = crate::test_utils::create_test_user(&format!(
+            "batched-{}@billing.test",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let context = AgentContext::managed(did.clone());
+        crate::billing::test_seam::reset();
+
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .add_links(
+                vec![create_link(), create_link()],
+                LinkStatus::Local,
+                Some(batch_id.clone()),
+                &context,
+            )
+            .await
+            .unwrap();
+        let queued = crate::billing::test_seam::calls();
+        perspective.commit_batch(batch_id, &context).await.unwrap();
+        let after_commit = crate::billing::test_seam::calls();
+
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].agent_did, did);
+        assert_eq!(queued[0].operation, "link_write");
+        assert_eq!(
+            queued[0].amount,
+            2.0 * crate::billing::get_link_write_rate()
+        );
+        assert_eq!(
+            after_commit.len(),
+            1,
+            "the commit bills nothing: {after_commit:?}"
+        );
     }
 
     /// A link the store refuses: its predicate is in the metadata vocabulary.

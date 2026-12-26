@@ -1,6 +1,6 @@
 # Billing and hosting
 
-**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, which is keyed by DID: the email is optional data on the row, so an account made without one is billed, topped up and paid the same way. `bill_compute` writes each charge into `compute_log`. `reserve_credits` deducts and writes no row. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed. The Unyt DNA joins **HoloFuel MainNet** by default. An executor whose installed alliance DNA isn't the current one is not joined and settles nothing until it reinstalls. Nothing reinstalls it automatically: the operator calls `runtime.unytReinstallDna`, or `unytJoin` with an explicit replacement plan (`replace: true`). Either one replaces the cell, and the old cell's source chain does not carry over.
+**Billing** charges **compute credits** to managed agents for link writes and AI calls. Credits sit on the agent's `users` row, which is keyed by DID: the email is optional data on the row, so an account made without one is billed, topped up and paid the same way. `bill_compute` deducts each charge and writes it into `compute_log`. **Hosting** is the executor's offer to managed agents: **host rates** per operation, a hot wallet, and credit top-ups paid through the **Unyt** DNA on the [Holochain service](holochain.md). **Free hosting** is on by default, and then nothing is billed. The Unyt DNA joins **HoloFuel MainNet** by default. An executor whose installed alliance DNA isn't the current one is not joined and settles nothing until it reinstalls. Nothing reinstalls it automatically: the operator calls `runtime.unytReinstallDna`, or `unytJoin` with an explicit replacement plan (`replace: true`). Either one replaces the cell, and the old cell's source chain does not carry over.
 
 **Why:** A hosted executor serves many managed agents on the operator's hardware and AI keys. Billing makes that cost visible and bounded per agent. Free hosting as the default means a personal executor never bills. Payments use a Holochain currency DNA, so they need no payment provider.
 
@@ -8,17 +8,19 @@
 
 <details><summary>How it works</summary>
 
-Charging a link write has two deductions. Both run only for a managed agent. Free hosting, or free access on that agent, skips both.
+A link write is charged once, and the charge is logged. It runs only for a managed agent. Free hosting, or free access on that agent, skips it.
 
-1. `bill_compute` deducts the host rate and writes a `compute_log` row (`deduct_credits_and_log`). `add_link` and `update_link` do this for one link. `add_links` does it when the write is not in a batch. `link_mutations` does it for additions only. `check_compute_credits` runs before the write and allows it when free hosting is on, the agent has free access, or credits > 0.
-2. `reserve_credits` deducts `DEFAULT_LINK_WRITE` (0.25) through `deduct_agent_credits_if_available` and writes no `compute_log` row. These methods call it after the write: `perspective.addLink` (one), `perspective.addLinks` (each addition; the handler calls `link_mutations`), `perspective.linkMutations` (each addition and each removal), `perspective.addLinkExpression` (one; it does not call `bill_compute`), `perspective.mutate` (each completed op), `perspective.runInterpretation` and `perspective.runInterpretationWithHarness` (each base). `perspective.updateLink` does not call `reserve_credits`.
+1. `bill_compute` deducts the host rate and writes a `compute_log` row (`deduct_credits_and_log`). The instance's writers do this, so every entry that writes through the instance (RPC, MCP, `perspective.mutate`, interpretation, flows) is charged the same: `add_link` and `update_link` for one link, `add_links` for each link (a batched link is charged when it is queued, the commit charges nothing), `link_mutations` for each addition (removals are free). `check_compute_credits` runs before the write and allows it when free hosting is on, the agent has free access, or credits > 0.
+2. `perspective.addLinkExpression` writes through `add_link_expression`, which takes no `AgentContext` (link languages and imports use it too, and are not billed). Its handler calls `bill_compute` for the caller: one link, one row.
 
-The RPC checks (`check_credits`, `reserve_credits`) allow a caller without a managed agent before they read the free-hosting flag. A flag that cannot be read refuses the call. AI handlers and the OpenAI-compatible routes also bill, through `bill_compute`. Links that arrive from link languages, Holochain gossip, SFU media and language `httpFetch` are not billed.
+The RPC handlers do not deduct a second time. They only gate: `check_credits` refuses a managed agent without credits before the write.2. `reserve_credits` deducts `DEFAULT_LINK_WRITE` (0.25) through `deduct_agent_credits_if_available` and writes no `compute_log` row. These methods call it after the write: `perspective.addLink` (one), `perspective.addLinks` (each addition; the handler calls `link_mutations`), `perspective.linkMutations` (each addition and each removal), `perspective.addLinkExpression` (one; it does not call `bill_compute`), `perspective.mutate` (each completed op), `perspective.runInterpretation` and `perspective.runInterpretationWithHarness` (each base). `perspective.updateLink` does not call `reserve_credits`.
+
+The RPC check `check_credits` allows a caller without a managed agent before they read the free-hosting flag. A flag that cannot be read refuses the call. AI handlers and the OpenAI-compatible routes also bill, through `bill_compute`. Links that arrive from link languages, Holochain gossip, SFU media and language `httpFetch` are not billed.
 
 | Operation | Amount |
 |---|---|
 | link write (`bill_compute`) | `host_rates["link write"]`, default 0.25, one `compute_log` row |
-| link write (`reserve_credits`) | `DEFAULT_LINK_WRITE`, 0.25, no `compute_log` row |
+| AI harness pass, per model completion (`reserve_credits` in `WsHarnessCreditGate`) | `DEFAULT_LINK_WRITE`, 0.25, no `compute_log` row |
 | AI call (`bill_ai_operation`) | units × `host_rates[model name]`; 0 if the model has no price |
 
 Top-up:
@@ -74,7 +76,7 @@ Settings: `runtime.setHostRates` (operator only), `runtime.setFreeHostingEnabled
 - [rust-executor/src/unyt_service.rs](../../../../rust-executor/src/unyt_service.rs): alliance DNA install, `alliance_dna_hash`, proposals, `handle_signal`, `check_pending_payments`, `ALLIANCE_CALL_LOCK`.
 - [rust-executor/src/unyt_join.rs](../../../../rust-executor/src/unyt_join.rs): provision authentication, `network_urls_for_signer`, the one-setting store, `join`.
 - [cli/src/unyt.rs](../../../../cli/src/unyt.rs): `ad4m unyt …`, the hosting-index client.
-- [rust-executor/src/api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): `check_credits`, `reserve_credits`; [rust-executor/src/api/ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs): `ai_prompt` and `ai_embed` call `check_credits` before they run a model.
+- [rust-executor/src/api/perspectives_ws.rs](../../../../rust-executor/src/api/perspectives_ws.rs): `check_credits`, `reserve_credits` (the harness's per-completion charge); [rust-executor/src/api/ai_ws.rs](../../../../rust-executor/src/api/ai_ws.rs): `ai_prompt` and `ai_embed` call `check_credits` before they run a model.
 - [rust-executor/src/api/hosting_ws.rs](../../../../rust-executor/src/api/hosting_ws.rs): `hosting.*` RPC.
 - [rust-executor/src/api/runtime_ws.rs](../../../../rust-executor/src/api/runtime_ws.rs): free hosting and host-rate RPC.
 - [rust-executor/src/perspectives/perspective_instance.rs](../../../../rust-executor/src/perspectives/perspective_instance.rs): billing on link writes.
