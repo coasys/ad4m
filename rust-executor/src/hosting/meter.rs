@@ -248,8 +248,7 @@ pub fn usage_of(
 pub async fn usage(tenant: &Tenant) -> Result<TenantUsage, HostRefusal> {
     let device = tenant.row.device_did.clone().unwrap_or_default();
     let mut owned = Vec::new();
-    for instance in crate::perspectives::all_perspectives() {
-        let handle = instance.persisted.snapshot();
+    for handle in crate::perspectives::all_handles() {
         if handle.is_owned_by(&device) {
             owned.push(handle);
         }

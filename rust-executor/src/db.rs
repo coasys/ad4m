@@ -1350,12 +1350,13 @@ impl Ad4mDb {
         Ok(())
     }
 
-    pub fn _get_perspective(&self, uuid: &str) -> Ad4mDbResult<Option<PerspectiveHandle>> {
+    /// The stored handle of perspective `uuid`, `None` when there is none.
+    pub fn get_perspective(&self, uuid: &str) -> Ad4mDbResult<Option<PerspectiveHandle>> {
         let mut stmt = self.conn.prepare(
             "SELECT name, uuid, neighbourhood, shared_url, state, owners FROM perspective_handle WHERE uuid = ?1",
         )?;
 
-        let found_perspective = stmt
+        let found = stmt
             .query_map([uuid], |row| {
                 let owners_json: Option<String> = row.get(5)?;
                 let owners = owners_json.and_then(|json| serde_json::from_str(&json).ok());
@@ -1372,12 +1373,10 @@ impl Ad4mDb {
                     owners,
                 })
             })?
-            .map(|p| p.ok())
             .next()
-            .ok_or(anyhow!("No perspective found with given uuid"))?
-            .clone();
+            .transpose()?;
 
-        Ok(found_perspective)
+        Ok(found)
     }
 
     pub fn get_all_perspectives(&self) -> Ad4mDbResult<Vec<PerspectiveHandle>> {

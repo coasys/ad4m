@@ -309,6 +309,7 @@ macro_rules! ad4m_db_methods {
             // Perspectives and neighbourhood owners
             fn add_perspective(&self, perspective: &PerspectiveHandle) -> Ad4mDbResult<()>;
             fn get_all_perspectives(&self) -> Ad4mDbResult<Vec<PerspectiveHandle>>;
+            fn get_perspective(&self, uuid: &str) -> Ad4mDbResult<Option<PerspectiveHandle>>;
             fn update_perspective(&self, perspective: &PerspectiveHandle) -> Ad4mDbResult<()>;
             fn remove_perspective(&self, uuid: &str) -> Ad4mDbResult<()>;
             fn leave_perspective_owner(&self, uuid: &str, did: &str) -> Ad4mDbResult<OwnerLeave>;

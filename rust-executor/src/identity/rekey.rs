@@ -152,8 +152,7 @@ pub(crate) async fn move_from_retired(retired: &[String], new: &str) -> Vec<Stri
             Err(e) => failed.push(format!("the AI turns of {did} did not end: {e:#}")),
         }
     }
-    for instance in crate::perspectives::all_perspectives() {
-        let handle = instance.persisted.snapshot();
+    for handle in crate::perspectives::all_handles() {
         if !movable.iter().any(|did| handle.is_owned_by(did)) {
             continue;
         }

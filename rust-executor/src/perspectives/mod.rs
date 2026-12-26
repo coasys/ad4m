@@ -141,7 +141,7 @@ pub struct SerializedPerspective {
     pub links: Vec<LinkExpression>,
 }
 
-/// Set once the start-up has opened every perspective in the database (`open_at_start`).
+/// Set once the start-up has opened every shared perspective in the database (`open_at_start`).
 static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
@@ -169,7 +169,8 @@ pub fn failed_to_open(uuid: &str) -> bool {
         .contains(uuid)
 }
 
-/// Opens every perspective in the database at start-up and marks them opened once all the
+/// Opens every shared perspective in the database at start-up (private ones open on the first
+/// ask, see [`get_perspective`]) and marks them opened once all the
 /// tasks have ended, whether each opened or not (see [`opened`]). A perspective that did not
 /// open is listed by [`failed_to_open`].
 pub fn open_at_start() {
@@ -188,183 +189,284 @@ pub(crate) fn set_opened(opened: bool) {
     OPENED.send_replace(opened);
 }
 
-/// Waits until the start-up has opened the perspectives in the database (`open_at_start`).
+/// Waits until the start-up has opened the shared perspectives in the database (`open_at_start`).
 pub async fn opened() {
     let mut opened = OPENED.subscribe();
     let _ = opened.wait_for(|opened| *opened).await;
 }
 
-/// Open every perspective in the database, each in its own task. Returns the
-/// tasks, so a test can wait for them.
+/// Whether the start-up opens `handle` itself: a shared perspective (a neighbourhood or a link
+/// language) must run its sync tasks. A private one stays closed until something asks for it
+/// ([`get_perspective`]): an open store costs memory, a closed one only disk.
+pub fn opens_at_start(handle: &PerspectiveHandle) -> bool {
+    handle.neighbourhood.is_some() || handle.shared_url.is_some()
+}
+
+/// Open the shared perspectives in the database, each in its own task. Returns the
+/// tasks, so a test can wait for them. Private perspectives stay closed.
 pub fn initialize_from_db() -> Vec<crate::rt::JoinHandle<()>> {
     let mut tasks = Vec::new();
     let handles = crate::db_backend::db_backend()
         .get_all_perspectives()
         .expect("Couldn't get perspectives from db");
 
-    for handle in handles {
-        let handle_clone = handle.clone();
-
-        // Check if perspective already exists (initial quick check)
-        {
-            let perspectives = PERSPECTIVES.read().unwrap();
-            if perspectives.contains_key(&handle_clone.uuid) {
-                log::debug!(
-                    "Perspective {} already initialized, skipping",
-                    handle_clone.uuid
-                );
-                continue;
-            }
+    for handle in handles.into_iter().filter(opens_at_start) {
+        if PERSPECTIVES.read().unwrap().contains_key(&handle.uuid) {
+            log::debug!("Perspective {} already initialized, skipping", handle.uuid);
+            continue;
         }
-
-        // Spawn async task to initialize perspective
         tasks.push(crate::rt::spawn(async move {
-            // Failed until inserted: a panic below ends the task before any later mark, and
-            // `open_at_start` opens the barrier whatever the tasks did.
-            note_open(&handle_clone.uuid, false);
-            let p = PerspectiveInstance::new(handle_clone.clone(), None);
-
-            // Run literal:// → literal: URI migration (idempotent)
-            match migration::migrate_links_from_rusqlite_to_sparql(
-                &handle_clone.uuid,
-                &p.sparql_store,
-            ) {
-                Ok(result) if result.migrated > 0 => {
-                    log::info!(
-                        "🔄 Migration for {}: {} migrated, {} literal conversions",
-                        handle_clone.uuid,
-                        result.migrated,
-                        result.literal_conversions
-                    );
-                }
-                Ok(_) => {} // Already migrated or nothing to migrate
-                Err(e) => log::warn!("Migration check for {}: {}", handle_clone.uuid, e),
-            }
-
-            // A store written before it refused links in its metadata
-            // vocabulary may hold some (#1564): remove them. A perspective
-            // whose store could not be swept does not open, so nothing reads
-            // provenance from it; the next start tries again.
-            match sweep_link_metadata(&p) {
-                Ok(0) => {}
-                Ok(removed) => log::warn!(
-                    "Removed {} link(s) in the metadata vocabulary from perspective {}",
-                    removed,
-                    handle_clone.uuid
-                ),
-                Err(e) => {
-                    log::error!(
-                        "Not opening perspective {}: its metadata-vocabulary sweep failed: {}",
-                        handle_clone.uuid,
-                        e
-                    );
-                    note_open(&handle_clone.uuid, false);
-                    return;
-                }
-            }
-
-            // Links stored before verdicts keep their validity as a verdict (idempotent).
-            match p.sparql_store.migrate_link_verdicts() {
-                Ok(0) => {}
-                Ok(n) => log::info!("Gave {n} stored links of {} a verdict", handle_clone.uuid),
-                Err(e) => log::warn!("Verdict migration for {}: {}", handle_clone.uuid, e),
-            }
-
-            // No named-graph → reifier migration. The named-graph storage model
-            // never shipped: `git tag --contains` on the commit that replaced it
-            // (`7aeeb8982`) is empty, and the last release tag carrying
-            // `perspectives/` has no `sparql_store.rs` at all. Carrying a
-            // migration for a format nobody holds meant carrying a third
-            // `proofValid` read path, and with it the "never evaluated" verdict
-            // it decoded (#1046).
-
-            // No literal-encoding migration on boot. A scalar rides the API as a
-            // `literal:*` wire target and is stored as a native typed RDF literal
-            // by the write path (`target_to_storage_term`, applied uniformly to
-            // every link — model properties, raw `addLink`, and SHACLFlow
-            // bookkeeping alike); reads render it back to the same wire form
-            // (`storage_term_to_target_string`). Fresh writes therefore land in
-            // the indexed shape by construction, so there is nothing to migrate.
-            // A store-sweep migration would sit below this wire-format boundary
-            // and could not tell a model property value from a SHACLFlow
-            // bookkeeping link — see the git history of this file for the removed
-            // v3/v4 sweeps. If real pre-typed-literal stores ever need upgrading,
-            // reintroduce a migration keyed on SHACL property shapes, never a
-            // blanket rewrite.
-
-            // Type rules are in memory only. Reinstall them after the startup
-            // sweep and migrations so the index reflects the surviving links.
-            p.refresh_type_index();
-
-            // Atomically check-and-insert to prevent race condition
-            // (In case multiple initializations were spawned before any completed)
-            let should_start_tasks = {
-                let mut perspectives = PERSPECTIVES.write().unwrap();
-                if perspectives.contains_key(&handle_clone.uuid) {
-                    log::warn!(
-                        "Perspective {} was initialized by another task, discarding duplicate",
-                        handle_clone.uuid
-                    );
-                    // The other task opened it.
-                    note_open(&handle_clone.uuid, true);
-                    false
-                } else {
-                    perspectives.insert(handle_clone.uuid.clone(), RwLock::new(p.clone()));
-                    note_open(&handle_clone.uuid, true);
-                    true
-                }
-            };
-
-            if should_start_tasks {
-                // Start background tasks
-                crate::rt::spawn(p.start_background_tasks());
-            }
+            open_perspective(handle, false);
         }));
     }
     tasks
+}
+
+/// Per-uuid locks that serialize the opens of one perspective: two opens of one store would
+/// both try to take its directory's lock.
+static OPEN_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The uuids [`remove_perspective`] is deleting: a lazy open must not bring one back from its
+/// row while the delete runs.
+static REMOVING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn open_lock(uuid: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    OPEN_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(uuid.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Open the perspective `handle` describes: its store, the migrations and the sweep of the
+/// start-up, then register it and start its background tasks. Returns the registered instance:
+/// the one a concurrent open made when there is one, so two opens make one instance. `None`
+/// when the perspective cannot open (its metadata-vocabulary sweep failed): it is then listed
+/// by [`failed_to_open`]. `lazy`: opened because something asked for it after the start-up,
+/// so its links are judged again against the key logs that changed while it was closed.
+fn open_perspective(handle: PerspectiveHandle, lazy: bool) -> Option<PerspectiveInstance> {
+    let lock = open_lock(&handle.uuid);
+    let _opening = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(open) = find_open_perspective(&handle.uuid) {
+        return Some(open);
+    }
+    // Failed until inserted: a panic below ends the task before any later mark, and
+    // `open_at_start` opens the barrier whatever the tasks did.
+    note_open(&handle.uuid, false);
+    let p = PerspectiveInstance::new(handle.clone(), None);
+
+    // Run literal:// → literal: URI migration (idempotent)
+    match migration::migrate_links_from_rusqlite_to_sparql(&handle.uuid, &p.sparql_store) {
+        Ok(result) if result.migrated > 0 => {
+            log::info!(
+                "🔄 Migration for {}: {} migrated, {} literal conversions",
+                handle.uuid,
+                result.migrated,
+                result.literal_conversions
+            );
+        }
+        Ok(_) => {} // Already migrated or nothing to migrate
+        Err(e) => log::warn!("Migration check for {}: {}", handle.uuid, e),
+    }
+
+    // A store written before it refused links in its metadata
+    // vocabulary may hold some (#1564): remove them. A perspective
+    // whose store could not be swept does not open, so nothing reads
+    // provenance from it; the next open tries again.
+    match sweep_link_metadata(&p) {
+        Ok(0) => {}
+        Ok(removed) => log::warn!(
+            "Removed {} link(s) in the metadata vocabulary from perspective {}",
+            removed,
+            handle.uuid
+        ),
+        Err(e) => {
+            log::error!(
+                "Not opening perspective {}: its metadata-vocabulary sweep failed: {}",
+                handle.uuid,
+                e
+            );
+            return None;
+        }
+    }
+
+    // Links stored before verdicts keep their validity as a verdict (idempotent).
+    match p.sparql_store.migrate_link_verdicts() {
+        Ok(0) => {}
+        Ok(n) => log::info!("Gave {n} stored links of {} a verdict", handle.uuid),
+        Err(e) => log::warn!("Verdict migration for {}: {}", handle.uuid, e),
+    }
+
+    // No named-graph → reifier migration. The named-graph storage model
+    // never shipped: `git tag --contains` on the commit that replaced it
+    // (`7aeeb8982`) is empty, and the last release tag carrying
+    // `perspectives/` has no `sparql_store.rs` at all. Carrying a
+    // migration for a format nobody holds meant carrying a third
+    // `proofValid` read path, and with it the "never evaluated" verdict
+    // it decoded (#1046).
+
+    // No literal-encoding migration on open. A scalar rides the API as a
+    // `literal:*` wire target and is stored as a native typed RDF literal
+    // by the write path (`target_to_storage_term`, applied uniformly to
+    // every link — model properties, raw `addLink`, and SHACLFlow
+    // bookkeeping alike); reads render it back to the same wire form
+    // (`storage_term_to_target_string`). Fresh writes therefore land in
+    // the indexed shape by construction, so there is nothing to migrate.
+    // A store-sweep migration would sit below this wire-format boundary
+    // and could not tell a model property value from a SHACLFlow
+    // bookkeeping link — see the git history of this file for the removed
+    // v3/v4 sweeps. If real pre-typed-literal stores ever need upgrading,
+    // reintroduce a migration keyed on SHACL property shapes, never a
+    // blanket rewrite.
+
+    // Type rules are in memory only. Reinstall them after the sweep and migrations so the
+    // index reflects the surviving links.
+    p.refresh_type_index();
+
+    {
+        let mut perspectives = PERSPECTIVES.write().unwrap();
+        perspectives.insert(handle.uuid.clone(), RwLock::new(p.clone()));
+    }
+    note_open(&handle.uuid, true);
+
+    crate::rt::spawn(p.clone().start_background_tasks());
+    if lazy {
+        let again = p.clone();
+        crate::rt::spawn(async move {
+            for scope in [Recheck::Logged, Recheck::CantCheck] {
+                if let Err(e) = again.recheck_links(&scope).await {
+                    log::warn!("identity: re-check of links of {} failed: {e}", again.uuid);
+                }
+            }
+        });
+    }
+    Some(p)
+}
+
+/// Opens the stored perspective `uuid` when there is one and it is not open.
+fn open_stored_perspective(uuid: &str) -> Option<PerspectiveInstance> {
+    if REMOVING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(uuid)
+    {
+        return None;
+    }
+    let handle = match crate::db_backend::db_backend().get_perspective(uuid) {
+        Ok(handle) => handle?,
+        Err(e) => {
+            log::warn!("Could not read perspective {uuid} from the db: {e}");
+            return None;
+        }
+    };
+    open_perspective(handle, true)
+}
+
+/// The handle of perspective `uuid`, open or not; opens nothing.
+pub fn find_handle(uuid: &str) -> Option<PerspectiveHandle> {
+    match find_open_perspective(uuid) {
+        Some(open) => Some(open.persisted.snapshot()),
+        None => crate::db_backend::db_backend()
+            .get_perspective(uuid)
+            .ok()
+            .flatten(),
+    }
+}
+
+/// The handle of every perspective the executor holds, open or not: the stored handles, with an
+/// open perspective's own (the live one is the newer). Opens nothing.
+pub fn all_handles() -> Vec<PerspectiveHandle> {
+    let mut handles = crate::db_backend::db_backend()
+        .get_all_perspectives()
+        .unwrap_or_else(|e| {
+            log::error!("Could not list perspectives from the db: {e}");
+            Vec::new()
+        });
+    let open: HashMap<String, PerspectiveHandle> = all_perspectives()
+        .into_iter()
+        .map(|p| (p.uuid.clone(), p.persisted.snapshot()))
+        .collect();
+    for handle in &mut handles {
+        if let Some(live) = open.get(&handle.uuid) {
+            *handle = live.clone();
+        }
+    }
+    // An open perspective whose row is not (yet) in the db still counts.
+    for (uuid, live) in open {
+        if !handles.iter().any(|h| h.uuid == uuid) {
+            handles.push(live);
+        }
+    }
+    handles
+}
+
+/// Whether the start-up has finished opening its perspectives.
+pub(crate) fn is_opened() -> bool {
+    *OPENED.borrow()
+}
+
+/// Runs `f` while perspective `uuid` is closed and cannot open (the open lock is held), for a
+/// copy of its files. `None` when it is open.
+pub(crate) fn while_closed<R>(uuid: &str, f: impl FnOnce() -> R) -> Option<R> {
+    let lock = open_lock(uuid);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if find_open_perspective(uuid).is_some() {
+        return None;
+    }
+    Some(f())
 }
 
 pub async fn add_perspective(
     handle: PerspectiveHandle,
     created_from_join: Option<bool>,
 ) -> Result<(), String> {
-    if PERSPECTIVES.read().unwrap().contains_key(&handle.uuid) {
-        return Err(format!(
-            "Perspective with uuid {} already exists",
-            &handle.uuid
-        ));
-    }
-
-    crate::db_backend::db_backend()
-        .add_perspective(&handle)
-        .map_err(|e| e.to_string())?;
-
-    // Sync perspective metadata to shared DB for cross-executor rehydration.
-    // Store the creating executor's DID so other executors can fetch links
-    // from the correct path (links are keyed by DID + perspective UUID).
-    let config = crate::config::get_global_config();
-    if config.db_backend.as_deref() == Some("shared") {
-        let backend = crate::db_backend::db_backend();
-        let creator_did = crate::agent::did();
-        let meta = serde_json::json!({
-            "uuid": &handle.uuid,
-            "name": &handle.name,
-            "owners": &handle.owners,
-            "state": format!("{:?}", handle.state),
-            "creator_did": &creator_did,
-        });
-        if let Err(e) = backend.upsert("shared:platform", "perspectives", &handle.uuid, meta) {
-            log::warn!("Failed to sync perspective metadata to shared DB: {}", e);
+    // Under the open lock from the row to the registration: a lazy open that found the row
+    // before the instance is registered would make a second instance on the same store.
+    let p = {
+        let lock = open_lock(&handle.uuid);
+        let _opening = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if PERSPECTIVES.read().unwrap().contains_key(&handle.uuid) {
+            return Err(format!(
+                "Perspective with uuid {} already exists",
+                &handle.uuid
+            ));
         }
-    }
 
-    let p = PerspectiveInstance::new(handle.clone(), created_from_join);
-    crate::rt::spawn(p.clone().start_background_tasks());
+        crate::db_backend::db_backend()
+            .add_perspective(&handle)
+            .map_err(|e| e.to_string())?;
 
-    {
-        let mut perspectives = PERSPECTIVES.write().unwrap();
-        perspectives.insert(handle.uuid.clone(), RwLock::new(p));
-    }
+        // Sync perspective metadata to shared DB for cross-executor rehydration.
+        // Store the creating executor's DID so other executors can fetch links
+        // from the correct path (links are keyed by DID + perspective UUID).
+        let config = crate::config::get_global_config();
+        if config.db_backend.as_deref() == Some("shared") {
+            let backend = crate::db_backend::db_backend();
+            let creator_did = crate::agent::did();
+            let meta = serde_json::json!({
+                "uuid": &handle.uuid,
+                "name": &handle.name,
+                "owners": &handle.owners,
+                "state": format!("{:?}", handle.state),
+                "creator_did": &creator_did,
+            });
+            if let Err(e) = backend.upsert("shared:platform", "perspectives", &handle.uuid, meta) {
+                log::warn!("Failed to sync perspective metadata to shared DB: {}", e);
+            }
+        }
+
+        let p = PerspectiveInstance::new(handle.clone(), created_from_join);
+        PERSPECTIVES
+            .write()
+            .unwrap()
+            .insert(handle.uuid.clone(), RwLock::new(p.clone()));
+        p
+    };
+    crate::rt::spawn(p.start_background_tasks());
 
     publish_list_event(
         Topic::PerspectiveAdded,
@@ -452,6 +554,8 @@ pub async fn recheck_links(scope: &Recheck) -> bool {
     all
 }
 
+/// The open perspectives. A private perspective nothing has asked for is not among them; use
+/// [`all_handles`] for every perspective's handle, or [`get_perspective`] for one that may be closed.
 pub fn all_perspectives() -> Vec<PerspectiveInstance> {
     PERSPECTIVES
         .read()
@@ -480,7 +584,9 @@ pub(crate) fn unregister_perspective(uuid: &str) {
     PERSPECTIVES.write().unwrap().remove(uuid);
 }
 
-pub fn get_perspective(uuid: &str) -> Option<PerspectiveInstance> {
+/// The open perspective `uuid`, or `None` when it is not open. Opens nothing; use it where a
+/// closed perspective needs no instance (a count, a delete of its row).
+pub fn find_open_perspective(uuid: &str) -> Option<PerspectiveInstance> {
     PERSPECTIVES
         .read()
         .expect("Couldn't get read lock on PERSPECTIVES")
@@ -492,6 +598,13 @@ pub fn get_perspective(uuid: &str) -> Option<PerspectiveInstance> {
         })
 }
 
+/// The perspective `uuid`. A stored private perspective is closed until now: the first ask
+/// opens it (blocking while its store opens). `None` when the database holds no such
+/// perspective or it cannot open ([`failed_to_open`]).
+pub fn get_perspective(uuid: &str) -> Option<PerspectiveInstance> {
+    find_open_perspective(uuid).or_else(|| open_stored_perspective(uuid))
+}
+
 /// Applies `change` to a perspective's handle under the instance's lock, then
 /// persists and announces the result. It is the only way to change a handle: a
 /// change that wrote back a whole copy overwrote a concurrent one (users joining
@@ -501,8 +614,39 @@ pub async fn update_perspective_with(
     uuid: &str,
     change: impl FnOnce(&mut PerspectiveHandle),
 ) -> Result<PerspectiveHandle, String> {
-    let instance =
-        get_perspective(uuid).ok_or_else(|| format!("Perspective with uuid {} not found", uuid))?;
+    // A stored perspective that is closed changes in its row alone: a change of owners or
+    // name does not need a store, so it does not open one.
+    let mut change = Some(change);
+    let closed = while_closed(uuid, || {
+        let mut handle = find_handle(uuid)?;
+        (change.take()?)(&mut handle);
+        Some(
+            crate::db_backend::db_backend()
+                .update_perspective(&handle)
+                .map(|_| handle)
+                .map_err(|e| e.to_string()),
+        )
+    });
+    let (instance, change) = match closed {
+        Some(None) => return Err(format!("Perspective with uuid {} not found", uuid)),
+        Some(Some(stored)) => {
+            let handle = stored?;
+            publish_list_event(
+                Topic::PerspectiveUpdated,
+                event_recipients(&handle),
+                PerspectiveEvent {
+                    perspective_uuid: handle.uuid.clone(),
+                    perspective: handle.clone(),
+                },
+            );
+            return Ok(handle);
+        }
+        None => (
+            get_perspective(uuid)
+                .ok_or_else(|| format!("Perspective with uuid {} not found", uuid))?,
+            change.take().expect("the change runs once"),
+        ),
+    };
     let mut language_changed = false;
     let result = instance
         .persisted
@@ -549,13 +693,79 @@ pub async fn update_perspective_with(
     Ok(handle)
 }
 
+/// Marks a uuid as being removed until dropped (see [`REMOVING`]).
+struct RemovingGuard<'a>(&'a str);
+
+impl<'a> RemovingGuard<'a> {
+    fn new(uuid: &'a str) -> Self {
+        REMOVING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uuid.to_string());
+        RemovingGuard(uuid)
+    }
+}
+
+impl Drop for RemovingGuard<'_> {
+    fn drop(&mut self) {
+        REMOVING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.0);
+    }
+}
+
+/// Deletes the folder of perspective `uuid`'s SPARQL (Oxigraph/RocksDB) store.
+fn remove_store_dir(uuid: &str) {
+    if let Some(db_path) = perspective_dir(uuid) {
+        if db_path.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&db_path) {
+                log::warn!(
+                    "Failed to remove SPARQL store directory for perspective {}: {}",
+                    uuid,
+                    e
+                );
+            } else {
+                log::debug!("Cleaned up SPARQL store directory for perspective {}", uuid);
+            }
+        }
+    }
+}
+
 pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
-    let removed_instance = {
-        let mut perspectives = PERSPECTIVES.write().unwrap();
-        perspectives
+    let _removing = RemovingGuard::new(uuid);
+    let take_open = || {
+        PERSPECTIVES
+            .write()
+            .unwrap()
             .remove(uuid)
             .and_then(|instance_lock| instance_lock.into_inner().ok())
     };
+    let mut removed_instance = take_open();
+    if removed_instance.is_none() {
+        // Closed, or being opened: wait out an open, which registers its instance first.
+        let lock = open_lock(uuid);
+        let _opening = lock.lock().unwrap_or_else(|e| e.into_inner());
+        removed_instance = take_open();
+        if removed_instance.is_none() {
+            // A closed perspective has no instance to tear down: delete its row and files.
+            if let Some(handle) = find_handle(uuid) {
+                if let Err(e) = crate::db_backend::db_backend().remove_perspective(uuid) {
+                    log::error!("Error removing perspective from db: {}", e);
+                }
+                remove_store_dir(uuid);
+                publish_list_event(
+                    Topic::PerspectiveRemoved,
+                    event_recipients(&handle),
+                    PerspectiveRemovedEvent {
+                        perspective_uuid: uuid.to_string(),
+                        uuid: uuid.to_string(),
+                    },
+                );
+            }
+            return None;
+        }
+    }
 
     // Torn down BEFORE the rows are deleted. A flow pass still running holds
     // a clone of this instance, and every flow-bookkeeping write checks the
@@ -593,19 +803,7 @@ pub async fn remove_perspective(uuid: &str) -> Option<PerspectiveInstance> {
             .await;
 
         // Clean up the per-perspective SPARQL (Oxigraph/RocksDB) directory
-        if let Some(db_path) = perspective_dir(uuid) {
-            if db_path.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&db_path) {
-                    log::warn!(
-                        "Failed to remove SPARQL store directory for perspective {}: {}",
-                        uuid,
-                        e
-                    );
-                } else {
-                    log::debug!("Cleaned up SPARQL store directory for perspective {}", uuid);
-                }
-            }
-        }
+        remove_store_dir(uuid);
 
         let recipients = event_recipients(&instance.persisted.snapshot());
         publish_list_event(
@@ -995,7 +1193,14 @@ mod tests {
     #[tokio::test]
     async fn test_perspective_persistence_roundtrip() {
         setup();
-        assert!(all_perspectives().is_empty());
+        let left_open: Vec<_> = all_perspectives()
+            .iter()
+            .map(|p| (p.uuid.clone(), p.persisted.snapshot().name))
+            .collect();
+        assert!(
+            left_open.is_empty(),
+            "left open by an earlier test: {left_open:?}"
+        );
 
         let handle1 = PerspectiveHandle::new_from_name("Test Perspective 1".to_string());
         let handle2 = PerspectiveHandle::new_from_name("Test Perspective 2".to_string());

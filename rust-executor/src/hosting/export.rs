@@ -308,30 +308,33 @@ pub async fn export_owned(
     max_bytes: u64,
 ) -> Result<ExportFile, ExportError> {
     let mut mine = Vec::new();
-    for instance in crate::perspectives::all_perspectives() {
-        let handle = instance.persisted.snapshot();
+    for handle in crate::perspectives::all_handles() {
         let owned = match owner {
             Some(owner) => handle.is_owned_by(owner),
             None => handle.is_unowned(),
         };
         if owned && readable.is_none_or(|scope| scope.contains(&handle.uuid)) {
-            mine.push((instance, handle));
+            mine.push(handle);
         }
     }
     if let Some(only) = only {
         if let Some(foreign) = only
             .iter()
-            .find(|uuid| !mine.iter().any(|(_, h)| &h.uuid == *uuid))
+            .find(|uuid| !mine.iter().any(|h| &h.uuid == *uuid))
         {
             return Err(ExportError::NotYours(foreign.clone()));
         }
-        mine.retain(|(_, h)| only.contains(&h.uuid));
+        mine.retain(|h| only.contains(&h.uuid));
     }
     let mut build = ExportBuild::new(max_bytes);
-    for (instance, handle) in mine {
+    for handle in mine {
         build.perspective(&handle.uuid, handle.name.clone(), handle.shared_url.clone())?;
         // A space carries its URL and no links: its links are not read.
         if handle.shared_url.is_none() {
+            // A closed private perspective opens for its links.
+            let instance = crate::perspectives::get_perspective(&handle.uuid).ok_or_else(|| {
+                ExportError::Failed(format!("perspective {} did not open", handle.uuid))
+            })?;
             let mut over = None;
             instance
                 .sparql_store
