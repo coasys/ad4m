@@ -136,6 +136,20 @@ async function pump<T>(promise: Promise<T>): Promise<T> {
   return promise;
 }
 
+/**
+ * `pump` for a flow that never settles (the page "navigates away"): runs the fake clock
+ * until the effect it works toward is observed. A test that ends while its sign-in is
+ * still in a real async step (WebCrypto) leaves the rest of that step to run inside the
+ * next test — where a `window.location` spy records the late call.
+ */
+async function until(cond: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 1000 && !cond(); i++) {
+    await vi.advanceTimersByTimeAsync(10);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  if (!cond()) throw new Error(`no ${what}`);
+}
+
 describe('Ad4mConnect.connect', () => {
   it('asks the signer with a challenge for a verifier it keeps, and redeems the code with it', async () => {
     let verifier = '';
@@ -476,11 +490,12 @@ describe('a sign-in in the popup and a sign-in back from the site', () => {
     window.location.hash = `${more}coasys-connect=${encodeURIComponent(JSON.stringify(answer))}`;
   };
 
-  it('opens the signer before anything is awaited, inside the click', () => {
+  it('opens the signer before anything is awaited, inside the click', async () => {
     const connect = new Ad4mConnect(options());
-    void connect.connect().catch(() => {});
+    const signingIn = connect.connect();
     expect(signer.begins).toBe(1);
     expect(signer.connects).toHaveLength(0);
+    await pump(signingIn);
   });
 
   it('goes to the site top level when the popup is blocked, keeping the verifier for the way back', async () => {
@@ -491,9 +506,9 @@ describe('a sign-in in the popup and a sign-in back from the site', () => {
     const signingIn = connect.connect();
     const settled = vi.fn();
     signingIn.then(settled, settled);
-    await vi.advanceTimersByTimeAsync(50);
-    await new Promise((resolve) => setImmediate(resolve));
-    await vi.advanceTimersByTimeAsync(50);
+    // `signingIn` models the page leaving and never settles: the signal the flow reached
+    // the top-level redirect is the navigation call itself.
+    await until(() => assign.mock.calls.length > 0, 'top-level redirect');
 
     expect(signer.redirects).toHaveLength(1);
     expect(signer.redirects[0].returnUrl).toBe('http://localhost:3000/');
