@@ -475,6 +475,14 @@ impl RuntimeService {
         RUNTIME_INSTANCE.clone()
     }
 
+    /// Whether a seed is loaded. A data folder without `mainnet_seed.seed` starts without one.
+    pub fn is_loaded() -> bool {
+        RUNTIME_INSTANCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     pub fn with_global_instance<F, R>(func: F) -> R
     where
         F: FnOnce(&RuntimeService) -> R,

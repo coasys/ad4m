@@ -401,6 +401,16 @@ async fn generate_agent(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     let body: GenerateAgentRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
+    // The agent's direct message language comes from the seed. A folder without
+    // `mainnet_seed.seed` starts with no seed loaded: refuse before any key is made, rather
+    // than panic inside the agent lock with the keys half written.
+    if !crate::runtime_service::RuntimeService::is_loaded() {
+        return Err(WsRpcError::conflict(
+            "no bootstrap seed is loaded: the data folder has no mainnet_seed.seed. \
+             Run `ad4m-executor init` on it, then restart the executor",
+        ));
+    }
+
     let mut agent = AgentService::with_mutable_global_instance(|agent_service| {
         // Inside the lock so a concurrent generate cannot slip between the
         // check and the write: re-generating would replace the agent's keys
@@ -2424,6 +2434,35 @@ mod generate_agent_tests {
             std::path::Path::new(&fresh.agent_file()).exists(),
             "generate must have written agent.json"
         );
+    }
+
+    /// A data folder without `mainnet_seed.seed` starts with no runtime service. `agent.generate`
+    /// then refuses with a clear error and leaves the agent uninitialised: no keys, no
+    /// `agent.json`, and the agent service still answers (it panicked inside its lock before).
+    #[tokio::test]
+    async fn generate_without_a_loaded_seed_is_refused_and_changes_nothing() {
+        let fresh = FreshAgent::new();
+        *RuntimeService::global_instance()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        let main_key_before = crate::wallet::wallet_backend().get_public_key("main");
+
+        let (code, message) = generate("pw-generate-test")
+            .await
+            .expect_err("agent.generate without a seed must be refused");
+
+        assert_eq!(code, 409, "{message}");
+        assert!(message.contains("mainnet_seed.seed"), "{message}");
+        assert!(
+            !std::path::Path::new(&fresh.agent_file()).exists(),
+            "a refused generate writes no agent.json"
+        );
+        assert_eq!(
+            crate::wallet::wallet_backend().get_public_key("main"),
+            main_key_before,
+            "a refused generate creates no key"
+        );
+        assert!(!AgentService::with_global_instance(|s| s.is_initialized()));
     }
 
     #[tokio::test]
