@@ -30,27 +30,27 @@ pub fn perspectives_dir(config: &Ad4mConfig) -> Result<PathBuf, AnyError> {
     Ok(PathBuf::from(data_path).join("perspectives"))
 }
 
-/// Derive the platform Worker base URL from `wallet_backend_url`.
+/// The platform base URL a backend URL derives it from: the URL up to its first `/internal/`,
+/// with no trailing `/`.
 ///
-/// `wallet_backend_url` looks like `http://host:port/internal/wallet`.
-/// Strips the path from `/internal/` onward to get `http://host:port`.
+/// `wallet_backend_url` looks like `http://host:port/internal/wallet`; the base is
+/// `http://host:port`. A URL with no `/internal/` is its own base.
+pub fn base_of_backend_url(url: &str) -> String {
+    let base = match url.find("/internal/") {
+        Some(idx) => &url[..idx],
+        None => url,
+    };
+    base.trim_end_matches('/').to_string()
+}
+
+/// Derive the platform Worker base URL from `wallet_backend_url`.
 fn platform_base_url(config: &Ad4mConfig) -> Result<String, AnyError> {
     let url = config
         .wallet_backend_url
         .as_ref()
         .or(config.db_backend_url.as_ref())
         .ok_or_else(|| anyhow!("wallet_backend_url or db_backend_url required for snapshots"))?;
-
-    if let Some(idx) = url.find("/internal/") {
-        Ok(url[..idx].to_string())
-    } else {
-        Ok(url.clone())
-    }
-}
-
-fn presign_url(config: &Ad4mConfig) -> Result<String, AnyError> {
-    let base = platform_base_url(config)?;
-    Ok(format!("{}/internal/snapshots/presign", base))
+    Ok(base_of_backend_url(url))
 }
 
 fn internal_token(config: &Ad4mConfig) -> Result<String, AnyError> {
@@ -60,6 +60,15 @@ fn internal_token(config: &Ad4mConfig) -> Result<String, AnyError> {
         .as_ref()
         .map(|token| token.expose().to_string())
         .ok_or_else(|| anyhow!("INTERNAL_API_TOKEN required for snapshots"))
+}
+
+/// Which snapshot of a DID the backend keeps. The executor's own backup is `Perspectives`
+/// (the `perspectives/` directory). The tenant unit's whole-folder snapshot is `Folder`: a
+/// second key, so the two never replace each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Perspectives,
+    Folder,
 }
 
 // ── Tar/Gz operations ──────────────────────────────────────────────────────────
@@ -134,18 +143,38 @@ struct PresignResponse {
 
 /// Request a presigned URL from the platform Worker.
 fn presign(config: &Ad4mConfig, operation: &str, did: &str) -> Result<PresignResponse, AnyError> {
-    let url = presign_url(config)?;
-    let token = internal_token(config)?;
+    presign_at(
+        &platform_base_url(config)?,
+        &internal_token(config)?,
+        operation,
+        did,
+        SnapshotKind::Perspectives,
+    )
+}
+
+/// Request a presigned URL from the Worker at `base`. The request of a `Perspectives`
+/// snapshot has no `kind` field, as before the folder snapshot existed.
+fn presign_at(
+    base: &str,
+    token: &str,
+    operation: &str,
+    did: &str,
+    kind: SnapshotKind,
+) -> Result<PresignResponse, AnyError> {
+    let url = format!("{}/internal/snapshots/presign", base);
 
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| anyhow!("HTTP client build: {}", e))?;
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "operation": operation,
         "did": did,
     });
+    if kind == SnapshotKind::Folder {
+        body["kind"] = serde_json::json!("folder");
+    }
 
     let resp = client
         .post(&url)
@@ -160,6 +189,30 @@ fn presign(config: &Ad4mConfig, operation: &str, did: &str) -> Result<PresignRes
 
     resp.json::<PresignResponse>()
         .map_err(|e| anyhow!("Presign response parse: {}", e))
+}
+
+/// Upload `data` as the `kind` snapshot of `did` to the Worker at `base`.
+pub fn upload_snapshot(
+    base: &str,
+    token: &str,
+    kind: SnapshotKind,
+    did: &str,
+    data: Vec<u8>,
+) -> Result<(), AnyError> {
+    let presigned = presign_at(base, token, "put", did, kind)?;
+    upload(&presigned.url, data)
+}
+
+/// Download the `kind` snapshot of `did` from the Worker at `base`; `None` when there is none.
+pub fn download_snapshot(
+    base: &str,
+    token: &str,
+    kind: SnapshotKind,
+    did: &str,
+) -> Result<Option<Vec<u8>>, AnyError> {
+    let presigned = presign_at(base, token, "get", did, kind)?;
+    let data = download(&presigned.url)?;
+    Ok(if data.is_empty() { None } else { Some(data) })
 }
 
 /// Upload a snapshot via a presigned PUT URL.
@@ -296,17 +349,39 @@ pub fn backup_perspectives(config: &Ad4mConfig) -> Result<(), AnyError> {
     Ok(())
 }
 
+/// Whether `perspectives_path` holds at least one entry.
+fn has_stores(perspectives_path: &Path) -> bool {
+    std::fs::read_dir(perspectives_path)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
 /// Restore perspective data from the platform backend, if available.
 ///
 /// Called before perspective initialisation in shared mode.
 /// Downloads the tar.gz and extracts to the data directory.
 /// Returns Ok(true) if data was restored, Ok(false) if no snapshot existed.
 pub fn restore_perspectives(config: &Ad4mConfig) -> Result<bool, AnyError> {
-    let did = crate::agent::did();
     let data_path = config
         .app_data_path
         .as_ref()
         .ok_or_else(|| anyhow!("app_data_path not configured"))?;
+    // A folder that already holds perspective stores is the newer state (a restored tenant
+    // folder, or a restart on the same disk): unpacking an older archive over RocksDB files
+    // would mix two states.
+    if has_stores(&Path::new(data_path).join("perspectives")) {
+        log::info!("perspectives/ is not empty — keeping it, not restoring a snapshot");
+        return Ok(false);
+    }
+    // The boot-time restore runs before the AgentService exists, so a first start has no DID
+    // yet: there is nothing to look up, and `agent::did()` would panic the start.
+    let did = match crate::agent::did_for_context(&crate::agent::AgentContext::main_agent()) {
+        Ok(did) => did,
+        Err(e) => {
+            log::info!("No agent yet ({e}) — no remote snapshot to restore");
+            return Ok(false);
+        }
+    };
 
     let presign_resp = presign(config, "get", &did)?;
     let data = download(&presign_resp.url)?;
@@ -359,6 +434,188 @@ pub fn spawn_periodic_backup(config: Ad4mConfig) {
             }
         }
     });
+}
+
+// -- Whole-folder snapshot ------------------------------------------------------------
+//
+// The tenant unit moves a tenant as one folder (`hosting::tenant_unit`). The folder is
+// archived cold: after the executor exited and released `executor.lock`, so no store or
+// database changes under the copy. A live folder needs a RocksDB checkpoint and a SQLite
+// backup per file, which `backup_perspectives` does for `perspectives/` only.
+
+/// Files a restored tenant cannot start without. Checked by [`missing_for_restore`].
+pub const REQUIRED_FOR_RESTORE: &[&str] = &[
+    // Perspective handles, users, grants, settings, key-log cache.
+    "ad4m_db.sqlite",
+    // The main DID and its document; in hosted mode the key itself stays with the backend.
+    "ad4m/agent.json",
+    // Stamps the folder's universe; `run` refuses a folder of another universe.
+    "mainnet_seed.seed",
+];
+
+/// A file the folder snapshot leaves out, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excluded {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// What a folder snapshot holds and leaves out. Paths are relative, with `/` separators.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderFiles {
+    pub included: Vec<String>,
+    pub excluded: Vec<Excluded>,
+}
+
+/// Why the snapshot leaves out the file `rel` (relative path, `/` separators); `None` keeps it.
+fn classify(rel: &str) -> Option<&'static str> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if matches!(rel, "executor.lock" | "executor-port" | "mainnet_seed.lock") {
+        return Some("process state of the running executor");
+    }
+    if rel.split('/').any(|part| part.starts_with(".snapshot-")) {
+        return Some("snapshot staging");
+    }
+    if name.ends_with(".log") || name.contains(".log.") || rel.starts_with("logs/") {
+        return Some("log");
+    }
+    if rel.starts_with("ad4m/h/") {
+        return Some(
+            "Holochain conductor data: not snapshotted, run the tenant with Holochain off",
+        );
+    }
+    if let Some(under_languages) = rel.strip_prefix("ad4m/languages/") {
+        // `ad4m/languages/<address>/settings.json` is the language's settings: the tenant's
+        // own state. Everything else under it is a bundle the executor fetches again.
+        let is_settings = under_languages.split('/').count() == 2 && name == "settings.json";
+        return if is_settings {
+            None
+        } else {
+            Some("language bundle: fetched again")
+        };
+    }
+    if rel.starts_with("services/") {
+        return Some("language bundle: fetched again");
+    }
+    None
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut FolderFiles) -> Result<(), AnyError> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| anyhow!("Failed to read {:?}: {}", dir, e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| anyhow!("Failed to read {:?}: {}", dir, e))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| anyhow!("{:?} is outside {:?}: {}", path, root, e))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let kind = entry
+            .file_type()
+            .map_err(|e| anyhow!("Failed to stat {:?}: {}", path, e))?;
+        if kind.is_symlink() {
+            out.excluded.push(Excluded {
+                path: rel,
+                reason: "symlink",
+            });
+        } else if kind.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if let Some(reason) = classify(&rel) {
+            out.excluded.push(Excluded { path: rel, reason });
+        } else {
+            out.included.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// The files of the folder snapshot of `data_path`, and the files it leaves out.
+pub fn folder_snapshot_files(data_path: &Path) -> Result<FolderFiles, AnyError> {
+    let mut files = FolderFiles::default();
+    collect_files(data_path, data_path, &mut files)?;
+    Ok(files)
+}
+
+/// Archive the folder of a stopped executor as tar.gz: the files of [`folder_snapshot_files`].
+pub fn create_folder_snapshot(data_path: &Path) -> Result<(Vec<u8>, FolderFiles), AnyError> {
+    let files = folder_snapshot_files(data_path)?;
+    let mut compressed = Vec::new();
+    {
+        let encoder = GzEncoder::new(&mut compressed, Compression::fast());
+        let mut archive = Builder::new(encoder);
+        archive.follow_symlinks(false);
+        for rel in &files.included {
+            archive
+                .append_path_with_name(data_path.join(rel), rel)
+                .map_err(|e| anyhow!("Failed to archive {}: {}", rel, e))?;
+        }
+        let encoder = archive
+            .into_inner()
+            .map_err(|e| anyhow!("Failed to finalise archive: {}", e))?;
+        encoder
+            .finish()
+            .map_err(|e| anyhow!("Failed to finish gzip: {}", e))?;
+    }
+    log::info!(
+        "Created folder snapshot: {} files, {} bytes from {:?}",
+        files.included.len(),
+        compressed.len(),
+        data_path
+    );
+    Ok((compressed, files))
+}
+
+/// The files a tenant started from `data_path` needs and does not have: each of
+/// [`REQUIRED_FOR_RESTORE`], and the store directory of each perspective the database lists.
+pub fn missing_for_restore(data_path: &Path) -> Vec<String> {
+    let mut missing: Vec<String> = REQUIRED_FOR_RESTORE
+        .iter()
+        .filter(|rel| !data_path.join(rel).is_file())
+        .map(|rel| rel.to_string())
+        .collect();
+    let db_path = data_path.join("ad4m_db.sqlite");
+    if db_path.is_file() {
+        match stored_perspective_uuids(&db_path) {
+            Ok(uuids) => {
+                for uuid in uuids {
+                    if !has_stores(&data_path.join("perspectives").join(&uuid)) {
+                        missing.push(format!("perspectives/{uuid}/"));
+                    }
+                }
+            }
+            Err(e) => missing.push(format!("ad4m_db.sqlite (unreadable: {e})")),
+        }
+    }
+    missing
+}
+
+/// The perspective handles in a database file, read without writing to it.
+pub fn stored_perspective_uuids(db_path: &Path) -> Result<Vec<String>, AnyError> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare("SELECT uuid FROM perspective_handle ORDER BY uuid")?;
+    let uuids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(uuids)
+}
+
+/// Unpack a folder snapshot into `data_path`, which must not exist or be empty. Returns the
+/// files the unpacked tenant needs and lacks ([`missing_for_restore`]).
+pub fn restore_folder_snapshot(data_path: &Path, snapshot: &[u8]) -> Result<Vec<String>, AnyError> {
+    if has_stores(data_path) {
+        return Err(anyhow!(
+            "{:?} is not empty: a snapshot restores into an empty folder",
+            data_path
+        ));
+    }
+    std::fs::create_dir_all(data_path)
+        .map_err(|e| anyhow!("Failed to create {:?}: {}", data_path, e))?;
+    restore_snapshot(data_path, snapshot)?;
+    Ok(missing_for_restore(data_path))
 }
 
 #[cfg(test)]
@@ -509,10 +766,10 @@ mod tests {
         let base = platform_base_url(&config).unwrap();
         assert_eq!(base, "http://host.docker.internal:8787");
 
-        let url = presign_url(&config).unwrap();
+        // A tenant prefix stays in the base: the hosting backend scopes by it.
         assert_eq!(
-            url,
-            "http://host.docker.internal:8787/internal/snapshots/presign"
+            base_of_backend_url("http://127.0.0.1:9/t/acme/internal/db"),
+            "http://127.0.0.1:9/t/acme"
         );
     }
 
@@ -537,5 +794,162 @@ mod tests {
 
         let result = platform_base_url(&config);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod folder_snapshot_tests {
+    use super::*;
+
+    fn write(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn tenant_folder(root: &Path) {
+        // What a tenant executor leaves in its folder.
+        write(root, "ad4m/agent.json", "{}");
+        write(root, "ad4m/agentProfile.json", "{}");
+        write(root, "ad4m/users/a@b.c/profile.json", "{}");
+        write(root, "ad4m/languages/QmLang/settings.json", "{}");
+        write(root, "ad4m/languages/QmLang/bundle.js", "x");
+        write(root, "ad4m/languages/QmLang/nested/more.js", "x");
+        write(root, "ad4m/h/conductor/db", "x");
+        write(root, "services/QmSvc/bundle.js", "x");
+        write(root, "perspectives/u1/sparql_store/CURRENT", "x");
+        write(root, "mainnet_seed.seed", "{}");
+        write(root, "mainnet_seed.lock", "");
+        write(root, "executor.lock", "");
+        write(root, "executor-port", "1234");
+        write(root, "ad4m.log", "log");
+        write(root, "ad4m.log.1", "log");
+        write(root, "last-seen-version", "1");
+        write(root, "apps_data.json", "[]");
+        write(root, "perspectives/.snapshot-1/x", "x");
+    }
+
+    fn make_db(root: &Path, uuids: &[&str]) {
+        let conn = rusqlite::Connection::open(root.join("ad4m_db.sqlite")).unwrap();
+        conn.execute(
+            "CREATE TABLE perspective_handle (uuid TEXT PRIMARY KEY)",
+            [],
+        )
+        .unwrap();
+        for uuid in uuids {
+            conn.execute("INSERT INTO perspective_handle (uuid) VALUES (?1)", [uuid])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_file_list_keeps_state_and_leaves_out_bundles_and_process_files() {
+        let dir = tempfile::tempdir().unwrap();
+        tenant_folder(dir.path());
+        make_db(dir.path(), &["u1"]);
+        let files = folder_snapshot_files(dir.path()).unwrap();
+        let excluded: Vec<&str> = files.excluded.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            files.included,
+            vec![
+                "ad4m/agent.json",
+                "ad4m/agentProfile.json",
+                "ad4m/languages/QmLang/settings.json",
+                "ad4m/users/a@b.c/profile.json",
+                "ad4m_db.sqlite",
+                "apps_data.json",
+                "last-seen-version",
+                "mainnet_seed.seed",
+                "perspectives/u1/sparql_store/CURRENT",
+            ]
+        );
+        for left_out in [
+            "ad4m.log",
+            "ad4m.log.1",
+            "ad4m/h/conductor/db",
+            "ad4m/languages/QmLang/bundle.js",
+            "ad4m/languages/QmLang/nested/more.js",
+            "executor-port",
+            "executor.lock",
+            "mainnet_seed.lock",
+            "perspectives/.snapshot-1/x",
+            "services/QmSvc/bundle.js",
+        ] {
+            assert!(
+                excluded.contains(&left_out),
+                "{left_out} should be excluded: {excluded:?}"
+            );
+        }
+        assert!(files.excluded.iter().all(|e| !e.reason.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_left_out_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "secret", "x");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        write(dir.path(), "ad4m_db.sqlite", "");
+        let files = folder_snapshot_files(dir.path()).unwrap();
+        assert_eq!(files.included, vec!["ad4m_db.sqlite"]);
+        assert_eq!(files.excluded.len(), 1);
+        assert_eq!(files.excluded[0].reason, "symlink");
+    }
+
+    #[test]
+    fn a_folder_snapshot_round_trips_and_a_complete_restore_misses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        tenant_folder(dir.path());
+        make_db(dir.path(), &["u1"]);
+        let (bytes, files) = create_folder_snapshot(dir.path()).unwrap();
+        let target = tempfile::tempdir().unwrap().keep().join("restored");
+        let missing = restore_folder_snapshot(&target, &bytes).unwrap();
+        assert!(missing.is_empty(), "missing: {missing:?}");
+        assert_eq!(
+            folder_snapshot_files(&target).unwrap().included,
+            files.included
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("perspectives/u1/sparql_store/CURRENT")).unwrap(),
+            "x"
+        );
+    }
+
+    #[test]
+    fn missing_for_restore_lists_each_file_a_tenant_needs_and_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            missing_for_restore(dir.path()),
+            vec!["ad4m_db.sqlite", "ad4m/agent.json", "mainnet_seed.seed"]
+        );
+        write(dir.path(), "ad4m/agent.json", "{}");
+        write(dir.path(), "mainnet_seed.seed", "{}");
+        make_db(dir.path(), &["u1", "u2"]);
+        write(dir.path(), "perspectives/u1/sparql_store/CURRENT", "x");
+        assert_eq!(missing_for_restore(dir.path()), vec!["perspectives/u2/"]);
+    }
+
+    #[test]
+    fn a_folder_snapshot_does_not_restore_into_a_folder_with_files() {
+        let dir = tempfile::tempdir().unwrap();
+        tenant_folder(dir.path());
+        make_db(dir.path(), &["u1"]);
+        let (bytes, _) = create_folder_snapshot(dir.path()).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        write(target.path(), "keep", "x");
+        assert!(restore_folder_snapshot(target.path(), &bytes).is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.path().join("keep")).unwrap(),
+            "x"
+        );
+    }
+
+    #[test]
+    fn a_restored_perspectives_folder_stops_the_boot_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_stores(&dir.path().join("perspectives")));
+        write(dir.path(), "perspectives/u1/sparql_store/CURRENT", "x");
+        assert!(has_stores(&dir.path().join("perspectives")));
     }
 }
