@@ -57,6 +57,8 @@ pub mod start_server_tests;
 #[cfg(test)]
 pub mod support;
 #[cfg(test)]
+pub mod tenant_restart_tests;
+#[cfg(test)]
 pub mod transcription_feed_tests;
 #[cfg(test)]
 pub mod types_tests;

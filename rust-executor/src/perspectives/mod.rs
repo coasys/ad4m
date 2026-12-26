@@ -141,9 +141,11 @@ pub struct SerializedPerspective {
     pub links: Vec<LinkExpression>,
 }
 
-/// Set once the start-up has opened every perspective in the database (`open_at_start`).
+/// Set once the start-up has opened every perspective in the database (`open_at_start`). A unit
+/// test has no start-up, so it begins opened, and one that exercises the start-up sets it with
+/// `set_opened`; otherwise every call that waits for it (`perspective.all`) would wait forever.
 static OPENED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(cfg!(test)).0);
 
 /// The uuids of the perspectives the start-up (`initialize_from_db`) could not open. They stay in
 /// the database; nothing that deletes a perspective's files may count them as handled.

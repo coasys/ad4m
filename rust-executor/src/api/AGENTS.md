@@ -188,7 +188,9 @@ Notes on some methods:
   `runtime.hcAgentInfos`/`networkMetrics`/`hostRates`/`unytVersionInfo`. `Executor` would refuse
   users there, a behaviour change.
 - `perspective.all` lists the caller's agent's perspectives, `ai.tasks` its tasks (every one to
-  the operator); `ai.addTask` and `perspective.create` record the caller's agent as owner.
+  the operator); `perspective.all` first waits for `perspectives::opened()`, because the SDK
+  keeps the first list it reads and no event announces a perspective the start-up opens;
+  `ai.addTask` and `perspective.create` record the caller's agent as owner.
 - `neighbourhood.*` methods that name a perspective (`publish` by `perspectiveUuid`, the others
   by `uuid`) use `Owns { Perspective }` on the neighbourhood capability: the perspective that
   holds a neighbourhood decides who may use it.
