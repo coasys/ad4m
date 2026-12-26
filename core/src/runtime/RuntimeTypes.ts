@@ -112,10 +112,17 @@ export class HostingUserInfo {
     /** The email the operator gave the account, when it has one. */
     email?: string;
     remainingCredits: string;
+    /** The wallet address the account proved: payments from it are credited to the account. */
     hotWalletAddress?: string;
     freeAccess: boolean;
+    /**
+     * An address the account asked to bind and has not proved: it is bound once a payment from
+     * the address carries `code` in its note, and nothing is credited by it before.
+     */
+    pendingHotWallet?: { address: string; code: string };
 
-    constructor(did: string, email: string | undefined, remainingCredits: string, hotWalletAddress?: string, freeAccess: boolean = false) {
+    constructor(did: string, email: string | undefined, remainingCredits: string, hotWalletAddress?: string, freeAccess: boolean = false, pendingHotWallet?: { address: string; code: string }) {
+        this.pendingHotWallet = pendingHotWallet;
         this.did = did;
         this.email = email;
         this.remainingCredits = remainingCredits;
