@@ -9,6 +9,34 @@ use anyhow::Error as AnyError;
 use std::collections::HashMap;
 
 impl PerspectiveInstance {
+    /// The shape of `class_name`, or `None` when nothing is stored for it.
+    ///
+    /// A removal whose type-index refresh did not install new rules leaves the
+    /// previous `rdf:type` rows in place, so the index can still name a class
+    /// that has no shape. That class is not this predicate's ordering: log it
+    /// and go on. A shape that is stored and cannot be read is an error.
+    pub(super) fn shape_unless_missing(
+        &self,
+        class_name: &str,
+        source: &str,
+        predicate: &str,
+    ) -> Result<Option<std::sync::Arc<crate::perspectives::model_query::types::ModelShape>>, AnyError>
+    {
+        match self.get_shape(class_name) {
+            Ok(shape) => Ok(Some(shape)),
+            Err(e)
+                if e.downcast_ref::<crate::perspectives::model_query::MissingShape>()
+                    .is_some() =>
+            {
+                log::warn!(
+                    "ordering: class '{class_name}' has no shape stored; not read for '{predicate}' on '{source}'"
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Ordering links that place `item` at the end of the ordered collection
     /// `source --predicate-->`. Empty when that predicate is not ordered, or
     /// when `item` is already last and every neighbour already says so.
@@ -18,7 +46,13 @@ impl PerspectiveInstance {
     /// already last would otherwise become its own predecessor. A Shared
     /// append leaves out a member whose links are all Local, because peers
     /// receive the entry and never a Local member. A member that also has a
-    /// Shared link stays. A Local append still uses every member.
+    /// Shared link stays. A Shared append also reads only Shared ordering
+    /// entries, so it does not follow a position peers never store. A Local
+    /// append still uses every member and every entry.
+    ///
+    /// A new member is a leaf, so an append cannot close a cycle. After a private
+    /// (Local) reorder it lands behind the last member of the Shared order, which
+    /// can differ from the last member this agent sees.
     ///
     /// Every member with no entry gets one, then `item`. A pointer whose
     /// `after` is a raw member is not reachable from the head, so an append
@@ -36,7 +70,7 @@ impl PerspectiveInstance {
     ) -> Result<Vec<Link>, AnyError> {
         let strategy_name = match self
             .ordering_strategy_for(source, predicate, batch_id)
-            .await
+            .await?
         {
             Some(s) => s,
             None => return Ok(Vec::new()),
@@ -113,12 +147,22 @@ impl PerspectiveInstance {
                 batch_id,
             )
             .await;
-        let targets: Vec<String> = existing_order_links
+        // The chain a Shared write publishes is Shared entries only. The
+        // stamp still sees every entry, including Local ones, so the new pid
+        // outranks a Local entry this agent already holds.
+        let stamp_targets: Vec<String> = existing_order_links
             .iter()
             .map(|l| l.data.target.clone())
             .collect();
+        let stamp_entries =
+            crate::perspectives::ordering::parse_ordering_entries(&stamp_targets, predicate);
+        let chain_targets: Vec<String> = existing_order_links
+            .iter()
+            .filter(|link| ordering_entry_in_chain(status, link.status.as_ref()))
+            .map(|l| l.data.target.clone())
+            .collect();
         let current_entries =
-            crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
+            crate::perspectives::ordering::parse_ordering_entries(&chain_targets, predicate);
 
         // `seq` restarts at 0 on every call, and an equal pid is tie-broken
         // on `after`. That tie can keep the old pointer, so the neighbour
@@ -128,7 +172,7 @@ impl PerspectiveInstance {
         // append that was itself bumped.
         let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
             chrono::Utc::now().timestamp_millis().max(0) as u64,
-            &current_entries,
+            &stamp_entries,
         );
         let agent_did = crate::agent::did();
         // A member with no entry is not reachable from the head, so an append
@@ -181,8 +225,20 @@ impl PerspectiveInstance {
 /// those peers never store. A target that also has a Shared link stays.
 /// Absent means the target is new in this write, and it stays in.
 /// A Local write stays on this executor and may chain on every member.
-pub(super) fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Option<bool>) -> bool {
+pub(crate) fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Option<bool>) -> bool {
     *write_status != LinkStatus::Shared || not_local.unwrap_or(true)
+}
+
+/// Whether an ordering entry may sit in the chain of a write that stores
+/// its entries as `write_status`.
+///
+/// A Shared write keeps a Shared entry and an entry with no status. It drops
+/// a Local entry, which peers never store. A Local write keeps every entry.
+pub(crate) fn ordering_entry_in_chain(
+    write_status: &LinkStatus,
+    status: Option<&LinkStatus>,
+) -> bool {
+    ordering_target_in_chain(write_status, Some(status != Some(&LinkStatus::Local)))
 }
 
 /// For each target, whether any of its links is not Local.
@@ -191,7 +247,7 @@ pub(super) fn ordering_target_in_chain(write_status: &LinkStatus, not_local: Opt
 /// passes the store's full list and asks for that. An append has already
 /// dropped non-counting persisted links and must keep a staged link whose
 /// in-memory judgement is not valid yet, so it passes `false`.
-pub(super) fn member_not_local(
+pub(crate) fn member_not_local(
     links: &[DecoratedLinkExpression],
     require_counts: bool,
 ) -> HashMap<String, bool> {
@@ -833,6 +889,152 @@ mod tests {
         );
     }
 
+    /// Clears the shape-load fault even when the test panics, so a later
+    /// test on this thread does not inherit it.
+    struct ClearShapeFault;
+
+    impl Drop for ClearShapeFault {
+        fn drop(&mut self) {
+            super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(None));
+            super::super::FAIL_CLASSIFICATION.with(|cell| cell.set(false));
+        }
+    }
+
+    /// A class whose shape will not load is not "unordered". The append
+    /// returns that error and stores no member. A predicate no class orders
+    /// still succeeds, and that answer does not load the shape.
+    #[tokio::test]
+    async fn a_shape_that_will_not_load_is_not_treated_as_unordered() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shape-will-not-load";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member(&mut perspective, parent, "we://a").await;
+
+        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some(("Parent", false))));
+        let _clear = ClearShapeFault;
+
+        add_link_on(&mut perspective, parent, "we://scratch", "we://note").await;
+
+        let err = perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: None,
+                    action: Action::AddLink,
+                }],
+                parent.to_string(),
+                vec![Parameter {
+                    name: "value".to_string(),
+                    value: serde_json::Value::String("we://b".to_string()),
+                }],
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect_err("a shape that will not load is not an unordered predicate");
+        assert!(
+            err.to_string().contains("could not be loaded"),
+            "the error names the failed load, got {err}"
+        );
+        assert!(
+            member_link_status(&perspective, parent, "we://b")
+                .await
+                .is_none(),
+            "the member is not stored when its position cannot be recorded"
+        );
+        let links = ordering_links_with_status(&perspective, parent).await;
+        assert!(
+            links.iter().all(|(entry, _)| entry.item != "we://b"),
+            "no ordering entry is written for B: {links:?}"
+        );
+    }
+
+    /// A classification that fails (a deadline, a store read error) fails the
+    /// add, and the member is not stored. It does not read as "not ordered".
+    #[tokio::test]
+    async fn a_classification_that_fails_fails_the_add_and_stores_nothing() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/classification-fails";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member(&mut perspective, parent, "we://a").await;
+
+        super::super::FAIL_CLASSIFICATION.with(|cell| cell.set(true));
+        let _clear = ClearShapeFault;
+
+        let err = perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: None,
+                    action: Action::AddLink,
+                }],
+                parent.to_string(),
+                vec![Parameter {
+                    name: "value".to_string(),
+                    value: serde_json::Value::String("we://b".to_string()),
+                }],
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect_err("a classification that fails fails the add");
+        assert!(
+            err.to_string().contains("classification failed"),
+            "the error names the classification, got {err}"
+        );
+        assert!(
+            member_link_status(&perspective, parent, "we://b")
+                .await
+                .is_none(),
+            "the member is not stored when its position cannot be recorded"
+        );
+        let links = ordering_links_with_status(&perspective, parent).await;
+        assert!(
+            links.iter().all(|(entry, _)| entry.item != "we://b"),
+            "no ordering entry is written for B: {links:?}"
+        );
+    }
+
+    /// `Old` shares Parent's flag, so the source is an instance of both. Old
+    /// has no shape stored. Parent's shape loads and orders `we://children`,
+    /// so the member is stored and takes its position from Parent.
+    #[tokio::test]
+    async fn a_class_with_no_shape_does_not_fail_an_ordered_write() {
+        let mut perspective = ordered_collection_perspective().await;
+        let ctx = AgentContext::main_agent();
+        let old = r#"{
+            "target_class": "we://Old",
+            "properties": [
+                { "path": "we://flag", "name": "flag", "has_value": "we://parent",
+                  "min_count": 1, "max_count": 1 }
+            ]
+        }"#;
+        perspective
+            .register_shape_json(old, &ctx)
+            .await
+            .expect("register Old");
+
+        let parent = "we://parent/no-shape-at-all";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member(&mut perspective, parent, "we://a").await;
+
+        super::super::FAIL_SHAPE_NAME.with(|cell| cell.set(Some(("Old", true))));
+        let _clear = ClearShapeFault;
+
+        add_ordered_member(&mut perspective, parent, "we://b").await;
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (entry, _) = winning_order_link(&links, "we://b");
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("we://a"),
+            "B takes its position from Parent, the class whose shape loaded: {entry:?}"
+        );
+    }
+
     /// A Shared append must not name a Local member as `after`.
     /// Peers receive that entry and never receive the Local link, so the
     /// shared chain would hang off an address they cannot walk.
@@ -893,6 +1095,54 @@ mod tests {
         assert!(
             a < c,
             "the shared chain still puts A before C, got {read:?}"
+        );
+    }
+
+    /// B is a Shared member whose only ordering entry is Local. A Shared
+    /// append of C has to record B's position as Shared too, or peers, who
+    /// never store the Local entry, cannot walk from the head to B or to C.
+    #[tokio::test]
+    async fn a_shared_append_records_a_shared_position_for_a_local_entry() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shared-append-local-entry";
+        create_ordered_parent(&mut perspective, parent).await;
+        add_ordered_member_as(&mut perspective, parent, "we://a", false).await;
+        add_ordered_member_as(&mut perspective, parent, "we://b", true).await;
+        let local_stamp = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                target: Some("we://b".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|link| link.counts() && link.status.as_ref() == Some(&LinkStatus::Local))
+            .map(|link| link.timestamp)
+            .expect("B's Local link");
+        let shared_at = chrono::DateTime::parse_from_rfc3339(&local_stamp)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            + chrono::Duration::seconds(1);
+        store_counted_link(
+            &perspective,
+            &TestSigner::generate(),
+            parent,
+            "we://children",
+            "we://b",
+            shared_at,
+        );
+
+        add_ordered_member_as(&mut perspective, parent, "we://c", false).await;
+
+        let shared = chain_of_status(&perspective, parent, &LinkStatus::Shared).await;
+        assert_eq!(
+            shared.unwrap_or_else(|why| panic!("peers cannot walk the Shared chain: {why}")),
+            ["we://a", "we://b", "we://c"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1271,9 +1521,334 @@ mod tests {
             "the Shared chain keeps B, so C follows B: {entry:?}"
         );
         assert_eq!(status, Some(LinkStatus::Shared));
+        let shared = chain_of_status(&perspective, parent, &LinkStatus::Shared).await;
+        assert_eq!(
+            shared.unwrap_or_else(|why| panic!("peers cannot walk the Shared chain: {why}")),
+            ["we://a", "we://b", "we://c"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
     }
 
-    fn store_counted_link(
+    /// Z has a Local link and A a Shared link, and neither has an ordering
+    /// entry. Staging a Shared link for Z and then saving `[Z, A]` in that
+    /// batch must order Z before A. A read of `[A, Z]` means the staged
+    /// Shared link was hidden by the Local one, so Z was left out of the order.
+    #[tokio::test]
+    async fn a_staged_shared_link_is_not_hidden_by_a_local_one() {
+        staged_shared_z_reads_ahead_of_a("we://parent/staged-shared", false).await;
+    }
+
+    /// The same, with one more link for Z: a Shared copy whose proof does not
+    /// verify (a peer's link). It does not count, so it must not hide the
+    /// Shared link the batch stages either, or Z reads as Local-only again.
+    #[tokio::test]
+    async fn a_staged_shared_link_is_not_hidden_by_a_non_counting_shared_copy() {
+        staged_shared_z_reads_ahead_of_a("we://parent/staged-shared-uncounted", true).await;
+    }
+
+    async fn staged_shared_z_reads_ahead_of_a(parent: &str, uncounted_shared_copy: bool) {
+        let mut perspective = ordered_collection_perspective().await;
+        create_ordered_parent(&mut perspective, parent).await;
+        create_ordered_child(&mut perspective, "we://z").await;
+        let signer = TestSigner::generate();
+        let z_at = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        store_counted_link_as(
+            &perspective,
+            &signer,
+            parent,
+            "we://children",
+            "we://z",
+            z_at,
+            LinkStatus::Local,
+        );
+        if uncounted_shared_copy {
+            // A Shared copy of Z that does not verify: it does not count, so it
+            // cannot stand in for the Shared link the batch stages.
+            store_uncounted_shared_link(
+                &perspective,
+                &TestSigner::generate(),
+                parent,
+                "we://children",
+                "we://z",
+                z_at + chrono::Duration::milliseconds(500),
+            );
+        }
+        store_counted_link_as(
+            &perspective,
+            &TestSigner::generate(),
+            parent,
+            "we://children",
+            "we://a",
+            z_at + chrono::Duration::seconds(1),
+            LinkStatus::Shared,
+        );
+        assert!(
+            ordering_entries(&perspective, parent).await.is_empty(),
+            "the raw members start with no ordering entry"
+        );
+
+        let batch_id = perspective.create_batch().await;
+        perspective
+            .add_link(
+                Link {
+                    source: parent.to_string(),
+                    predicate: Some("we://children".to_string()),
+                    target: "we://z".to_string(),
+                },
+                LinkStatus::Shared,
+                Some(batch_id.clone()),
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("stage a Shared link for Z");
+        perspective
+            .update_subject_raw(
+                SubjectClassOption {
+                    class_name: Some("Parent".to_string()),
+                    query: None,
+                },
+                parent.to_string(),
+                serde_json::json!({ "children": ["we://z", "we://a"] }),
+                Some(batch_id.clone()),
+                &AgentContext::main_agent(),
+            )
+            .await
+            .expect("collectionSetter");
+        perspective
+            .commit_batch(batch_id, &AgentContext::main_agent())
+            .await
+            .expect("commit staged Shared link");
+
+        assert_eq!(
+            read_ordered_children(&perspective, parent).await,
+            vec!["we://z", "we://a"],
+            "Z stays ahead of A"
+        );
+        let links = ordering_links_with_status(&perspective, parent).await;
+        let (z_entry, z_status) = winning_order_link(&links, "we://z");
+        assert_eq!(
+            z_status,
+            Some(LinkStatus::Shared),
+            "Z's own position is Shared: {z_entry:?}"
+        );
+        let (a_entry, a_status) = winning_order_link(&links, "we://a");
+        assert_eq!(
+            a_entry.after.as_deref(),
+            Some("we://z"),
+            "A follows Z, so a timestamp fallback cannot pass: {a_entry:?}"
+        );
+        assert_eq!(a_status, Some(LinkStatus::Shared));
+    }
+
+    async fn save_children(
+        perspective: &mut PerspectiveInstance,
+        parent: &str,
+        children: &[&str],
+        local: bool,
+    ) {
+        perspective
+            .execute_commands(
+                vec![Command {
+                    source: Some("this".to_string()),
+                    predicate: Some("we://children".to_string()),
+                    target: Some("value".to_string()),
+                    local: Some(local),
+                    action: Action::CollectionSetter,
+                }],
+                parent.to_string(),
+                children
+                    .iter()
+                    .map(|child| Parameter {
+                        name: "value".to_string(),
+                        value: serde_json::Value::String(child.to_string()),
+                    })
+                    .collect(),
+                None,
+                &AgentContext::main_agent(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("save {children:?} (local {local}) on {parent}: {e}"));
+    }
+
+    /// Both views of a collection after a Shared save: what peers walk (the Shared
+    /// links only) and what this agent reads (every status). Both must be the
+    /// saved order.
+    async fn assert_both_views(perspective: &PerspectiveInstance, parent: &str, saved: &[&str]) {
+        let saved: Vec<String> = saved.iter().map(|child| child.to_string()).collect();
+        assert_eq!(
+            chain_of_status(perspective, parent, &LinkStatus::Shared).await,
+            Ok(saved.clone()),
+            "peers walk the saved order from the Shared links"
+        );
+        assert_eq!(
+            read_ordered_children(perspective, parent).await,
+            saved,
+            "this agent reads the saved order over all statuses"
+        );
+    }
+
+    async fn ordered_parent_with(
+        perspective: &mut PerspectiveInstance,
+        parent: &str,
+        children: &[&str],
+    ) {
+        create_ordered_parent(perspective, parent).await;
+        for child in children {
+            // The setup creates `a`, `b` and `c`; a read hydrates only members
+            // that exist as `Child` records.
+            if !["we://a", "we://b", "we://c"].contains(child) {
+                create_ordered_child(perspective, child).await;
+            }
+            add_ordered_member(perspective, parent, child).await;
+        }
+    }
+
+    /// A Local reorder, then a Shared reorder. The Shared diff reads only Shared
+    /// entries, so it did not rewrite a member whose Shared position was already
+    /// right, and a newer Local entry for that member stayed. For `[A, B, C, D]`,
+    /// Local `[B, A, C, D]` (A after B) and Shared `[A, C, B, D]` (B after C, C
+    /// after A) read A after B after C after A: a cycle.
+    #[tokio::test]
+    async fn a_shared_reorder_after_a_local_reorder_leaves_no_cycle() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/local-then-shared-reorder";
+        ordered_parent_with(
+            &mut perspective,
+            parent,
+            &["we://a", "we://b", "we://c", "we://d"],
+        )
+        .await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://b", "we://a", "we://c", "we://d"],
+            true,
+        )
+        .await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://a", "we://c", "we://b", "we://d"],
+            false,
+        )
+        .await;
+        assert_both_views(
+            &perspective,
+            parent,
+            &["we://a", "we://c", "we://b", "we://d"],
+        )
+        .await;
+    }
+
+    /// A private reorder to `[C, B, A]`, then a Shared save of `[B, A, C]`: every
+    /// member's predecessor changes in the Shared view, and both views read the
+    /// saved order.
+    #[tokio::test]
+    async fn a_shared_save_replaces_an_earlier_private_reorder() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shared-replaces-private";
+        ordered_parent_with(&mut perspective, parent, &["we://a", "we://b", "we://c"]).await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://c", "we://b", "we://a"],
+            true,
+        )
+        .await;
+        assert_eq!(
+            read_ordered_children(&perspective, parent).await,
+            ["we://c", "we://b", "we://a"],
+            "the private reorder shows to this agent"
+        );
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://b", "we://a", "we://c"],
+            false,
+        )
+        .await;
+        assert_both_views(&perspective, parent, &["we://b", "we://a", "we://c"]).await;
+    }
+
+    /// A Shared save that equals the Shared view and differs only from the Local
+    /// one still writes entries: after a private reorder, saving `[A, B, C]`
+    /// again makes both views `[A, B, C]`.
+    #[tokio::test]
+    async fn a_shared_save_equal_to_the_shared_view_undoes_a_private_reorder() {
+        let mut perspective = ordered_collection_perspective().await;
+        let parent = "we://parent/shared-equals-shared-view";
+        ordered_parent_with(&mut perspective, parent, &["we://a", "we://b", "we://c"]).await;
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://c", "we://b", "we://a"],
+            true,
+        )
+        .await;
+        let before = ordering_links_with_status(&perspective, parent).await.len();
+        save_children(
+            &mut perspective,
+            parent,
+            &["we://a", "we://b", "we://c"],
+            false,
+        )
+        .await;
+        assert!(
+            ordering_links_with_status(&perspective, parent).await.len() > before,
+            "the save writes Shared entries although the Shared view already matched"
+        );
+        assert_both_views(&perspective, parent, &["we://a", "we://b", "we://c"]).await;
+    }
+
+    /// Random Local and Shared saves of 4 to 6 members: after every Shared save,
+    /// both views equal the saved order, and after every save this agent's read
+    /// equals it. The random numbers come from a fixed seed, so a failure repeats.
+    #[tokio::test]
+    async fn random_local_and_shared_saves_keep_both_views_equal_to_the_saved_order() {
+        let mut state: u64 = 0x2355_c0ff_ee12_3457;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..6 {
+            let count = 4 + (next() % 3) as usize;
+            let members: Vec<String> = (0..count).map(|i| format!("we://m{round}-{i}")).collect();
+            let refs: Vec<&str> = members.iter().map(String::as_str).collect();
+            let mut perspective = ordered_collection_perspective().await;
+            let parent = format!("we://parent/random-saves-{round}");
+            ordered_parent_with(&mut perspective, &parent, &refs).await;
+            for step in 0..8 {
+                // A Fisher-Yates shuffle of the members.
+                let mut order = members.clone();
+                for i in (1..order.len()).rev() {
+                    order.swap(i, (next() % (i as u64 + 1)) as usize);
+                }
+                let local = next() % 2 == 0;
+                let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
+                save_children(&mut perspective, &parent, &order_refs, local).await;
+                assert_eq!(
+                    read_ordered_children(&perspective, &parent).await,
+                    order,
+                    "round {round} step {step}: this agent reads the saved order (local {local})"
+                );
+                if !local {
+                    assert_eq!(
+                        chain_of_status(&perspective, &parent, &LinkStatus::Shared).await,
+                        Ok(order),
+                        "round {round} step {step}: peers walk the saved order"
+                    );
+                }
+            }
+        }
+    }
+
+    fn store_uncounted_shared_link(
         perspective: &PerspectiveInstance,
         signer: &TestSigner,
         source: &str,
@@ -1292,7 +1867,54 @@ mod tests {
                 at,
             )
             .into();
+        link.proof.signature = "ab".repeat(64);
         link.status = Some(LinkStatus::Shared);
+        perspective
+            .sparql_store
+            .add_link(&link)
+            .unwrap_or_else(|e| panic!("store uncounted {predicate} {target}: {e}"));
+    }
+
+    fn store_counted_link(
+        perspective: &PerspectiveInstance,
+        signer: &TestSigner,
+        source: &str,
+        predicate: &str,
+        target: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        store_counted_link_as(
+            perspective,
+            signer,
+            source,
+            predicate,
+            target,
+            at,
+            LinkStatus::Shared,
+        );
+    }
+
+    fn store_counted_link_as(
+        perspective: &PerspectiveInstance,
+        signer: &TestSigner,
+        source: &str,
+        predicate: &str,
+        target: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        status: LinkStatus,
+    ) {
+        let mut link: LinkExpression = signer
+            .sign_at(
+                Link {
+                    source: source.to_string(),
+                    predicate: Some(predicate.to_string()),
+                    target: target.to_string(),
+                }
+                .normalize(),
+                at,
+            )
+            .into();
+        link.status = Some(status);
         perspective
             .sparql_store
             .add_link(&link)
@@ -1678,6 +2300,51 @@ mod tests {
             .map(|l| l.data.target)
             .collect();
         crate::perspectives::ordering::parse_ordering_entries(&targets, "we://children")
+    }
+
+    /// The chain peers can walk: counting member links and counting ordering
+    /// entries of `status` only.
+    async fn chain_of_status(
+        perspective: &PerspectiveInstance,
+        parent: &str,
+        status: &LinkStatus,
+    ) -> Result<Vec<String>, String> {
+        let mut members: Vec<String> = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some("we://children".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("member links")
+            .into_iter()
+            .filter(|link| link.counts() && link.status.as_ref() == Some(status))
+            .map(|link| link.data.target)
+            .collect();
+        members.sort();
+        members.dedup();
+        let entries: Vec<crate::perspectives::ordering::OrderingEntry> = perspective
+            .get_links(&LinkQuery {
+                source: Some(parent.to_string()),
+                predicate: Some(
+                    crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .expect("order links")
+            .into_iter()
+            .filter(|link| link.counts() && link.status.as_ref() == Some(status))
+            .filter_map(|link| {
+                crate::perspectives::ordering::parse_ordering_entries(
+                    std::slice::from_ref(&link.data.target),
+                    "we://children",
+                )
+                .into_iter()
+                .next()
+            })
+            .collect();
+        chain_from_head(&entries, &members)
     }
 
     /// Winning `after` pointer per item, then the members in the order a walk
