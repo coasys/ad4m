@@ -52,9 +52,7 @@ use crate::perspectives::instances::{
 use crate::types::RequestContext;
 
 use super::guards::Guard;
-use super::perspectives_ws::{
-    check_credits, guarded_perspective, reserve_credits, DEFAULT_LINK_WRITE,
-};
+use super::perspectives_ws::{check_credits, guarded_perspective};
 use super::ws_handler::{HandlerMap, WsRpcError};
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS)]
@@ -272,12 +270,6 @@ async fn mutate(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcE
     let done = instances::mutate(&mut perspective, &ctx.acts_as(), body.ops, body.batch)
         .await
         .map_err(mutate_error)?;
-
-    if let Err(e) = reserve_credits(ctx.user_did(), done.len() as f64 * DEFAULT_LINK_WRITE) {
-        // The ops are committed or staged already: a missed deduction is accounting drift to
-        // see in the log, not a reason to fail the call.
-        log::warn!("credit deduction failed (mutate already written): {}", e);
-    }
 
     let ids = done.iter().map(|op| op.id.clone()).collect();
     let rows = match rows {
