@@ -42,6 +42,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Auto-processor** (`AutoProcessorConfig`, `auto_processor_supervisor`): An instance in a perspective that makes the executor run interpretation on new messages in a scope, with no caller. Example: "The auto-processor runs interpretation on each new message in the channel." [Auto-processor](perspectives/social-dna/interpretation/auto-processor.md)
 
+**Balancer** (`shard/balancer.rs`, `choose_move`, `--balancer-interval-ms`): The timer in the directory process that moves one space shard off an instance whose load is over the high mark, to one that stays under the low mark. Heat is its signal: the writes per second one perspective takes. Example: "The balancer moved `p1` from `acme` to `acme-b` because `acme` took 90 writes per second." [Shard balancer](agents/executor/balancer.md)
+
 **Base** (`FlowInstance.subject`, `expression_address` in `create_subject_raw`): The URI that an instance, an interpretation overlay or a flow instance is about. Write "base", or "base URI" where a type name needs it. Example: "A flow instance binds one flow to one base." [Flows](perspectives/social-dna/flows/README.md) — not: base expression
 
 **Batch** (`create_batch`, `commit_batch`, `batch_store`): A set of link changes in memory that the executor stores and commits as one perspective diff. Example: "The batch commits 40 link additions as one perspective diff." [Link write path](perspectives/links/write-path.md)
@@ -289,6 +291,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Signal** (`PerspectiveInstance::send_signal`, `neighbourhood.sendSignal`): A signed payload that the link language sends to one agent of a neighbourhood and does not store. A Holochain signal is a different thing ([Holochain service](agents/executor/services/holochain.md)). Example: "Alice sends Bob a signal with an offer for the call." [Presence and signals](perspectives/neighbourhoods/presence-and-signals.md)
 
 **Social DNA (SDNA)** (`register_shapes`, `shape_links`): The subject class and flow definitions that a perspective stores as shared links. Example: "`register_shapes` stores a subject class in the perspective." [Social DNA](perspectives/social-dna/README.md)
+
+**Space shard** (`rust-executor/src/shard/`, `directory_shards`, `Mover`): One local perspective that a hosted fleet places and moves on its own: its store folder, its handle row and its owner rows. Example: "The directory records that the shard `p1` lives on `acme-b`." [Space shards](agents/executor/space-shards.md)
 
 **Staged key** (`Vault::stage_master`): A master key that the vault holds for a rotation before the key log names it. It signs nothing from the vault until the vault promotes it. Example: "The flow stores the staged key before it publishes the rotation." [Master key](agents/identity/person-identity/master-key/README.md)
 

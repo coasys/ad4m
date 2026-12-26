@@ -2,7 +2,8 @@
 //!
 //! The gateway asks the directory (`Resolve`, or `Activate` for a known tenant no node holds)
 //! and keeps the answer with its epoch until a node refuses it (421, 410) or cannot be reached.
-//! A tenant the directory does not know is [`GatewayError::NotFound`]: nothing waits for it. A call
+//! A tenant the directory does not know is [`GatewayError::NotFound`], and one on hold is
+//! [`GatewayError::Held`]: nothing waits for either. A call
 //! that finds no node ready is **held**: the router asks again, with a [`Backoff`], until the
 //! deadline. At the deadline the call ends with [`GatewayError::Overloaded`] naming what it was
 //! waiting for. No call waits without bound.
@@ -177,6 +178,7 @@ impl NodeRouter {
                         (None, HoldReason::Starting)
                     }
                     TenantPlacement::Moving => (None, HoldReason::Moving),
+                    TenantPlacement::Held => return Err(GatewayError::Held),
                     TenantPlacement::FailedOver => {
                         (Some(self.activate(tenant)), HoldReason::FailedOver)
                     }

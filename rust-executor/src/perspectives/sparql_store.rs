@@ -1675,6 +1675,17 @@ fn soft_nofile_limit() -> Option<u64> {
     None
 }
 
+/// Whether the database of a [`SparqlStore`] is still open: it is while the store, or a clone of
+/// it (a task, a scope build, a query in flight), is alive. The watch itself holds nothing.
+#[derive(Clone)]
+pub struct StoreWatch(std::sync::Weak<HeldStore>);
+
+impl StoreWatch {
+    pub fn is_open(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 /// Process-wide sum of table-cache extras granted to live stores.
 struct TableCachePool {
     extras: AtomicU64,
@@ -3342,6 +3353,11 @@ impl SparqlStore {
             .additions_since(from, to)
     }
 
+    /// A watch on the database this store and its clones hold open. It does not keep it open.
+    pub fn open_watch(&self) -> StoreWatch {
+        StoreWatch(Arc::downgrade(&self.store))
+    }
+
     /// Returns the number of quads in the store (for diagnostics).
     pub fn quad_count(&self) -> usize {
         self.store
@@ -4731,6 +4747,16 @@ impl SparqlStore {
         self.store
             .flush()
             .map_err(|e| anyhow!("SPARQL store flush failed: {}", e))
+    }
+
+    /// Flush, then compact the whole store (a full RocksDB compaction). Slow on a large store:
+    /// call it where nothing waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn optimize(&self) -> Result<(), Error> {
+        self.flush()?;
+        self.store
+            .optimize()
+            .map_err(|e| anyhow!("SPARQL store compaction failed: {}", e))
     }
 
     /// Write a consistent point-in-time copy of this store to `target`, which

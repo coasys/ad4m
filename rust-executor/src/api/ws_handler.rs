@@ -556,6 +556,20 @@ impl HandlerMap {
                 WsRpcError::unavailable("the executor is stopping and takes no writes")
             })?)
         };
+        // A write that names a perspective whose shard is moving is refused, with the writes of
+        // other perspectives untouched. The gate counts the write while it runs, so the export
+        // waits for it ([`crate::shard::gate`]).
+        let _shard_write = if entry.read {
+            None
+        } else {
+            match perspective_named(entry, &params) {
+                Some(uuid) => Some(
+                    crate::shard::gate::admit_write(&uuid)
+                        .ok_or_else(|| WsRpcError::unavailable(crate::shard::gate::MOVING))?,
+                ),
+                None => None,
+            }
+        };
         let answer = match Self::admit_entry(entry, msg_type, &params, &ctx).await {
             // The link writes the handler makes count for the caller's agent (`GET /metrics`).
             // An interaction command in it runs a language interaction, so a handler that
@@ -644,6 +658,44 @@ impl HandlerMap {
         self.handlers.is_empty()
     }
 
+    /// The perspective a call names by the guard of its method: the id a [`Guard::Owns`] on a
+    /// perspective reads from `params`. `None` for a method that names none, or one the guard
+    /// would refuse for a missing id.
+    pub fn perspective_of(&self, msg_type: &str, params: &Value) -> Option<String> {
+        perspective_named(self.handlers.get(msg_type)?, params)
+    }
+
+    /// The names of the methods that only read: a call of one may be sent again whenever its
+    /// reply is lost.
+    pub fn read_methods(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .handlers
+            .iter()
+            .filter(|(_, entry)| entry.read)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The methods whose guard names a perspective, with the param that holds its uuid.
+    pub fn perspective_methods(&self) -> Vec<(&str, super::guards::IdParam)> {
+        let mut methods: Vec<_> = self
+            .handlers
+            .iter()
+            .filter_map(|(name, entry)| match &entry.guard {
+                Some(Guard::Owns {
+                    id,
+                    owner: super::guards::Owner::Perspective,
+                    ..
+                }) => Some((name.as_str(), *id)),
+                _ => None,
+            })
+            .collect();
+        methods.sort_by_key(|(name, _)| *name);
+        methods
+    }
+
     /// Panics, naming them, if any dispatched method has no guard. The API thread builds the
     /// map before it serves a request, so a method without a guard ends that thread at start
     /// and the executor binary exits (`exit_when_api_fails`).
@@ -661,6 +713,19 @@ impl HandlerMap {
             );
         }
         self
+    }
+}
+
+/// The perspective `entry`'s guard reads from `params`, when the guard is an owner check on a
+/// perspective.
+fn perspective_named(entry: &Entry, params: &Value) -> Option<String> {
+    match &entry.guard {
+        Some(Guard::Owns {
+            id,
+            owner: super::guards::Owner::Perspective,
+            ..
+        }) => id.read(params),
+        _ => None,
     }
 }
 
@@ -689,6 +754,7 @@ pub fn build_handler_map() -> HandlerMap {
     super::sfu_ws::register_ws_handlers(&mut map);
     super::identity_ws::register_ws_handlers(&mut map);
     super::key_login_ws::register_ws_handlers(&mut map);
+    super::shard_ws::register_ws_handlers(&mut map);
     // Event type → the perspectives wanted (`null`: all); replaces the socket's interest.
     map.inline::<super::event_interest::WatchParams, bool>(super::event_interest::WATCH);
     map.inline::<NoParams, bool>(super::event_interest::UNWATCH);

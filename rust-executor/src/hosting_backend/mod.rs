@@ -3,7 +3,7 @@
 //! It serves the contract that a hosted executor (`wallet_backend = "shared"`,
 //! `db_backend = "shared"`) already calls, read from the client code:
 //!
-//! | Client | Routes (under `[/t/{tenant}]`) | File |
+//! | Client | Routes | File |
 //! |---|---|---|
 //! | `SharedWallet` (`wallet.rs`) | `GET/POST /internal/wallet/keys/{name}`, `GET /internal/wallet/keys`, `GET /internal/wallet/keys/{name}/exists` | `wallet.rs` |
 //! | `SharedDb` (`db_backend.rs`) | `GET/POST /internal/db/{did}/{table}`, `GET/DELETE /internal/db/{did}/{table}/{row}` | `kv.rs` |
@@ -12,13 +12,18 @@
 //! The executor's three URLs derive from one base: `WALLET_BACKEND_URL` is
 //! `<base>/internal/wallet`, `DB_BACKEND_URL` is `<base>/internal/db`, and the snapshot
 //! presign URL is `<base>/internal/snapshots/presign`, where the executor cuts `<base>` off
-//! `WALLET_BACKEND_URL` at the first `/internal/`. A `<base>` of `http://host:port/t/<tenant>`
-//! gives each tenant its own keys, rows and snapshots on one server; a `<base>` without
-//! `/t/<tenant>` is the tenant `default`.
+//! `WALLET_BACKEND_URL` at the first `/internal/`.
+//!
+//! **One instance per token.** Each hosted executor sends its own bearer token in the format
+//! of the Coasys platform Worker ([`instance_token`]): `<instance>.<hex HMAC-SHA256 of the
+//! instance under EXECUTOR_TOKEN_KEY>`. The server takes the instance from the verified token,
+//! never from the path, so a token for instance A reads and writes only A's keys, rows and
+//! snapshots. Whoever holds `EXECUTOR_TOKEN_KEY` can mint the token of every instance.
 //!
 //! **Not for production.** It holds throwaway keys in plain files, listens on loopback only
 //! ([`serve`] refuses another address), and keeps the latest snapshot of each key.
 
+pub mod instance_token;
 mod kv;
 mod snapshots;
 mod wallet;
@@ -39,10 +44,10 @@ const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024 * 1024;
 /// What the server runs with.
 #[derive(Clone)]
 pub struct HostingBackendConfig {
-    /// Where the files live: `tenants/<tenant>/{keys,kv}` and `snapshots/<tenant>`.
+    /// Where the files live: `tenants/<instance>/{keys,kv}` and `snapshots/<instance>`.
     pub root: PathBuf,
-    /// The bearer token the executor's `INTERNAL_API_TOKEN` carries.
-    pub internal_api_token: String,
+    /// `EXECUTOR_TOKEN_KEY`: the key the per-instance bearer tokens are derived from.
+    pub executor_token_key: String,
 }
 
 /// A running server: its address and the task that serves.
@@ -53,7 +58,7 @@ pub struct HostingBackend {
 
 pub(crate) struct AppState {
     pub(crate) root: PathBuf,
-    token: String,
+    token_key: String,
     /// Signs the snapshot URLs; new at each start, so a URL does not outlive the server.
     pub(crate) signing_secret: [u8; 32],
     /// Serialises the read-modify-write of the files.
@@ -62,30 +67,9 @@ pub(crate) struct AppState {
 
 pub(crate) type Shared = Arc<AppState>;
 
-/// A tenant name or a file-name part: letters, digits, `.`, `_`, `-`, `:`, `@`, `+`, not
-/// starting with a dot, so it can never leave its folder.
-pub(crate) fn valid_segment(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 256
-        && !s.starts_with('.')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@' | '+'))
-}
-
-/// The tenant a request names: the `/t/{tenant}` prefix, else `default`. A bad name is a 400.
-pub(crate) fn tenant_of(
-    params: &std::collections::HashMap<String, String>,
-) -> Result<String, Response> {
-    let tenant = params
-        .get("tenant")
-        .cloned()
-        .unwrap_or_else(|| "default".to_string());
-    if valid_segment(&tenant) {
-        Ok(tenant)
-    } else {
-        Err((StatusCode::BAD_REQUEST, "bad tenant name").into_response())
-    }
-}
+/// The instance a verified request belongs to. The token middleware sets it.
+#[derive(Clone)]
+pub(crate) struct Instance(pub(crate) String);
 
 /// Encodes a name to one file-name part: percent-encoding, and `%2E` for a leading dot.
 pub(crate) fn file_part(name: &str) -> Result<String, Response> {
@@ -114,18 +98,20 @@ pub(crate) fn io_error(e: std::io::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response()
 }
 
-/// The `/internal/*` routes take only the bearer token.
-async fn require_token(State(state): State<Shared>, request: Request, next: Next) -> Response {
-    let given = request
+/// The `/internal/*` routes take only the bearer token, and the instance is the one it names.
+async fn require_token(State(state): State<Shared>, mut request: Request, next: Next) -> Response {
+    let instance = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    match given {
-        Some(token) if crate::utils::constant_time_eq(token, &state.token) => {
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|token| instance_token::verify_instance_token(&state.token_key, token));
+    match instance {
+        Some(instance) => {
+            request.extensions_mut().insert(Instance(instance));
             next.run(request).await
         }
-        _ => (StatusCode::UNAUTHORIZED, "bad or missing bearer token").into_response(),
+        None => (StatusCode::UNAUTHORIZED, "bad or missing bearer token").into_response(),
     }
 }
 
@@ -157,12 +143,11 @@ fn routes(state: Shared) -> Router<Shared> {
     )
 }
 
-/// The router: every route at the root (tenant `default`) and under `/t/{tenant}`.
+/// The router: every route at the root; the instance comes from the bearer token.
 pub(crate) fn router(state: Shared) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(routes(state.clone()))
-        .nest("/t/{tenant}", routes(state.clone()))
         .layer(DefaultBodyLimit::max(MAX_SNAPSHOT_BYTES))
         .with_state(state)
 }
@@ -178,10 +163,10 @@ pub async fn serve(
             "the test hosting backend listens on loopback only",
         ));
     }
-    if config.internal_api_token.is_empty() {
+    if config.executor_token_key.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "an empty bearer token would open every route",
+            "an empty token key would let anyone mint a token",
         ));
     }
     std::fs::create_dir_all(&config.root)?;
@@ -189,7 +174,7 @@ pub async fn serve(
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut signing_secret);
     let state = Arc::new(AppState {
         root: config.root,
-        token: config.internal_api_token,
+        token_key: config.executor_token_key,
         signing_secret,
         files: tokio::sync::Mutex::new(()),
     });

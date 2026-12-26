@@ -32,7 +32,7 @@ mod rekey;
 mod tasks;
 mod unyt_settlements;
 pub use commit_batches::{commit_batches, split_off_commit_batch};
-pub use directory::{DirectoryNodeRow, DirectoryTenantRow};
+pub use directory::{DirectoryNodeRow, DirectoryShardRow, DirectoryTenantRow};
 pub use endpoints::InvalidEndpoint;
 pub use grants::{GrantKeyRow, GrantRow};
 pub use hosting::{InviteRow, Promotion, TenantInsert, TenantRow};

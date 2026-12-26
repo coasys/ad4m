@@ -2,6 +2,7 @@
 //! `perspective_snapshot`) over real sockets on loopback. The blocking clients run in
 //! `spawn_blocking`.
 
+use super::instance_token::mint_instance_token;
 use super::{serve, HostingBackend, HostingBackendConfig};
 use crate::db_backend::{DbBackend, SharedDb};
 use crate::perspective_snapshot::{download_snapshot, upload_snapshot, SnapshotKind};
@@ -9,13 +10,13 @@ use crate::wallet::{SharedWallet, WalletBackend};
 use serde_json::json;
 use std::net::SocketAddr;
 
-const TOKEN: &str = "throwaway-test-token";
+const KEY: &str = "throwaway-test-token-key";
 
 async fn start(root: &std::path::Path) -> HostingBackend {
     serve(
         HostingBackendConfig {
             root: root.to_path_buf(),
-            internal_api_token: TOKEN.to_string(),
+            executor_token_key: KEY.to_string(),
         },
         "127.0.0.1:0".parse().unwrap(),
     )
@@ -23,20 +24,22 @@ async fn start(root: &std::path::Path) -> HostingBackend {
     .expect("serve")
 }
 
-fn base(backend: &HostingBackend, tenant: Option<&str>) -> String {
-    match tenant {
-        Some(t) => format!("http://{}/t/{t}", backend.addr),
-        None => format!("http://{}", backend.addr),
-    }
+fn base(backend: &HostingBackend) -> String {
+    format!("http://{}", backend.addr)
+}
+
+/// The bearer token of `instance`.
+fn tok(instance: &str) -> String {
+    mint_instance_token(KEY, instance).unwrap()
 }
 
 #[tokio::test]
 async fn wallet_client_makes_and_reads_a_key() {
     let dir = tempfile::tempdir().unwrap();
     let backend = start(dir.path()).await;
-    let url = format!("{}/internal/wallet", base(&backend, None));
+    let url = format!("{}/internal/wallet", base(&backend));
     tokio::task::spawn_blocking(move || {
-        let wallet = SharedWallet::new(url.clone(), TOKEN.to_string());
+        let wallet = SharedWallet::new(url.clone(), tok("acme"));
         assert!(!wallet.key_exists("main"));
         wallet.generate_keypair("main").unwrap();
         assert!(wallet.key_exists("main"));
@@ -46,11 +49,11 @@ async fn wallet_client_makes_and_reads_a_key() {
         assert_eq!(public.len(), 32);
         assert_eq!(wallet.list_key_names(), vec!["main".to_string()]);
         // A second client (no cache) reads the same key: the server holds it, not the client.
-        let other = SharedWallet::new(url.clone(), TOKEN.to_string());
+        let other = SharedWallet::new(url.clone(), tok("acme"));
         assert_eq!(other.get_secret_key("main").unwrap(), secret);
         // Generating again does not replace the key.
         other.generate_keypair("main").unwrap();
-        let third = SharedWallet::new(url, TOKEN.to_string());
+        let third = SharedWallet::new(url, tok("acme"));
         assert_eq!(third.get_secret_key("main").unwrap(), secret);
         // The signature verifies with the public key the server holds.
         let sig = other.sign("main", b"hello").expect("sign");
@@ -64,9 +67,9 @@ async fn wallet_client_makes_and_reads_a_key() {
 async fn db_client_upserts_lists_and_deletes_rows() {
     let dir = tempfile::tempdir().unwrap();
     let backend = start(dir.path()).await;
-    let url = format!("{}/internal/db", base(&backend, None));
+    let url = format!("{}/internal/db", base(&backend));
     tokio::task::spawn_blocking(move || {
-        let db = SharedDb::new(url.clone(), TOKEN.to_string());
+        let db = SharedDb::new(url.clone(), tok("acme"));
         let did = "shared:platform";
         assert!(db.get(did, "perspectives", "a").unwrap().is_none());
         db.upsert(did, "perspectives", "a", json!({"name": "A", "n": 1}))
@@ -76,7 +79,7 @@ async fn db_client_upserts_lists_and_deletes_rows() {
         db.upsert(did, "perspectives", "a", json!({"name": "A2"}))
             .unwrap();
         // A fresh client reads through to the server.
-        let fresh = SharedDb::new(url, TOKEN.to_string());
+        let fresh = SharedDb::new(url, tok("acme"));
         assert_eq!(
             fresh.get(did, "perspectives", "a").unwrap(),
             Some(json!({"name": "A2"}))
@@ -100,14 +103,16 @@ async fn db_client_upserts_lists_and_deletes_rows() {
 async fn snapshot_upload_then_download_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let backend = start(dir.path()).await;
-    let b = base(&backend, None);
+    let b = base(&backend);
     tokio::task::spawn_blocking(move || {
-        assert!(download_snapshot(&b, TOKEN, SnapshotKind::Folder, "did:x")
-            .unwrap()
-            .is_none());
+        assert!(
+            download_snapshot(&b, &tok("acme"), SnapshotKind::Folder, "did:x")
+                .unwrap()
+                .is_none()
+        );
         upload_snapshot(
             &b,
-            TOKEN,
+            &tok("acme"),
             SnapshotKind::Folder,
             "did:x",
             b"folder bytes".to_vec(),
@@ -115,20 +120,20 @@ async fn snapshot_upload_then_download_round_trips() {
         .unwrap();
         upload_snapshot(
             &b,
-            TOKEN,
+            &tok("acme"),
             SnapshotKind::Perspectives,
             "did:x",
             b"p bytes".to_vec(),
         )
         .unwrap();
         assert_eq!(
-            download_snapshot(&b, TOKEN, SnapshotKind::Folder, "did:x")
+            download_snapshot(&b, &tok("acme"), SnapshotKind::Folder, "did:x")
                 .unwrap()
                 .unwrap(),
             b"folder bytes"
         );
         assert_eq!(
-            download_snapshot(&b, TOKEN, SnapshotKind::Perspectives, "did:x")
+            download_snapshot(&b, &tok("acme"), SnapshotKind::Perspectives, "did:x")
                 .unwrap()
                 .unwrap(),
             b"p bytes"
@@ -139,29 +144,27 @@ async fn snapshot_upload_then_download_round_trips() {
 }
 
 #[tokio::test]
-async fn tenants_do_not_see_each_other() {
+async fn instances_do_not_see_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let backend = start(dir.path()).await;
-    let a = format!("{}/internal/wallet", base(&backend, Some("acme")));
-    let z = format!("{}/internal/wallet", base(&backend, Some("zed")));
-    let a_snap = base(&backend, Some("acme"));
-    let z_snap = base(&backend, Some("zed"));
+    let b = base(&backend);
+    let a = format!("{b}/internal/wallet");
     tokio::task::spawn_blocking(move || {
-        let wa = SharedWallet::new(a, TOKEN.to_string());
-        let wz = SharedWallet::new(z, TOKEN.to_string());
+        let wa = SharedWallet::new(a.clone(), tok("acme"));
+        let wz = SharedWallet::new(a, tok("zed"));
         wa.generate_keypair("main").unwrap();
         assert!(wa.key_exists("main"));
         assert!(!wz.key_exists("main"));
         upload_snapshot(
-            &a_snap,
-            TOKEN,
+            &b,
+            &tok("acme"),
             SnapshotKind::Folder,
             "did:x",
             b"acme".to_vec(),
         )
         .unwrap();
         assert!(
-            download_snapshot(&z_snap, TOKEN, SnapshotKind::Folder, "did:x")
+            download_snapshot(&b, &tok("zed"), SnapshotKind::Folder, "did:x")
                 .unwrap()
                 .is_none()
         );
@@ -171,26 +174,143 @@ async fn tenants_do_not_see_each_other() {
 }
 
 #[tokio::test]
-async fn internal_routes_need_the_bearer_token() {
+async fn a_valid_token_of_one_instance_cannot_reach_another_instances_data() {
     let dir = tempfile::tempdir().unwrap();
     let backend = start(dir.path()).await;
     let client = reqwest::Client::new();
-    let url = format!("http://{}/internal/wallet/keys", backend.addr);
-    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    let b = base(&backend);
+    // zed stores a wallet key and a row.
+    let made = client
+        .post(format!("{b}/internal/wallet/keys/main"))
+        .bearer_auth(tok("zed"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    let row = client
+        .post(format!("{b}/internal/db/shared:platform/t"))
+        .bearer_auth(tok("zed"))
+        .json(&json!({"rowId": "r", "data": "{\"secret\":1}"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(row.status(), 200);
+    // zed reads both.
+    for path in ["wallet/keys/main", "db/shared:platform/t/r"] {
+        let own = client
+            .get(format!("{b}/internal/{path}"))
+            .bearer_auth(tok("zed"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(own.status(), 200, "{path}");
+    }
+    // acme's valid token finds nothing of zed's, and the old `/t/<instance>` prefix is gone.
+    for path in ["wallet/keys/main", "db/shared:platform/t/r"] {
+        let other = client
+            .get(format!("{b}/internal/{path}"))
+            .bearer_auth(tok("acme"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), 404, "{path}");
+        let prefixed = client
+            .get(format!("{b}/t/zed/internal/{path}"))
+            .bearer_auth(tok("acme"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prefixed.status(), 404, "/t/zed/{path}");
+    }
+    let listed: serde_json::Value = client
+        .get(format!("{b}/internal/wallet/keys"))
+        .bearer_auth(tok("acme"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed, json!({"keys": []}));
+}
+
+#[tokio::test]
+async fn a_snapshot_url_of_one_instance_does_not_work_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = start(dir.path()).await;
+    let client = reqwest::Client::new();
+    let reply: serde_json::Value = client
+        .post(format!(
+            "http://{}/internal/snapshots/presign",
+            backend.addr
+        ))
+        .bearer_auth(tok("acme"))
+        .json(&json!({"operation": "put", "did": "did:x"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = reply["url"].as_str().unwrap().to_string();
+    assert!(url.contains("inst=acme"), "{url}");
+    let for_zed = url.replace("inst=acme", "inst=zed");
     assert_eq!(
         client
-            .get(&url)
-            .bearer_auth("wrong")
+            .put(&for_zed)
+            .body("x")
             .send()
             .await
             .unwrap()
             .status(),
-        401
+        403
     );
+    assert_eq!(
+        client.put(&url).body("x").send().await.unwrap().status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn internal_routes_need_a_token_minted_with_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = start(dir.path()).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/internal/wallet/keys", backend.addr);
+    let acme = tok("acme");
+    let acme_tag = acme.split_once('.').unwrap().1.to_string();
+    let bad = [
+        "wrong".to_string(),
+        String::new(),
+        // The tag of another instance under this name.
+        format!("zed.{acme_tag}"),
+        // A token minted with another key.
+        mint_instance_token("another-key", "acme").unwrap(),
+        // The key itself, as the old shared token was.
+        KEY.to_string(),
+        // An instance name outside the Worker's rule.
+        format!("Acme.{acme_tag}"),
+        // Upper-case hex.
+        format!("acme.{}", acme_tag.to_ascii_uppercase()),
+    ];
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    for token in bad {
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401,
+            "{token:?}"
+        );
+    }
     assert_eq!(
         client
             .get(&url)
-            .bearer_auth(TOKEN)
+            .bearer_auth(&acme)
             .send()
             .await
             .unwrap()
@@ -210,7 +330,7 @@ async fn snapshot_urls_reject_bad_signature_wrong_operation_and_expiry() {
         async move {
             let reply: serde_json::Value = client
                 .post(url)
-                .bearer_auth(TOKEN)
+                .bearer_auth(tok("acme"))
                 .json(&json!({"operation": op, "did": "did:x"}))
                 .send()
                 .await
@@ -280,7 +400,7 @@ async fn names_cannot_leave_the_storage_folder() {
         let url = format!("http://{}/internal/wallet/keys/{name}", backend.addr);
         let status = client
             .post(&url)
-            .bearer_auth(TOKEN)
+            .bearer_auth(tok("acme"))
             .send()
             .await
             .unwrap()
@@ -303,33 +423,20 @@ async fn names_cannot_leave_the_storage_folder() {
     }
     let mut files = Vec::new();
     walk(dir.path(), &mut files);
-    // Nothing outside `<root>/tenants/default/keys`: the traversal names were encoded or refused.
-    let keys = dir.path().join("tenants/default/keys");
+    // Nothing outside `<root>/tenants/acme/keys`: the traversal names were encoded or refused.
+    let keys = dir.path().join("tenants/acme/keys");
     assert!(files.iter().all(|f| f.starts_with(&keys)), "{files:?}");
-    assert!(!dir.path().join("tenants/default/x").exists());
-    // A bad tenant name is a 400.
-    // (A `..` tenant is not sent: the HTTP client collapses dot segments before it dials.)
-    let url = format!("http://{}/t/bad%20name/internal/wallet/keys", backend.addr);
-    assert_eq!(
-        client
-            .get(&url)
-            .bearer_auth(TOKEN)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        400
-    );
+    assert!(!dir.path().join("tenants/acme/x").exists());
 }
 
 #[tokio::test]
-async fn serve_refuses_a_public_address_and_an_empty_token() {
+async fn serve_refuses_a_public_address_and_an_empty_key() {
     let dir = tempfile::tempdir().unwrap();
     let public: SocketAddr = "0.0.0.0:0".parse().unwrap();
     let err = serve(
         HostingBackendConfig {
             root: dir.path().to_path_buf(),
-            internal_api_token: TOKEN.to_string(),
+            executor_token_key: KEY.to_string(),
         },
         public,
     )
@@ -340,7 +447,7 @@ async fn serve_refuses_a_public_address_and_an_empty_token() {
     let err = serve(
         HostingBackendConfig {
             root: dir.path().to_path_buf(),
-            internal_api_token: String::new(),
+            executor_token_key: String::new(),
         },
         "127.0.0.1:0".parse().unwrap(),
     )
@@ -354,11 +461,11 @@ async fn serve_refuses_a_public_address_and_an_empty_token() {
 async fn data_survives_a_restart_of_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let first = start(dir.path()).await;
-    let url = format!("{}/internal/wallet", base(&first, None));
+    let url = format!("{}/internal/wallet", base(&first));
     let secret = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
-            let w = SharedWallet::new(url, TOKEN.to_string());
+            let w = SharedWallet::new(url, tok("acme"));
             w.generate_keypair("main").unwrap();
             w.get_secret_key("main").unwrap()
         }
@@ -368,9 +475,9 @@ async fn data_survives_a_restart_of_the_server() {
     first.task.abort();
     let _ = first.task.await;
     let second = start(dir.path()).await;
-    let url = format!("{}/internal/wallet", base(&second, None));
+    let url = format!("{}/internal/wallet", base(&second));
     let again = tokio::task::spawn_blocking(move || {
-        SharedWallet::new(url, TOKEN.to_string())
+        SharedWallet::new(url, tok("acme"))
             .get_secret_key("main")
             .unwrap()
     })

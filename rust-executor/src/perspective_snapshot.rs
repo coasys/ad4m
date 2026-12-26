@@ -129,6 +129,72 @@ pub fn restore_snapshot(data_path: &Path, snapshot: &[u8]) -> Result<(), AnyErro
     Ok(())
 }
 
+/// A writer that counts and hashes what passes through it.
+struct HashingWriter<W: std::io::Write> {
+    inner: W,
+    hasher: sha2::Sha256,
+    bytes: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// [`create_snapshot`], streamed into the file `out` instead of memory. Returns the size of the
+/// file and its SHA-256 (hex).
+pub fn create_snapshot_file(
+    perspectives_path: &Path,
+    out: &Path,
+) -> Result<(u64, String), AnyError> {
+    use sha2::Digest;
+    if !perspectives_path.exists() {
+        return Err(anyhow!(
+            "Perspectives directory does not exist: {:?}",
+            perspectives_path
+        ));
+    }
+    let file = std::io::BufWriter::new(
+        std::fs::File::create(out).map_err(|e| anyhow!("Failed to create {:?}: {}", out, e))?,
+    );
+    let writer = HashingWriter {
+        inner: file,
+        hasher: sha2::Sha256::new(),
+        bytes: 0,
+    };
+    let mut archive = Builder::new(GzEncoder::new(writer, Compression::fast()));
+    archive
+        .append_dir_all("perspectives", perspectives_path)
+        .map_err(|e| anyhow!("Failed to build snapshot archive: {}", e))?;
+    let encoder = archive
+        .into_inner()
+        .map_err(|e| anyhow!("Failed to finalise archive: {}", e))?;
+    let mut writer = encoder
+        .finish()
+        .map_err(|e| anyhow!("Failed to finish gzip: {}", e))?;
+    std::io::Write::flush(&mut writer)?;
+    Ok((writer.bytes, hex::encode(writer.hasher.finalize())))
+}
+
+/// [`restore_snapshot`], streamed from the file `archive` instead of memory.
+pub fn restore_snapshot_file(data_path: &Path, archive: &Path) -> Result<(), AnyError> {
+    let file = std::io::BufReader::new(
+        std::fs::File::open(archive).map_err(|e| anyhow!("Failed to open {:?}: {}", archive, e))?,
+    );
+    Archive::new(GzDecoder::new(file))
+        .unpack(data_path)
+        .map_err(|e| anyhow!("Failed to extract snapshot: {}", e))
+}
+
 // ── HTTP operations ────────────────────────────────────────────────────────────
 
 /// Presigned-URL response from the platform Worker.

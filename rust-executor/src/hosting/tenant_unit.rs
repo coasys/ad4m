@@ -74,6 +74,10 @@ pub struct TenantUnitConfig {
     /// (`AD4M_UNLOCK_PASSPHRASE_FILE`). The caller owns the file: it writes it with mode 0600
     /// before the start and removes it when the child stops.
     pub unlock_passphrase_file: Option<PathBuf>,
+    /// The origin clients reach the tenant at (`--public-origin`), e.g.
+    /// `https://acme.hosted.example`. A key login is accepted for the audience of this origin
+    /// and no other; `None` leaves the executor with its own loopback origins.
+    pub public_origin: Option<String>,
 }
 
 /// How long [`settle_agent`] waits for the agent to be unlocked.
@@ -181,6 +185,10 @@ fn run_args(cfg: &TenantUnitConfig) -> Vec<String> {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if let Some(origin) = &cfg.public_origin {
+        args.push("--public-origin".to_string());
+        args.push(origin.clone());
+    }
     if cfg.run_holochain {
         // No network: a tenant under test links no outside Holochain peers.
         for (flag, value) in [

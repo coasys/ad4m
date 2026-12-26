@@ -805,6 +805,9 @@ impl Connection {
         };
 
         let params = parsed.get("params").cloned().unwrap_or(json!({}));
+        // `at`: the time (unix ms) the call's links are signed at. A gateway that may send a
+        // write again sets it once per call, so the second attempt writes the same link.
+        let write_at = parsed.get("at").and_then(|v| v.as_i64());
 
         // `events.watch` / `events.unwatch` set this connection's event
         // filter (see `event_interest`), so they are handled inline too.
@@ -975,7 +978,15 @@ impl Connection {
                             .admit(&msg_type, &params, &req_ctx)
                             .await
                             .and(Err(e)),
-                        None => handler_map.dispatch(&msg_type, params, req_ctx).await,
+                        None => match crate::agent::with_write_time(
+                            write_at,
+                            handler_map.dispatch(&msg_type, params, req_ctx),
+                        )
+                        .await
+                        {
+                            Ok(answer) => answer,
+                            Err(refusal) => Err(WsRpcError::bad_request(refusal)),
+                        },
                     }
                 }, drop_token.cancelled()).await;
                 match result {

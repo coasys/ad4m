@@ -1,6 +1,7 @@
 //! The key-value routes `SharedDb` calls (`db_backend.rs`): rows addressed by namespace
 //! (`did`; the executor uses `shared:platform`), table and row id, in
-//! `tenants/<tenant>/kv/<did>/<table>/<row>.json`.
+//! `tenants/<instance>/kv/<did>/<table>/<row>.json`, where `<instance>` is the one the bearer
+//! token names.
 //!
 //! | Request | Reply |
 //! |---|---|
@@ -16,18 +17,19 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 
-use super::{file_part, io_error, tenant_of, write_atomic, Shared};
+use super::{file_part, io_error, write_atomic, Instance, Shared};
 
 fn table_dir(
     state: &Shared,
+    tenant: &str,
     params: &HashMap<String, String>,
 ) -> Result<std::path::PathBuf, Response> {
-    let tenant = tenant_of(params)?;
     let did = file_part(params.get("did").map(String::as_str).unwrap_or(""))?;
     let table = file_part(params.get("table").map(String::as_str).unwrap_or(""))?;
     Ok(state
@@ -41,17 +43,19 @@ fn table_dir(
 
 fn row_file(
     state: &Shared,
+    tenant: &str,
     params: &HashMap<String, String>,
 ) -> Result<std::path::PathBuf, Response> {
     let row = file_part(params.get("row").map(String::as_str).unwrap_or(""))?;
-    Ok(table_dir(state, params)?.join(format!("{row}.json")))
+    Ok(table_dir(state, tenant, params)?.join(format!("{row}.json")))
 }
 
 pub(super) async fn list_rows(
     State(state): State<Shared>,
+    Extension(Instance(tenant)): Extension<Instance>,
     Path(params): Path<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let dir = table_dir(&state, &params)?;
+    let dir = table_dir(&state, &tenant, &params)?;
     let _files = state.files.lock().await;
     let mut rows: Vec<(String, String)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -77,9 +81,10 @@ pub(super) async fn list_rows(
 
 pub(super) async fn get_row(
     State(state): State<Shared>,
+    Extension(Instance(tenant)): Extension<Instance>,
     Path(params): Path<HashMap<String, String>>,
 ) -> Result<Response, Response> {
-    let path = row_file(&state, &params)?;
+    let path = row_file(&state, &tenant, &params)?;
     let _files = state.files.lock().await;
     match std::fs::read_to_string(&path) {
         Ok(data) => Ok(Json(json!({ "data": data })).into_response()),
@@ -99,12 +104,13 @@ pub(super) struct UpsertBody {
 
 pub(super) async fn upsert_row(
     State(state): State<Shared>,
+    Extension(Instance(tenant)): Extension<Instance>,
     Path(params): Path<HashMap<String, String>>,
     Json(body): Json<UpsertBody>,
 ) -> Result<Json<serde_json::Value>, Response> {
     let mut params = params;
     params.insert("row".to_string(), body.row_id);
-    let path = row_file(&state, &params)?;
+    let path = row_file(&state, &tenant, &params)?;
     let _files = state.files.lock().await;
     write_atomic(&path, body.data.as_bytes()).map_err(io_error)?;
     Ok(Json(json!({})))
@@ -112,9 +118,10 @@ pub(super) async fn upsert_row(
 
 pub(super) async fn delete_row(
     State(state): State<Shared>,
+    Extension(Instance(tenant)): Extension<Instance>,
     Path(params): Path<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let path = row_file(&state, &params)?;
+    let path = row_file(&state, &tenant, &params)?;
     let _files = state.files.lock().await;
     match std::fs::remove_file(&path) {
         Ok(()) => {}

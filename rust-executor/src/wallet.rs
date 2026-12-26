@@ -900,6 +900,10 @@ impl SharedWallet {
 
     /// Fetch key material from the backend, populating the cache on success.
     fn fetch_and_cache(&self, name: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        crate::rt::allow_blocking(|| self.fetch_and_cache_blocking(name))
+    }
+
+    fn fetch_and_cache_blocking(&self, name: &str) -> Option<(Vec<u8>, Vec<u8>)> {
         let url = format!("{}/keys/{}", self.base_url, urlencoding::encode(name));
         let resp = self
             .client
@@ -956,30 +960,33 @@ impl WalletBackend for SharedWallet {
         Err(anyhow!("shared wallet: the service cannot destroy a key"))
     }
 
+    // The wallet's HTTP client blocks: each call runs where blocking is allowed.
     fn generate_keypair(&self, name: &str) -> Result<(), AnyError> {
-        let url = format!("{}/keys/{}", self.base_url, urlencoding::encode(name));
-        let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-            .map_err(|e| anyhow!("shared wallet: generate_keypair failed: {}", e))?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "shared wallet: generate_keypair returned {}",
-                resp.status()
-            ));
-        }
-        // Write-through: fetch the newly generated key into cache so subsequent
-        // reads in this process hit the local cache instead of an extra round-trip.
-        if self.fetch_and_cache(name).is_none() {
-            log::warn!(
-                "SharedWallet::generate_keypair: write-through cache miss for '{}' \
+        crate::rt::allow_blocking(|| {
+            let url = format!("{}/keys/{}", self.base_url, urlencoding::encode(name));
+            let resp = self
+                .client
+                .post(&url)
+                .header("Authorization", self.auth_header())
+                .send()
+                .map_err(|e| anyhow!("shared wallet: generate_keypair failed: {}", e))?;
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "shared wallet: generate_keypair returned {}",
+                    resp.status()
+                ));
+            }
+            // Write-through: fetch the newly generated key into cache so subsequent
+            // reads in this process hit the local cache instead of an extra round-trip.
+            if self.fetch_and_cache(name).is_none() {
+                log::warn!(
+                    "SharedWallet::generate_keypair: write-through cache miss for '{}' \
                  — key was created but could not be fetched back immediately",
-                name
-            );
-        }
-        Ok(())
+                    name
+                );
+            }
+            Ok(())
+        })
     }
 
     fn get_secret_key(&self, name: &str) -> Option<Vec<u8>> {
@@ -1003,33 +1010,35 @@ impl WalletBackend for SharedWallet {
     }
 
     fn list_key_names(&self) -> Vec<String> {
-        let url = format!("{}/keys", self.base_url);
-        let resp = match self
-            .client
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-        {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                log::warn!(
-                    "SharedWallet::list_key_names: HTTP {} from {}",
-                    r.status(),
-                    url
-                );
-                return vec![];
+        crate::rt::allow_blocking(|| {
+            let url = format!("{}/keys", self.base_url);
+            let resp = match self
+                .client
+                .get(&url)
+                .header("Authorization", self.auth_header())
+                .send()
+            {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    log::warn!(
+                        "SharedWallet::list_key_names: HTTP {} from {}",
+                        r.status(),
+                        url
+                    );
+                    return vec![];
+                }
+                Err(e) => {
+                    log::warn!("SharedWallet::list_key_names: request failed: {}", e);
+                    return vec![];
+                }
+            };
+            // Worker returns {"keys": ["name1", "name2", ...]}
+            #[derive(serde::Deserialize)]
+            struct KeysResp {
+                keys: Vec<String>,
             }
-            Err(e) => {
-                log::warn!("SharedWallet::list_key_names: request failed: {}", e);
-                return vec![];
-            }
-        };
-        // Worker returns {"keys": ["name1", "name2", ...]}
-        #[derive(serde::Deserialize)]
-        struct KeysResp {
-            keys: Vec<String>,
-        }
-        resp.json::<KeysResp>().map(|r| r.keys).unwrap_or_default()
+            resp.json::<KeysResp>().map(|r| r.keys).unwrap_or_default()
+        })
     }
 
     fn key_exists(&self, name: &str) -> bool {
@@ -1041,27 +1050,29 @@ impl WalletBackend for SharedWallet {
                 }
             }
         }
-        // Fall back to HTTP — parse the JSON body, not just the status code.
-        // The endpoint returns 200 {"exists": false} for missing keys.
-        let url = format!(
-            "{}/keys/{}/exists",
-            self.base_url,
-            urlencoding::encode(name)
-        );
-        let resp = match self
-            .client
-            .get(&url)
-            .header("Authorization", self.auth_header())
-            .send()
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => return false,
-        };
-        #[derive(serde::Deserialize)]
-        struct ExistsResp {
-            exists: bool,
-        }
-        resp.json::<ExistsResp>().map(|r| r.exists).unwrap_or(false)
+        crate::rt::allow_blocking(|| {
+            // Fall back to HTTP — parse the JSON body, not just the status code.
+            // The endpoint returns 200 {"exists": false} for missing keys.
+            let url = format!(
+                "{}/keys/{}/exists",
+                self.base_url,
+                urlencoding::encode(name)
+            );
+            let resp = match self
+                .client
+                .get(&url)
+                .header("Authorization", self.auth_header())
+                .send()
+            {
+                Ok(r) if r.status().is_success() => r,
+                _ => return false,
+            };
+            #[derive(serde::Deserialize)]
+            struct ExistsResp {
+                exists: bool,
+            }
+            resp.json::<ExistsResp>().map(|r| r.exists).unwrap_or(false)
+        })
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -19,15 +19,17 @@
 //! - The **placer** ([`placer`]) picks the node for a tenant.
 //!
 //! The requests come in as `POST /directory` (JSON, bearer token). A node's token may only send
-//! heartbeats and leave; the gateway's token registers, resolves, activates and moves tenants
+//! heartbeats and leave; the gateway's token registers, resolves, activates, holds, releases and moves tenants
 //! ([`crate::svc_kit::CallerProof`]).
 
 pub mod client;
+pub mod hold;
 pub mod lease;
 pub mod mover;
 pub mod node_client;
 pub mod placer;
 pub mod server;
+pub mod shards;
 pub mod store;
 
 use crate::node::NodeStatus;
@@ -47,6 +49,10 @@ pub enum TenantPlacement {
     Moving,
     /// Its node lost the lease while the tenant ran, and no other node holds it yet.
     FailedOver,
+    /// The platform put the instance on hold: its executor is stopped, its data stays, and the
+    /// directory places it nowhere until a `Release`. The node is the one that holds the data
+    /// (none when the node was lost at the hold).
+    Held,
 }
 
 impl TenantPlacement {
@@ -57,6 +63,7 @@ impl TenantPlacement {
             TenantPlacement::Starting => "starting",
             TenantPlacement::Moving => "moving",
             TenantPlacement::FailedOver => "failed_over",
+            TenantPlacement::Held => "held",
         }
     }
 
@@ -67,6 +74,7 @@ impl TenantPlacement {
             "starting" => TenantPlacement::Starting,
             "moving" => TenantPlacement::Moving,
             "failed_over" => TenantPlacement::FailedOver,
+            "held" => TenantPlacement::Held,
             _ => return None,
         })
     }
@@ -150,6 +158,15 @@ pub enum DirectoryRequest {
     /// copy. Answers [`DirectoryReply::Moved`], or `Refused` with the tenant back where it
     /// was ([`mover`]).
     MoveTenant { tenant: String, to: Option<String> },
+    /// Stop the instance's executor and keep its data; the instance is `held` and no call
+    /// reaches it until a `Release`. Answers [`DirectoryReply::Ok`], also for an instance that
+    /// is held already, and [`DirectoryReply::NotFound`] for one the directory does not know.
+    /// Refused while a move is under way.
+    Hold { tenant: String },
+    /// Run a held instance again, on its node (any node with room when that node is gone), and
+    /// answer [`DirectoryReply::Ok`] when its executor is ready. An instance that is not held
+    /// is activated: a repeat answers `Ok` too.
+    Release { tenant: String },
     /// A node renews its lease. `control_url` is where the directory reaches its control socket;
     /// `proxy_url` is where gateways reach its proxy.
     NodeHeartbeat {
@@ -160,6 +177,64 @@ pub enum DirectoryRequest {
     },
     /// A node that stopped its tenants gives up its lease: they are placed again at once.
     NodeLeaving { node: String },
+    /// Records that the perspective lives on the instance `instance`, a member's `home`
+    /// instance being where their other calls go. An existing record is left as it is and
+    /// answered ([`shards`]).
+    PlaceShard {
+        perspective: String,
+        home: String,
+        instance: String,
+    },
+    /// Which instance holds the perspective? [`DirectoryReply::Shard`] or `NotFound`.
+    ResolveShard { perspective: String },
+    /// The shards of the member whose home is `home`: [`DirectoryReply::Shards`].
+    ListShards { home: String },
+    /// A mover starts to move the shard to the instance `to`. The shard is `moving`, at the
+    /// next epoch; one move at a time.
+    BeginShardMove { perspective: String, to: String },
+    /// The shard is on its target, at the next epoch. Refused when `epoch` is not the move's.
+    FinishShardMove { perspective: String, epoch: u64 },
+    /// The move failed: the shard is placed where it was, at the next epoch.
+    AbandonShardMove { perspective: String, epoch: u64 },
+    /// The shards the directory records on `instance`, in any state: [`DirectoryReply::Shards`].
+    ShardsOn { instance: String },
+    /// A restored instance does not hold the shard the directory places on it at `epoch` (it
+    /// was made after the snapshot): the shard is `lost`, at the next epoch. Refused when the
+    /// shard is not placed on `instance` at `epoch` any more.
+    LoseShard {
+        perspective: String,
+        instance: String,
+        epoch: u64,
+    },
+    /// The perspective was removed: its record goes.
+    RemoveShard { perspective: String },
+}
+
+/// Where a shard is in a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShardState {
+    Placed,
+    Moving,
+    /// No instance holds the shard (its instance was restored from a snapshot older than the
+    /// shard's arrival). Calls to it answer `410`; removing the perspective clears the record.
+    Lost,
+}
+
+/// What a caller sees of a shard (one perspective).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShardView {
+    pub perspective: String,
+    /// The member's home instance: where calls that name no perspective go.
+    pub home: String,
+    /// The instance that holds the perspective; while `moving` still the source.
+    pub instance: String,
+    pub state: ShardState,
+    pub epoch: u64,
+    /// The instance a `moving` shard goes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +245,8 @@ pub enum DirectoryReply {
     /// A move finished.
     Moved(MoveReport),
     Ok,
+    Shard(ShardView),
+    Shards(Vec<ShardView>),
     /// The directory does not know the tenant.
     NotFound,
     /// The answer to a heartbeat: the lease holds for `lease_ms` from the heartbeat, and
@@ -232,6 +309,34 @@ mod tests {
     }
 
     #[test]
+    fn hold_and_release_are_the_wire_the_platform_sends() {
+        for (text, request) in [
+            (
+                r#"{"type":"hold","tenant":"acme"}"#,
+                DirectoryRequest::Hold {
+                    tenant: "acme".into(),
+                },
+            ),
+            (
+                r#"{"type":"release","tenant":"acme"}"#,
+                DirectoryRequest::Release {
+                    tenant: "acme".into(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<DirectoryRequest>(text).unwrap(),
+                request
+            );
+            assert_eq!(serde_json::to_string(&request).unwrap(), text);
+        }
+        assert_eq!(
+            serde_json::to_string(&DirectoryReply::Ok).unwrap(),
+            r#"{"type":"ok"}"#
+        );
+    }
+
+    #[test]
     fn a_move_is_one_request_and_one_report() {
         let request = DirectoryRequest::MoveTenant {
             tenant: "acme".into(),
@@ -276,6 +381,7 @@ mod tests {
             TenantPlacement::Starting,
             TenantPlacement::Moving,
             TenantPlacement::FailedOver,
+            TenantPlacement::Held,
         ] {
             assert_eq!(TenantPlacement::parse(p.as_str()), Some(p));
         }

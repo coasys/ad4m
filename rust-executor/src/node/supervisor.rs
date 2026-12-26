@@ -63,6 +63,16 @@ pub fn instance_unlock_passphrase(node_secret: &str, tenant: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// The bearer token one tenant executor sends the hosting backend as its `INTERNAL_API_TOKEN`,
+/// in the format of the Coasys platform Worker: `<tenant>.<hex HMAC-SHA256 keyed with
+/// EXECUTOR_TOKEN_KEY over `ad4m-instance-token:<tenant>`>`. The backend takes the instance from
+/// the token, so a tenant reaches its own data only; whoever holds the key can mint the token
+/// of every tenant. The tenant name is a valid instance name ([`valid_tenant_name`]).
+pub fn tenant_instance_token(executor_token_key: &str, tenant: &str) -> String {
+    crate::hosting_backend::instance_token::mint_instance_token(executor_token_key, tenant)
+        .expect("a tenant name is a valid instance name")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Stopped,
@@ -223,6 +233,24 @@ impl Supervisor {
         &self.capability
     }
 
+    /// The running instances: name, loopback API port and admin credential. The node agent
+    /// talks to an executor with it as the operator.
+    pub fn endpoints(&self) -> Vec<(String, u16, String)> {
+        let tenants: Vec<Arc<Tenant>> = self.tenants.lock().unwrap().values().cloned().collect();
+        tenants
+            .into_iter()
+            .filter_map(|t| {
+                let view = t.view.lock().unwrap();
+                match (view.phase, view.api_port) {
+                    (Phase::Running, Some(port)) => {
+                        Some((t.name.clone(), port, t.admin_credential.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     fn new_tenant(&self, name: &str, persisted: Persisted) -> Tenant {
         let phase = if persisted.drained_at.is_some() {
             Phase::Drained
@@ -314,13 +342,18 @@ impl Supervisor {
             tenant: t.name.clone(),
             data_path: self.data_path(&t.name),
             run_holochain: false,
-            hosting_backend_url: format!("{}/t/{}", self.cfg.hosting_backend_base, t.name),
+            hosting_backend_url: self.cfg.hosting_backend_base.clone(),
             snapshot_interval_secs: self.cfg.snapshot_interval_secs,
             live_snapshot: (self.cfg.snapshot_interval_secs > 0).then(|| self.live_path(&t.name)),
             executor_bin: self.cfg.executor_bin.clone(),
-            internal_api_token: self.cfg.internal_api_token.clone(),
+            internal_api_token: tenant_instance_token(&self.cfg.executor_token_key, &t.name),
             admin_credential: t.admin_credential.clone(),
             unlock_passphrase_file: None,
+            public_origin: self
+                .cfg
+                .base_domain
+                .as_deref()
+                .map(|base| super::tenant_public_origin(base, &t.name)),
             launcher,
         }
     }
@@ -497,6 +530,46 @@ impl Supervisor {
             .map_err(|e| NodeError::Other(format!("removing the folder of {}: {e}", t.name)))
     }
 
+    /// A tenant executor that starts may hold perspectives that moved to another instance while
+    /// it was down: asks the directory and drops them. One restored from a snapshot may lack
+    /// shards the directory places on it: those are marked lost. The start does not fail when
+    /// this does; the next start tries again.
+    async fn reconcile_shards(&self, t: &Arc<Tenant>, api_port: u16, restored: bool) {
+        let Some(link) = self.cfg.directory.as_ref() else {
+            return;
+        };
+        let directory = crate::directory::client::DirectoryClient::new(&link.url, &link.token);
+        match crate::shard::reconcile::reconcile(
+            &directory,
+            &t.name,
+            api_port,
+            &t.admin_credential,
+            restored,
+        )
+        .await
+        {
+            Ok(done) => {
+                if !done.dropped.is_empty() {
+                    log::info!(
+                        "node: tenant {} dropped {} perspective(s) the directory placed elsewhere: {:?}",
+                        t.name,
+                        done.dropped.len(),
+                        done.dropped
+                    );
+                }
+                if !done.lost.is_empty() {
+                    log::warn!(
+                        "node: tenant {} was restored without {} shard(s) the directory placed on it, now lost: {:?}",
+                        t.name,
+                        done.lost.len(),
+                        done.lost
+                    );
+                }
+            }
+            Err(e) => log::warn!("node: tenant {}: shard reconcile failed: {e}", t.name),
+        }
+    }
+
     /// Whether the node may serve `tenant` now: always without a directory, else while the
     /// lease holds and the directory places the tenant here.
     pub fn admits(&self, tenant: &str) -> Result<(), NodeError> {
@@ -628,7 +701,10 @@ impl Supervisor {
                 match tenant_unit::settle_agent(handle.api_port, &t.admin_credential, &passphrase)
                     .await
                 {
-                    Ok(()) => Ok(handle),
+                    Ok(()) => {
+                        self.reconcile_shards(t, handle.api_port, !has_state).await;
+                        Ok(handle)
+                    }
                     Err(e) => {
                         if let Err(kill) = tenant_unit::kill(handle).await {
                             log::warn!("node: tenant {}: {kill}", t.name);
