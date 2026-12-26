@@ -172,7 +172,9 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
 
     let latest_current_revision: Option<LocalHashReference> = current_revision::<Retriever>()?;
 
-    if initial_current_revision.map(|r| format!("{:?}", r))
+    if initial_current_revision
+        .clone()
+        .map(|r| format!("{:?}", r))
         == latest_current_revision.map(|r| format!("{:?}", r))
     {
         update_current_revision::<Retriever>(diff_entry_reference.clone(), now)?;
@@ -184,7 +186,14 @@ pub fn commit<Retriever: PerspectiveDiffRetreiver>(
             //     reference_hash: diff_entry_reference.clone(),
             // };
             // send_revision_signal(signal_data)?;
-            broadcast_revision::<Retriever>(diff_entry_reference.clone(), &my_did)?;
+            // Announce the revision this call started from, not `diff_entry_reference`: a
+            // remote signal leaves before the call's actions are flushed. When another call
+            // moved the chain head meanwhile, the flush fails and drops them, and the
+            // receivers keep a revision no agent can serve. The next sync announces the new
+            // revision once it is flushed.
+            if let Some(announced) = &initial_current_revision {
+                broadcast_revision::<Retriever>(announced.hash.clone(), &my_did)?;
+            }
         };
     } else {
         // Concurrent update detected; decide how to handle it
@@ -249,8 +258,9 @@ pub fn broadcast_current<Retriever: PerspectiveDiffRetreiver>(
     Ok(current.map(|rev| rev.hash))
 }
 
-/// Sends the revision `hash` to the recently active agents. `commit` passes the revision it has
-/// just written: a query in the same zome call may still return the revision before it.
+/// Sends the revision `hash` to the recently active agents. The caller names a revision that is
+/// already flushed to the chain: the receivers fetch it from the network, and an action that a
+/// failed flush drops is never served.
 fn broadcast_revision<Retriever: PerspectiveDiffRetreiver>(
     hash: Hash,
     my_did: &str,
