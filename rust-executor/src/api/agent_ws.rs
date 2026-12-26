@@ -467,15 +467,18 @@ async fn generate_agent(params: Value, _ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(agent)?)
 }
 
-/// agent.lock — lock agent
+/// agent.lock — lock agent. The passphrase is the one the executor was unlocked
+/// with; another one is refused (403) and changes nothing.
 async fn lock_agent(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: LockAgentRequest = serde_json::from_value(params)
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
 
     let agent = AgentService::with_mutable_global_instance(|agent_service| {
-        agent_service.lock(body.passphrase.clone());
-        agent_service.dump().clone()
+        agent_service
+            .lock(body.passphrase.clone())
+            .map(|_| agent_service.dump().clone())
     })
+    .map_err(|e| WsRpcError::forbidden(e.to_string()))?
     .with_identity()
     .await;
 
