@@ -5,6 +5,7 @@
     { "job": "integration-tests-sfu", "metric": "sfu.*.duration_ms", "min_delta": 5000, "ceiling": 600000 },
     { "job": "integration-tests-sfu", "metric": "sfu.*rtt*", "min_delta": 20 },
     { "job": "integration-tests-sfu", "metric": "sfu.suite.duration_ms", "min_delta": 60000, "ceiling": 1800000 },
+    { "job": "integration-tests-sfu", "metric": "sfu.*.userSetupMs", "min_delta": 3600000, "_min_delta": "The time a scenario spent making its users (a tenant is an executor of its own, about 5 to 9 s each). It is recorded to see the cost, not judged: no run is one hour slower than another, so this never fires. The scenarios and sfu.suite.duration_ms leave it out." },
     { "job": "integration-tests-sfu", "metric": "sfu.s2-sfu.download*", "factor": 3, "_factor": "s2 measures each peer's download from the other peers on its own node (no media crosses nodes yet), and the peers land on the 4 nodes by the order they join. So the download per peer follows how many peers share a node, not the SFU. Over 21 passing nightly runs with no SFU change, a run's median and mean fell to 1.96 and 1.78 times below the median of the 7 runs before it." },
     { "job": "integration-tests-sfu", "metric": "sfu.s2-sfu.downloadBytesPerPeer.min", "factor": 100, "_factor": "The minimum is one peer, often one alone on its node: over the same runs it went from 22 kB to 3.6 MB, and fell up to 37.7 times below the median of the 7 runs before it. A peer that receives nothing still fails." },
 

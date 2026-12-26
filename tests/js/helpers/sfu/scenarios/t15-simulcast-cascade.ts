@@ -21,7 +21,7 @@
  * Pre-requisite: built executor with SFU + cascade support.
  */
 
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { WebRtcPeer, PeerStats, SimulcastEncoding } from "../peer.js";
 import { startCluster, CascadeCluster } from "../cascade.js";
 import {
@@ -59,7 +59,8 @@ export const t15SimulcastCascade: Scenario = {
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
     const { branch } = ctx;
-    const startTime = Date.now();
+    const clock = scenarioClock();
+    const startTime = clock.startTime;
     const samples: ScenarioResult["samples"] = [];
     const metrics: Record<string, unknown> = {};
     let cluster: CascadeCluster | null = null;
@@ -292,8 +293,8 @@ export const t15SimulcastCascade: Scenario = {
       passed,
       startTime,
       endTime,
-      durationMs: endTime - startTime,
-      metrics,
+      durationMs: endTime - startTime - clock.setupMs(),
+      metrics: { ...metrics, userSetupMs: clock.setupMs() },
       samples,
       summary:
         `T15: simulcast+cascade — ` +

@@ -14,7 +14,7 @@
  *    final-peer error.
  */
 
-import { Scenario, ScenarioContext, ScenarioResult } from "../scenario.js";
+import { Scenario, ScenarioContext, ScenarioResult, scenarioClock } from "../scenario.js";
 import { WebRtcPeer } from "../peer.js";
 import { startCluster, CascadeNode } from "../cascade.js";
 import {
@@ -36,7 +36,8 @@ export const s3MaxParticipantsEnforced: Scenario = {
 
   async run(ctx: ScenarioContext): Promise<ScenarioResult> {
     const { branch } = ctx;
-    const startTime = Date.now();
+    const clock = scenarioClock();
+    const startTime = clock.startTime;
     const samples: ScenarioResult["samples"] = [];
     const metrics: Record<string, unknown> = {};
 
@@ -152,7 +153,7 @@ export const s3MaxParticipantsEnforced: Scenario = {
 
       samples.push({
         name: "s3_join_window",
-        durationMs: Date.now() - startTime,
+        durationMs: clock.elapsedMs(),
         timestamp: Date.now(),
       });
     } finally {
@@ -182,8 +183,8 @@ export const s3MaxParticipantsEnforced: Scenario = {
       passed,
       startTime,
       endTime,
-      durationMs: endTime - startTime,
-      metrics,
+      durationMs: endTime - startTime - clock.setupMs(),
+      metrics: { ...metrics, userSetupMs: clock.setupMs() },
       samples,
       summary:
         `S3: cap-enforced — landed=${metrics["landedCount"]}/${TOTAL_PEERS}, ` +

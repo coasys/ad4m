@@ -3,6 +3,7 @@
  */
 
 import { InstrumentedClient } from "./client.js";
+import { tenantSetupMs } from "../tenants.js";
 
 export interface ScenarioResult {
   scenario: string;
@@ -15,6 +16,17 @@ export interface ScenarioResult {
   metrics: Record<string, any>;
   samples: Array<{ name: string; durationMs: number; timestamp: number; error?: string }>;
   summary: string;
+}
+
+/**
+ * A scenario's clock. `startTime` is the instant it began. Making the users (a tenant is an executor of
+ * its own, about 5 to 9 s each) is setup, not what a scenario measures, so `elapsedMs` leaves it out
+ * and `setupMs` reports it for the metric `userSetupMs`. Take the clock where `startTime` is taken.
+ */
+export function scenarioClock(startTime = Date.now(), now: () => number = Date.now, userSetupMs: () => number = tenantSetupMs) {
+  const before = userSetupMs();
+  const setupMs = () => userSetupMs() - before;
+  return { startTime, setupMs, elapsedMs: () => now() - startTime - setupMs() };
 }
 
 export interface ScenarioContext {
