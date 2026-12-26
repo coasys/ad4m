@@ -27,6 +27,9 @@ pub const MAX_TAIL_LINES: usize = 2000;
 /// for [`MAX_TAIL_LINES`] long lines.
 const MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The next file while a rotation runs; `executor-0.log` once it is done.
+const NEW_FILE: &str = "executor-new.log";
+
 /// The file `index` files ago (0: the one being written).
 pub fn log_file(dir: &Path, index: usize) -> PathBuf {
     dir.join(format!("executor-{index}.log"))
@@ -74,6 +77,8 @@ pub struct LogFile {
     keep: usize,
     written: u64,
     max_bytes: u64,
+    /// The size at which the file rotates: `max_bytes`, or more after a rotation failed.
+    rotate_at: u64,
 }
 
 impl LogFile {
@@ -100,31 +105,48 @@ impl LogFile {
             keep,
             written: 0,
             max_bytes,
+            rotate_at: max_bytes,
         })
     }
 
-    /// Ends the current file and opens a new `executor-0.log`. The file being
-    /// written is renamed while held, which both unix and Windows allow on a
-    /// file this process opened, so a failed rotation leaves it in place for
-    /// the lines to come.
+    /// Ends the current file and goes on in a new `executor-0.log`. The new file is
+    /// opened first, under a name of its own: when that fails (no free file handle, a
+    /// full disk), nothing has moved and the file being written keeps its place. That
+    /// file is renamed while held, which both unix and Windows allow on a file this
+    /// process opened.
     fn rotate(&mut self) -> io::Result<()> {
-        rotate(&self.dir, self.keep)?;
-        self.file = options().open(log_file(&self.dir, 0))?;
+        let new = self.dir.join(NEW_FILE);
+        let file = options().open(&new)?;
+        let moved = rotate(&self.dir, self.keep).and_then(|()| {
+            let first = log_file(&self.dir, 0);
+            std::fs::rename(&new, &first).inspect_err(|_| {
+                // Give the file being written its place back.
+                let _ = std::fs::rename(log_file(&self.dir, 1), &first);
+            })
+        });
+        if let Err(e) = moved {
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
+        self.file = file;
         self.written = 0;
+        self.rotate_at = self.max_bytes;
         Ok(())
     }
 }
 
+/// One `write` is one record: the logger formats a line and writes it with one call
+/// (env_logger's `Target::Pipe`). That is what keeps a line whole in one file.
 impl Write for LogFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // `buf` is one record — a line. A line that does not fit the rest of
-        // the file goes whole to a new one.
-        if self.written > 0 && self.written + buf.len() as u64 > self.max_bytes {
-            // A failed rotation (a full disk, a read-only folder) is not the
-            // end of the log: the line goes to the file as it is — it grows
-            // past the limit rather than lose the line — and the next write
-            // tries again.
-            let _ = self.rotate();
+        let size = self.written + buf.len() as u64;
+        // A line that does not fit the rest of the file goes whole to a new one.
+        if self.written > 0 && size > self.rotate_at && self.rotate().is_err() {
+            // A failed rotation is not the end of the log: the line goes to the file as
+            // it is, which grows past the limit rather than lose the line. The next try
+            // comes a tenth of the limit later, not on every line: a try can drop the
+            // oldest file before it fails.
+            self.rotate_at = size + self.max_bytes / 10;
         }
         self.file.write_all(buf)?;
         self.written += buf.len() as u64;
@@ -355,6 +377,50 @@ mod tests {
             tail(dir.path(), 3).unwrap(),
             vec!["part 0", "part 1", "part 2"]
         );
+    }
+
+    /// When the new file cannot be opened, nothing moves: not the file being written, not
+    /// the files before it, however many lines come. (A directory at the new file's name
+    /// stands for any failed open.)
+    #[test]
+    fn a_new_file_that_does_not_open_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = LogFile::open_with(dir.path(), 3, 8).unwrap();
+        for n in 0..3 {
+            file.write_all(format!("part {n}\n").as_bytes()).unwrap();
+        }
+        std::fs::create_dir(dir.path().join(NEW_FILE)).unwrap();
+        for n in 3..8 {
+            file.write_all(format!("part {n}\n").as_bytes()).unwrap();
+        }
+        assert_eq!(read(dir.path(), 2), "part 0\n");
+        assert_eq!(read(dir.path(), 1), "part 1\n");
+        assert_eq!(
+            read(dir.path(), 0),
+            "part 2\npart 3\npart 4\npart 5\npart 6\npart 7\n"
+        );
+        std::fs::remove_dir(dir.path().join(NEW_FILE)).unwrap();
+        file.write_all(b"part 8\n").unwrap();
+        assert_eq!(read(dir.path(), 0), "part 8\n");
+        assert!(!dir.path().join(NEW_FILE).exists());
+    }
+
+    /// After a failed rotation the next try waits for a tenth of the limit.
+    #[test]
+    fn a_failed_rotation_is_not_tried_again_on_every_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = LogFile::open_with(dir.path(), 2, 100).unwrap();
+        file.write_all(&[b'x'; 100]).unwrap();
+        std::fs::create_dir(dir.path().join(NEW_FILE)).unwrap();
+        file.write_all(b"1234\n").unwrap();
+        std::fs::remove_dir(dir.path().join(NEW_FILE)).unwrap();
+        // 105 bytes, next try past 115: two lines of five fit, the third rotates.
+        file.write_all(b"1234\n").unwrap();
+        file.write_all(b"1234\n").unwrap();
+        assert!(!log_file(dir.path(), 1).exists());
+        file.write_all(b"last\n").unwrap();
+        assert_eq!(read(dir.path(), 0), "last\n");
+        assert_eq!(read(dir.path(), 1).len(), 115);
     }
 
     #[test]
