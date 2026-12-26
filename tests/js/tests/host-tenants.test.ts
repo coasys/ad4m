@@ -295,4 +295,18 @@ describe("Host: sign-up, invites, join, leave keeping or deleting the data, rejo
             warn.restore();
         }
     });
+
+    it("says why `runtime.quit` failed when the executor refuses the credential", async () => {
+        const node = await startNode("quit-refused", "host-tenants-quit-refused");
+        const warn = sinon.spy(console, "warn");
+        try {
+            // A short wait: the refused quit falls back to SIGTERM, which stops the executor.
+            await quitExecutor(node.process!, node.ports[0], "not-the-admin-credential", 1000);
+            node.process = null;
+            const warnings = warn.getCalls().map((c) => String(c.args[0]));
+            expect(warnings.some((w) => w.startsWith(`quitExecutor: runtime.quit on port ${node.ports[0]} failed`)), warnings.join("\n")).to.equal(true);
+        } finally {
+            warn.restore();
+        }
+    });
 });
