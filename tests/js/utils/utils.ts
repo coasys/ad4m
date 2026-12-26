@@ -369,12 +369,13 @@ export function executorBinary(): string {
 
 /**
  * A file for an executor's output, for `logPath`: `$TEST_ARTIFACTS/<parts>` (CI keeps that
- * directory as the job's artifacts), else `tst-tmp/executor-logs/<parts>`. A suite logs to a file,
+ * directory as the job's artifacts), else `test-artifacts/<parts>` at the repository root, the
+ * same place, which the suites' cleanup of `tst-tmp` does not delete. A suite logs to a file,
  * not to this process's console: a console.log to a pipe blocks the event loop until the reader
  * takes the bytes, and every timed call waits with it (ad4m#2397).
  */
 export function executorLogPath(...parts: string[]): string {
-    const dir = process.env.TEST_ARTIFACTS ?? path.resolve(__dirname, '..', 'tst-tmp', 'executor-logs');
+    const dir = process.env.TEST_ARTIFACTS ?? path.resolve(__dirname, '..', '..', '..', 'test-artifacts');
     return path.join(dir, ...parts);
 }
 

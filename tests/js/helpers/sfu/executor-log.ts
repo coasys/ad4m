@@ -26,7 +26,8 @@ export function openExecutorLog(logPath: string): number {
 /**
  * Append this process's stdout and stderr to an already opened log.
  * Call it before the process produces output. The file closes when the
- * process closes.
+ * process closes. A failed write is reported once on the console, and the
+ * rest of the output is lost: the log is the only copy.
  */
 export function attachExecutorLogFd(proc: ChildProcess, fd: number): void {
   let closed = false;
@@ -37,12 +38,14 @@ export function attachExecutorLogFd(proc: ChildProcess, fd: number): void {
   };
   const write = (chunk: string | Buffer) => {
     if (closed) return;
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
     try {
-      // @types/node 18 types writeSync as two overloads. A string | Buffer
-      // argument matches neither, so narrow before the call.
-      if (typeof chunk === "string") writeSync(fd, chunk);
-      else writeSync(fd, chunk);
-    } catch { close(); }
+      // writeSync may write less than it was given: write the rest.
+      for (let done = 0; done < bytes.length; ) done += writeSync(fd, bytes, done);
+    } catch (e) {
+      console.warn(`executor ${proc.pid}: its log stopped, the rest of its output is lost: ${e}`);
+      close();
+    }
   };
   proc.stdout?.on("data", write);
   proc.stderr?.on("data", write);

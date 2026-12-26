@@ -109,6 +109,8 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
   const [port, hcAdmin, hcApp] = ports;
   const clients: Ad4mClient[] = [];
   let executor: ChildProcess | null = null;
+  /** Restarts so far: each restart's executor logs to its own file. */
+  let restarts = 0;
   // The users of the executor join it by a key of their own: it has no email sign-up.
   const tenants = spec.users.some((u) => !u.main) ? await TenantFactory.start(spec.id) : null;
   const stop = async () => {
@@ -192,7 +194,7 @@ export async function startWorld(spec: WorldSpec): Promise<World> {
         // The same arguments, without the init that would wipe its data.
         executor = await spawnExecutor(old.spawnargs.slice(1), port, {
           env: spec.executorEnv,
-          logPath: executorLogPath("sfu-e2e", `${spec.id}-executor-restart.log`),
+          logPath: executorLogPath("sfu-e2e", `${spec.id}-executor-restart-${++restarts}.log`),
         });
         await admin.agent.unlock("passphrase", true);
       },

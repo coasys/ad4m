@@ -6,11 +6,14 @@
  */
 
 import { expect } from "chai";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sinon from "sinon";
 
+import { attachExecutorLogFd } from "../helpers/sfu/executor-log.js";
 import { spawnExecutor } from "../utils/utils.js";
 
 const PORT = 41999;
@@ -66,5 +69,28 @@ describe("spawnExecutor output", () => {
   it("without logPath, prints stdout and stderr to the console", async () => {
     const printed = (await run()).join("");
     expect(printed).to.include("stdout-marker").and.include("stderr-marker");
+  });
+});
+
+describe("executor log writer", () => {
+  it("says on the console when a write to the log fails", () => {
+    const dir = mkdtempSync(join(tmpdir(), "executor-log-"));
+    const warn = sinon.stub(console, "warn");
+    try {
+      const file = join(dir, "executor.log");
+      writeFileSync(file, "");
+      // A read-only descriptor: every write to it fails.
+      const fd = openSync(file, "r");
+      const proc = Object.assign(new EventEmitter(), { pid: 4242, stdout: new EventEmitter(), stderr: new EventEmitter() });
+      attachExecutorLogFd(proc as unknown as ChildProcess, fd);
+      proc.stdout.emit("data", Buffer.from("first"));
+      proc.stdout.emit("data", Buffer.from("second"));
+      expect(warn.callCount).to.equal(1);
+      expect(String(warn.firstCall.args[0])).to.include("executor 4242: its log stopped");
+      expect(() => closeSync(fd)).to.throw(); // the writer closed it
+    } finally {
+      warn.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
