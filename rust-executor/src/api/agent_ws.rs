@@ -2464,4 +2464,59 @@ mod generate_agent_tests {
             "the refusal must not have rewritten agent.json"
         );
     }
+
+    /// `agent.lock` takes the passphrase the executor was unlocked with: another
+    /// one is refused, the agent stays unlocked and its file is untouched. The
+    /// passphrase in use still locks, and the wallet opens under it again.
+    #[tokio::test]
+    async fn lock_refuses_a_passphrase_that_is_not_the_one_in_use() {
+        let fresh = FreshAgent::new();
+        AgentService::with_mutable_global_instance(|s| {
+            s.create_new_keys();
+            s.save("pw-in-use".to_string());
+            s.passphrase = Some("pw-in-use".to_string());
+        });
+        let file_before = std::fs::read_to_string(fresh.agent_file()).unwrap();
+
+        let mut map = HandlerMap::new();
+        register_ws_handlers(&mut map);
+        let err = map
+            .dispatch(
+                "agent.lock",
+                json!({ "passphrase": "pw-typo" }),
+                Arc::new(RequestContext::operator_for_test()),
+            )
+            .await
+            .expect_err("a passphrase that is not the one in use is refused");
+        assert_eq!(err.code, 403, "{}", err.message);
+        for passphrase in ["pw-typo", "pw-in-use"] {
+            assert!(
+                !err.message.contains(passphrase),
+                "the reply must not carry a passphrase: {}",
+                err.message
+            );
+        }
+
+        assert!(AgentService::with_global_instance(|s| s.is_unlocked()));
+        assert_eq!(
+            std::fs::read_to_string(fresh.agent_file()).unwrap(),
+            file_before,
+            "a refused lock must not rewrite agent.json"
+        );
+
+        // The passphrase in use still locks, and the wallet opens under it again.
+        let locked = map
+            .dispatch(
+                "agent.lock",
+                json!({ "passphrase": "pw-in-use" }),
+                Arc::new(RequestContext::operator_for_test()),
+            )
+            .await
+            .expect("the passphrase in use locks");
+        assert_eq!(locked["isUnlocked"], json!(false), "{locked}");
+        AgentService::with_mutable_global_instance(|s| {
+            s.unlock("pw-in-use".to_string())
+                .expect("the same passphrase unlocks");
+        });
+    }
 }

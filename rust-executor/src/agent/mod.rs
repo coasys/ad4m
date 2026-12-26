@@ -2606,6 +2606,95 @@ mod tests {
         setup_agent();
     }
 
+    /// `agent.lock` takes the passphrase the executor was unlocked with: another one must
+    /// be refused before it can re-encrypt the in-memory keys — after a typing error only
+    /// the wrong passphrase would open this executor again. A refused lock changes
+    /// nothing: the agent stays unlocked and the agent file is byte-identical.
+    #[test]
+    fn lock_refuses_a_passphrase_that_is_not_the_one_in_use() {
+        ensure_setup();
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let app_path = tmp.path().to_str().unwrap().to_string();
+        std::fs::create_dir_all(format!("{}/ad4m", app_path)).expect("create ad4m dir");
+        let agent_file = format!("{}/ad4m/agent.json", app_path);
+        {
+            let global = AgentService::global_instance();
+            let mut service = global.lock().unwrap();
+            *service = Some(AgentService::new(app_path.clone()));
+            let svc = service.as_mut().unwrap();
+            svc.create_new_keys();
+            svc.save("the passphrase".to_string());
+            svc.passphrase = Some("the passphrase".to_string());
+        }
+        let file_before = std::fs::read(&agent_file).unwrap();
+        let main_key = wallet_backend()
+            .get_public_key(crate::wallet::KEY_NAME_MAIN)
+            .unwrap();
+
+        AgentService::with_mutable_global_instance(|svc| {
+            svc.lock("a typo of it".to_string())
+        });
+
+        // Read, then restore, then assert: a failure leaves the globals consistent.
+        let unlocked = wallet_backend().is_unlocked();
+        let key_after = wallet_backend().get_public_key(crate::wallet::KEY_NAME_MAIN);
+        let file_after = std::fs::read(&agent_file).ok();
+        let passphrase_after = AgentService::with_global_instance(|svc| svc.passphrase.clone());
+        setup_agent();
+
+        assert!(
+            unlocked,
+            "a refused lock must not re-encrypt the in-memory keys"
+        );
+        assert_eq!(key_after, Some(main_key));
+        assert_eq!(
+            file_after.as_deref(),
+            Some(file_before.as_slice()),
+            "a refused lock must not rewrite the agent file"
+        );
+        assert_eq!(passphrase_after, Some("the passphrase".to_string()));
+    }
+
+    /// The wallet can be unlocked while the executor never saw its passphrase — a shared
+    /// wallet (always unlocked; its `lock` locks nothing here) or keys made outside
+    /// `unlock`/`generate`, as tests do. There is nothing to check the call's passphrase
+    /// against, so the lock is refused rather than re-encrypting memory under a
+    /// passphrase nobody recorded.
+    #[test]
+    fn lock_without_a_recorded_passphrase_is_refused() {
+        ensure_setup();
+        AgentService::with_mutable_global_instance(|svc| svc.passphrase = None);
+        assert!(wallet_backend().is_unlocked());
+
+        AgentService::with_mutable_global_instance(|svc| {
+            svc.lock("any passphrase".to_string())
+        });
+        let unlocked = wallet_backend().is_unlocked();
+        setup_agent();
+
+        assert!(
+            unlocked,
+            "an unverifiable lock must leave the keys usable"
+        );
+    }
+
+    /// A lock on an already locked wallet keeps its present result: a no-op.
+    #[test]
+    fn lock_on_a_locked_wallet_stays_a_no_op() {
+        ensure_setup();
+        AgentService::with_mutable_global_instance(|svc| svc.passphrase = None);
+        wallet_backend().lock("scratch");
+        assert!(!wallet_backend().is_unlocked());
+
+        AgentService::with_mutable_global_instance(|svc| {
+            svc.lock("any passphrase".to_string())
+        });
+
+        assert!(!wallet_backend().is_unlocked());
+        assert!(AgentService::with_global_instance(|svc| svc.passphrase.is_none()));
+        setup_agent();
+    }
+
     /// On an unlocked executor, a failed unlock never falls back: the backup's keys would
     /// replace a key in memory that the executor has not saved yet.
     #[test]
