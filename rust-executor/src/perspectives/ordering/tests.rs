@@ -168,6 +168,47 @@ fn two_moves_sharing_a_pid_still_converge() {
 }
 
 #[test]
+fn concurrent_moves_of_placed_members_close_a_loop_the_reader_breaks() {
+    // Made with the real `diff`, not a hand-rolled loop: on [a,b,c,d] one
+    // agent moves `a` to the end while another swaps `b` and `c`, neither
+    // having seen the other's entries. The merged winners are
+    // a→d, b→c, c→a, d→b — a ring the walk from the head cannot enter, so
+    // until the break rule existed every member fell to the timestamp tail
+    // and the recorded positions were lost.
+    let m = members(&["a", "b", "c", "d"]);
+    let base = s().generate_full(
+        &["a".into(), "b".into(), "c".into(), "d".into()],
+        PRED,
+        "did:x",
+        1_000,
+    );
+    let one = s().diff(
+        &base,
+        &m,
+        &["b".into(), "c".into(), "d".into(), "a".into()],
+        PRED,
+        "did:one",
+        2_000,
+    );
+    let two = s().diff(
+        &base,
+        &m,
+        &["a".into(), "c".into(), "b".into(), "d".into()],
+        PRED,
+        "did:two",
+        3_000,
+    );
+    let mut merged = base;
+    merged.extend(one.add);
+    merged.extend(two.add);
+
+    // The loop's lowest (pid, item) entry is `a`'s — the only one the
+    // earlier save wrote — so `a` forfeits its `after` claim and opens the
+    // broken run; the newer save's order is what every peer reads.
+    assert_eq!(s().reconstruct(&m, &merged), vec!["a", "c", "b", "d"]);
+}
+
+#[test]
 fn two_items_sharing_a_pid_at_one_predecessor_still_converge() {
     // The same collision one level down: two *different* items forked off `a`
     // with the same pid. This one already held before the tiebreak went in —
