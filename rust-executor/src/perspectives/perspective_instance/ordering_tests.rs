@@ -339,6 +339,100 @@ async fn collection_setter_beats_an_ordering_entry_stamped_ahead_of_the_clock() 
     assert_valid_order(&perspective, parent, &["we://b", "we://a"]).await;
 }
 
+/// An ordering entry whose proof does not count cannot move the stamp of
+/// the next save. `get_links` returns every verdict, and
+/// `parse_ordering_entries` / `reconstruct` do not drop any. A default
+/// model read does (`proof.valid == Some(true)`, the same cut as
+/// `counts()`). The stamp of an `add*` and of a setter has to use that
+/// cut: a pid on a link that does not count is not one millisecond before
+/// the entries this save writes.
+#[tokio::test]
+async fn stamp_source_a_non_counting_entry_does_not_move_the_next_save() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/forged-stamp";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = ahead_entry(future_ms);
+    let planted_pid = ahead.pid.clone();
+    plant_ordering_entry(&perspective, parent, &ahead, false);
+    assert!(
+        !planted_counts(&perspective, parent, &planted_pid).await,
+        "the planted ordering entry must not count"
+    );
+
+    let steps = add_then_set(&mut perspective, parent, &planted_pid).await;
+    let slack = 5_000;
+    for (which, millis) in [("add*", &steps.add), ("setter", &steps.set)] {
+        assert!(
+            !millis.is_empty(),
+            "{which} wrote no ordering entry, so the stamp was not observed"
+        );
+        for ms in millis {
+            assert!(
+                ms.saturating_add(slack) >= steps.before && *ms <= steps.after.saturating_add(slack),
+                "{which} stamp {ms} is not near the wall clock [{}, {}]; a non-counting pid {future_ms} must not move it",
+                steps.before,
+                steps.after
+            );
+            assert_ne!(
+                *ms,
+                future_ms.saturating_add(1),
+                "{which} stamp is one millisecond past the non-counting pid {future_ms}"
+            );
+        }
+    }
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        vec!["we://a", "we://b"]
+    );
+}
+
+/// A counting entry whose pid is ahead of the wall clock is what the next
+/// stamp follows. The save is not clamped back to the clock: a clamped
+/// stamp would lose the tie against this entry, and a reader would ignore
+/// the move. `add*` lands one millisecond past the planted pid; the setter
+/// after it lands one millisecond past that.
+#[tokio::test]
+async fn stamp_source_a_counting_entry_ahead_of_the_clock_sets_the_next_save() {
+    let mut perspective = ordered_collection_perspective().await;
+    let parent = "we://parent/counted-stamp";
+    create_ordered_parent(&mut perspective, parent).await;
+
+    let future_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64).saturating_add(86_400_000);
+    let ahead = ahead_entry(future_ms);
+    let planted_pid = ahead.pid.clone();
+    plant_ordering_entry(&perspective, parent, &ahead, true);
+    assert!(
+        planted_counts(&perspective, parent, &planted_pid).await,
+        "the planted ordering entry must count"
+    );
+
+    let steps = add_then_set(&mut perspective, parent, &planted_pid).await;
+    assert!(
+        !steps.add.is_empty() && !steps.set.is_empty(),
+        "add* wrote {:?}, setter wrote {:?}",
+        steps.add,
+        steps.set
+    );
+    assert!(
+        steps.add.iter().all(|ms| *ms == future_ms + 1),
+        "add* stamps {:?}, planted pid {future_ms}",
+        steps.add
+    );
+    assert!(
+        steps.set.iter().all(|ms| *ms == future_ms + 2),
+        "setter stamps {:?}, planted pid {future_ms}",
+        steps.set
+    );
+    assert_eq!(
+        read_ordered_children(&perspective, parent).await,
+        vec!["we://a", "we://b"]
+    );
+}
+
 /// A raw member has no ordering entry. `add*` after it must put that
 /// member on the chain from the head, then the new members, or the new
 /// entries hang off an address the head cannot reach and a read falls
@@ -384,6 +478,161 @@ async fn an_append_after_a_raw_member_stays_reachable_from_the_head() {
         read_ordered_children(&perspective, parent).await,
         vec!["we://z", "we://b", "we://a"]
     );
+}
+
+fn ahead_entry(future_ms: u64) -> crate::perspectives::ordering::OrderingEntry {
+    crate::perspectives::ordering::OrderingEntry {
+        predicate: "we://children".to_string(),
+        item: "we://a".to_string(),
+        pid: crate::perspectives::ordering::make_pid(future_ms, 0, "did:key:zPlanted"),
+        after: Some(crate::perspectives::ordering::LIST_HEAD.to_string()),
+        position: None,
+    }
+}
+
+/// `counts` stores a link whose proof covers the entry. Otherwise the
+/// signature covers a different target, so the stored verdict does not count.
+fn plant_ordering_entry(
+    perspective: &PerspectiveInstance,
+    parent: &str,
+    entry: &crate::perspectives::ordering::OrderingEntry,
+    counts: bool,
+) {
+    let target =
+        crate::perspectives::ordering::encode_ordering_entry(entry).expect("encode planted entry");
+    let signer = TestSigner::generate();
+    let at = chrono::Utc::now();
+    if counts {
+        store_counted_link(
+            perspective,
+            &signer,
+            parent,
+            crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE,
+            &target,
+            at,
+        );
+    } else {
+        store_uncounted_link(
+            perspective,
+            &signer,
+            parent,
+            crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE,
+            &target,
+            at,
+        );
+    }
+}
+
+fn store_uncounted_link(
+    perspective: &PerspectiveInstance,
+    signer: &TestSigner,
+    source: &str,
+    predicate: &str,
+    target: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    let mut link: LinkExpression = signer
+        .sign_at(
+            Link {
+                source: source.to_string(),
+                predicate: Some(predicate.to_string()),
+                target: "we://signed-other-target".to_string(),
+            }
+            .normalize(),
+            at,
+        )
+        .into();
+    link.data.target = target.to_string();
+    link.status = Some(LinkStatus::Shared);
+    assert!(!link.compute_proof_valid(), "the fixture must not verify");
+    perspective
+        .sparql_store
+        .add_link(&link)
+        .unwrap_or_else(|e| panic!("store uncounted {predicate}: {e}"));
+}
+
+async fn planted_counts(perspective: &PerspectiveInstance, parent: &str, pid: &str) -> bool {
+    let links = perspective
+        .get_links(&LinkQuery {
+            source: Some(parent.to_string()),
+            predicate: Some(crate::perspectives::ordering::COLLECTION_ORDER_PREDICATE.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("order links");
+    for link in &links {
+        let parsed = crate::perspectives::ordering::parse_ordering_entries(
+            &[link.data.target.clone()],
+            "we://children",
+        );
+        if parsed.iter().any(|entry| entry.pid == pid) {
+            return link.counts();
+        }
+    }
+    panic!("planted ordering entry {pid} is not stored");
+}
+
+struct StampSteps {
+    add: Vec<u64>,
+    set: Vec<u64>,
+    before: u64,
+    after: u64,
+}
+
+/// `add*` of `we://b`, then a setter to `[we://a, we://b]`. The planted
+/// entry positions `we://a`, which is not a member yet, so both writes
+/// have to emit a new entry.
+async fn add_then_set(
+    perspective: &mut PerspectiveInstance,
+    parent: &str,
+    planted_pid: &str,
+) -> StampSteps {
+    let before = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    add_ordered_member(perspective, parent, "we://b").await;
+    let after_add = ordering_pids(perspective, parent).await;
+    let add = new_millis(&after_add, planted_pid, &[]);
+    perspective
+        .update_subject_raw(
+            SubjectClassOption {
+                class_name: Some("Parent".to_string()),
+                query: None,
+            },
+            parent.to_string(),
+            serde_json::json!({ "children": ["we://a", "we://b"] }),
+            None,
+            &AgentContext::main_agent(),
+        )
+        .await
+        .expect("collectionSetter");
+    let after = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let after_set = ordering_pids(perspective, parent).await;
+    let set = new_millis(&after_set, planted_pid, &after_add);
+    StampSteps {
+        add,
+        set,
+        before,
+        after,
+    }
+}
+
+async fn ordering_pids(perspective: &PerspectiveInstance, parent: &str) -> Vec<String> {
+    ordering_entries(perspective, parent)
+        .await
+        .into_iter()
+        .map(|entry| entry.pid)
+        .collect()
+}
+
+fn new_millis(pids: &[String], planted_pid: &str, already: &[String]) -> Vec<u64> {
+    pids.iter()
+        .filter(|pid| pid.as_str() != planted_pid && !already.iter().any(|old| old == *pid))
+        .map(|pid| {
+            pid.split('_')
+                .next()
+                .and_then(|ms| ms.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("pid {pid}"))
+        })
+        .collect()
 }
 
 fn store_counted_link(

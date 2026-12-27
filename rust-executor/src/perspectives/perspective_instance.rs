@@ -4065,17 +4065,27 @@ impl PerspectiveInstance {
                 batch_id.as_deref(),
             )
             .await;
+        // `get_links` returns every verdict. A default model read keeps a link
+        // only when it counts (`proof.valid == Some(true)`); `reconstruct` and
+        // `parse_ordering_entries` do not filter, so the order a query reads
+        // stays on the links that query already kept. The stamp and the diff
+        // both read this list, so the same cut is made once here. A counting
+        // entry whose pid is ahead of the wall clock is kept:
+        // `ordering_timestamp_ms` does not clamp it. A stamp pulled back to
+        // the clock would lose the tie against that entry, and a reader would
+        // ignore the save.
         let targets: Vec<String> = existing_order_links
             .iter()
-            .map(|l| l.data.target.clone())
+            .filter(|link| link.counts())
+            .map(|link| link.data.target.clone())
             .collect();
         let current_entries =
             crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
 
         let agent_did = crate::agent::did();
-        // Newer than every entry already stored. An append or a save that landed
-        // on the same millisecond would otherwise tie with this one, and the
-        // tie is broken on `after`, not on the write that came last.
+        // Newer than every counting entry already stored. An append or a save
+        // that landed on the same millisecond would otherwise tie with this
+        // one, and the tie is broken on `after`, not on the write that came last.
         let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
             chrono::Utc::now().timestamp_millis().max(0) as u64,
             &current_entries,
