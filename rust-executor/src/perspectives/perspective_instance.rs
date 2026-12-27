@@ -161,6 +161,9 @@ mod expected_links;
 pub use expected_links::{ExpectedLinks, LinksChanged};
 // The ordering entry for members just appended to a collection.
 mod order_appended;
+// Tests of ordered relations written one member at a time through the model API.
+#[cfg(test)]
+mod ordering_tests;
 // A batch's effective view of the graph for the validated write core.
 mod batch_view;
 pub(crate) use batch_view::MergeOutcome;
@@ -915,6 +918,45 @@ pub struct PerspectiveInstance {
 async fn read_back_logs(stored: &[DecoratedLinkExpression]) -> Result<(), String> {
     let people: Vec<&str> = stored.iter().filter_map(|l| l.person.as_deref()).collect();
     crate::identity::read_logs_of(&people).await
+}
+
+/// Test seam: the thread each `sign_link_batch` signing loop ran on, one entry
+/// per call. A task spawned before the call cannot prove the loop left the
+/// runtime worker — a `spawn_blocking` join finished before its first poll
+/// resolves without yielding, so the beacon may never run — so the loop
+/// reports the thread it ran on. Test builds only.
+#[cfg(test)]
+static SIGNING_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Signs each link's expression off the async workers: every
+/// [`create_signed_expression_anchored`] takes the process-wide wallet lock
+/// several times, and concurrent calls convoy on it — run on a worker, the
+/// waits park it and stall every other task on the runtime for the burst.
+async fn sign_link_batch(
+    links: Vec<Link>,
+    context: &AgentContext,
+    anchor: Option<u64>,
+) -> Result<Vec<LinkExpression>, AnyError> {
+    let context = context.clone();
+    let sign_at = Instant::now();
+    let signed = crate::rt::spawn_blocking(move || {
+        #[cfg(test)]
+        SIGNING_THREADS
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+        links
+            .into_iter()
+            .map(|l| {
+                create_signed_expression_anchored(l.normalize(), &context, anchor)
+                    .map(LinkExpression::from)
+            })
+            .collect()
+    })
+    .await?;
+    crate::call_diag::phase("sign_batch", sign_at.elapsed());
+    signed
 }
 
 /// The diff a re-check's rewrites (`(old, new)`) make: each old link removed, each new one
@@ -2502,14 +2544,7 @@ impl PerspectiveInstance {
         }
         check_consensus_rule_links(&links)?;
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        let link_expressions: Result<Vec<_>, _> = links
-            .into_iter()
-            .map(|l| {
-                create_signed_expression_anchored(l.normalize(), context, anchor)
-                    .map(LinkExpression::from)
-            })
-            .collect();
-        let link_expressions = link_expressions?;
+        let link_expressions = sign_link_batch(links, context, anchor).await?;
 
         if let Some(batch_id) = batch_id {
             let mut batches = self.batch_store.write().await;
@@ -2606,11 +2641,7 @@ impl PerspectiveInstance {
         }
         check_consensus_rule_links(&addition_links)?;
         let anchor = crate::identity::anchor_for(&did_for_context(context)?);
-        let additions = addition_links
-            .into_iter()
-            .map(|l| create_signed_expression_anchored(l.normalize(), context, anchor))
-            .map(|r| r.map(LinkExpression::from))
-            .collect::<Result<Vec<LinkExpression>, AnyError>>()?;
+        let additions = sign_link_batch(addition_links, context, anchor).await?;
         // `status` applies to the additions. A removal keeps the status of the
         // link as stored, so removing a Local link never reaches the link
         // language, and it commits the stored expression, as `remove_link`
@@ -4152,7 +4183,13 @@ impl PerspectiveInstance {
             crate::perspectives::ordering::parse_ordering_entries(&targets, predicate);
 
         let agent_did = crate::agent::did();
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        // Newer than every entry already stored. An append or a save that landed
+        // on the same millisecond would otherwise tie with this one, and the
+        // tie is broken on `after`, not on the write that came last.
+        let now_ms = crate::perspectives::ordering::ordering_timestamp_ms(
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+            &current_entries,
+        );
 
         let entries = if current_entries.is_empty() {
             // No prior ordering: the first save on an ordered collection, or one
@@ -8002,7 +8039,7 @@ mod tests {
         );
     }
 
-    async fn setup() -> PerspectiveInstance {
+    pub(super) async fn setup() -> PerspectiveInstance {
         setup_wallet();
         Ad4mDb::init_global_instance(":memory:").unwrap();
 
@@ -8286,6 +8323,34 @@ mod tests {
             target: format!("https://{}.org", Faker.fake::<String>()),
             predicate: Some(format!("https://{}.net", Faker.fake::<String>())),
         }
+    }
+
+    /// A batch of link signatures runs off the tokio worker: every
+    /// `create_signed_expression_anchored` takes the process-wide wallet lock
+    /// several times, and a convoy of calls parking on it stalled every other
+    /// task on the runtime for the burst's duration. A beacon spawned before
+    /// the call cannot watch for the yield: a `spawn_blocking` join that
+    /// finishes before its first poll resolves at once, so the beacon may
+    /// never run although the signing did leave the worker. The loop records
+    /// the thread it ran on instead.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sign_link_batch_runs_off_the_runtime_worker() {
+        setup_wallet();
+        let calls = SIGNING_THREADS.lock().unwrap().len();
+        // No key derives this DID, so signing fails on the first link — the
+        // thread the loop ran on is recorded either way.
+        let _ = sign_link_batch(
+            vec![create_link()],
+            &AgentContext::managed("did:test:no-such-key".to_string()),
+            None,
+        )
+        .await;
+        let worker = std::thread::current().id();
+        let threads = SIGNING_THREADS.lock().unwrap();
+        assert!(
+            threads.len() > calls && threads[calls..].iter().all(|t| *t != worker),
+            "sign_link_batch signed on the runtime worker thread"
+        );
     }
 
     /// A removal through `link_mutations` keeps the stored link's status, whatever
