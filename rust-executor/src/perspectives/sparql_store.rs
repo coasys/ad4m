@@ -10630,6 +10630,76 @@ mod tests {
         );
     }
 
+    /// The scoped rebuild gives the writer lock up between its chunk commits:
+    /// a link write that asks for it while the rebuild is between two chunks
+    /// runs there, not behind the whole rebuild. `free` sees the lock released
+    /// at a boundary, `mid` the write committed while chunks were still to come.
+    #[test]
+    fn a_link_write_lands_between_the_chunks_of_a_scoped_rebuild() {
+        let signer = TestSigner::generate();
+        let svc = new_service();
+        svc.set_type_rules(TypeRules {
+            classes: vec![post_rule(&["t://text"])],
+            ..Default::default()
+        })
+        .unwrap();
+        for i in 0..8 {
+            for (p, o) in [
+                ("t://flag", "t://post"),
+                ("t://text", "literal:string:x"),
+            ] {
+                svc.add_link(&make_link(&signer, &format!("t://s{i}"), p, o))
+                    .unwrap();
+            }
+        }
+        type_index::REBUILD_CHUNK_OVERRIDE.with(|o| o.set(Some(2)));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let writer_svc = svc.clone();
+        let write = make_link(&signer, "t://w", "t://flag", "t://post");
+        let writing = std::thread::spawn(move || {
+            writer_svc.add_link(&write).unwrap();
+            let _ = done_tx.send(());
+        });
+        let free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mid = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (free, mid, svc) = (free.clone(), mid.clone(), svc.clone());
+            type_index::BETWEEN_CHUNKS.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |_store| {
+                    if svc.writer.try_lock().is_ok() {
+                        free.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    // The write has the gap until the next chunk to finish.
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while done_rx.try_recv().is_err() && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    if done_rx.try_recv().is_ok() {
+                        mid.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                }));
+            });
+        }
+        svc.set_type_rules(TypeRules {
+            classes: vec![post_rule(&["t://text", "t://image"])],
+            ..Default::default()
+        })
+        .unwrap();
+        writing.join().unwrap();
+        assert!(
+            free.load(std::sync::atomic::Ordering::SeqCst),
+            "the writer stayed locked for the whole rebuild"
+        );
+        assert!(
+            mid.load(std::sync::atomic::Ordering::SeqCst),
+            "a link write between chunks waited for the whole rebuild"
+        );
+    }
+
     /// Leftover `Classes` dirt of a failed rebuild is not a rebuild in flight:
     /// a link write that holds the writer lock while the dirt is left still
     /// unsettles the write generation.
