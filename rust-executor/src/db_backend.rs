@@ -154,7 +154,8 @@ macro_rules! ad4m_db_methods {
                 &self,
                 recipient: &str,
                 amount_hot: &str,
-                proposal_hash: &str
+                proposal_hash: &str,
+                payout_id: Option<&str>
             ) -> Ad4mDbResult<i64>;
             fn complete_pending_send(&self, proposal_hash: &str) -> Ad4mDbResult<()>;
             fn reject_pending_send(&self, proposal_hash: &str) -> Ad4mDbResult<()>;
@@ -163,6 +164,7 @@ macro_rules! ad4m_db_methods {
                 proposal_hash: &str
             ) -> Ad4mDbResult<Option<(String, String, String)>>;
             fn get_pending_sends(&self) -> Ad4mDbResult<Vec<(String, String, String)>>;
+            fn get_payout_send(&self, payout_id: &str) -> Ad4mDbResult<Option<String>>;
 
             // Unyt settlements (db/unyt_settlements.rs): the durable queue and dedup
             // guard for HoloFuel (HF) Accept/Receipt payments.
