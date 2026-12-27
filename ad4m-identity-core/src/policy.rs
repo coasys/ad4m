@@ -14,8 +14,8 @@ use crate::{commitment, derive_scid, KeyId, DID_PREFIX, FORMAT, KEL_DOMAIN, PROO
 /// Why an event does not have the format-1 shape. Reaches callers as `FoldError::Format`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
-    #[error("format {0:?}, expected \"coasys/1\"")]
-    Version(String),
+    #[error("format {format:?}, expected \"coasys/1\"")]
+    Version { format: String, seq: Option<u64> },
     #[error("unknown op {0:?}")]
     UnknownOp(String),
     #[error("unknown field {0:?}")]
@@ -48,8 +48,6 @@ pub enum FormatError {
     NotIncept,
     #[error("an incept may only open a log")]
     InceptAfterGenesis,
-    #[error("an incept must list at least one device key")]
-    EmptyAdd,
     #[error("a revoke must name at least one key")]
     EmptyRevoke,
     #[error(
@@ -57,6 +55,15 @@ pub enum FormatError {
         limit = crate::EVENT_MAX_BYTES
     )]
     TooLarge(usize),
+}
+
+/// The refusal's text for a log with a later-format event at `seq` ([`FormatError::later_format`]):
+/// the executor answers it as `409`, the direct store path as the same error. Starts with the
+/// code `newer-format:`, which a client reads back as one named error.
+pub fn newer_format_message(seq: u64, format: &str) -> String {
+    format!(
+        "newer-format: event {seq} of this identity uses {format}; install the latest Coasys on this device"
+    )
 }
 
 /// The KEL's own refusals. They reach callers as `ChainError::Policy(FoldError)`.
@@ -81,6 +88,8 @@ pub enum FoldError {
     KeyIdOrder { want: KeyId, got: KeyId },
     #[error("BotInIncept: an incept lists no bot key")]
     BotInIncept,
+    #[error("SignInInIncept: an incept lists no sign-in key")]
+    SignInInIncept,
     #[error("AddNotOne: an add lists exactly one key")]
     AddNotOne,
     #[error("NextMismatch: master and salt do not hash to the committed next key")]
@@ -92,10 +101,29 @@ pub enum FoldError {
 }
 
 impl FormatError {
+    /// `Some((seq, format))` when this is a later format of this identity: `coasys/<n>` with
+    /// n > 1 (at most 4 digits) at seq > 0. A different format at seq 0, or a malformed or
+    /// longer format string, is a plain invalid event: the format string goes into the text a
+    /// person reads and into a 409, so it stays short.
+    pub fn later_format(&self) -> Option<(u64, String)> {
+        let FormatError::Version {
+            format,
+            seq: Some(seq),
+        } = self
+        else {
+            return None;
+        };
+        let n = format.strip_prefix("coasys/")?;
+        let canonical = (1..=4).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && !n.starts_with('0');
+        (canonical && n != "1" && *seq > 0).then(|| (*seq, format.clone()))
+    }
+
     /// The variant name (`"UnknownField"`, …).
     pub fn name(&self) -> &'static str {
         match self {
-            FormatError::Version(_) => "Version",
+            FormatError::Version { .. } => "Version",
             FormatError::UnknownOp(_) => "UnknownOp",
             FormatError::UnknownField(_) => "UnknownField",
             FormatError::Missing(_) => "Missing",
@@ -112,7 +140,6 @@ impl FormatError {
             FormatError::Scid { .. } => "Scid",
             FormatError::NotIncept => "NotIncept",
             FormatError::InceptAfterGenesis => "InceptAfterGenesis",
-            FormatError::EmptyAdd => "EmptyAdd",
             FormatError::EmptyRevoke => "EmptyRevoke",
             FormatError::TooLarge(_) => "TooLarge",
         }
@@ -132,6 +159,7 @@ impl FoldError {
             FoldError::DuplicateKey(_) => "DuplicateKey",
             FoldError::KeyIdOrder { .. } => "KeyIdOrder",
             FoldError::BotInIncept => "BotInIncept",
+            FoldError::SignInInIncept => "SignInInIncept",
             FoldError::AddNotOne => "AddNotOne",
             FoldError::NextMismatch => "NextMismatch",
             FoldError::Ended => "Ended",
@@ -220,9 +248,6 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         return Err(FoldError::UnsupportedKeyType);
     }
     check_hash(next)?;
-    if add.is_empty() {
-        return Err(FormatError::EmptyAdd.into());
-    }
     let mut state = KeyState {
         did: format!("{DID_PREFIX}{}", event.scid),
         scid: event.scid.clone(),
@@ -236,6 +261,7 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
             unlinked: None,
             revoked_since: None,
             bot: false,
+            sign_in: false,
         }],
         next: Some(next.clone()),
         keys: BTreeMap::new(),
@@ -243,8 +269,10 @@ fn genesis(event: &Event, replay: Replay) -> Result<(ChainId, KeyState), FoldErr
         ended: false,
     };
     for key in add {
-        if key.life == KeyLife::Bot {
-            return Err(FoldError::BotInIncept);
+        match key.life {
+            KeyLife::Standing => {}
+            KeyLife::Bot => return Err(FoldError::BotInIncept),
+            KeyLife::SignIn => return Err(FoldError::SignInInIncept),
         }
         insert_key(&mut state, key, 0, replay)?;
     }
@@ -346,6 +374,7 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
                 unlinked: None,
                 revoked_since: None,
                 bot: false,
+                sign_in: false,
             });
             state.next = next.clone();
             if next.is_none() {
@@ -362,7 +391,11 @@ fn apply(state: &mut KeyState, event: &Event, replay: Replay) -> Result<(), Fold
 
 fn check_format(event: &Event) -> Result<(), FoldError> {
     if event.format != FORMAT {
-        return Err(FormatError::Version(event.format.clone()).into());
+        return Err(FormatError::Version {
+            format: event.format.clone(),
+            seq: Some(event.seq),
+        }
+        .into());
     }
     Ok(())
 }
@@ -430,6 +463,7 @@ fn insert_key(
             unlinked: None,
             revoked_since: None,
             bot: key.life == KeyLife::Bot,
+            sign_in: key.life == KeyLife::SignIn,
         },
     );
     Ok(())

@@ -13,7 +13,7 @@ export default {
     </>
   ),
   darkMode: true,
-  docsRepositoryBase: "https://github.com/perspect3vism/ad4m/blob/dev/docs/",
+  docsRepositoryBase: "https://github.com/coasys/ad4m/blob/dev/docs-src/",
   footer: {
     text: "AD4M - The first social network",
   },

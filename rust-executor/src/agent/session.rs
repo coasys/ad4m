@@ -614,8 +614,7 @@ mod resolution_tests {
     use super::*;
     use crate::agent::capabilities::{
         get_user_default_capabilities, AuthInfo, AGENT_AUTH_CAPABILITY, ALL_CAPABILITY,
-        PERSPECTIVE_CREATE_CAPABILITY, RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY,
-        RUNTIME_USER_MANAGEMENT_READ_CAPABILITY,
+        PERSPECTIVE_CREATE_CAPABILITY, RUNTIME_USER_MANAGEMENT_READ_CAPABILITY,
     };
     use crate::test_utils::{setup_agent, setup_wallet, MultiUserMode};
 
@@ -863,14 +862,14 @@ mod resolution_tests {
     }
 
     #[test]
-    fn anonymous_callers_may_sign_up_only_in_multi_user_mode() {
+    fn anonymous_callers_may_neither_sign_up_nor_list_users_in_any_mode() {
         ensure_db();
         let single = Session::open("", &admin(), ListenerReach::Network).unwrap();
-        assert!(!single.may(&RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY));
+        assert!(!single.may(&PERSPECTIVE_CREATE_CAPABILITY));
 
         let _multi_user = MultiUserMode::on();
         let multi = Session::open("", &admin(), ListenerReach::Network).unwrap();
-        assert!(multi.may(&RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY));
+        assert!(!multi.may(&PERSPECTIVE_CREATE_CAPABILITY));
         assert!(
             !multi.may(&RUNTIME_USER_MANAGEMENT_READ_CAPABILITY),
             "anonymous callers cannot list users"
@@ -894,11 +893,6 @@ mod resolution_tests {
                         assert_eq!(caps(&session), caps_of(vec![ALL_CAPABILITY.clone()]));
                     } else {
                         assert_eq!(caps(&session), caps_of(anonymous_capabilities()), "{case}");
-                        assert_eq!(
-                            session.may(&RUNTIME_USER_MANAGEMENT_CREATE_CAPABILITY),
-                            multi_user,
-                            "{case}"
-                        );
                     }
                     assert_eq!(session.managed_did(), None, "{case}");
                     assert!(session.grant().is_none(), "{case}");
@@ -958,8 +952,10 @@ mod resolution_tests {
         let mut sessions = open();
         let multi_user = MultiUserMode::on();
         // Multi-user mode starts on a fresh database: the user signs up there too.
-        crate::db::Ad4mDb::with_global_instance(|db| db.add_user(email, &expected_did, "pw"))
-            .unwrap();
+        crate::db::Ad4mDb::with_global_instance(|db| {
+            db.add_user(&expected_did, Some(email), Some("pw"))
+        })
+        .unwrap();
         sessions.extend(open());
         drop(multi_user);
 
@@ -1022,7 +1018,7 @@ mod resolution_tests {
             let err = Session::open(&token, &admin(), ListenerReach::Network).unwrap_err();
             assert_eq!(err, AuthError::Revoked, "{ghost}");
         }
-        // A key named by its DID that no user owns (a signup that failed after the key was
+        // A key named by its DID that no user owns (a join that failed after the key was
         // made): the key alone is no agent. A token re-signed to name it keeps its grant on
         // another agent, so the grant check refuses it first (Revoked); the subject lookup
         // refuses the orphan on its own too.

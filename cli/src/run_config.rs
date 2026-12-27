@@ -6,6 +6,7 @@
 //! `--admin-credential`): see [`ExecutorSecrets::from_env`].
 //! `ad4m-executor config print` shows the merged result, secrets redacted.
 
+use ad4m_ldk::universe::Universe;
 use anyhow::{bail, Context, Result};
 use clap::builder::{BoolValueParser, PathBufValueParser, StringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
@@ -25,9 +26,9 @@ use std::path::PathBuf;
 /// (and `" "` would create a directory named ` ` there). The error names the
 /// variable or the flag the value came from, never the value.
 #[derive(Clone)]
-struct NonEmpty<P>(P);
+pub(crate) struct NonEmpty<P>(P);
 
-fn non_empty<P: TypedValueParser>(parser: P) -> NonEmpty<P> {
+pub(crate) fn non_empty<P: TypedValueParser>(parser: P) -> NonEmpty<P> {
     NonEmpty(parser)
 }
 
@@ -93,10 +94,14 @@ pub struct RunArgs {
         short,
         long,
         action,
-        env = "AD4M_NETWORK_BOOTSTRAP_SEED",
+        env = "AD4M_BOOTSTRAP_SEED",
         value_parser = non_empty(StringValueParser::new())
     )]
-    pub network_bootstrap_seed: Option<String>,
+    pub bootstrap_seed: Option<String>,
+    /// The universe to run in: development, staging, production or local. Default: the universe this
+    /// build is for. Must match the data folder's universe (as `init --universe`).
+    #[arg(long, env = "AD4M_UNIVERSE", value_parser = non_empty(Universe::parse))]
+    pub universe: Option<Universe>,
     #[arg(
         short,
         long,
@@ -263,7 +268,7 @@ pub struct RunArgs {
     /// custody service's own key (it opens them itself; the executor never holds a master key).
     /// The service presents a custody credential of its own, which the executor reads from the
     /// first line of stdin at start, on a loopback listener; the admin credential does not open
-    /// the channel. Refused together with multi-user mode, without the credential, and with
+    /// the channel. Managed-user custody is refused. Refused without the credential and with
     /// `--localhost false` and no TLS (exit 78).
     #[arg(
         long,
@@ -381,8 +386,8 @@ pub struct RunArgs {
     )]
     pub sfu_preferred_node: Option<String>,
     /// The identity store's base URL (`identity.storeUrl`), given to the agent language.
-    /// Default: the store the network's seed names (`identityStore` in the seed `init`
-    /// wrote; this build's seed names `https://store.ad4m.dev`); without one, no store.
+    /// Default: the store the universe's seed names (`identityStore` in the seed `init`
+    /// wrote); without one, no store. Refused by a production build, which uses its seed's.
     #[arg(
         long,
         env = "AD4M_IDENTITY_STORE_URL",
@@ -595,7 +600,7 @@ impl RunArgs {
         let file = self.merged_file()?;
         let pinned = self.pinned_keys();
         let mut secrets =
-            ExecutorSecrets::from_env(env, &file).context("cannot read the executor's secrets")?;
+            ExecutorSecrets::from_env(env).context("cannot read the executor's secrets")?;
         // A flag beats the environment, as for every other setting.
         if let Some(credential) = &self.admin_credential {
             secrets.admin_credential = Some(credential.clone().into());
@@ -607,7 +612,7 @@ impl RunArgs {
             .iter()
             .filter_map(|key| Some((key.clone(), merged.get(key)?.clone())))
             .collect();
-        config.network_bootstrap_seed = self.network_bootstrap_seed;
+        config.bootstrap_seed = self.bootstrap_seed;
         config.language_language_only = self.language_language_only;
         config.hc_use_bootstrap = self.hc_use_bootstrap;
         config.hc_use_local_proxy = self.hc_use_local_proxy;
@@ -629,11 +634,6 @@ impl RunArgs {
         // The custody credential is not resolved here: `run` reads it from stdin
         // (`read_custody_credential`), and `ExecutorSecrets::from_env` refused it in the
         // environment.
-        rust_executor::config::refuse_custody_channel_with_multi_user(
-            config.custody_channel == Some(true),
-            config.enable_multi_user == Some(true),
-        )
-        .map_err(anyhow::Error::msg)?;
         config.insecure_no_admin_credential = Some(self.insecure_no_admin_credential);
         config.sfu_local_did = self.sfu_local_did;
         config.sfu_max_participants_per_node = self.sfu_max_participants_per_node;
@@ -783,30 +783,21 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The custody channel never runs with multi-user mode: `run` refuses the pair, from flags
-    /// or from the config file.
+    /// The custody channel runs with multi-user mode (it serves the owner's main agent only),
+    /// from flags or from the config file.
     #[test]
-    fn the_custody_channel_with_multi_user_mode_is_refused() {
+    fn the_custody_channel_with_multi_user_mode_resolves() {
         let _env = lock_env();
         let flags = resolve(
             &["--custody-channel", "--enable-multi-user", "true"],
             &[("AD4M_ADMIN_CREDENTIAL", "secret")],
         )
-        .err()
-        .expect("refused");
-        assert_eq!(
-            flags.to_string(),
-            rust_executor::config::CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
-        );
+        .expect("resolves");
+        assert_eq!(flags.config.custody_channel, Some(true));
         let dir = scratch_dir("custody-multi-user");
         let config = write_config(&dir, r#"{"multi_user_config": {"enabled": true}}"#);
         assert!(resolve(
             &["--config", &config, "--custody-channel"],
-            &[("AD4M_ADMIN_CREDENTIAL", "secret")]
-        )
-        .is_err());
-        assert!(resolve(
-            &["--config", &config],
             &[("AD4M_ADMIN_CREDENTIAL", "secret")]
         )
         .is_ok());
@@ -1083,7 +1074,6 @@ pub(crate) mod tests {
             auto_permit_cap_requests: Some(true),
             multi_user_config: Some(MultiUserSettings {
                 enabled: true,
-                smtp_config: None,
                 tls_config: Some(TlsSettings {
                     enabled: true,
                     cert_file_path: "/a/cert".into(),
@@ -1116,6 +1106,7 @@ pub(crate) mod tests {
             ai_endpoints: None,
             ai_models: None,
             ai_defaults: None,
+            host: None,
         };
         let file_json = serde_json::to_value(&file).unwrap();
         let config = write_config(&dir, &file_json.to_string());
@@ -1134,7 +1125,6 @@ pub(crate) mod tests {
         leaves(&file_json, String::new(), &mut keys);
         let flagless = [
             "/log_config/holochain",
-            "/multi_user_config/smtp_config",
             "/multi_user_config/tls_config/enabled",
             // A list: `identity_store_keys_take_a_comma_separated_list` covers it.
             "/identity/storeKeys",
@@ -1380,7 +1370,7 @@ pub(crate) mod tests {
         let dir = scratch_dir("tls");
         let config = write_config(
             &dir,
-            r#"{"port": 14400, "multi_user_config": {"enabled": true, "smtp_config": null,
+            r#"{"port": 14400, "multi_user_config": {"enabled": true,
                 "tls_config": {"enabled": true, "cert_file_path": "/file/cert.pem",
                                "key_file_path": "/file/key.pem", "tls_port": null}}}"#,
         );
@@ -1448,16 +1438,11 @@ pub(crate) mod tests {
     fn secrets_come_from_files_and_config_print_redacts_them() {
         let _env = lock_env();
         let dir = scratch_dir("secrets");
-        let smtp = write_secret(&dir.join("smtp"), "smtp-secret\n");
         let admin = write_secret(&dir.join("admin"), "admin-secret\n");
         let unlock = write_secret(&dir.join("unlock"), "unlock-secret\n");
         let config = write_config(
             &dir,
-            &format!(
-                r#"{{"multi_user_config": {{"enabled": true, "tls_config": null,
-                    "smtp_config": {{"enabled": true, "host": "smtp.example", "port": 465,
-                        "username": "u", "from_address": "f", "password_file": "{smtp}"}}}}}}"#
-            ),
+            &format!(r#"{{"multi_user_config": {{"enabled": true, "tls_config": null}}}}"#),
         );
         let resolved = resolve(
             &["--config", &config],
@@ -1468,24 +1453,18 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(credential_is(&resolved, "admin-secret"));
-        assert_eq!(
-            resolved.config.smtp_config.as_ref().unwrap().password,
-            "smtp-secret"
-        );
         assert_eq!(resolved.unlock_passphrase.as_deref(), Some("unlock-secret"));
 
         let printed = serde_json::to_string_pretty(&resolved.redacted_json()).unwrap();
-        for secret in ["smtp-secret", "admin-secret", "unlock-secret"] {
+        for secret in ["admin-secret", "unlock-secret"] {
             assert!(!printed.contains(secret), "{printed}");
         }
         let json = resolved.redacted_json();
         assert_eq!(json["adminCredential"], REDACTED);
-        assert_eq!(json["smtpConfig"]["password"], REDACTED);
         assert_eq!(json["unlockPassphrase"], REDACTED);
-        assert_eq!(json["smtpConfig"]["host"], "smtp.example");
         // The config names its file, whose folder name holds "secret": check the values.
         let debug = format!("{:?}", resolved.config);
-        for secret in ["smtp-secret", "admin-secret", "unlock-secret"] {
+        for secret in ["admin-secret", "unlock-secret"] {
             assert!(!debug.contains(secret), "{debug}");
         }
 
@@ -1572,7 +1551,7 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(checked, 51, "every flag of run has a variable");
+        assert_eq!(checked, 52, "every flag of run has a variable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

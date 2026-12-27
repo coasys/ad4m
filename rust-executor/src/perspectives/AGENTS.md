@@ -87,7 +87,8 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   The registry caches each class's own-link triple set beside its `ShapeSummary`
   (`abstract_cache.own_links`, same generation, lifetime and clearing): an
   all-unchanged call answers from those sets before `sdna_change_mutex`, with only the
-  shape-URI holder check left to run, so registering on every start is cheap. The
+  shape-URI holder check and a retry of owed type-index work (`type_index_owed`) left to
+  run, so registering on every start is cheap. The
   comparison is of the stored triples, never a shape hash — a stale `ad4m://shape` link
   changes the set where `shape_from_links` still parses the least URI to the same shape.
   The answer can come from the state just before a concurrent write commits, as a
@@ -153,6 +154,10 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `is_pending = 0` (`Ad4mDb::park_pending_diffs`; the export lists it), logged at
   error level by row id (its links stay local). The failure may have been transient, so the row
   is kept, but it is never sent again after its successors: that would reorder it behind newer diffs.
+  Only a refusal parks: when the second failure is an `httpFetch` timeout or network error
+  (`is_transport_failure`, matched on the text of js_core/host.js), the tick returns it without
+  trying the later rows, so the diff stays first and the loop backs off. A diff that always times
+  out therefore holds the queue.
   The fallback sync (`ensure_public_links_are_shared`) skips every unsent addition, queued or
   parked: the queue owns them. `fallback_sync_loop` runs no pass while a row is queued
   (`has_queued_diffs`): a pass then would ask the language about every link sent so far while
@@ -221,10 +226,17 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   `SparqlStore::write_generation` and `shapes_generation` (a shape change alters a result without a link write; a peer diff and a
   local commit both advance the write generation through `note_write`). The run is spawned under
   its own deadline gate and takes one of `RECHECK_SLOTS`, so store reads never block async
-  workers; the entry leaves the map when the run settles. A waiter's own gate (deadline, cancel,
-  closed socket) ends its wait only; the last waiter to leave stops the run, and a run still
-  queued for a slot leaves the queue without running (the permit is acquired against the run's
-  cancel token, and the shape wait observes the run's stop). The connection's
+  workers; a run a subscription drives (`RunLane::Subscription` — a model live query's first run
+  and its re-checks) first takes one of `SUB_RUN_SLOTS` — half of `RECHECK_SLOTS`, at least one,
+  so on a one-core executor the whole pool — then its pool slot, and holds both while it runs,
+  so subscription work fills at most the share. A SPARQL live query's first eval and re-checks
+  hold the same share and pool permits through `run_rechecks` (`subscriptions.rs`). A caller that
+  joins a run rides that run's lane: an interactive call sharing a subscription's run queues on
+  the share with it, not on the pool alone. The entry leaves the map when the run settles. A
+  waiter's own gate (deadline, cancel, closed socket) ends its wait only; the last waiter to
+  leave stops the run, and a run still queued for a slot leaves the queue without running (the
+  permit is acquired against the run's cancel token, and the shape wait observes the run's
+  stop). The connection's
   running-query slot is held by the waiter, not the run. The agent is not in the key: a model
   query's result does not depend on who asks (nothing under `model_query/` reads `AgentContext`),
   so two agents' identical queries share one run. A re-check pass groups its subscriptions by
@@ -271,16 +283,59 @@ or writes the graph. Split plan: spec items 3, 7, 8.
   (`SparqlStore::new`), and only `PerspectiveInstance` holds it: the store's descriptors close
   when the last clone of the removed instance drops, i.e. once its background loops have seen
   `is_teardown`. A store holds 17 fixed descriptors (LOCK, LOG, MANIFEST, WAL, one directory
-  handle per column family) plus the SSTs in its table cache. `SparqlStore::new` opens with
-  `SPARQL_STORE_MAX_OPEN_FILES` (266): oxigraph's default is the process fd limit minus 48 *per
-  store*. RocksDB splits the table cache over 64 shards (oxigraph exposes `max_open_files` and
-  `fd_reserve`, not the shard bits); 266 keeps four SSTs per shard. One per shard (74) made
-  SSTs in the same shard evict each other, and lookups ran up to 8× slower. Budget:
-  `SPARQL_STORE_FD_BUDGET` = 274 per store (a full cache); a typical store holds about 70 and
-  a small one 20-30, so the soft fd limit must be raised at startup (`fd_limit`, #1462).
-  `sparql_store_fd_tests.rs` (Linux, `/proc/self/fd`) pins the option through the OPTIONS
-  file, measures a typical store against the budget, and checks the release on drop. Never open a second `SparqlStore` on a path that
-  is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
+  handle per column family) plus the SSTs its table cache keeps open. `SparqlStore::new`
+  derives a cap with `table_cache_files`: `clamp(sst_count * 3/2 + 10, 266, 4106)`, from the
+  `*.sst` files in the store directory at open, then `table_cache_allowance` may lower it.
+  The extra above 266 comes from one process-wide pool: the soft `RLIMIT_NOFILE` read at
+  open, minus a reserve (the larger of half that limit and 8192, kept for Deno runtimes,
+  Holochain, sockets and sqlx), minus extras already granted to live stores. A store's
+  allowance is `266 + min(derived - 266, pool remaining)`. The number stays for that open,
+  except after a bulk import: each 8 MB segment's load writes its own SSTs, so a new
+  perspective opened at 266 can hold thousands after the import and reopen a file on almost
+  every read. `import_segmented` then calls `HeldStore::widen_table_cache`, which derives the
+  cap again from the SSTs now present, claims the wider grant, sets it on the open database
+  (`Store::set_max_open_files`, RocksDB `SetDBOptions`) and returns the old grant.
+  A limit of 8192 or below (including the old 1024 default) leaves an empty pool, so every
+  store stays at 266. A 65536 limit leaves a pool of 32768, about eight stores at the 4106
+  ceiling. An unreadable limit, a non-unix target and wasm32 grant no extra. The grant is
+  a field of the store handle, after the RocksDB `Store`, so Drop closes the database and
+  then returns the extra. A scope-index build or compaction holds that handle and keeps the
+  grant until it drops the store. An open that never produces a store returns its claim
+  before it sleeps and tries again. A same-path re-open that claims while the old store is
+  still closing sees a pool that still counts it and may get less than its derived value;
+  the store keeps that allowance until its next open or import. Oxigraph's default (the process fd limit
+  minus 48, per store) applies only when `max_open_files` is left unset; passing it
+  explicitly skips that logic. RocksDB splits the table cache over 64
+  shards (oxigraph exposes `max_open_files` and `fd_reserve`, not the shard bits). 266 (the
+  floor, `SPARQL_STORE_MAX_OPEN_FILES`) gives four SSTs per shard. 4106 (the ceiling,
+  `SPARQL_STORE_TABLE_CACHE_CEILING`) gives 64 per shard. One per shard (74) made SSTs in the
+  same shard evict each other, and lookups ran up to 8× slower. The cap is still not a
+  reservation of a descriptor per slot: a store holds one descriptor per open SST, not one
+  per cache slot. The extras above the floor are a shared budget of cache slots. A typical
+  store holds about 70 SSTs and a small one 20-30. `SPARQL_STORE_FD_BUDGET` = 274 is a full
+  cache at the floor (256 SSTs plus the fixed files and one SST being written). N stores
+  cost the sum of the SST files they hold open, plus 17 fixed each, not N times the cap.
+  The soft fd limit
+  must be raised at startup (`fd_limit`, #1462). `sparql_store_fd_tests.rs` (Linux,
+  `/proc/self/fd`) pins the allowance through the OPTIONS file (the derived cap when the
+  pool can fund the extra above 266), measures a typical store
+  against the floor budget, and checks the release on drop. Never open a second `SparqlStore`
+  on a path that is already open: RocksDB's LOCK refuses it, and `PerspectiveInstance::new` panics.
+- **Write-ahead log bound.** `SparqlStore::new` opens the store with
+  `StoreOptions::with_max_total_wal_size(MAX_TOTAL_WAL_BYTES)` (256 MiB, RocksDB
+  `max_total_wal_size`). RocksDB deletes a WAL file only when every column family with data in
+  it has flushed, and its default bound (4 times all write buffers, tens of GiB) lets a family
+  that is rarely written keep every WAL alive; each shape-rule change rewrites all derived
+  quads in one transaction, so the log outgrew the data many times over. Past the
+  bound RocksDB flushes the families that hold the oldest WAL and deletes it. The option also
+  turns on atomic flush: flushed one by one, concurrent flushes left the oldest WAL marked as
+  needed and the bound never freed it. The bound is on the sum of the store's WAL files, and
+  RocksDB checks it only when a write arrives. One transaction is never split across files,
+  so a transaction larger than the bound leaves one file above it, and a store that only
+  reads keeps its logs until its next write. An existing store needs
+  no step: RocksDB's recovery flushes the old log at open and drops it. Tests:
+  `the_write_ahead_log_stays_bounded_over_link_writes_and_rule_changes`,
+  `reopening_a_store_with_a_large_write_ahead_log_shrinks_it` (`sparql_store.rs`).
 - **Scope index writes.** Every store write path ends in `SparqlStore::commit_indexed`, under
   the writer lock, so the index commits with the quads. `E`/`M`/`F` keys are put only when absent
   and removed only with `aux_single_delete`; `C`/`B`/`V` keys only with `aux_delete` (a single

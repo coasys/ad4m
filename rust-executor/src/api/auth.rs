@@ -53,6 +53,18 @@ where
             e => ApiError::Unauthorized(e.to_string()),
         })?;
 
+        // Every route that opens a session here does AI work (the OpenAI-compatible API and the
+        // transcription feed), so a tenant's session passes the same gate as in the WebSocket
+        // dispatcher, as a call that is no read: a `Held` or leaving tenant is refused.
+        if let Some(did) = ctx.session.managed_did() {
+            crate::hosting::tenants::admit_call(did, parts.uri.path(), false).map_err(
+                |refusal| match refusal.status() {
+                    403 => ApiError::Forbidden(refusal.to_string()),
+                    _ => ApiError::Internal(refusal.to_string()),
+                },
+            )?;
+        }
+
         // Track last_seen for multi-user mode
         if let Some(did) = ctx.user_did() {
             crate::agent::capabilities::track_last_seen(did).await;
@@ -244,5 +256,50 @@ mod session_tests {
             ctx.session.principal,
             crate::agent::session::Principal::Anonymous
         );
+    }
+
+    // The OpenAI-compatible routes used to skip the tenant gate that the WebSocket dispatcher
+    // runs, so a `Held` tenant could still spend the host's AI over HTTP.
+    #[tokio::test]
+    async fn the_http_extractor_refuses_a_held_tenant_and_admits_an_active_one() {
+        crate::test_utils::setup_wallet();
+        crate::test_utils::setup_agent();
+        crate::perspectives::interpretation_test_support::ensure_db_init();
+        crate::config::set_global_config(crate::config::Ad4mConfig::default());
+        let email = "rest.held@example.org";
+        let did = crate::test_utils::create_test_user(email);
+        let token = crate::user_management::generate_user_jwt(email, "test").unwrap();
+        let db = crate::db_backend::db_backend();
+        crate::db::Ad4mDb::with_global_instance(|db| db.clear_hosting_for_test().unwrap());
+        let held = crate::db::TenantRow {
+            id: "t-rest".into(),
+            did_scid: "did:scid:coasys:1:t-rest".into(),
+            device_key_name: Some("user:t-rest".into()),
+            device_did: Some(did.clone()),
+            state: "held".into(),
+            joined_via: "\"anyone\"".into(),
+            created_at: 10,
+            activated_at: Some(11),
+            detached_at: None,
+            pending_expires_at: None,
+            moving_to: None,
+        };
+        db.insert_tenant(&held).unwrap();
+
+        match extract(&token).await {
+            Err(ApiError::Forbidden(reason)) => {
+                assert!(reason.starts_with("not-admitted"), "{reason}")
+            }
+            Err(other) => panic!("expected 403, got {other:?}"),
+            Ok(_) => panic!("the extractor admitted a held tenant"),
+        }
+
+        let mut active = held.clone();
+        active.state = "active".into();
+        assert!(db.transition_tenant("t-rest", &["held"], &active).unwrap());
+        let ctx = extract(&token)
+            .await
+            .unwrap_or_else(|e| panic!("an active tenant was refused: {e:?}"));
+        assert_eq!(ctx.session.managed_did(), Some(did.as_str()));
     }
 }

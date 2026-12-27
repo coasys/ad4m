@@ -15,7 +15,37 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_INDEX: &str = "https://hosting.ad4m.dev";
+/// The hosting index of the universe this CLI runs in: the `hostingIndex` of the compiled-in seed
+/// of the selected universe (the build's own unless one was selected). `--index` overrides it.
+pub fn default_index() -> String {
+    index_of_seed(rust_executor::runtime_service::embedded_seed(
+        rust_executor::runtime_service::selected_universe(),
+    ))
+    .expect("the compiled-in seed names its hosting index")
+}
+
+/// The hosting index of the universe the connected executor runs in (`runtime.info`'s
+/// `universe.hostingIndex`), else [`default_index`] (an executor that will not say).
+pub async fn executor_index(client: &ad4m_client::Ad4mClient) -> String {
+    let info = client.runtime.info().await.ok();
+    index_of_universe_info(info.as_ref().map(|i| &i.universe)).unwrap_or_else(default_index)
+}
+
+/// `hostingIndex` of a `runtime.info` universe descriptor, without a trailing slash.
+fn index_of_universe_info(
+    universe: Option<&ad4m_client::types::UniverseDescriptor>,
+) -> Option<String> {
+    let index = universe?.hosting_index.trim_end_matches('/');
+    (!index.is_empty()).then(|| index.to_string())
+}
+
+/// A seed's `hostingIndex`, without a trailing slash; `None` when the seed does not parse or
+/// names none.
+fn index_of_seed(seed: &str) -> Option<String> {
+    let seed = serde_json::from_str::<rust_executor::runtime_service::BootstrapSeed>(seed).ok()?;
+    let index = seed.hosting_index.trim_end_matches('/').to_string();
+    (!index.is_empty()).then_some(index)
+}
 const PASSWORD_ENV: &str = "AD4M_HOSTING_PASSWORD";
 const SESSION_ENV: &str = "AD4M_HOSTING_SESSION";
 
@@ -32,7 +62,7 @@ pub enum UnytFunctions {
         /// Accept the displayed beta terms without an interactive prompt.
         #[arg(long)]
         accept_terms: bool,
-        #[arg(long, default_value = DEFAULT_INDEX)]
+        #[arg(long, default_value_t = default_index())]
         index: String,
     },
     /// Enter the 6-digit code from the verification email, or send a new one.
@@ -48,7 +78,7 @@ pub enum UnytFunctions {
     Login {
         #[arg(long)]
         email: String,
-        #[arg(long, default_value = DEFAULT_INDEX)]
+        #[arg(long, default_value_t = default_index())]
         index: String,
     },
     /// Advanced/debug: fetch and save a provision, then print it. Normally use join.
@@ -76,8 +106,47 @@ pub enum UnytFunctions {
     Status,
     /// Delete the host account on the index and the local session.
     DeleteHost,
+    /// Delete the host account and wallet source chain, clear proofs and renew only the Unyt key.
+    Reset {
+        /// Confirm the destructive wallet reset without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// The executor's Unyt agent key (created on first call).
     AgentKey,
+    /// Proposals other agents made to this executor's Unyt cell that wait for a commitment.
+    Proposals,
+    /// Commit to an incoming proposal (the payer's step of a payment). Moves funds: it needs
+    /// the admin credential and a local executor.
+    Commit {
+        /// The proposal's action hash, as `proposals` lists it.
+        proposal: String,
+    },
+    /// Private test networks: create the joining signer key file if it is missing and print
+    /// the signer's agent key (`AD4M_UNYT_TRUSTED_SIGNERS` takes it). Needs no executor.
+    TestnetSigner {
+        /// File holding the signer's ed25519 secret (64 hex characters, mode 0600).
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Private test networks: sign a provision for one executor's Unyt agent key, write it to
+    /// --out and print `{signer, dnaHash}`. Join with `unyt join --provision-file`. Needs no
+    /// executor.
+    TestnetProvision {
+        #[arg(long)]
+        key_file: PathBuf,
+        /// The network seed: a new seed is a new network.
+        #[arg(long)]
+        seed: String,
+        /// The progenitor's Unyt agent key (`uhCAk...`).
+        #[arg(long)]
+        progenitor: String,
+        /// The Unyt agent key of the executor that joins (`ad4m unyt agent-key`).
+        #[arg(long)]
+        agent_key: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 impl UnytFunctions {
@@ -101,8 +170,11 @@ impl UnytFunctions {
         if self.index_only() || admin.is_some_and(|s| !s.is_empty()) {
             return Ok(());
         }
-        if matches!(self, Self::Join { .. }) {
-            bail!("unyt join needs the local admin credential: use --admin-credential <credential>; an app capability cannot join the wallet");
+        if matches!(self, Self::Join { .. } | Self::Reset { .. }) {
+            bail!("unyt join/reset needs the local admin credential: use --admin-credential <credential>; an app capability cannot join the wallet");
+        }
+        if matches!(self, Self::Commit { .. }) {
+            bail!("unyt commit moves funds: it needs the local admin credential (--admin-credential <credential>)");
         }
         if !tokenless {
             bail!("Unyt wallet commands are operator-only: use --admin-credential <credential>, or explicitly --no-capability for reads on a tokenless loopback executor; app capabilities do not grant wallet access");
@@ -110,14 +182,16 @@ impl UnytFunctions {
         Ok(())
     }
 
-    /// Index-flow joins call the local-only `runtime.unytJoin` after requesting a proof.
+    /// Index-flow joins call the local-only `runtime.unytJoin` after requesting a proof, and
+    /// `commit` calls the local-only `runtime.unytCommit`.
     pub fn needs_local_executor(&self) -> bool {
         matches!(
             self,
             Self::Join {
                 provision_file: None,
                 ..
-            }
+            } | Self::Commit { .. }
+                | Self::Reset { .. }
         )
     }
 
@@ -129,6 +203,8 @@ impl UnytFunctions {
                 | UnytFunctions::VerifyEmail { .. }
                 | UnytFunctions::Login { .. }
                 | UnytFunctions::DeleteHost
+                | UnytFunctions::TestnetSigner { .. }
+                | UnytFunctions::TestnetProvision { .. }
         )
     }
 }
@@ -563,7 +639,11 @@ async fn json_or_error(res: reqwest::Response, what: &str) -> Result<Value> {
         .text()
         .await
         .with_context(|| format!("{what}: reading index response body"))?;
-    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    index_error(status, &path, &text, what)
+}
+
+fn index_error(status: reqwest::StatusCode, path: &str, text: &str, what: &str) -> Result<Value> {
+    let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
     }
@@ -804,6 +884,22 @@ impl IndexClient {
         if res.status().as_u16() == 204 {
             return Ok(());
         }
+        // A repeated delete of an already-removed host is idempotent. A generic 404
+        // (no DELETE route on an older index) is not: the account is still there.
+        if res.status().as_u16() == 404 {
+            let status = res.status();
+            let path = res.url().path().to_string();
+            let text = res.text().await.unwrap_or_default();
+            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let missing_host = body
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case("host not found"));
+            if missing_host {
+                return Ok(());
+            }
+            return index_error(status, &path, &text, "delete host").map(|_| ());
+        }
         json_or_error(res, "delete host").await.map(|_| ())
     }
 }
@@ -982,6 +1078,108 @@ where
     join(provision).await
 }
 
+/// Reset only the selected host session and its exact provision-cache names.
+/// No data-folder traversal: agent keys, perspectives and the executor DB are not files here.
+fn remove_reset_caches(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("session path must name a file")?
+        .to_string_lossy();
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if dir.is_dir() {
+        let is_proof = proof_file_name(&name);
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if is_proof(&entry.file_name()) && entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `runtime.unytReset` is the one RPC that decides: it is admitted only for the admin
+/// credential on a local connection, and it generates the new Unyt key and removes the
+/// wallet cell. The host account and the local session are deleted only after it
+/// succeeded — a refused or failed reset leaves both in place. A failed remote delete
+/// keeps the session, so the still-existing account stays reachable and reset retries.
+async fn reset_with<R, F>(path: &Path, reset: R) -> Result<String>
+where
+    R: FnOnce() -> F,
+    F: Future<Output = Result<String>>,
+{
+    let key = reset().await.with_context(|| {
+        "the host account and the local session were not deleted because the executor reset failed"
+    })?;
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let session: HostSession = serde_json::from_slice(&bytes)?;
+            IndexClient::new(&session.index)?
+                .delete_host(&session)
+                .await?;
+            // Failed removal is not success: the file still names the deleted host.
+            if let SessionRemoval::Failed(detail) = remove_session_if_unchanged(path, &session) {
+                bail!(
+                    "could not remove the host session at {}; it still names the deleted host ({detail})",
+                    path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    remove_reset_caches(path)?;
+    Ok(key)
+}
+
+/// The balance line shown before the reset warning: what the wallet holds, or
+/// why it cannot be read — the reset does not fail on it.
+async fn wallet_balance_notice(balance: impl Future<Output = Result<Value>>) -> String {
+    match balance.await {
+        Ok(ledger) => format!("Wallet balance: {ledger}"),
+        Err(e) => {
+            format!(
+                "Could not read the wallet balance ({e:#}); the reset deletes the wallet anyway."
+            )
+        }
+    }
+}
+
+fn confirm_reset(yes: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    confirm_reset_with(yes, std::io::stdin().is_terminal(), |answer| {
+        Ok(std::io::stdin().read_line(answer).map(|_| ())?)
+    })
+}
+
+/// The body of [`confirm_reset`] with the terminal check and the answer read
+/// injected (tests).
+fn confirm_reset_with(
+    yes: bool,
+    terminal: bool,
+    read: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    eprintln!("This deletes your hosting account and Unyt wallet source chain. Wallet history and access to its funds are lost. AD4M identity and perspectives are kept.");
+    if yes {
+        return Ok(());
+    }
+    if !terminal {
+        bail!("reset not confirmed; pass --yes to delete the Unyt wallet");
+    }
+    eprint!("Reset Unyt? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    read(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        bail!("reset cancelled");
+    }
+    Ok(())
+}
+
 pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<()> {
     let path = session_path();
     let need_client = || {
@@ -1041,12 +1239,72 @@ pub async fn run(client: Option<Ad4mClient>, command: UnytFunctions) -> Result<(
             let removal = remove_session_if_unchanged(&path, &s);
             println!("{} (index {})", removal.notice(&s.host_id), s.index);
         }
+        UnytFunctions::Reset { yes } => {
+            // Show what the wallet holds before asking to delete it. The read is
+            // best-effort: a wallet that cannot be read is still reset.
+            if let Some(c) = client.as_ref() {
+                eprintln!(
+                    "{}",
+                    wallet_balance_notice(
+                        c.ws().call_value("runtime.unytWalletBalance", json!({}))
+                    )
+                    .await
+                );
+            }
+            confirm_reset(yes)?;
+            let c = need_client()?;
+            let key = reset_with(&path, || async {
+                c.ws().call::<String>("runtime.unytReset", json!({})).await
+            })
+            .await?;
+            println!("Unyt reset. New Unyt agent key: {key}. AD4M identity and perspectives kept. Run host-signup, verify-email, then join (no --replace needed).");
+        }
         UnytFunctions::AgentKey => {
             let key: String = need_client()?
                 .ws()
                 .call("runtime.unytAgentKey", json!({}))
                 .await?;
             println!("{key}");
+        }
+        UnytFunctions::Proposals => {
+            let proposals = need_client()?
+                .ws()
+                .call_value("runtime.unytIncomingProposals", json!({}))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&proposals)?);
+        }
+        UnytFunctions::Commit { proposal } => {
+            let commitment: String = need_client()?
+                .ws()
+                .call("runtime.unytCommit", json!({ "proposal": proposal }))
+                .await?;
+            println!("{commitment}");
+        }
+        UnytFunctions::TestnetSigner { key_file } => {
+            let (_, signer) = rust_executor::unyt_join::load_or_create_testnet_signer(&key_file)
+                .map_err(|e| anyhow!("{e}"))?;
+            println!("{signer}");
+        }
+        UnytFunctions::TestnetProvision {
+            key_file,
+            seed,
+            progenitor,
+            agent_key,
+            out,
+        } => {
+            let (signing, signer) =
+                rust_executor::unyt_join::load_or_create_testnet_signer(&key_file)
+                    .map_err(|e| anyhow!("{e}"))?;
+            let (dna_hash, provision) = rust_executor::unyt_join::testnet_provision(
+                &signing,
+                &seed,
+                &progenitor,
+                &agent_key,
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+            export_no_clobber(&out, &provision)?;
+            println!("{}", json!({ "signer": signer, "dnaHash": dna_hash }));
         }
         UnytFunctions::RequestProof { out } => {
             let s = load_session(&path)?;
@@ -1206,6 +1464,254 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reset_deletes_host_and_exact_caches_but_keeps_ad4m_files() {
+        for (status, body) in [(204, ""), (404, r#"{"error":"Host not found"}"#)] {
+            let mut server = mockito::Server::new_async().await;
+            let session = session(&server);
+            let deleted = server
+                .mock("DELETE", "/hosts/h1")
+                .match_header("authorization", "Bearer tok")
+                .with_status(status)
+                .with_body(body)
+                .create_async()
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hosting-session.json");
+            save_session(&path, &session).unwrap();
+            let proof = dir.path().join(format!(
+                "hosting-session.json.proof-{}.json",
+                "a".repeat(64)
+            ));
+            std::fs::write(&proof, "old proof").unwrap();
+            let keep = [
+                "agent.json",
+                "ad4m.sqlite",
+                "operator.json",
+                "perspectives.json",
+                "executor.lock",
+                "hosting-session.json.proof-backup.json",
+                "manual-provision.json",
+            ];
+            for name in keep {
+                std::fs::write(dir.path().join(name), "keep").unwrap();
+            }
+            let result = reset_with(&path, || async { Ok("fresh-unyt-key".into()) })
+                .await
+                .unwrap();
+            assert_eq!(result, "fresh-unyt-key");
+            assert!(!path.exists());
+            assert!(!proof.exists());
+            for name in keep {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                    "keep"
+                );
+            }
+            deleted.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_without_session_still_clears_proofs_and_renews_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let proof = dir
+            .path()
+            .join(format!("session.json.proof-{}.json", "b".repeat(64)));
+        std::fs::write(&proof, "stale").unwrap();
+        assert_eq!(
+            reset_with(&path, || async { Ok("new".into()) })
+                .await
+                .unwrap(),
+            "new"
+        );
+        assert!(!proof.exists());
+        // Retry after a disconnected/unavailable executor does not require the deleted login.
+        assert!(
+            reset_with(&path, || async { bail!("executor unavailable") })
+                .await
+                .is_err()
+        );
+    }
+
+    /// The wallet is reset first: an index failure afterwards keeps the session, so the
+    /// still-existing account stays reachable and a retry renews the key again.
+    #[tokio::test]
+    async fn reset_keeps_the_session_when_the_index_delete_fails() {
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .with_status(401)
+            .with_body(r#"{"error":"expired token"}"#)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&path, &session).unwrap();
+        let reset_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = reset_ran.clone();
+        let result = reset_with(&path, || async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("fresh-unyt-key".into())
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(reset_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    /// A 404 that does not name a missing host is an older index (or a proxy), not a
+    /// deleted account. The wallet was already reset; the session stays so the account
+    /// remains reachable and the delete can be retried.
+    #[tokio::test]
+    async fn reset_stops_before_cleanup_on_a_generic_delete_404() {
+        for body in ["", "<html>404 Not Found</html>", r#"{"error":"Not Found"}"#] {
+            let mut server = mockito::Server::new_async().await;
+            let session = session(&server);
+            let deleted = server
+                .mock("DELETE", "/hosts/h1")
+                .with_status(404)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.json");
+            save_session(&path, &session).unwrap();
+            let err = reset_with(&path, || async { Ok("fresh-unyt-key".into()) })
+                .await
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("404") && msg.contains("older version"),
+                "{body}: {msg}"
+            );
+            assert_eq!(load_session(&path).unwrap(), session);
+            deleted.assert_async().await;
+        }
+    }
+
+    /// The session file is readable and its directory is not writable: unlink fails, and
+    /// reset must not report success.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_reports_a_session_file_that_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .match_header("authorization", "Bearer tok")
+            .with_status(204)
+            .expect(1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        save_session(&path, &session).unwrap();
+        let dir_path = dir.path().to_path_buf();
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(dir_path);
+        let err = reset_with(&path, || async { Ok("fresh-unyt-key".into()) })
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("could not remove the host session") && msg.contains("deleted host"),
+            "{msg}"
+        );
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    /// The executor reset decides: when it is refused or fails, the host account and the
+    /// session stay — the remote delete is never attempted.
+    #[tokio::test]
+    async fn reset_keeps_the_host_account_when_the_executor_reset_fails() {
+        let mut server = mockito::Server::new_async().await;
+        let session = session(&server);
+        let deleted = server
+            .mock("DELETE", "/hosts/h1")
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosting-session.json");
+        save_session(&path, &session).unwrap();
+        let err = reset_with(&path, || async {
+            bail!("RPC error 403: Admin credential required")
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not deleted"), "{err}");
+        assert_eq!(load_session(&path).unwrap(), session);
+        deleted.assert_async().await;
+    }
+
+    #[test]
+    fn reset_requires_local_admin_and_explicit_confirmation() {
+        let reset = UnytFunctions::Reset { yes: false };
+        assert!(!reset.index_only());
+        assert!(reset.needs_local_executor());
+        assert!(reset.check_auth(None, true).is_err());
+        assert!(reset.check_auth(None, false).is_err());
+        assert!(reset.check_auth(Some("admin"), false).is_ok());
+        confirm_reset(true).unwrap();
+    }
+
+    /// Without --yes on a non-terminal stdin there is no prompt to answer: refuse
+    /// before the executor's reset runs.
+    #[test]
+    fn reset_refuses_without_yes_when_there_is_no_terminal() {
+        let asked = std::cell::Cell::new(false);
+        let err = confirm_reset_with(false, false, |_| {
+            asked.set(true);
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(!asked.get(), "no read on a non-terminal stdin");
+        assert!(err.contains("pass --yes"), "{err}");
+
+        let yes = confirm_reset_with(false, true, |a| {
+            *a = "y\n".into();
+            Ok(())
+        });
+        assert!(yes.is_ok());
+        let no = confirm_reset_with(false, true, |a| {
+            *a = "\n".into();
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(no.contains("cancelled"), "{no}");
+        confirm_reset_with(true, false, |_| panic!("no read with --yes")).unwrap();
+    }
+
+    /// The balance line shows the ledger as returned, and a failed read is a
+    /// notice, not a refusal — the reset deletes the wallet anyway.
+    #[tokio::test]
+    async fn reset_balance_notice_shows_the_ledger_or_the_read_error() {
+        assert_eq!(
+            wallet_balance_notice(async { Ok(json!({ "balance": "10 HF" })) }).await,
+            r#"Wallet balance: {"balance":"10 HF"}"#
+        );
+        let err = wallet_balance_notice(async { Err(anyhow!("no unyt cell")) }).await;
+        assert!(
+            err.contains("no unyt cell") && err.contains("deletes the wallet anyway"),
+            "{err}"
+        );
+    }
+
     /// The temp file is created 0600 and a symlink in its place is replaced, not written through.
     #[cfg(unix)]
     #[test]
@@ -1254,7 +1760,7 @@ mod tests {
         save_session(
             &path,
             &HostSession {
-                index: DEFAULT_INDEX.into(),
+                index: default_index(),
                 host_id: "h1".into(),
                 auth_token: "tok".into(),
                 email: "a@b.c".into(),
@@ -1797,7 +2303,7 @@ mod tests {
     #[test]
     fn proof_cache_name_stays_short_for_real_identities() {
         let s = HostSession {
-            index: DEFAULT_INDEX.into(),
+            index: default_index(),
             host_id: "0f8fad5b-d9cb-469f-a165-70867728950e".into(),
             auth_token: "t".into(),
             email: "a@x".into(),
@@ -1980,6 +2486,68 @@ mod tests {
             replace: false
         }
         .needs_local_executor());
+    }
+
+    #[test]
+    fn commit_needs_the_admin_credential_and_a_local_executor() {
+        let commit = UnytFunctions::Commit {
+            proposal: "uhCkk".into(),
+        };
+        assert!(commit.needs_local_executor());
+        assert!(!commit.index_only());
+        // Not even a tokenless loopback executor lets it through: it moves funds.
+        let err = commit.check_auth(None, true).unwrap_err().to_string();
+        assert!(err.contains("moves funds"), "{err}");
+        assert!(commit.check_auth(Some(""), true).is_err());
+        assert!(commit.check_auth(Some("credential"), false).is_ok());
+    }
+
+    #[test]
+    fn proposals_is_a_read_that_a_tokenless_loopback_executor_allows() {
+        assert!(!UnytFunctions::Proposals.needs_local_executor());
+        assert!(UnytFunctions::Proposals.check_auth(None, true).is_ok());
+        assert!(UnytFunctions::Proposals.check_auth(None, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_testnet_commands_need_no_executor_and_sign_for_the_given_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("signer.key");
+        let signer = UnytFunctions::TestnetSigner {
+            key_file: key_file.clone(),
+        };
+        assert!(signer.index_only());
+        assert!(signer.check_auth(None, false).is_ok());
+        run(None, signer).await.unwrap();
+        assert!(key_file.exists());
+
+        let agent = rust_executor::unyt_join::agent_from_core([11u8; 32]).to_string();
+        let progenitor = rust_executor::unyt_join::agent_from_core([12u8; 32]).to_string();
+        let out = dir.path().join("provision.json");
+        let provision = UnytFunctions::TestnetProvision {
+            key_file: key_file.clone(),
+            seed: "seed-a".into(),
+            progenitor: progenitor.clone(),
+            agent_key: agent.clone(),
+            out: out.clone(),
+        };
+        assert!(provision.index_only());
+        run(None, provision).await.unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        let modifiers = &written["roles"]["alliance"]["dna_modifiers"];
+        assert_eq!(modifiers["network_seed"], "seed-a");
+        assert_eq!(modifiers["properties"]["progenitor_pubkey"], progenitor);
+        assert!(written["roles"]["alliance"]["membrane_proof"].is_string());
+
+        // The file is never overwritten.
+        let again = UnytFunctions::TestnetProvision {
+            key_file,
+            seed: "seed-a".into(),
+            progenitor,
+            agent_key: agent,
+            out,
+        };
+        assert!(run(None, again).await.is_err());
     }
 
     #[tokio::test]
@@ -2424,6 +2992,64 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
+        // Nothing else (no temp file) remains.
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut expected: Vec<_> = (0..8).map(|i| format!("a.{i}")).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn the_default_index_is_the_selected_universes_seed_index() {
+        let seed = rust_executor::runtime_service::embedded_seed(
+            rust_executor::runtime_service::selected_universe(),
+        );
+        let named: Value = serde_json::from_str(seed).unwrap();
+        assert_eq!(
+            default_index(),
+            named["hostingIndex"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('/')
+        );
+    }
+
+    #[test]
+    fn every_universe_seed_names_a_hosting_index_of_its_own() {
+        use ad4m_ldk::universe::Universe::*;
+        let indexes: Vec<String> = [Development, Staging, Production]
+            .into_iter()
+            .map(|n| index_of_seed(rust_executor::runtime_service::embedded_seed(n)).unwrap())
+            .collect();
+        for index in &indexes {
+            assert!(index.starts_with("https://"), "{index}");
+        }
+    }
+
+    #[test]
+    fn a_seed_without_a_hosting_index_names_none() {
+        assert_eq!(index_of_seed("{}"), None);
+        assert_eq!(index_of_seed("not json"), None);
+    }
+
+    #[test]
+    fn a_connected_executor_names_the_index_of_its_universe() {
+        let mut universe = ad4m_client::types::UniverseDescriptor {
+            name: "development".to_string(),
+            seed_hash: "sha256:test".to_string(),
+            hosting_index: "https://hosting-dev.coasys.app/".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            index_of_universe_info(Some(&universe)).as_deref(),
+            Some("https://hosting-dev.coasys.app")
+        );
+        assert_eq!(index_of_universe_info(None), None);
+        universe.hosting_index.clear();
+        assert_eq!(index_of_universe_info(Some(&universe)), None);
     }
 }

@@ -21,6 +21,10 @@
 //! | `IDENTITY_REFILL_S` | `60` | seconds per write the identity bucket refills; a key's bucket takes twice as long |
 //! | `HELD_LOG_BYTES` | 256 MiB | the most heap the held folds take together; at least twice `LOG_FOLD_BYTES` |
 //! | `LOG_FOLD_BYTES` | 16 MiB | the per-log budget: the most heap one log's fold may take without revoked keys; the whole fold at most twice it |
+//! | `IDENTITY_SERVICES` | none | base URL of the identity services (`https://coasys.id`, no path): vouching tokens are redeemed at `{it}/api/vouch/redeem` |
+//! | `VOUCH_CREDENTIAL`, `VOUCH_CREDENTIAL_FILE` | none | the store's bearer at the vouching service (the file wins; the secret is never logged) |
+//! | `VOUCH_KEYS` | none | comma-separated vouching multikeys; empty: the key at `{IDENTITY_SERVICES}/api/vouch/key` |
+//! | `VOUCH_REQUIRED` | `false` | `true`: a new log needs a vouching token (`403 vouch-required`); needs `IDENTITY_SERVICES` |
 //!
 //! `serve` sweeps expired inbox messages and requests every minute.
 //! On start, `serve` prints `identity-store listening on http://<addr> store-key <multikey>`.
@@ -56,7 +60,42 @@ fn settings() -> Result<Settings, String> {
         })
         .unwrap_or_default();
     let feed_token = std::env::var("FEED_TOKEN").ok().filter(|t| !t.is_empty());
+    let identity_services = std::env::var("IDENTITY_SERVICES")
+        .ok()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty());
+    let credential_text = match std::env::var("VOUCH_CREDENTIAL_FILE") {
+        Ok(path) => Some(
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("VOUCH_CREDENTIAL_FILE {path}: {e}"))?,
+        ),
+        Err(_) => std::env::var("VOUCH_CREDENTIAL").ok(),
+    };
+    let vouch_credential = credential_text
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(identity_store::vouch::Credential);
+    let vouch_keys = std::env::var("VOUCH_KEYS")
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let vouch_required = match std::env::var("VOUCH_REQUIRED") {
+        Ok(v) => match v.trim() {
+            "true" | "1" => true,
+            "false" | "0" | "" => false,
+            other => return Err(format!("VOUCH_REQUIRED={other} is not true or false")),
+        },
+        Err(_) => false,
+    };
     let settings = Settings {
+        identity_services,
+        vouch_credential,
+        vouch_keys,
+        vouch_required,
         pow_bits: number("POW_BITS", defaults.pow_bits)?,
         feed_token,
         cors_origins,

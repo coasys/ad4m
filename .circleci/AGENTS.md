@@ -2,16 +2,16 @@
 
 CI config (`config.yml`) and its scripts.
 
-`integration-tests-mcp` and `integration-tests-email-verification` run on dev
-pushes only (a branch filter in `build-and-test`), from `build`'s stash. To run
-one on a PR, run its script locally. `integration-tests-sfu-e2e` runs on every
+`integration-tests-mcp` runs on dev pushes only (a branch filter in
+`build-and-test`), from `build`'s stash. To run it on a PR, run its script
+locally. `integration-tests-sfu-e2e` runs on every
 PR that passes `heavy_gate`, except one whose changed files are all on
 `.circleci/sfu-e2e-skip-paths` (the "Path gate" step,
 `.circleci/scripts/paths-changed.sh`; syntax in its header), and on every dev
 push. The `full-ci` label or `[full-ci]` makes `heavy_gate` answer `force:` and
 write `CI_FULL_CI` to `$BASH_ENV`, so the path gate runs the job too.
 
-These three jobs end with the `dev_red_report` command (parameter `workflow`).
+The jobs that end with the `dev_red_report` command (parameter `workflow`).
 On dev, a red run opens the GitHub issue `dev red: <job>`, or comments on it when
 it is open, with the first-parent commits since the job's last green run (from
 CircleCI's v1.1 API, read without a token). A green run comments "Green again"
@@ -75,7 +75,8 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   about 2 min, and its WASM cargo builds can wait up to 10 min, silent, on the host's
   shared `~/.cargo` package-cache lock.
 - `publish-executor` (light pool, after `build`) publishes the stashed executor at
-  `https://executor.ad4m.dev/<commit>/manifest.json`. No job requires it.
+  `https://executor.ad4m.dev/<commit>/manifest.json`, and beside it `identity-store` and the
+  test `holder` (`identity-store.manifest.json`, `holder.manifest.json`). No job requires it.
 - `clippy` starts with the pipeline, beside `build`, and only lints
   (`cargo clippy --all --exclude ad4m-launcher`). It does not restore `build`'s
   artifacts. The Deno snapshot comes from the host-wide cache; a miss writes
@@ -113,6 +114,11 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
   compiles rust-executor only as a cfg(test) harness, which these tests do
   not link, and that job is already the long one. `draft_gate`, so a PR
   whose base is not dev still runs them.
+- `we-live` (light pool, after `build`, `heavy_gate`) runs WE's live tests against this
+  checkout's executor (`pnpm verify:ad4m`, `scripts/build-we.sh verify`) from the WE commit of
+  `we.ref` (cloned by the script), with the restored `identity-store` and test holder as
+  `AD4M_TARGET_DIR` (the tests sign in as a tenant); WE runs the same tests in its own CI against its ad4m pin. Not a required check: the suite lists cases AD4M
+  is known to fail.
 - `rust-tests` runs rust-executor's tests under cargo-nextest (`.config/nextest.toml`,
   profile `ci`), one process per test. It leaves out the timing tests on
   `.config/timing-tests.txt`, which run only in the nightly `rust-tests-timing`.
@@ -138,12 +144,82 @@ matches a file that `tests/js/tests/sfu-e2e.test.ts` imports.
     `pr` set of a scenario on neither list.
   - To move a test, add it to its list; to bring one back, remove it.
 
+### Release artefacts
+
+CircleCI does not build them; GitHub workflows do. `release.yml` (push to `main`: a draft
+release; push to `staging`: a published prerelease) calls
+`.github/workflows/build-apps.yml`, which builds:
+
+- the headless executor and the CLI client for Linux x86_64 and macOS arm64, each started
+  with `--version`;
+- the Coasys app: the WE commit that `we.ref` pins, built with WE's Coasys seed
+  (`seeds/coasys.seed.json`) against that same ad4m commit (`scripts/build-we.sh`; WE's own
+  ad4m pin is ignored): AppImage, signed and notarised dmg, signed APK, and
+  the Coasys web app's deploy to Netlify (`--prod` to the site of the universe: `main`
+  or `staging`). A push to `dev` deploys the web app too (`web.yml`). WE's own releases and deploys (its default seed, its Netlify site `coasys-we`,
+  `@we/agent-tools`) stay in coasys/we and are not built here.
+
+The APK is built with the identity store (`identityStore`: URL and keys) of the
+default universe's seed (`seeds/<universe>.json`; `seeds/default-universe.txt` names it; every
+seed is compiled into every executor, each with bootstrap languages of its own: the languages are
+built and published per universe by `.github/workflows/bootstrap-publish.yml` (a push to `dev`, and the first job of `release.yml`, which releases nothing when it has to bring in a new seed), in the GitHub
+environments `bootstrap-publish-development`, `-staging` and `-production`). Each job belongs to one
+universe: the committed default is development's (a build nobody sealed), a staging release
+(`release.yml` on `staging`) first runs `.github/actions/seal-universe`, which writes `staging`
+into `seeds/default-universe.txt`, and a production release (`release.yml` on `main`) writes `production`
+and the production store into `seeds/production.json`
+from the repository variables `PRODUCTION_IDENTITY_STORE_URL` and
+`PRODUCTION_IDENTITY_STORE_KEYS`, and fails the job, naming them, when either is unset. The
+executor jobs run `scripts/universe-seed.cjs check` on the built binary. `build-we.sh` fails on an
+empty store, and when the built app does not hold it.
+
+The docs site (`docs-src`, output `docs-src/out`, never committed) is built by the same
+workflow with `.github/actions/build-docs` and attached to the release as
+`ad4m-docs-<version>.tar.gz`. `release.yml` deploys it to GitHub Pages (docs.ad4m.dev) on `main`
+and with the Netlify CLI to docs-staging.ad4m.dev on `staging`. `docs.yml`
+builds it on a PR that touches it, and uploads nothing; a manual run of `docs.yml` deploys it
+to GitHub Pages without a release. A repository admin sets up once:
+
+- the Pages source "GitHub Actions" (Settings, Pages), with the `github-pages` environment
+  allowing `main` and the branch that runs `docs.yml` by hand. With the source on a branch
+  folder, the deploy fails and the site has no `docs/` to serve. Until the next push to `main`
+  deploys, run `docs.yml` by hand once after the switch;
+- one Netlify site of the Coasys app per universe (not WE's `coasys-we`): production's id as the
+  secret `NETLIFY_SITE_ID`, staging's as `NETLIFY_STAGING_SITE_ID`, dev's (`coasys-app-dev`) as
+  `NETLIFY_DEV_SITE_ID`. `web.yml` holds the web steps in two jobs. The job `build` runs the
+  repository's code and holds no secret. The job `deploy` runs no repository code: it downloads
+  the build and deploys it to its universe's site with `--prod`, using `NETLIFY_AUTH_TOKEN`.
+  `build-apps.yml` calls `web.yml` for a release. A push to `dev` runs `web.yml` by itself and
+  deploys the development universe to the dev site; dev runs have no concurrency group, so
+  none cancels or replaces another, and a run deploys only when its commit is still the head of `dev` (a re-run of an older push does not). Every build uses the WE commit that `we.ref` pins, not WE's `dev`
+  head, so a WE change shows on dev.coasys.app only after a re-pin. Each site carries its universe's custom domain (staging:
+  staging.coasys.app, dev: dev.coasys.app) and a DNS-only `CNAME` record to it
+  (`dev` to `coasys-app-dev.netlify.app`);
+- a Netlify site for staging, its id as the secret `NETLIFY_DOCS_STAGING_SITE_ID`
+  (`NETLIFY_AUTH_TOKEN` is the one the Coasys web app uses), the custom domain docs-staging.ad4m.dev on
+  that site, and a DNS `CNAME` record for docs-staging.ad4m.dev to it.
+
+Every release file gets its `.sha256` line from `scripts/release-checksum.sh`. A job whose
+signing or deploy secret is not set fails and names it (`.github/actions/require-secrets`). `build-we.yml` runs the same builds
+unsigned, uploading nothing, on a PR that touches `we.ref` or how it is built. `bump-we.yml`
+keeps one PR moving the WE pin (`we.ref`) to WE `dev`'s head. The agent tools the executor
+compiles in are WE's release (`agent-tools-v<version>` on coasys/we; `rust-executor/build.rs`
+downloads it). `services.yml` runs on a push to `staging` or `main`: it tests and pushes the `identity-store`
+and `link-server` images as `:<commit sha>`, then deploys their digests over SSH with a per-environment
+deploy key (`staging` branch to staging, `main` branch to production, after its reviewers approve;
+`deploy/services/README.md`). A pull request runs the tests and image builds only.
+The `deploy-scripts` job runs `scripts/release-checksum.test.sh`, `deploy/services/test/ssh-command.test.sh` and
+`deploy/services/test/http-ok.test.sh`,
+and shellchecks `deploy/services/`; it does not run
+`deploy/services/test/deploy.test.sh`, which builds both images and needs Docker (run it by hand
+when `deploy/services/` changes).
+
 ## Nightly (`nightly-llm-e2e` workflow)
 
 A pipeline with `run-nightly-llm: true` runs only this workflow, on `coasys/marvin`.
 The GitHub workflow `.github/workflows/nightly-trigger.yml` starts it every night at
-03:06 UTC (CircleCI's pipeline-run API, `dev`). It needs the secret `CIRCLECI_TOKEN` and the
-variable `CIRCLECI_NIGHTLY_DEFINITION_ID`; without one the run fails and names it. CircleCI's
+03:06 UTC (CircleCI's pipeline-run API, `dev`). It needs the secret `CIRCLECI_API_TOKEN` and the
+variable `CIRCLECI_PIPELINE_DEFINITION_ID` (the same two as `heavy-suites.yml`); without one the run fails and names it. CircleCI's
 Project Triggers are not in the repository and not in the API: they stopped firing on
 29 Nov 2026 with no sign. A second trigger on a night is harmless (serial groups, and the
 skip-if-already-passed checks). Delete any trigger that sets `run-dev-2-hourly`: CircleCI
@@ -155,7 +231,8 @@ share `nightly-llm`. The jobs: `llm-e2e`,
 recorded in the perf history),
 `coasys-spaces`, `feed-scale`, `agent-scale`
 (see "Agent-scale wind tunnel" in `tests/js/AGENTS.md`), `link-scale` (see "Link-scale
-wind tunnel" there; it builds its own binaries), and the two timing jobs
+wind tunnel" there; it builds its own binaries), `unyt-billing` (see "Unyt billing
+end to end" below), and the two timing jobs
 (see "PR pipeline" above): `rust-tests-timing` and
 `integration-tests-sfu-e2e-timing` (`integration-tests-sfu-e2e` with `set: timing`).
 Both build their own binaries. A red run of either opens or comments the GitHub issue
@@ -169,7 +246,10 @@ kind `LLAMA_SERVER`, context budget 57344 under the server's 65536-token
 slot) and embeds with Ollama's `nomic-embed-text` on `:11434`. A preflight
 checks `/health` and that `/v1/models` lists the alias, and fails the job
 when the unit is down. Requests share that one slot with staging's own AI
-processing.
+processing. Before the JS model suites, the job runs `prepare-test-local`: those suites mint
+key tenants (`TenantFactory`), which read the agent language that step publishes
+(`scripts/centralized-agent-language-hash`). Without it the job reads a hash that an earlier
+job left on the runner, and the host answers `store-unreachable`.
 
 `coasys-spaces` runs WE's product suite (`pnpm --filter @we/app-web test:spaces`,
 WE `apps/we-web/tests/live/coasys-spaces/`): a Coasys space, a call, its
@@ -190,9 +270,9 @@ already that large is used as it is. The job also sets
 WE's real tier (we#468) registers them on the endpoint. The 900s limit
 includes time queued on the one slot. It uses this commit's executor and SDK:
 
-- The executor is the one the `publish-executor` job published for the commit
-  (`$EXECUTOR_PUBLISH_DIR/<sha>/manifest.json`, sha256 checked). If there is none,
-  the job builds it.
+- The executor, `identity-store` and the test `holder` are the ones the `publish-executor`
+  job published for the commit (`$EXECUTOR_PUBLISH_DIR/<sha>/`, sha256 checked). WE's suites
+  make their tenants with the last two. If one is missing, the job builds all three.
 - `core` and `connect` are built and packed. WE's ad4m pin (root `pnpm.overrides`)
   points at the two tarballs.
 - WE comes from the pipeline parameter `we-ref` (branch, tag or full commit;
@@ -208,11 +288,42 @@ A completion in this job may wait a few minutes on llama-server's one
 slot, behind staging. Screenshots, traces and logs are under the
 job's artifacts, `coasys-spaces/`.
 
+In both browser jobs, `coasys-spaces` and `feed-scale`, the performance history's deploy key
+(`perf_history_key`, a write key on `coasys/ad4m-wind-tunnel`) loads only after the suite, so
+WE's test dependencies never run beside it. The suite step goes on after a failed suite so that
+the key still loads and the `perf` step pushes the failed run's record. The suite's status is in
+`test.exit`, and the `record` step fails the job unless it is 0 (`feed-scale` also needs passed
+results). The jobs that use `perf_setup` still load the key before their tests.
+
 Each step is a subcommand of `scripts/coasys-spaces.sh`. `bash
 scripts/coasys-spaces.sh all` runs the whole job. The real tier needs the model
 server named by `COASYS_SPACES_LLM_*` (the nightly job uses staging's
 llama-server). `COASYS_SPACES_TIER=stub` needs no model. `bash
 scripts/coasys-spaces.test.sh` tests the script.
+
+Both browser jobs, `coasys-spaces` and `feed-scale`, trace the AD4M RPC calls of every
+browser tab, to show what causes latency (for example a flood of calls while a space
+opens). The `devtools` step builds `coasys/ad4m-devtools` at the commit `AD4M_DEVTOOLS_REF`
+pins in `scripts/coasys-spaces.sh` (once per commit, in the job's work dir). Move the pin to
+use a newer report. The step never fails the job: when the build fails, the suite runs with no
+trace. With the build, the suite step sets `AD4M_DEVTOOLS_INJECT` and WE writes
+`rpc/<device>-<tab>.json` in the artifacts. The `build-web` step sets `WE_SOURCEMAP=1`, which
+WE's `apps/we-web/vite.config.ts` must read to build source maps, so that callers show as
+source file and line. The `rpc-report` step runs the DevTools' `rpc-report.mjs` over those files:
+`rpc-report/rpc-report.md` and `rpc-metrics.json` in the artifacts, and a last log line `rpc: N
+calls, peak P in flight, p95 T ms` (`rpc: no trace` with no trace). When the step ends, however it ends (a SIGTERM included), it
+deletes `rpc/`: the recorded calls hold every request and answer in full, and the artifacts are
+uploaded. A failed
+DevTools build leaves no `.built` marker and no partial build. The numbers go to the
+performance history as the `rpc.*` metrics of the job (`rpc.calls`, `rpc.peak_in_flight`,
+`rpc.p95_ms`, `rpc.max_ms`, `rpc.wall_ms`, `rpc.errors`, `rpc.repeated_calls`,
+`rpc.method.<method>.calls`): `coasys-spaces` has a `perf` step for them, `feed-scale`'s `perf`
+step records them with its own. Their limits are in `scripts/perf/thresholds.json`: the counts
+limit at 2 times the median (and 50 calls); the peak in flight at 3 times (and 60 calls), as
+calls pile up on a loaded host; errors at a ceiling of 5, as a clean run has none; the times at
+3 times (and 5 s, 60 s for the model-bound `coasys-spaces`), as they depend on the host, with
+two `feed-scale` exceptions: its slowest single call (`rpc.max_ms`) at 5 times (and 30 s), and
+`rpc.wall_ms`, the longest span of one tab from its first call to its last, at 3 times (and 60 s).
 
 `feed-scale` measures WE's Feed in a space with a million messages
 (`pnpm --filter @we/app-web test:feed-scale`, WE `apps/we-web/e2e/feed-scale/`).
@@ -246,7 +357,8 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
   draws the trend page with `scripts/perf/report`, and for a passed run asks
   `scripts/perf/check` for the verdict, by the `feed-scale` rules in
   `scripts/perf/thresholds.json`. The records and the trend page are in the artifacts
-  under `feed-scale/perf/`.
+  under `feed-scale/perf/`. The `rpc-report` step (see above) runs before `perf`, and `perf`
+  records its `rpc-report/rpc-metrics.json` in the same record.
 - The executor, SDK, WE and we-web steps are `coasys-spaces.sh`'s, run in
   `~/.cache/ad4m-ci/feed-scale`. The executor's data goes there too, not to /tmp
   (a shared tmpfs): a million messages take tens of GB.
@@ -256,7 +368,7 @@ It needs no model and no GPU, and has its own serial group, `nightly-feed-scale`
 - It halts green when the same ad4m commit, WE commit and size were already measured
   (`~/.local/state/ad4m-ci/feed-scale/last-success`; `FEED_SCALE_FORCE=1` runs anyway).
   Results, logs and failure screenshots are under the job's artifacts, `feed-scale/`. The
-  job log ends with the suite's summary line.
+  job log ends with the suite's summary line and the RPC totals line.
 
 `bash scripts/feed-scale.sh all` runs the whole job by hand
 (`FEED_SCALE_MESSAGES=10000` for a short run). `bash scripts/feed-scale.test.sh` tests the
@@ -273,7 +385,24 @@ curl -X POST https://circleci.com/api/v2/project/circleci/VRkXSnZDyBKHhkHKBHTmLj
        "parameters": {"run-nightly-llm": true, "we-ref": "<WE branch>"}}'
 ```
 
-This runs all nine nightly jobs.
+This runs all the nightly jobs.
+
+### Unyt billing end to end
+
+`unyt-billing` (`tests/js/tests/unyt-billing.test.ts`, `pnpm run test-unyt-billing`) runs the
+hosting-and-HoloFuel path on a private network, with no model and no GPU: a
+`kitsune2-bootstrap-srv` from `$PATH`, a stub of the joining service's `/now`, a signer made by
+`ad4m unyt testnet-signer`, and two executors (host and payer) on the bundled alliance DNA
+(`ad4m unyt testnet-provision` signs each provision). The host is the progenitor:
+`runtime.unytInitializeNetwork` writes the global definition and the HF unit. It then checks
+the free path, the 403 "Insufficient compute credits" of a paid host, the payment errors, and
+a payment: `hosting.requestPayment` (proposal), `runtime.unytIncomingProposals` and
+`runtime.unytCommit` on the payer, the host's settlement within its 30 s poll, one credit
+only. It runs the `ad4m` CLI from `target/release` (`AD4M_PATH` overrides) and starts
+`ad4m-executor` through `startExecutor` (`EXECUTOR_PATH` overrides); to test another build, set both. It mints key tenants, so
+the job runs `prepare-test-local` first, for the same reason as `llm-e2e`. The executor logs are in
+`tests/js/tst-tmp/unyt-billing/`; the job stores them. The mechanics of the payment are in
+`mental-models/agents/executor/services/billing-and-hosting.md`.
 
 ### Nightly suites before a merge
 
@@ -293,6 +422,7 @@ with the last lines of `nightly/<job>.jsonl` in the history repository
 | The server link language and the link server: `bootstrap-languages/server-link-language/`, `link-server/` | `link-scale` | in `link-server/`: `pnpm run bench`; then in `tests/js`: `pnpm run prepare-test-local`, `pnpm run test:link-scale` |
 | The AI service and prompts: `rust-executor/src/ai_service/` | `llm-e2e`, `coasys-spaces` | the `llm-e2e` job's commands; at the top level: `bash scripts/coasys-spaces.sh all` (both need a model server) |
 | MCP: `rust-executor/src/mcp/`, `tests/agent-harness/` | `integration-tests-agent-harness` (in no workflow now) | the job's commands (needs Docker) |
+| Hosting and Unyt billing: `rust-executor/src/{unyt_service,unyt_join,unyt_testnet}.rs`, the Unyt methods of `rust-executor/src/api/runtime_ws.rs`, `rust-executor/src/api/hosting_ws.rs`, `check_credits` in `api/perspectives_ws.rs`, `tests/js/tests/unyt-billing.test.ts` | `unyt-billing` | in `tests/js`: `pnpm run prepare-test-local`, then `pnpm run test-unyt-billing` (needs `kitsune2-bootstrap-srv`; to test another build, set both `AD4M_PATH` to its `ad4m` binary and `EXECUTOR_PATH` to its `ad4m-executor` binary) |
 | A test in `.config/timing-tests.txt` | `rust-tests-timing` | the job's `cargo nextest` filter |
 
 Two cases the table does not catch by path:

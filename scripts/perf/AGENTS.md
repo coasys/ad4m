@@ -59,6 +59,9 @@ trend page. The full contract is the header of `scripts/perf/perf.mjs`.
 
     `scripts/perf/llm-e2e-results.mjs` turns them into metrics (calls, failures,
     latency, output tokens/s), with params `{model}`.
+  - `coasys-spaces`, and `feed-scale` besides its own metrics: `scripts/coasys-spaces.sh
+    rpc-report` turns the DevTools' call report into `rpc.*` metrics (calls, peak in flight,
+    p95 and other times, errors, calls per method), written by the report as `rpc-report/rpc-metrics.json` (one series per export, params `export`); `perf` records it as it is.
   - `agent-scale`: the test writes `$PERF_RESULTS_DIR/agent-scale.json`
     (`tests/js/helpers/agent-scale.ts`): every metric once per agent count (params
     `{agents: N, links}`), and its growth between the smallest and the largest count

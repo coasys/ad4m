@@ -16,7 +16,9 @@ use crate::runtime_service::notification_access::{
 };
 use crate::runtime_service::RuntimeService;
 use crate::types::domain::{ComputeLogEntry, ImportResult};
-use crate::types::{LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage};
+use crate::types::{
+    LanguageMeta, PerspectiveExpression, RequestContext, RuntimeInfo, SentMessage, RUNTIME_FEATURES,
+};
 use crate::types::{Notification, NotificationView};
 
 use super::guards::Guard;
@@ -30,17 +32,18 @@ use super::types::{
 use super::ws_handler::{HandlerMap, NoParams, ParamExt, WsRpcError};
 
 async fn get_runtime_info(_params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    // The universe descriptor does not need an agent: a fresh executor reports it too, so a
+    // client can key its tokens and caches on the seed hash before `agent.generate`.
+    // Read before the agent lock: the descriptor takes the runtime service's lock.
+    let universe = crate::runtime_service::universe_info();
     let info = AgentService::with_global_instance(|agent_service| {
-        agent_service
-            .agent
-            .clone()
-            .ok_or(WsRpcError::not_found("Agent not found"))?;
-
         Ok::<RuntimeInfo, WsRpcError>(RuntimeInfo {
             is_initialized: agent_service.is_initialized(),
             is_unlocked: agent_service.is_unlocked(),
             ad4m_executor_version: AD4M_VERSION.clone(),
             ad4m_executor_commit: AD4M_COMMIT.clone(),
+            features: RUNTIME_FEATURES.iter().map(|f| f.to_string()).collect(),
+            universe,
         })
     })?;
     Ok(serde_json::to_value(info)?)
@@ -642,8 +645,8 @@ async fn get_tls_domain(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
 }
 
 async fn get_compute_log(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
-    let Some(agent_did) = compute_log_agent(params.opt_str("userEmail"), &ctx)? else {
-        // No such user: an empty log, as before agents were keyed by DID.
+    let Some(agent_did) = compute_log_agent(params.opt_str("userDid"), &ctx)? else {
+        // No agent named: an empty log.
         return Ok(serde_json::json!([]));
     };
     let since = params.opt_str("since");
@@ -656,13 +659,10 @@ async fn get_compute_log(params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     Ok(serde_json::to_value(logs).unwrap_or_default())
 }
 
-/// Whose compute log a `runtime.computeLog` call reads, by agent DID. `requested` names a
-/// user by email and resolves to that user's agent here. A user session reads only its own
-/// log, and an omitted `userEmail` means its own. The operator may read any user's log; an
-/// app on the main agent is not the operator and names no user. `None`: no user of this
-/// executor has that email. The email resolves in the local `users` table only, writing
-/// nothing: the compute log is this executor's, and a user it holds entries for has logged
-/// in here, which imported them; a user only in a shared database has none to read.
+/// Whose compute log a `runtime.computeLog` call reads, by agent DID. `requested` is the DID
+/// of the user whose log to read. A user session reads only its own log, and an omitted
+/// `userDid` means its own. The operator may read any user's log; an app on the main agent
+/// is not the operator and names no user. `None`: the operator named no user.
 fn compute_log_agent(
     requested: Option<String>,
     ctx: &RequestContext,
@@ -672,15 +672,12 @@ fn compute_log_agent(
             "Only the operator may read a user's compute log",
         ));
     }
-    let requested_did = requested
-        .as_deref()
-        .map(crate::agent::AgentService::local_did_for_email);
-    match (ctx.user_did().map(str::to_string), requested_did) {
-        (Some(own), Some(requested)) if requested.as_deref() != Some(own.as_str()) => Err(
-            WsRpcError::forbidden("A user session may read only its own compute log"),
-        ),
+    match (ctx.user_did().map(str::to_string), requested) {
+        (Some(own), Some(requested)) if requested != own => Err(WsRpcError::forbidden(
+            "A user session may read only its own compute log",
+        )),
         (Some(own), _) => Ok(Some(own)),
-        (None, requested) => Ok(requested.flatten()),
+        (None, requested) => Ok(requested),
     }
 }
 
@@ -794,6 +791,13 @@ async fn unyt_agent_key(_params: Value, _ctx: Arc<RequestContext>) -> Result<Val
     let key = crate::unyt_service::get_or_create_agent_key()
         .await
         .map_err(unyt_err)?;
+    Ok(Value::String(key))
+}
+
+/// Destructive Unyt-only reset; never resets the AD4M agent.
+async fn unyt_reset(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let key = crate::unyt_service::reset().await.map_err(unyt_err)?;
     Ok(Value::String(key))
 }
 
@@ -916,7 +920,7 @@ async fn unyt_hot_agent_pubkey(
 /// The funds-moving and wallet-removing calls (A1): registered `.local_only()`, and here the
 /// tokenless loopback operator (an executor without an admin credential, where any local
 /// process or web page is the operator) is refused too. Only the admin credential may.
-fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
+pub(crate) fn require_admin_credential(ctx: &RequestContext) -> Result<(), WsRpcError> {
     match ctx.session.operator_source() {
         Some(crate::agent::session::OperatorSource::Credential) => Ok(()),
         _ => Err(WsRpcError::forbidden(
@@ -944,10 +948,61 @@ async fn unyt_send_hot(params: Value, ctx: Arc<RequestContext>) -> Result<Value,
             "'recipient' is not a Holochain agent key (uhCAk…)",
         ));
     }
-    let hash = crate::unyt_service::send_hot(&body.recipient, &body.amount, None)
+    let hash = crate::hosting_payout::send_one(body.recipient, body.amount)
         .await
         .map_err(unyt_err)?;
     Ok(Value::String(hash))
+}
+
+/// The proposals other agents made to this executor's Unyt cell that wait for a commitment:
+/// what a payer lists before `runtime.unytCommit`.
+async fn unyt_incoming_proposals(
+    _params: Value,
+    _ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let proposals = crate::unyt_service::incoming_proposals()
+        .await
+        .map_err(unyt_err)?;
+    Ok(Value::Array(proposals))
+}
+
+/// Commits this executor's Unyt cell to an incoming proposal: the payer's step of a payment
+/// (the host then accepts it and credits the user). It moves funds, so it needs the admin
+/// credential like `runtime.unytSendHot`.
+async fn unyt_commit(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    let body: RuntimeUnytCommitParams = serde_json::from_value(params)
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    if body.proposal.is_empty() {
+        return Err(WsRpcError::bad_request("'proposal' must not be empty"));
+    }
+    if holochain::prelude::ActionHash::try_from(body.proposal.as_str()).is_err() {
+        return Err(WsRpcError::bad_request(
+            "'proposal' is not an action hash (uhCkk…)",
+        ));
+    }
+    let hash = crate::hosting_payout::commit_one(body.proposal)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("waits for this wallet") {
+                WsRpcError::not_found(e.to_string())
+            } else {
+                unyt_err(e)
+            }
+        })?;
+    Ok(Value::String(hash))
+}
+
+/// Sets up a private test network as its progenitor: credit-limit rules, global definition
+/// and the HF unit. Only the executor whose Unyt key is the DNA's `progenitor_pubkey` may do it.
+async fn unyt_initialize_network(
+    _params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    require_admin_credential(&ctx)?;
+    crate::unyt_testnet::initialize_network()
+        .await
+        .map_err(unyt_err)
 }
 
 async fn unyt_reinstall_dna(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
@@ -1010,7 +1065,7 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .guard(Guard::Open);
     // A user reads only its own log, and only the operator names another user's; the handler
-    // checks a named `userEmail`.
+    // checks a named `userDid`.
     map.method::<RuntimeComputeLogParams, Vec<ComputeLogEntry>>(
         "runtime.computeLog",
         get_compute_log,
@@ -1138,11 +1193,23 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .long()
         .local_only()
         .guard(Guard::Operator);
+    map.method::<NoParams, String>("runtime.unytReset", unyt_reset)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
     map.method::<NoParams, UnytStatus>("runtime.unytStatus", unyt_status)
         .read()
         .long()
         .guard(Guard::Operator);
     map.method::<RuntimeUnytSendHotParams, String>("runtime.unytSendHot", unyt_send_hot)
+        .long()
+        .local_only()
+        .guard(Guard::Operator);
+    map.method::<NoParams, Vec<Value>>("runtime.unytIncomingProposals", unyt_incoming_proposals)
+        .read()
+        .long()
+        .guard(Guard::Operator);
+    map.method::<RuntimeUnytCommitParams, String>("runtime.unytCommit", unyt_commit)
         .long()
         .local_only()
         .guard(Guard::Operator);
@@ -1160,6 +1227,10 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
     map.method::<NoParams, String>("runtime.unytHotAgentPubkey", unyt_hot_agent_pubkey)
         .read()
         .long()
+        .guard(Guard::Operator);
+    map.method::<NoParams, Value>("runtime.unytInitializeNetwork", unyt_initialize_network)
+        .long()
+        .local_only()
         .guard(Guard::Operator);
     map.method::<NoParams, bool>("runtime.unytReinstallDna", unyt_reinstall_dna)
         .long()
@@ -1214,6 +1285,15 @@ pub struct RuntimeUnytWalletHistoryParams {
     pub page: Option<u32>,
     #[ts(optional)]
     pub per_page: Option<u32>,
+}
+
+/// `runtime.unytCommit` params.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RuntimeUnytCommitParams {
+    /// The action hash of the incoming proposal, as `runtime.unytIncomingProposals` lists it.
+    pub proposal: String,
 }
 
 #[derive(Deserialize, TS)]
@@ -1281,9 +1361,9 @@ pub struct LogTail {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RuntimeComputeLogParams {
-    /// Defaults to the caller's own email.
+    /// Defaults to the caller's own DID.
     #[ts(optional)]
-    pub user_email: Option<String>,
+    pub user_did: Option<String>,
     /// ISO 8601; only entries after this timestamp.
     #[ts(optional)]
     pub since: Option<String>,

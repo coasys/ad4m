@@ -1,7 +1,7 @@
 import {ApiClient, CallOptions } from '../apiClient'
 import { Perspective, PerspectiveExpression } from "../perspectives/Perspective"
 import { RuntimeInfo, SentMessage, NotificationInput, NotificationUpdate, Notification, ImportResult, UserStatistics } from "./RuntimeTypes"
-import type { HostRate, LogFilter, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
+import type { HostRate, LogFilter, PayoutConfig, PayoutLogEntry, PayoutLogParams, PayoutStatus, SetPayoutConfigParams, LogTail, RuntimeConfig, RuntimeImportPerspectiveResult, SetConfigResult, UnytJoinResult, UnytStatus, UnytVersionInfo } from "../generated/api"
 import { LanguageMeta } from "../language/LanguageMeta"
 import type { JsonValue } from "../generated/api/serde_json/JsonValue"
 import type { SfuStatus } from "../generated/api/SfuStatus"
@@ -230,29 +230,8 @@ export class RuntimeClient {
         return this.#apiClient.call('user.list', {})
     }
 
-    async userWalletAddress(email: string): Promise<string | null> {
-        return this.#apiClient.call('user.wallet', { email })
-    }
-
-    async emailTestModeEnable(): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'enable' })) === true
-    }
-
-    async emailTestModeDisable(): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'disable' })) === true
-    }
-
-    async emailTestGetCode(email: string): Promise<string | null> {
-        const code = await this.#apiClient.call('user.emailTest', { action: 'get-code', email })
-        return typeof code === 'string' ? code : null
-    }
-
-    async emailTestClearCodes(): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'clear-codes' })) === true
-    }
-
-    async emailTestSetExpiry(email: string, verificationType: string, expiresAt: number): Promise<boolean> {
-        return (await this.#apiClient.call('user.emailTest', { action: 'set-expiry', email, verificationType, expiresAt })) === true
+    async userWalletAddress(did: string): Promise<string | null> {
+        return this.#apiClient.call('user.wallet', { did })
     }
 
     // ---- Unyt / HoloFuel (HF) methods ----
@@ -302,17 +281,61 @@ export class RuntimeClient {
         return this.#apiClient.call('runtime.unytReinstallDna', {})
     }
 
+    /** Automatic HoloFuel payout to the host owner's Unyt address (`hostingAutoPayout`
+     *  in `info().features`). */
+    async hostingPayoutConfig(): Promise<PayoutConfig> {
+        return this.#apiClient.call('hosting.payoutConfig', {})
+    }
+
+    /** Omitted fields keep their value. A new address pauses automatic payouts until one
+     *  `hostingPayoutNow()` succeeds. Needs the admin credential. */
+    async hostingSetPayoutConfig(params: SetPayoutConfigParams): Promise<PayoutConfig> {
+        return this.#apiClient.call('hosting.setPayoutConfig', params)
+    }
+
+    async hostingPayoutStatus(): Promise<PayoutStatus> {
+        return this.#apiClient.call('hosting.payoutStatus', {})
+    }
+
+    /** Payout attempts, newest first. */
+    async hostingPayoutLog(params: PayoutLogParams = {}): Promise<PayoutLogEntry[]> {
+        return this.#apiClient.call('hosting.payoutLog', params)
+    }
+
+    /** Pays out now, ignoring the threshold and the cap. Needs the admin credential. */
+    async hostingPayoutNow(): Promise<PayoutLogEntry> {
+        return this.#apiClient.call('hosting.payoutNow', {})
+    }
+
     /** Returns the proposal hash of the transfer. */
     async unytSendHot(recipient: string, amount: string): Promise<string> {
         return this.#apiClient.call('runtime.unytSendHot', { recipient, amount })
     }
 
-    async setUserCredits(email: string, amount: number): Promise<boolean> {
-        return this.#apiClient.call('user.credits', { email, amount })
+    /** Sets up a private test network as its progenitor: the credit-limit rules, the global
+     *  definition and the HF unit. Only the executor whose Unyt key is the DNA's
+     *  `progenitor_pubkey` can do it. Answers `{ globalDefinition, units }`. */
+    async unytInitializeNetwork(): Promise<JsonValue> {
+        return this.#apiClient.call('runtime.unytInitializeNetwork', {})
     }
 
-    async setUserFreeAccess(email: string, enabled: boolean): Promise<boolean> {
-        return this.#apiClient.call('user.freeAccess', { email, enabled })
+    /** The proposals other agents made to this wallet that still wait for a commitment. */
+    async unytIncomingProposals(): Promise<JsonValue[]> {
+        return this.#apiClient.call('runtime.unytIncomingProposals', {})
+    }
+
+    /** Commits this wallet to an incoming proposal (it pays once the proposer accepts).
+     *  Moves funds: needs the admin credential. Returns the commitment hash. */
+    async unytCommit(proposal: string): Promise<string> {
+        return this.#apiClient.call('runtime.unytCommit', { proposal })
+    }
+
+    async setUserCredits(did: string, amount: number): Promise<boolean> {
+        return this.#apiClient.call('user.credits', { did, amount })
+    }
+
+    async setUserFreeAccess(did: string, enabled: boolean): Promise<boolean> {
+        return this.#apiClient.call('user.freeAccess', { did, enabled })
     }
 
     async setHostRates(rates: HostRate[]): Promise<boolean> {

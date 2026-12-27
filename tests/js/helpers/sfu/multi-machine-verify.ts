@@ -32,6 +32,7 @@ import { hostname } from "node:os";
 
 import { InstrumentedClient } from "./client.js";
 import { startExecutor, waitForHealth, stopExecutor, sleep } from "./executor.js";
+import { TenantFactory } from "../tenants.js";
 import { provisionPeers, registerSfuMembers, disconnectPeers, PeerSession } from "./users.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -349,7 +350,10 @@ async function main(): Promise<void> {
   // Step 2: Start executor
   log("Starting executor...");
   const dataPath = join(args.outputDir, "executor-data");
+  // The users join the executor by a key of their own: it has no email sign-up.
+  const tenants = await TenantFactory.start("multi-machine-verify");
   const proc = await startExecutor(args.executorPath, {
+    env: tenants.executorEnv(),
     branch: "multi-machine",
     port: args.port,
     dataPath,
@@ -372,6 +376,7 @@ async function main(): Promise<void> {
   log("Provisioning users...");
   const sessions = await provisionPeers({
     admin,
+    tenants,
     port: args.port,
     count: machines.length,
     labelPrefix: "mm-peer",
@@ -453,6 +458,7 @@ async function main(): Promise<void> {
   await disconnectPeers(sessions);
   await admin.disconnect();
   stopExecutor(proc);
+  await tenants.stop();
   await sleep(1000);
 
   // Step 7: Report

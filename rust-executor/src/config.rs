@@ -1,15 +1,11 @@
 use crate::secret::Secret;
 use crate::utils;
 use crate::wallet::{KEY_NAME_MAIN, KEY_NAME_PLATFORM};
-use anyhow::Error as AnyError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 lazy_static::lazy_static! {
-    /// Global SMTP configuration for sending emails
-    pub static ref SMTP_CONFIG: Arc<Mutex<Option<SmtpConfig>>> = Arc::new(Mutex::new(None));
-
     /// Global Ad4mConfig instance, set once during startup
     pub static ref GLOBAL_AD4M_CONFIG: Arc<Mutex<Option<Ad4mConfig>>> = Arc::new(Mutex::new(None));
 }
@@ -77,34 +73,11 @@ pub fn get_global_config() -> Ad4mConfig {
         .expect("GLOBAL_AD4M_CONFIG not initialized")
 }
 
-/// Set the global SMTP config (called during server initialization)
-pub fn set_smtp_config(config: Option<SmtpConfig>) -> Result<(), AnyError> {
-    let mut smtp_config = SMTP_CONFIG.lock().map_err(|e| {
-        AnyError::from(std::io::Error::other(format!(
-            "Failed to acquire SMTP config mutex lock: {}",
-            e
-        )))
-    })?;
-    *smtp_config = config;
-    Ok(())
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TlsConfig {
     pub cert_file_path: String,
     pub key_file_path: String,
     pub tls_port: u16, // Port for the HTTPS/WSS server
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SmtpConfig {
-    pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub password: String,
-    pub from_address: String,
 }
 
 /// `Debug` prints [`Ad4mConfig::redacted_json`], so a logged config never
@@ -113,7 +86,7 @@ pub struct SmtpConfig {
 #[serde(rename_all = "camelCase")]
 pub struct Ad4mConfig {
     pub app_data_path: Option<String>,
-    pub network_bootstrap_seed: Option<String>,
+    pub bootstrap_seed: Option<String>,
     pub language_language_only: Option<bool>,
     pub run_dapp_server: Option<bool>,
     pub port: Option<u16>,
@@ -147,7 +120,6 @@ pub struct Ad4mConfig {
     pub tls: Option<TlsConfig>,
     pub log_holochain_metrics: Option<bool>,
     pub enable_multi_user: Option<bool>,
-    pub smtp_config: Option<SmtpConfig>,
     /// Log level per crate over [`crate::logging::get_default_log_config`];
     /// `RUST_LOG` overrides it.
     pub log_config: Option<std::collections::HashMap<String, String>>,
@@ -171,8 +143,8 @@ pub struct Ad4mConfig {
     /// This executor serves the custody channel: the desktop app's custody service, which keeps
     /// the master key, reads the main agent's device keys from it and reads the sealed messages
     /// of the main agent's joined inbox, which the executor keeps for it and never opens (a
-    /// master key in them is sealed to the custody service's own key); with the custody credential on a loopback listener (`--custody-channel`). Never together
-    /// with multi-user mode ([`refuse_custody_channel_with_multi_user`]), never without a custody
+    /// master key in them is sealed to the custody service's own key); with the custody credential on a loopback listener (`--custody-channel`). It runs with
+    /// multi-user mode too: it serves only the owner's main agent, never a tenant. Never without a custody
     /// credential ([`refuse_custody_channel_without_its_credential`]).
     pub custody_channel: Option<bool>,
     /// The custody channel's own credential: the first line of stdin at start
@@ -239,7 +211,7 @@ pub struct Ad4mConfig {
     /// the least-loaded node.
     pub sfu_preferred_node: Option<String>,
     /// `identity.storeUrl`: the identity store's base URL, given to the agent language as its
-    /// `storeUrl` setting. Unset: the network seed's `identityStore`, else no store.
+    /// `storeUrl` setting. Unset: the universe seed's `identityStore`, else no store.
     pub identity_store_url: Option<String>,
     /// `identity.storeKeys`: the store keys (Ed25519 multikeys) a head from the store must be
     /// signed by. A list, so the store's key can rotate. Unset: the seed's store keys when
@@ -292,6 +264,9 @@ pub struct Ad4mConfig {
     #[serde(serialize_with = "crate::secret::serialize_redacted")]
     pub internal_api_token: Option<Secret>,
 
+    /// The config file's `host` section, seeded into the host policy at start.
+    #[serde(default)]
+    pub host: Option<crate::hosting::policy::HostConfigSection>,
     /// Seconds one request-driven SPARQL evaluation may run before it is
     /// stopped (default 30). Covers `perspective.querySparql`,
     /// `perspective.modelQuery`, live-query opening and their re-checks.
@@ -387,10 +362,10 @@ impl Ad4mConfig {
                     .expect("Could not convert data path to string"),
             );
         }
-        if self.network_bootstrap_seed.is_none() {
+        if self.bootstrap_seed.is_none() {
             let mut data_path = PathBuf::from(self.app_data_path.clone().unwrap());
             data_path.push("mainnet_seed.seed");
-            self.network_bootstrap_seed = Some(
+            self.bootstrap_seed = Some(
                 data_path
                     .into_os_string()
                     .into_string()
@@ -412,11 +387,30 @@ impl Ad4mConfig {
         if self.run_holochain.is_none() {
             self.run_holochain = Some(true);
         }
-        if self.hc_proxy_url.is_none() {
-            self.hc_proxy_url = Some("ws://bootstrap.ad4m.dev:4433".to_string());
+        // Holochain bootstrap and relay default to the active universe seed's. `active_seed`
+        // falls back to the compiled-in seed of the selected universe when no seed file is
+        // loaded yet (prepare runs before the runtime service starts), and it takes the
+        // runtime lock only for the clone, so calling it here cannot deadlock.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hc_proxy_url.is_none() || self.hc_bootstrap_url.is_none() {
+            let seed = crate::runtime_service::active_seed();
+            if self.hc_proxy_url.is_none() {
+                self.hc_proxy_url = Some(seed.holochain_relay.clone());
+            }
+            if self.hc_bootstrap_url.is_none() {
+                self.hc_bootstrap_url = Some(seed.holochain_bootstrap.clone());
+            }
         }
-        if self.hc_bootstrap_url.is_none() {
-            self.hc_bootstrap_url = Some("http://bootstrap.ad4m.dev:4433".to_string());
+        // The web build has no seed service and runs no Holochain conductor: the
+        // fields keep the defaults they had before the universe seeds.
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.hc_proxy_url.is_none() {
+                self.hc_proxy_url = Some("ws://bootstrap.ad4m.dev:4433".to_string());
+            }
+            if self.hc_bootstrap_url.is_none() {
+                self.hc_bootstrap_url = Some("http://bootstrap.ad4m.dev:4433".to_string());
+            }
         }
         if self.hc_use_bootstrap.is_none() {
             self.hc_use_bootstrap = Some(true);
@@ -444,6 +438,24 @@ impl Ad4mConfig {
     /// Multi-user mode never starts without a credential, testing flag or not: a
     /// caller with no token on a loopback listener would be the operator, so any
     /// user on the host (or a user who drops their token) could act as every user.
+    /// The service URLs `runtime.info` publishes to every caller (`Guard::Open`) must not carry
+    /// credentials: a URL with a user name, a password, a query or a fragment is refused at
+    /// start, with the setting named. The descriptor strips the same parts again as a second
+    /// line (`runtime_service::public_url`).
+    pub fn check_public_service_urls(&self) -> Result<(), String> {
+        for (name, url) in [
+            ("hcBootstrapUrl", &self.hc_bootstrap_url),
+            ("hcRelayUrl", &self.hc_relay_url),
+            ("hcProxyUrl", &self.hc_proxy_url),
+            ("identity.storeUrl", &self.identity_store_url),
+        ] {
+            if let Some(url) = url {
+                refuse_credential_url(name, url)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_admin_credential(&self) -> Result<(), String> {
         if self.admin_credential.is_some() {
             return Ok(());
@@ -474,7 +486,6 @@ impl Ad4mConfig {
             "/adminCredential",
             "/custodyCredential",
             "/internalApiToken",
-            "/smtpConfig/password",
         ] {
             if let Some(value) = json.pointer_mut(pointer) {
                 redact(value);
@@ -520,19 +531,6 @@ impl std::fmt::Debug for Ad4mConfig {
     }
 }
 
-impl std::fmt::Debug for SmtpConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SmtpConfig")
-            .field("enabled", &self.enabled)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("username", &self.username)
-            .field("password", &crate::config_file::REDACTED)
-            .field("from_address", &self.from_address)
-            .finish()
-    }
-}
-
 /// The second startup gate, after [`Ad4mConfig::check_admin_credential`]: that one refuses
 /// `--enable-multi-user` without a credential, but the mode may also be on in the
 /// executor's database (`user.setMultiUserEnabled` on an earlier run). `run()` calls this
@@ -546,20 +544,6 @@ pub fn refuse_multi_user_from_db(
             "Refusing to start: multi-user mode is on in this executor's database. {}",
             MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR
         ));
-    }
-    Ok(())
-}
-
-/// The custody channel and multi-user mode never run together: the channel hands a master key
-/// to the process that started the executor, and on a multi-user executor that is a host, not
-/// the person whose key it is. The one place of this rule: the CLI (exit 78), `run` (with the mode
-/// read from the database) and `user.setMultiUserEnabled` all call it.
-pub fn refuse_custody_channel_with_multi_user(
-    custody_channel: bool,
-    multi_user_on: bool,
-) -> Result<(), String> {
-    if custody_channel && multi_user_on {
-        return Err(CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR.to_string());
     }
     Ok(())
 }
@@ -701,12 +685,6 @@ pub fn is_custody_credential(token: &str) -> bool {
         .is_some_and(|custody| !custody.is_empty() && custody.expose_for_compare(token))
 }
 
-/// Why an executor refuses the custody channel with multi-user mode.
-pub const CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR: &str =
-    "Refusing the custody channel with multi-user mode: the channel gives a master key to the \
-     process that started the executor, which on a multi-user executor is not the key's owner. \
-     Start without --custody-channel, or turn multi-user mode off.";
-
 /// Why `run` refused to start; names both ways out.
 pub const NO_ADMIN_CREDENTIAL_ERROR: &str =
     "Refusing to start: no admin credential is set, and without one every caller \
@@ -814,7 +792,7 @@ impl Ad4mConfig {
         Ad4mConfig {
             query_deadline_secs: None,
             app_data_path: None,
-            network_bootstrap_seed: None,
+            bootstrap_seed: None,
             language_language_only: None,
             run_dapp_server: None,
             port: None,
@@ -836,7 +814,6 @@ impl Ad4mConfig {
             tls: None,
             log_holochain_metrics: None,
             enable_multi_user: None,
-            smtp_config: None,
             log_config: None,
             enable_mcp: None,
             mcp_port: None,
@@ -875,6 +852,7 @@ impl Ad4mConfig {
             db_backend_url: None,
             snapshot_interval_secs: None,
             internal_api_token: None,
+            host: None,
         }
     }
 }
@@ -913,6 +891,18 @@ mod tests {
         };
         assert!(prepared(None).check_admin_credential().is_err());
         assert!(prepared(Some(true)).check_admin_credential().is_ok());
+    }
+
+    /// The start checks the universe of `data_folder()` before `prepare()` runs: with no
+    /// `app_data_path`, that must be the folder `prepare()` then picks, or the check would read
+    /// one folder and the executor open another.
+    #[test]
+    fn the_data_folder_checked_before_prepare_is_the_one_prepare_picks() {
+        let mut config = Ad4mConfig::unprepared();
+        assert!(config.app_data_path.is_none());
+        let checked = config.data_folder();
+        config.prepare();
+        assert_eq!(PathBuf::from(config.app_data_path.unwrap()), checked);
     }
 
     /// `prepare()` turns an empty credential into `None`, so every reader after
@@ -984,18 +974,6 @@ mod tests {
         };
         assert!(single_user.check_admin_credential().is_ok());
         assert!(MULTI_USER_WITHOUT_ADMIN_CREDENTIAL_ERROR.contains("--admin-credential"));
-    }
-
-    /// The custody channel refuses multi-user mode, whichever came first; each alone passes.
-    #[test]
-    fn the_custody_channel_refuses_multi_user_mode() {
-        assert_eq!(
-            refuse_custody_channel_with_multi_user(true, true).unwrap_err(),
-            CUSTODY_CHANNEL_WITH_MULTI_USER_ERROR
-        );
-        assert!(refuse_custody_channel_with_multi_user(true, false).is_ok());
-        assert!(refuse_custody_channel_with_multi_user(false, true).is_ok());
-        assert!(refuse_custody_channel_with_multi_user(false, false).is_ok());
     }
 
     /// A custody credential of the shape the desktop app makes (a UUID).
@@ -1199,24 +1177,14 @@ mod tests {
         let config = Ad4mConfig {
             admin_credential: Some("admin-secret".into()),
             internal_api_token: Some("internal-secret".into()),
-            smtp_config: Some(SmtpConfig {
-                enabled: true,
-                host: "smtp.example".into(),
-                port: 465,
-                username: "u".into(),
-                password: "smtp-secret".into(),
-                from_address: "f".into(),
-            }),
             ..Default::default()
         };
         let debug = format!("{config:?}");
-        for secret in ["admin-secret", "internal-secret", "smtp-secret"] {
+        for secret in ["admin-secret", "internal-secret"] {
             assert!(!debug.contains(secret), "{debug}");
         }
-        assert!(debug.contains("smtp.example"), "{debug}");
         let json = config.redacted_json();
         assert_eq!(json["adminCredential"], "<redacted>");
-        assert_eq!(json["smtpConfig"]["password"], "<redacted>");
         assert!(Ad4mConfig::default().redacted_json()["adminCredential"].is_null());
     }
 
@@ -1328,4 +1296,23 @@ mod tests {
         assert!(validate_shared_backend_url("HTTP://LOCALHOST:8787/path", "TEST").is_ok());
         assert!(validate_shared_backend_url("HTTPS://API.COASYS.ORG/path", "TEST").is_ok());
     }
+}
+
+/// Refuses a service URL that carries credentials (user name, password, query, fragment):
+/// `runtime.info` publishes it to every caller. `name` is the setting, for the message.
+pub fn refuse_credential_url(name: &str, url: &str) -> Result<(), String> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(()); // Not ours to judge here; the service that uses it reports a bad URL.
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "{name} must not carry credentials: runtime.info publishes it to every caller. \
+             Remove the user name, password, query and fragment from the URL"
+        ));
+    }
+    Ok(())
 }

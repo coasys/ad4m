@@ -577,9 +577,10 @@ mod tests {
             server_url_line.contains("SERVER_URL"),
             "first template variable should declare SERVER_URL"
         );
+        // The build puts the universe's link server in place of the token (universe-build.ts).
         assert!(
-            server_url_line.contains("https://link.ad4m.dev"),
-            "SERVER_URL default must point to https://link.ad4m.dev"
+            server_url_line.contains("\"@ad4m-universe:linkServer@\""),
+            "SERVER_URL default must be the universe's link server token"
         );
     }
 
@@ -634,7 +635,7 @@ mod tests {
 
         let server_url_line = &lines[marker_positions[0] + 1];
         assert!(
-            server_url_line.contains("https://link.ad4m.dev"),
+            server_url_line.contains("\"@ad4m-universe:linkServer@\""),
             "SERVER_URL must remain at bundle default after clone: got {}",
             server_url_line
         );

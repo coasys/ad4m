@@ -14,12 +14,33 @@ impl Ad4mDb {
         )?)
     }
 
+    /// The rows `old` owns by DID are `new`'s: its tasks (`tasks.agent_did`), AI sessions
+    /// (`ai_sessions.owner_did`; their messages follow by session), compute log and payment
+    /// requests. The main agent's rows have no DID (`NULL`) and stay. Answers how many moved.
+    pub fn move_agent_owned_rows(&self, old: &str, new: &str) -> Ad4mDbResult<usize> {
+        let tx = super::begin_write(&self.conn)?;
+        let mut moved = 0;
+        for (table, column) in [
+            ("tasks", "agent_did"),
+            ("ai_sessions", "owner_did"),
+            ("compute_log", "agent_did"),
+            ("payment_requests", "agent_did"),
+        ] {
+            moved += tx.execute(
+                &format!("UPDATE {table} SET {column} = ?2 WHERE {column} = ?1"),
+                params![old, new],
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
     /// The flow bookkeeping of `old` (`flow_replica_state`, `flow_fired_mark`) is `new`'s, so
     /// `perspective.flowStates` and `perspective.flowFired` keep answering the main agent. A
     /// row `new` already has is newer (the key changed before `new` wrote anything): it stays,
     /// and the old one beside it goes, so a later re-key does not carry it over the newer one.
     pub fn move_flow_rows(&self, old: &str, new: &str) -> Ad4mDbResult<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = super::begin_write(&self.conn)?;
         let mut moved = 0;
         for (table, key) in [
             ("flow_replica_state", "instance"),
@@ -140,6 +161,89 @@ mod tests {
         let stored = db.get_notification(id).unwrap().unwrap();
         assert_eq!(stored.description, "edited");
         assert_eq!(stored.owner_did, "did:key:new");
+    }
+
+    /// The tasks, AI sessions (with their messages), compute log and payment requests of the
+    /// old DID answer to the new one; the main agent's rows (`NULL` owner) and another
+    /// agent's stay.
+    #[test]
+    fn a_rekey_moves_tasks_ai_sessions_and_billing_rows_to_the_new_did() {
+        use crate::agent::capabilities::Capability;
+        use crate::ai_sessions::types::AiSession;
+        let db = Ad4mDb::new(":memory:").unwrap();
+        let task = |owner: Option<&str>| {
+            db.add_task("t".into(), "m".into(), "p".into(), vec![], None, owner)
+                .unwrap()
+        };
+        let (old_task, main_task, other_task) = (
+            task(Some("did:key:old")),
+            task(None),
+            task(Some("did:key:user")),
+        );
+        let session = |id: &str, owner: Option<&str>| AiSession {
+            id: id.into(),
+            owner_did: owner.map(str::to_string),
+            title: id.into(),
+            model: None,
+            default_perspective: None,
+            library_perspective: None,
+            capabilities: Vec::<Capability>::new(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        db.create_ai_session(&session("old", Some("did:key:old")))
+            .unwrap();
+        db.create_ai_session(&session("main", None)).unwrap();
+        db.create_ai_session(&session("user", Some("did:key:user")))
+            .unwrap();
+        db.insert_compute_log("did:key:old", "prompt", None, 1.0, 9.0)
+            .unwrap();
+        db.create_payment_request("did:key:old", "5", "uhCkkold")
+            .unwrap();
+
+        assert_eq!(
+            db.move_agent_owned_rows("did:key:old", "did:key:new")
+                .unwrap(),
+            4
+        );
+
+        let tasks = |owner: Option<&str>| -> Vec<String> {
+            db.get_tasks_owned_by(owner)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.task_id)
+                .collect()
+        };
+        assert_eq!(tasks(Some("did:key:new")), vec![old_task.clone()]);
+        assert!(tasks(Some("did:key:old")).is_empty());
+        assert_eq!(tasks(None), vec![main_task]);
+        assert_eq!(tasks(Some("did:key:user")), vec![other_task]);
+        let ids = |owner: Option<&str>| -> Vec<String> {
+            db.list_ai_sessions(owner)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.id)
+                .collect()
+        };
+        assert_eq!(ids(Some("did:key:new")), vec!["old".to_string()]);
+        assert!(ids(Some("did:key:old")).is_empty());
+        assert_eq!(ids(None), vec!["main".to_string()]);
+        assert_eq!(ids(Some("did:key:user")), vec!["user".to_string()]);
+        assert_eq!(
+            db.get_compute_log("did:key:new", None, 10).unwrap().len(),
+            1
+        );
+        assert!(db
+            .get_compute_log("did:key:old", None, 10)
+            .unwrap()
+            .is_empty());
+        let payers: Vec<String> = db
+            .get_pending_payment_requests()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.agent_did)
+            .collect();
+        assert_eq!(payers, vec!["did:key:new".to_string()]);
     }
 
     #[test]

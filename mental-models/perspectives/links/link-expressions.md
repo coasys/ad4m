@@ -14,17 +14,7 @@ A **link** (`Link`) is a triple of strings, usually URIs: `source`, optional `pr
 4. The store computes the [link verdict](verdicts.md) on every insert (`LinkExpression::check_entered`) and stores it next to the link. It never trusts a verdict from the caller. A local write that is not `valid` is stored, not refused. Model queries leave it out by default; SPARQL returns it, and link queries return it unless it is `invalid`. A link that arrives from a neighbourhood with an `invalid` verdict is dropped before the store (`retain_ingestible`, [Link write path](write-path.md)).
 5. `Literal` ([Literal expressions](../../languages/expressions/literals.md)) encodes a value as `literal:<type>:<percent-encoded value>`.
 
-**The prefix table.** The executor expands these short forms to full IRIs:
-
-| Prefix | IRI |
-|---|---|
-| `rdf:` | `http://www.w3.org/1999/02/22-rdf-syntax-ns#` |
-| `rdfs:` | `http://www.w3.org/2000/01/rdf-schema#` |
-| `sh:` | `http://www.w3.org/ns/shacl#` |
-| `xsd:` | `http://www.w3.org/2001/XMLSchema#` |
-| `prov:` | `http://www.w3.org/ns/prov#` |
-| `ldp:` | `http://www.w3.org/ns/ldp#` |
-| `ad4m:` | `ad4m://ontology/` |
+**The prefix table.** The executor expands the standard prefixes `rdf:`, `rdfs:`, `sh:`, `xsd:`, `prov:` and `ldp:`, and `ad4m:` (`ad4m://ontology/`), to full IRIs.
 
 A term is expanded when it is exactly `<prefix>:<name>`. The expansion applies to the terms of a link that a client writes, before the link is signed; to the link terms of a link query and a model query; and to prefixed names in SPARQL. A link that arrives signed is not changed.
 

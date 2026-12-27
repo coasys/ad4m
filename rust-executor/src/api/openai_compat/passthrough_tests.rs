@@ -1018,7 +1018,7 @@ async fn speech_goes_to_the_speech_endpoint_with_its_key_only() {
 fn user_without_credits() {
     Ad4mDb::with_global_instance(|db| {
         db.set_free_hosting_enabled(false)?;
-        db.add_user("broke@example.org", USER, "password")
+        db.add_user(USER, Some("broke@example.org"), Some("password"))
     })
     .unwrap();
 }
@@ -2358,8 +2358,8 @@ async fn realtime_maps_a_full_utterance_queue_to_rate_limit_and_keeps_the_audio(
 fn paying_user(credits: f64) {
     Ad4mDb::with_global_instance(|db| {
         db.set_free_hosting_enabled(false)?;
-        db.add_user("payer@example.com", USER, "password")?;
-        db.set_user_credits("payer@example.com", credits)
+        db.add_user(USER, Some("payer@example.com"), Some("password"))?;
+        db.set_agent_credits(USER, credits)
     })
     .unwrap();
 }

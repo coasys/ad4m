@@ -16,6 +16,7 @@
 
 use crate::rt::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use oxigraph::store::Store;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -44,17 +45,27 @@ impl Compactor {
     /// Count the head removals in `deltas` (from a committed transaction), and
     /// start a compaction for each scope that crossed the threshold. Returns
     /// the scopes it started compacting.
-    pub fn note(&self, store: &Arc<Store>, deltas: &[ScopeDelta]) -> Vec<ScopeId> {
+    ///
+    /// The background thread holds an upgrade of `store` until the compaction
+    /// returns, so a handle that also carries the table-cache grant keeps that
+    /// grant until RocksDB has closed.
+    pub fn note<S>(&self, store: &Arc<S>, deltas: &[ScopeDelta]) -> Vec<ScopeId>
+    where
+        S: Borrow<Store> + Send + Sync + 'static,
+    {
         self.note_at(store, deltas, now_ms(), Instant::now())
     }
 
-    pub(crate) fn note_at(
+    pub(crate) fn note_at<S>(
         &self,
-        store: &Arc<Store>,
+        store: &Arc<S>,
         deltas: &[ScopeDelta],
         now_ms: u64,
         now: Instant,
-    ) -> Vec<ScopeId> {
+    ) -> Vec<ScopeId>
+    where
+        S: Borrow<Store> + Send + Sync + 'static,
+    {
         let mut due = Vec::new();
         {
             let Ok(mut counts) = self.counts.lock() else {
@@ -87,7 +98,10 @@ impl Compactor {
     /// Compact `scope`'s entries in a background thread, unless a compaction
     /// of it is running or [`MAX_RUNNING`] compactions are. Returns whether
     /// one started.
-    fn start(&self, store: &Arc<Store>, scope: ScopeId) -> bool {
+    fn start<S>(&self, store: &Arc<S>, scope: ScopeId) -> bool
+    where
+        S: Borrow<Store> + Send + Sync + 'static,
+    {
         {
             let Ok(mut running) = self.running.lock() else {
                 return false;
@@ -98,14 +112,15 @@ impl Compactor {
         }
         self.started
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let weak: Weak<Store> = Arc::downgrade(store);
+        let weak: Weak<S> = Arc::downgrade(store);
         let running = self.running.clone();
         let spawned = std::thread::Builder::new()
             .name("scope-index-compact".into())
             .spawn(move || {
                 if let Some(store) = weak.upgrade() {
                     let prefix = entry_prefix(scope);
-                    if let Err(e) = store.compact_aux_range(&prefix, &prefix_end(&prefix)) {
+                    let db = <S as Borrow<Store>>::borrow(&*store);
+                    if let Err(e) = db.compact_aux_range(&prefix, &prefix_end(&prefix)) {
                         log::warn!("Scope index: compaction failed: {e}");
                     }
                 }

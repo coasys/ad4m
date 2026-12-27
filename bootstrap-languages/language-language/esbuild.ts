@@ -4,6 +4,9 @@ import * as esbuild from "https://deno.land/x/esbuild@v0.17.18/mod.js";
 // import * as esbuild from "https://deno.land/x/esbuild@v0.17.18/wasm.js";
 
 import { denoPlugins } from "https://deno.land/x/esbuild_deno_loader@0.7.0/mod.ts";
+import { universeBuild } from "../universe-build.ts";
+
+const universe = universeBuild();
 
 // Resolve `@coasys/ad4m-ldk` to its compiled lib in the workspace. The
 // Deno esbuild plugin does not consult the workspace's node_modules and
@@ -29,7 +32,8 @@ const ad4mLdkAliasPlugin = {
 };
 
 const result = await esbuild.build({
-  plugins: [ad4mLdkAliasPlugin, ...denoPlugins()],
+  plugins: [universe.plugin, ad4mLdkAliasPlugin, ...denoPlugins()],
+  banner: universe.banner,
   entryPoints: ['index.ts'],
   outfile: 'build/bundle.js',
   bundle: true,

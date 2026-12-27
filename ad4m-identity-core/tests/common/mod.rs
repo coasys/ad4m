@@ -11,10 +11,10 @@ use ad4m_identity_core::inbox::{
     InboxPayload, PreInboxAuth,
 };
 use ad4m_identity_core::link::{
-    check_add, check_secret, claim_body, claim_view, decode_secret, make_claim, match_code,
-    match_input, offer_commit, offer_signing_bytes, sign_offer, verify_claim, verify_offer, Claim,
-    ClaimView, DeviceString, Offer, OfferKind, OfferString, SignedBy, SignedOffer, CLAIM_DOMAIN,
-    OFFER_TTL_S,
+    check_add, check_reveal, check_secret, claim_body, claim_view, decode_secret, make_claim,
+    match_code, match_input, offer_commit, offer_signing_bytes, sign_offer, verify_claim,
+    verify_offer, Claim, ClaimView, CodeChain, DeviceString, Offer, OfferKind, OfferString,
+    Scanned, ShownBy, SignedBy, SignedOffer, CLAIM_DOMAIN, OFFER_TTL_S,
 };
 use ad4m_identity_core::record::{
     attest_recovery_key, attestation_signing_bytes, check_sealed, envelope_hash,
@@ -1190,6 +1190,11 @@ pub fn signed_by(log: &Log) -> SignedBy {
     }
 }
 
+/// The code chain of the fixed device string.
+pub fn device_codes() -> CodeChain {
+    CodeChain::new(sha256(b"device codes"))
+}
+
 /// `offer` signed by `log`'s current master at its head.
 pub fn signed_offer(log: &Log, offer: Offer) -> SignedOffer {
     sign_offer(offer, signed_by(log), &master(log.n)).unwrap()
@@ -1217,6 +1222,11 @@ fn build_link() -> Value {
     let claim = link_claim(&log, 2, true);
     let view = claim_view(&claim, LINK_NOW + 10);
     let add = build::add_claimed(&log.chain, &master(0), &offer.offer, &view).unwrap();
+    // A sign-in claim never says `canKeepMaster`.
+    let browser_view = claim_view(&link_claim(&log, 2, false), LINK_NOW + 10);
+    let browser_offer = signed_offer(&log, link_offer(&log, OfferKind::SignIn));
+    let browser_add =
+        build::add_claimed(&log.chain, &master(0), &browser_offer.offer, &browser_view).unwrap();
     let bot_offer = signed_offer(&log, link_offer(&log, OfferKind::Bot));
     let bot_add = build::add_claimed(&log.chain, &master(0), &bot_offer.offer, &view).unwrap();
     let offer_string = OfferString {
@@ -1226,16 +1236,41 @@ fn build_link() -> Value {
         s: bs58::encode(s).into_string(),
     };
     let device_string = DeviceString {
+        kind: ShownBy::Device,
         sign: mk(&dev(2)),
         enc: enc("d2"),
         r: bs58::encode(&sha256(b"device r")[..16]).into_string(),
+        commit: device_codes().commit(),
         exp: LINK_NOW + 300,
         hint: Some("Pixel 8".into()),
         store: "https://store.ad4m.dev".into(),
     };
     let claim_bytes = signing_bytes(CLAIM_DOMAIN, &claim_body(&scid, &claim)).unwrap();
+    let match_vector = |kind: ShownBy| {
+        let (r, reveal) = (
+            device_r(),
+            device_codes().reveal_for(&link_offer_id()).unwrap(),
+        );
+        let scanned = Some(Scanned {
+            kind,
+            r: &r,
+            reveal: &reveal,
+        });
+        let input = match_input(&scid, &link_offer_id(), &mk(&dev(2)), scanned);
+        json!({
+            "scid": scid,
+            "offerId": link_offer_id(),
+            "deviceKey": mk(&dev(2)),
+            "kind": kind,
+            "r": r,
+            "commit": device_codes().commit(),
+            "reveal": reveal,
+            "input": String::from_utf8(input).unwrap(),
+            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), scanned),
+        })
+    };
     json!({
-        "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; offer and device strings are prefix + base58btc(JCS(value)).",
+        "description": "Offers and claims: commit = multihash(sha256(\"coasys:offer\" || s)); the offer signature is Ed25519 over signing_bytes(\"coasys:offer\", {offer, by}); the claim co-signature over signing_bytes(\"coasys:claim\", ClaimBody); the match code is base32(sha256(JCS({scid, offerId, deviceKey, domain: \"coasys:match\"})))[0..6] in two groups of three; on the device-string path the hashed object also holds the device string's `kind` (`device` or `browser`) and `r` and the claim's `reveal`, one of the 16 steps x -> sha256(\"coasys:code-step\" || x) that end at the device string's `commit`; offer and device strings are prefix + base58btc(JCS(value)).",
         "log": log.json(),
         "now": LINK_NOW,
         "commit": {"s": bs58::encode(s).into_string(), "commit": offer_commit(&s)},
@@ -1252,17 +1287,14 @@ fn build_link() -> Value {
             "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), None)).unwrap(),
             "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), None),
         },
-        "matchDeviceString": {
-            "scid": scid,
-            "offerId": link_offer_id(),
-            "deviceKey": mk(&dev(2)),
-            "r": device_r(),
-            "input": String::from_utf8(match_input(&scid, &link_offer_id(), &mk(&dev(2)), Some(&device_r()))).unwrap(),
-            "code": match_code(&scid, &link_offer_id(), &mk(&dev(2)), Some(&device_r())),
-        },
+        "matchDeviceString": match_vector(ShownBy::Device),
+        "matchSignInString": match_vector(ShownBy::SignIn),
         "addClaimed": json(&add),
         "botOffer": bot_offer,
         "botAddClaimed": json(&bot_add),
+        "signInOffer": browser_offer,
+        "signInClaimView": browser_view,
+        "signInAddClaimed": json(&browser_add),
         "offerString": {"value": offer_string, "string": offer_string.encode(), "link": offer_string.link()},
         "deviceString": {"value": device_string, "string": device_string.encode()},
     })
@@ -1313,18 +1345,28 @@ fn check_link(file: &Value) {
         match_code(scid, offer_id, key, None),
         m["code"].as_str().unwrap()
     );
-    let m = &file["matchDeviceString"];
-    let r = m["r"].as_str().unwrap();
-    assert_eq!(
-        match_input(scid, offer_id, key, Some(r)),
-        m["input"].as_str().unwrap().as_bytes()
-    );
-    assert_eq!(
-        match_code(scid, offer_id, key, Some(r)),
-        m["code"].as_str().unwrap()
-    );
+    for vector in ["matchDeviceString", "matchSignInString"] {
+        let m = &file[vector];
+        let (r, reveal) = (m["r"].as_str().unwrap(), m["reveal"].as_str().unwrap());
+        check_reveal(m["commit"].as_str().unwrap(), Some(reveal)).unwrap();
+        let kind: ShownBy = serde_json::from_value(m["kind"].clone()).unwrap();
+        let scanned = Scanned { kind, r, reveal };
+        assert_eq!(
+            match_input(scid, offer_id, key, Some(scanned)),
+            m["input"].as_str().unwrap().as_bytes()
+        );
+        assert_eq!(
+            match_code(scid, offer_id, key, Some(scanned)),
+            m["code"].as_str().unwrap()
+        );
+    }
 
-    for (offer_key, add_key) in [("signedOffer", "addClaimed"), ("botOffer", "botAddClaimed")] {
+    for (offer_key, view_key, add_key) in [
+        ("signedOffer", "claimView", "addClaimed"),
+        ("botOffer", "claimView", "botAddClaimed"),
+        ("signInOffer", "signInClaimView", "signInAddClaimed"),
+    ] {
+        let view: ClaimView = serde_json::from_value(file[view_key].clone()).unwrap();
         let offer: SignedOffer = serde_json::from_value(file[offer_key].clone()).unwrap();
         let add = Event::from_json(&file[add_key]).unwrap();
         let mut extended = chain.clone();
@@ -1695,7 +1737,56 @@ fn build_devices() -> Value {
             "value": post,
             "body": ad4m_hash_chain::canonical_json(&serde_json::to_value(&post).unwrap()).unwrap(),
         },
+        // One entry per kind, as the record holds it: a browser's key is a device key of kind `browser`.
+        "deviceKinds": device_kind_vectors(),
     })
+}
+
+/// Every device kind with its wire word, and a browser entry: no executor, no master key.
+fn device_kind_vectors() -> Value {
+    let kinds = [
+        (DeviceKind::DesktopApp, "desktop-app"),
+        (DeviceKind::PhoneApp, "phone-app"),
+        (DeviceKind::Browser, "browser"),
+        (DeviceKind::Server, "server"),
+        (DeviceKind::CommunityHost, "community-host"),
+        (DeviceKind::CoasysCloud, "coasys-cloud"),
+        (DeviceKind::Bot, "bot"),
+    ];
+    let browser = DeviceEntry {
+        name: "Firefox on Pixel 8".into(),
+        kind: DeviceKind::Browser,
+        place: None,
+        address: None,
+        runs_executor: false,
+        holds_master: HoldsMaster::No,
+        master_index: None,
+        vault: None,
+        operator: None,
+        holder_fact: None,
+    };
+    json!({
+        "kinds": kinds.iter().map(|(_, w)| *w).collect::<Vec<_>>(),
+        "browserEntry": {
+            "value": browser,
+            "canonical": ad4m_hash_chain::canonical_json(&serde_json::to_value(&browser).unwrap()).unwrap(),
+        },
+    })
+}
+
+fn check_device_kinds(file: &Value) {
+    let kinds: Vec<String> = serde_json::from_value(file["kinds"].clone()).unwrap();
+    for word in &kinds {
+        let kind: DeviceKind = serde_json::from_value(json!(word)).unwrap();
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(word));
+    }
+    assert!(kinds.iter().any(|w| w == "browser"));
+    let entry: DeviceEntry = serde_json::from_value(file["browserEntry"]["value"].clone()).unwrap();
+    assert_eq!(entry.kind, DeviceKind::Browser);
+    assert_eq!(
+        ad4m_hash_chain::canonical_json(&serde_json::to_value(&entry).unwrap()).unwrap(),
+        file["browserEntry"]["canonical"]
+    );
 }
 
 /// The bytes a pre-join address hashes, written here apart from `pre_address`.
@@ -1908,6 +1999,7 @@ fn check_devices(file: &Value) {
         file["request"]["body"]
     );
     check_post(&post, chain.state(), chain.head().seq, now).unwrap();
+    check_device_kinds(&file["deviceKinds"]);
 }
 
 // ----- Time -----

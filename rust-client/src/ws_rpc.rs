@@ -56,6 +56,7 @@ pub(crate) const LONG_METHODS: &[&str] = &[
     "perspective.runInterpretation",
     "perspective.runInterpretationWithHarness",
     "runtime.restartHolochain",
+    "runtime.unytReset",
 ];
 
 /// The delay before reconnect attempt `failures + 1`: between half and all of

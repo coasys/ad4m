@@ -23,11 +23,19 @@ rotate ──► revoke the picked keys ──► link this device ──► wri
 7. Last, it writes the record with this device and sends the new key to the other holders, as a rotation does, but to no revoked key.
 8. A failure after the revoke is in `Restored::enrolled`. `enrol` runs these steps again without a second rotation, while the master key of the restore is still current. Every enrolment of the flow, `revoke_locked_out`'s too, judges the custody against the epoch `finish` read before it published, so a removal during the publish is not undone by a retry. When an accepted claim's `add` did not get through (the store or the executor did not answer, or another flow of the vault signed first), `enrol` confirms the same offer while it runs, because the executor accepts no other claim. The flow keeps that offer until its confirmation succeeds or the offer is past its expiry plus the confirm grace, also when the `enrol` call is dropped. When the flow is dropped, the seed of the words is wiped.
 
+9. A **coasys.id page** has no vault and no executor. It takes the same steps with its own functions (`WordsRotation`), with these differences:
+   - The `rotate` and the `revoke` go out in one append, which the store takes whole or not at all.
+   - Each valid device key is in the list to keep or in the list to lock out. A key in neither list (`NewDevices`) stops the rotation, because the lost phone can add a key until the rotation lands.
+   - The page seals the new key beside the old one before the publish, with the signed events (`Pending`). At the next visit `settle` reads the log and says if the rotation landed, must be sent, or must be built again with the words.
+   - When another event took the place of a sent `rotate`, the store records that `rotate` as a fork by the next master key. That key would be frozen when it becomes current, so the next build rotates twice in one append.
+   - A record that the words do not open is only replaced when the person asks for it (`start_over`).
+
 </details>
 
 <details><summary>Where in the code</summary>
 
 - [ad4m-identity-client/src/flows/restore.rs](../../../../../ad4m-identity-client/src/flows/restore.rs): `RestoreFlow`, `ListedDevice`, `Restored`.
+- [ad4m-identity-core/src/site_rotation.rs](../../../../../ad4m-identity-core/src/site_rotation.rs): `WordsRotation`, `settle`, `send_master` (a coasys.id page).
 - [rust-executor/src/identity/service.rs](../../../../../rust-executor/src/identity/service.rs): `key_owner` (`identity.keyOwner`).
 
 </details>

@@ -7,6 +7,11 @@
 
 use ad4m_identity_client::RpcError;
 
+/// What a screen says for `ClientError::NewerFormat`: the identity's log holds an event this
+/// build cannot read, so nothing was signed after the read that found it.
+pub const NEWER_FORMAT: &str = "This identity uses a newer version of Coasys. Install the latest \
+     Coasys on this device to use it.";
+
 /// The sentence a screen shows for `e`; the raw code and message go to the log.
 pub fn rpc_sentence(e: &RpcError) -> String {
     log::warn!("custody: the identity service answered {e}");
@@ -88,6 +93,22 @@ mod tests {
         RpcError {
             code,
             message: message.into(),
+        }
+    }
+
+    /// A fresh read the store cannot answer (an outage, or a store behind the cache) is the
+    /// executor's 503; the person is told the identity service cannot be reached, not "another
+    /// device changed it".
+    #[test]
+    fn a_store_outage_on_a_fresh_read_says_the_service_is_not_answering() {
+        for message in [
+            "unavailable: the store did not answer",
+            "unavailable: the store is behind: its head is seq 1, this log is at seq 2",
+        ] {
+            assert_eq!(
+                rpc_sentence(&rpc(503, message)),
+                "The identity service isn't answering. Try again in a moment."
+            );
         }
     }
 

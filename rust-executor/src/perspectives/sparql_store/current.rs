@@ -23,7 +23,6 @@ use super::storage_term_to_target_string;
 use super::type_index::Evidence;
 use chrono::{DateTime, FixedOffset};
 use oxigraph::model::*;
-use oxigraph::store::Transaction;
 
 /// Current values from `Shared` links.
 pub const SHARED_GRAPH: &str = "ad4m://derived/current-shared";
@@ -71,28 +70,30 @@ fn winner<'a>(evidence: impl Iterator<Item = &'a Evidence>) -> Option<&'a Term> 
     held.map(|(_, _, term)| term)
 }
 
-/// Write the current value of one property of `subject` in the graph `name`, from the counting
-/// reifiers of the property. The caller removed the old triples of the subject.
-pub(super) fn write(
-    tx: &mut Transaction<'_>,
+/// The current value of one property of `subject` in the graph `name`, from the counting
+/// reifiers of the property: the quad to write, or none when no link gives a value there.
+/// `shared_only` selects [`SHARED_GRAPH`]'s evidence rule — it comes from the caller, so
+/// the two cannot drift apart.
+pub(super) fn value(
     name: &str,
+    shared_only: bool,
     subject: &NamedNode,
     property: &SingleProperty,
     evidence: &[Evidence],
-) {
+) -> Option<Quad> {
     let in_graph = evidence.iter().filter(|link| {
-        if name == SHARED_GRAPH {
+        if shared_only {
             link.shared && !property.local
         } else {
             link.local || !property.local
         }
     });
-    if let Some(target) = winner(in_graph) {
-        tx.insert(QuadRef::new(
-            subject.as_ref(),
-            NamedNodeRef::new_unchecked(&property.predicate),
-            target.as_ref(),
-            NamedNodeRef::new_unchecked(name),
-        ));
-    }
+    winner(in_graph).map(|target| {
+        Quad::new(
+            subject.clone(),
+            NamedNode::new_unchecked(&property.predicate),
+            target.clone(),
+            NamedNode::new_unchecked(name),
+        )
+    })
 }

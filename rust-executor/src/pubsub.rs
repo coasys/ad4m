@@ -39,9 +39,9 @@ lazy_static::lazy_static! {
 pub static DIRTY_CREDIT_USERS: LazyLock<std::sync::Mutex<HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
-pub fn mark_credits_dirty(email: &str) {
+pub fn mark_credits_dirty(did: &str) {
     if let Ok(mut set) = DIRTY_CREDIT_USERS.lock() {
-        set.insert(email.to_owned());
+        set.insert(did.to_owned());
     }
 }
 

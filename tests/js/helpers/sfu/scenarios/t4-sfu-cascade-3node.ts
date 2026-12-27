@@ -61,6 +61,7 @@ export const t4SfuCascade3Node: Scenario = {
       }
 
       clusterSessions = await provisionClusterPeers({
+        tenants: cluster.tenants,
         nodes: cluster.nodes.map((n) => ({
           nodeId: n.did,
           admin: n.client,

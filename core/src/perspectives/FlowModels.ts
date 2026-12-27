@@ -175,8 +175,6 @@ export class FlowTransitionProposal extends Ad4mModel {
 // base expression. Its URI is the value that `FlowTransitionProposal.flowInstance`
 // references. Mirrors `rust-executor/src/perspectives/hardwired_sdna/flow_instance.json`.
 //
-// Design authority: `docs/flow-interpretation-hints-design.md` §4.3.
-//
 // This class is the raw on-graph record (@Model over the SDNA shape). The
 // object-oriented handle callers work with is `FlowInstance` in
 // `./FlowInstance.ts` — it wraps `FlowInstanceRecord + SHACLFlow definition`
