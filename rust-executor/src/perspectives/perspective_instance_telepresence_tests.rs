@@ -52,6 +52,7 @@ struct StubLanguage {
     address: String,
     mode: Arc<std::sync::Mutex<StubMode>>,
     peers: Arc<std::sync::Mutex<Vec<String>>>,
+    online_agents: Arc<std::sync::Mutex<String>>,
     scripts: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -63,6 +64,11 @@ impl StubLanguage {
     /// What `peersRemote()` answers from now on.
     fn set_peers(&self, peers: Vec<String>) {
         *self.peers.lock().unwrap() = peers;
+    }
+
+    /// What `telepresenceGetOnlineAgents()` answers from now on (raw JSON).
+    fn set_online_agents(&self, json: String) {
+        *self.online_agents.lock().unwrap() = json;
     }
 
     /// Every script the language was asked to run, in order.
@@ -103,10 +109,12 @@ async fn stub_language(peers: Vec<String>, caps: &[Capability]) -> StubLanguage 
     register_capabilities(&address, caps.iter().copied().collect());
     let mode = Arc::new(std::sync::Mutex::new(StubMode::Serve));
     let peers = Arc::new(std::sync::Mutex::new(peers));
+    let online_agents = Arc::new(std::sync::Mutex::new("[]".to_string()));
     let scripts = Arc::new(std::sync::Mutex::new(Vec::new()));
     {
         let mode = mode.clone();
         let peers = peers.clone();
+        let online_agents = online_agents.clone();
         let scripts = scripts.clone();
         tokio::spawn(async move {
             let mut lost = Vec::new();
@@ -117,7 +125,7 @@ async fn stub_language(peers: Vec<String>, caps: &[Capability]) -> StubLanguage 
                         if script.contains("peersRemote") {
                             Ok(serde_json::to_string(&*peers.lock().unwrap()).unwrap())
                         } else if script.contains("telepresenceGetOnlineAgents") {
-                            Ok("[]".to_string())
+                            Ok(online_agents.lock().unwrap().clone())
                         } else {
                             Ok("null".to_string())
                         }
@@ -146,6 +154,7 @@ async fn stub_language(peers: Vec<String>, caps: &[Capability]) -> StubLanguage 
         address,
         mode,
         peers,
+        online_agents,
         scripts,
     }
 }
@@ -554,6 +563,63 @@ async fn online_agents_on_a_blocked_language_is_unknown_not_a_local_only_roster(
     assert!(
         answered.is_err(),
         "a timed-out language call answered an authoritative roster without the remote agents: {answered:?}"
+    );
+
+    stub.stop().await;
+    crate::perspectives::unregister_perspective(&instance.uuid);
+}
+
+/// The main agent appears once: the co-located addition skips a DID the
+/// link language already reported, as it does for managed users.
+#[tokio::test(start_paused = true)]
+async fn online_agents_lists_the_main_agent_once_when_the_language_reports_it() {
+    test_setup();
+    let main_did = crate::agent::did();
+    let stub = stub_language(
+        Vec::new(),
+        &[Capability::PeersRemote, Capability::TelepresenceGetAgents],
+    )
+    .await;
+    let instance = neighbourhood(&stub, vec![main_did.clone()]).await;
+    let url = instance.persisted.load().shared_url.clone().unwrap();
+
+    // The main agent announced a status on this executor.
+    let status = PerspectiveExpression::signed(
+        crate::types::domain::Perspective {
+            links: vec![DecoratedLinkExpression::from((
+                LinkExpression::from(
+                    create_signed_link(
+                        Link {
+                            source: main_did.clone(),
+                            predicate: Some("ad4m://session/in-call".to_string()),
+                            target: "room-1".to_string(),
+                        },
+                        &AgentContext::main_agent(),
+                    )
+                    .unwrap(),
+                ),
+                LinkStatus::Shared,
+            ))],
+        },
+        &AgentContext::main_agent(),
+    )
+    .unwrap();
+    hosted_status::record(&url, &status);
+
+    // ...and the link language reports it under that DID too.
+    stub.set_online_agents(
+        serde_json::to_string(&vec![OnlineAgent {
+            did: main_did.clone(),
+            status: status.clone(),
+        }])
+        .unwrap(),
+    );
+
+    let agents = instance.online_agents().await.expect("a roster");
+    assert_eq!(
+        agents.iter().filter(|a| a.did == main_did).count(),
+        1,
+        "the main agent is listed more than once: {agents:?}"
     );
 
     stub.stop().await;
