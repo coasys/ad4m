@@ -269,6 +269,7 @@ describe("a login that a reset left behind", () => {
 
     it("does not clear the login in flight that came after the reset", async () => {
         const server = heldServer();
+        const newToken = tokenFor("new");
         setup(server.transport);
 
         const old = auth.getValidToken();
@@ -282,26 +283,28 @@ describe("a login that a reset left behind", () => {
         await assert.rejects(old);
 
         const joined = auth.getValidToken();
-        server.verifies[1](ok(tokenFor("new")));
-        assert.equal(await next, tokenFor("new"));
+        server.verifies[1](ok(newToken));
+        assert.equal(await next, newToken);
         assert.equal(server.seen.challenges, 2, "the third caller joined the login in flight");
-        assert.equal(await joined, tokenFor("new"));
+        assert.equal(await joined, newToken);
     });
 
     it("does not become the session when it succeeds after the reset", async () => {
         const server = heldServer();
+        const oldToken = tokenFor("old");
+        const newToken = tokenFor("new");
         setup(server.transport);
 
         const old = auth.getValidToken();
         await server.verify(1, old);
         auth.resetAuth();
-        server.verifies[0](ok(tokenFor("old")));
-        assert.equal(await old, tokenFor("old"), "its own caller still gets its token");
+        server.verifies[0](ok(oldToken));
+        assert.equal(await old, oldToken, "its own caller still gets its token");
 
         const next = auth.getValidToken();
         await server.verify(2, next);
-        server.verifies[1](ok(tokenFor("new")));
-        assert.equal(await next, tokenFor("new"));
+        server.verifies[1](ok(newToken));
+        assert.equal(await next, newToken);
         assert.equal(server.seen.challenges, 2, "the caller after the reset logged in again");
     });
 });
