@@ -460,6 +460,15 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
         "neighbourhood.setOnlineStatus",
         || json!({ "uuid": "p", "status": { "links": [] } }),
     ),
+    ("neighbourhood.admissionRule", || json!({ "uuid": "p" })),
+    (
+        "neighbourhood.requestAdmission",
+        || json!({ "uuid": "p", "vrcs": [] }),
+    ),
+    (
+        "neighbourhood.setAdmissionRule",
+        || json!({ "uuid": "p", "rule": { "kind": "open" } }),
+    ),
     ("neighbourhood.hasTelepresence", || json!({ "uuid": "p" })),
     ("neighbourhood.onlineAgents", || json!({ "uuid": "p" })),
     ("neighbourhood.otherAgents", || json!({ "uuid": "p" })),
@@ -685,6 +694,16 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ("identity.cosignIncept", || json!({ "event": {} })),
     ("identity.publish", || json!({ "events": [] })),
     ("identity.unlinkSelf", || json!({})),
+    ("identity.pending", || json!({})),
+    ("identity.postPending", || json!({ "event": {} })),
+    (
+        "identity.cancelPending",
+        || json!({ "id": "e", "request": signed_request() }),
+    ),
+    (
+        "identity.approveRecovery",
+        || json!({ "owner": "did:scid:coasys:1:Qm", "prev": "h", "newMaster": "k", "next": "n", "nonce": "n", "vrc": { "id": "Qm", "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B", "context": "friend", "issuedMs": 1, "nonce": "n", "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" }, "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" } } }),
+    ),
     (
         "identity.openOffer",
         || json!({ "signedOffer": signed_offer() }),
@@ -714,6 +733,27 @@ const EXTRA_PARAMS: &[ExtraParams] = &[
     ),
     ("identity.deleteRequest", || json!({ "id": "r" })),
     ("identity.unwrapRecordKey", || json!({ "wrapped": "w" })),
+    (
+        "identity.vrcPropose",
+        || json!({ "offer": { "did": "did:scid:coasys:1:Qm", "keyId": "d1", "enc": "z6LS", "nonce": "n", "kelHash": "Qm", "expires": 1 }, "context": "friend" }),
+    ),
+    ("identity.vrcReceive", || json!({ "sealed": "s" })),
+    (
+        "identity.discoveryAsk",
+        || json!({ "context": "friend", "hops": 1, "vrcs": [] }),
+    ),
+    (
+        "identity.discoveryReceive",
+        || json!({ "sealed": "s", "vrcs": [] }),
+    ),
+    (
+        "identity.discoverySetConsent",
+        || json!({ "context": "friend", "relay": false, "introduce": false }),
+    ),
+    (
+        "identity.vrcCheck",
+        || json!({ "vrc": { "id": "Qm", "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B", "context": "friend", "issuedMs": 1, "nonce": "n", "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" }, "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" } } }),
+    ),
     // The host.
     (
         "host.join",
@@ -1245,6 +1285,7 @@ fn the_local_only_methods_are_the_ones_that_stay_on_this_machine() {
             "agent.signSessionStatement",
             "agent.unlock",
             "identity.acceptJoin",
+            "identity.approveRecovery",
             "identity.cancelJoin",
             "identity.custodyStatus",
             "identity.endPrepared",
@@ -1532,6 +1573,7 @@ async fn operator_methods_answer_everyone_else_admin_credential_required() {
             "host.setPolicy",
             "host.tenants",
             "identity.acceptJoin",
+            "identity.approveRecovery",
             "identity.cancelJoin",
             "identity.custodyStatus",
             "identity.endPrepared",

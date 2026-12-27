@@ -72,6 +72,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:recover-approval",
+        signs: "a guardian's approval of one `recover` (format 2), by a device key of the guardian",
+        owner: "identity",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:offer",
         signs: "offers",
         owner: "device linking",
@@ -108,6 +114,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         scheme: Scheme::DomainField,
     },
     Domain {
+        name: "coasys:guardians-key",
+        signs: "the private record's guardians key, by the current master",
+        owner: "device linking",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
         name: "coasys:record-receipt",
         signs: "the store's receipt for a private record write it accepted, by its head key",
         owner: "device linking",
@@ -135,6 +147,12 @@ pub const SIGNING_DOMAINS: &[Domain] = &[
         name: "coasys:room-key",
         signs: "the server link language's signature over its X25519 public key",
         owner: "server link language",
+        scheme: Scheme::DomainField,
+    },
+    Domain {
+        name: "coasys:vrc",
+        signs: "a relationship credential (VRC): the terms both ends sign, by a device key of each",
+        owner: "relationship credentials",
         scheme: Scheme::DomainField,
     },
 ];

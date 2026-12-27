@@ -1596,6 +1596,7 @@ mod tests {
             version,
             seq,
             attestations: [("m0".to_string(), n)].into(),
+            guardian_attestations: Default::default(),
             holder_facts: [("d1".to_string(), n)].into(),
         }
     }

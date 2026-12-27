@@ -318,6 +318,14 @@ impl IdentityService {
             store.protocol = super::store_protocol::protocol_of(&store.url).await;
             store.outdated = super::store_protocol::outdated(store.protocol);
         }
+        if status.did.is_some() && status.store.is_some() {
+            // An identity the store does not know, or a store that does not answer, has no
+            // pending events to show: the status stays whole.
+            match self.pending(agent).await {
+                Ok(pending) => status.pending = pending,
+                Err(e) => log::debug!("identity: no pending list for the status: {}", e.message),
+            }
+        }
         Ok(status)
     }
 
@@ -337,6 +345,7 @@ impl IdentityService {
             store_behind: None,
             newer_format: None,
             store: self.store_info(),
+            pending: Vec::new(),
         };
         let Some(scid) = db(|db| db.agent_identity(&agent_did))? else {
             return Ok(status);
@@ -3445,7 +3454,7 @@ mod tests {
         assert_eq!(service.log(&did, 0, true).await.unwrap().events.len(), 1);
 
         *backend.inner.raw_tail.lock().unwrap() =
-            Some(serde_json::json!({"format": "coasys/2", "seq": 1}));
+            Some(serde_json::json!({"format": "coasys/3", "seq": 1}));
 
         let fresh = service.log(&did, 0, true).await.expect_err("later format");
         assert_eq!(fresh.code, 409);
@@ -3454,7 +3463,7 @@ mod tests {
             "{}",
             fresh.message
         );
-        assert!(fresh.message.contains("coasys/2"), "{}", fresh.message);
+        assert!(fresh.message.contains("coasys/3"), "{}", fresh.message);
         assert_eq!(
             service.log(&did, 0, false).await.unwrap().events.len(),
             1,
@@ -3494,14 +3503,14 @@ mod tests {
         assert!(service.status(&agent).await.unwrap().newer_format.is_none());
 
         *backend.inner.raw_tail.lock().unwrap() =
-            Some(serde_json::json!({"format": "coasys/2", "seq": 1}));
+            Some(serde_json::json!({"format": "coasys/3", "seq": 1}));
         let status = service.status(&agent).await.unwrap();
         let later = status.newer_format.clone().expect("names the later format");
-        assert_eq!((later.seq, later.format.as_str()), (1, "coasys/2"));
+        assert_eq!((later.seq, later.format.as_str()), (1, "coasys/3"));
         assert!(status.did.is_some(), "the rest comes from the cache");
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["newerFormat"]["seq"], 1);
-        assert_eq!(json["newerFormat"]["format"], "coasys/2");
+        assert_eq!(json["newerFormat"]["format"], "coasys/3");
 
         // A device whose cache holds no log of it (a fresh cache on the same store).
         let cold = service_on(backend.clone());

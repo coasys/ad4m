@@ -80,6 +80,104 @@ pub struct IdentityStatus {
     /// The identity store this executor uses (the config's, else its universe seed's), and
     /// whether it trusts a key for it; `null` when it has none (a universe without a store).
     pub store: Option<StoreInfo>,
+    /// The identity's events that wait in the store before they join the log (a `guard`, a
+    /// `recover`), and those that ended there. Empty while the store does not answer or holds
+    /// none. Filled by `identity.status` only, as `store.protocol` is.
+    #[serde(default)]
+    pub pending: Vec<PendingChange>,
+}
+
+/// An event that waits in the identity store (`identity.pending`, `identity.status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChange {
+    /// The hash of the event.
+    pub id: String,
+    pub kind: PendingKind,
+    /// When the store appends the event, in unix milliseconds on the store's clock.
+    #[ts(type = "number")]
+    pub due_at_ms: u64,
+    pub state: PendingState,
+    /// Why a `failed` event failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The kind of a pending event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingKind {
+    Guard,
+    Recover,
+}
+
+/// Where a pending event stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingState {
+    Pending,
+    Appended,
+    Cancelled,
+    Failed,
+}
+
+/// `identity.approveRecovery` params: the `recover` of `owner` that a guardian approves. It
+/// extends the owner's log at `prev` and hands the identity to `newMaster`, which commits to
+/// `next`. The guardian's executor adds its own DID and head and signs with its device key.
+/// `nonce` is the in-person nonce the recovering device showed; `vrc` is the guardian's copy of
+/// its credential with the owner, which the app read from the guardian's private record (the
+/// executor keeps none).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub owner: String,
+    pub prev: String,
+    pub new_master: String,
+    pub next: String,
+    pub nonce: String,
+    pub vrc: Vrc,
+}
+
+/// `identity.approveRecovery` result: one guardian's approval of a `recover`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryApproval {
+    /// The guardian's DID.
+    pub guardian: String,
+    /// The guardian's device key id.
+    pub key_id: String,
+    pub head: ApprovalHead,
+    /// The in-person nonce the approval signs.
+    pub nonce: String,
+    /// The credential the approval signs over (its id is in the signed statement).
+    pub vrc: Vrc,
+    /// base58btc signature over the approval statement.
+    pub sig: String,
+}
+
+/// `identity.postPending` params: a `guard` or `recover` event (JSON) for the store to hold.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PostPendingParams {
+    pub event: Value,
+}
+
+/// `identity.cancelPending` params: the pending event and the request the current master key
+/// signed for `POST /v1/logs/{scid}/pending/{id}/cancel`.
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelPendingParams {
+    pub id: String,
+    pub request: SignedRequest,
+}
+
+/// The head of the guardian's own log an approval names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalHead {
+    #[ts(type = "number")]
+    pub seq: u64,
+    pub hash: String,
 }
 
 /// The identity store an executor uses (`identity.status`).
@@ -479,6 +577,185 @@ pub struct DeviceView {
     pub this_device: bool,
 }
 
+/// `identity.vrcOffer`: what a person shows as a QR code so another person can propose a
+/// relationship credential (VRC). `nonce` is single use and ties the credential to this
+/// exchange; `kelHash` is the head of this device's log that the credential names; the
+/// proposal is sealed to `enc`. The executor keeps the offer until `expires` (seconds).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcOffer {
+    pub did: String,
+    pub key_id: String,
+    pub enc: String,
+    pub nonce: String,
+    pub kel_hash: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
+/// `identity.vrcPropose`: the offer another person showed, and the context the credential
+/// states (what the relationship is, 1 to 128 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcProposeParams {
+    pub offer: VrcOffer,
+    pub context: String,
+}
+
+/// A sealed relationship message (`identity.vrcPropose` answers it): it travels out of band, as
+/// a QR code or an NFC tap, and opens only with the key of the device it is for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcSealed {
+    pub sealed: String,
+}
+
+/// One end's signature on a VRC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcSignature {
+    pub key_id: String,
+    /// The head of the signer's log that the signature names.
+    pub kel_hash: String,
+    pub sig: String,
+}
+
+/// A relationship credential: two people, each by a device key of their identity, signed the
+/// same terms. `a` is the lower of the two DIDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Vrc {
+    pub id: String,
+    pub a: String,
+    pub b: String,
+    pub context: String,
+    #[ts(type = "number")]
+    pub issued_ms: u64,
+    pub nonce: String,
+    pub sig_a: VrcSignature,
+    pub sig_b: VrcSignature,
+}
+
+/// `identity.vrcReceive`: a sealed relationship message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcReceiveParams {
+    pub sealed: String,
+}
+
+/// `identity.vrcReceive`: the credential the message makes, and, for a proposal, the sealed
+/// `VrcAccept` that the proposer opens with `identity.vrcReceive` to get the same credential.
+/// The executor keeps none: the app writes it to the private record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcReceived {
+    pub vrc: Vrc,
+    pub reply: Option<String>,
+}
+
+/// `identity.vrcCheck`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcCheckParams {
+    pub vrc: Vrc,
+}
+
+/// The verdict of `identity.vrcCheck`. `code` names the refusal (`bad-signature`,
+/// `key-revoked`, `key-revoked-since`, `log-unavailable`, ...) and `end` the end (`a` or `b`)
+/// it concerns, when it concerns one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcVerdict {
+    pub valid: bool,
+    pub code: Option<String>,
+    pub end: Option<String>,
+    pub message: Option<String>,
+}
+
+/// What this person lets discovery do in one context (`identity.discoverySetConsent`): with
+/// `relay`, contacts asking "who in this context do you know?" are passed on to this person's
+/// contacts of that context; with `introduce`, this person lets a contact's contact be
+/// introduced to them. Both are off until the person turns them on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryConsent {
+    pub context: String,
+    pub relay: bool,
+    pub introduce: bool,
+}
+
+/// `identity.discoveryAsk`: the context to ask about, and how many hops the ask may pass (1 asks
+/// the contacts' contacts; at most 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryAskParams {
+    pub context: String,
+    pub hops: u8,
+    /// The caller's own credentials, as the app reads them from the identity's private record.
+    /// The executor keeps none; it picks the contacts of `context` from these and checks each
+    /// one it uses.
+    pub vrcs: Vec<Vrc>,
+}
+
+/// A sealed discovery message and the identity whose executor it goes to. The executor does not
+/// send it: the app carries it, as it carries a relationship message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoverySealed {
+    pub to: String,
+    pub sealed: String,
+}
+
+/// `identity.discoveryAsk`: the ask this executor opened (`nonce`, until `expires`, in seconds)
+/// and one sealed message for each contact of the context it can reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryAsked {
+    pub nonce: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+    pub asks: Vec<DiscoverySealed>,
+}
+
+/// `identity.discoveryReceive`: a sealed discovery message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryReceiveParams {
+    pub sealed: String,
+    /// The caller's own credentials, as for `identity.discoveryAsk`.
+    pub vrcs: Vec<Vrc>,
+}
+
+/// One introduction the asker opened: `offer` is the other person's open relationship offer, to
+/// pass to `identity.vrcPropose`; `via` is the contact of the asker that passed it on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryIntro {
+    pub nonce: String,
+    pub via: String,
+    pub context: String,
+    pub offer: VrcOffer,
+}
+
+/// `identity.discoveryReceive`: what to send on (`out`) and what the asker opened (`intros`).
+/// A hop that refuses, or that holds no credential with the sender, answers with neither.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryReceived {
+    pub out: Vec<DiscoverySealed>,
+    pub intros: Vec<DiscoveryIntro>,
+}
+
+/// An ask of this agent that waits for answers: the only discovery state an executor keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryOpenAsk {
+    pub nonce: String,
+    pub context: String,
+    #[ts(type = "number")]
+    pub expires: u64,
+}
+
 /// `identity.prepareDevice`: this executor's device string (`coasys:device:1:…`), shown as a QR
 /// code, and the keys it holds; the executor reads its pre-join inbox until `expires`. `enc` is
 /// the string's: the wallet's X25519 key, which opens the pre-join ticket.
@@ -628,7 +905,7 @@ pub struct InboxAckParams {
 pub struct SealedRecord {
     #[ts(type = "number")]
     pub version: u64,
-    /// Key id or `"recovery"` → the record key sealed to that reader.
+    /// Key id, `"recovery"` or `"guardians"` → the record key sealed to that reader.
     pub wrapped: std::collections::BTreeMap<String, String>,
     /// sha2-256 multihash of the record key, base58btc: a reader refuses a wrap that holds
     /// another key.
@@ -640,6 +917,14 @@ pub struct SealedRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recovery_attestation: Option<RecoveryAttestation>,
+    /// The public half of the guardians key (`"guardians"` entry of `wrapped`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub guardians_key: Option<String>,
+    /// The current master's attestation of `guardians_key`; present exactly when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub guardians_attestation: Option<RecoveryAttestation>,
     pub nonce: String,
     pub ciphertext: String,
     /// The writer's key id: a device key (`"d3"`) or the current master (`"m0"`).

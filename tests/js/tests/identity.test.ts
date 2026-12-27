@@ -29,26 +29,17 @@ import {
 } from "../utils/utils";
 import { getFreePorts, registerPorts, deregisterPorts } from "../helpers/ports.js";
 import { rawCall } from "../helpers/rawRpc";
-import { buildIdentityTools, ClaimCommand, Holder, IdentityStore } from "../helpers/identity";
+import {
+    buildIdentityTools, ClaimCommand, Holder, IdentityStore, startIdentityNode, writeIdentitySeed,
+} from "../helpers/identity";
 import { LinkServerHandle, startLinkServer } from "../utils/linkServer";
 import { publishLinkLanguage, serverLinkLang } from "../utils/linkLangConfig";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEST_DIR = path.join(__dirname, "..", "tst-tmp");
 const SEED_PATH = path.join(TEST_DIR, "identityBootstrapSeed.json");
-const STRANGER = "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 
-/** The local test seed with the centralized agent language as the agent language. */
-function writeIdentitySeed(): string {
-    const seed = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "bootstrapSeed.json"), "utf8"));
-    const agentLanguage = fs
-        .readFileSync(path.join(__dirname, "..", "scripts", "centralized-agent-language-hash"), "utf8")
-        .trim();
-    if (!agentLanguage) throw new Error("run prepare-test-local first: no centralized agent language");
-    seed.agentLanguage = agentLanguage;
-    fs.writeFileSync(SEED_PATH, JSON.stringify(seed));
-    return agentLanguage;
-}
+const STRANGER = "did:scid:coasys:1:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 
 /**
  * A note: a subject with the flag `rev://type` → `rev://note`. A model read is a logic read, so
@@ -129,21 +120,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
         initArgs: string[] = [],
         { seedPath = SEED_PATH, env = store.executorEnv() }: { seedPath?: string; env?: Record<string, string> } = {},
     ): Promise<Node> {
-        const ports = await getFreePorts(3);
-        registerPorts(ports);
-        const dataPath = path.join(TEST_DIR, "agents", `identity-${name}`);
-        fs.mkdirSync(path.dirname(dataPath), { recursive: true });
-        const process = await startExecutor(
-            dataPath, seedPath, ports[0], ports[1], ports[2],
-            false, undefined, undefined, undefined, undefined, false, undefined, undefined,
-            false,          // runHolochain
-            true,           // sharedStores
-            env,
-            initArgs,
-        );
-        const client = new Ad4mClient(baseUrl(ports[0]));
-        await client.agent.generate("passphrase");
-        const node = { name, dataPath, ports, process, client };
+        const node = await startIdentityNode(name, seedPath, env, { initArgs });
         nodes.push(node);
         return node;
     }
@@ -167,7 +144,7 @@ describe("Identity: create, link, refuse a stranger, revoke, fork, restart", fun
 
     before(async () => {
         if (!fs.existsSync(TEST_DIR)) throw Error("run prepare-test-local before the identity suite");
-        agentLanguage = writeIdentitySeed();
+        agentLanguage = writeIdentitySeed().agentLanguage;
         buildIdentityTools();
         const [storePort] = await getFreePorts(1);
         registerPorts([storePort]);

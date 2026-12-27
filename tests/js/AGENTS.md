@@ -15,6 +15,48 @@ The integration tests are in `tests/js`. Four suites, one CI job each:
 | `pnpm run test-main-server-link` | `integration-tests-multi-node-server-link` | Alice + Bob on local languages, links over the server-link-language and a link-server the suite starts (`tests/js/tests/integration-server-link.test.ts`); then `perspective.status` and `perspective.languageLog` with two managed agents on one multi-user executor and a third on a second executor (`tests/js/tests/perspective-status.test.ts`, `pnpm run test-perspective-status`) |
 | `pnpm run test-main-multi-node-holochain` | `integration-tests-multi-node-holochain` | Alice + Bob with Holochain: agent language + p-diff-sync (`tests/js/tests/integration.test.ts`) |
 
+## Social harness (`Cast`)
+
+`pnpm run test-main-identity-social` (suite script `test-identity-social`) runs the social test files
+that share `Cast` (`helpers/identity.ts`). It is not in a CI job yet. `Cast.start(names)` starts one
+identity-store and, for every name, a holder (`Holder`) connected to an executor of that name
+(`startIdentityNode`: multi-user mode, no Holochain, the centralized agent language). It starts the
+executors together, so a cast of six takes about as long as one executor. Methods: `holder(name)`,
+`node(name)`, `restartStore()` (same database, port, key and clock), `fastForward(ms)` and `stop()`.
+
+The store is built with the `test-clock` feature (`build-identity-social`, and `Cast.start` asks cargo
+again). `fastForward(store, ms)` and `IdentityStore.clock()` use that build's `/v1/test/clock` route;
+the clock only goes forward, whole seconds. Against a default store they fail with a message that
+names the missing feature. `scripts/social-demo.ts` runs the cast for a human and prints each step
+(`pnpm run social-demo`; same prerequisites as the suite).
+
+The store and the executors are built with the `format-2` features (`identity-store/format-2`,
+`ad4m/format-2`, `ad4m-identity-client/format-2`), so the social suites read and write key log
+format 2. `Cast.start(names, dir, { storeSettings })` sets the store's env (`CHANGE_DELAY_S`,
+`MIN_RECOVER_DELAY_S`, `MAX_RECOVER_DELAY_S`); format 2 itself has no setting, the build decides. `cast.addExecutor(name, initArgs,
+{ executable, env, custodyCredential, credential })` starts one more executor, with no holder: for a
+device that joins later, or an executor of another build (`executable`).
+
+`tests/identity-recovery.test.ts` runs a social recovery (owner, four guardians, a reader, a new
+device) on real executors. Each guardian first makes a relationship credential with the owner
+(`vrcOffer`, `vrcPropose`, `vrcReceive`) before the `guard`; the owner hands each guardian its
+sealed share of the guardians key (`guardians-accept`). Every approval carries that credential, a
+nonce that the recovering device issued, and the guardian's share (`recover-ask` with `count`
+answers one ask for each guardian: each ask holds the nonce and the share key; `guardian-approve`
+answers the approval and the sealed share). The cases cover no credential, a repeated nonce, a
+nonce not issued, and a credential younger than the change delay (refused until `fastForward` ages
+it; that case runs before the first `fastForward`, because the store's clock offset only grows).
+After three guardians approved and the `recover` landed, `recover-record` opens the old record, so
+that the restore reads the same policy and the same credentials of the owner. It needs
+`AD4M_OLD_EXECUTOR`, the path of an `ad4m-executor` built
+from origin/dev (no `format-2` feature): the suite fails when it is unset, and checks that this build
+reports `newerFormat` for the recovered identity. The test crosses the delays with `fastForward`
+and then waits for the store's sweep (every 60 s). A signed store request is good for 60 s on the
+store's clock, so the moves of the clock stay under 60 s in all, and signed calls (`cancel`,
+`identity.pending`) run before the clock is far ahead.
+
+The identity suites (`pnpm run test-main-identity`, which runs `test-identity`) start a real identity store and one executor for each person. `tests/identity-vrc.test.ts` makes a relationship credential between two executors. `tests/identity-discovery.test.ts` (`pnpm run test-identity-discovery`) puts three executors in a line (A knows B, B knows C, each pair by a real credential exchange) and asks along it: the test carries the sealed texts between the executors, as an app does, and reads every perspective to show that no executor stored the ask or the path. A bare `test-identity-discovery` needs `pnpm run prepare-test-local` first.
+
 Where a two-executor test belongs: if it only needs one executor to see
 languages, neighbourhoods or agent profiles the other published, the local
 suite — `startExecutor` points the local language-language, neighbourhood store

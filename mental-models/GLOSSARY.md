@@ -14,6 +14,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Admin credential** (`Ad4mConfig.admin_credential`, `is_admin_credential_token_on`, `insecure_no_admin_credential`): The static secret token that makes a caller the operator. `run` does not start the executor without one, unless the config sets `insecure_no_admin_credential`. Example: "The launcher holds the admin credential." [Operator and main agent](agents/access/operator-and-main-agent.md)
 
+**Admission rule** (`AdmissionRule` in `perspectives/admission.rs`, `neighbourhood.setAdmissionRule`): The creator's link in a neighbourhood that says `open`, or `vouches` with a count, a context and `membersOnly`. Under `vouches`, member executors keep only the links of members, and a newcomer is admitted by k vouches. Example: "The admission rule asks for three vouches of the context `space:<uuid>:member`." [Neighbourhood admission](perspectives/neighbourhoods/admission.md)
+
 **Agent** (`AgentContext`, `did_for_context`): An Ed25519 key pair in the executor's wallet, named by its `did:key` DID. The executor signs and stores data on behalf of the agent. Example: "The executor signs the link as the agent." [Agents](agents/README.md)
 
 **Agent context** (`AgentContext::{Main, Managed { did }}`): The value that names the agent a call acts as. Each language call carries its own; the call's script holds it as a call token. Example: "A language call runs in the agent context of the main agent." [Identity](agents/identity/README.md)
@@ -82,6 +84,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Device string** (`DeviceString`, `identity.prepareDevice`): The short-lived text, shown also as a QR code, that names a device's signing key, encryption key, random value and identity store. A holder of an identity reads it and sends an offer to the device. Example: "The phone scans the device string of the headless executor." [Joining](agents/identity/person-identity/joining.md)
 
+**Discovery by trust** (`identity.discoveryAsk`, `ad4m_identity_core::discovery`): Asking the contacts one holds a VRC with, and through them their contacts, who they know in a context. Each contact turns on `relay` and `introduce` for a context; an introduction is sealed to the asker. Example: "Ada asks Bo's contacts of `neighbours`, and Cy, who agreed, is introduced to her." [Discovery by trust](agents/identity/person-identity/discovery-by-trust.md)
+
 **Endpoint** (`Endpoint`, `EndpointKind`, `ai_endpoints` table, `ai.addEndpoint`): A model server that the AI service sends requests to, such as Ollama, llama-server, vLLM, OpenAI, Anthropic or a speech server. It holds the URL, the key, the health and the request limits. An AI model names one endpoint. A managed endpoint is one that local AI registers. Example: "`ai.addEndpoint` registers the llama-server at `127.0.0.1:12460`." [AI service](agents/executor/services/ai.md)
 
 **Entanglement proof** (`EntanglementProof`, `entanglement_service`): Two signatures, one in each direction, that link the main agent's DID to another key, such as a device key or a Holochain agent key. Example: "The entanglement proof ties the Holochain agent key to the main agent's DID." [Signing and verification](agents/identity/signing-and-verification.md)
@@ -107,6 +111,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **Fold** (`fold`, `fold_read_set`, `ReadSet`, `DerivedState`): The pure function that computes the state of a flow instance. It walks the flow from its first state over the signed proposals, votes, role grants and role revocations. The `fold` of `ad4m-hash-chain` computes chain state and is a different thing. Example: "Every executor runs the fold and gets the same state." [Flow consensus](perspectives/social-dna/flows/consensus.md)
 
 **Grant** (`LiveGrant` in `agent/grants.rs`, table `grants`): The executor's record behind an issued token: the agent it acts as, its capabilities or the operator role, the app that holds it and, from a key login, the bound device key. A token works only while its grant is active and not expired. Example: "The operator revokes the grant, and the token stops working." [App grants](agents/access/app-grants.md)
+
+**Guardian** (`GuardianPolicy::guardians`, `Approval`): A person identity that the owner names in a guardian policy. When the owner has lost the master key and the 12 words, a guardian's device key signs an approval of the owner's `recover`. Example: "Three of the five guardians approved the recovery." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
 
 **Hard-wired class** (`hardwired_class.rs`, `hardwired_sdna/`): A subject class that the executor registers itself from bundled JSON, such as `FlowInstance`, `InterpretationRun` or `AutoProcessor`. Example: "`InterpretationRun` is a hard-wired class." [Social DNA](perspectives/social-dna/README.md)
 
@@ -220,6 +226,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Oxigraph store** (`SparqlStore` in `perspectives/sparql_store.rs`, `make_reifier_iri`): The store that holds all links of one perspective, on RocksDB. For each link, a reifier holds the author, timestamp, proof, verdict and link status. Example: "The Oxigraph store keeps the link's proof on its reifier." [Oxigraph store](perspectives/links/oxigraph-store.md) — not: SPARQL store
 
+**Pending event** (`PendingChange`, `identity.pending`): A `guard` or `recover` that the identity store holds for a delay before it appends the event to the key log. The owner's current master key can cancel it before then. Example: "The recover is a pending event until the delay ends." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
+
 **Person identity** (`did:scid:coasys:1`, `rust-executor/src/identity/`): A person's DID, defined by a key log that the person's master keys sign (a device key signs only its own `unlink`). Agents whose keys the log lists as devices speak for the person, except bots. Example: "The laptop's agent and the phone speak for one person identity." [Person identity](agents/identity/person-identity/README.md)
 
 **Person profile** (`IdentityService::publish_person_profile` in `identity/person.rs`): The agent record published under a person's `did:scid`, signed by one of its device keys. A device agent's profile publish writes it too. Example: "The phone's new name shows on the person profile." [Person identity](agents/identity/person-identity/README.md)
@@ -274,6 +282,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 
 **Social DNA (SDNA)** (`register_shapes`, `shape_links`): The subject class and flow definitions that a perspective stores as shared links. Example: "`register_shapes` stores a subject class in the perspective." [Social DNA](perspectives/social-dna/README.md)
 
+**Social recovery** (`recover`, `guard`, `GuardiansFlow`, `identity.approveRecovery`): The way a person who lost the master key and the 12 words gets the same identity back with a new master key: a threshold of guardians approve, and the store appends the `recover` after the delay. The guardians also hold shares of a **guardians key** that opens the private record, so the new device reads the old record again. Example: "A social recovery keeps the person's `did:scid`." [Social recovery](agents/identity/person-identity/master-key/social-recovery.md)
+
 **Staged key** (`Vault::stage_master`): A master key that the vault holds for a rotation before the key log names it. It signs nothing from the vault until the vault promotes it. Example: "The flow stores the staged key before it publishes the rotation." [Master key](agents/identity/person-identity/master-key/README.md)
 
 **Subject class** (`SHACLShape`, `parse_shacl_to_links`): A named SHACL shape with actions, which a perspective stores, keyed by its target class IRI. Use "model class" for the SDK side. Example: "The perspective stores the subject class `Message`." [Subject classes](perspectives/social-dna/subject-classes.md)
@@ -317,6 +327,8 @@ This file defines each term that ADAM uses in its own way, once, in alphabetical
 **ViaStore** (`ad4m-identity-client/src/store.rs`): The part of the client library that answers the `identity.*` calls from the identity store, for a device without an executor. Example: "The phone runs the take flow through ViaStore." [ViaStore](agents/identity/person-identity/client-flows/via-store.md)
 
 **Vouch note** (`VouchNote`, table `notes`, `vouched` on a log page): The statement that the identity services signed after they checked one email address for one identity. The identity store keeps at most one beside a log, and a reader checks it under the service key. Example: "The log page has a vouch note, so `vouched` is true." [Admission](agents/identity/person-identity/admission.md)
+
+**VRC (relationship credential)** (`ad4m_identity_core::vrc::Vrc`, `identity.vrcOffer`, `PrivateRecord::credentials`): A statement that two people signed together, each with a device key of the person's identity, with the terms (the two DIDs, a context, a time and a nonce) and the head of each key log. Anyone checks it against both logs. Each person keeps theirs in the identity's private record, in no perspective. Example: "Carol checks the VRC of Ada and Bo against their two key logs." [Relationship credentials](agents/identity/person-identity/relationship-credentials.md)
 
 **Wallet** (`WalletBackend`, `LocalWallet`, `SharedWallet`): The executor's store of all its Ed25519 keys, by name, which the operator's passphrase locks. The keystore is its encrypted form in a file. Example: "The wallet holds the main key and the key of each managed agent." [Wallet and keys](agents/identity/wallet-and-keys.md)
 

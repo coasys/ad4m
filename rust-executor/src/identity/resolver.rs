@@ -4527,7 +4527,7 @@ mod link_check_tests {
     async fn a_failed_log_read_leaves_the_signers_links_pending_never_not_listed() {
         for (tail, outage) in [
             (
-                Some(serde_json::json!({"format": "coasys/2", "seq": 1})),
+                Some(serde_json::json!({"format": "coasys/3", "seq": 1})),
                 false,
             ),
             (None, true),

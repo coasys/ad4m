@@ -12,6 +12,8 @@ import type { AISessionUpdateRequest } from "./AISessionUpdateRequest";
 import type { AITask } from "./AITask";
 import type { AcceptJoinParams } from "./AcceptJoinParams";
 import type { AddAgentInfosRequest } from "./AddAgentInfosRequest";
+import type { AdmissionOutcome } from "./AdmissionOutcome";
+import type { AdmissionRule } from "./AdmissionRule";
 import type { Agent } from "./Agent";
 import type { AgentAddEntanglementProofsParams } from "./AgentAddEntanglementProofsParams";
 import type { AgentByDidParams } from "./AgentByDidParams";
@@ -38,9 +40,11 @@ import type { AiUpdateModelParams } from "./AiUpdateModelParams";
 import type { AiUpdateTaskParams } from "./AiUpdateTaskParams";
 import type { AiUpstreamModelParams } from "./AiUpstreamModelParams";
 import type { ApplyTemplateRequest } from "./ApplyTemplateRequest";
+import type { ApprovalRequest } from "./ApprovalRequest";
 import type { Apps } from "./Apps";
 import type { CallSessionInfo } from "./CallSessionInfo";
 import type { CancelJoinParams } from "./CancelJoinParams";
+import type { CancelPendingParams } from "./CancelPendingParams";
 import type { ClaimOfferParams } from "./ClaimOfferParams";
 import type { ClaimOfferResult } from "./ClaimOfferResult";
 import type { ComputeLogEntry } from "./ComputeLogEntry";
@@ -68,6 +72,12 @@ import type { DeviceRequest } from "./DeviceRequest";
 import type { DeviceView } from "./DeviceView";
 import type { DidResolutionResult } from "./DidResolutionResult";
 import type { DiscoveredModel } from "./DiscoveredModel";
+import type { DiscoveryAskParams } from "./DiscoveryAskParams";
+import type { DiscoveryAsked } from "./DiscoveryAsked";
+import type { DiscoveryConsent } from "./DiscoveryConsent";
+import type { DiscoveryOpenAsk } from "./DiscoveryOpenAsk";
+import type { DiscoveryReceiveParams } from "./DiscoveryReceiveParams";
+import type { DiscoveryReceived } from "./DiscoveryReceived";
 import type { EmbedRequest } from "./EmbedRequest";
 import type { EndAllSessionsParams } from "./EndAllSessionsParams";
 import type { EndPreparedParams } from "./EndPreparedParams";
@@ -144,8 +154,10 @@ import type { LoginWithKeyParams } from "./LoginWithKeyParams";
 import type { LoginWithKeyResult } from "./LoginWithKeyResult";
 import type { Model } from "./Model";
 import type { ModelStatus } from "./ModelStatus";
+import type { NeighbourhoodAdmissionRuleParams } from "./NeighbourhoodAdmissionRuleParams";
 import type { NeighbourhoodBroadcastParams } from "./NeighbourhoodBroadcastParams";
 import type { NeighbourhoodOnlineStatusParams } from "./NeighbourhoodOnlineStatusParams";
+import type { NeighbourhoodRequestAdmissionParams } from "./NeighbourhoodRequestAdmissionParams";
 import type { NeighbourhoodSignalParams } from "./NeighbourhoodSignalParams";
 import type { NeighbourhoodUuidParams } from "./NeighbourhoodUuidParams";
 import type { Notification } from "./Notification";
@@ -157,6 +169,7 @@ import type { OnlineAgent } from "./OnlineAgent";
 import type { OpenLinkRequest } from "./OpenLinkRequest";
 import type { OpenOfferParams } from "./OpenOfferParams";
 import type { OverlayView } from "./OverlayView";
+import type { PendingChange } from "./PendingChange";
 import type { PermitCapabilityRequest } from "./PermitCapabilityRequest";
 import type { PerspectiveAddAutoProcessorParams } from "./PerspectiveAddAutoProcessorParams";
 import type { PerspectiveAddLinkExpressionParams } from "./PerspectiveAddLinkExpressionParams";
@@ -202,6 +215,7 @@ import type { PerspectiveUpdateLinkParams } from "./PerspectiveUpdateLinkParams"
 import type { PerspectiveUpdateParams } from "./PerspectiveUpdateParams";
 import type { PerspectiveUuidParams } from "./PerspectiveUuidParams";
 import type { PerspectiveVerifyFlowReceiptParams } from "./PerspectiveVerifyFlowReceiptParams";
+import type { PostPendingParams } from "./PostPendingParams";
 import type { PostRequestParams } from "./PostRequestParams";
 import type { PrepareDeviceParams } from "./PrepareDeviceParams";
 import type { PreparedDevice } from "./PreparedDevice";
@@ -215,6 +229,7 @@ import type { RecordKey } from "./RecordKey";
 import type { RecordParams } from "./RecordParams";
 import type { RecordPutParams } from "./RecordPutParams";
 import type { RecordStored } from "./RecordStored";
+import type { RecoveryApproval } from "./RecoveryApproval";
 import type { RedeemCodeParams } from "./RedeemCodeParams";
 import type { RegisterResult } from "./RegisterResult";
 import type { RemoveTenantParams } from "./RemoveTenantParams";
@@ -300,6 +315,13 @@ import type { UsersRevokeAllSessionsParams } from "./UsersRevokeAllSessionsParam
 import type { UsersSetCreditsParams } from "./UsersSetCreditsParams";
 import type { ValidOutput } from "./ValidOutput";
 import type { VerifySignatureRequest } from "./VerifySignatureRequest";
+import type { VrcCheckParams } from "./VrcCheckParams";
+import type { VrcOffer } from "./VrcOffer";
+import type { VrcProposeParams } from "./VrcProposeParams";
+import type { VrcReceiveParams } from "./VrcReceiveParams";
+import type { VrcReceived } from "./VrcReceived";
+import type { VrcSealed } from "./VrcSealed";
+import type { VrcVerdict } from "./VrcVerdict";
 
 /** Every executor RPC method: its params and result. */
 export interface RpcMethods {
@@ -396,12 +418,19 @@ export interface RpcMethods {
   "hosting.wallet": { params: Record<string, never>; result: HostingWalletResult };
   "hosting.walletHistory": { params: Record<string, never>; result: JsonValue };
   "identity.acceptJoin": { params: AcceptJoinParams; result: JoinAccepted };
+  "identity.approveRecovery": { params: ApprovalRequest; result: RecoveryApproval };
   "identity.cancelJoin": { params: CancelJoinParams; result: JoinCancelled };
+  "identity.cancelPending": { params: CancelPendingParams; result: PendingChange };
   "identity.claimOffer": { params: ClaimOfferParams; result: ClaimOfferResult };
   "identity.cosignIncept": { params: CosignInceptParams; result: JsonValue };
   "identity.custodyStatus": { params: Record<string, never>; result: DeviceKeys };
   "identity.deleteRequest": { params: DeleteRequestParams; result: boolean };
   "identity.devices": { params: Record<string, never>; result: Array<DeviceView> };
+  "identity.discoveryAsk": { params: DiscoveryAskParams; result: DiscoveryAsked };
+  "identity.discoveryAsks": { params: Record<string, never>; result: Array<DiscoveryOpenAsk> };
+  "identity.discoveryConsent": { params: Record<string, never>; result: Array<DiscoveryConsent> };
+  "identity.discoveryReceive": { params: DiscoveryReceiveParams; result: DiscoveryReceived };
+  "identity.discoverySetConsent": { params: DiscoveryConsent; result: DiscoveryConsent };
   "identity.endPrepared": { params: EndPreparedParams; result: PreparedEnded };
   "identity.inbox": { params: Record<string, never>; result: Array<InboxEntry> };
   "identity.inboxAck": { params: InboxAckParams; result: boolean };
@@ -412,6 +441,8 @@ export interface RpcMethods {
   "identity.log": { params: LogParams; result: IdentityLog };
   "identity.offers": { params: OffersParams; result: Array<OfferListing> };
   "identity.openOffer": { params: OpenOfferParams; result: OfferOpened };
+  "identity.pending": { params: Record<string, never>; result: Array<PendingChange> };
+  "identity.postPending": { params: PostPendingParams; result: PendingChange };
   "identity.postRequest": { params: PostRequestParams; result: RequestPosted };
   "identity.prepareDevice": { params: PrepareDeviceParams; result: PreparedDevice };
   "identity.publish": { params: PublishParams; result: SignedHead };
@@ -425,6 +456,10 @@ export interface RpcMethods {
   "identity.status": { params: Record<string, never>; result: IdentityStatus };
   "identity.unlinkSelf": { params: Record<string, never>; result: SignedHead };
   "identity.unwrapRecordKey": { params: UnwrapRecordKeyParams; result: RecordKey };
+  "identity.vrcCheck": { params: VrcCheckParams; result: VrcVerdict };
+  "identity.vrcOffer": { params: Record<string, never>; result: VrcOffer };
+  "identity.vrcPropose": { params: VrcProposeParams; result: VrcSealed };
+  "identity.vrcReceive": { params: VrcReceiveParams; result: VrcReceived };
   "language.all": { params: LanguageListParams; result: Array<LanguageHandle> };
   "language.applyTemplate": { params: ApplyTemplateRequest; result: LanguageRef };
   "language.applyTemplateLocal": { params: ApplyTemplateRequest; result: LanguageRef };
@@ -434,14 +469,17 @@ export interface RpcMethods {
   "language.remove": { params: LanguageAddressParams; result: boolean };
   "language.source": { params: LanguageAddressParams; result: string };
   "language.writeSettings": { params: LanguageWriteSettingsParams; result: boolean };
+  "neighbourhood.admissionRule": { params: NeighbourhoodUuidParams; result: AdmissionRule | null };
   "neighbourhood.hasTelepresence": { params: NeighbourhoodUuidParams; result: boolean };
   "neighbourhood.join": { params: JoinNeighbourhoodRequest; result: PerspectiveHandle };
   "neighbourhood.onlineAgents": { params: NeighbourhoodUuidParams; result: Array<OnlineAgent> };
   "neighbourhood.otherAgents": { params: NeighbourhoodUuidParams; result: Array<string> };
   "neighbourhood.ownOnlineStatus": { params: NeighbourhoodUuidParams; result: PerspectiveExpression | null };
   "neighbourhood.publish": { params: PublishNeighbourhoodRequest; result: string };
+  "neighbourhood.requestAdmission": { params: NeighbourhoodRequestAdmissionParams; result: AdmissionOutcome };
   "neighbourhood.sendBroadcast": { params: NeighbourhoodBroadcastParams; result: boolean };
   "neighbourhood.sendSignal": { params: NeighbourhoodSignalParams; result: boolean };
+  "neighbourhood.setAdmissionRule": { params: NeighbourhoodAdmissionRuleParams; result: boolean };
   "neighbourhood.setOnlineStatus": { params: NeighbourhoodOnlineStatusParams; result: boolean };
   "perspective.acceptFlowProposal": { params: PerspectiveFlowProposalParams; result: Array<FireOutcome> };
   "perspective.acceptInterpretation": { params: PerspectiveResolveInterpretationParams; result: boolean };
@@ -619,19 +657,24 @@ export const READ_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "hosting.walletHistory",
   "identity.custodyStatus",
   "identity.devices",
+  "identity.discoveryAsks",
+  "identity.discoveryConsent",
   "identity.inbox",
   "identity.inboxSealed",
   "identity.keyOwner",
   "identity.log",
   "identity.offers",
+  "identity.pending",
   "identity.record",
   "identity.requests",
   "identity.resolve",
   "identity.status",
+  "identity.vrcCheck",
   "language.all",
   "language.get",
   "language.meta",
   "language.source",
+  "neighbourhood.admissionRule",
   "neighbourhood.hasTelepresence",
   "neighbourhood.onlineAgents",
   "neighbourhood.otherAgents",
@@ -712,6 +755,7 @@ export const LONG_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "language.publish",
   "neighbourhood.join",
   "neighbourhood.publish",
+  "neighbourhood.requestAdmission",
   "perspective.runAgent",
   "perspective.runInterpretation",
   "perspective.runInterpretationWithHarness",

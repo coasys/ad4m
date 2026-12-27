@@ -56,7 +56,7 @@ use ad4m_identity_core::build::Signer;
 use ad4m_identity_core::link::{may_keep_master, OfferKind};
 use ad4m_identity_core::record::{DeviceEntry, DeviceKind, PrivateRecord};
 use ad4m_identity_core::words::{self, Seed};
-use ad4m_identity_core::{Event, KelChain, KeyId};
+use ad4m_identity_core::{Event, KelChain, KeyId, Multikey};
 use ad4m_ldk::identity::SignedHead;
 
 use crate::executor::{ExecutorRpc, ViaExecutor};
@@ -242,13 +242,45 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
                     "no identity has the master key they derive; check each word".into(),
                 )
             })?;
+        Self::open(executor, vault, &owner.did, seed, Some(&m0), clock, random).await
+    }
+
+    /// [`RestoreFlow::start`] for the words that a social recovery made the master key's: they
+    /// are not master #0 of the identity, so the person names `did`, and the words must derive
+    /// the log's current master key. Refused with [`ClientError::NotTheseWords`] when they do
+    /// not.
+    pub async fn start_of(
+        executor: &'a ViaExecutor<R>,
+        vault: &'a dyn Vault,
+        did: &str,
+        words: &str,
+        clock: &'a dyn Clock,
+        random: &'a dyn Random,
+    ) -> Result<RestoreFlow<'a, R>, ClientError> {
+        let seed = words::seed(&words::parse(words)?);
+        Self::open(executor, vault, did, seed, None, clock, random).await
+    }
+
+    /// The flow on `did`'s log, which `seed` must derive the current master of; `m0` is the
+    /// first master that the log must list, when the words are the identity's first.
+    async fn open(
+        executor: &'a ViaExecutor<R>,
+        vault: &'a dyn Vault,
+        did: &str,
+        seed: Seed,
+        m0: Option<&Multikey>,
+        clock: &'a dyn Clock,
+        random: &'a dyn Random,
+    ) -> Result<RestoreFlow<'a, R>, ClientError> {
         // The recovery read below signs with the master key: the log is checked against the
         // vault's mark and noted there first.
-        let (events, mut chain) = master_log_of(executor, vault, &owner.did).await?;
-        if chain.state().masters.first().map(|m| &m.sign) != Some(&m0) {
-            return Err(ClientError::NotTheseWords(
-                "the log does not list their master key as master #0".into(),
-            ));
+        let (events, mut chain) = master_log_of(executor, vault, did).await?;
+        if let Some(m0) = m0 {
+            if chain.state().masters.first().map(|m| &m.sign) != Some(m0) {
+                return Err(ClientError::NotTheseWords(
+                    "the log does not list their master key as master #0".into(),
+                ));
+            }
         }
         let index = current_index(&chain, &seed)?;
         let status = executor.status().await?;
@@ -260,7 +292,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             clock,
         };
         let (record, record_error) =
-            match record::read_as(executor, vault, &owner.did, &mut chain, &reader, random).await {
+            match record::read_as(executor, vault, did, &mut chain, &reader, random).await {
                 Ok(opened) => (opened.map(|o| o.record), None),
                 Err(e) => (None, Some(e)),
             };
@@ -271,7 +303,7 @@ impl<'a, R: ExecutorRpc> RestoreFlow<'a, R> {
             clock,
             random,
             seed,
-            did: owner.did,
+            did: did.to_string(),
             devices,
             record_error,
             rotated: None,

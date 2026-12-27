@@ -10,6 +10,7 @@ use ad4m_identity_core::inbox::InboxAddress;
 use ad4m_identity_core::record::{
     HolderFact, RecordReceipt, SealedRecord, VaultId, RECORD_KEY_LEN,
 };
+use ad4m_identity_core::vrc::Vrc;
 use ad4m_identity_core::Event;
 use ad4m_ldk::identity::{
     DeviceRequest, DeviceRequestBody, InboxStored, InboxWrite, OfferListing, OfferOpened,
@@ -93,6 +94,42 @@ pub struct IdentityStatus {
     /// The identity store the executor uses (its config's, else its universe seed's) and whether
     /// it trusts a key for it; `None` without a store.
     pub store: Option<StoreInfo>,
+    /// The identity's events that wait in the store (a `guard`, a `recover`) or ended there.
+    #[serde(default)]
+    pub pending: Vec<PendingChange>,
+}
+
+/// An event that waits in the identity store before it joins the log (`identity.pending`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChange {
+    /// The hash of the event.
+    pub id: String,
+    /// `guard` or `recover`.
+    pub kind: String,
+    /// When the store appends the event, in unix milliseconds on the store's clock.
+    pub due_at_ms: u64,
+    /// `pending`, `appended`, `cancelled` or `failed`.
+    pub state: String,
+    /// Why a `failed` event failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What a guardian is asked to approve (`identity.approveRecovery`): the `recover` of `owner`
+/// that extends the log at `prev`, to `new_master` with the commitment `next`. The guardian's
+/// executor adds its own DID and head. `nonce` is the in-person nonce the recovering device
+/// showed; `vrc` is the guardian's copy of its credential with the owner, which the guardian's
+/// app read from the guardian's private record (the executor keeps none).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub owner: String,
+    pub prev: String,
+    pub new_master: String,
+    pub next: String,
+    pub nonce: String,
+    pub vrc: Vrc,
 }
 
 /// The executor's identity store (`identity.status.store`): its base URL, and whether the
@@ -239,6 +276,43 @@ fn address_json(address: &InboxAddress) -> Value {
     }
 }
 
+/// `identity.vrcOffer`: what a person shows as a QR code so another can propose a credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcOffer {
+    pub did: String,
+    pub key_id: String,
+    pub enc: String,
+    pub nonce: String,
+    pub kel_hash: String,
+    pub expires: u64,
+}
+
+#[derive(Deserialize)]
+struct VrcSealed {
+    sealed: String,
+}
+
+/// `identity.vrcReceive`: the credential the executor stored, and for a proposal the sealed
+/// accept to carry back to the proposer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcReceived {
+    pub vrc: Vrc,
+    pub reply: Option<String>,
+}
+
+/// `identity.vrcCheck`: `code` names a refusal (`key-revoked-since`, `log-unavailable`, ...) and
+/// `end` the end (`a` or `b`) it concerns.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcVerdict {
+    pub valid: bool,
+    pub code: Option<String>,
+    pub end: Option<String>,
+    pub message: Option<String>,
+}
+
 /// The executor's identity calls, typed.
 pub struct ViaExecutor<R: ExecutorRpc> {
     rpc: R,
@@ -305,6 +379,41 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
                 code: 502,
                 message: format!("identity.log served an event that does not parse: {e}"),
             })
+    }
+
+    /// The identity's pending events, asked of the store with the executor's device key.
+    pub async fn pending(&self) -> Result<Vec<PendingChange>, RpcError> {
+        self.call("identity.pending", json!({})).await
+    }
+
+    /// Puts a `guard` or `recover` event into the store's waiting list. The store checks it
+    /// and answers the waiting event.
+    pub async fn post_pending(&self, event: &Event) -> Result<PendingChange, RpcError> {
+        self.call("identity.postPending", json!({ "event": json_of(event)? }))
+            .await
+    }
+
+    /// Cancels pending event `id` with the master-signed `request`.
+    pub async fn cancel_pending(
+        &self,
+        id: &str,
+        request: &SignedRequest,
+    ) -> Result<PendingChange, RpcError> {
+        self.call(
+            "identity.cancelPending",
+            json!({ "id": id, "request": json_of(request)? }),
+        )
+        .await
+    }
+
+    /// The approval of this executor's identity for the `recover` in `request`, signed by the
+    /// executor's device key.
+    pub async fn approve_recovery(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<ad4m_identity_core::Approval, RpcError> {
+        self.call("identity.approveRecovery", json_of(request)?)
+            .await
     }
 
     /// Adds the executor's device-key proof to `incept`.
@@ -443,6 +552,35 @@ impl<R: ExecutorRpc> ViaExecutor<R> {
     /// keys included); `None` when it is in no log.
     pub async fn key_owner(&self, key: &str) -> Result<Option<KeyOwner>, RpcError> {
         self.call("identity.keyOwner", json!({ "key": key })).await
+    }
+
+    /// `identity.vrcOffer`: an offer for a relationship credential, to show as a QR code.
+    pub async fn vrc_offer(&self) -> Result<VrcOffer, RpcError> {
+        self.call("identity.vrcOffer", json!({})).await
+    }
+
+    /// `identity.vrcPropose`: the sealed proposal for the offer another person showed.
+    pub async fn vrc_propose(&self, offer: &VrcOffer, context: &str) -> Result<String, RpcError> {
+        let answer: VrcSealed = self
+            .call(
+                "identity.vrcPropose",
+                json!({ "offer": json_of(offer)?, "context": context }),
+            )
+            .await?;
+        Ok(answer.sealed)
+    }
+
+    /// `identity.vrcReceive`: opens a sealed relationship message; the executor stores the
+    /// credential it carries.
+    pub async fn vrc_receive(&self, sealed: &str) -> Result<VrcReceived, RpcError> {
+        self.call("identity.vrcReceive", json!({ "sealed": sealed }))
+            .await
+    }
+
+    /// `identity.vrcCheck`: the executor's verdict on a credential.
+    pub async fn vrc_check(&self, vrc: &Vrc) -> Result<VrcVerdict, RpcError> {
+        self.call("identity.vrcCheck", json!({ "vrc": json_of(vrc)? }))
+            .await
     }
 
     /// Claims the offer `offer` (its string or link) with this executor's device key, the

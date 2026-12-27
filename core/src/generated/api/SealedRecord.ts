@@ -8,7 +8,7 @@ import type { RecoveryAttestation } from "./RecoveryAttestation";
  */
 export type SealedRecord = { version: number, 
 /**
- * Key id or `"recovery"` → the record key sealed to that reader.
+ * Key id, `"recovery"` or `"guardians"` → the record key sealed to that reader.
  */
 wrapped: { [key in string]: string }, 
 /**
@@ -19,7 +19,15 @@ keyHash: string, recoveryKey?: string,
 /**
  * The current master's attestation of `recovery_key`; present exactly when it is.
  */
-recoveryAttestation?: RecoveryAttestation, nonce: string, ciphertext: string, 
+recoveryAttestation?: RecoveryAttestation, 
+/**
+ * The public half of the guardians key (`"guardians"` entry of `wrapped`), when set.
+ */
+guardiansKey?: string, 
+/**
+ * The current master's attestation of `guardians_key`; present exactly when it is.
+ */
+guardiansAttestation?: RecoveryAttestation, nonce: string, ciphertext: string, 
 /**
  * The writer's key id: a device key (`"d3"`) or the current master (`"m0"`).
  */

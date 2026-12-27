@@ -3830,7 +3830,7 @@ async fn a_phone_with_no_store_key_signs_and_commits_nothing() {
 enum LogRead {
     /// The real log.
     Plain,
-    /// The real log with one more event, `coasys/2`, after its signed head.
+    /// The real log with one more event, `coasys/3`, after its signed head.
     LaterFormat,
     /// The store cannot be reached.
     Down,
@@ -3858,7 +3858,7 @@ impl HttpClient for LogReadHttp {
                 page["events"]
                     .as_array_mut()
                     .unwrap()
-                    .push(json!({ "format": "coasys/2", "seq": seq }));
+                    .push(json!({ "format": "coasys/3", "seq": seq }));
                 response.body = serde_json::to_vec(&page).unwrap();
                 Ok(response)
             }
@@ -3912,7 +3912,7 @@ async fn a_later_format_in_the_stores_log_is_the_named_error_and_an_outage_is_no
     mode.set(LogRead::LaterFormat);
     let later = unlink_self(&reader, &did, &"d1".to_string(), &signer).await;
     assert!(
-        matches!(&later, Err(ClientError::NewerFormat { detail }) if detail.contains("coasys/2")),
+        matches!(&later, Err(ClientError::NewerFormat { detail }) if detail.contains("coasys/3")),
         "{later:?}"
     );
     let later = revoke(

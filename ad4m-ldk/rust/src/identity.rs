@@ -395,6 +395,9 @@ pub enum InboxWriter {
     Offer { scid: String, offer_id: String },
     /// A joined message: the master key `keyId` of the identity.
     Master { scid: String, key_id: String },
+    /// A message of the store itself (a pending notice): the store key `key` signed it, the
+    /// key that signs the store's heads. The store holds no master key.
+    Store { key: String },
 }
 
 /// One stored inbox message. The store reads only these outer fields.
@@ -455,6 +458,12 @@ pub struct SealedRecord {
     /// The current master's attestation of `recovery_key`; present exactly when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_attestation: Option<RecoveryAttestation>,
+    /// The public half of the guardians key (`"guardians"` entry of `wrapped`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardians_key: Option<String>,
+    /// The current master's attestation of `guardians_key`; present exactly when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardians_attestation: Option<RecoveryAttestation>,
     pub nonce: String,
     pub ciphertext: String,
     /// The writer's key id: a device key without the bot or the sign-in mark, or the current master.

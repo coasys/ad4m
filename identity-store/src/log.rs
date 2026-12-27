@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use ad4m_hash_chain::store::{SqliteChainStore, StoreError, StoredEntry};
-use ad4m_hash_chain::{verify_proof, ForkEvidence, Head, Multikey};
+use ad4m_hash_chain::{verify_proof, ForkEvidence, Hash, Head, Multikey};
 use ad4m_identity_core::{
     commitment, did_of, error_code, event_hash, pow, ChainError, ChainPolicy, Event, FoldError,
     FormatError, KelChain, KelPolicy, Op, KEL_DOMAIN,
@@ -29,7 +29,7 @@ pub const PAGE_EVENTS: u32 = ad4m_ldk::identity::LOG_PAGE_EVENTS;
 /// `400 log-full`.
 pub const MAX_LOG_EVENTS: u64 = 64 * PAGE_EVENTS as u64;
 
-fn chain_error(e: &ChainError<FoldError>) -> ApiError {
+pub(crate) fn chain_error(e: &ChainError<FoldError>) -> ApiError {
     let code = error_code(e);
     let name = code
         .get("reason")
@@ -55,16 +55,20 @@ fn events_of(body: &[u8]) -> Result<Vec<Event>, ApiError> {
     texts
         .events
         .iter()
-        .map(|text| {
-            Event::from_json_text(text.get()).map_err(|e| {
-                let name = match &e {
-                    FoldError::Format(format) => format.name(),
-                    other => other.name(),
-                };
-                ApiError::invalid(name, e.to_string())
-            })
-        })
+        .map(|text| parse_event(text.get()))
         .collect()
+}
+
+/// One event parsed from its own text (`Event::from_json_text`). A refused event is `400` with
+/// the format rule's name or the `FoldError` name.
+pub(crate) fn parse_event(text: &str) -> Result<Event, ApiError> {
+    Event::from_json_text(text).map_err(|e| {
+        let name = match &e {
+            FoldError::Format(format) => format.name(),
+            other => other.name(),
+        };
+        ApiError::invalid(name, e.to_string())
+    })
 }
 
 /// How an append of event #0 to a log the store does not hold is admitted (section 14, host
@@ -119,7 +123,18 @@ fn listed_keys(event: &Event) -> Vec<&str> {
             .collect(),
         Op::Add { add, .. } => add.iter().map(|k| k.sign.as_str()).collect(),
         Op::Rotate { master, .. } => vec![master.as_str()],
-        Op::Revoke { .. } | Op::Unlink { .. } => Vec::new(),
+        Op::Recover { new_master, .. } => vec![new_master.as_str()],
+        Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => Vec::new(),
+    }
+}
+
+/// The next-key commitment of the event that added a master key: `Some(None)` is a `rotate`
+/// that ended the log; `None` is an event that adds no master key.
+fn next_commitment_of(op: Op) -> Option<Option<Hash>> {
+    match op {
+        Op::Incept { next, .. } | Op::Recover { next, .. } => Some(Some(next)),
+        Op::Rotate { next, .. } => Some(next),
+        Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => None,
     }
 }
 
@@ -156,7 +171,22 @@ fn indexed_signer(
                 .map(|id| (id, master.clone()))
                 .ok_or(FoldError::NextMismatch)
         }
-        _ => Ok((at.id, at.sign)),
+        // A `recover` has no proof by a key of the log: the master it names signs it. Which
+        // master that is, the guardians' approvals decide; the replay checks them.
+        Op::Recover { new_master, .. } => {
+            let named = match at.revoked {
+                Some(retired) => db::master_added_at(conn, scid, retired)?
+                    .filter(|successor| successor.sign == *new_master)
+                    .map(|successor| successor.id),
+                None => Some(format!("m{}", db::master_count(conn, scid)?)),
+            };
+            named
+                .map(|id| (id, new_master.clone()))
+                .ok_or(FoldError::NextMismatch)
+        }
+        Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. } | Op::Guard { .. } => {
+            Ok((at.id, at.sign))
+        }
     })
 }
 
@@ -242,6 +272,16 @@ fn check_proof(scid: &str, event: &Event, id: &str, key: &Multikey) -> Result<()
     Ok(())
 }
 
+/// What an append spends and supersedes besides its events, and the time it is written at
+/// ([`Store::record_append`]).
+pub(crate) struct Recorded<'a> {
+    /// The offers the `add`s claim, with the seq of the `add`.
+    pub spends: &'a [(String, u64)],
+    /// A `rotate` or `recover` supersedes the open offers.
+    pub supersede: bool,
+    pub now: u64,
+}
+
 /// What [`Store::authenticate_first`] found of an append's first event to a stored log.
 enum First {
     /// It continues the stored head and carries the proof of the key the log lets sign it there.
@@ -281,10 +321,10 @@ impl Store {
         else {
             return Ok(false);
         };
-        let next = match db::stored_event(conn, scid, added)?.map(|e| e.op) {
-            Some(Op::Incept { next, .. }) => Some(next),
-            Some(Op::Rotate { next, .. }) => next,
-            _ => return Ok(false),
+        let Some(next) =
+            db::stored_event(conn, scid, added)?.and_then(|e| next_commitment_of(e.op))
+        else {
+            return Ok(false);
         };
         if event.prev.as_ref() != held.hash_at(seq - 1) || event.scid != *held.id() {
             return Ok(true);
@@ -431,7 +471,7 @@ impl Store {
     }
 }
 
-fn current_head(conn: &Connection, scid: &str) -> Result<SignedHead, ApiError> {
+pub(crate) fn current_head(conn: &Connection, scid: &str) -> Result<SignedHead, ApiError> {
     db::signed_head(conn, scid)?
         .ok_or_else(|| ApiError::internal(format!("log {scid} has no head")))
 }
@@ -531,6 +571,56 @@ impl Store {
             .ok_or_else(|| ApiError::internal("the append committed no head"))
     }
 
+    /// What an append writes after its events: the key index, the feed, the spent claims, the
+    /// superseded offers, the purges of what the events ended, the notices of pending events
+    /// that the new head ends (format 2), and the signed head. `chain` is the fold at the new
+    /// head `head`, `entries` the events just inserted. Every writer of events (the append route
+    /// and the sweep of pending events) runs it in the transaction that inserted them
+    /// (the one-transaction rule).
+    ///
+    /// `woken` gets the topics the append changes beyond its own (the inboxes that got a
+    /// notice); the caller wakes them once the transaction has committed.
+    #[cfg_attr(not(feature = "format-2"), allow(unused_variables, clippy::ptr_arg))]
+    pub(crate) fn record_append(
+        &self,
+        tx: &Connection,
+        chain: &KelChain,
+        entries: &[StoredEntry],
+        head: &Head,
+        recorded: Recorded<'_>,
+        woken: &mut Vec<Topic>,
+    ) -> Result<SignedHead, ApiError> {
+        let Recorded {
+            spends,
+            supersede,
+            now,
+        } = recorded;
+        let scid = chain.id();
+        db::put_keys(tx, chain.state())?;
+        for entry in entries {
+            tx.execute(
+                "INSERT INTO feed (scid, seq, hash) VALUES (?1, ?2, ?3)",
+                params![scid, to_sql(entry.seq)?, entry.hash],
+            )?;
+        }
+        for (offer, seq) in spends {
+            offers::spend(tx, scid, offer, *seq, now)?;
+        }
+        if supersede {
+            offers::supersede(tx, scid, now)?;
+        }
+        // The inboxes and requests of keys this append ended, and the messages of a rotated-out
+        // master, go with it.
+        let first_seq = entries.first().map_or(head.seq, |e| e.seq);
+        inbox::purge_ended(tx, chain.state(), first_seq, head.seq)?;
+        // A pending event that extends an older head can no longer be appended.
+        #[cfg(feature = "format-2")]
+        woken.extend(self.fail_stale_pending(tx, chain, now)?);
+        let signed = self.key.sign_head(scid, head.seq, &head.hash, now);
+        db::put_head(tx, &signed)?;
+        Ok(signed)
+    }
+
     /// The append, with event #0 of a new log admitted by `admission`. `None` for
     /// [`Admission::VouchCheck`], which commits nothing.
     fn append_admitted(
@@ -559,6 +649,8 @@ impl Store {
             ));
         }
         let events = events_of(body)?;
+        #[cfg(feature = "format-2")]
+        self.check_events_format_2(&events)?;
         let first = &events[0];
         // The length cap: no log grows past what the readers read.
         if first.seq.saturating_add(events.len() as u64) > MAX_LOG_EVENTS {
@@ -701,8 +793,9 @@ impl Store {
                     checked?;
                     spends.push((offer.clone(), event.seq));
                 }
-                (Op::Rotate { .. }, _) => supersede = true,
-                _ => {}
+                (Op::Rotate { .. } | Op::Recover { .. }, _) => supersede = true,
+                (Op::Incept { .. } | Op::Add { .. } | Op::Revoke { .. } | Op::Unlink { .. }, _)
+                | (Op::Guard { .. }, _) => {}
             }
         }
 
@@ -755,31 +848,24 @@ impl Store {
                 params![scid, to_sql(now)?, admitted_by],
             )?;
         }
-        db::put_keys(&tx, chain.state())?;
-        for entry in &entries {
-            tx.execute(
-                "INSERT INTO feed (scid, seq, hash) VALUES (?1, ?2, ?3)",
-                params![scid, to_sql(entry.seq)?, entry.hash],
-            )?;
-        }
-        for (offer, seq) in &spends {
-            offers::spend(&tx, scid, offer, *seq, now)?;
-        }
-        if supersede {
-            offers::supersede(&tx, scid, now)?;
-        }
-        // The inboxes and requests of keys this append ended, and the messages of a rotated-out
-        // master, go with it.
-        let first_seq = entries.first().map_or(head.seq, |e| e.seq);
-        inbox::purge_ended(&tx, chain.state(), first_seq, head.seq)?;
-        let signed = self.key.sign_head(scid, head.seq, &head.hash, now);
-        db::put_head(&tx, &signed)?;
+        let mut topics = vec![Topic::offers(scid)];
+        let signed = self.record_append(
+            &tx,
+            &chain,
+            &entries,
+            &head,
+            Recorded {
+                spends: &spends,
+                supersede,
+                now,
+            },
+            &mut topics,
+        )?;
         tx.commit()?;
         // The new head's fold, held before the database lock is released, so the next request
         // checks against it (a revoked key is refused at once) with no replay.
         self.held.put(scid, Arc::new(chain));
         drop(conn);
-        let mut topics = vec![Topic::offers(scid)];
         for event in &events {
             topics.extend(listed_keys(event).into_iter().map(Topic::key));
         }
@@ -810,6 +896,9 @@ impl Store {
     /// - The per-log fold budget (`check_fold_budget`): the old store enforced it at each append,
     ///   and the batches here are not its appends (a `rotate`-only append is exempt from it), so
     ///   a log it took could be refused. The length cap (`MAX_LOG_EVENTS`) stays: a reader limit.
+    /// - Format 2 is not skipped: every `recover` passes `verify_recover` against the guardians' logs the store holds
+    ///   (the checks a file cannot vouch for). The pending rows of the old store are written in
+    ///   the same transaction, with their times.
     /// - The freeze guard of a rival (`409 forked` for a non-`rotate` while the master current at
     ///   the head has a fork): the rivals are checked against the head of the whole log, not the
     ///   head they were filed against, so a later rotation would refuse a fork the old store took.
@@ -827,7 +916,10 @@ impl Store {
             note,
             created_at,
             head_time,
+            ..
         } = *log;
+        #[cfg(feature = "format-2")]
+        let pending = log.pending;
         if events.is_empty() || events.len() != appended_at.len() {
             return Err(ApiError::invalid(
                 "malformed",
@@ -944,6 +1036,11 @@ impl Store {
             chain = Some(staged);
         }
         let chain = chain.ok_or_else(|| ApiError::internal("no batch"))?;
+        #[cfg(feature = "format-2")]
+        {
+            self.check_import_format_2(&tx, &chain)?;
+            self.import_pending(&tx, scid, pending)?;
+        }
         let head = chain.head();
         let signed = self.key.sign_head(scid, head.seq, &head.hash, head_time);
         db::put_head(&tx, &signed)?;
@@ -1016,5 +1113,47 @@ impl Store {
     pub fn key_entry(&self, multikey: &str) -> Result<Option<KeyIndexEntry>, ApiError> {
         let conn = self.db.lock()?;
         db::key_entry(&conn, multikey)
+    }
+}
+
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+    use ad4m_identity_core::{GuardianPolicy, Op};
+
+    fn recover(next: &str) -> Op {
+        Op::Recover {
+            policy: GuardianPolicy {
+                guardians: Vec::new(),
+                threshold: 1,
+                delay_s: 0,
+                salt: String::new(),
+            },
+            new_master: "z6Mk".into(),
+            next: next.into(),
+            nonces: Vec::new(),
+            approvals: Vec::new(),
+            unlink: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_recover_adds_a_master_whose_next_commitment_the_fork_check_reads() {
+        assert_eq!(
+            next_commitment_of(recover("Qmnext")),
+            Some(Some("Qmnext".to_string()))
+        );
+        let rotate = Op::Rotate {
+            master: "z6Mk".into(),
+            salt: String::new(),
+            next: None,
+            unlink: Vec::new(),
+            recovery: None,
+        };
+        assert_eq!(next_commitment_of(rotate), Some(None));
+        let guard = Op::Guard {
+            recovery: "Qmpolicy".into(),
+        };
+        assert_eq!(next_commitment_of(guard), None);
     }
 }

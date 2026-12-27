@@ -8,6 +8,8 @@
 use std::path::Path;
 
 use ad4m_hash_chain::{encode_ed25519_multikey, encode_proof_value, Multikey};
+use ad4m_identity_core::inbox::{payload_signing_bytes, InboxBody, InboxError, InboxPayload};
+use ad4m_identity_core::link::SignedBy;
 use ad4m_identity_core::record::{sign_receipt, RecordError, RecordReceipt, SealedRecord};
 use ad4m_identity_core::{Head, HeadStatement};
 use ad4m_ldk::identity::SignedHead;
@@ -106,6 +108,33 @@ impl StoreKey {
             store,
             sig: encode_proof_value(&sig),
         }
+    }
+
+    /// A pending notice of the store to device key `to`, about the head `head` of the log: the
+    /// payload's `by` names this store key, and the signature covers `{to, body, sentAt, by}`
+    /// under the domain `coasys:inbox`. Readers check it with `check_notice` against the store
+    /// keys they trust.
+    pub fn sign_notice(
+        &self,
+        to: Multikey,
+        body: InboxBody,
+        sent_at: u64,
+        head: &Head,
+    ) -> Result<InboxPayload, InboxError> {
+        let by = SignedBy {
+            key_id: self.multikey(),
+            kel_seq: head.seq,
+            kel_hash: head.hash.clone(),
+        };
+        let bytes = payload_signing_bytes(&to, &body, sent_at, &by)?;
+        let sig = ed25519_dalek::Signer::sign(&self.key, &bytes).to_bytes();
+        Ok(InboxPayload {
+            to,
+            body,
+            sent_at,
+            by,
+            sig: encode_proof_value(&sig),
+        })
     }
 
     /// The receipt for the record write `sealed` of `scid` the store accepted at the log head `at`

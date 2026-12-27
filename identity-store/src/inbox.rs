@@ -14,7 +14,10 @@
 //! - **Joined** `<scid>/<keyId>`: written by the current master key of `scid` (`403 writer`
 //!   otherwise) to a device key valid at the head without the bot mark (`404` otherwise); at
 //!   most 16 messages; each lives 30 days, or the writer's shorter `ttl` (a longer one is cut
-//!   to 30 days). Read and acknowledged by a signed request of `keyId`.
+//!   to 30 days). Read and acknowledged by a signed request of `keyId`. With the feature
+//!   `format-2` the store itself also writes pending notices there (`STORE_WRITER`, see
+//!   `pending.rs`): they stay when the master rotates, do not count in the 16 messages, and an
+//!   address keeps the newest 8.
 //!
 //! Listing never deletes; an acknowledgement does. Messages go, in the transaction that ends
 //! them, when their offer leaves `open`, when the receiving key is revoked, and when a
@@ -71,8 +74,9 @@ fn check_room(
     now: u64,
 ) -> Result<(), ApiError> {
     let room = conn.query_row(
-        "SELECT COUNT(*), MIN(expires) FROM inbox WHERE address = ?1 AND scid = ?2 AND expires > ?3",
-        params![address, scid, to_sql(now)?],
+        "SELECT COUNT(*), MIN(expires) FROM inbox
+         WHERE address = ?1 AND scid = ?2 AND expires > ?3 AND writer_key IS NOT ?4",
+        params![address, scid, to_sql(now)?, STORE_WRITER],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     room_left(room, max, now)
@@ -165,9 +169,54 @@ pub(crate) fn purge_ended(
         }
     }
     let current = state.current_master().map(|m| m.id.as_str());
+    // The store's own notices stay: no master wrote them (`put_store_notice`).
     conn.execute(
-        "DELETE FROM inbox WHERE scid = ?1 AND key_id IS NOT NULL AND writer_key IS NOT ?2",
-        params![scid, current],
+        "DELETE FROM inbox WHERE scid = ?1 AND key_id IS NOT NULL AND writer_key IS NOT ?2
+         AND writer_key IS NOT ?3",
+        params![scid, current, STORE_WRITER],
+    )?;
+    Ok(())
+}
+
+/// The `writer_key` of a message the store itself writes: a pending notice (`pending.rs`). It
+/// names no master key, so a rotation does not purge it, and the room of the 16 messages a master
+/// may leave at an address does not count it.
+pub const STORE_WRITER: &str = "store";
+
+/// The most notices of the store one joined address keeps; a newer one pushes the oldest out.
+#[cfg(feature = "format-2")]
+pub(crate) const MAX_STORE_NOTICES: i64 = 8;
+
+/// Writes a notice of the store (`sealed` to the device's `enc` key) to the joined address of
+/// `key_id`, which lives until `expires`. Keeps the newest [`MAX_STORE_NOTICES`] of the
+/// address. The caller checked that the key is valid at the head and takes the write's
+/// transaction.
+#[cfg(feature = "format-2")]
+pub(crate) fn put_store_notice(
+    conn: &Connection,
+    scid: &str,
+    key_id: &str,
+    sealed: &str,
+    now: u64,
+    expires: u64,
+) -> Result<(), ApiError> {
+    let address = joined_address(scid, key_id);
+    conn.execute(
+        "DELETE FROM inbox WHERE address = ?1 AND writer_key = ?2 AND seq NOT IN
+           (SELECT seq FROM inbox WHERE address = ?1 AND writer_key = ?2
+            ORDER BY seq DESC LIMIT ?3)",
+        params![address, STORE_WRITER, MAX_STORE_NOTICES - 1],
+    )?;
+    insert(
+        conn,
+        &address,
+        scid,
+        Some(key_id),
+        None,
+        STORE_WRITER,
+        sealed,
+        now,
+        expires,
     )?;
     Ok(())
 }
@@ -443,6 +492,9 @@ impl Store {
             let writer_key: String = r.get(6)?;
             let writer = match (key_id, offer_id) {
                 (_, Some(offer_id)) => InboxWriter::Offer { scid, offer_id },
+                _ if writer_key == STORE_WRITER => InboxWriter::Store {
+                    key: self.key.multikey(),
+                },
                 _ => InboxWriter::Master {
                     scid,
                     key_id: writer_key,

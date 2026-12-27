@@ -13,6 +13,7 @@ use ts_rs::TS;
 use crate::agent::capabilities::*;
 use crate::agent::{create_signed_expression, AgentContext};
 use crate::neighbourhoods::{self, install_neighbourhood_with_context};
+use crate::perspectives::admission::{AdmissionOutcome, AdmissionRule};
 use crate::types::domain::Perspective as DomainPerspective;
 use crate::types::prefixes;
 use crate::types::*;
@@ -198,6 +199,37 @@ async fn send_signal(params: Value, ctx: Arc<RequestContext>) -> Result<Value, W
     Ok(Value::Bool(true))
 }
 
+/// `neighbourhood.setAdmissionRule`: the creator's rule for who may join.
+async fn set_admission_rule(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: NeighbourhoodAdmissionRuleParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let perspective_instance = guarded_perspective(&params).await?;
+    perspective_instance
+        .set_admission_rule(body.rule, &ctx.acts_as())
+        .await?;
+    Ok(Value::Bool(true))
+}
+
+/// `neighbourhood.admissionRule`: the rule this executor derives from the links it holds, or
+/// `null` while none has arrived.
+async fn admission_rule(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let perspective_instance = guarded_perspective(&params).await?;
+    let standing = perspective_instance.admission_standing().await?;
+    Ok(serde_json::to_value(standing.rule)?)
+}
+
+/// `neighbourhood.requestAdmission`: asks the members to count the caller in, with the
+/// credentials the app passes.
+async fn request_admission(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let body: NeighbourhoodRequestAdmissionParams = serde_json::from_value(params.clone())
+        .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
+    let perspective_instance = guarded_perspective(&params).await?;
+    let outcome = perspective_instance
+        .request_admission(&ctx.acts_as(), body.vrcs)
+        .await?;
+    Ok(serde_json::to_value(outcome)?)
+}
+
 async fn set_online_status(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
     let body: SetOnlineStatusRequest = serde_json::from_value(params.clone())
         .map_err(|e| WsRpcError::bad_request(format!("Invalid params: {}", e)))?;
@@ -288,6 +320,23 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::perspective(neighbourhood_update));
     map.method::<NeighbourhoodSignalParams, bool>("neighbourhood.sendSignal", send_signal)
         .guard(Guard::perspective(neighbourhood_update));
+    map.method::<NeighbourhoodAdmissionRuleParams, bool>(
+        "neighbourhood.setAdmissionRule",
+        set_admission_rule,
+    )
+    .guard(Guard::perspective(neighbourhood_update));
+    map.method::<NeighbourhoodUuidParams, Option<AdmissionRule>>(
+        "neighbourhood.admissionRule",
+        admission_rule,
+    )
+    .read()
+    .guard(Guard::perspective(neighbourhood_read));
+    map.method::<NeighbourhoodRequestAdmissionParams, AdmissionOutcome>(
+        "neighbourhood.requestAdmission",
+        request_admission,
+    )
+    .long()
+    .guard(Guard::perspective(neighbourhood_update));
     map.method::<NeighbourhoodOnlineStatusParams, bool>(
         "neighbourhood.setOnlineStatus",
         set_online_status,
@@ -332,6 +381,24 @@ pub enum NeighbourhoodPerspectivePayload {
 #[ts(export)]
 pub struct NeighbourhoodSignedPerspective {
     pub links: Vec<LinkExpressionInput>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NeighbourhoodAdmissionRuleParams {
+    pub uuid: String,
+    pub rule: AdmissionRule,
+}
+
+/// `neighbourhood.requestAdmission`: `vrcs` are the caller's relationship credentials, as the
+/// client's `vouch::credentials` reads them from the private record. An open rule needs none.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NeighbourhoodRequestAdmissionParams {
+    pub uuid: String,
+    pub vrcs: Vec<crate::identity::types::Vrc>,
 }
 
 #[derive(Deserialize, TS)]

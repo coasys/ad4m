@@ -45,6 +45,9 @@ pub const JOINED_TTL_S: u64 = 30 * 86_400;
 /// A master key waits up to 24 hours: it is the one secret the inbox carries that does not
 /// expire by itself.
 pub const MASTER_TTL_S: u64 = 86_400;
+/// A relationship message waits up to 1 hour: the exchange happens between two people who are
+/// together.
+pub const VRC_TTL_S: u64 = 3_600;
 /// The longest sealed text (base64url) the store keeps.
 pub const MAX_SEALED_BYTES: usize = 8 * 1024;
 /// Pre-join messages per writing identity at one address, and per offer over every address.
@@ -105,6 +108,8 @@ pub enum InboxError {
     Master(u32),
     #[error("the message is older than its kind lives")]
     Expired,
+    #[error("a pending notice is written by the identity store: read it with check_notice")]
+    Notice,
     #[error("{0}")]
     Domain(#[from] DomainError),
 }
@@ -122,6 +127,7 @@ impl InboxError {
             InboxError::Ticket(_) => "ticket",
             InboxError::Master(_) => "master",
             InboxError::Expired => "expired",
+            InboxError::Notice => "notice",
             InboxError::Domain(_) => "domain",
         }
     }
@@ -206,6 +212,47 @@ pub enum InboxBody {
         /// The Ed25519 secret of that master key, 32 bytes, base58btc.
         secret: MasterSecret,
     },
+    /// A notice from the identity store that a `guard` or a `recover` of the identity changed
+    /// its state in the store's pending table. The store holds no master key: it signs the
+    /// payload with its store key (`by.key_id` is that key, `by.kel_seq` and `by.kel_hash` the
+    /// head the notice speaks about). A device reads it with [`check_notice`] against the store
+    /// keys it trusts, shows it, and learns the truth from the store's list of pending events,
+    /// never from the notice alone.
+    #[serde(rename_all = "camelCase")]
+    PendingNotice {
+        /// The identity, bare.
+        scid: String,
+        /// The pending event: the hash of the event.
+        id: String,
+        /// `guard` or `recover`.
+        kind: String,
+        /// `pending`, `appended`, `cancelled` or `failed`.
+        state: String,
+        /// When the store appends the event, in unix milliseconds.
+        due_at_ms: u64,
+    },
+    /// A relationship credential's half, signed by its proposer, for the other end to sign. The
+    /// sender is another identity: the payload's `by` names a device key of the sender, not a
+    /// master key of the recipient (checked by [`check_vrc_payload`]).
+    VrcProposal(Box<crate::vrc::VrcProposal>),
+    /// The relationship credential both ends signed, sent back to the proposer.
+    VrcAccept { vrc: Box<crate::vrc::Vrc> },
+    /// "Who in this context do you know?", from a contact (`from`, a DID). Signed by a device key
+    /// of the sender, as the relationship messages are ([`crate::discovery`]).
+    DiscoveryAsk {
+        from: String,
+        ask: crate::discovery::DiscoveryAsk,
+    },
+    /// The introductions that came back for an ask, each sealed to the asker.
+    DiscoveryAnswer {
+        from: String,
+        answer: crate::discovery::DiscoveryAnswer,
+    },
+    /// The way back a hop seals to its own device: `from` is the hop itself.
+    DiscoveryRoute {
+        from: String,
+        route: crate::discovery::DiscoveryRoute,
+    },
 }
 
 impl InboxBody {
@@ -215,6 +262,11 @@ impl InboxBody {
         match self {
             InboxBody::OfferTicket(_) => JOINED_TTL_S,
             InboxBody::Master { .. } => MASTER_TTL_S,
+            InboxBody::PendingNotice { .. } => JOINED_TTL_S,
+            InboxBody::VrcProposal(_) | InboxBody::VrcAccept { .. } => VRC_TTL_S,
+            InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. } => crate::discovery::DISCOVERY_TTL_S,
         }
     }
 }
@@ -263,6 +315,37 @@ impl fmt::Debug for InboxBody {
                 .field("did", did)
                 .field("index", index)
                 .finish_non_exhaustive(),
+            InboxBody::PendingNotice {
+                scid,
+                id,
+                kind,
+                state,
+                due_at_ms,
+            } => f
+                .debug_struct("PendingNotice")
+                .field("scid", scid)
+                .field("id", id)
+                .field("kind", kind)
+                .field("state", state)
+                .field("due_at_ms", due_at_ms)
+                .finish(),
+            InboxBody::VrcProposal(p) => f.debug_tuple("VrcProposal").field(p).finish(),
+            InboxBody::VrcAccept { vrc } => f.debug_struct("VrcAccept").field("vrc", vrc).finish(),
+            InboxBody::DiscoveryAsk { from, ask } => f
+                .debug_struct("DiscoveryAsk")
+                .field("from", from)
+                .field("ask", ask)
+                .finish(),
+            InboxBody::DiscoveryAnswer { from, answer } => f
+                .debug_struct("DiscoveryAnswer")
+                .field("from", from)
+                .field("answer", answer)
+                .finish(),
+            InboxBody::DiscoveryRoute { from, route } => f
+                .debug_struct("DiscoveryRoute")
+                .field("from", from)
+                .field("route", route)
+                .finish(),
         }
     }
 }
@@ -384,6 +467,8 @@ pub fn open(
     serde_json::from_slice(&bytes).map_err(|e| malformed(e.to_string()))
 }
 
+const NOT_MASTER_SIGNED: &str = "a relationship or discovery message is not signed by a master key: use check_vrc_payload or check_discovery_payload";
+
 /// What a device does with a payload that passed [`check_payload`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Accept {
@@ -420,6 +505,19 @@ pub fn check_payload(
     }
     if p.sent_at.saturating_add(p.body.ttl_s()) < now {
         return Err(InboxError::Expired);
+    }
+    if matches!(p.body, InboxBody::PendingNotice { .. }) {
+        return Err(InboxError::Notice);
+    }
+    if matches!(
+        p.body,
+        InboxBody::VrcProposal(_)
+            | InboxBody::VrcAccept { .. }
+            | InboxBody::DiscoveryAsk { .. }
+            | InboxBody::DiscoveryAnswer { .. }
+            | InboxBody::DiscoveryRoute { .. }
+    ) {
+        return Err(malformed(NOT_MASTER_SIGNED));
     }
     // Before the master lookup: a log that is behind may not hold the signing master yet.
     if p.by.kel_seq > chain.head().seq {
@@ -468,7 +566,121 @@ pub fn check_payload(
                 Accept::Stale
             })
         }
+        InboxBody::PendingNotice { .. } => Err(InboxError::Notice),
+        InboxBody::VrcProposal(_)
+        | InboxBody::VrcAccept { .. }
+        | InboxBody::DiscoveryAsk { .. }
+        | InboxBody::DiscoveryAnswer { .. }
+        | InboxBody::DiscoveryRoute { .. } => Err(malformed(NOT_MASTER_SIGNED)),
     }
+}
+
+/// The checks of a store's pending notice: `to` is `me`, `sentAt` is at most the notice's
+/// [`InboxBody::ttl_s`] before `now`, `by.key_id` is one of `store_keys` (the store keys the
+/// device trusts, `identity.storeKeys`), and its signature verifies over
+/// [`payload_signing_bytes`]. A device with no trusted store key refuses every notice. The notice
+/// is still only a hint: the device reads the store's pending list and checks it against the log.
+/// Any other body is refused as `Malformed`.
+pub fn check_notice(
+    p: &InboxPayload,
+    me: &str,
+    store_keys: &[Multikey],
+    now: u64,
+) -> Result<(), InboxError> {
+    if !matches!(p.body, InboxBody::PendingNotice { .. }) {
+        return Err(malformed("the message is not a pending notice"));
+    }
+    if p.to != me {
+        return Err(InboxError::Recipient);
+    }
+    if p.sent_at.saturating_add(p.body.ttl_s()) < now {
+        return Err(InboxError::Expired);
+    }
+    if !store_keys.iter().any(|k| k == &p.by.key_id) {
+        return Err(InboxError::Signer);
+    }
+    let sig = decode_proof_value(&p.sig).ok_or(InboxError::Signature)?;
+    let signed = json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by });
+    if !verify_signed(INBOX_DOMAIN, &signed, &p.by.key_id, &sig) {
+        return Err(InboxError::Signature);
+    }
+    Ok(())
+}
+
+/// What a device does with a relationship message that passed [`check_vrc_payload`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VrcMessage {
+    /// The other end proposes: check the nonce against the offer, sign, answer with `VrcAccept`.
+    Proposal(Box<crate::vrc::VrcProposal>),
+    /// The other end signed: store the credential.
+    Accept(Box<crate::vrc::Vrc>),
+}
+
+/// A relationship message's checks: `to` is `me` (the recipient device's signing key), `me_did`
+/// is one end of the terms, `sentAt` is at most [`VRC_TTL_S`] before `now`, the body checks
+/// ([`crate::vrc::check_proposal`] for the proposer's end, [`crate::vrc::check_vrc`] for both),
+/// and the payload's `by` names the sender's end key at the log head it signed at, with a
+/// signature under `coasys:inbox`. `by.kel_seq` is not read: a device key's position in the log
+/// is the head hash the terms already carry.
+pub fn check_vrc_payload<L: crate::lookup::LogLookup + ?Sized>(
+    p: &InboxPayload,
+    me: &str,
+    me_did: &str,
+    lookup: &L,
+    now: u64,
+) -> Result<VrcMessage, InboxError> {
+    use crate::vrc::{check_proposal, check_vrc, End};
+    if p.to != me {
+        return Err(InboxError::Recipient);
+    }
+    if p.sent_at.saturating_add(p.body.ttl_s()) < now {
+        return Err(InboxError::Expired);
+    }
+    let now_ms = now.saturating_mul(1000);
+    let (sender_did, sender_end, message) = match &p.body {
+        InboxBody::VrcProposal(proposal) => {
+            if proposal.terms.end_of(me_did) != Some(proposal.end.other()) {
+                return Err(InboxError::Recipient);
+            }
+            check_proposal(proposal, lookup, now_ms).map_err(|e| malformed(e.to_string()))?;
+            (
+                proposal.terms.did(proposal.end).to_string(),
+                proposal.end,
+                VrcMessage::Proposal(proposal.clone()),
+            )
+        }
+        InboxBody::VrcAccept { vrc } => {
+            let mine = vrc.terms().end_of(me_did).ok_or(InboxError::Recipient)?;
+            check_vrc(vrc, lookup, now_ms).map_err(|e| malformed(e.to_string()))?;
+            let end: End = mine.other();
+            (
+                vrc.terms().did(end).to_string(),
+                end,
+                VrcMessage::Accept(vrc.clone()),
+            )
+        }
+        _ => return Err(malformed("not a relationship message")),
+    };
+    let terms = match &message {
+        VrcMessage::Proposal(p) => p.terms.clone(),
+        VrcMessage::Accept(v) => v.terms(),
+    };
+    if p.by.key_id != terms.key_id(sender_end) {
+        return Err(InboxError::Signer);
+    }
+    let sign = match lookup
+        .key_listed(&sender_did, &p.by.key_id, Some(&p.by.kel_hash))
+        .map_err(|_| InboxError::Signer)?
+    {
+        crate::lookup::KeyListing::Valid { sign, .. } => sign,
+        _ => return Err(InboxError::Signer),
+    };
+    let sig = decode_proof_value(&p.sig).ok_or(InboxError::Signature)?;
+    let signed = WipedJson(json!({ "to": p.to, "body": p.body, "sentAt": p.sent_at, "by": p.by }));
+    if !verify_secret_signed(INBOX_DOMAIN, signed, &sign, &sig) {
+        return Err(InboxError::Signature);
+    }
+    Ok(message)
 }
 
 fn check_ticket(

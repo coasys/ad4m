@@ -16,6 +16,11 @@
 //! does not verify is not imported: the log is, `vouched` stays false, and `identity-store:`
 //! names the scid on stderr. Set `VOUCH_KEYS` for the `import` run to keep the notes.
 //!
+//! With the feature `format-2`, a line also carries the `pending` rows of the identity
+//! (`ExportedPending`, with their times). A log with a `recover` needs the logs of its guardians: a line they refuse
+//! for a missing guardian log is tried again after the whole input, so the order of the lines
+//! does not matter.
+//!
 //! Not exported: inbox messages, requests, open offers and claims (short-lived: senders send
 //! again), the rate-limit buckets and nonces, and the head key file (the operator keeps it:
 //! the imported heads and the record receipts are signed by that key, so the new store must run
@@ -87,6 +92,11 @@ pub struct ExportedIdentity {
     pub private_record: Option<SealedRecord>,
     /// The old store's receipt of `private_record`; present exactly when the record is.
     pub private_receipt: Option<RecordReceipt>,
+    /// The log's pending events, with their states and times (key log format 2). Absent when
+    /// the log has none.
+    #[cfg(feature = "format-2")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<crate::pending::ExportedPending>,
 }
 
 /// One `did:key` agent record: it belongs to no identity, so it has a line of its own.
@@ -271,6 +281,8 @@ fn identity_of(
         agent_record,
         private_record,
         private_receipt,
+        #[cfg(feature = "format-2")]
+        pending: crate::pending::export_pending(conn, scid)?,
     })
 }
 
@@ -285,6 +297,8 @@ pub(crate) struct LogImport<'a> {
     pub note: Option<&'a VouchNote>,
     pub created_at: u64,
     pub head_time: u64,
+    #[cfg(feature = "format-2")]
+    pub pending: &'a [crate::pending::ExportedPending],
 }
 
 /// What an import did.
@@ -325,7 +339,10 @@ fn import_identity(store: &Store, line: ExportedIdentity) -> Result<(), ApiError
         agent_record,
         private_record,
         private_receipt,
+        ..
     } = line;
+    #[cfg(feature = "format-2")]
+    let pending = line.pending;
     let events = events
         .iter()
         .map(|e| event_of(e))
@@ -353,6 +370,8 @@ fn import_identity(store: &Store, line: ExportedIdentity) -> Result<(), ApiError
         note: note.as_ref(),
         created_at,
         head_time,
+        #[cfg(feature = "format-2")]
+        pending: &pending,
     })?;
     if let Some(record) = &agent_record {
         store.import_agent(record)?;
@@ -388,7 +407,11 @@ fn import_key_agent(store: &Store, line: ExportedKeyAgent) -> Result<(), ApiErro
 }
 
 /// Reads NDJSON from `input` into `store` and reports each failed line on `errors`, with the
-/// scid, and goes on with the next: the lines are independent. `Err` only when the input or
+/// scid, and goes on with the next: the lines are independent, with one exception. A log with a
+/// `recover` needs the logs of its guardians in the store (the `recover` is checked again, see
+/// [`Store::import_log`]), and the file may hold a guardian's line after it. A line refused for
+/// that reason only waits until the end of the input and is tried again, as long as each round
+/// imports one more; a line still refused then is reported. `Err` only when the input or
 /// `errors` cannot be read or written.
 pub fn import(
     store: &Store,
@@ -401,6 +424,17 @@ pub fn import(
         #[serde(rename = "agentRecord")]
         agent_record: Option<serde::de::IgnoredAny>,
     }
+    fn report(
+        errors: &mut impl Write,
+        summary: &mut ImportSummary,
+        name: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        summary.failed += 1;
+        writeln!(errors, "identity-store: import: {name}: {message}").map_err(|e| e.to_string())
+    }
+    // The lines that wait for a guardian's log: the scid, the line and the refusal.
+    let mut waiting: Vec<(String, String, String)> = Vec::new();
     let mut summary = ImportSummary::default();
     for (n, line) in input.lines().enumerate() {
         let line = line.map_err(|e| format!("reading line {}: {e}", n + 1))?;
@@ -412,9 +446,17 @@ pub fn import(
             Ok(Kind {
                 scid: Some(scid), ..
             }) => {
-                let result = serde_json::from_str::<ExportedIdentity>(&line)
-                    .map_err(|e| format!("malformed identity: {e}"))
-                    .and_then(|l| import_identity(store, l).map_err(|e| describe(&e)));
+                let result = match serde_json::from_str::<ExportedIdentity>(&line) {
+                    Err(e) => Err(format!("malformed identity: {e}")),
+                    Ok(l) => match import_identity(store, l) {
+                        Ok(()) => Ok(()),
+                        Err(e) if guardian_log_missing(&e) => {
+                            waiting.push((scid, line, describe(&e)));
+                            continue;
+                        }
+                        Err(e) => Err(describe(&e)),
+                    },
+                };
                 if result.is_ok() {
                     summary.identities += 1;
                 }
@@ -438,10 +480,40 @@ pub fn import(
             ),
         };
         if let Err(message) = result {
-            summary.failed += 1;
-            writeln!(errors, "identity-store: import: {name}: {message}")
-                .map_err(|e| e.to_string())?;
+            report(errors, &mut summary, &name, &message)?;
         }
     }
+    while !waiting.is_empty() {
+        let before = waiting.len();
+        let mut again = Vec::new();
+        for (scid, line, _) in std::mem::take(&mut waiting) {
+            let name = format!("scid {scid}");
+            match serde_json::from_str::<ExportedIdentity>(&line) {
+                Err(e) => report(
+                    errors,
+                    &mut summary,
+                    &name,
+                    &format!("malformed identity: {e}"),
+                )?,
+                Ok(l) => match import_identity(store, l) {
+                    Ok(()) => summary.identities += 1,
+                    Err(e) if guardian_log_missing(&e) => again.push((scid, line, describe(&e))),
+                    Err(e) => report(errors, &mut summary, &name, &describe(&e))?,
+                },
+            }
+        }
+        if again.len() == before {
+            for (scid, _, refusal) in again {
+                report(errors, &mut summary, &format!("scid {scid}"), &refusal)?;
+            }
+            break;
+        }
+        waiting = again;
+    }
     Ok(summary)
+}
+
+/// Whether `e` refuses a `recover` because the store holds no log of one of its guardians.
+fn guardian_log_missing(e: &ApiError) -> bool {
+    e.body["error"] == "GuardianLogUnavailable"
 }

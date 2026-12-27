@@ -73,7 +73,7 @@ pub fn router(store: Arc<Store>) -> Router {
                 .allow_origin(AllowOrigin::any())
                 .allow_methods([Method::GET]),
         );
-    Router::new()
+    let app = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/pow", get(pow_params))
         .route("/v1/logs/{scid}/events", post(append))
@@ -97,8 +97,15 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/v1/private/{scid}", get(get_record).put(put_record))
         .route("/v1/requests/{scid}", post(post_request).get(list_requests))
         .route("/v1/requests/{scid}/{id}", delete(delete_request))
-        .route("/v1/feed", get(feed))
-        .layer(cors)
+        .route("/v1/feed", get(feed));
+    #[cfg(feature = "format-2")]
+    let app = app
+        .route(
+            "/v1/logs/{scid}/pending",
+            post(post_pending).get(list_pending),
+        )
+        .route("/v1/logs/{scid}/pending/{id}/cancel", post(cancel_pending));
+    app.layer(cors)
         .merge(public_reads)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(store)
@@ -157,11 +164,17 @@ fn ok(value: impl serde::Serialize) -> Answer {
     Ok(Json(value).into_response())
 }
 
-async fn health() -> Answer {
+/// The store's version and interface number, and the delays a client shows a person before it
+/// asks for them: how long a change waits (`changeDelayS`) and the range a `recover` may name
+/// (`minRecoverDelayS`, `maxRecoverDelayS`).
+async fn health(State(store): Shared) -> Answer {
     ok(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": ad4m_ldk::identity::STORE_PROTOCOL,
+        "changeDelayS": store.settings.change_delay_s,
+        "minRecoverDelayS": store.settings.min_recover_delay_s,
+        "maxRecoverDelayS": store.settings.max_recover_delay_s,
     }))
 }
 
@@ -224,6 +237,45 @@ async fn append(
     let req: AppendRequest = json_body(&bytes)?;
     let head = store.append(&scid, &req, &bytes).await?;
     ok(json!({ "head": head }))
+}
+
+/// `POST /v1/logs/{scid}/pending`: a `guard` or `recover` waits in the store (`pending.rs`).
+#[cfg(feature = "format-2")]
+async fn post_pending(
+    State(store): Shared,
+    Path(scid): Path<String>,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Answer {
+    let bytes = body(bytes)?;
+    let pending = store.accept_pending(&scid, &bytes)?;
+    Ok((StatusCode::ACCEPTED, Json(pending)).into_response())
+}
+
+/// `GET /v1/logs/{scid}/pending`: the pending events of the identity, to a signed request by
+/// any of its keys.
+#[cfg(feature = "format-2")]
+async fn list_pending(
+    State(store): Shared,
+    Path(scid): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Answer {
+    ok(store.list_pending(&scid, &incoming(&headers, &method, &uri, &[]))?)
+}
+
+/// `POST /v1/logs/{scid}/pending/{id}/cancel`: the current master key cancels a pending event.
+#[cfg(feature = "format-2")]
+async fn cancel_pending(
+    State(store): Shared,
+    Path((scid, id)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Answer {
+    let bytes = body(bytes)?;
+    ok(store.cancel_pending(&scid, &id, &incoming(&headers, &method, &uri, &bytes))?)
 }
 
 async fn head(State(store): Shared, Path(scid): Path<String>) -> Answer {

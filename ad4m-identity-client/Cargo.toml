@@ -18,6 +18,8 @@ ws = ["dep:ad4m-client"]
 # executor of its own (the phone). No transport of its own: the surface supplies `HttpClient`,
 # the device-key signer and the enc-key opener.
 store = []
+# Reads and writes key log format 2 (guardians, `recover`). Spike; see `ad4m-identity-core`.
+format-2 = ["ad4m-identity-core/format-2"]
 
 [[example]]
 name = "holder"
@@ -25,6 +27,10 @@ required-features = ["ws", "test-vault"]
 
 [[test]]
 name = "store"
+required-features = ["store"]
+
+[[test]]
+name = "recovery"
 required-features = ["store"]
 
 [[test]]
@@ -55,7 +61,8 @@ getrandom = { version = "0.2.17", features = ["js"] }
 ad4m-identity-client = { path = ".", features = ["test-vault"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-identity-store = { path = "../identity-store" }
+# `format-2` and `test-clock`: the recovery tests run guardians and a store whose clock they move.
+identity-store = { path = "../identity-store", features = ["format-2", "test-clock"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1.5"

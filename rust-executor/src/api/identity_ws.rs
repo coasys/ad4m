@@ -16,15 +16,21 @@ use crate::agent::capabilities::{
 };
 use crate::agent::AgentContext;
 use crate::identity::types::{
-    AcceptJoinParams, CancelJoinParams, ClaimOfferParams, ClaimOfferResult, CosignInceptParams,
-    DeleteRequestParams, DeviceKeys, DeviceRequest, DeviceView, DidResolutionResult,
-    EndPreparedParams, HolderFact, IdentityLog, IdentityStatus, InboxAckParams, InboxEntry,
-    InboxPutParams, InboxStored, JoinAccepted, JoinCancelled, JoinStatus, JoinStatusParams,
-    KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened, OffersParams, OpenOfferParams,
-    PostRequestParams, PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams,
-    RecordKey, RecordParams, RecordPutParams, RecordStored, RequestPosted, RequestsParams,
-    ResetLogParams, ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead,
-    StoredRecord, UnwrapRecordKeyParams,
+    AcceptJoinParams, ApprovalRequest, CancelJoinParams, CancelPendingParams, ClaimOfferParams,
+    ClaimOfferResult, CosignInceptParams, DeleteRequestParams, DeviceKeys, DeviceRequest,
+    DeviceView, DidResolutionResult, EndPreparedParams, HolderFact, IdentityLog, IdentityStatus,
+    InboxAckParams, InboxEntry, InboxPutParams, InboxStored, JoinAccepted, JoinCancelled,
+    JoinStatus, JoinStatusParams, KeyOwner, KeyOwnerParams, LogParams, OfferListing, OfferOpened,
+    OffersParams, OpenOfferParams, PendingChange, PostPendingParams, PostRequestParams,
+    PrepareDeviceParams, PreparedDevice, PreparedEnded, PublishParams, RecordKey, RecordParams,
+    RecordPutParams, RecordStored, RecoveryApproval, RequestPosted, RequestsParams, ResetLogParams,
+    ResolveParams, SealedInboxMessage, SignHolderFactParams, SignedHead, StoredRecord,
+    UnwrapRecordKeyParams, VrcCheckParams, VrcOffer, VrcProposeParams, VrcReceiveParams,
+    VrcReceived, VrcSealed, VrcVerdict,
+};
+use crate::identity::types::{
+    DiscoveryAskParams, DiscoveryAsked, DiscoveryConsent, DiscoveryOpenAsk, DiscoveryReceiveParams,
+    DiscoveryReceived,
 };
 use crate::types::RequestContext;
 
@@ -386,6 +392,120 @@ async fn custody_status(_params: Value, ctx: Arc<RequestContext>) -> Result<Valu
     answer(crate::identity::custody::main_device_keys()?)
 }
 
+/// `identity.pending`: this agent's identity's events that wait in the store.
+async fn pending(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(crate::identity::service()?.pending(&ctx.acts_as()).await?)
+}
+
+/// `identity.postPending`: the store gets a `guard` or `recover` to hold.
+async fn post_pending(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: PostPendingParams = parse(params)?;
+    answer(crate::identity::service()?.post_pending(p.event).await?)
+}
+
+/// `identity.cancelPending`: the store gets the master key's cancel request as signed.
+async fn cancel_pending(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: CancelPendingParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .cancel_pending(&p.id, &p.request)
+            .await?,
+    )
+}
+
+/// `identity.vrcOffer`: an offer for a relationship credential, for this agent's device key.
+async fn vrc_offer(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(
+        crate::identity::service()?
+            .vrc_offer(&ctx.acts_as())
+            .await?,
+    )
+}
+
+/// `identity.approveRecovery`: the main agent's device key approves another identity's
+/// `recover`. The person at this computer decides, so only the operator on this machine.
+async fn approve_recovery(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: ApprovalRequest = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .approve_recovery(&AgentContext::main_agent(), &p)
+            .await?,
+    )
+}
+
+/// `identity.vrcPropose`: the sealed proposal for another person's offer.
+async fn vrc_propose(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: VrcProposeParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .vrc_propose(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.vrcReceive`: opens a sealed relationship message and stores its credential.
+async fn vrc_receive(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: VrcReceiveParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .vrc_receive(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.vrcCheck`: a credential against the logs of both its identities.
+async fn vrc_check(params: Value, _ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: VrcCheckParams = parse(params)?;
+    answer(crate::identity::service()?.vrc_check(&p).await?)
+}
+
+/// `identity.discoveryConsent`: what this person lets contacts' asks do, by context.
+async fn discovery_consent(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(
+        crate::identity::service()?
+            .discovery_consents(&ctx.acts_as())
+            .await?,
+    )
+}
+
+/// `identity.discoverySetConsent`: turns `relay` and `introduce` on or off for one context.
+async fn discovery_set_consent(
+    params: Value,
+    ctx: Arc<RequestContext>,
+) -> Result<Value, WsRpcError> {
+    let p: DiscoveryConsent = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .discovery_set_consent(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.discoveryAsk`: asks each contact of a context who they know.
+async fn discovery_ask(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: DiscoveryAskParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .discovery_ask(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.discoveryReceive`: opens a sealed discovery message and answers it as consent allows.
+async fn discovery_receive(params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    let p: DiscoveryReceiveParams = parse(params)?;
+    answer(
+        crate::identity::service()?
+            .discovery_receive(&ctx.acts_as(), &p)
+            .await?,
+    )
+}
+
+/// `identity.discoveryAsks`: the asks of this agent that wait for answers.
+async fn discovery_asks(_params: Value, ctx: Arc<RequestContext>) -> Result<Value, WsRpcError> {
+    answer(crate::identity::service()?.discovery_asks(&ctx.acts_as())?)
+}
+
 /// The `identity.*` methods and their guards.
 pub fn register_ws_handlers(map: &mut HandlerMap) {
     // This agent's identity: a key log is public, the agent's own status is its session's.
@@ -506,6 +626,20 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
     map.method::<DeleteRequestParams, bool>("identity.deleteRequest", delete_request)
         .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // The events that wait in the store (format 2): a read for the agent's own session; a post
+    // and a cancel carry their own authority (the store checks the event, the master key signs
+    // the cancel), as `identity.inboxPut` does.
+    map.method::<NoParams, Vec<PendingChange>>("identity.pending", pending)
+        .read()
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
+    map.method::<PostPendingParams, PendingChange>("identity.postPending", post_pending)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<CancelPendingParams, PendingChange>("identity.cancelPending", cancel_pending)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    // A guardian's approval of someone's recovery: the operator on this machine only.
+    map.method::<ApprovalRequest, RecoveryApproval>("identity.approveRecovery", approve_recovery)
+        .local_only()
+        .guard(Guard::Operator);
     // A new main key for this executor: only on this machine, never from a network session.
     map.method::<NoParams, DeviceKeys>("identity.rekey", rekey)
         .local_only()
@@ -517,6 +651,39 @@ pub fn register_ws_handlers(map: &mut HandlerMap) {
         .read()
         .local_only()
         .guard(Guard::Operator);
+    // Relationship credentials: the exchange signs with this device's key and keeps nothing (the
+    // app writes the credential to the private record), so only the person (or the operator)
+    // makes one; an app on the main agent does not. A check reads public logs and no secret.
+    map.method::<NoParams, VrcOffer>("identity.vrcOffer", vrc_offer)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<VrcProposeParams, VrcSealed>("identity.vrcPropose", vrc_propose)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<VrcReceiveParams, VrcReceived>("identity.vrcReceive", vrc_receive)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<VrcCheckParams, VrcVerdict>("identity.vrcCheck", vrc_check)
+        .read()
+        .guard(Guard::Cap(AGENT_READ_CAPABILITY.clone()));
+    // Discovery by trust: asking and answering sign with this device's key and use the
+    // credentials the app passes, and the consent is the person's, so these follow the
+    // credential calls.
+    map.method::<DiscoveryAskParams, DiscoveryAsked>("identity.discoveryAsk", discovery_ask)
+        .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<DiscoveryReceiveParams, DiscoveryReceived>(
+        "identity.discoveryReceive",
+        discovery_receive,
+    )
+    .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<DiscoveryConsent, DiscoveryConsent>(
+        "identity.discoverySetConsent",
+        discovery_set_consent,
+    )
+    .guard(Guard::UserOrOperator(AGENT_UPDATE_CAPABILITY.clone()));
+    map.method::<NoParams, Vec<DiscoveryConsent>>("identity.discoveryConsent", discovery_consent)
+        .read()
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
+    map.method::<NoParams, Vec<DiscoveryOpenAsk>>("identity.discoveryAsks", discovery_asks)
+        .read()
+        .guard(Guard::UserOrOperator(AGENT_READ_CAPABILITY.clone()));
 }
 
 #[cfg(test)]
@@ -602,7 +769,12 @@ mod tests {
         let user_or_operator = |c: &Capability| format!("{:?}", Guard::UserOrOperator(c.clone()));
         let expected = [
             ("identity.acceptJoin", format!("{:?}", Guard::Operator)),
+            ("identity.approveRecovery", format!("{:?}", Guard::Operator)),
             ("identity.cancelJoin", format!("{:?}", Guard::Operator)),
+            (
+                "identity.cancelPending",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             (
                 "identity.claimOffer",
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
@@ -617,6 +789,26 @@ mod tests {
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
             ),
             ("identity.devices", cap(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.discoveryAsk",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.discoveryAsks",
+                user_or_operator(&AGENT_READ_CAPABILITY),
+            ),
+            (
+                "identity.discoveryConsent",
+                user_or_operator(&AGENT_READ_CAPABILITY),
+            ),
+            (
+                "identity.discoveryReceive",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.discoverySetConsent",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             ("identity.endPrepared", format!("{:?}", Guard::Operator)),
             ("identity.inbox", format!("{:?}", Guard::Operator)),
             ("identity.inboxAck", format!("{:?}", Guard::Operator)),
@@ -627,6 +819,11 @@ mod tests {
             ("identity.log", cap(&AGENT_READ_CAPABILITY)),
             ("identity.offers", cap(&AGENT_READ_CAPABILITY)),
             ("identity.openOffer", cap(&AGENT_UPDATE_CAPABILITY)),
+            ("identity.pending", user_or_operator(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.postPending",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
             (
                 "identity.postRequest",
                 user_or_operator(&AGENT_UPDATE_CAPABILITY),
@@ -661,6 +858,19 @@ mod tests {
                 ),
             ),
             ("identity.unwrapRecordKey", format!("{:?}", Guard::Operator)),
+            ("identity.vrcCheck", cap(&AGENT_READ_CAPABILITY)),
+            (
+                "identity.vrcOffer",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.vrcPropose",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
+            (
+                "identity.vrcReceive",
+                user_or_operator(&AGENT_UPDATE_CAPABILITY),
+            ),
         ];
         let got: Vec<(String, String)> = map
             .guards()
@@ -704,6 +914,29 @@ mod tests {
                     "ciphertext": "c", "signer": "d1", "sig": "z",
                 } }),
             ),
+            ("identity.discoveryAsks", serde_json::json!({})),
+            ("identity.discoveryConsent", serde_json::json!({})),
+            (
+                "identity.discoveryAsk",
+                serde_json::json!({ "context": "friend", "hops": 1, "vrcs": [] }),
+            ),
+            (
+                "identity.discoveryReceive",
+                serde_json::json!({ "sealed": "s", "vrcs": [] }),
+            ),
+            (
+                "identity.discoverySetConsent",
+                serde_json::json!({ "context": "friend", "relay": true, "introduce": false }),
+            ),
+            ("identity.vrcOffer", serde_json::json!({})),
+            (
+                "identity.vrcPropose",
+                serde_json::json!({ "offer": {
+                    "did": "did:scid:coasys:1:x", "keyId": "d1", "enc": "z6LS",
+                    "nonce": "n", "kelHash": "Qm", "expires": 1,
+                }, "context": "friend" }),
+            ),
+            ("identity.vrcReceive", serde_json::json!({ "sealed": "s" })),
         ] {
             let refused = map
                 .dispatch(method, params.clone(), app.clone())
@@ -737,15 +970,19 @@ mod tests {
             [
                 "identity.custodyStatus",
                 "identity.devices",
+                "identity.discoveryAsks",
+                "identity.discoveryConsent",
                 "identity.inbox",
                 "identity.inboxSealed",
                 "identity.keyOwner",
                 "identity.log",
                 "identity.offers",
+                "identity.pending",
                 "identity.record",
                 "identity.requests",
                 "identity.resolve",
                 "identity.status",
+                "identity.vrcCheck",
             ]
         );
     }
@@ -790,6 +1027,16 @@ mod tests {
             ),
             ("identity.acceptJoin", serde_json::json!({ "offerId": "o" })),
             ("identity.cancelJoin", serde_json::json!({ "offerId": "o" })),
+            (
+                "identity.approveRecovery",
+                serde_json::json!({
+                    "owner": "o", "prev": "p", "newMaster": "m", "next": "n", "nonce": "n",
+                    "vrc": { "id": "Qm", "a": "did:scid:coasys:1:A", "b": "did:scid:coasys:1:B",
+                        "context": "friend", "issuedMs": 1, "nonce": "n",
+                        "sigA": { "keyId": "d1", "kelHash": "Qm", "sig": "z" },
+                        "sigB": { "keyId": "d1", "kelHash": "Qm", "sig": "z" } }
+                }),
+            ),
         ] {
             for caller in [network(), key_login()] {
                 let refused = map

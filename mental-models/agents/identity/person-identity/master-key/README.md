@@ -9,6 +9,7 @@ The **master key** is the key that signs the key log of a person's identity. The
 ## Parts
 - [Rotation](rotation.md): replaces the master key with the next one from the 12 words, and can revoke device keys.
 - [Restore](restore.md): gets an identity back from the 12 words on one device.
+- [Social recovery](social-recovery.md): gets the identity back with a new master key when the 12 words and the master key are lost, with the approvals of the person's guardians.
 - [Copies](copies.md): which vaults keep the key, how the record marks them, and how a device removes it.
 
 <details><summary>How it works</summary>

@@ -68,6 +68,19 @@ fn model(events: &[Event]) -> Model {
                     }
                 }
             }
+            Op::Guard { .. } => {}
+            Op::Recover {
+                new_master, unlink, ..
+            } => {
+                let old = format!("m{}", m.masters - 1);
+                m.keys.get_mut(&old).unwrap().2 = Some(s);
+                let new = format!("m{}", m.masters);
+                m.masters += 1;
+                m.keys.insert(new, (new_master.clone(), s, None, false));
+                for id in unlink {
+                    stop(m.keys.get_mut(id).unwrap(), s);
+                }
+            }
         }
     }
     m

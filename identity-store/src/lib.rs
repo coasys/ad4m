@@ -22,6 +22,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{watch, Notify};
 
+// Cargo unifies features: any crate in one build that turns on `format-2` of the identity core
+// turns it on for the store too, and the store would then append a format-2 log it has no
+// pending table, delay or approval lookup for. The store takes format 2 only by its own feature.
+const _: () = assert!(
+    !ad4m_identity_core::KNOWS_FORMAT_2 || cfg!(feature = "format-2"),
+    "ad4m-identity-core has `format-2` on, but identity-store does not: turn on the store's own `format-2` feature, or build without the core feature"
+);
+
 pub mod agents;
 pub mod db;
 pub mod error;
@@ -31,10 +39,14 @@ pub mod inbox;
 pub mod limits;
 pub mod log;
 pub mod offers;
+#[cfg(feature = "format-2")]
+pub mod pending;
 pub mod private;
 pub mod request;
 pub mod request_box;
 pub mod routes;
+#[cfg(feature = "test-clock")]
+pub mod test_clock;
 pub mod transfer;
 pub mod vouch;
 
@@ -102,6 +114,19 @@ pub struct Settings {
     /// `VOUCH_REQUIRED`: a new log needs a vouching token (`403 vouch-required` without one; a
     /// proof of work does not replace it). Off: a proof of work (or none, with no brake) admits.
     pub vouch_required: bool,
+    /// `CHANGE_DELAY_S`: how long the store holds a `guard` before it appends it (default
+    /// 604 800, 7 days; settled). Format 2 only (`pending.rs`).
+    pub change_delay_s: u64,
+    /// `MIN_RECOVER_DELAY_S`: the least time the store holds a `recover`, whatever delay its
+    /// guardian policy names (default 86 400, 24 hours; settled). A policy that names less is held this long.
+    pub min_recover_delay_s: u64,
+    /// `MAX_RECOVER_DELAY_S`: the most time the store holds a `recover` (default 2 592 000,
+    /// 30 days; settled). A policy that names more is held
+    /// this long.
+    pub max_recover_delay_s: u64,
+    /// `MAX_PENDING_PER_IDENTITY`: how many pending events one identity may have in the store at
+    /// once (default 8).
+    pub max_pending_per_identity: u32,
 }
 
 impl Default for Settings {
@@ -118,9 +143,22 @@ impl Default for Settings {
             vouch_credential: None,
             vouch_keys: Vec::new(),
             vouch_required: false,
+            change_delay_s: DEFAULT_CHANGE_DELAY_S,
+            min_recover_delay_s: DEFAULT_MIN_RECOVER_DELAY_S,
+            max_recover_delay_s: DEFAULT_MAX_RECOVER_DELAY_S,
+            max_pending_per_identity: DEFAULT_MAX_PENDING_PER_IDENTITY,
         }
     }
 }
+
+/// The default of [`Settings::change_delay_s`]: 7 days.
+pub const DEFAULT_CHANGE_DELAY_S: u64 = 7 * 86_400;
+/// The default of [`Settings::min_recover_delay_s`]: 24 hours.
+pub const DEFAULT_MIN_RECOVER_DELAY_S: u64 = 86_400;
+/// The default of [`Settings::max_recover_delay_s`]: 30 days.
+pub const DEFAULT_MAX_RECOVER_DELAY_S: u64 = 30 * 86_400;
+/// The default of [`Settings::max_pending_per_identity`].
+pub const DEFAULT_MAX_PENDING_PER_IDENTITY: u32 = 8;
 
 /// The default of [`Settings::held_log_bytes`]: 256 MiB, about 600 000 events of the costliest
 /// common kind (a rotation, about 430 B held; `tests/held_memory.rs`), so a full log of
@@ -142,6 +180,12 @@ impl Settings {
                 "HELD_LOG_BYTES={} is below twice LOG_FOLD_BYTES={}: a log the store takes may \
                  fold to twice LOG_FOLD_BYTES and must fit in the held folds",
                 self.held_log_bytes, self.log_fold_bytes
+            ));
+        }
+        if self.min_recover_delay_s > self.max_recover_delay_s {
+            return Err(format!(
+                "MIN_RECOVER_DELAY_S={} is above MAX_RECOVER_DELAY_S={}",
+                self.min_recover_delay_s, self.max_recover_delay_s
             ));
         }
         if self.vouch_required && self.identity_services.is_none() {
@@ -346,7 +390,8 @@ impl Store {
 
     /// Deletes the inbox messages and requests whose time has passed, and nonces older than
     /// their window. `serve` runs it every [`SWEEP_EVERY_S`]; reads never answer an expired
-    /// row in between. Answers the rows it deleted.
+    /// row in between. With format 2 it also appends the pending events whose time has come
+    /// (`pending.rs`). Answers the rows it deleted and the pending events it ended.
     pub fn sweep(&self) -> Result<usize, ApiError> {
         let now = db::to_sql(self.now())?;
         let conn = self.db.lock()?;
@@ -354,6 +399,11 @@ impl Store {
         gone += conn.execute("DELETE FROM requests WHERE expires <= ?1", [now])?;
         let window = db::to_sql(request::NONCE_WINDOW_S)?;
         gone += conn.execute("DELETE FROM nonces WHERE seen_at <= ?1 - ?2", [now, window])?;
+        drop(conn);
+        #[cfg(feature = "format-2")]
+        {
+            gone += self.sweep_pending()?;
+        }
         Ok(gone)
     }
 }
@@ -364,6 +414,9 @@ extern crate self as identity_store;
 
 #[cfg(test)]
 mod race_tests;
+
+#[cfg(all(test, feature = "format-2"))]
+mod guardian_tests;
 
 #[cfg(test)]
 mod tests {

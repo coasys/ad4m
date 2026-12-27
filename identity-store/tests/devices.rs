@@ -2193,3 +2193,164 @@ async fn a_device_key_alone_does_not_install_the_recovery_key() {
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 }
+
+#[tokio::test]
+async fn the_guardians_key_follows_the_rules_of_the_recovery_key() {
+    use ad4m_identity_core::record::{special_signing_bytes, SpecialKey, Specials};
+    let t = TestStore::with_identity_burst(100);
+    let (mut alice, phone) = alice_with_phone(&t).await;
+    let path = format!("/v1/private/{}", alice.scid());
+    let d1_key = alice.device_key(1);
+    let d1 = ("d1", &d1_key);
+    let put = |sealed: &SealedRecord| serde_json::to_value(sealed).unwrap();
+    let only = |guardians| Specials {
+        recovery: None,
+        guardians,
+    };
+    let key_a = x25519_multikey_of(&X25519Secret::from([5u8; 32]));
+    let key_b = x25519_multikey_of(&X25519Secret::from([7u8; 32]));
+    let with = |alice: &Person, key: &str| {
+        let mut s =
+            alice.sealed_record_by(1, only(Some(alice.attest_guardians(key.into()))), &d1_key);
+        s.signer = "d1".into();
+        s
+    };
+
+    // A guardians key with no attestation: malformed.
+    let mut bare = with(&alice, &key_a);
+    bare.guardians_attestation = None;
+    resign(&alice, &mut bare, "d1", &d1_key);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&bare), d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "malformed");
+    // Attested by d1 itself, under its own id or naming the master: 400 attestation.
+    for key_id in ["d1", "m0"] {
+        let mut forged = with(&alice, &key_a);
+        let bytes =
+            special_signing_bytes(SpecialKey::Guardians, &alice.scid(), &key_a, key_id, 1).unwrap();
+        forged.guardians_attestation = Some(RecoveryAttestation {
+            key_id: key_id.into(),
+            n: 1,
+            sig: ad4m_hash_chain::encode_proof_value(
+                &ed25519_dalek::Signer::sign(&d1_key, &bytes).to_bytes(),
+            ),
+        });
+        resign(&alice, &mut forged, "d1", &d1_key);
+        let reply = signed_body(&t, &alice, "PUT", &path, &put(&forged), d1).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{key_id}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"], "attestation", "{key_id}");
+    }
+    // The master's attestation of key A carried with key B, and its attestation of key A as the
+    // recovery key carried as the guardians one: 400 attestation.
+    let mut moved = with(&alice, &key_b);
+    moved.guardians_attestation = Some(alice.attest_guardians(key_a.clone()).attestation);
+    resign(&alice, &mut moved, "d1", &d1_key);
+    let mut crossed = with(&alice, &key_a);
+    crossed.guardians_attestation = Some(alice.attest_recovery(key_a.clone()).attestation);
+    resign(&alice, &mut crossed, "d1", &d1_key);
+    for s in [&moved, &crossed] {
+        let reply = signed_body(&t, &alice, "PUT", &path, &put(s), d1).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert_eq!(reply.body["error"], "attestation");
+    }
+    // A guardians entry the record does not name, or a guardians key with no entry: not
+    // wrapped to the log's readers.
+    let mut no_entry = with(&alice, &key_a);
+    no_entry.wrapped.remove("guardians");
+    resign(&alice, &mut no_entry, "d1", &d1_key);
+    let mut extra = alice.sealed_record(1, None);
+    let wrap = extra.wrapped["d1"].clone();
+    extra.wrapped.insert("guardians".into(), wrap);
+    resign(&alice, &mut extra, "d1", &d1_key);
+    for s in [&no_entry, &extra] {
+        let reply = signed_body(&t, &alice, "PUT", &path, &put(s), d1).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    }
+    // Even with the master's attestation, a device does not install the guardians key.
+    let by_device = with(&alice, &key_a);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&by_device), d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "guardians-key");
+    assert_eq!(
+        signed(&t, &alice, "GET", &path, d1).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // The master installs key A; the phone copies it unchanged.
+    let master = alice.current_master();
+    let attested_a = alice.attest_guardians(key_a.clone());
+    let v1 = alice.sealed_record_by(1, only(Some(attested_a.clone())), &master);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v1), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let v2 = alice.sealed_record_by(2, only(Some(attested_a.clone())), &phone.key);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v2), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // The phone changes it to key B, master-attested or not, or drops it: 400 guardians-key.
+    for guardians in [Some(alice.attest_guardians(key_b.clone())), None] {
+        let changed = alice.sealed_record_by(3, only(guardians), &phone.key);
+        let reply = signed_body(&t, &alice, "PUT", &path, &put(&changed), d1).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert_eq!(reply.body["error"], "guardians-key");
+    }
+    // The recovery key and the guardians key are kept apart: the phone cannot turn the
+    // guardians key into a recovery key.
+    let swapped = alice.sealed_record_by(
+        3,
+        Specials {
+            recovery: Some(alice.attest_recovery(key_b.clone())),
+            guardians: Some(attested_a.clone()),
+        },
+        &phone.key,
+    );
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&swapped), d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "recovery-key");
+    // The master corrects it to key B.
+    let attested_b = alice.attest_guardians(key_b.clone());
+    let v3 = alice.sealed_record_by(3, only(Some(attested_b.clone())), &master);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v3), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // The phone cannot put key A back with its old attestation.
+    let back = alice.sealed_record_by(4, only(Some(attested_a)), &phone.key);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&back), d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "guardians-key");
+
+    // After a rotation m0's attestation no longer counts: a device write carrying it is
+    // refused, and so is one dropping the key; the new master attests it again.
+    let rotate = alice.rotate(&[]);
+    let reply = t.append_push(&mut alice, rotate).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // (`seal_record` refuses the stale attestation, so the phone's write carries it by hand)
+    let mut stale = alice.sealed_record_by(4, only(None), &phone.key);
+    let wrap = stale.wrapped["d1"].clone();
+    stale.wrapped.insert("guardians".into(), wrap);
+    stale.guardians_key = Some(attested_b.key.clone());
+    stale.guardians_attestation = Some(attested_b.attestation.clone());
+    resign(&alice, &mut stale, "d2", &phone.key);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&stale), d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "attestation");
+    let dropped = alice.sealed_record_by(4, only(None), &phone.key);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&dropped), d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "guardians-key");
+    let again = alice.attest_guardians(key_b);
+    assert_eq!(again.attestation.key_id, "m1");
+    let v4 = alice.sealed_record_by(4, only(Some(again)), &alice.current_master());
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v4), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // The master drops the key; the phone cannot install one again.
+    let v5 = alice.sealed_record_by(5, only(None), &alice.current_master());
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&v5), d1).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let again = alice.sealed_record_by(6, only(Some(alice.attest_guardians(key_a))), &phone.key);
+    let reply = signed_body(&t, &alice, "PUT", &path, &put(&again), d1).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.body["error"], "guardians-key");
+}

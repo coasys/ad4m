@@ -513,6 +513,8 @@ pub(crate) mod tests {
             key_hash: hash_bytes(b"record key").to_string(),
             recovery_key: None,
             recovery_attestation: None,
+            guardians_key: None,
+            guardians_attestation: None,
             nonce: "zN".into(),
             ciphertext: "CCCC".into(),
             signer: "d1".into(),

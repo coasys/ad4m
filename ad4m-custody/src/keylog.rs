@@ -106,11 +106,14 @@ pub fn ended_holders(events: &[Event]) -> Vec<String> {
         match &event.op {
             Op::Revoke { revoke, .. } => revoke.iter().for_each(|k| end(k.as_str(), at)),
             Op::Unlink { unlink } => end(unlink.as_str(), at),
-            Op::Rotate { unlink, .. } => {
+            Op::Rotate { unlink, .. } | Op::Recover { unlink, .. } => {
+                // A `recover` changes the master key as a `rotate` does (a copy the old key's
+                // holders took is dead), and its `unlink` ends every device key at its seq.
                 last_rotation = Some(at);
                 unlink.iter().for_each(|k| end(k.as_str(), at));
             }
-            _ => {}
+            // These end no key and change no master key.
+            Op::Incept { .. } | Op::Add { .. } | Op::Guard { .. } => {}
         }
     }
     first_end
@@ -438,5 +441,46 @@ pub(crate) mod tests {
             .unwrap(),
         );
         assert_eq!(ended_holders(&events), vec!["d2".to_string()]);
+    }
+
+    /// A `recover` changes the master key as a `rotate` does: the new master key was never sent
+    /// to a device key that ended before it, so that key is not listed. The events are values
+    /// only; `ended_holders` reads the ops and folds nothing.
+    #[test]
+    fn a_recover_counts_as_a_rotation_of_the_master_key() {
+        let recover = |events: &[Event], unlink: Vec<ad4m_identity_core::KeyId>| {
+            let mut event = events.last().unwrap().clone();
+            event.seq = events.len() as u64;
+            event.op = Op::Recover {
+                policy: ad4m_identity_core::GuardianPolicy {
+                    guardians: Vec::new(),
+                    threshold: 1,
+                    delay_s: 0,
+                    salt: "s".into(),
+                },
+                new_master: "z6Mknew".into(),
+                next: "Qmnext".into(),
+                nonces: Vec::new(),
+                approvals: Vec::new(),
+                unlink,
+            };
+            event
+        };
+        // d2 was revoked, then the log was recovered: the new master key never reached d2.
+        let (mut events, _) = log_with_d2(true);
+        revoke_by(&mut events, 0, "d2");
+        assert_eq!(ended_holders(&events), vec!["d2".to_string()]);
+        let event = recover(&events, vec!["d1".into()]);
+        events.push(event);
+        assert!(ended_holders(&events).is_empty());
+
+        // Keys the recover itself unlinks end at the recover, which is the rotation: not listed.
+        let (mut events, _) = log_with_d2(true);
+        let event = recover(&events, vec!["d1".into(), "d2".into()]);
+        events.push(event);
+        assert!(
+            ended_holders(&events).is_empty(),
+            "unlinked by the recover itself"
+        );
     }
 }

@@ -22,6 +22,8 @@ Join (`neighbourhood.join(url)`):
 2. Otherwise fetch the `Neighbourhood` and create a new perspective with name and `shared_url` = the URL, `owners` = [caller], state `NeighbourhoodJoinInitiated`. The join returns here. `ensure_link_language` installs the link language in the background. The state then moves to `LinkLanguageInstalledButNotSynced` and `Synced`, or to `LinkLanguageFailedToInstall`.
 3. The background loops take over ([Neighbourhood sync](sync.md)).
 
+The join is local: no member takes part. Under an admission rule the joiner is a member only after `neighbourhood.requestAdmission` ([Neighbourhood admission](admission.md)).
+
 </details>
 
 <details><summary>Where in the code</summary>

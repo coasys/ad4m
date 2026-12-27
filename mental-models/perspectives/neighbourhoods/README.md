@@ -11,6 +11,7 @@ A **neighbourhood** is a perspective shared between agents through a link langua
 - [Neighbourhood sync](sync.md): the perspective's sync loops and states, the commit queue, and inbound diffs.
 - [Neighbourhood status](status.md): what one perspective's sync and link language report, and the link language's log.
 - [Presence and signals](presence-and-signals.md): telepresence: online status, other agents, signals and broadcasts.
+- [Neighbourhood admission](admission.md): a rule under which member executors keep only the links of members, and a newcomer is admitted by vouches.
 - [Neighbourhood calls](calls.md): audio and video calls among members, over mesh or the SFU.
 
 <details><summary>How it works</summary>
@@ -27,7 +28,7 @@ PerspectiveInstance ──commit(diff)──▶ link language ◀──sync()─
 2. The perspective loads the link language and tells it the local agents (`set_local_agents`).
 3. Shared writes are committed; peer writes arrive as diffs; online status, signals and broadcasts pass through the language's telepresence adapter.
 
-The perspective layer keeps no member list. The executor knows its local owners (`owners`); the other agents of a neighbourhood come from the link language ([Presence and signals](presence-and-signals.md)).
+The perspective layer keeps no member list; under an [admission rule](admission.md) each executor derives one from admission links. The executor knows its local owners (`owners`); the other agents of a neighbourhood come from the link language ([Presence and signals](presence-and-signals.md)).
 
 Link languages themselves (p-diff-sync on Holochain, the server link language, templates) are in [Link languages](../../languages/link-languages/README.md). The neighbourhood expression is stored by the [neighbourhood language](../../languages/other-kinds/neighbourhood-and-perspective-languages.md).
 

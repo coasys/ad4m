@@ -2447,3 +2447,82 @@ fn an_older_recovery_attestation_is_refused_after_a_newer_one_was_seen() {
         [("m0".to_string(), 3), ("m1".to_string(), 1)].into()
     );
 }
+
+/// Relationship credentials ride in the sealed record as both people signed them: every reader
+/// opens the same list, an empty list is not in the JSON, and a record of an older build (no
+/// `credentials`) still reads.
+#[test]
+fn the_credentials_of_a_record_open_for_every_reader_as_made() {
+    use ad4m_identity_core::vrc::{SignedBy, Vrc};
+    let log = devices_log();
+    let end = |key_id: &str, seed: u8| SignedBy {
+        key_id: key_id.to_string(),
+        kel_hash: ad4m_hash_chain::hash_bytes(&[seed]),
+        sig: format!("z{seed}"),
+    };
+    let credential = Vrc {
+        id: ad4m_hash_chain::hash_bytes(b"terms"),
+        a: "did:scid:coasys:1:Qma".to_string(),
+        b: "did:scid:coasys:1:Qmb".to_string(),
+        context: "neighbours".to_string(),
+        issued_ms: 1_700_000_000_000,
+        nonce: "n1".to_string(),
+        sig_a: end("d1", 1),
+        sig_b: end("d3", 2),
+    };
+    let mut record = record_fixture();
+    assert!(serde_json::to_value(&record)
+        .unwrap()
+        .get("credentials")
+        .is_none());
+    record.credentials.push(credential);
+    let sealed = seal_record(
+        &log.chain,
+        1,
+        &record,
+        None,
+        &dev(1),
+        &mut TestRng::new("credentials"),
+    )
+    .unwrap();
+    for (entry, secret) in [("d1", enc_secret(1)), ("d2", enc_secret(2))] {
+        assert_eq!(
+            open(&sealed, &log.chain, entry, &secret),
+            Ok(record.clone()),
+            "{entry}"
+        );
+    }
+    let mut older = serde_json::to_value(&record).unwrap();
+    older.as_object_mut().unwrap().remove("credentials");
+    let older: PrivateRecord = serde_json::from_value(older).unwrap();
+    assert!(older.credentials.is_empty());
+}
+
+/// What a recovery by new words does to a stored record: its record key is wrapped to the
+/// device keys and the old words' recovery key it was written for, so a device key the log
+/// lists later has no entry, and the recovery key that new words derive opens nothing of it.
+/// The words' own rotation keeps the same recovery key, so that one still opens it.
+#[test]
+fn a_stored_record_opens_for_the_old_words_and_not_for_new_ones_or_a_later_device() {
+    let log = devices_log();
+    let written = sealed(&log, 1, true);
+    let later_words = X25519Secret::from([9u8; 32]);
+    assert_ne!(
+        x25519_multikey_of(&later_words),
+        x25519_multikey_of(&recovery_secret_fixture())
+    );
+    assert_eq!(
+        open(
+            &written,
+            &log.chain,
+            RECOVERY_ENTRY,
+            &recovery_secret_fixture()
+        ),
+        Ok(record_fixture())
+    );
+    assert!(open(&written, &log.chain, RECOVERY_ENTRY, &later_words).is_err());
+    assert_eq!(
+        open(&written, &log.chain, "d9", &enc_secret(9)),
+        Err(RecordError::NoEntry("d9".to_string()))
+    );
+}

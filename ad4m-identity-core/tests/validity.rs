@@ -41,6 +41,7 @@ fn nothing_applies_after_an_ending_rotate() {
             salt: salt(2),
             next: Some(next(3)),
             unlink: vec![],
+            recovery: None,
         },
     ];
     for op in ops {

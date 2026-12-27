@@ -24,6 +24,11 @@ words = [
 # `fold_stored`: the replay of a host's own stored, already-verified log, without the signature
 # checks. Only the identity store enables it; never a client, an executor or a wallet.
 stored-fold = []
+# Format `coasys/2` of the key log: the ops `guard` and `recover` (social recovery). Spike only:
+# without this feature every build of the crate refuses a `coasys/2` event with
+# `Format(Version)`, as a format-1 build does, so a store, an executor or a wallet that does not
+# turn it on never meets format 2. No real log may hold a format-2 event.
+format-2 = []
 # wasm-bindgen exports: the `KelChain` class with `fold` and `import`, `KelHandle.didDocument` and
 # the master key holder's steps (`holder`: the coasys.id site).
 wasm = ["dep:wasm-bindgen", "dep:js-sys", "build", "words", "rand_core/getrandom"]
@@ -52,6 +57,7 @@ x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
 rand_core = "0.6.4"
 wasm-bindgen = { version = "0.2.127", optional = true }
 js-sys = { version = "0.3.104", optional = true }
+vsss-rs = { version = "=5.2.0", default-features = false, features = ["std"] }
 
 # getrandom's backend on wasm32: the browser's or Node's crypto. `words::generate` draws from it;
 # and hpke's AEAD crates turn on `aead/getrandom`, so getrandom is in every wasm32 build and needs

@@ -180,7 +180,13 @@ pub(crate) fn take_from(
                             secret: Secret::new(*secret),
                         })
                     }
-                    InboxBody::OfferTicket(_) => None,
+                    InboxBody::OfferTicket(_)
+                    | InboxBody::PendingNotice { .. }
+                    | InboxBody::VrcProposal(_)
+                    | InboxBody::VrcAccept { .. }
+                    | InboxBody::DiscoveryAsk { .. }
+                    | InboxBody::DiscoveryAnswer { .. }
+                    | InboxBody::DiscoveryRoute { .. } => None,
                 };
                 match master {
                     Some(master) => {
@@ -328,6 +334,14 @@ impl<R: ExecutorRpc> WithEncKey<R> {
             let kind = match payload.body {
                 InboxBody::Master { .. } => "master",
                 InboxBody::OfferTicket(_) => "offer-ticket",
+                // This adapter holds no store key to check a notice against, so it does not
+                // list one: `ViaStore` (which pins the store keys) does.
+                InboxBody::PendingNotice { .. } => continue,
+                InboxBody::VrcProposal(_) => "vrc-proposal",
+                InboxBody::VrcAccept { .. } => "vrc-accept",
+                InboxBody::DiscoveryAsk { .. } => "discovery-ask",
+                InboxBody::DiscoveryAnswer { .. } => "discovery-answer",
+                InboxBody::DiscoveryRoute { .. } => "discovery-route",
             };
             entries.push(json!({
                 "id": message.id,

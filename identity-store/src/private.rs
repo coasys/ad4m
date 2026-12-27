@@ -3,7 +3,8 @@
 //! master key (the restoring app). The store cannot open it; it checks that the envelope is
 //! signed by a writer the log lets write (`record::verify_envelope`), that it is wrapped to
 //! exactly the log's readers (`record::check_sealed`: every valid device key
-//! without the bot mark, plus `"recovery"` exactly when `recoveryKey` is set), that its
+//! without the bot mark, plus `"recovery"` exactly when `recoveryKey` is set, plus `"guardians"`
+//! exactly when `guardiansKey` is set), that its
 //! version is the stored one plus one, an absent record counting as version 0 so the first
 //! write is version 1 (`409 {version}` otherwise; a jump would let one write take the version
 //! to 2^53 − 1 and end every later write). A `PUT` of the envelope the store already holds (a
@@ -13,7 +14,8 @@
 //! none when there is none (`400 recovery-key`); only a master-signed write installs, replaces
 //! or drops it. After a rotation the old master's attestation no longer counts: the store
 //! refuses a write that carries it, and a device writer drops the key until the new master
-//! attests again.
+//! attests again. The `guardiansKey` follows the same rules under its own attestation domain
+//! and its own error (`400 guardians-key`).
 //!
 //! An accepted write gets the store's receipt (`record::RecordReceipt`, domain
 //! `coasys:record-receipt`, by the head key): `{scid, version, envelope, seq, kelHash, time,
@@ -24,8 +26,8 @@
 //! revoked (with no `since` at or before `time`) or its master rotated.
 
 use ad4m_identity_core::record::{
-    check_sealed, envelope_hash, recovery_of, verify_receipt, RecordError, RecordReceipt,
-    SealedRecord, Writer,
+    check_sealed, envelope_hash, guardians_key_of, recovery_of, verify_receipt, RecordError,
+    RecordReceipt, SealedRecord, Writer,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -116,8 +118,9 @@ impl Store {
                 json!({ "version": version }),
             ));
         }
-        // A device writer copies the recovery key the stored record holds with the current
-        // master's attestation, attestation and all, or none when the stored record names none;
+        // A device writer copies the recovery key and the guardians key the stored record holds
+        // with the current master's attestation, attestation and all, or none when the stored
+        // record names none;
         // only a master-signed write installs, replaces or drops it. So a device cannot put
         // back a recovery key the master replaced, even with the old attestation, nor drop one
         // that waits for a new master's attestation after a rotation: until then no device
@@ -134,13 +137,28 @@ impl Store {
             let same = match before.as_ref().and_then(|b| recovery_of(b, chain)) {
                 Some(k) => carried == (&Some(k.key), &Some(k.attestation)),
                 None => {
-                    before.is_none_or(|b| b.recovery_key.is_none()) && record.recovery_key.is_none()
+                    before.as_ref().is_none_or(|b| b.recovery_key.is_none())
+                        && record.recovery_key.is_none()
                 }
             };
             if !same {
                 return Err(ApiError::invalid(
                     "recovery-key",
                     "a device write keeps the recovery key the current master attested; only the master changes it",
+                ));
+            }
+            let carried = (&record.guardians_key, &record.guardians_attestation);
+            let same = match before.as_ref().and_then(|b| guardians_key_of(b, chain)) {
+                Some(k) => carried == (&Some(k.key), &Some(k.attestation)),
+                None => {
+                    before.as_ref().is_none_or(|b| b.guardians_key.is_none())
+                        && record.guardians_key.is_none()
+                }
+            };
+            if !same {
+                return Err(ApiError::invalid(
+                    "guardians-key",
+                    "a device write keeps the guardians key the current master attested; only the master changes it",
                 ));
             }
         }
