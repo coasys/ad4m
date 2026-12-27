@@ -14,6 +14,7 @@ mod globals;
 pub mod helpers;
 pub mod holochain_service;
 pub mod hosting;
+pub mod hosting_backend;
 pub mod identity;
 pub mod js_core;
 pub mod mcp;
@@ -1154,6 +1155,7 @@ pub(crate) async fn clean_up_before_exit(pid_file: Option<&str>) {
     };
     // The local AI runtimes are this executor's children: they stop with it.
     tokio::join!(holochain, ai_service::local::stop_on_exit());
+    hosting::tenant_unit::flush_stores_if_tenant_unit();
 
     if let Some(pid_file) = pid_file {
         let _ = std::fs::remove_file(pid_file);

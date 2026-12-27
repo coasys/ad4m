@@ -44,6 +44,7 @@ extern crate rustyline;
 extern crate tokio;
 
 mod formatting;
+mod hosting_backend_cmd;
 mod identity;
 mod startup;
 mod util;
@@ -174,6 +175,8 @@ enum Domain {
         no_wait: bool,
     },
     Run(RunArgs),
+    /// Serve a file-backed hosting backend for tests (throwaway keys only)
+    HostingBackend(hosting_backend_cmd::HostingBackendArgs),
     /// Give this executor a new main wallet key (a revoked server links again with it). Runs
     /// only on the executor's own machine: it reaches the executor on a loopback address with
     /// the admin credential from AD4M_ADMIN_CREDENTIAL_FILE (or --admin-credential,
@@ -363,6 +366,14 @@ async fn main() -> Result<()> {
             .or_else(|| std::env::var("AD4M_ADMIN_CREDENTIAL").ok())
             .unwrap_or_default();
         if let Err(e) = identity::claim(&executor_url, &token, &offer, hint, no_wait).await {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Domain::HostingBackend(backend_args) = args.domain {
+        if let Err(e) = hosting_backend_cmd::run(backend_args).await {
             eprintln!("{e}");
             std::process::exit(1);
         }
