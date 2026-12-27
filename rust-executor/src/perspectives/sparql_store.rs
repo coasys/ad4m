@@ -3567,8 +3567,12 @@ impl SparqlStore {
                 return Err(e);
             }
         };
-        self.rebuild_all_owed
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // Only a full rebuild pays an owed one: a scoped install that
+        // succeeded while the mark landed leaves it for the next install.
+        if full {
+            self.rebuild_all_owed
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         self.note_write(WriteDelta::Other);
         Ok(held)
     }
